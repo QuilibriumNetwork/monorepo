@@ -971,3 +971,65 @@ async fn a_refused_listing_shows_the_reason_without_control_characters() {
     stop.send(()).unwrap();
     serving.await.unwrap();
 }
+
+/// With `--submit-config`, the shield gate reads the running node's
+/// judgement at that node's peer listener, as that node: `--config` may be
+/// a copied old identity whose listener and network key are not the
+/// running node's. The node here says batch shields are not admitted yet.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn the_shield_gate_asks_the_node_of_the_submit_config() {
+    use crate::commands::node::diagnostics::fake_listener::FakeListener;
+    use crate::commands::token::test_nodes;
+    let directory = tempfile::tempdir().unwrap();
+    let old = test_nodes::write(&directory.path().join("old"), 41, "/ip4/127.0.0.1/tcp/1");
+    let node = test_nodes::write(&directory.path().join("node"), 42, "/ip4/127.0.0.1/tcp/1");
+    let node_key =
+        crate::keys::build_key_manager(&quil_config::load_config(&node.dir).unwrap(), &node.dir)
+            .unwrap()
+            .get_secret_key_bytes_by_id("q-prover-key")
+            .unwrap();
+    let mut registry = quil_rpc::health_conditions::HealthRegistry::default();
+    registry.refresh_waits(
+        quil_rpc::health_conditions::GlobalObservation {
+            head_frame: 950,
+            epoch_length: 720,
+            shields_from: Some((900, 1000)),
+            sync_installing: None,
+        },
+        1_800_000_000_000,
+    );
+    let listener = FakeListener::start("127.0.0.1:0", node_key, registry.snapshot());
+    // The old identity's listener: a bound socket that never listens, so a
+    // dial is refused and no other socket can take the port meanwhile.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed_addr = closed.local_addr().unwrap().to_string();
+    let stream = |dir: &std::path::Path, addr: &str| {
+        let (ip, port) = addr.rsplit_once(':').unwrap();
+        let mut config = quil_config::load_config(dir).unwrap();
+        config.p2p.stream_listen_multiaddr = format!("/ip4/{ip}/tcp/{port}");
+        quil_config::save_config(dir, &config).unwrap();
+    };
+    stream(&old.dir, &closed_addr);
+    stream(&node.dir, &listener.addr);
+
+    let tc = TokenCtx::from_context(
+        &test_nodes::context(false),
+        &test_nodes::common(&old.dir, Some(&node.dir), false),
+    )
+    .unwrap();
+    let error = ensure_shields_active(&tc, true)
+        .await
+        .expect_err("the running node says batch shields are not admitted yet")
+        .to_string();
+    assert!(
+        error.contains("admitted from GLOBAL frame 1,000"),
+        "{error}"
+    );
+    assert_eq!(
+        listener.reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "asked once, as the running node"
+    );
+}

@@ -1095,6 +1095,122 @@ pub(crate) fn render_refusal(
     }
 }
 
+/// For tests: a node's peer listener serving its health report only to
+/// the node itself, as the node does, on its own runtime and thread so
+/// stopping it closes every connection as a node restart does.
+#[cfg(test)]
+pub(crate) mod fake_listener {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use quil_rpc::peer_auth_middleware::AuthenticatedPeer;
+    use quil_types::proto::diagnostics::diagnostics_service_server::{
+        DiagnosticsService, DiagnosticsServiceServer,
+    };
+    use quil_types::proto::diagnostics::{GetHealthReportRequest, HealthConditions, HealthReport};
+    use tonic::{Request, Response, Status};
+
+    struct Node {
+        own: quil_p2p::PeerId,
+        health: HealthConditions,
+        reads: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl DiagnosticsService for Node {
+        async fn get_health_report(
+            &self,
+            request: Request<GetHealthReportRequest>,
+        ) -> Result<Response<HealthReport>, Status> {
+            let caller = request.extensions().get::<AuthenticatedPeer>();
+            if caller.map(|auth| auth.peer_id) != Some(self.own) {
+                return Err(Status::permission_denied("not this node"));
+            }
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(HealthReport {
+                health: Some(self.health.clone()),
+                ..Default::default()
+            }))
+        }
+    }
+
+    pub(crate) struct FakeListener {
+        pub addr: String,
+        /// Reports served to the node itself.
+        pub reads: Arc<AtomicUsize>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeListener {
+        /// Listen on `addr` (port 0 for any) as the holder of `key`.
+        pub(crate) fn start(addr: &str, key: Vec<u8>, health: HealthConditions) -> Self {
+            let listener = std::net::TcpListener::bind(addr).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let node = Node {
+                own: super::super::diagnostics_logs::falcon_peer(&key).unwrap(),
+                health,
+                reads: reads.clone(),
+            };
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        while let Ok((tcp, _)) = listener.accept().await {
+                            let (tx, key) = (tx.clone(), key.clone());
+                            tokio::spawn(async move {
+                                if let Ok(stream) =
+                                    quil_rpc::pqnoise_channel::pq_server_handshake(tcp, &key).await
+                                {
+                                    let _ = tx.send(Ok::<_, std::io::Error>(stream));
+                                }
+                            });
+                        }
+                    });
+                    tokio::spawn(
+                        tonic::transport::Server::builder()
+                            .add_service(tonic::service::interceptor::InterceptedService::new(
+                                DiagnosticsServiceServer::new(node),
+                                quil_rpc::peer_auth_middleware::peer_auth_interceptor,
+                            ))
+                            .serve_with_incoming(futures::stream::unfold(
+                                rx,
+                                |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+                            )),
+                    );
+                    let _ = stopped.await;
+                });
+                // Dropping the runtime drops every task: the listener and
+                // each connection close.
+                drop(runtime);
+            });
+            Self {
+                addr,
+                reads,
+                stop: Some(stop),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for FakeListener {
+        fn drop(&mut self) {
+            drop(self.stop.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2268,5 +2384,37 @@ pubsub  [fe80::1]:8336             private  /ip6/fe80::1/udp/8336/quic-v1       
 pubsub  node.example.invalid:8336  -        /dns4/node.example.invalid/tcp/8336  -
 "
         );
+    }
+
+    /// A node restart does not strand the judgement read: a read while the
+    /// node is down fails, and the first read after its peer listener is
+    /// back succeeds, so a paused shield run sees the node again.
+    #[tokio::test]
+    async fn the_judgement_read_reconnects_after_the_node_restarts() {
+        use super::fake_listener::FakeListener;
+        let key = quil_p2p::generate_falcon_signing_key();
+        // A bound socket that never listens keeps the port while the node is
+        // down; the node's listener binds beside it, as both reuse the
+        // address and only one listens.
+        let reserve = tokio::net::TcpSocket::new_v4().unwrap();
+        reserve.set_reuseaddr(true).unwrap();
+        reserve.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = reserve.local_addr().unwrap().to_string();
+        let node = FakeListener::start(&addr, key.clone(), HealthConditions::default());
+        let source = HealthSource {
+            addr: addr.clone(),
+            key: std::sync::Arc::new(key.clone()),
+            peer: super::super::diagnostics_logs::falcon_peer(&key).unwrap(),
+            client: std::sync::Arc::default(),
+        };
+        assert_eq!(source.read().await, Ok(Some(HealthConditions::default())));
+
+        drop(node);
+        let down = source.read().await;
+        assert!(down.is_err(), "{down:?}");
+
+        let node = FakeListener::start(&addr, key, HealthConditions::default());
+        assert_eq!(source.read().await, Ok(Some(HealthConditions::default())));
+        assert_eq!(node.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
