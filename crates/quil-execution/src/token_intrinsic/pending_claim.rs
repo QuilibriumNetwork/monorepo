@@ -32,6 +32,17 @@ fn invalid(message: &str) -> QuilError {
     QuilError::InvalidArgument(format!("pending claim: {message}"))
 }
 
+/// The refusal of a refund executed at anchor `frame`, before `policy`'s
+/// deadline: only for now ([`super::REFUND_BEFORE_DEADLINE`]) while the
+/// deadline is within [`super::constants::REFUSED_FOR_NOW_HORIZON`].
+fn refund_before_deadline(policy: &EscrowPolicy, frame: u64) -> QuilError {
+    if policy.refund_after_global_frame - frame <= super::constants::REFUSED_FOR_NOW_HORIZON {
+        QuilError::InvalidArgument(super::REFUND_BEFORE_DEADLINE.into())
+    } else {
+        invalid("refund long before global deadline")
+    }
+}
+
 /// Deliberately independent of the selected authority, outputs and proof.
 pub fn consumption_address(
     network: &[u8; 32],
@@ -73,11 +84,10 @@ pub(crate) fn check_authorization(
         ClaimBranch::Refund => {
             // A frame naming no anchor is a property of the certified frame, so
             // every replica refuses alike instead of failing the frame on each retry.
-            let frame = finalized_global_frame
-                .ok_or_else(|| invalid("refund requires the frame's global anchor"))?;
+            let frame = finalized_global_frame.ok_or_else(|| super::no_global_anchor("refund"))?;
             policy
                 .key_for_branch(ClaimBranch::Refund, frame)
-                .ok_or_else(|| invalid("refund before global deadline"))?
+                .ok_or_else(|| refund_before_deadline(policy, frame))?
         }
     };
     let context = s
@@ -923,14 +933,29 @@ mod tests {
         claim.statement.branch = ClaimBranch::Refund;
         assert!(check(&claim, Some(100)).is_err()); // Recipient signature cannot authorize refund.
         sign(&mut claim, &refunder);
-        assert!(matches!(
-            check(&claim, None),
-            Err(QuilError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            check(&claim, Some(99)),
-            Err(QuilError::InvalidArgument(_))
-        ));
+        // Without an anchor, or before a deadline near it, a refund is
+        // refused only at this anchor: a later one takes it. Long before
+        // its deadline, for good.
+        let refused = |frame| check(&claim, frame).unwrap_err();
+        let unanchored = refused(None);
+        assert!(
+            super::super::is_refused_only_at_this_anchor(&unanchored),
+            "UNANCHORED REFUND CONSUMED: {unanchored}"
+        );
+        let horizon = super::super::constants::REFUSED_FOR_NOW_HORIZON;
+        for frame in [99, 100 - horizon] {
+            let early = refused(Some(frame));
+            assert!(
+                super::super::is_refused_only_at_this_anchor(&early),
+                "EARLY REFUND CONSUMED at {frame}: {early}"
+            );
+        }
+        let long_before = refused(Some(100 - horizon - 1));
+        assert!(
+            matches!(long_before, QuilError::InvalidArgument(_))
+                && !super::super::is_refused_only_at_this_anchor(&long_before),
+            "FAR REFUND KEPT: {long_before}"
+        );
         check(&claim, Some(100)).unwrap();
         check(&claim, Some(u64::MAX)).unwrap();
         claim.statement.branch = ClaimBranch::Recipient;

@@ -570,9 +570,9 @@ pub enum TokenCommand {
     /// On mainnet, where every legacy coin came from the migration, shields
     /// are admitted from GLOBAL frame 943,920 (the first frame of epoch 1311),
     /// when admission starts matching owners in their migrated form; earlier
-    /// shields are refused ("source owner mismatch"), so this command refuses
-    /// to start before the node's GLOBAL head reaches it. Batches themselves
-    /// are admitted from frame 864,000. `token legacy` shows the plan.
+    /// shields are refused ("source owner in its migrated form"), so this
+    /// command refuses to start before the node's GLOBAL head reaches it.
+    /// Batches themselves are admitted from frame 864,000. `token legacy` shows the plan.
     ///
     /// Batches are paced so a run cannot load GLOBAL faster than archives
     /// verify the proofs (each batch costs an archive tens of seconds). One

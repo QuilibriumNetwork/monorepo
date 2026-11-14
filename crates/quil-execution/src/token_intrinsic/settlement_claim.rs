@@ -603,7 +603,7 @@ pub fn admit_bundle(
     // replica refuses alike instead of failing the frame on each retry.
     let bound = payment
         .global_bound
-        .ok_or_else(|| invalid("requires the frame's global anchor"))?;
+        .ok_or_else(|| super::no_global_anchor("settlement claim"))?;
     let clock = payment.clock.ok_or_else(|| {
         QuilError::ExecutionUnavailable("settlement claim requires the global clock store".into())
     })?;

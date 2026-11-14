@@ -140,6 +140,11 @@ struct CollectedMessage {
     /// Its storage epoch proofs prove more seats than one proof covers
     /// ([`StorageKinds::too_many_seats`]).
     too_many_seats: bool,
+    /// A finalized frame refused it only at that frame's GLOBAL anchor
+    /// ([`MessageCollector::mark_deferred`]): it is collected behind every
+    /// message not so marked. The mark lives and leaves with the message,
+    /// so the buffers bound it.
+    deferred: bool,
 }
 
 /// Why a proposal left a held storage epoch proof for a later frame.
@@ -224,6 +229,7 @@ impl CollectedMessage {
             seat_keys: kinds.seat_keys,
             seat_parts: kinds.seat_parts,
             too_many_seats: kinds.too_many_seats,
+            deferred: false,
         }
     }
 
@@ -913,7 +919,7 @@ fn seal_sender(sender: Sender<'_>) -> Option<[u8; 32]> {
 /// lock, the finalized set's taken after it as a collection takes it.
 fn seal_found(
     buffers: &HashMap<u64, RankBuffer>,
-    finalized: &FinalizedSet,
+    finalized: &ConsumedSet,
     hash: &[u8; 32],
 ) -> seal_waiting::Found {
     if finalized.contains(hash) {
@@ -1086,6 +1092,12 @@ fn message_key(data: &[u8]) -> [u8; 32] {
 /// it ages out.
 const MAX_FINALIZED_HASHES: usize = 8192;
 
+/// Maximum number of skipped message hashes retained
+/// ([`MessageCollector::mark_skipped`]), in a FIFO of their own: a skipped
+/// bundle costs its sender nothing, so a flood of them evicts only other
+/// skipped hashes, never one a finalized frame took.
+const MAX_SKIPPED_HASHES: usize = 8192;
+
 /// Shard frames of one shard a finalized frame carried that the collector
 /// remembers ([`MessageCollector::mark_finalized`]): the newest this many. A
 /// header rides GLOBAL at most `STORAGE_ANCHOR_LOCKSTEP_WINDOW` frames after
@@ -1098,13 +1110,15 @@ const INCLUDED_FRAMES_KEPT: usize = 64;
 struct FinalizedSet {
     set: HashSet<[u8; 32]>,
     order: VecDeque<[u8; 32]>,
+    cap: usize,
 }
 
 impl FinalizedSet {
-    fn new() -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             set: HashSet::new(),
             order: VecDeque::new(),
+            cap,
         }
     }
 
@@ -1115,7 +1129,7 @@ impl FinalizedSet {
     fn insert(&mut self, h: [u8; 32]) {
         if self.set.insert(h) {
             self.order.push_back(h);
-            if self.order.len() > MAX_FINALIZED_HASHES {
+            if self.order.len() > self.cap {
                 if let Some(old) = self.order.pop_front() {
                     self.set.remove(&old);
                 }
@@ -1127,6 +1141,36 @@ impl FinalizedSet {
         if self.set.remove(h) {
             self.order.retain(|held| held != h);
         }
+    }
+}
+
+/// The messages the collector consumed: those a finalized frame took
+/// ([`MessageCollector::mark_finalized`]) and those it skipped
+/// ([`MessageCollector::mark_skipped`]), each in its own bounded FIFO. A
+/// message in either is never re-collected or re-accepted.
+struct ConsumedSet {
+    taken: FinalizedSet,
+    skipped: FinalizedSet,
+}
+
+impl ConsumedSet {
+    fn new() -> Self {
+        Self {
+            taken: FinalizedSet::new(MAX_FINALIZED_HASHES),
+            skipped: FinalizedSet::new(MAX_SKIPPED_HASHES),
+        }
+    }
+
+    fn contains(&self, h: &[u8; 32]) -> bool {
+        self.taken.contains(h) || self.skipped.contains(h)
+    }
+
+    fn insert(&mut self, h: [u8; 32]) {
+        self.taken.insert(h);
+    }
+
+    fn insert_skipped(&mut self, h: [u8; 32]) {
+        self.skipped.insert(h);
     }
 }
 
@@ -2172,6 +2216,27 @@ impl RankBuffer {
         Some(message)
     }
 
+    /// Mark the held messages with `keys` as refused only for now
+    /// ([`CollectedMessage::deferred`]).
+    fn mark_deferred(&mut self, keys: &HashSet<[u8; 32]>) {
+        for key in keys {
+            let Some(arrival) = self.seen.get(key) else {
+                continue;
+            };
+            if let Some(message) = self.messages.get_mut(arrival) {
+                message.deferred = true;
+            }
+        }
+    }
+
+    /// The held message with `key` is marked refused only for now.
+    fn deferred(&self, key: &[u8; 32]) -> bool {
+        self.seen
+            .get(key)
+            .and_then(|arrival| self.messages.get(arrival))
+            .is_some_and(|message| message.deferred)
+    }
+
     /// The single-shard proof with `key`'s shard frame.
     fn shard_frame(&self, key: &[u8; 32]) -> Option<&ShardFrame> {
         self.messages.get(self.seen.get(key)?)?.shard.as_ref()
@@ -2918,7 +2983,14 @@ pub struct MessageCollector {
     /// "consume on finalize" half of the lifecycle. Mirrors the effect
     /// of Go's per-frame `lockCollectorMessage`, which prevents an
     /// already-included message from being proposed again.
-    finalized: RwLock<FinalizedSet>,
+    /// Skipped messages ([`Self::mark_skipped`]) are held apart, so
+    /// skipped junk cannot evict a taken message.
+    finalized: RwLock<ConsumedSet>,
+    /// Keys of the marked messages ([`Self::mark_deferred`]) the last
+    /// [`Self::collect_for_rank`] aged out, so that a proposal carrying them
+    /// forward right after ([`Self::carry_forward`]) keeps their mark. Taken
+    /// after `buffers`.
+    aged_deferred: std::sync::Mutex<HashSet<[u8; 32]>>,
     /// The set of CURRENT valid shard addresses (a shard `FrameHeader`'s
     /// `address` — the L2‖prefix filter). Refreshed from the shards store. Used
     /// to preemptively reject shard frames whose address is not a real current
@@ -3849,7 +3921,8 @@ impl MessageCollector {
             prover_only_mode: std::sync::atomic::AtomicBool::new(false),
             no_proposer: std::sync::atomic::AtomicBool::new(false),
             shard_frame_dedup: RwLock::new(HashMap::new()),
-            finalized: RwLock::new(FinalizedSet::new()),
+            finalized: RwLock::new(ConsumedSet::new()),
+            aged_deferred: std::sync::Mutex::new(HashSet::new()),
             valid_shard_addresses: RwLock::new(HashSet::new()),
             admission_refresh: std::sync::Mutex::new(AdmissionRefresh::default()),
             newest_rank: std::sync::atomic::AtomicU64::new(0),
@@ -4887,13 +4960,21 @@ impl MessageCollector {
             let finalized = self.finalized.read().unwrap();
             let mut ranks: Vec<u64> = buffers.keys().copied().filter(|r| *r <= rank).collect();
             ranks.sort();
-            for r in &ranks {
-                if let Some(buf) = buffers.get(r) {
-                    for (_, m) in buf.iter() {
-                        if finalized.contains(&m.hash) || !seen.insert(m.hash) {
-                            continue;
+            // Messages a frame refused only for now ([`Self::mark_deferred`])
+            // come after all others, so none rides ahead of one that may take
+            // effect.
+            for later in [false, true] {
+                for r in &ranks {
+                    if let Some(buf) = buffers.get(r) {
+                        for (_, m) in buf.iter() {
+                            if m.deferred != later
+                                || finalized.contains(&m.hash)
+                                || !seen.insert(m.hash)
+                            {
+                                continue;
+                            }
+                            messages.push(m.data.clone());
                         }
-                        messages.push(m.data.clone());
                     }
                 }
             }
@@ -4906,7 +4987,15 @@ impl MessageCollector {
         // size ceiling).
         if rank > RETENTION_WINDOW {
             let cutoff = rank - RETENTION_WINDOW;
-            self.buffers.write().unwrap().retain(|&r, _| r >= cutoff);
+            let mut buffers = self.buffers.write().unwrap();
+            let mut aged = HashSet::new();
+            buffers.retain(|&r, buf| {
+                if r < cutoff {
+                    aged.extend(buf.iter().filter(|(_, m)| m.deferred).map(|(_, m)| m.hash));
+                }
+                r >= cutoff
+            });
+            *self.aged_deferred.lock().unwrap() = aged;
         }
 
         messages
@@ -5105,6 +5194,9 @@ impl MessageCollector {
                 tally(m, Some(gone(m).unwrap_or(held_carry::Left::AboveRank)));
             }
         }
+        // Messages a frame refused only for now ([`Self::mark_deferred`])
+        // wait behind the other messages for the budget.
+        others.sort_by_key(|c| c.2.deferred);
         // Storage epoch proofs go after the other messages, active provers'
         // first, each by its window's end, soonest first: a proof due sooner
         // rides ahead of those with frames to spare, and the collector holds
@@ -5427,7 +5519,7 @@ impl MessageCollector {
         &self,
         frame: u64,
         buffers: &HashMap<u64, RankBuffer>,
-        finalized: &FinalizedSet,
+        finalized: &ConsumedSet,
         consumed: &HashSet<[u8; 32]>,
         shards: &HashMap<&[u8], Vec<Candidate>>,
         applied_skipped: usize,
@@ -5996,8 +6088,63 @@ impl MessageCollector {
         self.remove(raw_msgs);
         let mut finalized = self.finalized.write().unwrap();
         for raw in raw_msgs {
-            finalized.insert(message_key(raw));
+            finalized.insert_skipped(message_key(raw));
         }
+    }
+
+    /// Collect `raw_msgs`, bundles a finalized frame carried that its
+    /// execution refused only at that frame's GLOBAL anchor, behind every
+    /// message not so refused ([`Self::collect_for_rank`]). They stay, as a
+    /// later anchor may take them, but anyone can make such a bundle: kept in
+    /// arrival order, each one rode every later frame ahead of the bundles
+    /// that arrived after it, until it aged out. The mark is held on the
+    /// message ([`CollectedMessage::deferred`]), carried forward with it and
+    /// gone with it, so no number of marked messages evicts one: a set of
+    /// 8192 marks, fewer than the retention window keeps, put the oldest kept
+    /// bundles ahead again once it overflowed.
+    pub fn mark_deferred(&self, raw_msgs: &[Vec<u8>]) {
+        if raw_msgs.is_empty() {
+            return;
+        }
+        let keys: HashSet<[u8; 32]> = raw_msgs.iter().map(|raw| message_key(raw)).collect();
+        let mut buffers = self.buffers.write().unwrap();
+        for buf in buffers.values_mut() {
+            buf.mark_deferred(&keys);
+        }
+    }
+
+    /// Those of `raw_msgs` [`Self::mark_deferred`] marked, for a private copy
+    /// of this collector to mark alike.
+    fn deferred_among(&self, raw_msgs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let buffers = self.buffers.read().unwrap();
+        raw_msgs
+            .iter()
+            .filter(|raw| {
+                let key = message_key(raw);
+                buffers.values().any(|buf| buf.deferred(&key))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// A private collector holding what a proposal at `rank` copies from this
+    /// one ([`Self::snapshot_for_execution`]), all at `rank` in collection
+    /// order, with the marks of [`Self::mark_deferred`]: copied in
+    /// collection order alone, a kept bundle of an older rank would be
+    /// collected ahead of the fresh ones again.
+    pub(crate) fn copy_for_proposal(
+        &self,
+        rank: u64,
+        max_bytes: usize,
+        max_items: usize,
+    ) -> quil_types::error::Result<Self> {
+        let copy = Self::new();
+        let copied = self.snapshot_for_execution(rank, max_bytes, max_items)?;
+        for bytes in copied.iter().cloned() {
+            copy.add_message(rank, bytes);
+        }
+        copy.mark_deferred(&self.deferred_among(&copied));
+        Ok(copy)
     }
 
     /// Consume the bundles of `dropped`, whose proofs failed to verify on
@@ -6233,16 +6380,26 @@ impl MessageCollector {
     /// as a full rank, leaves it consumed for the caller to try again.
     pub(crate) fn readmit(&self, data: Vec<u8>) -> SubmitOutcome {
         let hash = message_key(&data);
-        let consumed = {
+        let (taken, skipped) = {
             let mut finalized = self.finalized.write().unwrap();
-            let consumed = finalized.contains(&hash);
-            finalized.remove(&hash);
+            let consumed = (
+                finalized.taken.contains(&hash),
+                finalized.skipped.contains(&hash),
+            );
+            finalized.taken.remove(&hash);
+            finalized.skipped.remove(&hash);
             consumed
         };
         let rank = self.newest_rank.load(std::sync::atomic::Ordering::Acquire);
         let outcome = self.add_message_outcome(rank, data);
-        if consumed && matches!(outcome, SubmitOutcome::Filtered(_)) {
-            self.finalized.write().unwrap().insert(hash);
+        if matches!(outcome, SubmitOutcome::Filtered(_)) {
+            let mut finalized = self.finalized.write().unwrap();
+            if taken {
+                finalized.insert(hash);
+            }
+            if skipped {
+                finalized.insert_skipped(hash);
+            }
         }
         outcome
     }
@@ -6260,7 +6417,7 @@ impl MessageCollector {
         if raw_msgs.is_empty() {
             return;
         }
-        let carried: Vec<CollectedMessage> = {
+        let mut carried: Vec<CollectedMessage> = {
             let finalized = self.finalized.read().unwrap();
             let mut seen = HashSet::new();
             raw_msgs
@@ -6270,6 +6427,15 @@ impl MessageCollector {
                 .collect()
         };
         let mut buffers = self.buffers.write().unwrap();
+        // A carried message keeps its mark ([`Self::mark_deferred`]), also
+        // one the last collection aged out.
+        {
+            let aged = self.aged_deferred.lock().unwrap();
+            for m in &mut carried {
+                m.deferred =
+                    aged.contains(&m.hash) || buffers.values().any(|buf| buf.deferred(&m.hash));
+            }
+        }
         let arrived = buffers.remove(&rank).unwrap_or_else(RankBuffer::new);
         let (mut rest_count, mut rest_bytes) = (arrived.len(), arrived.bytes);
         let mut target = RankBuffer::new();
@@ -6897,6 +7063,164 @@ mod tests {
             !mc.add_message(1, taken),
             "FINALIZED BUNDLE READMITTED: skipped junk evicted the hash of a bundle a \
              finalized frame took"
+        );
+    }
+
+    /// Anyone can make a bundle a frame refuses only for now, and each one
+    /// stays for the retention window. However many are kept, none may ride
+    /// ahead of a later arrival again: a bounded set of marks forgot the
+    /// oldest once it overflowed. Fails with "DEFERRED MARK EVICTED" while
+    /// the marks sit in such a set.
+    #[test]
+    fn a_kept_bundle_stays_behind_however_many_are_kept() {
+        let mc = MessageCollector::new();
+        let first = b"first kept bundle".to_vec();
+        assert!(
+            mc.add_message(1, first.clone()),
+            "DEFERRED CAP SETUP: the first kept bundle is admitted"
+        );
+        mc.mark_deferred(std::slice::from_ref(&first));
+        let others: Vec<Vec<u8>> = (0..=MAX_SKIPPED_HASHES as u64)
+            .map(|n| n.to_le_bytes().to_vec())
+            .collect();
+        for other in &others {
+            assert!(
+                mc.add_message(1, other.clone()),
+                "DEFERRED CAP SETUP: every other kept bundle is admitted"
+            );
+        }
+        mc.mark_deferred(&others);
+        let fresh = b"fresh bundle".to_vec();
+        assert!(
+            mc.add_message(2, fresh.clone()),
+            "DEFERRED CAP SETUP: the fresh bundle is admitted"
+        );
+        let collected = mc.collect_for_rank(2);
+        assert_eq!(
+            collected.len(),
+            others.len() + 2,
+            "DEFERRED CAP SETUP: every bundle is collected"
+        );
+        let at = |data: &Vec<u8>| collected.iter().position(|m| m == data);
+        assert!(
+            at(&fresh) < at(&first),
+            "DEFERRED MARK EVICTED: {} later kept bundles put the first one \
+             ahead of a fresh arrival",
+            others.len()
+        );
+    }
+
+    /// A kept bundle carried forward ([`MessageCollector::carry_forward`])
+    /// lands at the newest rank, ahead of what arrived there. It keeps its
+    /// mark, so it is collected behind the fresh arrival and waits behind it
+    /// for a proposal's budget. Fails with "DEFERRED MARK LOST ON CARRY"
+    /// when a carried message drops its mark and with "DEFERRED SNAPSHOT
+    /// AHEAD" when the snapshot does not put marked messages last.
+    #[test]
+    fn a_carried_kept_bundle_stays_behind_a_fresh_one() {
+        let mc = MessageCollector::new();
+        let kept = b"kept bundle".to_vec();
+        let fresh = b"fresh bundle".to_vec();
+        assert!(
+            mc.add_message(1, kept.clone()),
+            "DEFERRED SETUP: kept admitted"
+        );
+        mc.mark_deferred(std::slice::from_ref(&kept));
+        assert!(
+            mc.add_message(2, fresh.clone()),
+            "DEFERRED SETUP: fresh admitted"
+        );
+        mc.carry_forward(2, std::slice::from_ref(&kept));
+        assert_eq!(
+            mc.pending_count(2),
+            2,
+            "DEFERRED SETUP: the kept bundle is carried to rank 2"
+        );
+        assert_eq!(
+            mc.collect_for_rank(2),
+            vec![fresh.clone(), kept.clone()],
+            "DEFERRED MARK LOST ON CARRY: the carried kept bundle is collected \
+             ahead of a fresh arrival"
+        );
+        assert_eq!(
+            mc.snapshot_for_execution(2, MAX_BYTES_PER_RANK, 1).unwrap(),
+            vec![fresh],
+            "DEFERRED SNAPSHOT AHEAD: a one-message budget took the kept bundle"
+        );
+    }
+
+    /// A proposal on a private parent copies the collector
+    /// ([`MessageCollector::copy_for_proposal`]), every message at one rank
+    /// in collection order. The copy keeps the marks, so a kept bundle of an
+    /// older rank is not collected ahead of a fresh one there. Fails with
+    /// "DEFERRED COPY AHEAD" when the copy drops the marks.
+    #[test]
+    fn a_proposal_copy_keeps_a_kept_bundle_behind() {
+        let mc = MessageCollector::new();
+        let kept = b"kept bundle".to_vec();
+        let fresh = b"fresh bundle".to_vec();
+        assert!(
+            mc.add_message(1, kept.clone()),
+            "DEFERRED SETUP: kept admitted"
+        );
+        mc.mark_deferred(std::slice::from_ref(&kept));
+        assert!(
+            mc.add_message(2, fresh.clone()),
+            "DEFERRED SETUP: fresh admitted"
+        );
+        let copy = mc.copy_for_proposal(2, MAX_BYTES_PER_RANK, 2).unwrap();
+        assert_eq!(
+            copy.pending_count(2),
+            2,
+            "DEFERRED SETUP: both bundles are copied to rank 2"
+        );
+        assert_eq!(
+            copy.collect_for_rank(2),
+            vec![fresh, kept],
+            "DEFERRED COPY AHEAD: the copy collects the kept bundle ahead of a \
+             fresh arrival"
+        );
+    }
+
+    /// The engine carries what it holds back right after its own collection,
+    /// which may have aged that out. A kept bundle so carried keeps its mark.
+    /// Fails with "DEFERRED MARK LOST WHEN AGED OUT" otherwise.
+    #[test]
+    fn a_kept_bundle_carried_after_aging_out_stays_behind() {
+        let mc = MessageCollector::new();
+        let kept = b"kept bundle".to_vec();
+        let fresh = b"fresh bundle".to_vec();
+        let rank = RETENTION_WINDOW + 2;
+        assert!(
+            mc.add_message(1, kept.clone()),
+            "DEFERRED SETUP: kept admitted"
+        );
+        mc.mark_deferred(std::slice::from_ref(&kept));
+        assert!(
+            mc.add_message(rank, fresh.clone()),
+            "DEFERRED SETUP: fresh admitted"
+        );
+        assert_eq!(
+            mc.collect_for_rank(rank),
+            vec![fresh.clone(), kept.clone()],
+            "DEFERRED SETUP: the kept bundle is collected behind before it ages out"
+        );
+        assert_eq!(
+            mc.pending_count(1),
+            0,
+            "DEFERRED SETUP: the collection aged the kept bundle out"
+        );
+        mc.carry_forward(rank, std::slice::from_ref(&kept));
+        assert_eq!(
+            mc.pending_count(rank),
+            2,
+            "DEFERRED SETUP: the kept bundle is carried to the newest rank"
+        );
+        assert_eq!(
+            mc.collect_for_rank(rank),
+            vec![fresh, kept],
+            "DEFERRED MARK LOST WHEN AGED OUT: the kept bundle, carried after \
+             its rank aged out, is collected ahead of a fresh arrival"
         );
     }
 

@@ -1045,8 +1045,8 @@ const BATCH_SHIELDS: Option<(usize, u64)> = None;
 /// mainnet legacy coin came from the migration, which wrote its owner in
 /// migrated form, and admission matches that form only from
 /// `MAINNET_MIGRATED_OWNER_FRAME` (`shield::check_sources`): before it,
-/// every such shield fails with "source owner mismatch". Batches also need
-/// the batch shield frame.
+/// every such shield fails with "source owner in its migrated form before
+/// the migrated owner frame". Batches also need the batch shield frame.
 pub(crate) fn shield_rule(network: u8) -> Option<ShieldRule> {
     let (_, batch_frame) = BATCH_SHIELDS?;
     let migrated = quil_execution::token_intrinsic::legacy_migration::MAINNET_MIGRATED_OWNER_FRAME;
@@ -1108,8 +1108,9 @@ pub(crate) async fn ensure_shields_active(tc: &TokenCtx, batch: bool) -> anyhow:
     };
     anyhow::bail!(
         "shields of legacy coins are admitted from GLOBAL frame {}, and the node's GLOBAL head \
-         is {} ({} frames before it): admission would refuse them (\"source owner mismatch\"); \
-         run this again once the head reaches that frame (`qclient token legacy` shows it)",
+         is {} ({} frames before it): admission would refuse them \
+         (\"source owner in its migrated form\"); run this again once the head reaches that \
+         frame (`qclient token legacy` shows it)",
         grouped(from),
         grouped(head),
         grouped(from - head)

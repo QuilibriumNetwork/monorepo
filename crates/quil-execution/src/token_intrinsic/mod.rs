@@ -125,6 +125,68 @@ pub fn is_proof_verification_pending(error: &quil_types::error::QuilError) -> bo
     matches!(error, quil_types::error::QuilError::ExecutionUnavailable(message) if message == PROOF_VERIFICATION_PENDING)
 }
 
+/// The error of a refund executed before its escrow's refund deadline at the
+/// executing frame's GLOBAL anchor, the deadline at most
+/// [`constants::REFUSED_FOR_NOW_HORIZON`] frames past it.
+pub const REFUND_BEFORE_DEADLINE: &str = "pending claim: refund before global deadline";
+
+/// The error of a mint claim, mint or delivery citing a GLOBAL frame past the
+/// executing frame's anchor, at most [`constants::REFUSED_FOR_NOW_HORIZON`]
+/// frames past it. The message goes on with the cited frame and the anchor.
+pub const FUTURE_REWARD_FRAME: &str = "mint: future global reward frame";
+
+/// The error of a mint whose reward root cites a GLOBAL frame past the
+/// executing frame's anchor, at most [`constants::REFUSED_FOR_NOW_HORIZON`]
+/// frames past it.
+pub const MINT_FUTURE_ROOT: &str = "mint: reward root of a future global frame";
+
+/// The error of a batch shield executed before the batch shield frame.
+pub const BATCH_SHIELDS_INACTIVE: &str = "shield: batch shields are not active yet";
+
+/// The error of a shield whose source coin holds the signing key's owner in
+/// its migrated form, executed before the migrated owner frame.
+pub const SOURCE_OWNER_BEFORE_MIGRATION: &str =
+    "shield: source owner in its migrated form before the migrated owner frame";
+
+/// The error of an operation that needs the executing frame's GLOBAL anchor
+/// in a frame naming none. The message goes on with the operation.
+pub const NO_GLOBAL_ANCHOR: &str = "requires the frame's global anchor";
+
+/// [`NO_GLOBAL_ANCHOR`] for `operation`.
+pub(crate) fn no_global_anchor(operation: &str) -> quil_types::error::QuilError {
+    quil_types::error::QuilError::InvalidArgument(format!("{NO_GLOBAL_ANCHOR} ({operation})"))
+}
+
+/// The refusals of an operation that a frame with a later GLOBAL anchor, or
+/// one naming an anchor, may take: an application shard keeps such a bundle
+/// collectable, behind every bundle not so refused, instead of consuming it.
+/// A sender can name a frame just past the anchor, so a kept bundle must not
+/// ride ahead of others. Each depends on the frame's anchor, which the
+/// frame's leader picks; one that depends on a frame the operation names
+/// counts only within [`constants::REFUSED_FOR_NOW_HORIZON`] of the anchor,
+/// so a bundle naming a far frame is consumed at once. A refusal that a
+/// later anchor keeps, or one that starts only from an activation frame
+/// (owner canonicality), is not one of them.
+const REFUSED_FOR_NOW: [&str; 6] = [
+    REFUND_BEFORE_DEADLINE,
+    FUTURE_REWARD_FRAME,
+    MINT_FUTURE_ROOT,
+    BATCH_SHIELDS_INACTIVE,
+    SOURCE_OWNER_BEFORE_MIGRATION,
+    NO_GLOBAL_ANCHOR,
+];
+
+/// Whether `error` refuses an operation only at the executing frame's GLOBAL
+/// anchor (one of the refusals listed above).
+pub fn is_refused_only_at_this_anchor(error: &quil_types::error::QuilError) -> bool {
+    let quil_types::error::QuilError::InvalidArgument(message) = error else {
+        return false;
+    };
+    REFUSED_FOR_NOW
+        .iter()
+        .any(|refusal| message.starts_with(refusal))
+}
+
 /// SHA3-256 of an operation's bytes: the id the global commit decides it by.
 pub fn global_commit_tx_id(operation: &[u8]) -> [u8; 32] {
     use sha3::Digest;

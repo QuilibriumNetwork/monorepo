@@ -16,6 +16,14 @@ pub const GLOBAL_ANCHOR_SAFETY_MARGIN: u64 = 4;
 /// far behind the latest global frame, leaving slack for proposer lag.
 pub const MINT_CLAIM_CITATION_LAG: u64 = 2 * GLOBAL_ANCHOR_SAFETY_MARGIN;
 
+/// How far past the executing frame's GLOBAL anchor a frame an operation
+/// names (a cited reward frame, a refund deadline) may lie for its refusal to
+/// count as only for now (`is_refused_only_at_this_anchor`). An honest
+/// operation names a frame near its wallet node's head, which a lagging
+/// leader's anchor trails by a few frames; a bundle kept for a farther frame
+/// would age out of the collector before it, re-carried free meanwhile.
+pub const REFUSED_FOR_NOW_HORIZON: u64 = 2 * MINT_CLAIM_CITATION_LAG;
+
 pub const TYPE_LATTICE_TRANSACTION: u32 = 0x0512;
 pub const TYPE_LATTICE_MINT: u32 = 0x0513;
 pub const TYPE_LATTICE_PENDING: u32 = 0x0514;

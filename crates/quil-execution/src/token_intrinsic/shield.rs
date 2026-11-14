@@ -36,6 +36,7 @@ fn check_source(state: &HypergraphState, s: &ShieldStatement) -> Result<()> {
         &s.transparent_address,
         s.amount,
         &owner_addresses(&s.owner_public_key, false)?,
+        None,
     )
 }
 
@@ -56,16 +57,29 @@ pub(crate) fn check_sources(
     shield: &AnyShield,
 ) -> Result<()> {
     if shield.is_batch() && !active {
-        return Err(invalid("batch shields are not active yet"));
+        return Err(QuilError::InvalidArgument(
+            super::BATCH_SHIELDS_INACTIVE.into(),
+        ));
     }
     // One key signs every source, so its owner forms are hashed once per
     // shield, not once per source.
     let owners = owner_addresses(shield.owner_public_key(), migrated_owners)?;
+    // Before the migrated owner frame, a coin holding them in their migrated
+    // form is refused only for now: from it, that coin matches.
+    let migrated =
+        (!migrated_owners).then(|| owners.map(|owner| legacy_migration::migrated_owner(&owner)));
     for source in shield.sources() {
         if active && !shard.covers(&source.address) {
             return Err(invalid("source outside this shard"));
         }
-        check_coin(state, application, &source.address, source.amount, &owners)?;
+        check_coin(
+            state,
+            application,
+            &source.address,
+            source.amount,
+            &owners,
+            migrated.as_ref(),
+        )?;
     }
     Ok(())
 }
@@ -92,21 +106,33 @@ fn check_coin(
     address: &[u8; 32],
     expected_amount: u128,
     owners: &[[u8; 32]; 2],
+    migrated: Option<&[[u8; 32]; 2]>,
 ) -> Result<()> {
     let disc = vertex_adds_discriminator()?;
     let blob = state
         .get(application, address, &disc)?
         .ok_or_else(|| invalid("source coin not found"))?;
-    check_coin_blob(&blob, application, address, expected_amount, owners)
+    check_coin_blob(
+        &blob,
+        application,
+        address,
+        expected_amount,
+        owners,
+        migrated,
+    )
 }
 
-/// [`check_coin`] of the coin's stored `blob`.
+/// [`check_coin`] of the coin's stored `blob`. A coin whose owner is not in
+/// `owners` but in `migrated` (the same owners in their migrated form, before
+/// the migrated owner frame) is refused with
+/// [`super::SOURCE_OWNER_BEFORE_MIGRATION`].
 fn check_coin_blob(
     blob: &[u8],
     application: &[u8; 32],
     address: &[u8; 32],
     expected_amount: u128,
     owners: &[[u8; 32]; 2],
+    migrated: Option<&[[u8; 32]; 2]>,
 ) -> Result<()> {
     let tree = quil_tries::VectorCommitmentTree {
         root: quil_tries::deserialize_go_tree(blob).map_err(|_| invalid("invalid source coin"))?,
@@ -134,6 +160,11 @@ fn check_coin_blob(
         return Err(invalid("source amount mismatch"));
     }
     if !owners.contains(&owner) {
+        if migrated.is_some_and(|migrated| migrated.contains(&owner)) {
+            return Err(QuilError::InvalidArgument(
+                super::SOURCE_OWNER_BEFORE_MIGRATION.into(),
+            ));
+        }
         return Err(invalid("source owner mismatch"));
     }
     Ok(())
@@ -180,7 +211,15 @@ pub(crate) fn source_standing(
             continue;
         };
         let owned = forms.iter().any(|owners| {
-            check_coin_blob(&blob, application, &source.address, source.amount, owners).is_ok()
+            check_coin_blob(
+                &blob,
+                application,
+                &source.address,
+                source.amount,
+                owners,
+                None,
+            )
+            .is_ok()
         });
         if !owned {
             return Some(SourceStanding::Unowned);
@@ -813,6 +852,11 @@ mod tests {
         let error = check_sources(&state, ShardPath::WHOLE, false, false, &application, &batch)
             .unwrap_err();
         assert!(error.to_string().contains("not active"), "{error}");
+        // A later anchor, past the batch shield frame, takes it.
+        assert!(
+            super::super::is_refused_only_at_this_anchor(&error),
+            "INACTIVE BATCH CONSUMED: {error}"
+        );
 
         // From activation every source must be in the executing shard.
         let first_bit = sources[0].address[0] & 0x80 != 0;
@@ -978,12 +1022,22 @@ mod tests {
         let mismatch = |result: Result<()>| {
             let error = result.unwrap_err();
             assert!(error.to_string().contains("owner mismatch"), "{error}");
+            assert!(
+                !super::super::is_refused_only_at_this_anchor(&error),
+                "FOREIGN OWNER KEPT: {error}"
+            );
         };
 
         let by_key_coin = place(legacy_migration::migrated_owner(&by_key), 10, 1);
         let by_peer_coin = place(legacy_migration::migrated_owner(&by_peer), 20, 2);
         for (address, amount) in [(by_key_coin, 10), (by_peer_coin, 20)] {
-            mismatch(check(address, amount, false));
+            // Refused only before the migrated owner frame: a later anchor
+            // takes it.
+            let early = check(address, amount, false).unwrap_err();
+            assert!(
+                super::super::is_refused_only_at_this_anchor(&early),
+                "MIGRATED OWNER CONSUMED: {early}"
+            );
             assert!(check(address, amount, true).is_ok());
         }
         let unshifted = place(by_key, 30, 3);
@@ -994,6 +1048,7 @@ mod tests {
         mismatch(check(unshifted, 30, true));
         let stranger = place(legacy_migration::migrated_owner(&[9; 32]), 40, 4);
         mismatch(check(stranger, 40, true));
+        mismatch(check(stranger, 40, false));
     }
 
     /// A real batch: three legacy coins of one key (both owner forms) proven
