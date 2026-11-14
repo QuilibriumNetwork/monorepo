@@ -815,8 +815,14 @@ pub(crate) fn clock_reward_root(
     use quil_types::error::QuilError;
     let unavailable = |message: String| QuilError::ExecutionUnavailable(format!("mint: {message}"));
     if cited_frame > finalized_global_frame {
+        let refusal =
+            if cited_frame - finalized_global_frame <= super::constants::REFUSED_FOR_NOW_HORIZON {
+                super::FUTURE_REWARD_FRAME
+            } else {
+                "mint: far future global reward frame"
+            };
         return Err(QuilError::InvalidArgument(format!(
-            "mint: future global reward frame (cited {cited_frame}, anchor {finalized_global_frame})"
+            "{refusal} (cited {cited_frame}, anchor {finalized_global_frame})"
         )));
     }
     if global_citation_window_active(finalized_global_frame)
@@ -934,6 +940,50 @@ mod first_citable_frame_tests {
     use quil_types::error::QuilError;
     use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
     use std::time::{Duration, Instant};
+
+    /// A citation of a GLOBAL frame past the executing frame's anchor, within
+    /// the horizon, is refused only at this anchor: a frame with a later one
+    /// takes it. A farther one is refused for good, so a sender naming a far
+    /// frame gets no free re-carry. A frame naming no anchor refuses a mint
+    /// claim only for now too. Each fails with its capitalised reason when
+    /// misclassified.
+    #[test]
+    fn a_near_future_citation_and_a_missing_anchor_are_refused_only_for_now() {
+        use super::super::{constants::REFUSED_FOR_NOW_HORIZON, is_refused_only_at_this_anchor};
+        let clock = crate::testing::NoopClockStore;
+        for cited in [101, 100 + REFUSED_FOR_NOW_HORIZON] {
+            let future = clock_reward_root(&clock, cited, 100).unwrap_err();
+            assert!(
+                is_refused_only_at_this_anchor(&future),
+                "FUTURE CITATION CONSUMED at {cited}: {future}"
+            );
+        }
+        let far = clock_reward_root(&clock, 100 + REFUSED_FOR_NOW_HORIZON + 1, 100).unwrap_err();
+        assert!(
+            matches!(far, QuilError::InvalidArgument(_)) && !is_refused_only_at_this_anchor(&far),
+            "FAR CITATION KEPT: {far}"
+        );
+        let unanchored = super::super::mint_claim::verify_from_clock(
+            &clock,
+            quil_types::execution::FrameExecutionContext {
+                frame_number: 2,
+                finalized_global_frame: None,
+                venue: None,
+                shard: quil_types::execution::ShardPath::WHOLE,
+                pomw_basis: None,
+            },
+            &network(0),
+            &crate::domains::QUIL_TOKEN,
+            &[],
+            2,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            is_refused_only_at_this_anchor(&unanchored),
+            "UNANCHORED CLAIM CONSUMED: {unanchored}"
+        );
+    }
 
     fn network(selector: u8) -> [u8; 32] {
         super::super::state::network_identifier(selector)

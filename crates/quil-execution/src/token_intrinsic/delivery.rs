@@ -251,7 +251,7 @@ pub fn verify_and_apply(
     }
     let anchor = context
         .finalized_global_frame
-        .ok_or_else(|| invalid("delivery requires the frame's global anchor"))?;
+        .ok_or_else(|| super::no_global_anchor("coin delivery"))?;
     let root = super::mint_authorization::cited_reward_root(
         clock,
         network,
