@@ -96,6 +96,55 @@ fn junk_output(network: &[u8; 32]) -> Output {
     }
 }
 
+/// A refund of an escrow whose refund branch opens at
+/// `refund_after_global_frame`, signed by its refund key as an honest
+/// refunder signs it.
+fn refund_bundle(refund_after_global_frame: u64) -> MessageBundle {
+    use quil_lattice_ct::confidential::pending_claim::{
+        ClaimBranch, EscrowPolicy, PendingClaim, PendingClaimStatement,
+    };
+    use quil_types::crypto::Signer;
+    let network = quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(0).network;
+    let application = quil_execution::domains::QUIL_TOKEN;
+    let domain = parameter_context(&network, &application);
+    let key = CommitmentKey::derive(&domain);
+    let opening = AmountOpening::from_seed(&domain, &[5; 32]);
+    let (recipient, refunder) = (
+        quil_crypto::FalconSigner::generate(),
+        quil_crypto::FalconSigner::generate(),
+    );
+    let statement = PendingClaimStatement {
+        network,
+        application,
+        escrow_address: [6; 32],
+        source: key.commit(17, &opening),
+        policy: EscrowPolicy {
+            recipient: recipient.public_key().try_into().unwrap(),
+            refund: refunder.public_key().try_into().unwrap(),
+            refund_after_global_frame,
+        },
+        branch: ClaimBranch::Refund,
+        // Above any dynamic cost: the fee check passes.
+        fee: u128::MAX,
+        outputs: vec![junk_output(&network)],
+    };
+    let signature = refunder
+        .sign_with_domain(&statement.context_bytes().unwrap(), &domain)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut proof = b"QPF6\0\0\0\0".to_vec();
+    proof.resize(40, 12);
+    let operation = PendingClaim {
+        statement,
+        signature,
+        proof,
+    }
+    .encode()
+    .unwrap();
+    token_bundle(operation)
+}
+
 /// A bundle of one confidential token operation.
 fn token_bundle(operation: Vec<u8>) -> MessageBundle {
     MessageBundle {
@@ -523,4 +572,209 @@ fn a_cited_frame_wait_logs_its_start_bounded_repeats_and_end() {
     // A wait no check found for a repeat interval is forgotten: the next
     // check starts a new one.
     assert_eq!(waits.missing(&filter, 6, at(1_210)), CitedWaitNote::Start);
+}
+
+/// A frame's bundle that fails execution deterministically leaves the
+/// collector, as one that took effect does: every later frame would refuse
+/// it alike, and a leader carrying it again spends frame space and execution
+/// on it ahead of bundles that can take effect. A bundle held back only by a
+/// per-frame cap (here the spend relay's) stays for a later frame. Fails with
+/// "FAILED BUNDLE RECARRIED" while the refused bundle stays collectable.
+#[tokio::test]
+async fn a_refused_bundle_leaves_the_collector_and_a_capped_one_stays() {
+    let node = worker(holding(&[CITED, ANCHOR]), None);
+    let refused = mint_claim_bundle(CITED);
+    // One spend entry per mint claim: one more than a frame relays.
+    let capped = MessageBundle {
+        requests: (0..=quil_execution::token_intrinsic::spend_relay::MAX_ENTRIES_PER_FRAME)
+            .flat_map(|_| refused.requests.clone())
+            .collect(),
+        ..Default::default()
+    };
+    let canonical = |bundle: &MessageBundle| {
+        crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).unwrap()
+    };
+    let (refused_bytes, capped_bytes) = (canonical(&refused), canonical(&capped));
+    let collector = &node.engine.message_collector;
+    for bytes in [&refused_bytes, &capped_bytes] {
+        assert!(
+            collector.add_message(0, bytes.clone()),
+            "FAILED BUNDLE SETUP: the collector must admit both bundles"
+        );
+    }
+    assert_eq!(
+        collector.collect_for_rank(0).len(),
+        2,
+        "FAILED BUNDLE SETUP: both bundles must be collectable before the frame"
+    );
+    let finished = materialize(&node, vec![refused, capped]).await;
+    assert!(
+        matches!(finished, Ok((0, 2))),
+        "FAILED BUNDLE SETUP: the frame must skip both bundles: {finished:?}"
+    );
+    assert!(
+        bundle_executed(&refused_bytes) && !bundle_executed(&capped_bytes),
+        "FAILED BUNDLE SETUP: only the refused bundle may reach execution; the \
+         capped one must be held back by the spend relay cap"
+    );
+    let carried = collector.collect_for_rank(0);
+    assert!(
+        carried.contains(&capped_bytes),
+        "CAPPED BUNDLE DROPPED: a bundle held back only by the per-frame spend \
+         relay cap must stay for a later frame"
+    );
+    assert!(
+        !carried.contains(&refused_bytes),
+        "FAILED BUNDLE RECARRIED: a bundle every replica refused deterministically \
+         is still collected for the next frame"
+    );
+    assert_eq!(carried, vec![capped_bytes]);
+}
+
+/// A refund executed before its escrow's refund deadline at the frame's
+/// anchor is refused only for now: a frame anchored past the deadline takes
+/// it. It stays collectable, as a capped bundle does; consumed, its sender's
+/// resubmission of the same bytes would be refused as a duplicate. Fails with
+/// "EARLY REFUND CONSUMED" while such a refund leaves the collector.
+///
+/// No check ahead of execution judges the deadline, so the frame first
+/// waits on the refund's background proof verification (unmeasured here, it
+/// is not known to fit the budget); the test waits for that verification to
+/// end (cached, released after failing in the absent worker, or ended
+/// without a verdict) and asks again until the frame materializes.
+#[tokio::test]
+async fn a_refund_refused_before_its_deadline_stays_collectable() {
+    // Rounds the frame may wait: the first, then each restart of a
+    // verification that ended without a verdict, and the failures before
+    // the queue releases it; one more for a busy worker.
+    const ROUNDS: usize =
+        MAX_DEFERRAL_RESTARTS as usize + crate::admission_verify::MAX_FAILURES as usize + 2;
+    // Generous cap on one verification: each attempt ends within the
+    // worker's timeout.
+    const VERIFY_CAP: std::time::Duration = std::time::Duration::from_secs(120);
+    let logs = crate::storage_snapshot::tests::capture_logs();
+    let node = worker(holding(&[ANCHOR]), None);
+    let early = refund_bundle(ANCHOR + 1);
+    let bytes = crate::consensus_wire::app_bundle_to_canonical_bytes(&early).unwrap();
+    let collector = &node.engine.message_collector;
+    assert!(
+        collector.add_message(0, bytes.clone()),
+        "EARLY REFUND SETUP: the collector must admit the refund"
+    );
+    let queue = crate::admission_verify::global();
+    let digest = crate::admission_verify::digest(&bytes);
+    let mut finished = materialize(&node, vec![early.clone()]).await;
+    for _ in 0..ROUNDS {
+        if !matches!(&finished, Err(error) if setup_error(error)) {
+            break;
+        }
+        let cap = std::time::Instant::now() + VERIFY_CAP;
+        while queue.pending(&digest) {
+            assert!(
+                std::time::Instant::now() < cap,
+                "EARLY REFUND SETUP: the refund's background verification did not end \
+                 within {VERIFY_CAP:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        finished = materialize(&node, vec![early.clone()]).await;
+    }
+    assert!(
+        matches!(finished, Ok((0, 1))),
+        "EARLY REFUND SETUP: the frame must skip the refund: {finished:?}"
+    );
+    let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(
+        logged.lines().any(|line| {
+            line.contains("failed deterministic validation")
+                && line.contains("refund before global deadline")
+        }),
+        "EARLY REFUND SETUP: execution must refuse the refund for its deadline alone: \
+         {logged}"
+    );
+    assert!(
+        collector.collect_for_rank(0).contains(&bytes),
+        "EARLY REFUND CONSUMED: a refund refused only before its deadline left the \
+         collector; a later frame would take it"
+    );
+}
+
+/// A mint claim citing a GLOBAL frame past the frame's anchor is refused
+/// only for now: an honest claim cites its wallet node's head, which a
+/// lagging leader's anchor may trail, and a frame anchored at or past the
+/// cited frame takes it. It stays collectable; consumed, its sender's
+/// resubmission of the same bytes would be refused as a duplicate. Fails
+/// with "FUTURE CITATION CONSUMED" while such a claim leaves the collector.
+#[tokio::test]
+async fn a_mint_claim_citing_a_later_global_frame_stays_collectable() {
+    let logs = crate::storage_snapshot::tests::capture_logs();
+    let node = worker(holding(&[ANCHOR]), None);
+    let claim = mint_claim_bundle(ANCHOR + 1);
+    let bytes = crate::consensus_wire::app_bundle_to_canonical_bytes(&claim).unwrap();
+    let collector = &node.engine.message_collector;
+    assert!(
+        collector.add_message(0, bytes.clone()),
+        "FUTURE CITATION SETUP: the collector must admit the claim"
+    );
+    let finished = materialize(&node, vec![claim]).await;
+    assert!(
+        matches!(finished, Ok((0, 1))),
+        "FUTURE CITATION SETUP: the frame must skip the claim: {finished:?}"
+    );
+    let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(
+        logged.lines().any(|line| {
+            line.contains("failed deterministic validation")
+                && line.contains("future global reward frame")
+        }),
+        "FUTURE CITATION SETUP: execution must refuse the claim for its citation alone: \
+         {logged}"
+    );
+    assert!(
+        collector.collect_for_rank(0).contains(&bytes),
+        "FUTURE CITATION CONSUMED: a claim refused only for citing a frame past the \
+         anchor left the collector; a later frame would take it"
+    );
+}
+
+/// A bundle refused only for now rides behind every bundle not yet
+/// refused, whatever their ranks. Anyone can make such a bundle (a mint
+/// claim citing a frame just past the anchor, a refund naming its own
+/// deadline): kept in rank order, each one rode every later frame, fee-free,
+/// ahead of honest bundles that arrived after it, until it aged out of
+/// retention. Fails with "KEPT BUNDLE AHEAD" while it does.
+#[tokio::test]
+async fn a_bundle_refused_only_for_now_rides_behind_later_arrivals() {
+    let node = worker(holding(&[ANCHOR]), None);
+    let kept = mint_claim_bundle(ANCHOR + 1);
+    let fresh = mint_claim_bundle(ANCHOR + 2);
+    let canonical = |bundle: &MessageBundle| {
+        crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).unwrap()
+    };
+    let (kept_bytes, fresh_bytes) = (canonical(&kept), canonical(&fresh));
+    let collector = &node.engine.message_collector;
+    assert!(
+        collector.add_message(0, kept_bytes.clone()),
+        "KEPT BUNDLE SETUP: the collector must admit the claim"
+    );
+    let finished = materialize(&node, vec![kept]).await;
+    assert!(
+        matches!(finished, Ok((0, 1))),
+        "KEPT BUNDLE SETUP: the frame must skip the claim: {finished:?}"
+    );
+    assert!(
+        collector.add_message(1, fresh_bytes.clone()),
+        "KEPT BUNDLE SETUP: the collector must admit a later arrival"
+    );
+    let carried = collector.collect_for_rank(1);
+    assert!(
+        carried.contains(&kept_bytes),
+        "KEPT BUNDLE SETUP: a claim refused only for now must stay collectable"
+    );
+    assert_eq!(
+        carried,
+        vec![fresh_bytes, kept_bytes],
+        "KEPT BUNDLE AHEAD: a bundle a frame refused only for now is collected ahead of a \
+         bundle no frame refused yet"
+    );
 }
