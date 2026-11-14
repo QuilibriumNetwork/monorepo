@@ -6872,6 +6872,34 @@ mod tests {
         assert!(!mc.add_message(1, data), "consumed again");
     }
 
+    /// Skipped bundles cost their sender nothing: a frame's worth of them
+    /// must not evict the hash of a bundle a finalized frame took, or a
+    /// replay of that bundle is admitted, verified and carried again. Fails
+    /// with "FINALIZED BUNDLE READMITTED" while both share one FIFO.
+    #[test]
+    fn skipped_junk_does_not_evict_a_taken_bundle() {
+        let mc = MessageCollector::new();
+        let taken = b"taken bundle".to_vec();
+        assert!(
+            mc.add_message(1, taken.clone()),
+            "SKIPPED JUNK SETUP: the bundle is admitted"
+        );
+        mc.mark_finalized(std::slice::from_ref(&taken));
+        let junk: Vec<Vec<u8>> = (0..=MAX_FINALIZED_HASHES as u64)
+            .map(|n| n.to_le_bytes().to_vec())
+            .collect();
+        mc.mark_skipped(&junk);
+        assert!(
+            !mc.add_message(1, junk[junk.len() - 1].clone()),
+            "SKIPPED JUNK SETUP: the newest skipped bundle stays consumed"
+        );
+        assert!(
+            !mc.add_message(1, taken),
+            "FINALIZED BUNDLE READMITTED: skipped junk evicted the hash of a bundle a \
+             finalized frame took"
+        );
+    }
+
     /// Readmission meets the rank's cap like any arrival: refused, the message
     /// stays consumed, and it goes in once there is room.
     #[test]
