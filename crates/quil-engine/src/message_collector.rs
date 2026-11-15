@@ -7973,6 +7973,47 @@ mod tests {
         );
     }
 
+    /// One connected peer fills no more than its share of a shard mempool's
+    /// rank, by count or by bytes: another peer's bundle and this node's own
+    /// still go in, and a copy the peer already has held stays a duplicate.
+    #[test]
+    fn one_peer_cannot_fill_a_shard_mempools_rank() {
+        let mc = MessageCollector::new();
+        let by = |rank: u64, data: Vec<u8>, peer: &[u8]| {
+            mc.add_message_outcome_by(rank, data, Provenance::Prover, peer)
+        };
+        let flooded = (0..MAX_MESSAGES_PER_RANK as u64)
+            .filter(|i| by(1, i.to_be_bytes().to_vec(), b"flooder") == SubmitOutcome::Accepted)
+            .count();
+        let other = by(1, b"another peer's bundle".to_vec(), b"honest");
+        let own = mc.add_message_outcome(1, b"this node's bundle".to_vec());
+        assert!(
+            flooded < MAX_MESSAGES_PER_RANK
+                && other == SubmitOutcome::Accepted
+                && own == SubmitOutcome::Accepted,
+            "ONE PEER FILLED THE RANK by count: it held {flooded} of {MAX_MESSAGES_PER_RANK}, another peer's bundle got {other:?}, this node's {own:?}"
+        );
+        assert_eq!(
+            by(1, 0u64.to_be_bytes().to_vec(), b"flooder"),
+            SubmitOutcome::Duplicate,
+            "a held copy resent by its peer over its share reads as a duplicate"
+        );
+        let mib = |i: u32| {
+            let mut data = vec![0u8; 1 << 20];
+            data[..4].copy_from_slice(&i.to_be_bytes());
+            data
+        };
+        let ranks_mib = (MAX_BYTES_PER_RANK >> 20) as u32;
+        let flooded = (0..ranks_mib)
+            .filter(|i| by(2, mib(*i), b"flooder") == SubmitOutcome::Accepted)
+            .count();
+        let other = by(2, mib(ranks_mib), b"honest");
+        assert!(
+            flooded < ranks_mib as usize && other == SubmitOutcome::Accepted,
+            "ONE PEER FILLED THE RANK by bytes: it held {flooded} MiB of {ranks_mib}, another peer's MiB got {other:?}"
+        );
+    }
+
     /// Capacity messages hold at most their share of a rank, about 20
     /// certificates of 800 KB, and a storage epoch proof and a shard header
     /// still go in beside them. On 2026-11-08 they filled every archive's
