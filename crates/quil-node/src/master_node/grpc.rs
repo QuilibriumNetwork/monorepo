@@ -8694,6 +8694,29 @@ mod shard_submission_tests {
         assert!(warned[0].contains(&hex::encode(app)), "{}", warned[0]);
     }
 
+    /// Every node takes at most a budget of one publisher's submissions to an
+    /// application in a window (`networking::PUBLISHER_BYTES`) and ignores the
+    /// rest. A submission of this node's past it is refused to retry, not
+    /// answered as sent while every other node drops it.
+    #[tokio::test]
+    async fn an_own_submission_past_the_mesh_budget_is_refused_to_retry() {
+        let app = [0x48u8; 32];
+        let node = lone_node().await;
+        let (loopback, _own_engines) = mpsc::channel(4);
+        let engines = engines_of(&[app]);
+        let big = vec![1u8; 700 << 10];
+        deliver_shard_submission(&node.p2p, &loopback, &engines, &app, big.clone())
+            .await
+            .expect("a window's first submission goes whatever its size");
+        let second = deliver_shard_submission(&node.p2p, &loopback, &engines, &app, big).await;
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|refusal| refusal.retry && refusal.reason.contains("budget")),
+            "OWN SUBMISSION PAST THE MESH BUDGET ANSWERED AS SENT: {second:?}"
+        );
+    }
+
     /// A message over the gossip limit fails the same on every resend, peers or
     /// not, and no engine here is handed what no peer could carry.
     #[tokio::test]
