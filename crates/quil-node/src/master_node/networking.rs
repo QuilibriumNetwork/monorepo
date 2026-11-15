@@ -286,10 +286,35 @@ pub(crate) async fn register_mesh_checks(p2p: &quil_p2p::node::P2PHandle, role: 
     }
     // Topics without a validator of their own: the shard topics, subscribed as
     // shards come and go.
+    let check = ShardMeshCheck::default();
     p2p.register_fallback_validator(Box::new(
-        |_peer: &quil_p2p::PeerId, bitmask: &[u8], data: &[u8]| shard_gossip_verdict(bitmask, data),
+        move |_via: &quil_p2p::PeerId,
+              publisher: Option<&quil_p2p::PeerId>,
+              bitmask: &[u8],
+              data: &[u8]| {
+            check.verdict_at(std::time::Instant::now(), publisher, bitmask, data)
+        },
     ))
     .await;
+}
+
+/// The mesh check of every topic without one of its own
+/// ([`shard_gossip_verdict`]), given the message's signed publisher.
+#[derive(Default)]
+pub(crate) struct ShardMeshCheck {}
+
+impl ShardMeshCheck {
+    /// The verdict on `data`, published by `publisher` on `bitmask`, at
+    /// `now`.
+    pub(crate) fn verdict_at(
+        &self,
+        _now: std::time::Instant,
+        _publisher: Option<&quil_p2p::PeerId>,
+        bitmask: &[u8],
+        data: &[u8],
+    ) -> quil_p2p::ValidationResult {
+        shard_gossip_verdict(bitmask, data)
+    }
 }
 
 /// The kinds of shard topic a node subscribes, by bitmask (`appFilter` is a
@@ -474,6 +499,37 @@ mod tests {
             request,
             retired,
         ]
+    }
+
+    /// One publisher's flood of a shard's submissions, relayed to a node by
+    /// each of its honest mesh peers (gossip hands over each message once,
+    /// from whichever peer delivers it first), leaves room in the shard's
+    /// mempool for every one of those peers' honest submissions: the mesh
+    /// stops the flood, so honest peers neither take nor relay it.
+    #[test]
+    fn one_publishers_flood_through_honest_peers_leaves_them_room() {
+        let check = ShardMeshCheck::default();
+        let mempool = quil_engine::message_collector::MessageCollector::new();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let relays: Vec<quil_p2p::PeerId> = (0..8).map(|_| quil_p2p::PeerId::random()).collect();
+        let now = std::time::Instant::now();
+        let deliver = |n: u32, publisher: &quil_p2p::PeerId| {
+            let data = submission(n);
+            let via = relays[n as usize % relays.len()];
+            check.verdict_at(now, Some(publisher), &topic, &data) == Accept
+                && mempool.add_message_newest_by(data, &via.to_bytes())
+        };
+        let flooder = quil_p2p::PeerId::random();
+        let flood = 65_536u32;
+        let flooded = (0..flood).filter(|n| deliver(*n, &flooder)).count();
+        let honest = quil_p2p::PeerId::random();
+        let honest_ones = flood..flood + relays.len() as u32;
+        let taken = honest_ones.filter(|n| deliver(*n, &honest)).count();
+        assert!(
+            flooded > 0 && taken == relays.len(),
+            "ONE PUBLISHER FILLED THE RANK THROUGH HONEST PEERS: {flooded} of its {flood} submissions went in, then {taken} of {} honest ones relayed by the same peers",
+            relays.len()
+        );
     }
 
     /// Shard CW transmissions of every framing a release sends are forwarded;

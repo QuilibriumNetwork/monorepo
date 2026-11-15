@@ -120,8 +120,9 @@ impl ValidationResult {
 type Validator = Arc<dyn Fn(&PeerId, Option<&PeerId>, &[u8]) -> ValidationResult + Send + Sync>;
 
 /// The validator of bitmasks without one of their own: forwarding peer,
-/// bitmask and data.
-type FallbackValidator = Arc<dyn Fn(&PeerId, &[u8], &[u8]) -> ValidationResult + Send + Sync>;
+/// signed publisher, bitmask and data.
+type FallbackValidator =
+    Arc<dyn Fn(&PeerId, Option<&PeerId>, &[u8], &[u8]) -> ValidationResult + Send + Sync>;
 
 /// Events emitted by the behaviour to the swarm. Identical in shape to the
 /// historical `BlossomSubEvent` so `node.rs`'s match arms are unchanged.
@@ -351,10 +352,13 @@ impl BlossomSubBehaviour {
 
     /// Register the validator of every bitmask without a validator of its own
     /// (see [`register_validator`](Self::register_validator)). It also gets
-    /// the bitmask, and runs on the receive path before delivery/forwarding.
+    /// the signed publisher and the bitmask, and runs on the receive path before delivery/forwarding.
     pub fn register_fallback_validator(
         &mut self,
-        validator: impl Fn(&PeerId, &[u8], &[u8]) -> ValidationResult + Send + Sync + 'static,
+        validator: impl Fn(&PeerId, Option<&PeerId>, &[u8], &[u8]) -> ValidationResult
+            + Send
+            + Sync
+            + 'static,
     ) {
         self.fallback_validator = Some(Arc::new(validator));
     }
@@ -1236,7 +1240,12 @@ impl NetworkBehaviour for BlossomSubBehaviour {
                                 (Some(v), _) => {
                                     v(&propagation_source, message.source.as_ref(), &message.data)
                                 }
-                                (None, Some(v)) => v(&propagation_source, &bitmask, &message.data),
+                                (None, Some(v)) => v(
+                                    &propagation_source,
+                                    message.source.as_ref(),
+                                    &bitmask,
+                                    &message.data,
+                                ),
                                 (None, None) => ValidationResult::Accept,
                             };
                         let _ = self.inner.report_message_validation_result(
@@ -1805,7 +1814,7 @@ mod propagation_tests {
     fn the_fallback_validator_sees_unregistered_bitmasks() {
         let mut behaviour = BlossomSubBehaviour::new(0);
         behaviour.register_validator(vec![1], |_, _| ValidationResult::Accept);
-        behaviour.register_fallback_validator(|_, bitmask, data| {
+        behaviour.register_fallback_validator(|_, _, bitmask, data| {
             if bitmask == [2] && data == b"ok" {
                 ValidationResult::Accept
             } else {
@@ -1815,9 +1824,9 @@ mod propagation_tests {
         let fallback = behaviour.fallback_validator.clone().unwrap();
         let peer = PeerId::random();
         assert!(behaviour.validators.contains_key(&vec![1]));
-        assert_eq!(fallback(&peer, &[2], b"ok"), ValidationResult::Accept);
-        assert_eq!(fallback(&peer, &[2], b"no"), ValidationResult::Ignore);
-        assert_eq!(fallback(&peer, &[3], b"ok"), ValidationResult::Ignore);
+        assert_eq!(fallback(&peer, None, &[2], b"ok"), ValidationResult::Accept);
+        assert_eq!(fallback(&peer, None, &[2], b"no"), ValidationResult::Ignore);
+        assert_eq!(fallback(&peer, None, &[3], b"ok"), ValidationResult::Ignore);
     }
 
     /// A peer's subscriptions are bounded in number and topic length.
@@ -1971,7 +1980,7 @@ mod propagation_tests {
         let mut leaf = build_swarm();
         let leaf_id = *leaf.local_peer_id();
         let validated = seen.clone();
-        let fallback = move |_: &PeerId, bitmask: &[u8], data: &[u8]| {
+        let fallback = move |_: &PeerId, _: Option<&PeerId>, bitmask: &[u8], data: &[u8]| {
             validated
                 .lock()
                 .unwrap()

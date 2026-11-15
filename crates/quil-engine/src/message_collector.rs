@@ -8201,6 +8201,68 @@ mod tests {
         );
     }
 
+    /// A peer's bundle bigger than its byte share of a rank (gossip carries
+    /// up to 16 MiB) goes in while the peer holds nothing there, and the
+    /// share still bounds what follows it: no bundle is refused at every
+    /// rank.
+    #[test]
+    fn a_bundle_over_a_peers_byte_share_goes_in_alone() {
+        let mc = MessageCollector::new();
+        let big = |i: u8| vec![i; 12 << 20];
+        let by = |data: Vec<u8>| mc.add_message_outcome_by(1, data, Provenance::Prover, b"peer");
+        let first = by(big(1));
+        let second = by(big(2));
+        assert!(
+            first == SubmitOutcome::Accepted
+                && second == SubmitOutcome::Filtered(Refusal::RankFull),
+            "BIG RELAYED BUNDLE REFUSED: a 12 MiB bundle from a peer holding nothing got {first:?}, a second one {second:?}"
+        );
+    }
+
+    /// A peer refused over its share of a rank has its bundles taken by the
+    /// next rank: a share is per rank, not a ban.
+    #[test]
+    fn the_next_rank_takes_a_refused_peers_bundles() {
+        let mc = MessageCollector::new();
+        let by = |rank: u64, i: u64| {
+            mc.add_message_outcome_by(rank, i.to_be_bytes().to_vec(), Provenance::Prover, b"peer")
+        };
+        let share = SENDER_MESSAGES_PER_RANK as u64;
+        let held = (0..share)
+            .filter(|i| by(1, *i) == SubmitOutcome::Accepted)
+            .count();
+        let refused = by(1, share);
+        let next = by(2, share);
+        assert!(
+            held == SENDER_MESSAGES_PER_RANK
+                && refused == SubmitOutcome::Filtered(Refusal::RankFull)
+                && next == SubmitOutcome::Accepted,
+            "REFUSED PEER STAYS REFUSED: it held {held} of {share}, its next bundle got {refused:?} at the full rank and {next:?} at the next"
+        );
+    }
+
+    /// A message leaving a rank frees its place in its peer's share there.
+    #[test]
+    fn a_removed_message_frees_its_peers_share() {
+        let mc = MessageCollector::new();
+        let by = |i: u64| {
+            mc.add_message_outcome_by(1, i.to_be_bytes().to_vec(), Provenance::Prover, b"peer")
+        };
+        let share = SENDER_MESSAGES_PER_RANK as u64;
+        let held = (0..share)
+            .filter(|i| by(*i) == SubmitOutcome::Accepted)
+            .count();
+        let refused = by(share);
+        mc.remove(&[0u64.to_be_bytes().to_vec()]);
+        let after = by(share);
+        assert!(
+            held == SENDER_MESSAGES_PER_RANK
+                && refused == SubmitOutcome::Filtered(Refusal::RankFull)
+                && after == SubmitOutcome::Accepted,
+            "REMOVED MESSAGE KEPT ITS SHARE: it held {held} of {share}, its next bundle got {refused:?}, then {after:?} once one of its messages left"
+        );
+    }
+
     /// Capacity messages hold at most their share of a rank, about 20
     /// certificates of 800 KB, and a storage epoch proof and a shard header
     /// still go in beside them. On 2026-11-08 they filled every archive's
