@@ -1217,11 +1217,14 @@ const MAX_BYTES_PER_RANK: usize = 64 * 1024 * 1024;
 
 /// The share of a shard mempool's rank the messages one connected peer
 /// relayed may hold ([`sender_share`]). Without it one peer could fill a
-/// rank alone, and the rank refused every other peer's bundles. An eighth: a node's gossip mesh for a topic holds
-/// 6 to 12 peers, so a flooder needs eight connections to fill a rank,
-/// while one peer may still relay about half of what a proposal takes. A
-/// bundle refused here reaches the node's other shards and nodes through
-/// its other peers. The GLOBAL collector keeps class shares instead.
+/// rank alone, and the rank refused every other peer's bundles. An eighth:
+/// a node's gossip mesh for a topic holds 6 to 12 peers, and one peer may
+/// still relay about half of what a proposal takes. The share bounds what a
+/// flooder's own neighbours take from it; a flood honest peers relay is
+/// bounded by its publisher's budget at the mesh, before they relay it. A
+/// peer's first bundle in a rank goes in whatever its size, so no bundle
+/// gossip carries is refused at every rank. The GLOBAL collector keeps
+/// class shares instead.
 const SENDER_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 8;
 const SENDER_BYTES_PER_RANK: usize = MAX_BYTES_PER_RANK / 8;
 
@@ -2201,7 +2204,8 @@ impl RankBuffer {
     }
 
     /// Whether `message` would take its sender over its share of this rank
-    /// ([`SENDER_MESSAGES_PER_RANK`]); a copy already held is not.
+    /// ([`SENDER_MESSAGES_PER_RANK`]); a copy already held is not, nor the
+    /// sender's first message here.
     fn over_sender_share(&self, message: &CollectedMessage) -> bool {
         let Some(sender) = message.rank_sender else {
             return false;
@@ -2216,7 +2220,7 @@ impl RankBuffer {
             .copied()
             .unwrap_or_default();
         count >= SENDER_MESSAGES_PER_RANK
-            || bytes.saturating_add(message.data.len()) > SENDER_BYTES_PER_RANK
+            || (count > 0 && bytes.saturating_add(message.data.len()) > SENDER_BYTES_PER_RANK)
     }
 
     /// Add a message if not already seen and the rank isn't over its cap. A
@@ -3962,7 +3966,7 @@ impl MessageCollector {
             latest_sender = %log.latest,
             sender_max_messages = SENDER_MESSAGES_PER_RANK,
             sender_max_bytes = SENDER_BYTES_PER_RANK,
-            "message collector: refusing a connected peer's bundles over its share of the rank, so one peer cannot fill the shard's mempool; refused counts them since the previous line and latest_sender names the last peer refused. A peer relaying this much floods the shard or relays a node that does. Nothing to do: every other peer's bundles are still taken, and a bundle refused here reaches the shard through other peers. Ends a minute after the last refusal"
+            "message collector: refusing a connected peer's bundles over its share of the rank, so one peer cannot fill the shard's mempool; refused counts them since the previous line and latest_sender names the last peer refused. A peer relaying this much floods the shard or relays a node that does. Nothing to do: every other peer's bundles are still taken; gossip delivers a bundle once, so one refused here is lost to this node's mempool, while other nodes may still hold and propose it. Ends a minute after the last refusal"
         );
     }
 
@@ -5001,7 +5005,8 @@ impl MessageCollector {
             return SubmitOutcome::Filtered(Refusal::ShareFull(share));
         }
         if buffer.over_sender_share(&message) {
-            // Retryable as a full rank: the next rank has room for it.
+            // Refused as a full rank. Gossip delivers a bundle once, so one
+            // relayed here is lost to this mempool; other nodes may hold it.
             self.note_sender_full(Instant::now(), rank, sender);
             return SubmitOutcome::Filtered(Refusal::RankFull);
         }
