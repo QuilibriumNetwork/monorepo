@@ -85,12 +85,15 @@ impl std::fmt::Debug for ValidatorReply {
 pub enum AppEngineMessage {
     /// A consensus message (proposal/vote/timeout) for this shard.
     Consensus(Vec<u8>),
-    /// A prover message (join/leave/confirm) for this shard.
-    Prover(Vec<u8>),
+    /// A prover message (join/leave/confirm) for this shard, and the
+    /// connected peer it arrived from (gossip's propagation source; empty
+    /// when it came from this node).
+    Prover { data: Vec<u8>, via: Vec<u8> },
     /// An app shard frame from another prover.
     Frame(Vec<u8>),
-    /// A dispatch message (token/compute/hypergraph op) for this shard.
-    Dispatch(Vec<u8>),
+    /// A dispatch message (token/compute/hypergraph op) for this shard, and
+    /// the connected peer it arrived from, as for [`Self::Prover`].
+    Dispatch { data: Vec<u8>, via: Vec<u8> },
     /// A global frame for time synchronization.
     GlobalFrame(Vec<u8>),
     /// A peer info message.
@@ -8692,14 +8695,14 @@ impl AppConsensusEngine {
                             // longer processed — the commonware-simplex path
                             // carries consensus over `CwIn`. Drop.
                         }
-                        Some(AppEngineMessage::Prover(data)) => {
-                            self.handle_prover_message(&data);
+                        Some(AppEngineMessage::Prover { data, via }) => {
+                            self.handle_prover_message_by(&data, &via);
                         }
                         Some(AppEngineMessage::Frame(data)) => {
                             self.handle_frame_message(&data).await;
                         }
-                        Some(AppEngineMessage::Dispatch(data)) => {
-                            self.handle_dispatch_message(&data);
+                        Some(AppEngineMessage::Dispatch { data, via }) => {
+                            self.handle_dispatch_message_by(&data, &via);
                         }
                         Some(AppEngineMessage::GlobalFrame(data)) => {
                             self.handle_global_frame_message(&data);
@@ -12255,12 +12258,19 @@ impl AppConsensusEngine {
     // ---------------------------------------------------------------
 
     /// Handle a prover message (MessageBundle containing prover ops).
+    #[cfg(test)]
     fn handle_prover_message(&mut self, data: &[u8]) {
+        self.handle_prover_message_by(data, &[]);
+    }
+
+    /// [`Self::handle_prover_message`] for one the connected peer `via`
+    /// relayed (empty: this node's own).
+    fn handle_prover_message_by(&mut self, data: &[u8], via: &[u8]) {
         if self.halted.load(std::sync::atomic::Ordering::Relaxed) || data.len() < 4 {
             return;
         }
         // Add to message collector for inclusion in next frame
-        self.add_app_message(data);
+        self.add_app_message_by(data, via);
     }
 
     /// Handle a frame message (AppShardFrame from another prover).
@@ -13573,12 +13583,19 @@ impl AppConsensusEngine {
     }
 
     /// Handle a dispatch message (token/compute/hypergraph operation).
+    #[cfg(test)]
     fn handle_dispatch_message(&mut self, data: &[u8]) {
+        self.handle_dispatch_message_by(data, &[]);
+    }
+
+    /// [`Self::handle_dispatch_message`] for one the connected peer `via`
+    /// relayed (empty: this node's own).
+    fn handle_dispatch_message_by(&mut self, data: &[u8], via: &[u8]) {
         if self.halted.load(std::sync::atomic::Ordering::Relaxed) || data.len() < 4 {
             return;
         }
         // Dispatch messages are collected for inclusion in frames
-        self.add_app_message(data);
+        self.add_app_message_by(data, via);
     }
 
     /// Handle a global frame message (for time sync).
@@ -13733,7 +13750,15 @@ impl AppConsensusEngine {
     /// ([`shield_proposed_elsewhere`]): no other shard can execute it, and
     /// 64 MiB of such copies refused the shards' own (2026-11-02: 383 bundles
     /// on each of one node's 15 workers, 200-266 refusals each in 37 min).
+    #[cfg(test)]
     fn add_app_message(&mut self, data: &[u8]) {
+        self.add_app_message_by(data, &[]);
+    }
+
+    /// [`Self::add_app_message`] for a message the connected peer `via`
+    /// relayed (empty: this node's own), collected within that peer's share
+    /// of the rank ([`MessageCollector::add_message_newest_by`]).
+    fn add_app_message_by(&mut self, data: &[u8], via: &[u8]) {
         let data = canonical_app_message(data);
         let operations = quil_execution::ExecutionEngineManager::confidential_operation_count(
             &self.app_address,
@@ -13786,7 +13811,9 @@ impl AppConsensusEngine {
             }
         }
         let now = std::time::Instant::now();
-        let collected = self.message_collector.add_message_newest(data.clone());
+        let collected = self
+            .message_collector
+            .add_message_newest_by(data.clone(), via);
         // Only a confidential bundle the mempool holds waits for its routing
         // fallback, and only a turn holding one prunes the stamps: any other
         // arrival's stamp, bytes no proposal decodes or a copy a full rank
@@ -27232,6 +27259,38 @@ mod tests {
         assert_eq!(stamped(&engine), 1, "a filtered message keeps no stamp");
         engine.publish_sizes();
         assert_eq!(handle.sizes().routing_seen, 1);
+    }
+
+    /// A submission or dispatch a connected peer relayed is charged to that
+    /// peer's share of the mempool's rank, on both topics, and this node's
+    /// own is not: one peer's flood leaves room for every other peer's.
+    #[tokio::test]
+    async fn a_relayed_bundle_is_charged_to_its_peers_share() {
+        let (mut engine, _handle, _events) =
+            test_engine(Arc::new(crate::test_support::TestProverRegistry::new()));
+        let mib = |i: u32| {
+            let mut data = b"application message".to_vec();
+            data.resize(1 << 20, 0);
+            data[(1 << 20) - 4..].copy_from_slice(&i.to_be_bytes());
+            data
+        };
+        let pending = |engine: &AppConsensusEngine| engine.message_collector.total_pending();
+        for i in 0..9 {
+            engine.handle_prover_message_by(&mib(i), b"submitting peer");
+        }
+        let submitted = pending(&engine);
+        for i in 9..18 {
+            engine.handle_dispatch_message_by(&mib(i), b"dispatching peer");
+        }
+        let dispatched = pending(&engine) - submitted;
+        for i in 18..27 {
+            engine.handle_dispatch_message_by(&mib(i), &[]);
+        }
+        let own = pending(&engine) - submitted - dispatched;
+        assert!(
+            submitted == 8 && dispatched == 8 && own == 9,
+            "RELAYED BUNDLE UNCHARGED: of 9 MiB each the submitting peer held {submitted}, the dispatching peer {dispatched} (8 each expected), this node {own} (9 expected)"
+        );
     }
 
     /// Consensus blocks are stored only from members of the running host's

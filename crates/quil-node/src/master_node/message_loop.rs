@@ -3987,9 +3987,15 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                 let submitted = submission_engines(bm, &entries);
                                 if let Some((last, others)) = submitted.split_last() {
                                     for handle in others {
-                                        handle.send(quil_engine::app_engine::AppEngineMessage::Prover(received.data.clone()));
+                                        handle.send(quil_engine::app_engine::AppEngineMessage::Prover {
+                                            data: received.data.clone(),
+                                            via: received.via.clone(),
+                                        });
                                     }
-                                    last.send(quil_engine::app_engine::AppEngineMessage::Prover(std::mem::take(&mut received.data)));
+                                    last.send(quil_engine::app_engine::AppEngineMessage::Prover {
+                                        data: std::mem::take(&mut received.data),
+                                        via: received.via.clone(),
+                                    });
                                 }
                                 let mut routed = !submitted.is_empty();
                                 for (filter, handle) in entries.iter().filter(|_| submitted.is_empty()) {
@@ -4006,7 +4012,10 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                         break;
                                     }
                                     if bm == quil_engine::bitmasks::shard_dispatch_bitmask(filter).as_slice() {
-                                        handle.send(quil_engine::app_engine::AppEngineMessage::Dispatch(std::mem::take(&mut received.data)));
+                                        handle.send(quil_engine::app_engine::AppEngineMessage::Dispatch {
+                                            data: std::mem::take(&mut received.data),
+                                            via: received.via.clone(),
+                                        });
                                         routed = true;
                                         break;
                                     }

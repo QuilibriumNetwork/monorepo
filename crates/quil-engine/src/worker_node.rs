@@ -1837,7 +1837,11 @@ impl WorkerOnlyNode {
     /// - `shard_consensus_bitmask(f)` → Consensus
     ///   - `shard_prover_bitmask(f)` → Prover
     ///   - `shard_dispatch_bitmask(f)` → Dispatch
-    pub fn route_message(&self, data: &[u8], bitmask: &[u8], from: &[u8]) {
+    ///
+    /// `via` is the connected peer it arrived from (gossip's propagation
+    /// source), empty when unknown or this node's own: a submission's share
+    /// of its shard's mempool is charged to it.
+    pub fn route_message(&self, data: &[u8], bitmask: &[u8], from: &[u8], via: &[u8]) {
         // Learn peer-id → committee key from PeerInfo regardless of engine state,
         // so the mapping is warm before this shard's CW traffic arrives. The
         // peer_id + public_key live INSIDE the PeerInfo payload (not the transport
@@ -1864,7 +1868,10 @@ impl WorkerOnlyNode {
                 return;
             }
             crate::bitmasks::GLOBAL_PROVER => {
-                h.send(AppEngineMessage::Prover(data.to_vec()));
+                h.send(AppEngineMessage::Prover {
+                    data: data.to_vec(),
+                    via: via.to_vec(),
+                });
                 return;
             }
             crate::bitmasks::GLOBAL_FRAME => {
@@ -1888,9 +1895,15 @@ impl WorkerOnlyNode {
         } else if bitmask == crate::bitmasks::shard_consensus_bitmask(filter).as_slice() {
             h.send(AppEngineMessage::Consensus(data.to_vec()));
         } else if bitmask == crate::bitmasks::app_prover_bitmask(filter).as_slice() {
-            h.send(AppEngineMessage::Prover(data.to_vec()));
+            h.send(AppEngineMessage::Prover {
+                data: data.to_vec(),
+                via: via.to_vec(),
+            });
         } else if bitmask == crate::bitmasks::shard_dispatch_bitmask(filter).as_slice() {
-            h.send(AppEngineMessage::Dispatch(data.to_vec()));
+            h.send(AppEngineMessage::Dispatch {
+                data: data.to_vec(),
+                via: via.to_vec(),
+            });
         } else if bitmask == crate::bitmasks::shard_cw_bitmask(filter).as_slice() {
             // App-shard commonware-simplex traffic: unpack the channel tag, then
             // resolve the gossip sender's PeerId → its committee Falcon key so
@@ -2996,7 +3009,7 @@ async fn stream_global_messages_from_master(
                                             // it fans out GLOBAL_* traffic only, so
                                             // shard-CW (which needs `from`) never
                                             // arrives here — an empty sender is fine.
-                                            worker.route_message(&resp.data, &resp.bitmask, &[]);
+                                            worker.route_message(&resp.data, &resp.bitmask, &[], &[]);
                                         }
                                         Ok(None) => {
                                             info!("master stream ended");
@@ -4357,7 +4370,7 @@ mod respawn_queue_tests {
             ..Default::default()
         };
         let wire = quil_p2p::encode_canonical_peer_info(&forged, attacker.public_key(), &[]);
-        worker.route_message(&wire, crate::bitmasks::GLOBAL_PEER_INFO, &[]);
+        worker.route_message(&wire, crate::bitmasks::GLOBAL_PEER_INFO, &[], &[]);
         assert!(
             !worker
                 .peer_key_by_id

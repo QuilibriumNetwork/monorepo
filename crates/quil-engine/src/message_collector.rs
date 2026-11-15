@@ -145,6 +145,10 @@ struct CollectedMessage {
     /// message not so marked. The mark lives and leaves with the message,
     /// so the buffers bound it.
     deferred: bool,
+    /// The share of a shard mempool's rank it is charged to: the connected
+    /// peer that relayed it ([`sender_share`]). `None` for this node's own
+    /// messages and in a collector keeping class shares.
+    rank_sender: Option<[u8; 32]>,
 }
 
 /// Why a proposal left a held storage epoch proof for a later frame.
@@ -230,6 +234,7 @@ impl CollectedMessage {
             seat_parts: kinds.seat_parts,
             too_many_seats: kinds.too_many_seats,
             deferred: false,
+            rank_sender: None,
         }
     }
 
@@ -1063,6 +1068,24 @@ fn capacity_share(member: &[u8; 32], sender: Sender<'_>) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// The share of a shard mempool's rank a message from `sender` is charged
+/// to ([`SENDER_MESSAGES_PER_RANK`]): one per connected peer, and one for
+/// every sender the node cannot name. This node's own messages are not
+/// charged.
+fn sender_share(sender: Sender<'_>) -> Option<[u8; 32]> {
+    let mut h = Sha3_256::new();
+    h.update(b"quil/collector/sender-share/v1");
+    match sender {
+        Sender::Local => return None,
+        Sender::Unidentified => h.update([1]),
+        Sender::Peer(peer) => {
+            h.update([2]);
+            h.update(peer);
+        }
+    }
+    Some(h.finalize().into())
+}
+
 /// Whether `data` is a bundle carrying a persistent-sector capacity message.
 pub(crate) fn carries_capacity_message(data: &[u8]) -> bool {
     storage_kinds(data).capacity.is_some()
@@ -1191,6 +1214,16 @@ enum AddOutcome {
 /// staying well above any legitimate per-rank volume.
 const MAX_MESSAGES_PER_RANK: usize = 65_536;
 const MAX_BYTES_PER_RANK: usize = 64 * 1024 * 1024;
+
+/// The share of a shard mempool's rank the messages one connected peer
+/// relayed may hold ([`sender_share`]). Without it one peer could fill a
+/// rank alone, and the rank refused every other peer's bundles. An eighth: a node's gossip mesh for a topic holds
+/// 6 to 12 peers, so a flooder needs eight connections to fill a rank,
+/// while one peer may still relay about half of what a proposal takes. A
+/// bundle refused here reaches the node's other shards and nodes through
+/// its other peers. The GLOBAL collector keeps class shares instead.
+const SENDER_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 8;
+const SENDER_BYTES_PER_RANK: usize = MAX_BYTES_PER_RANK / 8;
 
 /// Room in each rank of the GLOBAL collector only [`Class::Reserved`]
 /// messages (shard frame headers and storage epoch proofs) may use, so a
@@ -1697,6 +1730,8 @@ struct Shares {
     /// Active provers' storage epoch proofs over a frame's seal budget
     /// ([`CollectedMessage::takes_seal_place`]).
     seal_oversize: usize,
+    /// Messages by the sender they are charged to ([`sender_share`]).
+    senders: HashMap<[u8; 32], (usize, usize)>,
 }
 
 /// A rank's held storage epoch proofs ([`CollectedMessage::held_seal`]) by
@@ -1982,6 +2017,11 @@ impl Shares {
                 *self.precommits.entry(precommit).or_default() += 1;
             }
         }
+        if let Some(sender) = message.rank_sender {
+            let held = self.senders.entry(sender).or_default();
+            held.0 += 1;
+            held.1 += len;
+        }
     }
 
     fn remove(&mut self, message: &CollectedMessage) {
@@ -2036,6 +2076,15 @@ impl Shares {
                     if *copies == 0 {
                         self.precommits.remove(&precommit);
                     }
+                }
+            }
+        }
+        if let Some(sender) = message.rank_sender {
+            if let Some(held) = self.senders.get_mut(&sender) {
+                held.0 -= 1;
+                held.1 -= len;
+                if held.0 == 0 {
+                    self.senders.remove(&sender);
                 }
             }
         }
@@ -2149,6 +2198,25 @@ impl RankBuffer {
         let (count, bytes) = self.shares.unreserved;
         count >= MAX_MESSAGES_PER_RANK - RESERVED_MESSAGES_PER_RANK
             || bytes.saturating_add(len) > MAX_BYTES_PER_RANK - RESERVED_BYTES_PER_RANK
+    }
+
+    /// Whether `message` would take its sender over its share of this rank
+    /// ([`SENDER_MESSAGES_PER_RANK`]); a copy already held is not.
+    fn over_sender_share(&self, message: &CollectedMessage) -> bool {
+        let Some(sender) = message.rank_sender else {
+            return false;
+        };
+        if self.seen.contains_key(&message.hash) {
+            return false;
+        }
+        let (count, bytes) = self
+            .shares
+            .senders
+            .get(&sender)
+            .copied()
+            .unwrap_or_default();
+        count >= SENDER_MESSAGES_PER_RANK
+            || bytes.saturating_add(message.data.len()) > SENDER_BYTES_PER_RANK
     }
 
     /// Add a message if not already seen and the rank isn't over its cap. A
@@ -3051,6 +3119,11 @@ pub struct MessageCollector {
     /// The log of held and deferred storage epoch proofs over a frame's
     /// seal budget ([`MessageCollector::note_oversize_seal`]).
     oversize_seals: std::sync::Mutex<OversizeSealLog>,
+    /// Set while a shard mempool refuses submits over their sender's share
+    /// of a rank.
+    sender_full_active: std::sync::atomic::AtomicBool,
+    /// The log of submits refused over their sender's share of a rank.
+    sender_full: std::sync::Mutex<SenderFullLog>,
     /// The seats of storage epoch proofs by window end, logged once each
     /// ends ([`window_seats`]). Locked after `buffers` when both are.
     window_seats: std::sync::Mutex<window_seats::WindowSeats>,
@@ -3533,6 +3606,29 @@ impl DropReason {
     }
 }
 
+/// A stretch of refusals over senders' shares of a shard mempool's rank,
+/// for [`MessageCollector::note_sender_full`].
+struct SenderFullLog {
+    outage: crate::outage::Outage,
+    /// Refusals since the last line.
+    unreported: u64,
+    /// The last refused sender, as the line names it.
+    latest: String,
+    /// When the last refusal was.
+    refused: Option<Instant>,
+}
+
+impl SenderFullLog {
+    fn new() -> Self {
+        Self {
+            outage: crate::outage::Outage::begin_after_repeating(1, RANK_FULL_LOG_EVERY),
+            unreported: 0,
+            latest: String::new(),
+            refused: None,
+        }
+    }
+}
+
 /// One held storage epoch proof dropped, for the drop summary.
 #[derive(Clone, Copy, Debug)]
 struct SealDrop {
@@ -3838,6 +3934,70 @@ impl MessageCollector {
         }
     }
 
+    /// Log a stretch of submits refused over their sender's share of a
+    /// shard mempool's rank: its start and one line a minute while it lasts.
+    fn note_sender_full(&self, now: Instant, rank: u64, sender: Sender<'_>) {
+        use crate::outage::OutageEvent;
+        self.sender_full_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut log = self.sender_full.lock().unwrap();
+        log.unreported += 1;
+        log.refused = Some(now);
+        log.latest = match sender {
+            Sender::Local => "local".to_string(),
+            Sender::Unidentified => "unidentified".to_string(),
+            Sender::Peer(peer) => hex::encode(peer),
+        };
+        let secs = match log.outage.observe(now, false) {
+            Some(OutageEvent::Began) => 0,
+            Some(OutageEvent::Continues { secs, .. }) => secs,
+            _ => return,
+        };
+        tracing::warn!(
+            scope = "network",
+            action = "wait",
+            rank,
+            refused = std::mem::take(&mut log.unreported),
+            for_secs = secs,
+            latest_sender = %log.latest,
+            sender_max_messages = SENDER_MESSAGES_PER_RANK,
+            sender_max_bytes = SENDER_BYTES_PER_RANK,
+            "message collector: refusing a connected peer's bundles over its share of the rank, so one peer cannot fill the shard's mempool; refused counts them since the previous line and latest_sender names the last peer refused. A peer relaying this much floods the shard or relays a node that does. Nothing to do: every other peer's bundles are still taken, and a bundle refused here reaches the shard through other peers. Ends a minute after the last refusal"
+        );
+    }
+
+    /// Log the end of a stretch of refusals over senders' shares, once a
+    /// minute passed without one.
+    fn note_sender_accepting(&self, now: Instant, rank: u64) {
+        use crate::outage::OutageEvent;
+        if !self
+            .sender_full_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let mut log = self.sender_full.lock().unwrap();
+        if log
+            .refused
+            .is_some_and(|at| now.duration_since(at) < RANK_FULL_LOG_EVERY)
+        {
+            return;
+        }
+        self.sender_full_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        let unreported = std::mem::take(&mut log.unreported);
+        if let Some(OutageEvent::Ended { secs, failures }) = log.outage.observe(now, true) {
+            tracing::info!(
+                rank,
+                refused_total = failures,
+                refused_since_last_line = unreported,
+                lasted_secs = secs,
+                latest_sender = %log.latest,
+                "message collector: accepting every peer's bundles within its share of the rank again"
+            );
+        }
+    }
+
     /// Note a submit accepted within class shares; log the end of an episode
     /// of refusals over them once a whole [`RANK_FULL_LOG_EVERY`] passed
     /// without one, with the refusals since the previous line.
@@ -3942,6 +4102,8 @@ impl MessageCollector {
             share_full: Default::default(),
             refused: Default::default(),
             oversize_seals: Default::default(),
+            sender_full_active: std::sync::atomic::AtomicBool::new(false),
+            sender_full: std::sync::Mutex::new(SenderFullLog::new()),
             window_seats: Default::default(),
             #[cfg(test)]
             windows_ended: Default::default(),
@@ -4152,6 +4314,21 @@ impl MessageCollector {
     pub fn add_message_newest(&self, data: Vec<u8>) -> bool {
         let rank = self.newest_rank.load(std::sync::atomic::Ordering::Acquire);
         self.add_message(rank, data)
+    }
+
+    /// [`Self::add_message_newest`] for a message the connected peer `via`
+    /// relayed (gossip's propagation source), charged to that peer's share
+    /// of the rank ([`SENDER_MESSAGES_PER_RANK`]). An empty `via` is this
+    /// node's own message.
+    pub fn add_message_newest_by(&self, data: Vec<u8>, via: &[u8]) -> bool {
+        if via.is_empty() {
+            return self.add_message_newest(data);
+        }
+        let rank = self.newest_rank.load(std::sync::atomic::Ordering::Acquire);
+        matches!(
+            self.add_message_outcome_by(rank, data, Provenance::Prover, via),
+            SubmitOutcome::Accepted
+        )
     }
 
     /// Replace the set of valid current shard addresses (called from the
@@ -4365,6 +4542,9 @@ impl MessageCollector {
         let mut message = CollectedMessage::new(data);
         if let Some(parts) = message.capacity.as_mut() {
             parts.share = capacity_share(&parts.member, sender);
+        }
+        if !self.class_shares() {
+            message.rank_sender = sender_share(sender);
         }
         message.prover = provenance == Provenance::Prover;
         // A storage epoch proof its own member delivered as an active
@@ -4820,6 +5000,11 @@ impl MessageCollector {
             }
             return SubmitOutcome::Filtered(Refusal::ShareFull(share));
         }
+        if buffer.over_sender_share(&message) {
+            // Retryable as a full rank: the next rank has room for it.
+            self.note_sender_full(Instant::now(), rank, sender);
+            return SubmitOutcome::Filtered(Refusal::RankFull);
+        }
         match buffer.add(message) {
             AddOutcome::Added => {
                 if shared && held_seal {
@@ -4832,6 +5017,7 @@ impl MessageCollector {
                 self.note_window_seats(SeatEvent::Admitted, seats_prover, &seats);
                 let now = Instant::now();
                 self.note_rank_accepting(now, rank);
+                self.note_sender_accepting(now, rank);
                 if class != Class::Reserved || held_seal {
                     self.note_share_accepting(now, rank);
                 }
@@ -6512,7 +6698,8 @@ impl MessageCollector {
     /// storage epoch proofs may use, and caps on persistent-sector capacity
     /// messages ([`RankBuffer::over_share`]). For the GLOBAL collector, the
     /// only one those messages reach; a shard's mempool keeps its whole rank
-    /// for what it collects.
+    /// for what it collects, within each sender's share
+    /// ([`SENDER_MESSAGES_PER_RANK`]).
     pub fn set_class_shares(&self) {
         self.class_shares
             .store(true, std::sync::atomic::Ordering::Release);
