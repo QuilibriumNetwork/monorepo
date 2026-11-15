@@ -1092,9 +1092,10 @@ async fn worker_carries_real_dispatch_message_in_shard_frame() {
     // assertion doesn't hinge on worker 0 happening to be the leader.
     for w in &harness.workers {
         w.handle
-            .send(quil_engine::app_engine::AppEngineMessage::Dispatch(
-                dispatch_bytes.clone(),
-            ));
+            .send(quil_engine::app_engine::AppEngineMessage::Dispatch {
+                data: dispatch_bytes.clone(),
+                via: Vec::new(),
+            });
     }
 
     // Wait for at least one shard frame to be produced. Under commonware-simplex
