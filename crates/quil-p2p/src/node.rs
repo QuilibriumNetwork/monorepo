@@ -2196,7 +2196,7 @@ impl P2PHandle {
     /// Register the mesh-level validator of every bitmask without a validator
     /// of its own (the shard topics, which come and go with the shards this
     /// node serves). It gets the forwarding peer, the message's signed
-    /// publisher, the bitmask and the data;
+    /// publisher, its sequence number, the bitmask and the data;
     /// see [`register_gossip_validator`](Self::register_gossip_validator).
     pub async fn register_fallback_validator(&self, validator: FallbackGossipValidator) {
         let _ = self
@@ -2589,8 +2589,8 @@ enum P2PCommand {
             Box<dyn Fn(&PeerId, Option<&PeerId>, &[u8]) -> crate::ValidationResult + Send + Sync>,
     },
     /// Register the validator of every bitmask without one of its own; it
-    /// gets the forwarding peer, the signed publisher, the bitmask and the
-    /// data.
+    /// gets the forwarding peer, the signed publisher, its sequence number,
+    /// the bitmask and the data.
     RegisterFallbackValidator {
         validator: FallbackGossipValidator,
     },
@@ -2652,10 +2652,13 @@ enum P2PCommand {
 pub type GossipValidator = Box<dyn Fn(&PeerId, &[u8]) -> crate::ValidationResult + Send + Sync>;
 
 /// The validator of every bitmask without one of its own: it gets the
-/// forwarding peer, the message's signed publisher, the bitmask and the
-/// data.
-pub type FallbackGossipValidator =
-    Box<dyn Fn(&PeerId, Option<&PeerId>, &[u8], &[u8]) -> crate::ValidationResult + Send + Sync>;
+/// forwarding peer, the message's signed publisher, its sequence number, the
+/// bitmask and the data.
+pub type FallbackGossipValidator = Box<
+    dyn Fn(&PeerId, Option<&PeerId>, Option<u64>, &[u8], &[u8]) -> crate::ValidationResult
+        + Send
+        + Sync,
+>;
 
 type KademliaBehaviour = libp2p::kad::Behaviour<libp2p::kad::store::MemoryStore>;
 

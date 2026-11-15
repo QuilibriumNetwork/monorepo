@@ -290,9 +290,10 @@ pub(crate) async fn register_mesh_checks(p2p: &quil_p2p::node::P2PHandle, role: 
     p2p.register_fallback_validator(Box::new(
         move |_via: &quil_p2p::PeerId,
               publisher: Option<&quil_p2p::PeerId>,
+              seqno: Option<u64>,
               bitmask: &[u8],
               data: &[u8]| {
-            check.verdict_at(std::time::Instant::now(), publisher, bitmask, data)
+            check.verdict_at(std::time::Instant::now(), publisher, seqno, bitmask, data)
         },
     ))
     .await;
@@ -325,6 +326,7 @@ impl ShardMeshCheck {
         &self,
         now: std::time::Instant,
         publisher: Option<&quil_p2p::PeerId>,
+        _seqno: Option<u64>,
         bitmask: &[u8],
         data: &[u8],
     ) -> quil_p2p::ValidationResult {
@@ -685,7 +687,7 @@ mod tests {
         let deliver = |n: u32, publisher: &quil_p2p::PeerId| {
             let data = submission(n);
             let via = relays[n as usize % relays.len()];
-            check.verdict_at(now, Some(publisher), &topic, &data) == Accept
+            check.verdict_at(now, Some(publisher), Some(u64::from(n)), &topic, &data) == Accept
                 && mempool.add_message_newest_by(data, &via.to_bytes())
         };
         let flooder = quil_p2p::PeerId::random();
@@ -698,6 +700,75 @@ mod tests {
             flooded > 0 && taken == relays.len(),
             "ONE PUBLISHER FILLED THE RANK THROUGH HONEST PEERS: {flooded} of its {flood} submissions went in, then {taken} of {} honest ones relayed by the same peers",
             relays.len()
+        );
+    }
+
+    /// A gateway's submissions replayed once the duplicate cache has forgotten
+    /// them (300 s) are signed by the gateway and carry their old sequence
+    /// numbers. They leave its budget whole: its new submissions are still
+    /// all taken and relayed.
+    #[test]
+    fn a_replayed_submission_leaves_its_publishers_budget_whole() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let started = 1_700_000_000_000_000_000u64;
+        let now = std::time::Instant::now();
+        let deliver = |at: std::time::Instant, n: u32| {
+            let seqno = started + u64::from(n);
+            check.verdict_at(at, Some(&gateway), Some(seqno), &topic, &submission(n)) == Accept
+        };
+        let sent = PUBLISHER_MESSAGES;
+        let first = (0..sent).filter(|n| deliver(now, *n)).count();
+        let later = now + Duration::from_secs(301);
+        let replayed = (0..sent).filter(|n| deliver(later, *n)).count();
+        let fresh = (sent..2 * sent).filter(|n| deliver(later, *n)).count();
+        assert!(
+            first == sent as usize && fresh == sent as usize,
+            "REPLAY SPENT THE PUBLISHER'S BUDGET: {first} of its {sent} submissions taken, then {replayed} replays of them 301 s later, then {fresh} of its {sent} new ones"
+        );
+    }
+
+    /// The bound the mesh budget sets on one publisher's flood that one honest
+    /// peer relays into a rank that does not advance, such as a stalled
+    /// shard's: the peer's share of the rank keeps room through seven
+    /// windows of the flood and fills in the eighth. The flood uses each
+    /// window's whole budget, new and stale sequence numbers alike.
+    #[test]
+    fn one_publishers_flood_through_one_peer_fills_its_share_in_eight_windows() {
+        let check = ShardMeshCheck::default();
+        let mempool = quil_engine::message_collector::MessageCollector::new();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let relay = quil_p2p::PeerId::random().to_bytes();
+        let flooder = quil_p2p::PeerId::random();
+        let honest = quil_p2p::PeerId::random();
+        let started = std::time::Instant::now();
+        let mut next = 0u32;
+        let mut deliver = |at: std::time::Instant, publisher: &quil_p2p::PeerId, seqno: u64| {
+            next += 1;
+            let data = submission(next);
+            check.verdict_at(at, Some(publisher), Some(seqno), &topic, &data) == Accept
+                && mempool.add_message_newest_by(data, &relay)
+        };
+        let mut room_after = Vec::new();
+        for window in 0..8u32 {
+            let at = started + PUBLISHER_WINDOW * window;
+            let high = 1u64 << 40;
+            for n in 0..PUBLISHER_MESSAGES + 1 {
+                deliver(at, &flooder, high + u64::from(window * 2048 + n));
+            }
+            for n in 0..PUBLISHER_MESSAGES + 1 {
+                deliver(at, &flooder, u64::from(window * 2048 + n));
+            }
+            room_after.push(deliver(at, &honest, u64::from(window) + 1));
+        }
+        assert!(
+            room_after[..7].iter().all(|room| *room),
+            "ONE PUBLISHER FILLED A PEER'S SHARE BEFORE EIGHT WINDOWS: room for an honest submission after each window {room_after:?}"
+        );
+        assert!(
+            !room_after[7],
+            "the share fills in the eighth window, as the budget's documentation states: {room_after:?}"
         );
     }
 

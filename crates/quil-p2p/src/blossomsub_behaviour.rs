@@ -120,9 +120,10 @@ impl ValidationResult {
 type Validator = Arc<dyn Fn(&PeerId, Option<&PeerId>, &[u8]) -> ValidationResult + Send + Sync>;
 
 /// The validator of bitmasks without one of their own: forwarding peer,
-/// signed publisher, bitmask and data.
-type FallbackValidator =
-    Arc<dyn Fn(&PeerId, Option<&PeerId>, &[u8], &[u8]) -> ValidationResult + Send + Sync>;
+/// signed publisher, its sequence number, bitmask and data.
+type FallbackValidator = Arc<
+    dyn Fn(&PeerId, Option<&PeerId>, Option<u64>, &[u8], &[u8]) -> ValidationResult + Send + Sync,
+>;
 
 /// Events emitted by the behaviour to the swarm. Identical in shape to the
 /// historical `BlossomSubEvent` so `node.rs`'s match arms are unchanged.
@@ -352,10 +353,12 @@ impl BlossomSubBehaviour {
 
     /// Register the validator of every bitmask without a validator of its own
     /// (see [`register_validator`](Self::register_validator)). It also gets
-    /// the signed publisher and the bitmask, and runs on the receive path before delivery/forwarding.
+    /// the signed publisher, its sequence number (a publisher's process
+    /// counts its messages up from its start time in nanoseconds) and the
+    /// bitmask, and runs on the receive path before delivery/forwarding.
     pub fn register_fallback_validator(
         &mut self,
-        validator: impl Fn(&PeerId, Option<&PeerId>, &[u8], &[u8]) -> ValidationResult
+        validator: impl Fn(&PeerId, Option<&PeerId>, Option<u64>, &[u8], &[u8]) -> ValidationResult
             + Send
             + Sync
             + 'static,
@@ -1243,6 +1246,7 @@ impl NetworkBehaviour for BlossomSubBehaviour {
                                 (None, Some(v)) => v(
                                     &propagation_source,
                                     message.source.as_ref(),
+                                    message.sequence_number,
                                     &bitmask,
                                     &message.data,
                                 ),
@@ -1814,7 +1818,7 @@ mod propagation_tests {
     fn the_fallback_validator_sees_unregistered_bitmasks() {
         let mut behaviour = BlossomSubBehaviour::new(0);
         behaviour.register_validator(vec![1], |_, _| ValidationResult::Accept);
-        behaviour.register_fallback_validator(|_, _, bitmask, data| {
+        behaviour.register_fallback_validator(|_, _, _, bitmask, data| {
             if bitmask == [2] && data == b"ok" {
                 ValidationResult::Accept
             } else {
@@ -1824,9 +1828,18 @@ mod propagation_tests {
         let fallback = behaviour.fallback_validator.clone().unwrap();
         let peer = PeerId::random();
         assert!(behaviour.validators.contains_key(&vec![1]));
-        assert_eq!(fallback(&peer, None, &[2], b"ok"), ValidationResult::Accept);
-        assert_eq!(fallback(&peer, None, &[2], b"no"), ValidationResult::Ignore);
-        assert_eq!(fallback(&peer, None, &[3], b"ok"), ValidationResult::Ignore);
+        assert_eq!(
+            fallback(&peer, None, None, &[2], b"ok"),
+            ValidationResult::Accept
+        );
+        assert_eq!(
+            fallback(&peer, None, None, &[2], b"no"),
+            ValidationResult::Ignore
+        );
+        assert_eq!(
+            fallback(&peer, None, None, &[3], b"ok"),
+            ValidationResult::Ignore
+        );
     }
 
     /// A peer's subscriptions are bounded in number and topic length.
@@ -1968,19 +1981,26 @@ mod propagation_tests {
 
     /// A message on a bitmask without a validator of its own gets the
     /// fallback validator's verdict on the receive path, and the validator
-    /// sees its bitmask: a message it rejects is not delivered, one it
-    /// accepts is.
+    /// sees its bitmask and each message's sequence number: a message it
+    /// rejects is not delivered, one it accepts is.
     #[tokio::test]
     async fn received_messages_on_unregistered_bitmasks_get_the_fallback_verdict() {
         let bitmask = vec![0x01u8; 33];
         type Seen = Arc<std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
         let seen: Seen = Default::default();
+        let seqnos: Arc<std::sync::Mutex<Vec<Option<u64>>>> = Default::default();
 
         let mut hub = build_swarm();
         let mut leaf = build_swarm();
         let leaf_id = *leaf.local_peer_id();
         let validated = seen.clone();
-        let fallback = move |_: &PeerId, _: Option<&PeerId>, bitmask: &[u8], data: &[u8]| {
+        let numbered = seqnos.clone();
+        let fallback = move |_: &PeerId,
+                             _: Option<&PeerId>,
+                             seqno: Option<u64>,
+                             bitmask: &[u8],
+                             data: &[u8]| {
+            numbered.lock().unwrap().push(seqno);
             validated
                 .lock()
                 .unwrap()
@@ -2041,6 +2061,11 @@ mod propagation_tests {
             delivered,
             vec![b"accepted".to_vec()],
             "a message the fallback validator rejected was delivered"
+        );
+        let seqnos = seqnos.lock().unwrap().clone();
+        assert!(
+            seqnos.len() == 2 && seqnos.iter().all(Option::is_some) && seqnos[0] != seqnos[1],
+            "each message reaches the fallback with its own sequence number: {seqnos:?}"
         );
         let mut seen = seen.lock().unwrap().clone();
         seen.sort();
