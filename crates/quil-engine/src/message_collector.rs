@@ -1221,9 +1221,12 @@ const MAX_BYTES_PER_RANK: usize = 64 * 1024 * 1024;
 /// a node's gossip mesh for a topic holds 6 to 12 peers, and one peer may
 /// still relay about half of what a proposal takes. The share bounds what a
 /// flooder's own neighbours take from it; a flood honest peers relay is
-/// bounded by its publisher's budget at the mesh, before they relay it. A
-/// peer's first bundle in a rank goes in whatever its size, so no bundle
-/// gossip carries is refused at every rank. The GLOBAL collector keeps
+/// bounded by its publisher's budget at the mesh, before they relay it. That
+/// budget has two limits: a flood signed by a fresh key per message passes
+/// it, and one peer relaying one publisher's flood fills its share here in
+/// the eighth window of a rank that does not advance, such as a stalled
+/// shard's. A peer's first bundle in a rank goes in whatever its size, so no
+/// bundle gossip carries is refused at every rank. The GLOBAL collector keeps
 /// class shares instead.
 const SENDER_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 8;
 const SENDER_BYTES_PER_RANK: usize = MAX_BYTES_PER_RANK / 8;
