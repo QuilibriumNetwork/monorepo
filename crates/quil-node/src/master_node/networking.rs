@@ -1032,6 +1032,63 @@ mod tests {
         );
     }
 
+    /// A gateway's entry pruned while the table was full is made again by a
+    /// replay of its oldest submission a replayer holds. The gateway's next
+    /// submission is then the highest seen of it, and its older ones the
+    /// replayer holds lie just below, not seen there yet. Replayed a few
+    /// shields at a time ahead of the gateway's new ones, window after
+    /// window, they leave those all taken.
+    #[test]
+    fn replays_into_a_remade_entry_leave_new_submissions_taken() {
+        let mut budgets = PublisherBudgets::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let started = 1_700_000_000_000_000_000u64;
+        let shield = 210_000;
+        let (windows, per_window) = (4u32, 5u32);
+        let held = 1 + windows * per_window;
+        let t0 = std::time::Instant::now();
+        let history = (0..held)
+            .filter(|n| {
+                let at = t0 + PUBLISHER_WINDOW * *n;
+                budgets.admit(at, &gateway, &topic, Some(started + u64::from(*n)), shield)
+            })
+            .count();
+        let last = t0 + PUBLISHER_WINDOW * (held - 1);
+        for _ in 1..MAX_PUBLISHERS {
+            budgets.admit(last, &quil_p2p::PeerId::random(), &topic, Some(1), 1);
+        }
+        let full = budgets.windows.len();
+        let at = last + Duration::from_secs(301);
+        budgets.admit(at, &quil_p2p::PeerId::random(), &topic, Some(1), 1);
+        let key = (gateway, topic.clone());
+        let pruned = !budgets.windows.contains_key(&key);
+        let remade = budgets.admit(at, &gateway, &topic, Some(started), shield)
+            && budgets.windows.contains_key(&key);
+        assert!(
+            history == held as usize && full == MAX_PUBLISHERS && pruned && remade,
+            "the gateway's history is taken ({history} of {held}), the table full ({full}), its entry pruned ({pruned}) and made again by a replay ({remade})"
+        );
+        let next = started + u64::from(held);
+        let first_new = at + PUBLISHER_WINDOW;
+        let mut taken = vec![budgets.admit(first_new, &gateway, &topic, Some(next), shield)];
+        let mut replayed = 0;
+        for w in 0..windows {
+            let now = at + PUBLISHER_WINDOW * (w + 2);
+            for j in 0..per_window {
+                let old = started + 1 + u64::from(w * per_window + j);
+                replayed += usize::from(budgets.admit(now, &gateway, &topic, Some(old), shield));
+            }
+            let new = next + 1 + u64::from(w);
+            taken.push(budgets.admit(now, &gateway, &topic, Some(new), shield));
+        }
+        assert!(
+            taken.iter().all(|t| *t),
+            "REPLAYS INTO A REMADE ENTRY IGNORED NEW SUBMISSIONS: the gateway's new shield taken each window {taken:?}, with {replayed} of {} held replays taken ahead of them",
+            windows * per_window
+        );
+    }
+
     /// A publisher's submissions that reach a node out of order, through its
     /// application's topic and a shard's, gossip's later hops or IWANT, are
     /// fresh: a burst of a window's budget on each of two topics, each
