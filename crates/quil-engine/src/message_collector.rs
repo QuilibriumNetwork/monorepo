@@ -8315,6 +8315,53 @@ mod tests {
         );
     }
 
+    /// The share carried bundles keep ends with them: once they are
+    /// finalized, or left uncarried until they age out, the same peer gets
+    /// its next bundle in.
+    #[test]
+    fn a_carried_share_ends_with_its_bundles() {
+        let mc = MessageCollector::new();
+        let by = |rank: u64, data: Vec<u8>| {
+            mc.add_message_outcome_by(rank, data, Provenance::Prover, b"held")
+        };
+        let fill = |rank: u64, tag: u8| -> Vec<Vec<u8>> {
+            (0..=SENDER_MESSAGES_PER_RANK as u32)
+                .map(|i| [vec![tag], i.to_be_bytes().to_vec()].concat())
+                .filter(|data| by(rank, data.clone()) == SubmitOutcome::Accepted)
+                .collect()
+        };
+        let held = fill(1, 1);
+        mc.carry_forward(2, &held);
+        let refused = by(2, vec![1, 0xff]);
+        assert!(
+            held.len() == SENDER_MESSAGES_PER_RANK && refused != SubmitOutcome::Accepted,
+            "CARRY SETUP: the peer holds {} of its share at rank 2, its next got {refused:?}",
+            held.len()
+        );
+        mc.mark_finalized(&held);
+        let after = by(2, vec![1, 0xfe]);
+        assert_eq!(
+            after,
+            SubmitOutcome::Accepted,
+            "FINALIZED SHARE KEPT: the peer's bundle after its carried ones were finalized"
+        );
+        let held = fill(20, 2);
+        mc.carry_forward(21, &held);
+        let aged_at = 21 + RETENTION_WINDOW + 1;
+        mc.collect_for_rank(aged_at);
+        assert_eq!(
+            mc.pending_count(21),
+            0,
+            "CARRY SETUP: the carried bundles did not age out"
+        );
+        let after = by(aged_at, vec![2, 0xfe]);
+        assert_eq!(
+            after,
+            SubmitOutcome::Accepted,
+            "AGED SHARE KEPT: the peer's bundle after its carried ones aged out uncarried"
+        );
+    }
+
     /// A held copy with signers added from another copy is the same sender's
     /// message: the union keeps its sender's share, its mark and how it came
     /// in, as it takes the held copy's place or is filed itself.
