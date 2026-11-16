@@ -1225,11 +1225,36 @@ const MAX_BYTES_PER_RANK: usize = 64 * 1024 * 1024;
 /// budget has two limits: a flood signed by a fresh key per message passes
 /// it, and one peer relaying one publisher's flood fills its share here in
 /// the eighth window of a rank that does not advance, such as a stalled
-/// shard's. A peer's first bundle in a rank goes in whatever its size, so no
-/// bundle gossip carries is refused at every rank. The GLOBAL collector keeps
-/// class shares instead.
+/// shard's. A peer's first bundle in a rank goes in whatever its size up to
+/// what gossip carries ([`allowance_takes`]), so no bundle gossip carries is
+/// refused at every rank. The GLOBAL collector keeps class shares instead.
 const SENDER_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 8;
 const SENDER_BYTES_PER_RANK: usize = MAX_BYTES_PER_RANK / 8;
+
+/// The largest submission a shard's topics carry: gossip's bound on a
+/// message. Legal bundles reach megabytes (a vertex add holds up to 5 MiB),
+/// so a share bounded below this would refuse some at every rank.
+pub const MAX_SUBMISSION_BYTES: usize = quil_p2p::protocol::MAX_MESSAGE_SIZE;
+
+/// Whether an allowance holding `count` submissions of `bytes` takes one more
+/// of `len` bytes under `max_count` and `max_bytes`: the one rule for a peer's
+/// share of a rank, a publisher's window at the mesh and this node's pace of
+/// its own submissions. None over [`MAX_SUBMISSION_BYTES`] is taken. An empty
+/// allowance that may hold one over its bytes (`oversized`) takes one of any
+/// size up to that, so no legal bundle is refused at every rank or window,
+/// and it then holds no other.
+pub fn allowance_takes(
+    count: usize,
+    bytes: usize,
+    len: usize,
+    max_count: usize,
+    max_bytes: usize,
+    oversized: bool,
+) -> bool {
+    len <= MAX_SUBMISSION_BYTES
+        && count < max_count
+        && (bytes.saturating_add(len) <= max_bytes || (oversized && count == 0))
+}
 
 /// Room in each rank of the GLOBAL collector only [`Class::Reserved`]
 /// messages (shard frame headers and storage epoch proofs) may use, so a
@@ -2208,7 +2233,8 @@ impl RankBuffer {
 
     /// Whether `message` would take its sender over its share of this rank
     /// ([`SENDER_MESSAGES_PER_RANK`]); a copy already held is not, nor the
-    /// sender's first message here.
+    /// sender's first message here up to what gossip carries
+    /// ([`allowance_takes`]).
     fn over_sender_share(&self, message: &CollectedMessage) -> bool {
         let Some(sender) = message.rank_sender else {
             return false;
@@ -2222,8 +2248,14 @@ impl RankBuffer {
             .get(&sender)
             .copied()
             .unwrap_or_default();
-        count >= SENDER_MESSAGES_PER_RANK
-            || (count > 0 && bytes.saturating_add(message.data.len()) > SENDER_BYTES_PER_RANK)
+        !allowance_takes(
+            count,
+            bytes,
+            message.data.len(),
+            SENDER_MESSAGES_PER_RANK,
+            SENDER_BYTES_PER_RANK,
+            true,
+        )
     }
 
     /// Add a message if not already seen and the rank isn't over its cap. A
