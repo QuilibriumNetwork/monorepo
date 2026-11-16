@@ -360,29 +360,40 @@ impl ShardMeshCheck {
 /// A topic is an application's, which all its shards share, or a shard's
 /// dispatch topic, so a gateway's budget covers all its submissions to an
 /// application. The budget is an eighth of a relaying peer's share of a
-/// shard mempool's rank (8192 messages and 8 MiB). With the stale
-/// allowance ([`STALE_MESSAGES`]), however the peers relaying a flood split
-/// it, a rank lasting under eight windows keeps room in each one's share;
-/// one peer relaying one publisher's flood fills its share in the eighth
-/// window of a rank that does not advance, such as a stalled shard's. A
-/// flood signed by a fresh key per message is not bounded here. A frame is
-/// due every window, and an honest node submits far less; a gateway's rate
-/// is not measured. A publisher's first submission of a window passes
-/// whatever its size, as a mempool takes it.
+/// shard mempool's rank (8192 messages and 8 MiB). With the reorder and
+/// stale allowances ([`REORDER_MESSAGES`], [`STALE_MESSAGES`]), however the
+/// peers relaying a flood split it, a rank lasting under eight windows
+/// keeps room in each one's share; one peer relaying one publisher's flood
+/// fills its share in the eighth window of a rank that does not advance,
+/// such as a stalled shard's. A flood signed by a fresh key per message is
+/// not bounded here. A frame is due every window, and an honest node
+/// submits far less; a gateway's rate is not measured. A publisher's first
+/// submission of a window passes whatever its size, as a mempool takes it.
 const PUBLISHER_MESSAGES: u32 = 1024;
 const PUBLISHER_BYTES: usize = 1 << 20;
 const PUBLISHER_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a window takes, apart from the budget, of a publisher's reordered
+/// submissions on a topic: those numbered below the highest seen there, not
+/// seen yet and within [`SEEN_SPAN`] of it ([`SeenNumbers`]). A submission
+/// that arrives after a later one, through this topic's mesh or another's,
+/// is reordered; so is an old one a replayer held past the duplicate cache
+/// once the entry that saw it was pruned. Only a number above the highest
+/// seen spends the budget, so such replays can have a publisher's reordered
+/// submissions ignored, never its new ones, and each held number is
+/// reordered once. A live publisher's reordered submissions in a window are
+/// far fewer than the allowance's count.
+const REORDER_MESSAGES: u32 = PUBLISHER_MESSAGES / 16;
+const REORDER_BYTES: usize = PUBLISHER_BYTES / 16;
 /// What a window takes, apart from the budget, of a publisher's stale
 /// submissions on a topic: those without a sequence number, or whose number
 /// this node has seen there or is over [`SEEN_SPAN`] below the highest seen
 /// there ([`SeenNumbers`]). A replay of a publisher's old submissions, once
 /// the duplicate cache has forgotten them, is stale, so it cannot spend the
-/// publisher's budget and have its new submissions ignored. A submission
-/// that arrives after a later one, through this topic's mesh or another's,
-/// is fresh. An honest stale one comes from a sibling process of its
-/// identity or a process whose clock was stepped back ([`SeenNumbers`]).
-const STALE_MESSAGES: u32 = PUBLISHER_MESSAGES / 8;
-const STALE_BYTES: usize = PUBLISHER_BYTES / 8;
+/// publisher's budget and have its new submissions ignored. An honest stale
+/// one comes from a sibling process of its identity or a process whose
+/// clock was stepped back ([`SeenNumbers`]).
+const STALE_MESSAGES: u32 = PUBLISHER_MESSAGES / 16;
+const STALE_BYTES: usize = PUBLISHER_BYTES / 16;
 /// The publishers and topics tracked at once. Past it, once a window has
 /// pruned those not seen for a window, a new one is taken untracked: neither
 /// counted nor charged. The bound keeps the check's memory, and a flood
@@ -390,12 +401,14 @@ const STALE_BYTES: usize = PUBLISHER_BYTES / 8;
 /// the numbers seen of it are one entry, so a budget is charged only where
 /// replays are known. An entry pruned while the table was full and made
 /// again by a replay of its publisher's older submissions takes those, in
-/// order, as fresh until the publisher's next submission there is seen; a
+/// order, as new until the publisher's next submission there is seen; a
 /// replayer can so have at most that window's new submissions ignored.
+/// Those it holds below that submission are then reordered
+/// ([`REORDER_MESSAGES`]).
 const MAX_PUBLISHERS: usize = 16_384;
 /// How far below the highest sequence number seen of a publisher on a
-/// topic a submission not seen yet is fresh: the reordering one topic's
-/// mesh, another's and gossip's later hops leave.
+/// topic a submission not seen yet is reordered, not stale: the reordering
+/// one topic's mesh, another's and gossip's later hops leave.
 const SEEN_SPAN: u64 = 2048;
 const SEEN_WORDS: usize = SEEN_SPAN as usize / 64;
 
@@ -414,6 +427,7 @@ struct PublisherWindow {
     seen: std::time::Instant,
     numbers: SeenNumbers,
     fresh: Allowance,
+    reordered: Allowance,
     stale: Allowance,
 }
 
@@ -442,8 +456,9 @@ impl Allowance {
 
 impl PublisherBudgets {
     /// Whether `publisher` may have a submission numbered `seqno`, of `len`
-    /// bytes, taken on `bitmask` at `now`: from its budget if fresh, else
-    /// from its stale allowance; it is counted if so.
+    /// bytes, taken on `bitmask` at `now`: from its budget if numbered above
+    /// all seen, else from its reorder or stale allowance ([`Number`]); it is
+    /// counted if so.
     fn admit(
         &mut self,
         now: std::time::Instant,
@@ -472,18 +487,20 @@ impl PublisherBudgets {
             seen: now,
             numbers: SeenNumbers::default(),
             fresh: Allowance::default(),
+            reordered: Allowance::default(),
             stale: Allowance::default(),
         });
         window.seen = window.seen.max(now);
         if now.saturating_duration_since(window.start) >= PUBLISHER_WINDOW {
             window.start = now;
             window.fresh = Allowance::default();
+            window.reordered = Allowance::default();
             window.stale = Allowance::default();
         }
-        if window.numbers.fresh(seqno) {
-            window.fresh.take(len, PUBLISHER_MESSAGES, PUBLISHER_BYTES)
-        } else {
-            window.stale.take(len, STALE_MESSAGES, STALE_BYTES)
+        match window.numbers.record(seqno) {
+            Number::New => window.fresh.take(len, PUBLISHER_MESSAGES, PUBLISHER_BYTES),
+            Number::Reordered => window.reordered.take(len, REORDER_MESSAGES, REORDER_BYTES),
+            Number::Stale => window.stale.take(len, STALE_MESSAGES, STALE_BYTES),
         }
     }
 }
@@ -508,36 +525,47 @@ struct SeenNumbers {
     below: [u64; SEEN_WORDS],
 }
 
+/// How a submission's sequence number stands to those seen of its publisher
+/// on its topic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Number {
+    /// The first seen, or above the highest seen: charged to the budget.
+    New,
+    /// Not seen yet, below the highest and within [`SEEN_SPAN`] of it.
+    Reordered,
+    /// Seen, far below the highest, below the first seen, or unnumbered.
+    Stale,
+}
+
 impl SeenNumbers {
-    /// Whether a submission numbered `seqno` is fresh: numbered and not seen,
-    /// and above the highest seen or within [`SEEN_SPAN`] below it. It is
-    /// recorded as seen.
-    fn fresh(&mut self, seqno: Option<u64>) -> bool {
+    /// How a submission numbered `seqno` stands ([`Number`]); a new or
+    /// reordered one is recorded as seen.
+    fn record(&mut self, seqno: Option<u64>) -> Number {
         let Some(seqno) = seqno else {
-            return false;
+            return Number::Stale;
         };
         let Some(highest) = self.highest else {
             self.highest = Some(seqno);
             self.below = [u64::MAX; SEEN_WORDS];
-            return true;
+            return Number::New;
         };
         if seqno > highest {
             self.shift(seqno - highest);
             self.highest = Some(seqno);
-            return true;
+            return Number::New;
         }
         let Some(i) = (highest - seqno).checked_sub(1) else {
-            return false;
+            return Number::Stale;
         };
         if i >= SEEN_SPAN {
-            return false;
+            return Number::Stale;
         }
         let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
         if self.below[word] & bit != 0 {
-            return false;
+            return Number::Stale;
         }
         self.below[word] |= bit;
-        true
+        Number::Reordered
     }
 
     /// Moves the highest up by `by`, the old highest becoming seen.
@@ -942,7 +970,8 @@ mod tests {
     /// peer relays into a rank that does not advance, such as a stalled
     /// shard's: the peer's share of the rank keeps room through seven
     /// windows of the flood and fills in the eighth. The flood uses each
-    /// window's whole budget, new and stale sequence numbers alike.
+    /// window's whole budget and its reorder and stale allowances: new,
+    /// reordered and stale sequence numbers alike.
     #[test]
     fn one_publishers_flood_through_one_peer_fills_its_share_in_eight_windows() {
         let check = ShardMeshCheck::default();
@@ -962,9 +991,12 @@ mod tests {
         let mut room_after = Vec::new();
         for window in 0..8u32 {
             let at = started + PUBLISHER_WINDOW * window;
-            let high = 1u64 << 40;
+            let base = (1u64 << 40) + u64::from(window) * 2 * SEEN_SPAN;
             for n in 0..PUBLISHER_MESSAGES + 1 {
-                deliver(at, &flooder, high + u64::from(window * 2048 + n));
+                deliver(at, &flooder, base + 2 * u64::from(n));
+            }
+            for n in 0..PUBLISHER_MESSAGES {
+                deliver(at, &flooder, base + 2 * u64::from(n) + 1);
             }
             for n in 0..PUBLISHER_MESSAGES + 1 {
                 deliver(at, &flooder, u64::from(window * 2048 + n));
@@ -1091,8 +1123,9 @@ mod tests {
 
     /// A publisher's submissions that reach a node out of order, through its
     /// application's topic and a shard's, gossip's later hops or IWANT, are
-    /// fresh: a burst of a window's budget on each of two topics, each
-    /// delivered shuffled, is all taken.
+    /// taken apart from its stale allowance: with that spent by replays, a
+    /// burst of the reorder allowance and one more on each of two topics,
+    /// each delivered shuffled, is all taken.
     #[test]
     fn a_publishers_reordered_submissions_are_all_taken() {
         let check = ShardMeshCheck::default();
@@ -1109,15 +1142,76 @@ mod tests {
             check.verdict_at(at, Some(&gateway), Some(seqno), topic, &submission(n)) == Accept
         };
         let known = (0..2).filter(|n| deliver(t0, *n)).count();
-        let per_topic = PUBLISHER_MESSAGES;
-        let reversed = (0..per_topic).rev().map(|i| 2 * i + 3);
-        let strided = (0..per_topic).map(|i| 2 * ((i * 389) % per_topic) + 2);
         let at = t0 + PUBLISHER_WINDOW;
+        let replays = (0..2 * STALE_MESSAGES)
+            .filter(|n| deliver(at, n % 2))
+            .count();
+        let per_topic = REORDER_MESSAGES + 1;
+        let reversed = (0..per_topic).rev().map(|i| 2 * i + 3);
+        let strided = (0..per_topic).map(|i| 2 * ((i * 29) % per_topic) + 2);
         let taken = reversed.chain(strided).filter(|n| deliver(at, *n)).count();
         assert!(
-            known == 2 && taken == 2 * per_topic as usize,
+            known == 2 && replays == 2 * STALE_MESSAGES as usize,
+            "the first two are taken ({known}) and the replays spend the stale allowance ({replays})"
+        );
+        assert!(
+            taken == 2 * per_topic as usize,
             "REORDERED SUBMISSIONS TAKEN AS STALE: {taken} of a burst of {} taken, one topic's half delivered in reverse and the other's shuffled",
             2 * per_topic
+        );
+    }
+
+    /// The numbers seen of a publisher on a topic sort each number as the set
+    /// of all those seen does, after jumps within a word, across words and
+    /// past the span.
+    #[test]
+    fn seen_numbers_sort_each_number_as_the_set_of_those_seen_does() {
+        use std::collections::BTreeSet;
+        let reference = |seen: &BTreeSet<u64>, seqno: u64| match (seen.first(), seen.last()) {
+            (Some(_), Some(highest)) if seqno > *highest => Number::New,
+            (Some(first), Some(highest))
+                if seqno < *first || highest - seqno > SEEN_SPAN || seen.contains(&seqno) =>
+            {
+                Number::Stale
+            }
+            (Some(_), Some(_)) => Number::Reordered,
+            _ => Number::New,
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        assert_eq!(SEEN_SPAN, 2048, "the jumps straddle a word and the span");
+        let jumps = [1, 2, 63, 64, 65, 127, 128, 129, 700, 2047, 2048, 2049, 5000];
+        let mut highest = 1u64 << 40;
+        let mut probes = vec![highest];
+        for round in 0..400 {
+            highest += jumps[round % jumps.len()];
+            probes.push(highest);
+            probes.extend((0..16).map(|_| highest - random(SEEN_SPAN + 3)));
+        }
+        let mut numbers = SeenNumbers::default();
+        let mut seen = BTreeSet::new();
+        let mut sorted = [0usize; 3];
+        let mut wrong = Vec::new();
+        for seqno in probes {
+            let expected = reference(&seen, seqno);
+            let got = numbers.record(Some(seqno));
+            if expected != Number::Stale {
+                seen.insert(seqno);
+            }
+            sorted[got as usize] += 1;
+            if got != expected && wrong.len() < 8 {
+                wrong.push((seqno, got, expected));
+            }
+        }
+        let unnumbered = numbers.record(None);
+        assert!(
+            wrong.is_empty() && unnumbered == Number::Stale && sorted.iter().all(|n| *n > 0),
+            "SEEN NUMBERS SORT A NUMBER WRONG: (number, sorted, expected) {wrong:?}; unnumbered {unnumbered:?}; new, reordered and stale {sorted:?}"
         );
     }
 
