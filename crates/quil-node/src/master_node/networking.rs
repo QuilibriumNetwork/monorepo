@@ -315,7 +315,6 @@ pub(crate) struct ShardMeshCheck {
 #[derive(Default)]
 struct MeshBudgets {
     publishers: PublisherBudgets,
-    sequences: PublisherSequences,
     log: BudgetLog,
 }
 
@@ -343,10 +342,9 @@ impl ShardMeshCheck {
             return verdict;
         };
         let mut state = self.state.lock().unwrap();
-        let fresh = state.sequences.fresh(now, publisher, seqno);
         if state
             .publishers
-            .admit(now, publisher, bitmask, data.len(), fresh)
+            .admit(now, publisher, bitmask, seqno, data.len())
         {
             state.log.taken(now);
             quil_p2p::ValidationResult::Accept
@@ -375,30 +373,46 @@ const PUBLISHER_MESSAGES: u32 = 1024;
 const PUBLISHER_BYTES: usize = 1 << 20;
 const PUBLISHER_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// What a window takes, apart from the budget, of a publisher's stale
-/// submissions: those whose sequence number is not above the highest of
-/// its this node has seen ([`PublisherSequences`]). A replay of a
-/// publisher's old submissions, once the duplicate cache has forgotten
-/// them, is stale, so it cannot spend the publisher's budget and have its
-/// new submissions ignored. An honest stale one arrived after a later one
-/// of its publisher's, or came from a sibling process of its identity.
+/// submissions on a topic: those without a sequence number, or whose number
+/// this node has seen there or is over [`SEEN_SPAN`] below the highest seen
+/// there ([`SeenNumbers`]). A replay of a publisher's old submissions, once
+/// the duplicate cache has forgotten them, is stale, so it cannot spend the
+/// publisher's budget and have its new submissions ignored. A submission
+/// that arrives after a later one, through this topic's mesh or another's,
+/// is fresh. An honest stale one comes from a sibling process of its
+/// identity or a process whose clock was stepped back ([`SeenNumbers`]).
 const STALE_MESSAGES: u32 = PUBLISHER_MESSAGES / 8;
 const STALE_BYTES: usize = PUBLISHER_BYTES / 8;
 /// The publishers and topics tracked at once. Past it, once a window has
-/// pruned the idle ones, a new one is taken untracked: the bound keeps the
-/// check's memory, and a flood signed by fresh keys is not bounded here
-/// anyway.
+/// pruned those not seen for a window, a new one is taken untracked: neither
+/// counted nor charged. The bound keeps the check's memory, and a flood
+/// signed by fresh keys is not bounded here anyway. A publisher's budget and
+/// the numbers seen of it are one entry, so a budget is charged only where
+/// replays are known. An entry pruned while the table was full and made
+/// again by a replay of its publisher's older submissions takes those, in
+/// order, as fresh until the publisher's next submission there is seen; a
+/// replayer can so have at most that window's new submissions ignored.
 const MAX_PUBLISHERS: usize = 16_384;
+/// How far below the highest sequence number seen of a publisher on a
+/// topic a submission not seen yet is fresh: the reordering one topic's
+/// mesh, another's and gossip's later hops leave.
+const SEEN_SPAN: u64 = 2048;
+const SEEN_WORDS: usize = SEEN_SPAN as usize / 64;
 
-/// Each publisher's submissions on each shard topic in its current window.
+/// Each publisher's submissions on each shard topic: its current window and
+/// the sequence numbers this node has seen.
 #[derive(Default)]
 struct PublisherBudgets {
     windows: std::collections::HashMap<(quil_p2p::PeerId, Vec<u8>), PublisherWindow>,
-    /// When idle windows were last pruned.
+    /// When entries not seen for a window were last pruned.
     pruned: Option<std::time::Instant>,
 }
 
 struct PublisherWindow {
     start: std::time::Instant,
+    /// When its last submission was seen; the table prunes by it.
+    seen: std::time::Instant,
+    numbers: SeenNumbers,
     fresh: Allowance,
     stale: Allowance,
 }
@@ -427,16 +441,16 @@ impl Allowance {
 }
 
 impl PublisherBudgets {
-    /// Whether `publisher` may have a submission of `len` bytes on `bitmask`
-    /// taken at `now`, from its budget if `fresh`, else from its stale
-    /// allowance; it is counted if so.
+    /// Whether `publisher` may have a submission numbered `seqno`, of `len`
+    /// bytes, taken on `bitmask` at `now`: from its budget if fresh, else
+    /// from its stale allowance; it is counted if so.
     fn admit(
         &mut self,
         now: std::time::Instant,
         publisher: &quil_p2p::PeerId,
         bitmask: &[u8],
+        seqno: Option<u64>,
         len: usize,
-        fresh: bool,
     ) -> bool {
         let key = (*publisher, bitmask.to_vec());
         if !self.windows.contains_key(&key) && self.windows.len() >= MAX_PUBLISHERS {
@@ -448,24 +462,25 @@ impl PublisherBudgets {
             }
             self.pruned = Some(now);
             self.windows
-                .retain(|_, w| now.saturating_duration_since(w.start) < PUBLISHER_WINDOW);
+                .retain(|_, w| now.saturating_duration_since(w.seen) < PUBLISHER_WINDOW);
             if self.windows.len() >= MAX_PUBLISHERS {
                 return true;
             }
         }
         let window = self.windows.entry(key).or_insert(PublisherWindow {
             start: now,
+            seen: now,
+            numbers: SeenNumbers::default(),
             fresh: Allowance::default(),
             stale: Allowance::default(),
         });
+        window.seen = window.seen.max(now);
         if now.saturating_duration_since(window.start) >= PUBLISHER_WINDOW {
-            *window = PublisherWindow {
-                start: now,
-                fresh: Allowance::default(),
-                stale: Allowance::default(),
-            };
+            window.start = now;
+            window.fresh = Allowance::default();
+            window.stale = Allowance::default();
         }
-        if fresh {
+        if window.numbers.fresh(seqno) {
             window.fresh.take(len, PUBLISHER_MESSAGES, PUBLISHER_BYTES)
         } else {
             window.stale.take(len, STALE_MESSAGES, STALE_BYTES)
@@ -473,60 +488,75 @@ impl PublisherBudgets {
     }
 }
 
-/// The highest sequence number of each publisher's submissions this node
-/// has seen. A process signs its messages with numbers counting up from its
-/// start time in nanoseconds, so a publisher's new submissions, after a
-/// restart too, number above its old ones.
+/// The sequence numbers of one publisher's submissions on one topic this
+/// node has seen: the highest, and which of the [`SEEN_SPAN`] below it. A
+/// process numbers its messages on every topic counting up from its start
+/// time in nanoseconds, so a publisher's new submissions on a topic, after
+/// a restart too, number above the highest seen there or are not seen yet
+/// just below it, and its old ones replayed are seen or far below. Those
+/// below the first number seen count as seen. If two processes sign with
+/// one identity on one topic, the one started later numbers far above the
+/// other, so the earlier one's submissions there are stale for as long as
+/// the entry lasts and the mesh takes of them only the stale allowance
+/// ([`STALE_MESSAGES`]) each window; on topics only one of them uses, each
+/// keeps its budget. A process restarted with its clock behind its last
+/// run's numbers is stale the same way until a restart past them.
 #[derive(Default)]
-struct PublisherSequences {
-    highest: std::collections::HashMap<quil_p2p::PeerId, Highest>,
-    /// When idle publishers were last pruned.
-    pruned: Option<std::time::Instant>,
+struct SeenNumbers {
+    highest: Option<u64>,
+    /// Bit `i` is set once number `highest - 1 - i` is seen.
+    below: [u64; SEEN_WORDS],
 }
 
-struct Highest {
-    seqno: u64,
-    seen: std::time::Instant,
-}
-
-impl PublisherSequences {
-    /// Whether `publisher`'s submission numbered `seqno`, seen at `now`, is
-    /// fresh: numbered above every one of its this node has seen. A message
-    /// without a number is stale. Past [`MAX_PUBLISHERS`], once a window has
-    /// pruned the idle ones, a new publisher is fresh and untracked: its
-    /// replays then spend its budget until its next submission is seen.
-    fn fresh(
-        &mut self,
-        now: std::time::Instant,
-        publisher: &quil_p2p::PeerId,
-        seqno: Option<u64>,
-    ) -> bool {
+impl SeenNumbers {
+    /// Whether a submission numbered `seqno` is fresh: numbered and not seen,
+    /// and above the highest seen or within [`SEEN_SPAN`] below it. It is
+    /// recorded as seen.
+    fn fresh(&mut self, seqno: Option<u64>) -> bool {
         let Some(seqno) = seqno else {
             return false;
         };
-        if let Some(highest) = self.highest.get_mut(publisher) {
-            highest.seen = now;
-            let fresh = seqno > highest.seqno;
-            highest.seqno = highest.seqno.max(seqno);
-            return fresh;
+        let Some(highest) = self.highest else {
+            self.highest = Some(seqno);
+            self.below = [u64::MAX; SEEN_WORDS];
+            return true;
+        };
+        if seqno > highest {
+            self.shift(seqno - highest);
+            self.highest = Some(seqno);
+            return true;
         }
-        if self.highest.len() >= MAX_PUBLISHERS {
-            if self
-                .pruned
-                .is_some_and(|at| now.saturating_duration_since(at) < PUBLISHER_WINDOW)
-            {
-                return true;
-            }
-            self.pruned = Some(now);
-            self.highest
-                .retain(|_, h| now.saturating_duration_since(h.seen) < PUBLISHER_WINDOW);
-            if self.highest.len() >= MAX_PUBLISHERS {
-                return true;
-            }
+        let Some(i) = (highest - seqno).checked_sub(1) else {
+            return false;
+        };
+        if i >= SEEN_SPAN {
+            return false;
         }
-        self.highest
-            .insert(*publisher, Highest { seqno, seen: now });
+        let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+        if self.below[word] & bit != 0 {
+            return false;
+        }
+        self.below[word] |= bit;
         true
+    }
+
+    /// Moves the highest up by `by`, the old highest becoming seen.
+    fn shift(&mut self, by: u64) {
+        if by > SEEN_SPAN {
+            self.below = [0; SEEN_WORDS];
+            return;
+        }
+        let (words, bits) = (by as usize / 64, (by % 64) as u32);
+        for j in (0..SEEN_WORDS).rev() {
+            let lower = j.checked_sub(words).map_or(0, |k| self.below[k]);
+            let carry = j
+                .checked_sub(words + 1)
+                .filter(|_| bits > 0)
+                .map_or(0, |k| self.below[k] >> (64 - bits));
+            self.below[j] = (lower << bits) | carry;
+        }
+        let i = by - 1;
+        self.below[i as usize / 64] |= 1u64 << (i % 64);
     }
 }
 
@@ -1114,16 +1144,16 @@ mod tests {
         let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
         let now = std::time::Instant::now();
         let big = 12 << 20;
-        let first = budgets.admit(now, &publisher, &topic, big, true);
-        let second = budgets.admit(now, &publisher, &topic, 1, true);
-        let renewed = budgets.admit(now + PUBLISHER_WINDOW, &publisher, &topic, big, true);
+        let first = budgets.admit(now, &publisher, &topic, Some(1), big);
+        let second = budgets.admit(now, &publisher, &topic, Some(2), 1);
+        let renewed = budgets.admit(now + PUBLISHER_WINDOW, &publisher, &topic, Some(3), big);
         assert!(
             first && !second && renewed,
             "BIG SUBMISSION REFUSED AT THE MESH: a 12 MiB first submission taken {first}, a byte after it {second}, a 12 MiB one a window later {renewed}"
         );
         let later = now + 2 * PUBLISHER_WINDOW;
         let taken = (0..PUBLISHER_MESSAGES + 1)
-            .filter(|_| budgets.admit(later, &publisher, &topic, 1, true))
+            .filter(|n| budgets.admit(later, &publisher, &topic, Some(u64::from(*n) + 10), 1))
             .count();
         assert_eq!(
             taken, PUBLISHER_MESSAGES as usize,
@@ -1131,7 +1161,7 @@ mod tests {
         );
         let other = quil_p2p::PeerId::random();
         assert!(
-            budgets.admit(later, &other, &topic, 1, true),
+            budgets.admit(later, &other, &topic, Some(1), 1),
             "another publisher is taken"
         );
     }
