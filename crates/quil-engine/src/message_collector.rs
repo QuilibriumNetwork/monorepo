@@ -8241,6 +8241,84 @@ mod tests {
         );
     }
 
+    /// Bundles a proposal holds back stay charged to the peer that sent
+    /// them where they are carried, whether the collection left them in
+    /// their rank or just aged them out: a peer held at its share there
+    /// gets no new bundle in, and another peer still does.
+    #[test]
+    fn carried_bundles_keep_their_peers_share() {
+        let mc = MessageCollector::new();
+        let by = |rank: u64, data: Vec<u8>, peer: &[u8]| {
+            mc.add_message_outcome_by(rank, data, Provenance::Prover, peer)
+        };
+        let fill = |rank: u64, tag: u8| -> Vec<Vec<u8>> {
+            let mut held = Vec::new();
+            for i in 0..=SENDER_MESSAGES_PER_RANK as u32 {
+                let mut data = vec![tag];
+                data.extend_from_slice(&i.to_be_bytes());
+                if by(rank, data.clone(), b"held") == SubmitOutcome::Accepted {
+                    held.push(data);
+                }
+            }
+            held
+        };
+        let next = |rank: u64, tag: u8| by(rank, vec![tag, 0xff], b"held");
+        let held = fill(1, 1);
+        assert!(
+            held.len() == SENDER_MESSAGES_PER_RANK && next(1, 1) != SubmitOutcome::Accepted,
+            "CARRY SETUP: the peer holds {} of its share {SENDER_MESSAGES_PER_RANK} at rank 1",
+            held.len()
+        );
+        mc.carry_forward(2, &held);
+        assert_eq!(mc.pending_count(2), held.len(), "CARRY SETUP: not carried");
+        let carried = next(2, 1);
+        let other = by(2, b"another peer's bundle".to_vec(), b"honest");
+        assert!(
+            carried != SubmitOutcome::Accepted && other == SubmitOutcome::Accepted,
+            "CARRIED SHARE LOST: the peer's bundle after its {} carried ones got {carried:?}, another peer's {other:?}",
+            held.len()
+        );
+        let held = fill(20, 2);
+        let aged_at = 20 + RETENTION_WINDOW + 1;
+        assert_eq!(
+            mc.collect_for_rank(aged_at).len(),
+            held.len() + SENDER_MESSAGES_PER_RANK + 1
+        );
+        assert_eq!(
+            mc.total_pending(),
+            0,
+            "CARRY SETUP: the collection aged nothing out"
+        );
+        mc.carry_forward(aged_at, &held);
+        let carried = next(aged_at, 2);
+        assert!(
+            mc.pending_count(aged_at) == held.len() && carried != SubmitOutcome::Accepted,
+            "AGED CARRIED SHARE LOST: the peer's bundle after its {} carried aged ones got {carried:?}",
+            held.len()
+        );
+    }
+
+    /// A held copy with signers added from another copy is the same sender's
+    /// message: the union keeps its sender's share, its mark and how it came
+    /// in, as it takes the held copy's place or is filed itself.
+    #[test]
+    fn a_signers_union_keeps_its_senders_record() {
+        let mut held = CollectedMessage::new(b"held copy".to_vec());
+        held.rank_sender = sender_share(Sender::Peer(b"peer"));
+        held.prover = false;
+        held.own = true;
+        held.deferred = true;
+        let union = held.with_signers(b"held copy with more signers".to_vec());
+        assert!(
+            union.rank_sender == held.rank_sender && !union.prover && union.own && union.deferred,
+            "UNION RECORD LOST: sender kept {}, prover {}, own {}, deferred {}",
+            union.rank_sender == held.rank_sender,
+            union.prover,
+            union.own,
+            union.deferred
+        );
+    }
+
     /// A peer's bundle bigger than its byte share of a rank (gossip carries
     /// up to 16 MiB) goes in while the peer holds nothing there, and the
     /// share still bounds what follows it: no bundle is refused at every
