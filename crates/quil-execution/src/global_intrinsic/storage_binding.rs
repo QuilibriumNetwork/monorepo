@@ -820,3 +820,93 @@ impl LeafBinding {
         })
     }
 }
+
+#[cfg(test)]
+mod unbound_value_tests {
+    use super::*;
+    use quil_crypto::storage_proof::{data_nodes, MerkleTree, NODE_BYTES};
+
+    const ADDRESS: [u8; 32] = [0x42; 32];
+
+    /// A one-leaf go-tree whose stored commitment field and trailing bytes
+    /// are `fill`: the leaf's state value does not depend on them.
+    fn blob(fill: u8) -> Vec<u8> {
+        let mut out = vec![quil_tries::TYPE_LEAF];
+        for field in [&[0x11u8; 32][..], &[0x22; 40], &[], &[fill; 2048], &[]] {
+            out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out.extend_from_slice(&[fill; 2048]);
+        out
+    }
+
+    fn state_proof(value: &[u8]) -> CompactProof {
+        use sha2::Digest as _;
+        let leaf = quil_tries::vertex_leaf_value(value).unwrap();
+        CompactProof {
+            leaf: Some((ADDRESS, sha2::Sha256::digest(&leaf).into())),
+            siblings: Vec::new(),
+        }
+    }
+
+    /// The leaf the state holds `held` under, registered as data whose one
+    /// entry is `stored`, and that data's binding.
+    fn seal(held: &[u8], stored: &[u8]) -> Result<(), String> {
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
+        let filter = [9u8; 32];
+        let entry = Entry {
+            phase: 0,
+            address: ADDRESS,
+            value: stored.to_vec(),
+        };
+        let mut nodes = data_nodes(&leaf_data(&filter, &[], std::slice::from_ref(&entry)));
+        let n =
+            quil_crypto::persistent_storage::capacity((nodes.len() / NODE_BYTES) as u64).unwrap();
+        nodes.resize(n as usize * NODE_BYTES, 0);
+        let proof = state_proof(held);
+        let root = subtree_root(&proof, &ADDRESS, 0).unwrap();
+        let tree = MerkleTree::from_nodes(&nodes).unwrap();
+        let comm_d = tree.commitment(Tree::Data);
+        let claim = LeafClaim {
+            filter: &filter,
+            prefix: &[],
+            leaf_id: b"unbound",
+            member: &[3; 32],
+            epoch: 1500,
+            beacon: b"beacon",
+            bits: Vec::new(),
+            sources: vec![(Vec::new(), [root, [0; 32], [0; 32], [0; 32]])],
+            comm_d,
+            n,
+        };
+        let proof_of = |phase: u8, _: &[u8; 32]| {
+            Ok(if phase == 0 {
+                proof.clone()
+            } else {
+                CompactProof {
+                    leaf: None,
+                    siblings: Vec::new(),
+                }
+            })
+        };
+        let binding = prove(&claim, &[entry], &proof_of);
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(None);
+        verify(&claim, &binding?)
+    }
+
+    #[test]
+    fn value_bytes_the_state_does_not_bind_are_never_proposed() {
+        let (held, stored) = (blob(0), blob(0xAA));
+        // The premise: equal state values, other bytes.
+        assert_ne!(held, stored);
+        assert_eq!(
+            quil_tries::vertex_leaf_value(&held).unwrap(),
+            quil_tries::vertex_leaf_value(&stored).unwrap()
+        );
+        assert_eq!(seal(&held, &held), Ok(()));
+        assert!(
+            seal(&held, &stored).is_err(),
+            "data the state does not hold sealed"
+        );
+    }
+}
