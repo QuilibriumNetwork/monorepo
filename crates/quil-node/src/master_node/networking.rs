@@ -877,6 +877,29 @@ mod tests {
         .unwrap()
     }
 
+    /// The bytes of the largest shield seen live: a regular node saw shields
+    /// of 173,150 to 177,518 bytes (2026-11-14 to 11-16).
+    const LIVE_SHIELD: usize = 177_518;
+
+    /// A [`submission`] of `len` bytes, its operation padded.
+    fn submission_of(n: u32, len: usize) -> Vec<u8> {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let padded = |pad: usize| {
+            let mut operation = 0x0512u32.to_be_bytes().to_vec();
+            operation.extend_from_slice(&n.to_be_bytes());
+            operation.resize(operation.len() + pad, 0);
+            CanonicalMessageBundle {
+                requests: vec![Some(CanonicalMessageRequest::wrap(operation).unwrap())],
+                timestamp: i64::from(n),
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let data = padded(len - padded(0).len());
+        assert_eq!(data.len(), len, "a submission of {len} bytes");
+        data
+    }
+
     /// Messages on a shard dispatch or submission topic that no leader can
     /// propose, distinct for each `n` but the empty one: none is a bundle
     /// `decode_app_message_bundle` takes (junk, a truncated bundle, a bare
@@ -1010,6 +1033,50 @@ mod tests {
         assert!(
             !room_after[7],
             "the share fills in the eighth window, as the budget's documentation states: {room_after:?}"
+        );
+    }
+
+    /// One publisher's flood of shields of the largest live size, relayed by
+    /// one peer into a rank that does not advance, leaves room in the peer's
+    /// share for an honest shield through seven windows and fills it in the
+    /// eighth, as the flood of small submissions does by count. The flood
+    /// uses each window's whole budget and its reorder and stale allowances.
+    #[test]
+    fn one_publishers_flood_of_shields_through_one_peer_fills_its_share_in_eight_windows() {
+        let check = ShardMeshCheck::default();
+        let mempool = quil_engine::message_collector::MessageCollector::new();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let relay = quil_p2p::PeerId::random().to_bytes();
+        let flooder = quil_p2p::PeerId::random();
+        let honest = quil_p2p::PeerId::random();
+        let started = std::time::Instant::now();
+        let mut next = 0u32;
+        let mut deliver = |at: std::time::Instant, publisher: &quil_p2p::PeerId, seqno: u64| {
+            next += 1;
+            let data = submission_of(next, LIVE_SHIELD);
+            check.verdict_at(at, Some(publisher), Some(seqno), &topic, &data) == Accept
+                && mempool.add_message_newest_by(data, &relay)
+        };
+        let (mut flooded, mut room) = (Vec::new(), Vec::new());
+        for window in 0..8u32 {
+            let at = started + PUBLISHER_WINDOW * window;
+            let base = (1u64 << 40) + u64::from(window) * 2 * SEEN_SPAN;
+            let new = (0..8).map(|n| base + 2 * n);
+            let reordered = (0..7).map(|n| base + 2 * n + 1);
+            let stale = (0..8).map(|n| u64::from(window) * 2048 + n);
+            let seqnos = new.chain(reordered).chain(stale);
+            flooded.push(seqnos.filter(|s| deliver(at, &flooder, *s)).count());
+            if window >= 6 {
+                room.push(deliver(at, &honest, u64::from(window)));
+            }
+        }
+        assert!(
+            room[0],
+            "ONE PUBLISHER'S SHIELDS FILLED A PEER'S SHARE BEFORE EIGHT WINDOWS: no room for an honest shield after seven windows; shields of {LIVE_SHIELD} bytes taken each window {flooded:?}"
+        );
+        assert!(
+            !room[1],
+            "the share fills in the eighth window, as the budget's documentation states: shields taken each window {flooded:?}"
         );
     }
 
@@ -1158,6 +1225,38 @@ mod tests {
             taken == 2 * per_topic as usize,
             "REORDERED SUBMISSIONS TAKEN AS STALE: {taken} of a burst of {} taken, one topic's half delivered in reverse and the other's shuffled",
             2 * per_topic
+        );
+    }
+
+    /// A gateway's bursts of three shields of the largest live size, each
+    /// delivered newest first as a faster path brings it ahead of the other
+    /// two, are all taken window after window: a window's reorder allowance
+    /// holds two such shields.
+    #[test]
+    fn a_gateways_reordered_shields_are_all_taken() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let started = 1_700_000_000_000_000_000u64;
+        let t0 = std::time::Instant::now();
+        let deliver = |at: std::time::Instant, n: u32| {
+            let data = submission_of(n, LIVE_SHIELD);
+            let seqno = started + u64::from(n);
+            check.verdict_at(at, Some(&gateway), Some(seqno), &topic, &data) == Accept
+        };
+        let known = deliver(t0, 0);
+        let (windows, burst) = (4u32, 3u32);
+        let mut taken = Vec::new();
+        for w in 0..windows {
+            let at = t0 + PUBLISHER_WINDOW * (w + 1);
+            for i in (0..burst).rev() {
+                taken.push(deliver(at, 1 + w * burst + i));
+            }
+        }
+        assert!(known, "the gateway's first shield is taken");
+        assert!(
+            taken.iter().all(|t| *t),
+            "REORDERED SHIELDS IGNORED: of bursts of {burst} shields of {LIVE_SHIELD} bytes, each newest first, taken {taken:?}"
         );
     }
 
