@@ -1322,6 +1322,101 @@ mod tests {
         );
     }
 
+    /// A gateway's burst of five shields of the largest live size in one
+    /// window, in order, is taken whole and a sixth is ignored: a window
+    /// takes a megabyte of a publisher's submissions ([`PUBLISHER_BYTES`]).
+    #[test]
+    fn a_gateways_five_shields_in_a_window_are_taken_and_a_sixth_ignored() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let started = 1_700_000_000_000_000_000u64;
+        let at = std::time::Instant::now();
+        let taken: Vec<bool> = (0..6u32)
+            .map(|n| {
+                let data = submission_of(n, LIVE_SHIELD);
+                let seqno = Some(started + u64::from(n));
+                check.verdict_at(at, Some(&gateway), seqno, &topic, &data) == Accept
+            })
+            .collect();
+        assert!(
+            taken[..5].iter().all(|t| *t),
+            "GATEWAY'S BURST OF SHIELDS IGNORED: of six shields of {LIVE_SHIELD} bytes in one window, in order, taken {taken:?}"
+        );
+        assert!(
+            !taken[5],
+            "a sixth shield is past the window's bytes: {taken:?}"
+        );
+    }
+
+    /// A publisher's reordered shields held and replayed ahead of its new
+    /// ones take at most two shields of a window, so its burst of three new
+    /// shields that follows is taken whole.
+    #[test]
+    fn held_reordered_shields_leave_a_gateways_new_shields_taken() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let started = 1_700_000_000_000_000_000u64;
+        let t0 = std::time::Instant::now();
+        let deliver = |at: std::time::Instant, n: u32| {
+            let data = submission_of(n, LIVE_SHIELD);
+            let seqno = Some(started + u64::from(n));
+            check.verdict_at(at, Some(&gateway), seqno, &topic, &data) == Accept
+        };
+        let known = deliver(t0, 0) && deliver(t0, 10);
+        let at = t0 + PUBLISHER_WINDOW;
+        let replayed = (1..7).filter(|n| deliver(at, *n)).count();
+        let new: Vec<bool> = (11..14).map(|n| deliver(at, n)).collect();
+        assert!(known, "the gateway's first two shields are taken");
+        assert!(
+            new.iter().all(|t| *t) && replayed == 2,
+            "HELD REORDERED SHIELDS IGNORED NEW ONES: {replayed} of 6 held shields taken, then the gateway's 3 new ones taken {new:?}"
+        );
+    }
+
+    /// A window takes one submission over what its allowance has left, the
+    /// first of its budget, and none over what gossip carries: a reordered
+    /// or stale one over its allowance's bytes is ignored even as the first
+    /// of its kind.
+    #[test]
+    fn a_window_takes_one_submission_over_its_bytes_whatever_its_number() {
+        let mut budgets = PublisherBudgets::default();
+        let publisher = quil_p2p::PeerId::random();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let now = std::time::Instant::now();
+        let big = 2 << 20;
+        let new = budgets.taken(now, &publisher, &topic, Some(100), big);
+        let after = budgets.taken(now, &publisher, &topic, Some(102), 1);
+        let reordered = budgets.taken(now, &publisher, &topic, Some(101), big);
+        let stale = budgets.taken(now, &publisher, &topic, None, big);
+        let later = now + PUBLISHER_WINDOW;
+        let over = quil_p2p::protocol::MAX_MESSAGE_SIZE + 1;
+        let over_gossip = budgets.taken(later, &publisher, &topic, Some(200), over);
+        assert!(
+            new && !after && !reordered && !stale && !over_gossip,
+            "MORE THAN ONE SUBMISSION OVER ITS ALLOWANCE IN A WINDOW: of 2 MiB ones, new taken {new}, a byte after it {after}, reordered {reordered}, stale {stale}; one over 16 MiB first in a window taken {over_gossip}"
+        );
+    }
+
+    /// This node paces its own shields as the mesh takes them: five in a
+    /// window and a sixth refused, and those sent free their place at the
+    /// span.
+    #[test]
+    fn own_shields_are_paced_at_five_and_freed_at_the_span() {
+        let mut own = OwnSubmissions::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let t0 = std::time::Instant::now();
+        let paced: Vec<bool> = (0..6).map(|_| own.admit(t0, &topic, LIVE_SHIELD)).collect();
+        let freed = (0..5)
+            .filter(|_| own.admit(t0 + OWN_SUBMISSION_SPAN, &topic, LIVE_SHIELD))
+            .count();
+        assert!(
+            paced[..5].iter().all(|t| *t) && !paced[5] && freed == 5,
+            "OWN SHIELDS PACED WRONG: of six shields at once taken {paced:?}; {freed} of five taken at the span"
+        );
+    }
+
     /// The mesh counts the submissions it ignores by the allowance that
     /// refused them, and the log names that allowance's caps: a window's
     /// flood one past the budget, two past the reorder allowance and three
