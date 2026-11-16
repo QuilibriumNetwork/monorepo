@@ -951,6 +951,159 @@ mod tests {
         );
     }
 
+    /// A gateway not seen for a window while a flood of fresh keys, each seen
+    /// every few seconds, holds the publisher table full is no longer
+    /// tracked. Its submissions replayed then spend no budget, since none
+    /// knows which of its numbers were seen, so its new ones are all taken.
+    #[test]
+    fn a_full_table_never_charges_a_publisher_for_its_replays() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let started = 1_700_000_000_000_000_000u64;
+        let t0 = std::time::Instant::now();
+        let sent = PUBLISHER_MESSAGES;
+        let gateway_sends = |at: std::time::Instant, n: u32| {
+            let seqno = started + u64::from(n);
+            check.verdict_at(at, Some(&gateway), Some(seqno), &topic, &submission(n)) == Accept
+        };
+        let history = (0..2 * sent)
+            .filter(|n| gateway_sends(t0 + PUBLISHER_WINDOW * (n / sent), *n))
+            .count();
+        let flood: Vec<quil_p2p::PeerId> = (1..MAX_PUBLISHERS)
+            .map(|_| quil_p2p::PeerId::random())
+            .collect();
+        let data = submission(0);
+        let flood_sends = |at: std::time::Instant, seqno: u64| {
+            flood
+                .iter()
+                .filter(|key| check.verdict_at(at, Some(key), Some(seqno), &topic, &data) == Accept)
+                .count()
+        };
+        let flooded = [
+            flood_sends(t0, 1),
+            flood_sends(t0 + Duration::from_secs(290), 2),
+            flood_sends(t0 + Duration::from_secs(299), 3),
+        ];
+        assert!(
+            history == 2 * sent as usize && flooded.iter().all(|n| *n == flood.len()),
+            "the gateway's history and the flood are taken: {history}, {flooded:?}"
+        );
+        let at = t0 + Duration::from_secs(301);
+        let newcomer = quil_p2p::PeerId::random();
+        check.verdict_at(at, Some(&newcomer), Some(1), &topic, &data);
+        let replayed = (0..sent).filter(|n| gateway_sends(at, *n)).count();
+        let fresh = (2 * sent..3 * sent)
+            .filter(|n| gateway_sends(at, *n))
+            .count();
+        assert!(
+            fresh == sent as usize,
+            "REPLAY SPENT AN UNTRACKED PUBLISHER'S BUDGET: with the table full, {replayed} of {sent} replays taken, then {fresh} of the gateway's {sent} new submissions"
+        );
+    }
+
+    /// A publisher's submissions that reach a node out of order, through its
+    /// application's topic and a shard's, gossip's later hops or IWANT, are
+    /// fresh: a burst of a window's budget on each of two topics, each
+    /// delivered shuffled, is all taken.
+    #[test]
+    fn a_publishers_reordered_submissions_are_all_taken() {
+        let check = ShardMeshCheck::default();
+        let topics = [
+            quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]),
+            quil_engine::bitmasks::shard_dispatch_bitmask(&[8u8; 32]),
+        ];
+        let gateway = quil_p2p::PeerId::random();
+        let started = 1_700_000_000_000_000_000u64;
+        let t0 = std::time::Instant::now();
+        let deliver = |at: std::time::Instant, n: u32| {
+            let topic = &topics[n as usize % 2];
+            let seqno = started + u64::from(n);
+            check.verdict_at(at, Some(&gateway), Some(seqno), topic, &submission(n)) == Accept
+        };
+        let known = (0..2).filter(|n| deliver(t0, *n)).count();
+        let per_topic = PUBLISHER_MESSAGES;
+        let reversed = (0..per_topic).rev().map(|i| 2 * i + 3);
+        let strided = (0..per_topic).map(|i| 2 * ((i * 389) % per_topic) + 2);
+        let at = t0 + PUBLISHER_WINDOW;
+        let taken = reversed.chain(strided).filter(|n| deliver(at, *n)).count();
+        assert!(
+            known == 2 && taken == 2 * per_topic as usize,
+            "REORDERED SUBMISSIONS TAKEN AS STALE: {taken} of a burst of {} taken, one topic's half delivered in reverse and the other's shuffled",
+            2 * per_topic
+        );
+    }
+
+    /// Two processes signing with one identity on one topic: the one started
+    /// later numbers far above the other, so each window the earlier one's
+    /// submissions there get only the stale allowance while the later one's
+    /// are all taken; on a topic only the earlier one uses, it keeps its
+    /// budget.
+    #[test]
+    fn of_two_processes_of_one_identity_the_earlier_is_stale_on_a_shared_topic() {
+        let check = ShardMeshCheck::default();
+        let shared = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let alone = quil_engine::bitmasks::shard_dispatch_bitmask(&[8u8; 32]);
+        let identity = quil_p2p::PeerId::random();
+        let earlier = 1_700_000_000_000_000_000u64;
+        let later = earlier + 3_600_000_000_000;
+        let t0 = std::time::Instant::now();
+        let mut next = 0u32;
+        let mut deliver = |at: std::time::Instant, topic: &[u8], seqno: u64| {
+            next += 1;
+            let data = submission(next);
+            usize::from(check.verdict_at(at, Some(&identity), Some(seqno), topic, &data) == Accept)
+        };
+        let half = PUBLISHER_MESSAGES / 2;
+        let mut each_window = Vec::new();
+        for window in 0..2u32 {
+            let at = t0 + PUBLISHER_WINDOW * window;
+            let mut taken = (0, 0, 0);
+            for i in 0..half {
+                let k = u64::from(window * PUBLISHER_MESSAGES + i);
+                taken.0 += deliver(at, &shared, later + k);
+                taken.1 += deliver(at, &shared, earlier + 2 * k);
+                taken.2 += deliver(at, &alone, earlier + 2 * k + 1);
+            }
+            each_window.push(taken);
+        }
+        let expected = (half as usize, STALE_MESSAGES as usize, half as usize);
+        assert!(
+            each_window.iter().all(|taken| *taken == expected),
+            "SIBLING PROCESSES OF ONE IDENTITY NOT AS DOCUMENTED: taken each window (later on the shared topic, earlier there, earlier alone) {each_window:?}, expected {expected:?}"
+        );
+    }
+
+    /// This node's own submissions on a topic are paced by the budget over a
+    /// window and a delivery margin: past the budget one is refused until the
+    /// span after the first has passed, and one counted but not sent frees
+    /// its place at once.
+    #[test]
+    fn own_submissions_free_their_place_at_the_span_and_when_unsent() {
+        let mut own = OwnSubmissions::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let t0 = std::time::Instant::now();
+        let counted = (0..PUBLISHER_MESSAGES)
+            .filter(|_| own.admit(t0, &topic, 1))
+            .count();
+        let after_a_window = own.admit(t0 + PUBLISHER_WINDOW, &topic, 1);
+        let before_span = t0 + OWN_SUBMISSION_SPAN - Duration::from_millis(1);
+        let just_before = own.admit(before_span, &topic, 1);
+        own.unsent(t0, &topic, 1);
+        let after_unsent = own.admit(before_span, &topic, 1);
+        let at_span = (0..PUBLISHER_MESSAGES)
+            .filter(|_| own.admit(t0 + OWN_SUBMISSION_SPAN, &topic, 1))
+            .count();
+        assert!(
+            counted == PUBLISHER_MESSAGES as usize
+                && !after_a_window
+                && !just_before
+                && after_unsent
+                && at_span == PUBLISHER_MESSAGES as usize - 1,
+            "OWN SUBMISSION PACE WRONG AT ITS EDGES: {counted} counted; taken a window later {after_a_window}, just before the span {just_before}, after one unsent {after_unsent}; {at_span} taken at the span"
+        );
+    }
+
     /// A publisher's budget takes its first submission of a window whatever
     /// its size, then bounds what follows by count and bytes, and a new
     /// window renews it.
