@@ -246,6 +246,13 @@ impl CollectedMessage {
                 parts.share = held.share;
             }
         }
+        // The same message from the same sender: its record carries over.
+        copy.rank_sender = self.rank_sender;
+        copy.sender = self.sender;
+        copy.prover = self.prover;
+        copy.own = self.own;
+        copy.deferred = self.deferred;
+        copy.passed = self.passed;
         copy
     }
 
@@ -3093,11 +3100,13 @@ pub struct MessageCollector {
     /// Skipped messages ([`Self::mark_skipped`]) are held apart, so
     /// skipped junk cannot evict a taken message.
     finalized: RwLock<ConsumedSet>,
-    /// Keys of the marked messages ([`Self::mark_deferred`]) the last
-    /// [`Self::collect_for_rank`] aged out, so that a proposal carrying them
-    /// forward right after ([`Self::carry_forward`]) keeps their mark. Taken
-    /// after `buffers`.
-    aged_deferred: std::sync::Mutex<HashSet<[u8; 32]>>,
+    /// The messages the last [`Self::collect_for_rank`] aged out, whole, so
+    /// that a proposal carrying one forward right after
+    /// ([`Self::carry_forward`]) keeps its record: its sender's share, its
+    /// mark ([`Self::mark_deferred`]) and its checks. Each collection past
+    /// the first retention window replaces it, so it holds no more than one
+    /// collection took out of `buffers`. Taken after `buffers`.
+    aged: std::sync::Mutex<HashMap<[u8; 32], CollectedMessage>>,
     /// The set of CURRENT valid shard addresses (a shard `FrameHeader`'s
     /// `address` — the L2‖prefix filter). Refreshed from the shards store. Used
     /// to preemptively reject shard frames whose address is not a real current
@@ -4121,7 +4130,7 @@ impl MessageCollector {
             no_proposer: std::sync::atomic::AtomicBool::new(false),
             shard_frame_dedup: RwLock::new(HashMap::new()),
             finalized: RwLock::new(ConsumedSet::new()),
-            aged_deferred: std::sync::Mutex::new(HashSet::new()),
+            aged: std::sync::Mutex::new(HashMap::new()),
             valid_shard_addresses: RwLock::new(HashSet::new()),
             admission_refresh: std::sync::Mutex::new(AdmissionRefresh::default()),
             newest_rank: std::sync::atomic::AtomicU64::new(0),
@@ -5214,14 +5223,24 @@ impl MessageCollector {
         if rank > RETENTION_WINDOW {
             let cutoff = rank - RETENTION_WINDOW;
             let mut buffers = self.buffers.write().unwrap();
-            let mut aged = HashSet::new();
-            buffers.retain(|&r, buf| {
-                if r < cutoff {
-                    aged.extend(buf.iter().filter(|(_, m)| m.deferred).map(|(_, m)| m.hash));
+            let mut gone: Vec<u64> = buffers.keys().copied().filter(|r| *r < cutoff).collect();
+            gone.sort_unstable();
+            let mut aged: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
+            for m in gone
+                .iter()
+                .filter_map(|r| buffers.remove(r))
+                .flat_map(RankBuffer::into_messages)
+            {
+                match aged.entry(m.hash) {
+                    std::collections::hash_map::Entry::Occupied(mut held) => {
+                        held.get_mut().deferred |= m.deferred;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(m);
+                    }
                 }
-                r >= cutoff
-            });
-            *self.aged_deferred.lock().unwrap() = aged;
+            }
+            *self.aged.lock().unwrap() = aged;
         }
 
         messages
@@ -6637,59 +6656,57 @@ impl MessageCollector {
     /// other work never ages them out, including one its own collection has
     /// just aged out; a message nobody holds back ages out as before.
     /// Messages already consumed by a finalized frame are not held again, and
-    /// none displaces what arrived at `rank`.
+    /// none displaces what arrived at `rank`. A carried message keeps its
+    /// record, so it stays charged to its sender's share at `rank`.
     pub fn carry_forward(&self, rank: u64, raw_msgs: &[Vec<u8>]) {
         self.note_rank(rank);
         if raw_msgs.is_empty() {
             return;
         }
-        let mut carried: Vec<CollectedMessage> = {
+        let carried: Vec<([u8; 32], &Vec<u8>)> = {
             let finalized = self.finalized.read().unwrap();
             let mut seen = HashSet::new();
             raw_msgs
                 .iter()
-                .map(|data| CollectedMessage::new(data.clone()))
-                .filter(|m| !finalized.contains(&m.hash) && seen.insert(m.hash))
+                .map(|data| (message_key(data), data))
+                .filter(|(hash, _)| !finalized.contains(hash) && seen.insert(*hash))
                 .collect()
         };
         let mut buffers = self.buffers.write().unwrap();
-        // A carried message keeps its mark ([`Self::mark_deferred`]), also
-        // one the last collection aged out.
-        {
-            let aged = self.aged_deferred.lock().unwrap();
-            for m in &mut carried {
-                m.deferred =
-                    aged.contains(&m.hash) || buffers.values().any(|buf| buf.deferred(&m.hash));
-            }
-        }
-        let arrived = buffers.remove(&rank).unwrap_or_else(RankBuffer::new);
-        let (mut rest_count, mut rest_bytes) = (arrived.len(), arrived.bytes);
+        let mut aged = self.aged.lock().unwrap();
+        let mut arrived = buffers.remove(&rank).unwrap_or_else(RankBuffer::new);
         let mut target = RankBuffer::new();
-        let mut moved = HashSet::new();
-        for m in carried {
-            let already = arrived.contains(&m.hash);
-            let (count, bytes) = if already { (0, 0) } else { (1, m.data.len()) };
-            if target.len() + rest_count + count > MAX_MESSAGES_PER_RANK
-                || target.bytes + rest_bytes + bytes > MAX_BYTES_PER_RANK
+        for (hash, data) in carried {
+            let already = arrived.contains(&hash);
+            let (count, bytes) = if already { (0, 0) } else { (1, data.len()) };
+            if target.len() + arrived.len() + count > MAX_MESSAGES_PER_RANK
+                || target.bytes + arrived.bytes + bytes > MAX_BYTES_PER_RANK
             {
                 continue;
             }
-            if already {
-                rest_count -= 1;
-                rest_bytes -= m.data.len();
+            // The held record itself moves, so the message keeps its sender's
+            // share, its mark ([`Self::mark_deferred`], also one the last
+            // collection aged out) and its checks. Only a message this
+            // collector never held, or no longer holds, is made from its
+            // bytes, and charged to nobody.
+            let aged_copy = aged.remove(&hash);
+            let deferred = arrived.deferred(&hash)
+                || buffers.values().any(|buf| buf.deferred(&hash))
+                || aged_copy.as_ref().is_some_and(|m| m.deferred);
+            let mut held = arrived.take(&hash);
+            for buf in buffers.values_mut() {
+                if let Some(copy) = buf.take(&hash) {
+                    held.get_or_insert(copy);
+                }
             }
-            let hash = m.hash;
-            if matches!(target.add(m), AddOutcome::Added) {
-                moved.insert(hash);
-            }
+            let mut m = held
+                .or(aged_copy)
+                .unwrap_or_else(|| CollectedMessage::new(data.clone()));
+            m.deferred = deferred;
+            target.add(m);
         }
         for m in arrived.into_messages() {
-            if !moved.contains(&m.hash) {
-                target.add(m);
-            }
-        }
-        for buf in buffers.values_mut() {
-            buf.retain(|m| !moved.contains(&m.hash));
+            target.add(m);
         }
         buffers.insert(rank, target);
         buffers.retain(|_, b| !b.is_empty());
