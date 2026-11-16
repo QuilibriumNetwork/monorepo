@@ -342,15 +342,18 @@ impl ShardMeshCheck {
             return verdict;
         };
         let mut state = self.state.lock().unwrap();
-        if state
+        match state
             .publishers
             .admit(now, publisher, bitmask, seqno, data.len())
         {
-            state.log.taken(now);
-            quil_p2p::ValidationResult::Accept
-        } else {
-            state.log.refused(now, publisher, bitmask);
-            quil_p2p::ValidationResult::Ignore
+            Ok(()) => {
+                state.log.taken(now);
+                quil_p2p::ValidationResult::Accept
+            }
+            Err(number) => {
+                state.log.refused(now, publisher, bitmask, number);
+                quil_p2p::ValidationResult::Ignore
+            }
         }
     }
 }
@@ -359,18 +362,27 @@ impl ShardMeshCheck {
 /// topic in a [`PUBLISHER_WINDOW`], and their bytes ([`PUBLISHER_BYTES`]).
 /// A topic is an application's, which all its shards share, or a shard's
 /// dispatch topic, so a gateway's budget covers all its submissions to an
-/// application. The budget is an eighth of a relaying peer's share of a
-/// shard mempool's rank (8192 messages and 8 MiB). With the reorder and
-/// stale allowances ([`REORDER_MESSAGES`], [`STALE_MESSAGES`]), however the
+/// application. With the reorder and stale allowances
+/// ([`REORDER_MESSAGES`], [`STALE_MESSAGES`]) a window takes 1152 of a
+/// publisher's submissions and 1 MiB, about an eighth of a relaying peer's
+/// share of a shard mempool's rank (8192 messages and 8 MiB). However the
 /// peers relaying a flood split it, a rank lasting under eight windows
 /// keeps room in each one's share; one peer relaying one publisher's flood
 /// fills its share in the eighth window of a rank that does not advance,
-/// such as a stalled shard's. A flood signed by a fresh key per message is
-/// not bounded here. A frame is due every window, and an honest node
-/// submits far less; a gateway's rate is not measured. A publisher's first
-/// submission of a window passes whatever its size, as a mempool takes it.
+/// such as a stalled shard's: by count, and by bytes for submissions up to
+/// a live shield's size, six a window. Larger ones fill it sooner, as each
+/// kind's first submission of a window passes whatever its size, as a
+/// mempool takes it. A flood signed by a fresh key per message is not
+/// bounded here. A frame is due every window, and an honest node submits
+/// far less; a gateway's rate is not measured.
 const PUBLISHER_MESSAGES: u32 = 1024;
-const PUBLISHER_BYTES: usize = 1 << 20;
+/// The budget's bytes hold three shields, the largest submissions live, and
+/// the reorder allowance's two, so a burst of up to three a window is taken
+/// in any order ([`SHIELD_BYTES`]).
+const PUBLISHER_BYTES: usize = 3 * SHIELD_BYTES;
+/// The size the budget and the reorder allowance give a shield: a regular
+/// node saw shields of 173,150 to 177,518 bytes (2026-11-14 to 11-16).
+const SHIELD_BYTES: usize = 192 << 10;
 const PUBLISHER_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// What a window takes, apart from the budget, of a publisher's reordered
 /// submissions on a topic: those numbered below the highest seen there, not
@@ -381,9 +393,10 @@ const PUBLISHER_WINDOW: std::time::Duration = std::time::Duration::from_secs(10)
 /// seen spends the budget, so such replays can have a publisher's reordered
 /// submissions ignored, never its new ones, and each held number is
 /// reordered once. A live publisher's reordered submissions in a window are
-/// far fewer than the allowance's count.
+/// far fewer than the allowance's count; its bytes hold two shields, those
+/// below the newest of a burst of three ([`PUBLISHER_BYTES`]).
 const REORDER_MESSAGES: u32 = PUBLISHER_MESSAGES / 16;
-const REORDER_BYTES: usize = PUBLISHER_BYTES / 16;
+const REORDER_BYTES: usize = 2 * SHIELD_BYTES;
 /// What a window takes, apart from the budget, of a publisher's stale
 /// submissions on a topic: those without a sequence number, or whose number
 /// this node has seen there or is over [`SEEN_SPAN`] below the highest seen
@@ -393,7 +406,8 @@ const REORDER_BYTES: usize = PUBLISHER_BYTES / 16;
 /// one comes from a sibling process of its identity or a process whose
 /// clock was stepped back ([`SeenNumbers`]).
 const STALE_MESSAGES: u32 = PUBLISHER_MESSAGES / 16;
-const STALE_BYTES: usize = PUBLISHER_BYTES / 16;
+const STALE_BYTES: usize = 64 << 10;
+const _: () = assert!(PUBLISHER_BYTES + REORDER_BYTES + STALE_BYTES == 1 << 20);
 /// The publishers and topics tracked at once. Past it, once a window has
 /// pruned those not seen for a window, a new one is taken untracked: neither
 /// counted nor charged. The bound keeps the check's memory, and a flood
@@ -458,7 +472,7 @@ impl PublisherBudgets {
     /// Whether `publisher` may have a submission numbered `seqno`, of `len`
     /// bytes, taken on `bitmask` at `now`: from its budget if numbered above
     /// all seen, else from its reorder or stale allowance ([`Number`]); it is
-    /// counted if so.
+    /// counted if so. A refused one is refused by its number's kind.
     fn admit(
         &mut self,
         now: std::time::Instant,
@@ -466,20 +480,20 @@ impl PublisherBudgets {
         bitmask: &[u8],
         seqno: Option<u64>,
         len: usize,
-    ) -> bool {
+    ) -> Result<(), Number> {
         let key = (*publisher, bitmask.to_vec());
         if !self.windows.contains_key(&key) && self.windows.len() >= MAX_PUBLISHERS {
             if self
                 .pruned
                 .is_some_and(|at| now.saturating_duration_since(at) < PUBLISHER_WINDOW)
             {
-                return true;
+                return Ok(());
             }
             self.pruned = Some(now);
             self.windows
                 .retain(|_, w| now.saturating_duration_since(w.seen) < PUBLISHER_WINDOW);
             if self.windows.len() >= MAX_PUBLISHERS {
-                return true;
+                return Ok(());
             }
         }
         let window = self.windows.entry(key).or_insert(PublisherWindow {
@@ -497,10 +511,16 @@ impl PublisherBudgets {
             window.reordered = Allowance::default();
             window.stale = Allowance::default();
         }
-        match window.numbers.record(seqno) {
+        let number = window.numbers.record(seqno);
+        let taken = match number {
             Number::New => window.fresh.take(len, PUBLISHER_MESSAGES, PUBLISHER_BYTES),
             Number::Reordered => window.reordered.take(len, REORDER_MESSAGES, REORDER_BYTES),
             Number::Stale => window.stale.take(len, STALE_MESSAGES, STALE_BYTES),
+        };
+        if taken {
+            Ok(())
+        } else {
+            Err(number)
         }
     }
 }
@@ -535,6 +555,18 @@ enum Number {
     Reordered,
     /// Seen, far below the highest, below the first seen, or unnumbered.
     Stale,
+}
+
+impl Number {
+    /// The allowance a window takes such submissions from, for the log: its
+    /// name and its count and bytes.
+    fn allowance(self) -> (&'static str, u32, usize) {
+        match self {
+            Number::New => ("budget", PUBLISHER_MESSAGES, PUBLISHER_BYTES),
+            Number::Reordered => ("reorder", REORDER_MESSAGES, REORDER_BYTES),
+            Number::Stale => ("stale", STALE_MESSAGES, STALE_BYTES),
+        }
+    }
 }
 
 impl SeenNumbers {
@@ -667,13 +699,15 @@ pub(crate) fn own_submission_unsent(at: std::time::Instant, bitmask: &[u8], len:
     OWN_SUBMISSIONS.lock().unwrap().unsent(at, bitmask, len);
 }
 
-/// A stretch of submissions the mesh ignored over their publisher's budget:
-/// its start, a line a minute while it lasts and its end.
+/// A stretch of submissions the mesh ignored over their publisher's budget
+/// or allowances: its start, a line a minute while it lasts and its end.
+/// Each count is by the kind of the submissions' numbers ([`Number`]), the
+/// allowance that refused them: new, reordered and stale.
 #[derive(Default)]
 struct BudgetLog {
     /// Refusals since the last line.
-    unreported: u64,
-    total: u64,
+    unreported: [u64; 3],
+    total: [u64; 3],
     /// When the stretch began, the last line and the last refusal.
     began: Option<std::time::Instant>,
     logged: Option<std::time::Instant>,
@@ -683,9 +717,15 @@ struct BudgetLog {
 const BUDGET_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl BudgetLog {
-    fn refused(&mut self, now: std::time::Instant, publisher: &quil_p2p::PeerId, bitmask: &[u8]) {
-        self.unreported += 1;
-        self.total += 1;
+    fn refused(
+        &mut self,
+        now: std::time::Instant,
+        publisher: &quil_p2p::PeerId,
+        bitmask: &[u8],
+        number: Number,
+    ) {
+        self.unreported[number as usize] += 1;
+        self.total[number as usize] += 1;
         self.refused = Some(now);
         let began = *self.began.get_or_insert(now);
         if self
@@ -695,17 +735,22 @@ impl BudgetLog {
             return;
         }
         self.logged = Some(now);
+        let [new, reordered, stale] = std::mem::take(&mut self.unreported);
+        let (allowance, max_messages, max_bytes) = number.allowance();
         warn!(
             scope = "network",
             action = "wait",
             publisher = %publisher,
             topic = %hex::encode(bitmask),
-            ignored = std::mem::take(&mut self.unreported),
+            allowance,
+            ignored_new = new,
+            ignored_reordered = reordered,
+            ignored_stale = stale,
             for_secs = now.saturating_duration_since(began).as_secs(),
-            max_messages = PUBLISHER_MESSAGES,
-            max_bytes = PUBLISHER_BYTES,
+            max_messages,
+            max_bytes,
             window_secs = PUBLISHER_WINDOW.as_secs(),
-            "gossip mesh: ignoring a publisher's shard submissions over its budget, so its flood neither fills this node's mempool nor is relayed; ignored counts them since the previous line, publisher and topic name the latest. Nothing to do: other publishers' submissions are still taken and relayed. Ends a minute after the last one"
+            "gossip mesh: ignoring a publisher's shard submissions over its budget (new ones) or its reorder or stale allowance (numbered below its newest), so its flood neither fills this node's mempool nor is relayed; ignored_* count them by kind since the previous line, publisher, topic and allowance with its caps name the latest. Nothing to do: other publishers' submissions are still taken and relayed. Ends a minute after the last one"
         );
     }
 
@@ -716,10 +761,13 @@ impl BudgetLog {
         if now.saturating_duration_since(refused) < BUDGET_LOG_EVERY {
             return;
         }
+        let [new, reordered, stale] = self.total;
         info!(
-            ignored_total = self.total,
+            ignored_new = new,
+            ignored_reordered = reordered,
+            ignored_stale = stale,
             lasted_secs = refused.saturating_duration_since(began).as_secs(),
-            "gossip mesh: taking every publisher's shard submissions within its budget again"
+            "gossip mesh: taking every publisher's shard submissions within its budget and allowances again"
         );
         *self = Self::default();
     }
@@ -860,6 +908,20 @@ mod tests {
         let (listen, node) = p2p_node_config(&p2p, 2);
         assert_eq!(listen, p2p.listen_multiaddr);
         assert!(node.additional_listen_multiaddrs.is_empty());
+    }
+
+    impl PublisherBudgets {
+        /// Whether [`PublisherBudgets::admit`] takes the submission.
+        fn taken(
+            &mut self,
+            now: std::time::Instant,
+            publisher: &quil_p2p::PeerId,
+            bitmask: &[u8],
+            seqno: Option<u64>,
+            len: usize,
+        ) -> bool {
+            self.admit(now, publisher, bitmask, seqno, len).is_ok()
+        }
     }
 
     /// A message bundle of one operation, distinct for each `n`, as a wallet's
@@ -1150,19 +1212,19 @@ mod tests {
         let history = (0..held)
             .filter(|n| {
                 let at = t0 + PUBLISHER_WINDOW * *n;
-                budgets.admit(at, &gateway, &topic, Some(started + u64::from(*n)), shield)
+                budgets.taken(at, &gateway, &topic, Some(started + u64::from(*n)), shield)
             })
             .count();
         let last = t0 + PUBLISHER_WINDOW * (held - 1);
         for _ in 1..MAX_PUBLISHERS {
-            budgets.admit(last, &quil_p2p::PeerId::random(), &topic, Some(1), 1);
+            budgets.taken(last, &quil_p2p::PeerId::random(), &topic, Some(1), 1);
         }
         let full = budgets.windows.len();
         let at = last + Duration::from_secs(301);
-        budgets.admit(at, &quil_p2p::PeerId::random(), &topic, Some(1), 1);
+        budgets.taken(at, &quil_p2p::PeerId::random(), &topic, Some(1), 1);
         let key = (gateway, topic.clone());
         let pruned = !budgets.windows.contains_key(&key);
-        let remade = budgets.admit(at, &gateway, &topic, Some(started), shield)
+        let remade = budgets.taken(at, &gateway, &topic, Some(started), shield)
             && budgets.windows.contains_key(&key);
         assert!(
             history == held as usize && full == MAX_PUBLISHERS && pruned && remade,
@@ -1170,16 +1232,16 @@ mod tests {
         );
         let next = started + u64::from(held);
         let first_new = at + PUBLISHER_WINDOW;
-        let mut taken = vec![budgets.admit(first_new, &gateway, &topic, Some(next), shield)];
+        let mut taken = vec![budgets.taken(first_new, &gateway, &topic, Some(next), shield)];
         let mut replayed = 0;
         for w in 0..windows {
             let now = at + PUBLISHER_WINDOW * (w + 2);
             for j in 0..per_window {
                 let old = started + 1 + u64::from(w * per_window + j);
-                replayed += usize::from(budgets.admit(now, &gateway, &topic, Some(old), shield));
+                replayed += usize::from(budgets.taken(now, &gateway, &topic, Some(old), shield));
             }
             let new = next + 1 + u64::from(w);
-            taken.push(budgets.admit(now, &gateway, &topic, Some(new), shield));
+            taken.push(budgets.taken(now, &gateway, &topic, Some(new), shield));
         }
         assert!(
             taken.iter().all(|t| *t),
@@ -1257,6 +1319,42 @@ mod tests {
         assert!(
             taken.iter().all(|t| *t),
             "REORDERED SHIELDS IGNORED: of bursts of {burst} shields of {LIVE_SHIELD} bytes, each newest first, taken {taken:?}"
+        );
+    }
+
+    /// The mesh counts the submissions it ignores by the allowance that
+    /// refused them, and the log names that allowance's caps: a window's
+    /// flood one past the budget, two past the reorder allowance and three
+    /// past the stale one is ignored as one, two and three of each.
+    #[test]
+    fn ignored_submissions_are_counted_by_the_allowance_that_refused_them() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let publisher = quil_p2p::PeerId::random();
+        let at = std::time::Instant::now();
+        let base = 1u64 << 40;
+        let mut n = 0u32;
+        let mut deliver = |seqno: Option<u64>| {
+            n += 1;
+            check.verdict_at(at, Some(&publisher), seqno, &topic, &submission(n)) == Accept
+        };
+        let new = (0..=u64::from(PUBLISHER_MESSAGES))
+            .filter(|i| deliver(Some(base + 2 * i)))
+            .count();
+        let reordered = (0..u64::from(REORDER_MESSAGES) + 2)
+            .filter(|i| deliver(Some(base + 2047 - 2 * i)))
+            .count();
+        let stale = (0..STALE_MESSAGES + 3).filter(|_| deliver(None)).count();
+        let caps = [Number::New, Number::Reordered, Number::Stale].map(|k| k.allowance().1);
+        assert_eq!(
+            [new, reordered, stale],
+            caps.map(|c| c as usize),
+            "each allowance takes its own count"
+        );
+        let ignored = check.state.lock().unwrap().log.total;
+        assert!(
+            ignored == [1, 2, 3],
+            "IGNORED SUBMISSIONS NOT COUNTED BY ALLOWANCE: new, reordered and stale ignored {ignored:?}, not [1, 2, 3]"
         );
     }
 
@@ -1394,16 +1492,16 @@ mod tests {
         let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
         let now = std::time::Instant::now();
         let big = 12 << 20;
-        let first = budgets.admit(now, &publisher, &topic, Some(1), big);
-        let second = budgets.admit(now, &publisher, &topic, Some(2), 1);
-        let renewed = budgets.admit(now + PUBLISHER_WINDOW, &publisher, &topic, Some(3), big);
+        let first = budgets.taken(now, &publisher, &topic, Some(1), big);
+        let second = budgets.taken(now, &publisher, &topic, Some(2), 1);
+        let renewed = budgets.taken(now + PUBLISHER_WINDOW, &publisher, &topic, Some(3), big);
         assert!(
             first && !second && renewed,
             "BIG SUBMISSION REFUSED AT THE MESH: a 12 MiB first submission taken {first}, a byte after it {second}, a 12 MiB one a window later {renewed}"
         );
         let later = now + 2 * PUBLISHER_WINDOW;
         let taken = (0..PUBLISHER_MESSAGES + 1)
-            .filter(|n| budgets.admit(later, &publisher, &topic, Some(u64::from(*n) + 10), 1))
+            .filter(|n| budgets.taken(later, &publisher, &topic, Some(u64::from(*n) + 10), 1))
             .count();
         assert_eq!(
             taken, PUBLISHER_MESSAGES as usize,
@@ -1411,7 +1509,7 @@ mod tests {
         );
         let other = quil_p2p::PeerId::random();
         assert!(
-            budgets.admit(later, &other, &topic, Some(1), 1),
+            budgets.taken(later, &other, &topic, Some(1), 1),
             "another publisher is taken"
         );
     }
