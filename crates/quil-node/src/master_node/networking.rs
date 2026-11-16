@@ -1631,6 +1631,34 @@ mod tests {
         );
     }
 
+    /// This node sends its own submission over the budget's bytes when
+    /// nothing else on its topic was sent in the span, as the mesh takes a
+    /// window's first whatever its size: 2 MiB on an empty span is taken and
+    /// then holds the span alone; after a byte it waits until the span has
+    /// passed. Up to what gossip carries is taken, a byte more never.
+    #[test]
+    fn an_own_submission_over_its_bytes_goes_out_alone_in_a_span() {
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let big = 2 << 20;
+        let t0 = std::time::Instant::now();
+        let mut own = OwnSubmissions::default();
+        let empty = own.admit(t0, &topic, big);
+        let byte_after = own.admit(t0, &topic, 1);
+        let mut own = OwnSubmissions::default();
+        let byte = own.admit(t0, &topic, 1);
+        let at_once = own.admit(t0, &topic, big);
+        let before_span = t0 + OWN_SUBMISSION_SPAN - Duration::from_millis(1);
+        let just_before = own.admit(before_span, &topic, big);
+        let at_span = own.admit(t0 + OWN_SUBMISSION_SPAN, &topic, big);
+        let max = quil_engine::message_collector::MAX_SUBMISSION_BYTES;
+        let gossip = OwnSubmissions::default().admit(t0, &topic, max);
+        let over = OwnSubmissions::default().admit(t0, &topic, max + 1);
+        assert!(
+            empty && !byte_after && byte && !at_once && !just_before && at_span && gossip && !over,
+            "OWN SUBMISSION OVER ITS BYTES REFUSED ON A QUIET SPAN: 2 MiB on an empty span taken {empty}, a byte after it {byte_after}; after a byte, 2 MiB at once {at_once}, 1 ms before the span {just_before}, at the span {at_span}; {max} bytes on an empty span {gossip}, a byte more {over}"
+        );
+    }
+
     /// A publisher's budget takes its first submission of a window whatever
     /// its size, then bounds what follows by count and bytes, and a new
     /// window renews it.
