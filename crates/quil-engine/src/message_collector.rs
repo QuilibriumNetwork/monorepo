@@ -8227,6 +8227,20 @@ mod tests {
         );
     }
 
+    /// A peer's bundle over what gossip carries, 16 MiB, never goes in, even
+    /// while the peer holds nothing in the rank: a share's room for one
+    /// bundle over its bytes is for a bundle a submission topic can carry.
+    #[test]
+    fn a_peers_share_takes_no_bundle_over_what_gossip_carries() {
+        let mc = MessageCollector::new();
+        let over = vec![1u8; quil_p2p::protocol::MAX_MESSAGE_SIZE + 1];
+        let outcome = mc.add_message_outcome_by(1, over, Provenance::Prover, b"peer");
+        assert!(
+            outcome == SubmitOutcome::Filtered(Refusal::RankFull),
+            "BUNDLE OVER WHAT GOSSIP CARRIES TAKEN: a 16 MiB and one byte bundle from a peer holding nothing got {outcome:?}"
+        );
+    }
+
     /// A peer refused over its share of a rank has its bundles taken by the
     /// next rank: a share is per rank, not a ban.
     #[test]
