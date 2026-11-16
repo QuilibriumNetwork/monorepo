@@ -1,3 +1,4 @@
+use quil_engine::message_collector::allowance_takes;
 use tracing::{info, warn};
 
 use quil_lifecycle::Supervisor;
@@ -368,20 +369,23 @@ impl ShardMeshCheck {
 /// share of a shard mempool's rank (8192 messages and 8 MiB). However the
 /// peers relaying a flood split it, a rank lasting under eight windows
 /// keeps room in each one's share; one peer relaying one publisher's flood
-/// fills its share in the eighth window of a rank that does not advance,
-/// such as a stalled shard's: by count, and by bytes for submissions up to
-/// a live shield's size, six a window. Larger ones fill it sooner, as each
-/// kind's first submission of a window passes whatever its size, as a
-/// mempool takes it. A flood signed by a fresh key per message is not
-/// bounded here. A frame is due every window, and an honest node submits
-/// far less; a gateway's rate is not measured.
+/// keeps room through seven windows of a rank that does not advance, such
+/// as a stalled shard's, and fills it in the eighth by count. By bytes the
+/// bound holds for submissions up to a megabyte. Legal bundles are larger
+/// (a vertex add holds up to 5 MiB), so a window takes one submission over
+/// what its budget has left, its first new one up to what gossip carries
+/// (`allowance_takes`); a flood of those fills a share in a window or two.
+/// A flood signed by a fresh key per message is not bounded here. A frame
+/// is due every window, and an honest node submits far less; a gateway's
+/// rate is not measured.
 const PUBLISHER_MESSAGES: u32 = 1024;
-/// The budget's bytes hold three shields, the largest submissions live, and
-/// the reorder allowance's two, so a burst of up to three a window is taken
-/// in any order ([`SHIELD_BYTES`]).
-const PUBLISHER_BYTES: usize = 3 * SHIELD_BYTES;
-/// The size the budget and the reorder allowance give a shield: a regular
-/// node saw shields of 173,150 to 177,518 bytes (2026-11-14 to 11-16).
+/// The bytes a window takes of a publisher's submissions on a topic, of
+/// every kind: five shields, the largest submissions live, in order. Its
+/// reordered and stale ones take at most their allowances' bytes of it, so
+/// replays leave its new ones three shields ([`SHIELD_BYTES`]).
+const PUBLISHER_BYTES: usize = 1 << 20;
+/// The size the allowances give a shield: a regular node saw shields of
+/// 173,150 to 177,518 bytes (2026-11-14 to 11-16).
 const SHIELD_BYTES: usize = 192 << 10;
 const PUBLISHER_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// What a window takes, apart from the budget, of a publisher's reordered
@@ -394,7 +398,8 @@ const PUBLISHER_WINDOW: std::time::Duration = std::time::Duration::from_secs(10)
 /// submissions ignored, never its new ones, and each held number is
 /// reordered once. A live publisher's reordered submissions in a window are
 /// far fewer than the allowance's count; its bytes hold two shields, those
-/// below the newest of a burst of three ([`PUBLISHER_BYTES`]).
+/// below the newest of a burst of three, and are part of the window's
+/// ([`PUBLISHER_BYTES`]).
 const REORDER_MESSAGES: u32 = PUBLISHER_MESSAGES / 16;
 const REORDER_BYTES: usize = 2 * SHIELD_BYTES;
 /// What a window takes, apart from the budget, of a publisher's stale
@@ -407,7 +412,7 @@ const REORDER_BYTES: usize = 2 * SHIELD_BYTES;
 /// clock was stepped back ([`SeenNumbers`]).
 const STALE_MESSAGES: u32 = PUBLISHER_MESSAGES / 16;
 const STALE_BYTES: usize = 64 << 10;
-const _: () = assert!(PUBLISHER_BYTES + REORDER_BYTES + STALE_BYTES == 1 << 20);
+const _: () = assert!(PUBLISHER_BYTES - REORDER_BYTES - STALE_BYTES >= 3 * SHIELD_BYTES);
 /// The publishers and topics tracked at once. Past it, once a window has
 /// pruned those not seen for a window, a new one is taken untracked: neither
 /// counted nor charged. The bound keeps the check's memory, and a flood
@@ -445,7 +450,8 @@ struct PublisherWindow {
     stale: Allowance,
 }
 
-/// The submissions a window took of one kind and their bytes.
+/// The submissions a window took of one kind and their bytes, part of the
+/// window's ([`PUBLISHER_BYTES`]).
 #[derive(Default)]
 struct Allowance {
     messages: u32,
@@ -454,11 +460,21 @@ struct Allowance {
 
 impl Allowance {
     /// Whether a submission of `len` bytes fits under `max_messages` and
-    /// `max_bytes`, the first of the window whatever its size; it is counted
-    /// if so.
-    fn take(&mut self, len: usize, max_messages: u32, max_bytes: usize) -> bool {
-        if self.messages >= max_messages
-            || (self.messages > 0 && self.bytes.saturating_add(len) > max_bytes)
+    /// `max_bytes` and, with the `window` bytes all kinds took, under the
+    /// window's ([`PUBLISHER_BYTES`]); only the budget's first may be over
+    /// what is left (`oversized`, `allowance_takes`). It is counted if so.
+    fn take(
+        &mut self,
+        window: usize,
+        len: usize,
+        max_messages: u32,
+        max_bytes: usize,
+        oversized: bool,
+    ) -> bool {
+        let count = self.messages as usize;
+        let max_count = max_messages as usize;
+        if !allowance_takes(count, self.bytes, len, max_count, max_bytes, oversized)
+            || !allowance_takes(count, window, len, max_count, PUBLISHER_BYTES, oversized)
         {
             return false;
         }
@@ -512,10 +528,19 @@ impl PublisherBudgets {
             window.stale = Allowance::default();
         }
         let number = window.numbers.record(seqno);
+        let bytes = window.fresh.bytes + window.reordered.bytes + window.stale.bytes;
         let taken = match number {
-            Number::New => window.fresh.take(len, PUBLISHER_MESSAGES, PUBLISHER_BYTES),
-            Number::Reordered => window.reordered.take(len, REORDER_MESSAGES, REORDER_BYTES),
-            Number::Stale => window.stale.take(len, STALE_MESSAGES, STALE_BYTES),
+            Number::New => window
+                .fresh
+                .take(bytes, len, PUBLISHER_MESSAGES, PUBLISHER_BYTES, true),
+            Number::Reordered => {
+                window
+                    .reordered
+                    .take(bytes, len, REORDER_MESSAGES, REORDER_BYTES, false)
+            }
+            Number::Stale => window
+                .stale
+                .take(bytes, len, STALE_MESSAGES, STALE_BYTES, false),
         };
         if taken {
             Ok(())
@@ -657,9 +682,8 @@ impl OwnSubmissions {
         });
         let sent = self.topics.entry(bitmask.to_vec()).or_default();
         let bytes = sent.iter().map(|(_, len)| *len).sum::<usize>();
-        if sent.len() >= PUBLISHER_MESSAGES as usize
-            || (!sent.is_empty() && bytes.saturating_add(len) > PUBLISHER_BYTES)
-        {
+        let max_count = PUBLISHER_MESSAGES as usize;
+        if !allowance_takes(sent.len(), bytes, len, max_count, PUBLISHER_BYTES, true) {
             return false;
         }
         sent.push_back((now, len));
@@ -678,11 +702,19 @@ impl OwnSubmissions {
 
 /// Counts this node's submission of `len` bytes on `bitmask` against what
 /// every node takes from one publisher ([`OwnSubmissions`]): the time it was
-/// counted at, or the refusal to retry it past that.
+/// counted at, or the refusal to retry it past that. One over what gossip
+/// carries is refused not to retry before the budget, and counts nothing:
+/// no resend makes it fit, so a full budget must not ask for one.
 pub(crate) fn own_submission_counted(
     bitmask: &[u8],
     len: usize,
 ) -> Result<std::time::Instant, quil_rpc::SubmitRefusal> {
+    let limit = quil_engine::message_collector::MAX_SUBMISSION_BYTES;
+    if len > limit {
+        return Err(quil_rpc::SubmitRefusal::invalid(format!(
+            "submission too large for gossip (MessageTooLarge): {len} bytes, over the {limit} any node carries; no resend can make it fit"
+        )));
+    }
     let now = std::time::Instant::now();
     if OWN_SUBMISSIONS.lock().unwrap().admit(now, bitmask, len) {
         return Ok(now);
@@ -1100,11 +1132,11 @@ mod tests {
 
     /// One publisher's flood of shields of the largest live size, relayed by
     /// one peer into a rank that does not advance, leaves room in the peer's
-    /// share for an honest shield through seven windows and fills it in the
-    /// eighth, as the flood of small submissions does by count. The flood
-    /// uses each window's whole budget and its reorder and stale allowances.
+    /// share for an honest shield through eight windows, as the flood of
+    /// small submissions does by count through seven: a window takes five of
+    /// its new, reordered and stale shields, a megabyte of all three kinds.
     #[test]
-    fn one_publishers_flood_of_shields_through_one_peer_fills_its_share_in_eight_windows() {
+    fn one_publishers_flood_of_shields_through_one_peer_leaves_room_for_eight_windows() {
         let check = ShardMeshCheck::default();
         let mempool = quil_engine::message_collector::MessageCollector::new();
         let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
@@ -1137,8 +1169,8 @@ mod tests {
             "ONE PUBLISHER'S SHIELDS FILLED A PEER'S SHARE BEFORE EIGHT WINDOWS: no room for an honest shield after seven windows; shields of {LIVE_SHIELD} bytes taken each window {flooded:?}"
         );
         assert!(
-            !room[1],
-            "the share fills in the eighth window, as the budget's documentation states: shields taken each window {flooded:?}"
+            room[1] && flooded.iter().all(|n| *n == 5),
+            "a window takes five shields and the share keeps room in the eighth: shields taken each window {flooded:?}, room {room:?}"
         );
     }
 
@@ -1574,6 +1606,28 @@ mod tests {
                 && after_unsent
                 && at_span == PUBLISHER_MESSAGES as usize - 1,
             "OWN SUBMISSION PACE WRONG AT ITS EDGES: {counted} counted; taken a window later {after_a_window}, just before the span {just_before}, after one unsent {after_unsent}; {at_span} taken at the span"
+        );
+    }
+
+    /// A submission of this node's over what gossip carries is refused not to
+    /// retry even while its budget is full, and leaves the budget as it was:
+    /// a refusal to retry it would ask for resends no node ever takes.
+    #[test]
+    fn an_own_submission_over_gossip_at_its_budget_is_too_large_and_uncounted() {
+        let topic = quil_engine::bitmasks::app_prover_bitmask(&[0x49u8; 32]);
+        let full = own_submission_counted(&topic, PUBLISHER_BYTES);
+        let held = || OWN_SUBMISSIONS.lock().unwrap().topics.get(&topic).cloned();
+        let before = held();
+        let over = own_submission_counted(&topic, quil_p2p::protocol::MAX_MESSAGE_SIZE + 1);
+        let after = held();
+        assert!(
+            full.is_ok()
+                && over
+                    .as_ref()
+                    .is_err_and(|refusal| !refusal.retry && refusal.reason.contains("too large"))
+                && before.as_ref().is_some_and(|sent| sent.len() == 1)
+                && after == before,
+            "OVERSIZED OWN SUBMISSION REFUSED AS OVER BUDGET: a full budget {full:?}, then one over gossip got {over:?}; held before {before:?}, after {after:?}"
         );
     }
 
