@@ -2898,18 +2898,6 @@ mod tests {
     /// that holds each submission for `delay` before taking it. Returns its
     /// address and [`Counts`].
     async fn counting_archive(delay: Duration) -> (String, Counts) {
-        use quil_types::proto::global::global_service_server::GlobalServiceServer;
-        use quil_types::proto::global::GlobalFrame;
-        use tokio::net::TcpListener;
-        struct NoFrames;
-        impl quil_rpc::FrameLookup for NoFrames {
-            fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
-                Err("no frames".into())
-            }
-            fn get_frame(&self, _frame_number: u64) -> Result<GlobalFrame, String> {
-                Err("no frames".into())
-            }
-        }
         let counts = Counts::default();
         let holding = Arc::new(AtomicUsize::new(0));
         let handler: quil_rpc::SubmitHandler = {
@@ -2926,11 +2914,30 @@ mod tests {
                 })
             })
         };
+        let address = serve_archive(handler, counts.accepted.clone()).await;
+        (address, counts)
+    }
+
+    /// An archive's peer listener (a PQNoise handshake, then `GlobalService`)
+    /// whose submissions `handler` answers, counting the connections it
+    /// accepted in `accepted`. Returns its address.
+    async fn serve_archive(handler: quil_rpc::SubmitHandler, accepted: Arc<AtomicUsize>) -> String {
+        use quil_types::proto::global::global_service_server::GlobalServiceServer;
+        use quil_types::proto::global::GlobalFrame;
+        use tokio::net::TcpListener;
+        struct NoFrames;
+        impl quil_rpc::FrameLookup for NoFrames {
+            fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+            fn get_frame(&self, _frame_number: u64) -> Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+        }
         let server_key = quil_p2p::generate_falcon_signing_key();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (streams_tx, streams) = tokio::sync::mpsc::unbounded_channel();
-        let accepted = counts.accepted.clone();
         tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
@@ -2957,7 +2964,7 @@ mod tests {
                 .add_service(service)
                 .serve_with_incoming(incoming),
         );
-        (address, counts)
+        address
     }
 
     /// Two hundred submissions at once to an archive that holds each for
@@ -5687,6 +5694,109 @@ mod tests {
             given,
             "KEPT-REFUSED: a proof every archive refused for good was not given up"
         );
+    }
+
+    /// A reward proof: a shard frame header for shard frame `frame`,
+    /// anchored to GLOBAL frame `anchor`, in a one-request bundle.
+    fn reward_proof_bundle(frame: u64, anchor: u64) -> Vec<u8> {
+        crate::master_node::reward_proofs::prover_bundle(
+            quil_execution::global_intrinsic::frame_header::FrameHeader {
+                address: vec![0x0a; 32],
+                frame_number: frame,
+                global_frame_number: anchor,
+                ..Default::default()
+            }
+            .to_canonical_bytes()
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A burst of reward proofs larger than twice the slots of the shared
+    /// connection, to an archive that answers none of them until the burst
+    /// has failed: the first 64 time out sending, the rest time out
+    /// waiting for a slot (as a slow uplink holds them). Each is sent again
+    /// until the archive takes it; they used to be dropped, and GLOBAL
+    /// credited none of them.
+    #[tokio::test]
+    async fn a_burst_of_reward_proofs_past_the_slot_deadline_is_sent_again_until_taken() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        use std::sync::atomic::AtomicBool;
+        const BURST: u64 = 2 * quil_rpc::archive_client::SUBMISSIONS_IN_FLIGHT as u64 + 2;
+        let logs = Logs::capture();
+        let open = Arc::new(AtomicBool::new(false));
+        let taken = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let handler: quil_rpc::SubmitHandler = {
+            let (open, taken) = (open.clone(), taken.clone());
+            Arc::new(move |request| {
+                let (open, taken) = (open.clone(), taken.clone());
+                Box::pin(async move {
+                    if !open.load(Ordering::SeqCst) {
+                        // Held past the sender's deadline.
+                        std::future::pending::<()>().await;
+                    }
+                    taken.lock().unwrap().insert(request.into_inner().data);
+                    Ok(())
+                })
+            })
+        };
+        let address = serve_archive(handler, Default::default()).await;
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        pool.add(address).await;
+        let transport = super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Default::default(),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        };
+        let proofs: Vec<Vec<u8>> = (1..=BURST)
+            .map(|frame| reward_proof_bundle(frame, 100))
+            .collect();
+        let sent = futures::future::join_all(
+            proofs
+                .iter()
+                .map(|proof| transport.publish_prover_bundle(proof.clone())),
+        )
+        .await;
+        // The premise: every send failed, some waiting for a slot.
+        let failed = sent.iter().filter(|sent| sent.is_err()).count();
+        assert_eq!(failed as u64, BURST, "no archive took any: {sent:?}");
+        let slot_waits = logs
+            .lines("every submission slot on the shared connection stayed taken past the deadline")
+            .len();
+        assert!(slot_waits > 0, "some waited for a slot past the deadline");
+        eprintln!("REACH reward-proof burst failed={failed} slot_waits={slot_waits}");
+        assert_eq!(
+            transport.retry_queue.len() as u64,
+            BURST,
+            "every reward proof that failed is queued to be sent again; failed={failed} slot_waits={slot_waits}"
+        );
+        open.store(true, Ordering::SeqCst);
+        // Wait on progress: each round of resends takes more of them.
+        let mut last = (0, tokio::time::Instant::now());
+        loop {
+            let count = taken.lock().unwrap().len();
+            if count as u64 == BURST {
+                break;
+            }
+            if count > last.0 {
+                last = (count, tokio::time::Instant::now());
+            }
+            assert!(
+                last.1.elapsed() < Duration::from_secs(90),
+                "resends stalled at {count} of {BURST} taken"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let taken = taken.lock().unwrap();
+        assert!(
+            proofs.iter().all(|proof| taken.contains(proof)),
+            "each proof taken"
+        );
+        assert_eq!(transport.retry_queue.len(), 0, "the queue drained");
     }
 }
 
