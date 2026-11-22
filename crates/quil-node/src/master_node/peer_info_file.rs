@@ -239,6 +239,32 @@ pub(super) type GapAttempt = Result<
     tokio::time::error::Elapsed,
 >;
 
+/// The frame a gap fetch attempt from `source` brought, when it is
+/// `filter`'s frame `number`; else why the round goes on to its next
+/// endpoint. An endpoint without the frame answers none: a regular node that
+/// pruned its copy, or never held it.
+pub(super) fn gap_frame(
+    source: &str,
+    filter: &[u8],
+    number: u64,
+    attempt: GapAttempt,
+) -> Result<quil_types::proto::global::AppShardFrame, String> {
+    match attempt {
+        Ok(Ok(Some(frame)))
+            if frame
+                .header
+                .as_ref()
+                .is_some_and(|h| h.address == filter && h.frame_number == number) =>
+        {
+            Ok(frame)
+        }
+        Ok(Ok(Some(_))) => Err(format!("{source}: served another frame")),
+        Ok(Ok(None)) => Err(format!("{source}: does not have the frame")),
+        Ok(Err(error)) => Err(format!("{source}: {error}")),
+        Err(_) => Err(format!("{source}: timed out")),
+    }
+}
+
 /// Fetch frame `number` of `filter` from `endpoint`, within `within`. The
 /// connection is dropped when its transport failed, or when it answered
 /// none of [`DEADLINE_FAILURES_BEFORE_REDIAL`] fetches in a row in time: an
@@ -1142,6 +1168,54 @@ mod tests {
         assert!(
             endpoints <= 8,
             "{endpoints} endpoints kept from one record for the gap fetch to try"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gap_frame_tests {
+    use super::*;
+    use quil_types::proto::global;
+
+    /// A gap round goes on past a member that pruned the frame (it answers
+    /// none) and one serving another frame, and takes the next endpoint's.
+    #[test]
+    fn a_gap_round_moves_past_a_member_without_the_frame() {
+        let filter = vec![0x21; 35];
+        let frame = |number| global::AppShardFrame {
+            header: Some(global::FrameHeader {
+                address: filter.clone(),
+                frame_number: number,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let attempts: Vec<(&str, GapAttempt)> = vec![
+            ("pruned member", Ok(Ok(None))),
+            ("lagging member", Ok(Ok(Some(frame(6))))),
+            ("archive", Ok(Ok(Some(frame(7))))),
+        ];
+        let mut failures = Vec::new();
+        let mut taken = None;
+        for (source, attempt) in attempts {
+            match gap_frame(source, &filter, 7, attempt) {
+                Ok(frame) => {
+                    taken = Some((source, frame));
+                    break;
+                }
+                Err(failure) => failures.push(failure),
+            }
+        }
+
+        let (source, frame) = taken.expect("the round takes a frame");
+        assert_eq!(source, "archive", "the round moves on to the next endpoint");
+        assert_eq!(frame.header.unwrap().frame_number, 7);
+        assert_eq!(
+            failures,
+            vec![
+                "pruned member: does not have the frame".to_string(),
+                "lagging member: served another frame".to_string(),
+            ]
         );
     }
 }

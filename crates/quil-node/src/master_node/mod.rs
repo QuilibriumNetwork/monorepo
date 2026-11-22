@@ -1797,13 +1797,9 @@ pub(crate) async fn start(
                         async move { (addr, peer, attempt.await) }
                     })).buffer_unordered(CONCURRENT));
                     while let Some((source, source_peer, attempt)) = attempts.next().await {
-                        let frame = match attempt {
-                            Ok(Ok(Some(frame))) if frame.header.as_ref().is_some_and(|h|
-                                h.address == filter && h.frame_number == frame_number) => frame,
-                            Ok(Ok(Some(_))) => { failures.push(format!("{source}: served another frame")); continue; }
-                            Ok(Ok(None)) => { failures.push(format!("{source}: does not have the frame")); continue; }
-                            Ok(Err(error)) => { failures.push(format!("{source}: {error}")); continue; }
-                            Err(_) => { failures.push(format!("{source}: timed out")); continue; }
+                        let frame = match peer_info_file::gap_frame(&source, &filter, frame_number, attempt) {
+                            Ok(frame) => frame,
+                            Err(failure) => { failures.push(failure); continue; }
                         };
                         // A frame anchored to a GLOBAL frame this archive has
                         // not stored cannot validate: it is parked below,
