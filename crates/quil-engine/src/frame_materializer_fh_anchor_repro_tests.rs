@@ -43,10 +43,21 @@ fn junk_header_bundle_in_bounds(anchor: u64) -> quil_types::proto::global::Messa
 
 /// [`junk_header_bundle`] voting `vote`.
 fn junk_header_bundle_voting(anchor: u64, vote: i64) -> quil_types::proto::global::MessageBundle {
+    junk_header_bundle_of(0x77, 9, anchor, vote)
+}
+
+/// [`junk_header_bundle_voting`] as frame `frame` of the shard whose
+/// address repeats `shard`.
+fn junk_header_bundle_of(
+    shard: u8,
+    frame: u64,
+    anchor: u64,
+    vote: i64,
+) -> quil_types::proto::global::MessageBundle {
     let header = quil_execution::global_intrinsic::frame_header::FrameHeader {
-        address: vec![0x77; 32],
-        frame_number: 9,
-        rank: 9,
+        address: vec![shard; 32],
+        frame_number: frame,
+        rank: frame,
         global_frame_number: anchor,
         output: vec![0x5a; 32],
         parent_selector: vec![0x11; 32],
@@ -432,6 +443,79 @@ fn fh_fix_a_collector_refuses_an_anchor_past_the_leaders_bound() {
         }
     }
     eprintln!("FH FIX: a collector holds an ahead anchor only within the leader's bound");
+}
+
+/// Forged shard frame headers anchored ahead of the window within the
+/// leader's bound, from senders that are not active provers, leave an
+/// archive's collector room for a prover's header at their rank. Its
+/// verifier cannot judge such an anchor yet, and that verdict held a header
+/// unverified from any sender: a rank's count of them, which anyone can
+/// write, refused every shard header at the rank.
+#[test]
+fn forged_headers_anchored_ahead_leave_a_rank_room_for_a_provers_header() {
+    use crate::execution_deferral::{collector_verifier, CollectorDeferrals};
+    use crate::message_collector::{
+        fee_fence_keys, MessageCollector, Provenance, ShardFrameVerdict, SubmitOutcome,
+        RETENTION_WINDOW,
+    };
+    use quil_execution::global_intrinsic::frame_header::{anchor_window, ANCHOR_AHEAD_OF_WINDOW};
+    // A rank's message count (the collector's `MAX_MESSAGES_PER_RANK`).
+    const RANK_COUNT: u64 = 65_536;
+    let (fixture, _) = materializer_with_header_deps();
+    fixture.current.observe(100);
+    let (_, newest) = anchor_window(101);
+    let edge = newest + RETENTION_WINDOW;
+    let verifier = collector_verifier(
+        fixture.source.execution_manager.clone(),
+        fixture.current.clone(),
+        fixture.source.hypergraph.clone(),
+        Arc::new(CollectorDeferrals::default()),
+    );
+    let collector = MessageCollector::new();
+    collector.set_shard_frame_verifier_with_provenance(verifier.clone());
+    let vote = crate::fees::MIN_FEE_MULTIPLIER_VOTE as i64;
+    let encode = |bundle: quil_types::proto::global::MessageBundle| {
+        crate::consensus_wire::proto_message_bundle_to_canonical_bytes(&bundle)
+    };
+    // Frames of 64 shards, distinct, none fence evidence.
+    let forged = |n: u64| {
+        encode(junk_header_bundle_of(
+            0x80 | (n % 64) as u8,
+            10 + n / 64,
+            edge,
+            vote,
+        ))
+        .unwrap()
+    };
+    for n in [0, RANK_COUNT - 1] {
+        let bytes = forged(n);
+        assert!(
+            fee_fence_keys(&bytes).is_empty(),
+            "premise: forged header {n} is fence evidence"
+        );
+        let verdict = verifier(&bytes, Provenance::Other);
+        assert!(
+            matches!(verdict, ShardFrameVerdict::Unavailable(ref reason) if reason.contains(ANCHOR_AHEAD_OF_WINDOW)),
+            "premise: forged header {n} anchored at {edge} is not judged ahead of the window \
+             within the leader's bound: {verdict:?}"
+        );
+    }
+    let held = (0..RANK_COUNT)
+        .filter(|n| {
+            collector.add_message_outcome_by(1, forged(*n), Provenance::Other, b"forger")
+                == SubmitOutcome::Accepted
+        })
+        .count();
+    let pending = collector.total_pending();
+    eprintln!("HELD-SEAL-FILL rank=1 headers ahead held={held} pending={pending}");
+    let prover = encode(junk_header_bundle_of(0x77, 9, edge, vote)).unwrap();
+    assert_eq!(
+        collector.add_message_outcome_by(1, prover, Provenance::Prover, b"prover"),
+        SubmitOutcome::Accepted,
+        "HELD-HEADER-AHEAD-FILL: {held} forged headers anchored at {edge}, ahead of the window \
+         within the leader's bound, held unverified from senders that are no active prover \
+         left rank 1 holding {pending} messages, and a prover's header was refused"
+    );
 }
 
 /// Fee vote fence evidence passes the admission a shard frame does: a

@@ -20,6 +20,8 @@ mod held_carry;
 #[cfg(test)]
 mod held_carry_tests;
 #[cfg(test)]
+mod held_seal_rank_fill_tests;
+#[cfg(test)]
 mod held_seal_tests;
 #[cfg(test)]
 mod seal_deadline_tests;
