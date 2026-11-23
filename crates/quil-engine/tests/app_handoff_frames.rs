@@ -4088,6 +4088,49 @@ fn fence_evidence_a_lagging_archive_cannot_verify_is_filed_unverified() {
     assert_eq!(collector.total_pending(), 1);
 }
 
+/// A frame an archive cannot judge yet, as it lacks the GLOBAL frame it
+/// anchors to, is refused retryably from a sender that is no active
+/// prover; once the archive holds that anchor, the same copy from that
+/// sender is verified and accepted, so the refusal's retry ends.
+#[test]
+fn a_frame_refused_awaiting_its_anchor_is_accepted_once_the_anchor_is_held() {
+    use quil_engine::message_collector::{Provenance, Refusal, SubmitOutcome};
+    let rig = FenceRig::new(0x71);
+    let anchor_output = vec![0x4e; 516];
+    let frame = header_bundle(rig.second(100, 4, &anchor_output, 3));
+    let unavailable = rig
+        .validate(&frame)
+        .expect_err("SETUP: the archive must lack the anchor");
+    assert!(
+        unavailable.is_execution_unavailable(),
+        "SETUP: {unavailable}"
+    );
+    let collector = &rig.archive.collector;
+    let submit = || collector.add_message_outcome_from(1, frame.clone(), Provenance::Other);
+    assert_eq!(
+        submit(),
+        SubmitOutcome::Filtered(Refusal::AwaitingExecution),
+        "SETUP: a sender no active prover must be refused while the archive lacks the anchor"
+    );
+    assert_eq!(collector.total_pending(), 0);
+
+    store_global_frame(&rig.fixture, 4, &anchor_output);
+    rig.validate(&frame)
+        .unwrap_or_else(|error| panic!("SETUP: the frame must validate with its anchor: {error}"));
+    let outcome = submit();
+    eprintln!("HELD-SEAL-FILL rank=1 awaiting execution gate end, anchor held: {outcome:?}");
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Accepted,
+        "AWAIT-GATE-END: the archive holds the anchor, yet the frame refused while it lacked it \
+         was refused again"
+    );
+    assert!(
+        collector.is_verified(&frame),
+        "AWAIT-GATE-END: accepted unverified"
+    );
+}
+
 /// Fee vote fence evidence that waits for execution takes no place among
 /// its shard's frames held while they wait: after it, a copy of the lowest
 /// held frame is still admitted. Counted as a frame, a header voting out of

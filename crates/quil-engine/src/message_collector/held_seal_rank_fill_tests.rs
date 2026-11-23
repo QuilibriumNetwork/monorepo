@@ -56,10 +56,16 @@ fn header(addr: u8) -> Vec<u8> {
 /// Frame `frame` of the shard whose address repeats `id`, anchored to
 /// GLOBAL frame 99.
 fn header_at(id: u32, frame: u64) -> Vec<u8> {
+    copy_at(id, frame, Vec::new())
+}
+
+/// [`header_at`] with `output`: another copy of the same shard frame.
+fn copy_at(id: u32, frame: u64, output: Vec<u8>) -> Vec<u8> {
     let header = FrameHeader {
         address: id.to_be_bytes().repeat(8),
         frame_number: frame,
         global_frame_number: 99,
+        output,
         ..Default::default()
     };
     bundle(TYPE_FRAME_HEADER, header.to_canonical_bytes().unwrap())
@@ -154,6 +160,33 @@ fn tiny_proofs_moving_up_a_rank_leave_it_room_for_a_header() {
         (first, 0),
         "HELD-SEAL-RANK-EVICT: rank 1 held {first}; rank 2's proofs due sooner were held {held} \
          times and left rank 1 {below}: each should take the place of one due later"
+    );
+}
+
+/// Tiny proofs from active provers due sooner, at the next rank, each take
+/// the place of one due later while the provers' share is full by its
+/// count: a share full by count alone keeps room for the proof due first.
+#[test]
+fn tiny_proofs_from_active_provers_moving_up_a_rank_take_the_places_of_later_ones() {
+    let len = assert_premise();
+    let mc = global_collector();
+    let (first, _) = flood(&mc, 1, 0, EPOCH, Provenance::Prover);
+    assert_eq!(
+        first, SEALS_HELD,
+        "premise: the provers' share holds its count of tiny proofs"
+    );
+    mc.note_finalized_frame(1);
+    let (held, signers) = flood(&mc, 2, 1 << 24, EPOCH - 1, Provenance::Prover);
+    let (pending, below) = (mc.pending_count(2), mc.pending_count(1));
+    eprintln!(
+        "HELD-SEAL-FILL rank=2 prover held={held} pending={pending} rank1={below} len={len} \
+         signers={signers}"
+    );
+    assert_eq!(
+        (held, below),
+        (first, 0),
+        "HELD-SEAL-PROVER-EVICT: rank 1 held {first} provers' proofs; rank 2's due sooner were \
+         held {held} times and left rank 1 {below}: each should take the place of one due later"
     );
 }
 
@@ -407,5 +440,67 @@ fn a_busy_verifiers_refusal_ends_when_a_slot_frees() {
     assert!(
         mc.is_verified(&retried),
         "BUSY-GATE-END: accepted unverified"
+    );
+}
+
+/// A sender that is no active prover is refused while another copy of its
+/// frame is under verification past [`VERIFICATION_WAIT`], with slots free:
+/// once that copy's claim ends (refused as invalid here), the same copy is
+/// verified and accepted, so the refusal's retry ends.
+#[test]
+fn a_slow_copys_busy_refusal_ends_when_its_claim_does() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::{mpsc, Arc, Mutex};
+    let mc = Arc::new(global_collector());
+    let slow = copy_at(1, 6, vec![0x5a; 32]);
+    let retried = header_at(1, 6);
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
+    let forged = slow.clone();
+    mc.set_shard_frame_verifier(Arc::new(move |data: &[u8]| {
+        if data != forged.as_slice() {
+            return ShardFrameVerdict::Valid;
+        }
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = released.lock().unwrap().recv();
+        ShardFrameVerdict::Invalid("a forged copy".into())
+    }));
+    let claimant = {
+        let mc = mc.clone();
+        std::thread::spawn(move || mc.add_message_outcome(1, slow))
+    };
+    entered.recv().unwrap();
+    assert_eq!(
+        mc.verifications.load(SeqCst),
+        1,
+        "premise: one verification slot is taken, by the slow copy"
+    );
+    let submit = || mc.add_message_outcome_by(1, retried.clone(), Provenance::Other, b"peer");
+    assert_eq!(
+        submit(),
+        SubmitOutcome::Filtered(Refusal::VerifierBusy),
+        "premise: a sender that is no active prover is refused while another copy of its frame \
+         is under verification"
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        claimant.join().unwrap(),
+        SubmitOutcome::Filtered(Refusal::InvalidShardFrame),
+        "premise: the slow copy is refused, its claim ending"
+    );
+    let outcome = submit();
+    eprintln!(
+        "HELD-SEAL-FILL rank=1 claim gate end, after the slow copy's claim ended: {outcome:?}"
+    );
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Accepted,
+        "CLAIM-GATE-END: the slow copy's claim ended, yet the copy refused while it was under \
+         verification was refused again"
+    );
+    assert!(
+        mc.is_verified(&retried),
+        "CLAIM-GATE-END: accepted unverified"
     );
 }
