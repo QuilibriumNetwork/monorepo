@@ -20,6 +20,10 @@ use zeroize::Zeroizing;
 mod native_tests;
 
 #[cfg(test)]
+#[path = "wallet_linkage_tests.rs"]
+mod linkage_tests;
+
+#[cfg(test)]
 #[path = "wallet_submission_tests.rs"]
 mod submission_tests;
 #[cfg(all(test, feature = "native-proof"))]
