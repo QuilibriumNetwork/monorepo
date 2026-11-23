@@ -347,3 +347,65 @@ fn one_provers_forged_headers_state_cannot_judge_leave_a_rank_room_for_headers()
 fn one_provers_forged_headers_without_a_verifier_leave_a_rank_room_for_headers() {
     one_prover_floods(Unverified::NoVerifier);
 }
+
+/// A sender that is no active prover is refused only while every
+/// verification slot is taken: once one frees, the same header is verified
+/// and accepted, so the refusal's retry ends.
+#[test]
+fn a_busy_verifiers_refusal_ends_when_a_slot_frees() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::{mpsc, Arc, Mutex};
+    let mc = Arc::new(global_collector());
+    let retried = header_at(1, 6);
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
+    let free = retried.clone();
+    mc.set_shard_frame_verifier(Arc::new(move |data: &[u8]| {
+        if data != free.as_slice() {
+            let _ = entered_tx.lock().unwrap().send(());
+            let _ = released.lock().unwrap().recv();
+        }
+        ShardFrameVerdict::Valid
+    }));
+    let busy: Vec<_> = (0..MAX_CONCURRENT_VERIFICATIONS as u32)
+        .map(|shard| {
+            let mc = mc.clone();
+            let handle =
+                std::thread::spawn(move || mc.add_message_outcome(1, header_at(0x7000 + shard, 5)));
+            entered.recv().unwrap();
+            handle
+        })
+        .collect();
+    assert_eq!(
+        mc.verifications.load(SeqCst),
+        MAX_CONCURRENT_VERIFICATIONS,
+        "premise: every verification slot is taken"
+    );
+    let submit = || mc.add_message_outcome_by(1, retried.clone(), Provenance::Other, b"peer");
+    assert_eq!(
+        submit(),
+        SubmitOutcome::Filtered(Refusal::VerifierBusy),
+        "premise: a sender that is no active prover is refused while the verifier is busy"
+    );
+    release.send(()).unwrap();
+    while mc.verifications.load(SeqCst) >= MAX_CONCURRENT_VERIFICATIONS {
+        std::thread::yield_now();
+    }
+    let outcome = submit();
+    eprintln!("HELD-SEAL-FILL rank=1 busy gate end, after a slot freed: {outcome:?}");
+    drop(release);
+    for handle in busy {
+        assert_eq!(handle.join().unwrap(), SubmitOutcome::Accepted);
+    }
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Accepted,
+        "BUSY-GATE-END: a slot freed, yet the header refused while the verifier was busy was \
+         refused again"
+    );
+    assert!(
+        mc.is_verified(&retried),
+        "BUSY-GATE-END: accepted unverified"
+    );
+}

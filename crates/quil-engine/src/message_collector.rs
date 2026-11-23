@@ -2475,6 +2475,18 @@ pub enum Provenance {
     Other,
 }
 
+impl Provenance {
+    /// Whether a shard frame this sender delivered may be held before it is
+    /// verified: the one test every unverified hold passes, whether every
+    /// verification slot is busy, another copy's verdict is slow, or
+    /// committed state cannot judge it yet. Anyone can write a header, and
+    /// held unverified ones are reserved messages: from any sender, they
+    /// filled a rank's count and refused every shard header at it.
+    pub fn holds_unverified(self) -> bool {
+        self == Self::Prover
+    }
+}
+
 /// Who delivered `data`, for a submit path that admits it without verifying
 /// shard frames first. `active_prover` tells whether the sender is an active
 /// prover and runs only for a message carrying a storage epoch proof, the one
@@ -4499,8 +4511,9 @@ impl MessageCollector {
         // proposal). Refused instead, frames outlived their GLOBAL window:
         // every archive refused them at once while an epoch's first frame
         // published (2026-10-15). Any other sender's is refused retryably
-        // while the verifier is busy: held unverified, forged headers filled
-        // a rank's count and refused every shard header at it.
+        // instead ([`Provenance::holds_unverified`]): held unverified, forged
+        // headers filled a rank's count and refused every shard header at it
+        // (until 2026-11-23).
         message.verified = verified;
         // Held until the message is filed (declared before the buffers'
         // lock, so released after it): a waiting copy then finds it superseded.
@@ -4533,11 +4546,6 @@ impl MessageCollector {
                     slot.0.fetch_add(1, Ordering::AcqRel) < MAX_CONCURRENT_VERIFICATIONS
                 });
                 if slot.is_none() {
-                    if provenance != Provenance::Prover {
-                        self.intake
-                            .note(Intake::RefusedVerifierBusy, Instant::now());
-                        return SubmitOutcome::Filtered(Refusal::VerifierBusy);
-                    }
                     held = Some(Intake::HeldVerifierBusy);
                 }
                 if let Some(slot) = slot {
@@ -4547,7 +4555,8 @@ impl MessageCollector {
                     // frame is split above) waits for no shard's held frames:
                     // only an invalid verdict refuses it, and any other files
                     // it unverified for the leader to verify, as before it was
-                    // verified here. Refused as awaiting execution (until
+                    // verified here, if this node or an active prover
+                    // delivered it. Refused as awaiting execution (until
                     // 2026-11-22), it was never offered again.
                     let verdict = match verdict {
                         ShardFrameVerdict::Full(reason) if checks.is_empty() => {
@@ -4580,7 +4589,7 @@ impl MessageCollector {
                         }
                         ShardFrameVerdict::Unavailable(reason) => {
                             held = Some(Intake::HeldUnverifiable);
-                            tracing::debug!(%reason, "message collector: shard frame not verifiable now; held unverified");
+                            tracing::debug!(%reason, ?provenance, "message collector: shard frame not verifiable now; held unverified only from this node or an active prover");
                         }
                         ShardFrameVerdict::Full(reason) => {
                             tracing::debug!(%reason, "message collector: shard frame not verifiable now and its shard's held frames are at their cap");
@@ -4588,6 +4597,21 @@ impl MessageCollector {
                                 .note(Intake::RefusedAwaitingExecution, Instant::now());
                             return SubmitOutcome::Filtered(Refusal::AwaitingExecution);
                         }
+                    }
+                }
+                // The one gate of every unverified hold above: any other
+                // sender's frame is refused retryably, as busy or as waiting
+                // for this node's execution.
+                if let Some(why) = held {
+                    if !provenance.holds_unverified() {
+                        let (intake, refusal) = match why {
+                            Intake::HeldVerifierBusy => {
+                                (Intake::RefusedVerifierBusy, Refusal::VerifierBusy)
+                            }
+                            _ => (Intake::RefusedAwaitingExecution, Refusal::AwaitingExecution),
+                        };
+                        self.intake.note(intake, Instant::now());
+                        return SubmitOutcome::Filtered(refusal);
                     }
                 }
             }
