@@ -619,13 +619,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
     // verified PeerInfo before encapsulating, closing the key-substitution MITM
     // gap. (`q-onion-key` always exists via `ensure_standard_keys`.)
     if onion_routing_enabled {
-        let onion_public_key = kr_key_manager
-            .get_public_key_bytes_by_id("q-onion-key")
-            .unwrap_or_default();
-        pi_caps.push(quil_p2p::CanonicalCapability {
-            protocol_identifier: quil_rpc::onion_service::PROTOCOL_ROUTING,
-            additional_metadata: onion_public_key,
-        });
+        pi_caps.push(quil_rpc::onion_service::routing_capability(&kr_key_manager));
     }
 
     // Mainnet: 30 min (PeerInfo is stable, gossip is dense). Testnet/devnet:
