@@ -2388,6 +2388,10 @@ pub enum Refusal {
     /// A storage epoch proof whose window ended by the next GLOBAL frame to
     /// finalize: GLOBAL refuses it whole ([`CollectedMessage::window_ended`]).
     WindowEnded,
+    /// A shard frame from neither this node nor a known active prover
+    /// arrived while every verification slot was taken, or while another
+    /// copy's verdict was slow: only theirs are held unverified.
+    VerifierBusy,
 }
 
 impl Refusal {
@@ -2426,6 +2430,7 @@ impl Refusal {
             Self::UnsendableSeal => "storage epoch proof larger than a GLOBAL proposal's seal share, or proving more seats than one proof covers",
             Self::AppliedSeatPart => "storage epoch proof seals or settles a seat part a finalized GLOBAL frame already applied, so GLOBAL refuses it whole",
             Self::WindowEnded => "storage epoch proof whose window ended by the next GLOBAL frame to finalize, so GLOBAL refuses it whole",
+            Self::VerifierBusy => "shard frame not verifiable now: every verification slot is busy, and this node holds frames unverified only from active provers",
         }
     }
 
@@ -2433,7 +2438,11 @@ impl Refusal {
     pub fn retryable(self) -> bool {
         matches!(
             self,
-            Self::RankFull | Self::ShareFull(_) | Self::AwaitingExecution | Self::ShieldClaimed
+            Self::RankFull
+                | Self::ShareFull(_)
+                | Self::AwaitingExecution
+                | Self::ShieldClaimed
+                | Self::VerifierBusy
         )
     }
 }
@@ -2454,9 +2463,9 @@ pub enum ShardFrameVerdict {
 
 /// Who delivered a message to the collector, as far as the receiving node
 /// can tell. Only a [`Provenance::Prover`] delivery may hold a shard frame
-/// unverified while it waits for GLOBAL execution: its certificate cannot be
-/// checked then, so any other sender could fill its shard's places with
-/// forged headers.
+/// unverified, while it waits for GLOBAL execution or for a verification
+/// slot: its certificate is not checked then, so any other sender could
+/// fill its shard's places, or a rank's count, with forged headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provenance {
     /// This node itself, or a peer whose identity resolves to an active
@@ -4483,12 +4492,15 @@ impl MessageCollector {
         let claims = quil_execution::ExecutionEngineManager::shield_claims(&message.data);
         // Verify before holding when it can be now: an unverified header
         // cannot stand in for a real one, and only a verified one supersedes.
-        // One that cannot be verified now (state unavailable, the verifier
-        // busy, another copy's verdict slow) is held unverified, and the
-        // leader verifies the one it picks, as without a verifier (a node
-        // whose collector feeds no GLOBAL proposal). Refused instead, frames
-        // outlived their GLOBAL window: every archive refused them at once
-        // while an epoch's first frame published (2026-10-15).
+        // One from this node or an active prover that cannot be verified now
+        // (state unavailable, the verifier busy, another copy's verdict slow)
+        // is held unverified, and the leader verifies the one it picks, as
+        // without a verifier (a node whose collector feeds no GLOBAL
+        // proposal). Refused instead, frames outlived their GLOBAL window:
+        // every archive refused them at once while an epoch's first frame
+        // published (2026-10-15). Any other sender's is refused retryably
+        // while the verifier is busy: held unverified, forged headers filled
+        // a rank's count and refused every shard header at it.
         message.verified = verified;
         // Held until the message is filed (declared before the buffers'
         // lock, so released after it): a waiting copy then finds it superseded.
@@ -4521,6 +4533,11 @@ impl MessageCollector {
                     slot.0.fetch_add(1, Ordering::AcqRel) < MAX_CONCURRENT_VERIFICATIONS
                 });
                 if slot.is_none() {
+                    if provenance != Provenance::Prover {
+                        self.intake
+                            .note(Intake::RefusedVerifierBusy, Instant::now());
+                        return SubmitOutcome::Filtered(Refusal::VerifierBusy);
+                    }
                     held = Some(Intake::HeldVerifierBusy);
                 }
                 if let Some(slot) = slot {

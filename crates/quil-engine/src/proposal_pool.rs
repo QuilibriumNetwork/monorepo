@@ -32,9 +32,12 @@ pub(crate) enum Intake {
     RefusedInvalid,
     /// Refused: its address is not in this node's committed shard set.
     RefusedUnknownShard,
+    /// Refused: every verification slot was busy, or another copy's verdict
+    /// was slow, and neither this node nor an active prover delivered it.
+    RefusedVerifierBusy,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 
 impl Intake {
     fn index(self) -> usize {
@@ -102,6 +105,7 @@ impl PoolIntake {
             refused_awaiting_execution: count(Intake::RefusedAwaitingExecution),
             refused_invalid: count(Intake::RefusedInvalid),
             refused_unknown_shard: count(Intake::RefusedUnknownShard),
+            refused_verifier_busy: count(Intake::RefusedVerifierBusy),
             gate_dropped: gate_dropped.saturating_sub(previous),
             since_accepted_ms: age(&self.last_accepted).map(|d| d.as_millis() as u64),
             since_published_ms: age(&self.published).map(|d| d.as_millis() as u64),
@@ -119,6 +123,7 @@ pub(crate) struct IntakeWindow {
     pub refused_awaiting_execution: u64,
     pub refused_invalid: u64,
     pub refused_unknown_shard: u64,
+    pub refused_verifier_busy: u64,
     /// Shard-frame submits the verification gate refused before the
     /// collector saw them (the sender retries).
     pub gate_dropped: u64,

@@ -2175,6 +2175,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 refused_awaiting_execution = pool.intake.refused_awaiting_execution,
                 refused_invalid = pool.intake.refused_invalid,
                 refused_unknown_shard = pool.intake.refused_unknown_shard,
+                refused_verifier_busy = pool.intake.refused_verifier_busy,
                 verify_tasks_dropped = pool.intake.gate_dropped,
                 since_accepted_ms = crate::proposal_pool::ms_field(pool.intake.since_accepted_ms),
                 since_published_ms = crate::proposal_pool::ms_field(pool.intake.since_published_ms),
