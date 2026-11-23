@@ -1292,12 +1292,28 @@ const _: () = assert!(
     SEAL_BYTES_PER_PROPOSAL + quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME + (1 << 20)
         <= SEAL_BYTES_HELD
 );
-/// The held storage epoch proofs one sender delivered, in all: one per 128
-/// KiB of its share. The smallest proof a member sends, a native proof of
-/// one leaf, is about 190 KB, so its bytes bind first, at ten, and this
-/// never binds; a fixed eight bound first at 1.5 MB of native proofs
-/// (2026-11-16).
-const SEALS_PER_SENDER: usize = SEAL_BYTES_PER_SENDER / (128 << 10);
+/// Bytes of a share of held storage epoch proofs per proof it holds: each
+/// share holds one proof per this many of its bytes. The smallest proof a
+/// member sends, a native proof of one leaf, is about 190 KB, so a
+/// member's proofs fill a share's bytes before its count.
+const SEAL_PLACE_BYTES: usize = 128 << 10;
+
+/// The held storage epoch proofs one sender delivered, in all: one per
+/// [`SEAL_PLACE_BYTES`] of its share. Its bytes bind first, at ten of a
+/// member's smallest proofs, and this never binds; a fixed eight bound
+/// first at 1.5 MB of native proofs (2026-11-16).
+const SEALS_PER_SENDER: usize = SEAL_BYTES_PER_SENDER / SEAL_PLACE_BYTES;
+
+/// The held storage epoch proofs [`SEAL_BYTES_HELD`] and
+/// [`OTHER_SEAL_BYTES_HELD`] hold, in all: one per [`SEAL_PLACE_BYTES`] of
+/// each, as a sender's ([`SEALS_PER_SENDER`]), so a member's proofs fill
+/// their bytes first. Held proofs are reserved messages, which no class
+/// share of a rank counts, and one decodes at about a hundred bytes: bound
+/// by bytes alone, a rank's count of them from signer keys anyone can mint
+/// refused every shard header at that rank.
+const SEALS_HELD: usize = SEAL_BYTES_HELD / SEAL_PLACE_BYTES;
+const OTHER_SEALS_HELD: usize = OTHER_SEAL_BYTES_HELD / SEAL_PLACE_BYTES;
+const _: () = assert!(SEALS_HELD + OTHER_SEALS_HELD < RESERVED_MESSAGES_PER_RANK / 16);
 
 /// How often held storage epoch proofs dropped without riding a frame are
 /// summarized ([`MessageCollector::note_seal_drops`]).
@@ -1366,17 +1382,18 @@ fn evict_later_seals(
     let Some(end) = message.window_end.filter(|&end| !window_ended(end, frame)) else {
         return evicted;
     };
-    let (share, cap) = if message.prover {
-        (held.prover, SEAL_BYTES_HELD)
+    let (share, cap, cap_count) = if message.prover {
+        (held.prover, SEAL_BYTES_HELD, SEALS_HELD)
     } else {
-        (held.other, OTHER_SEAL_BYTES_HELD)
+        (held.other, OTHER_SEAL_BYTES_HELD, OTHER_SEALS_HELD)
     };
     let need = share
         .1
         .saturating_add(message.data.len())
         .saturating_add(keep)
         .saturating_sub(cap);
-    if need == 0 {
+    let need_count = (share.0 + 1).saturating_sub(cap_count);
+    if need == 0 && need_count == 0 {
         return evicted;
     }
     let yields = message.may_wait();
@@ -1401,7 +1418,9 @@ fn evict_later_seals(
                 (rank, buffer, victims.peekable())
             })
             .collect();
-        while freed < need && victims.len() < SEALS_EVICTED_PER_SUBMIT {
+        while (freed < need || victims.len() < need_count)
+            && victims.len() < SEALS_EVICTED_PER_SUBMIT
+        {
             // Past its window first, then the latest window end, then the
             // newest arrival.
             let Some((_, index)) = ranks
@@ -1429,7 +1448,7 @@ fn evict_later_seals(
             victims.push((rank, victim.hash, due_with));
         }
     }
-    if freed < need {
+    if freed < need || victims.len() < need_count {
         return evicted;
     }
     for (rank, key, due_with) in victims {
@@ -1884,9 +1903,12 @@ impl Seals {
         }
         let len = message.data.len().saturating_add(keep);
         if message.prover {
-            (self.prover.1.saturating_add(len) > SEAL_BYTES_HELD).then_some(Share::Seals)
+            (self.prover.0 >= SEALS_HELD || self.prover.1.saturating_add(len) > SEAL_BYTES_HELD)
+                .then_some(Share::Seals)
         } else {
-            (self.other.1.saturating_add(len) > OTHER_SEAL_BYTES_HELD).then_some(Share::OtherSeals)
+            (self.other.0 >= OTHER_SEALS_HELD
+                || self.other.1.saturating_add(len) > OTHER_SEAL_BYTES_HELD)
+                .then_some(Share::OtherSeals)
         }
     }
 
