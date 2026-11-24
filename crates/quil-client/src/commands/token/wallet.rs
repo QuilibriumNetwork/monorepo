@@ -1,11 +1,13 @@
-//! Recipient wallet using the existing encrypted q-onion key.
+//! Recipient wallet using its own encrypted `q-wallet-key`, which no node
+//! publishes; coins paid to the `q-onion-key` address of earlier releases
+//! still list and spend.
 //! No plaintext spend-key file or legacy spend-base derivation is used here.
 use super::TokenCtx;
 use quil_crypto::sntrup761;
 use quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES;
 use quil_lattice_ct::confidential::{
     address::RecipientAddress,
-    memo::{open_output_with_keys, OpenedOutput, OpeningKeys},
+    memo::{open_output_with_keys, MemoError, OpenedOutput, OpeningKeys},
     relation::membership::RecipientSecret,
     transfer::{parameter_context, Output},
 };
@@ -59,6 +61,13 @@ pub(super) struct RecipientWallet {
     kem_secret: Zeroizing<Vec<u8>>,
     recipient: RecipientSecret,
     address: RecipientAddress,
+    /// Keys that no longer receive (the `q-onion-key` of earlier releases):
+    /// the coins paid to their addresses still open, so they list and spend.
+    older: Vec<OlderKey>,
+    /// Why this wallet prints no address, when it has only the key of
+    /// earlier releases because `q-wallet-key` could not be created
+    /// ([`RecipientWallet::load`]).
+    no_address: Option<String>,
     /// Page cap of the full scan a spend's witness rebuild makes: the last
     /// balance scan's, else none.
     scan_pages: std::sync::atomic::AtomicUsize,
@@ -80,6 +89,25 @@ pub(super) struct RecipientWallet {
     /// journal entry names them.
     #[cfg(feature = "native-proof")]
     input_coins: std::sync::Mutex<std::collections::HashMap<[u8; 32], [u8; 32]>>,
+}
+
+/// A wallet key that no longer receives: no address is printed for it, and
+/// the coins paid to its address open with it.
+struct OlderKey {
+    kem_secret: Zeroizing<Vec<u8>>,
+    recipient: RecipientSecret,
+    /// Derived on first use, as [`RecipientWallet::opening_keys`].
+    opening: std::sync::OnceLock<OpeningKeys>,
+}
+
+impl OlderKey {
+    fn new(context: &[u8; 32], public: &[u8], secret: Zeroizing<Vec<u8>>) -> anyhow::Result<Self> {
+        Ok(Self {
+            recipient: wallet_recipient(context, public, &secret)?,
+            kem_secret: secret,
+            opening: std::sync::OnceLock::new(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1373,7 +1401,7 @@ impl RecipientWallet {
         quil_lattice_ct::confidential::relation::CompiledAmountRelation,
     )> {
         use quil_lattice_ct::confidential::{
-            memo::{create_output, open_escrow_recovery, EscrowRecoveryMemo},
+            memo::{create_output, EscrowRecoveryMemo},
             pending_claim::{ClaimBranch, PendingClaimStatement},
             MAX_PRIVATE_COINS,
         };
@@ -1438,14 +1466,9 @@ impl RecipientWallet {
             ClaimBranch::Recipient => &recipient_recovery,
             ClaimBranch::Refund => &escrow.refund_recovery,
         };
-        let opened = open_escrow_recovery(
-            &self.context,
-            &self.kem_secret,
-            &self.recipient,
-            &escrow.output.commitment,
-            recovery,
-        )
-        .map_err(|e| anyhow::anyhow!("escrow recovery: {e:?}"))?;
+        let opened = self
+            .open_escrow(&escrow.output.commitment, recovery)
+            .map_err(|e| anyhow::anyhow!("escrow recovery: {e:?}"))?;
         anyhow::ensure!(
             recipients
                 .iter()
@@ -2831,7 +2854,7 @@ impl RecipientWallet {
         &self,
         page: Vec<([u8; 32], Output)>,
     ) -> anyhow::Result<(Vec<OwnedCoin>, Vec<[u8; 32]>)> {
-        use quil_lattice_ct::confidential::{memo::MemoError, relation::membership::MembershipKey};
+        use quil_lattice_ct::confidential::relation::membership::MembershipKey;
         // A page holding no coin needs no key.
         if page.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -2841,16 +2864,15 @@ impl RecipientWallet {
         let mut owned = Vec::new();
         let mut mismatched = Vec::new();
         for (address, output) in page {
-            let opened =
-                match open_output_with_keys(keys, &self.kem_secret, &self.recipient, &output) {
-                    Ok(opened) => opened,
-                    Err(MemoError::Authentication) => continue,
-                    Err(MemoError::InconsistentOutput) => {
-                        mismatched.push(address);
-                        continue;
-                    }
-                    Err(error) => anyhow::bail!("coin recovery: {error:?}"),
-                };
+            let opened = match self.open_memo(&output) {
+                Ok(opened) => opened,
+                Err(MemoError::Authentication) => continue,
+                Err(MemoError::InconsistentOutput) => {
+                    mismatched.push(address);
+                    continue;
+                }
+                Err(error) => anyhow::bail!("coin recovery: {error:?}"),
+            };
             let image = key
                 .key_image(&opened.secrets.owner)
                 .identity_bytes()
@@ -3183,9 +3205,7 @@ impl RecipientWallet {
         max_pages: usize,
         max_owned: usize,
     ) -> anyhow::Result<(Vec<RecoveredEscrow>, SkippedEscrows)> {
-        use quil_lattice_ct::confidential::memo::{
-            open_escrow_recovery, EscrowRecoveryMemo, MemoError,
-        };
+        use quil_lattice_ct::confidential::memo::EscrowRecoveryMemo;
         anyhow::ensure!(max_owned > 0, "owned escrow limit must be positive");
         let mut scan = CoinScan::new(max_pages)?;
         let mut owned = Vec::new();
@@ -3249,13 +3269,7 @@ impl RecipientWallet {
                             } else {
                                 &recipient
                             };
-                            match open_escrow_recovery(
-                                &wallet.context,
-                                &wallet.kem_secret,
-                                &wallet.recipient,
-                                &escrow.output.commitment,
-                                memo,
-                            ) {
+                            match wallet.open_escrow(&escrow.output.commitment, memo) {
                                 Ok(opened) => recovered.push((
                                     address,
                                     Zeroizing::new(opened.amount()),
@@ -3512,30 +3526,69 @@ impl RecipientWallet {
         Ok(coins)
     }
 
-    /// This config's wallet: the `q-onion-key` of its keystore. A keystore
-    /// that predates wallet keys (a pre-2.1 node's) receives one first, as
-    /// the node creates it at startup, so the coins of an identity no 2.1
-    /// node runs can still be shielded into its own wallet.
+    /// This config's wallet: the `q-wallet-key` of its keystore, which only
+    /// qclient creates (on first use, [`ensure_wallet_key`]) and no node
+    /// publishes, so its address names no node. Coins paid to the address
+    /// of the keystore's `q-onion-key`, which earlier releases printed and
+    /// every node publishes in its PeerInfo, still list and spend. Every
+    /// key is read before one is created, so a keystore whose keys do not
+    /// decrypt is named and left as it was. A keystore that holds that
+    /// earlier key but where `q-wallet-key` cannot be created (it cannot be
+    /// written) gets a wallet of the earlier key alone, as earlier releases
+    /// loaded it: its coins list and spend, but it prints no address
+    /// ([`Self::printable_address`]) and says why.
     pub(super) fn load(
         tc: &TokenCtx,
         network: &[u8; 32],
         application: &[u8; 32],
     ) -> anyhow::Result<Self> {
-        ensure_wallet_key(tc)?;
         let keystore = || crate::keys::describe_keystore(&tc.node_config, &tc.config_dir);
-        let secret = Zeroizing::new(
-            tc.key_manager
-                .get_secret_key_bytes_by_id(WALLET_KEY)
-                .map_err(|e| {
-                    anyhow::anyhow!("{WALLET_KEY} secret in keystore {}: {e}", keystore())
-                })?,
-        );
-        let public = tc
+        let read = |id: &str| -> anyhow::Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+            let secret = Zeroizing::new(
+                tc.key_manager
+                    .get_secret_key_bytes_by_id(id)
+                    .map_err(|e| anyhow::anyhow!("{id} secret in keystore {}: {e}", keystore()))?,
+            );
+            let public = tc
+                .key_manager
+                .get_public_key_bytes_by_id(id)
+                .map_err(|e| anyhow::anyhow!("{id} public in keystore {}: {e}", keystore()))?;
+            Ok((public, secret))
+        };
+        let older = match tc
             .key_manager
-            .get_public_key_bytes_by_id(WALLET_KEY)
-            .map_err(|e| anyhow::anyhow!("{WALLET_KEY} public in keystore {}: {e}", keystore()))?;
-        #[cfg_attr(not(feature = "native-proof"), allow(unused_mut))] // spends is native-proof
+            .public_key_by_id(OLDER_WALLET_KEY)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            Some(_) => Some(read(OLDER_WALLET_KEY)?),
+            None => None,
+        };
+        let (public, secret, older, no_address) = match ensure_wallet_key(tc, older.is_some()) {
+            Ok(()) => {
+                let (public, secret) = read(WALLET_KEY)?;
+                (public, secret, older, None)
+            }
+            Err(e) => {
+                let Some((public, secret)) = older else {
+                    return Err(e);
+                };
+                let reason = format!(
+                    "{e:#}. Until it is created, this wallet has only {OLDER_WALLET_KEY}, the \
+                     wallet key of earlier releases, whose address names the node that \
+                     publishes it: its coins list and spend, but no address is printed. Let \
+                     this user write keystore {} and its directory, then rerun",
+                    keystore()
+                );
+                eprintln!("{reason}.");
+                (public, secret, None, Some(reason))
+            }
+        };
         let mut wallet = Self::from_keys(network, application, &public, secret)?;
+        wallet.no_address = no_address;
+        if let Some((public, secret)) = older {
+            let older = OlderKey::new(&wallet.context, &public, secret)?;
+            wallet.older.push(older);
+        }
         #[cfg(feature = "native-proof")]
         {
             wallet.spends = Some(pending::PendingSpends::at(&tc.config_dir));
@@ -3548,28 +3601,8 @@ impl RecipientWallet {
         public: &[u8],
         secret: Zeroizing<Vec<u8>>,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            public.len() == sntrup761::SNTRUP761_PUBLIC_KEY_LEN
-                && secret.len() == sntrup761::SNTRUP761_SECRET_KEY_LEN,
-            "invalid wallet NTRU key lengths"
-        );
-        // Refuse to print an address whose memo key cannot be opened by this
-        // wallet. This is a local key-consistency check, not address authentication.
-        let (expected, ciphertext) = sntrup761::encapsulate(public)?;
-        let expected = Zeroizing::new(expected);
-        let recovered = Zeroizing::new(sntrup761::decapsulate(&ciphertext, &secret)?);
-        anyhow::ensure!(
-            *expected == *recovered,
-            "wallet NTRU public and secret keys do not match"
-        );
         let context = parameter_context(network, application);
-        let mut hash = Shake256::default();
-        hash.update(b"quil/coin/wallet-recipient/v3\0");
-        hash.update(&(secret.len() as u64).to_le_bytes());
-        hash.update(&secret);
-        let mut seed = Zeroizing::new([0u8; 32]);
-        hash.finalize_xof().read(seed.as_mut());
-        let recipient = RecipientSecret::from_seed(&context, &seed);
+        let recipient = wallet_recipient(&context, public, &secret)?;
         let address = RecipientAddress::new(&context, &recipient, public)
             .map_err(|e| anyhow::anyhow!("confidential address: {e:?}"))?;
         Ok(Self {
@@ -3579,6 +3612,8 @@ impl RecipientWallet {
             kem_secret: secret,
             recipient,
             address,
+            older: Vec::new(),
+            no_address: None,
             scan_pages: std::sync::atomic::AtomicUsize::new(DEFAULT_SCAN_PAGES),
             prepared: std::sync::Mutex::new(None),
             opening: std::sync::OnceLock::new(),
@@ -4212,14 +4247,87 @@ impl RecipientWallet {
     pub(super) fn address(&self) -> &RecipientAddress {
         &self.address
     }
+
+    /// The address to give payers, refused with the reason for a wallet
+    /// that has only the key of earlier releases, whose address names its
+    /// node.
+    pub(super) fn printable_address(&self) -> anyhow::Result<&RecipientAddress> {
+        match &self.no_address {
+            Some(reason) => Err(anyhow::anyhow!("no address to print: {reason}")),
+            None => Ok(&self.address),
+        }
+    }
+
+    /// How output names this wallet as the payee of its own payments (a
+    /// mint's preview and its action-log record): its printable address in
+    /// hex, or for a wallet that prints none, its fingerprint alone.
+    #[cfg(feature = "native-proof")]
+    fn own_payee(&self) -> String {
+        match self.printable_address() {
+            Ok(address) => format!("0x{}", hex::encode(address.encode())),
+            Err(_) => format!(
+                "fingerprint {} (its address names this node, so none is printed; `qclient \
+                 token confidential-address` says why)",
+                address_fingerprint(&self.address)
+            ),
+        }
+    }
+
     pub(super) fn open(&self, output: &Output) -> anyhow::Result<OpenedOutput> {
-        open_output_with_keys(
+        self.open_memo(output)
+            .map_err(|e| anyhow::anyhow!("memo: {e:?}"))
+    }
+
+    /// Open `output` with each key of this wallet, its own first: a coin
+    /// paid to the address of an older key opens too. Another key fails
+    /// only at authentication, so any other error is the coin's.
+    fn open_memo(&self, output: &Output) -> Result<OpenedOutput, MemoError> {
+        let mut opened = open_output_with_keys(
             self.opening_keys(),
             &self.kem_secret,
             &self.recipient,
             output,
-        )
-        .map_err(|e| anyhow::anyhow!("memo: {e:?}"))
+        );
+        for older in &self.older {
+            if !matches!(opened, Err(MemoError::Authentication)) {
+                break;
+            }
+            let keys = older
+                .opening
+                .get_or_init(|| OpeningKeys::derive(&self.context, &older.recipient));
+            opened = open_output_with_keys(keys, &older.kem_secret, &older.recipient, output);
+        }
+        opened
+    }
+
+    /// Open an escrow's recovery memo with each key of this wallet, its own
+    /// first, as [`Self::open_memo`] opens a coin.
+    fn open_escrow(
+        &self,
+        commitment: &quil_lattice_ct::confidential::AmountCommitment,
+        recovery: &quil_lattice_ct::confidential::memo::EscrowRecoveryMemo,
+    ) -> Result<quil_lattice_ct::confidential::memo::OpenedEscrow, MemoError> {
+        use quil_lattice_ct::confidential::memo::open_escrow_recovery;
+        let mut opened = open_escrow_recovery(
+            &self.context,
+            &self.kem_secret,
+            &self.recipient,
+            commitment,
+            recovery,
+        );
+        for older in &self.older {
+            if !matches!(opened, Err(MemoError::Authentication)) {
+                break;
+            }
+            opened = open_escrow_recovery(
+                &self.context,
+                &older.kem_secret,
+                &older.recipient,
+                commitment,
+                recovery,
+            );
+        }
+        opened
     }
 
     fn opening_keys(&self) -> &OpeningKeys {
@@ -4608,15 +4716,54 @@ fn parse_recipient(value: &str, context: &[u8; 32]) -> anyhow::Result<RecipientA
     .map_err(|e| anyhow::anyhow!("recipient address: {e:?}"))
 }
 
-/// The keystore entry holding a config's wallet key (sntrup761).
-const WALLET_KEY: &str = "q-onion-key";
+/// The keystore entry holding a config's wallet key (sntrup761): created by
+/// qclient on first use ([`ensure_wallet_key`]), never by a node, and
+/// published by none, so the address it seeds names no node.
+const WALLET_KEY: &str = "q-wallet-key";
+
+/// The wallet key of earlier releases: the node's onion key, which every
+/// node publishes in its PeerInfo. Its coins still open; no address is
+/// ever printed for it again.
+const OLDER_WALLET_KEY: &str = "q-onion-key";
+
+/// The recipient secret a wallet's sntrup761 key seeds, once its public
+/// and secret halves are shown to match.
+fn wallet_recipient(
+    context: &[u8; 32],
+    public: &[u8],
+    secret: &[u8],
+) -> anyhow::Result<RecipientSecret> {
+    anyhow::ensure!(
+        public.len() == sntrup761::SNTRUP761_PUBLIC_KEY_LEN
+            && secret.len() == sntrup761::SNTRUP761_SECRET_KEY_LEN,
+        "invalid wallet NTRU key lengths"
+    );
+    // Refuse to print an address whose memo key cannot be opened by this
+    // wallet. This is a local key-consistency check, not address authentication.
+    let (expected, ciphertext) = sntrup761::encapsulate(public)?;
+    let expected = Zeroizing::new(expected);
+    let recovered = Zeroizing::new(sntrup761::decapsulate(&ciphertext, secret)?);
+    anyhow::ensure!(
+        *expected == *recovered,
+        "wallet NTRU public and secret keys do not match"
+    );
+    let mut hash = Shake256::default();
+    hash.update(b"quil/coin/wallet-recipient/v3\0");
+    hash.update(&(secret.len() as u64).to_le_bytes());
+    hash.update(secret);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    hash.finalize_xof().read(seed.as_mut());
+    Ok(RecipientSecret::from_seed(context, &seed))
+}
 
 /// Create the wallet key in a keystore that has none. Only a keystore with
 /// a key that decrypts with the config's `encryptionKey` receives it: a
 /// missing or empty file most likely means a wrong `keyManagerFile.path`,
 /// and a key there would start a wallet nobody backs up. An existing key is
-/// never replaced, even one that does not decrypt.
-fn ensure_wallet_key(tc: &TokenCtx) -> anyhow::Result<()> {
+/// never replaced, even one that does not decrypt, and two runs sharing the
+/// keystore never both create one. `older`: the keystore holds the wallet
+/// key of earlier releases, whose address named the node.
+fn ensure_wallet_key(tc: &TokenCtx, older: bool) -> anyhow::Result<()> {
     if tc
         .key_manager
         .public_key_by_id(WALLET_KEY)
@@ -4632,16 +4779,27 @@ fn ensure_wallet_key(tc: &TokenCtx) -> anyhow::Result<()> {
          key.keyManagerFile.encryptionKey of this config to show it is this config's \
          keystore; qclient creates a wallet key only there: check key.keyManagerFile.path"
     );
-    tc.key_manager
-        .create_agreement_key(WALLET_KEY, 9)
+    let created = tc
+        .key_manager
+        .create_agreement_key_once(WALLET_KEY, 9)
         .map_err(|e| {
             anyhow::anyhow!("create the {WALLET_KEY} wallet key in keystore {keystore}: {e}")
         })?;
-    eprintln!(
-        "Created {WALLET_KEY}, the wallet key of this config, in keystore {keystore}, which \
-         predates wallet keys. Coins shielded or sent to this wallet can be spent only with this \
-         keys.yml and that config's encryptionKey: back up both."
-    );
+    if created {
+        eprintln!(
+            "Created {WALLET_KEY}, the wallet key of this config, in keystore {keystore}. Coins \
+             shielded or sent to this wallet can be spent only with this keys.yml and that \
+             config's encryptionKey: back up both."
+        );
+    }
+    if created && older {
+        eprintln!(
+            "`token address` now prints the address of {WALLET_KEY}, which names no node. The \
+             earlier address carried this keystore's {OLDER_WALLET_KEY}, which the node \
+             publishes to every peer: give out only the new one. Coins sent to the earlier \
+             address still list and spend."
+        );
+    }
     Ok(())
 }
 
@@ -5221,11 +5379,12 @@ pub(super) fn run(tc: &TokenCtx, application: &str, escrow: bool) -> anyhow::Res
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
     let wallet = RecipientWallet::load(tc, &network, &identifier(application)?)?;
+    let address = wallet.printable_address()?;
     let line = if escrow {
         let authority = tc.key_manager.get_public_key_bytes_by_id("q-prover-key")?;
-        encode_escrow_address(wallet.address(), &authority)?
+        encode_escrow_address(address, &authority)?
     } else {
-        format!("0x{}", hex::encode(wallet.address().encode()))
+        format!("0x{}", hex::encode(address.encode()))
     };
     // The label only once the address exists: a failure prints neither.
     super::output::err_line(address_label(escrow).into());
@@ -6396,7 +6555,7 @@ pub(super) fn run_payment_address(tc: &TokenCtx) -> anyhow::Result<()> {
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
     let wallet = RecipientWallet::load(tc, &network, &quil_execution::domains::QUIL_TOKEN)?;
-    let encoded = wallet.address().encode();
+    let encoded = wallet.printable_address()?.encode();
     println!("Payee address: {}", hex::encode(encoded));
     println!(
         "Payment address: {}",
@@ -7126,9 +7285,10 @@ pub(crate) struct MintPlan {
 
 #[cfg(feature = "native-proof")]
 impl MintPlan {
-    /// The wallet address the mint pays by default, in hex.
+    /// The wallet the mint pays by default, as output names it
+    /// ([`RecipientWallet::own_payee`]).
     pub(crate) fn own_address(&self) -> String {
-        format!("0x{}", hex::encode(self.wallet.address().encode()))
+        self.wallet.own_payee()
     }
 }
 
@@ -8229,8 +8389,7 @@ pub(crate) async fn run_claim(
     follow: Follow,
 ) -> anyhow::Result<()> {
     use quil_lattice_ct::confidential::{
-        memo::{open_escrow_recovery, EscrowRecoveryMemo},
-        pending_claim::ClaimBranch,
+        memo::EscrowRecoveryMemo, pending_claim::ClaimBranch,
         relation::backend::native::NativeBudget,
     };
     let application = identifier(application)?;
@@ -8256,14 +8415,9 @@ pub(crate) async fn run_claim(
             },
         )
     };
-    let opened = open_escrow_recovery(
-        &wallet.context,
-        &wallet.kem_secret,
-        &wallet.recipient,
-        &stored.output.commitment,
-        &recovery,
-    )
-    .map_err(|e| anyhow::anyhow!("escrow recovery: {e:?}"))?;
+    let opened = wallet
+        .open_escrow(&stored.output.commitment, &recovery)
+        .map_err(|e| anyhow::anyhow!("escrow recovery: {e:?}"))?;
     let amount = opened
         .amount()
         .checked_sub(fee)

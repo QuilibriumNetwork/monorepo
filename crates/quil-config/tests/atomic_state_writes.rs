@@ -20,7 +20,7 @@ const WRITERS: &[(&str, &str, &str)] = &[
     ),
     (
         "quil-keys/src/file_key_manager.rs",
-        "save_to_file",
+        "save_locked",
         "keys.yml",
     ),
     (

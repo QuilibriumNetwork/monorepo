@@ -373,7 +373,10 @@ pub(super) fn notice_lines(m: &mut Model, width: u16) -> Vec<Line<'static>> {
 /// address runs to thousands of characters, so the dialog names it by its
 /// ends and length; `qclient token confidential-address` prints it whole.
 fn recipient_text(address: &str) -> String {
-    let hex = address.strip_prefix("0x").unwrap_or(address);
+    // A wallet that prints no address is named by its fingerprint.
+    let Some(hex) = address.strip_prefix("0x") else {
+        return format!("this node's wallet, {address}");
+    };
     if hex.len() <= 40 {
         return format!("this node's wallet, {address}");
     }
@@ -1106,11 +1109,12 @@ fn transfer_lines(m: &Model, width: u16, height: u16) -> Body {
     pinned_under(lines, footer, width, height, 2)
 }
 
-/// A long address by its ends and length; the form and confirmation keep
-/// it whole for the action.
+/// A long hex address by its ends and length; the form and confirmation
+/// keep it whole for the action. Text that is no hex address (a wallet
+/// that prints none is recorded by fingerprint) shows as given.
 fn address_text(address: &str) -> String {
     let hex = address.strip_prefix("0x").unwrap_or(address);
-    if hex.len() <= 40 {
+    if hex.len() <= 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return address.to_string();
     }
     format!(
@@ -2077,6 +2081,30 @@ mod coins_render_tests {
             ),
             "{text}"
         );
+    }
+
+    /// Text that is no hex address, recorded or typed where an address
+    /// goes, shows as given: never as `0x…` ends, never cut inside a
+    /// character; a hex address shows by its ends and length.
+    #[test]
+    fn an_address_field_shows_text_that_is_no_address_as_given() {
+        let long = format!("0x{}", "ab".repeat(40));
+        assert_eq!(
+            address_text(&long),
+            format!("0x{}…{} (40 bytes)", "ab".repeat(6), "ab".repeat(6))
+        );
+        for text in [
+            "fingerprint 0123456789ab (its address names this node, so none is printed)".into(),
+            format!("a{}", "€".repeat(20)),
+            format!("0x{}zz", "ab".repeat(30)),
+        ] {
+            let shown = std::panic::catch_unwind(|| address_text(&text));
+            assert_eq!(
+                shown.as_deref().ok(),
+                Some(text.as_str()),
+                "MISREAD: {text:?} shown as an address"
+            );
+        }
     }
 
     /// Without --reveal a render hides the confirmation's amount and the

@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -29,6 +30,13 @@ pub struct StoredKey {
 /// The keystore entry that holds the node's Falcon prover identity; it alone
 /// fills the type-keyed `signers[Falcon512]` slot.
 const PROVER_KEY_ID: &str = "q-prover-key";
+
+/// How long a keystore write waits for another process (qclient or a node
+/// sharing the keystore) to release `<keystore>.lock`.
+#[cfg(not(test))]
+const KEYSTORE_LOCK_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const KEYSTORE_LOCK_WAIT: Duration = Duration::from_millis(300);
 
 /// Short type name for the `-legacy-<type>` suffix used when a keystore
 /// entry's type is upgraded (see [`FileKeyManager::ensure_key_type`]).
@@ -117,7 +125,14 @@ pub struct FileKeyManager {
     encryption_key: Vec<u8>,
     proving_key_id: String,
     stored_keys: RwLock<HashMap<String, StoredKey>>,
+    /// Ids this manager created, replaced or deleted since its last save:
+    /// the only entries its save writes over the keystore file (lock order:
+    /// `stored_keys`, then this).
+    changed: Mutex<HashSet<String>>,
     signers: RwLock<HashMap<KeyType, Box<dyn Signer>>>,
+    /// Signers of keys a keystore write created, held until its save
+    /// succeeds ([`Self::write_keystore`]), then put in `signers`.
+    staged_signers: Mutex<Vec<(KeyType, Box<dyn Signer>)>>,
     bls_constructor: Box<dyn BlsConstructor>,
     /// Hex-encoded `config.p2p.peer_priv_key`. Go's
     /// `FileKeyManager.GetSigningKey("q-peer-key")` special-cases this
@@ -176,7 +191,9 @@ impl FileKeyManager {
             encryption_key,
             proving_key_id,
             stored_keys: RwLock::new(HashMap::new()),
+            changed: Mutex::new(HashSet::new()),
             signers: RwLock::new(HashMap::new()),
+            staged_signers: Mutex::new(Vec::new()),
             bls_constructor,
             peer_priv_key_hex: RwLock::new(None),
         };
@@ -407,10 +424,169 @@ impl FileKeyManager {
         Ok(hex::encode(result))
     }
 
-    /// Save the keystore to disk.
-    fn save_to_file(&self) -> Result<()> {
+    /// Hold `stored` in this manager as a key it changed, for the next save
+    /// to write.
+    fn put_key(&self, stored: StoredKey) {
+        let mut keys = self.stored_keys.write().unwrap();
+        self.changed.lock().unwrap().insert(stored.id.clone());
+        keys.insert(stored.id.clone(), stored);
+    }
+
+    /// `<keystore>.lock`, beside the keystore.
+    fn lock_path(&self) -> PathBuf {
+        let mut name = self
+            .keys_path
+            .file_name()
+            .unwrap_or_default()
+            .to_os_string();
+        name.push(".lock");
+        self.keys_path.with_file_name(name)
+    }
+
+    /// Take the exclusive lock on `<keystore>.lock` that every keystore
+    /// write holds, waiting at most [`KEYSTORE_LOCK_WAIT`] for another
+    /// process to release it; released when the returned file drops.
+    fn lock_keystore(&self) -> Result<std::fs::File> {
+        let lock_path = self.lock_path();
+        if let Some(parent) = self.keys_path.parent() {
+            quil_config::create_private_dir_all(parent).map_err(|e| {
+                QuilError::Crypto(format!("failed to create keystore directory: {e}"))
+            })?;
+        }
+        // A link planted in its place is refused (see open_private_create).
+        let file = quil_config::open_private_create(&lock_path, quil_config::PrivateCreate::Lock)
+            .map_err(|e| QuilError::Crypto(format!("lock {}: {e}", lock_path.display())))?;
+        let start = Instant::now();
+        let mut waiting = false;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    if waiting {
+                        tracing::info!(
+                            path = %lock_path.display(),
+                            waited_ms = start.elapsed().as_millis() as u64,
+                            "keystore lock released by the other process; writing the keystore"
+                        );
+                    }
+                    return Ok(file);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= KEYSTORE_LOCK_WAIT {
+                        return Err(QuilError::Crypto(format!(
+                            "keystore lock {} still held by another process after {}ms: let the \
+                             qclient or node using this keystore finish (a suspended one holds \
+                             it until resumed or stopped), then retry",
+                            lock_path.display(),
+                            KEYSTORE_LOCK_WAIT.as_millis()
+                        )));
+                    }
+                    if !waiting {
+                        waiting = true;
+                        tracing::info!(
+                            path = %lock_path.display(),
+                            wait_ms = KEYSTORE_LOCK_WAIT.as_millis() as u64,
+                            "keystore lock held by another process; waiting for it"
+                        );
+                        #[cfg(test)]
+                        tests::on_first_lock_wait();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(QuilError::Crypto(format!(
+                        "lock {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// The keys the keystore file holds now, or `None` when there is no file.
+    fn read_keystore_file(&self) -> Result<Option<HashMap<String, StoredKey>>> {
+        if !self.keys_path.exists() {
+            return Ok(None);
+        }
+        let contents = std::fs::read_to_string(&self.keys_path)
+            .map_err(|e| QuilError::Crypto(format!("failed to read keystore: {e}")))?;
+        parse_keystore(&contents).map(Some).map_err(|e| {
+            QuilError::Crypto(format!(
+                "failed to parse keystore {}: {e}",
+                self.keys_path.display()
+            ))
+        })
+    }
+
+    /// The one way a keystore writer changes keys: take the keystore lock,
+    /// then let `change` change this manager's keys (it gets the held lock),
+    /// then save them ([`Self::save_locked`]). A writer that cannot take the
+    /// lock (another process holds it past the wait, or the keystore cannot
+    /// be written) so leaves this manager as it was, and no later save
+    /// writes a key it never stored. So does one whose change or save
+    /// fails (a full disk, an unreadable file): each key it changed is put
+    /// back as it was, and the signers of keys it created are dropped, so
+    /// this process never uses a key the keystore does not hold.
+    fn write_keystore<T>(&self, change: impl FnOnce(&std::fs::File) -> Result<T>) -> Result<T> {
+        let lock = self.lock_keystore()?;
+        let keys_before = self.stored_keys.read().unwrap().clone();
+        let changed_before = self.changed.lock().unwrap().clone();
+        let written = change(&lock).and_then(|out| self.save_locked(&lock).map(|()| out));
+        let staged = std::mem::take(&mut *self.staged_signers.lock().unwrap());
+        match written {
+            Ok(out) => {
+                self.signers.write().unwrap().extend(staged);
+                Ok(out)
+            }
+            Err(e) => {
+                let mut keys = self.stored_keys.write().unwrap();
+                let mut changed = self.changed.lock().unwrap();
+                for id in changed.iter() {
+                    match keys_before.get(id) {
+                        Some(key) => keys.insert(id.clone(), key.clone()),
+                        None => keys.remove(id),
+                    };
+                }
+                *changed = changed_before;
+                Err(e)
+            }
+        }
+    }
+
+    /// Hold `signer` for the slot `key_type` until the keystore write that
+    /// created its key saves it ([`Self::write_keystore`]).
+    fn stage_signer(&self, key_type: KeyType, signer: Box<dyn Signer>) {
+        self.staged_signers.lock().unwrap().push((key_type, signer));
+    }
+
+    /// Save the keystore while holding `_lock`. Another process sharing the
+    /// keystore (qclient, a node) may have written it since this manager
+    /// loaded it, so the file is read again and only the ids this manager
+    /// changed are written over it: a key created or deleted there is kept
+    /// or stays deleted, and a key replaced there is not reverted. Without a
+    /// file, every key this manager holds is written. Nothing changed,
+    /// nothing is written.
+    fn save_locked(&self, _lock: &std::fs::File) -> Result<()> {
+        #[cfg(test)]
+        tests::in_locked_section(&self.lock_path());
+        if self.changed.lock().unwrap().is_empty() {
+            return Ok(());
+        }
+        let on_disk = self.read_keystore_file()?;
         let keys = self.stored_keys.read().unwrap();
-        let contents = serde_yaml::to_string(&*keys)
+        let mut changed = self.changed.lock().unwrap();
+        let merged = match on_disk {
+            None => keys.clone(),
+            Some(mut file) => {
+                for id in changed.iter() {
+                    match keys.get(id) {
+                        Some(key) => file.insert(id.clone(), key.clone()),
+                        None => file.remove(id),
+                    };
+                }
+                file
+            }
+        };
+        let contents = serde_yaml::to_string(&merged)
             .map_err(|e| QuilError::Crypto(format!("failed to serialize keystore: {}", e)))?;
 
         // Ensure parent directory exists (owner-only when created here)
@@ -420,43 +596,40 @@ impl FileKeyManager {
             })?;
         }
 
+        #[cfg(test)]
+        tests::before_keystore_write()?;
         // Replaced atomically through a temporary file of its own, readable
         // by its owner only, so the keystore never is by others.
         quil_config::write_private_file(&self.keys_path, contents.as_bytes())
             .map_err(|e| QuilError::Crypto(format!("failed to write keystore: {}", e)))?;
+        changed.clear();
 
         Ok(())
     }
 
     /// Create a new BLS key pair, encrypt, and save to disk.
     pub fn create_bls_key(&self, key_id: &str) -> Result<Vec<u8>> {
-        let (signer, public_key) = self.bls_constructor.new_key()?;
-        let private_key = signer.private_key().to_vec();
-        let pub_bytes = signer.public_key().to_vec();
+        let public_key = self.write_keystore(|_| {
+            let (signer, public_key) = self.bls_constructor.new_key()?;
+            let private_key = signer.private_key().to_vec();
+            let pub_bytes = signer.public_key().to_vec();
 
-        let encrypted = self.encrypt_private_key(&private_key)?;
-        let stored = StoredKey {
-            id: key_id.to_string(),
-            key_type: 2, // BLS48581G1 — matches Go's file.go:102
-            public_key: hex::encode(&public_key),
-            private_key: encrypted,
-        };
+            let encrypted = self.encrypt_private_key(&private_key)?;
+            let signer_g1 = self.bls_constructor.from_bytes(&private_key, &pub_bytes)?;
+            let stored = StoredKey {
+                id: key_id.to_string(),
+                key_type: 2, // BLS48581G1 — matches Go's file.go:102
+                public_key: hex::encode(&public_key),
+                private_key: encrypted,
+            };
+            self.put_key(stored);
 
-        self.stored_keys
-            .write()
-            .unwrap()
-            .insert(key_id.to_string(), stored);
-
-        // Store signer under both G1 and G2 so callers find it
-        // regardless of which variant they request.
-        let signer_g1 = self.bls_constructor.from_bytes(&private_key, &pub_bytes)?;
-        {
-            let mut signers = self.signers.write().unwrap();
-            signers.insert(KeyType::Bls48581G2, signer);
-            signers.insert(KeyType::Bls48581G1, signer_g1);
-        }
-
-        self.save_to_file()?;
+            // Store signer under both G1 and G2 so callers find it
+            // regardless of which variant they request.
+            self.stage_signer(KeyType::Bls48581G2, signer);
+            self.stage_signer(KeyType::Bls48581G1, signer_g1);
+            Ok(public_key)
+        })?;
         tracing::info!(key_id, "created and saved new BLS key");
 
         Ok(public_key)
@@ -468,6 +641,12 @@ impl FileKeyManager {
     /// is retained separately. Signing key 1281 B, public key 897 B,
     /// `key_type = 8`.
     pub fn create_falcon_key(&self, key_id: &str) -> Result<Vec<u8>> {
+        self.write_keystore(|lock| self.create_falcon_key_locked(key_id, lock))
+    }
+
+    /// [`Self::create_falcon_key`] in this manager, while holding the
+    /// keystore lock `_lock`; [`Self::write_keystore`] saves it.
+    fn create_falcon_key_locked(&self, key_id: &str, _lock: &std::fs::File) -> Result<Vec<u8>> {
         let signer = quil_crypto::FalconSigner::generate();
         let private_key = signer.private_key().to_vec();
         let public_key = signer.public_key().to_vec();
@@ -479,14 +658,10 @@ impl FileKeyManager {
             public_key: hex::encode(&public_key),
             private_key: encrypted,
         };
-        self.stored_keys
-            .write()
-            .unwrap()
-            .insert(key_id.to_string(), stored);
+        self.put_key(stored);
         // Another Falcon key stays reachable by id only (see `load_signer`).
         if key_id == PROVER_KEY_ID {
-            let mut signers = self.signers.write().unwrap();
-            signers.insert(
+            self.stage_signer(
                 KeyType::Falcon512,
                 Box::new(quil_crypto::FalconSigner::from_bytes(
                     &private_key,
@@ -494,9 +669,7 @@ impl FileKeyManager {
                 )),
             );
         }
-        self.save_to_file()?;
-        tracing::info!(key_id, "created and saved new Falcon512 consensus key");
-
+        tracing::info!(key_id, "created new Falcon512 consensus key");
         Ok(public_key)
     }
 
@@ -513,6 +686,17 @@ impl FileKeyManager {
     ///   produces a 112-byte token-address prefix that Rust's
     ///   `GetTokensByAccount` validates against.
     pub fn create_agreement_key(&self, key_id: &str, key_type: u8) -> Result<()> {
+        self.write_keystore(|lock| self.create_agreement_key_locked(key_id, key_type, lock))
+    }
+
+    /// [`Self::create_agreement_key`] in this manager, while holding the
+    /// keystore lock `_lock`; [`Self::write_keystore`] saves it.
+    fn create_agreement_key_locked(
+        &self,
+        key_id: &str,
+        key_type: u8,
+        _lock: &std::fs::File,
+    ) -> Result<()> {
         use ed448_goldilocks_plus::{DecafPoint, Scalar};
         use rand::RngCore;
 
@@ -554,12 +738,7 @@ impl FileKeyManager {
             public_key: hex::encode(&public_key),
             private_key: encrypted,
         };
-
-        self.stored_keys
-            .write()
-            .unwrap()
-            .insert(key_id.to_string(), stored);
-        self.save_to_file()?;
+        self.put_key(stored);
         tracing::info!(
             key_id,
             key_type,
@@ -567,6 +746,35 @@ impl FileKeyManager {
             "created agreement key"
         );
         Ok(())
+    }
+
+    /// Create the agreement key `key_id` unless the keystore holds one
+    /// already; true when this call created it. Two processes sharing a
+    /// keystore (two qclient runs, or qclient and a node) may each have
+    /// loaded it before either created the key, so the check reads the file
+    /// again under the keystore lock, and a key found there is taken into
+    /// this manager rather than created a second time.
+    pub fn create_agreement_key_once(&self, key_id: &str, key_type: u8) -> Result<bool> {
+        self.write_keystore(|lock| {
+            let unsaved = self.changed.lock().unwrap().contains(key_id);
+            let on_disk = if unsaved {
+                None
+            } else {
+                self.read_keystore_file()?
+            };
+            let held = match on_disk {
+                Some(file) => file
+                    .get(key_id)
+                    .inspect(|key| self.take_key_from_file(key))
+                    .is_some(),
+                None => self.stored_keys.read().unwrap().contains_key(key_id),
+            };
+            if held {
+                return Ok(false);
+            }
+            self.create_agreement_key_locked(key_id, key_type, lock)?;
+            Ok(true)
+        })
     }
 
     /// Ensure all standard keys exist AND have the expected key type,
@@ -590,27 +798,27 @@ impl FileKeyManager {
         // `master_node/archive_sync.rs`). Legacy keystores may still contain a
         // distinct `q-consensus-key`; it is left untouched (never deleted) but
         // is no longer consulted.
-        self.ensure_key_type("q-prover-key", 8, &|s| {
-            let public_key = s.create_falcon_key("q-prover-key")?;
+        self.ensure_key_type("q-prover-key", 8, &|s, lock| {
+            let public_key = s.create_falcon_key_locked("q-prover-key", lock)?;
             s.warn_new_prover_identity(&public_key);
             Ok(())
         })?;
         // sntrup761 (post-quantum KEM) onion-routing key.
-        self.ensure_key_type("q-onion-key", 9, &|s| {
-            s.create_agreement_key("q-onion-key", 9)
+        self.ensure_key_type("q-onion-key", 9, &|s, lock| {
+            s.create_agreement_key_locked("q-onion-key", 9, lock)
         })?;
         // Decaf448 agreement keys (unchanged across the cutover).
-        self.ensure_key_type("q-view-key", 4, &|s| {
-            s.create_agreement_key("q-view-key", 4)
+        self.ensure_key_type("q-view-key", 4, &|s, lock| {
+            s.create_agreement_key_locked("q-view-key", 4, lock)
         })?;
-        self.ensure_key_type("q-spend-key", 4, &|s| {
-            s.create_agreement_key("q-spend-key", 4)
+        self.ensure_key_type("q-spend-key", 4, &|s, lock| {
+            s.create_agreement_key_locked("q-spend-key", 4, lock)
         })?;
-        self.ensure_key_type("q-device-key", 4, &|s| {
-            s.create_agreement_key("q-device-key", 4)
+        self.ensure_key_type("q-device-key", 4, &|s, lock| {
+            s.create_agreement_key_locked("q-device-key", 4, lock)
         })?;
-        self.ensure_key_type("q-device-pre-key", 4, &|s| {
-            s.create_agreement_key("q-device-pre-key", 4)
+        self.ensure_key_type("q-device-pre-key", 4, &|s, lock| {
+            s.create_agreement_key_locked("q-device-pre-key", 4, lock)
         })?;
         Ok(())
     }
@@ -685,20 +893,90 @@ impl FileKeyManager {
             .is_ok_and(|private| quil_crypto::falcon_public_from_signing_key(&private).is_some())
     }
 
+    /// Hold `key`, read from the keystore file, in place of this manager's
+    /// copy when that differs (another process wrote it since the load), and
+    /// its signer as a load would.
+    fn take_key_from_file(&self, key: &StoredKey) {
+        let same = self
+            .stored_keys
+            .read()
+            .unwrap()
+            .get(&key.id)
+            .is_some_and(|held| {
+                (held.key_type, &held.public_key, &held.private_key)
+                    == (key.key_type, &key.public_key, &key.private_key)
+            });
+        if same {
+            return;
+        }
+        if let Err(e) = self.load_signer(key) {
+            tracing::warn!(key_id = %key.id, error = %e, "failed to load key");
+        }
+        tracing::info!(
+            key_id = %key.id,
+            path = %self.keys_path.display(),
+            "keystore key changed by another process since this one loaded it; using the file's"
+        );
+        self.stored_keys
+            .write()
+            .unwrap()
+            .insert(key.id.clone(), key.clone());
+    }
+
     /// Ensure a single standard key exists with `expected_type`. Missing →
     /// create via `create`. Present with the right type AND usable → no-op.
     /// Present with the WRONG type (or right type but undecodable bytes) → move the
     /// old entry to `<id>-legacy-<oldtype>` (preserved, not deleted) and generate a
     /// fresh correct-type key. Present but not decryptable → error, never replaced.
+    ///
+    /// A key this manager holds usable is kept with no lock or write, so a
+    /// node starts on a keystore it may not write. Otherwise another process
+    /// sharing the keystore (a node, qclient) may have created, replaced or
+    /// upgraded the key, or kept a legacy entry, since this manager loaded
+    /// it: so the decision, the legacy id and the new key are all made
+    /// under the keystore lock, from the file read again (unless this
+    /// manager holds an unsaved change of `id`), and a key found there is
+    /// taken into this manager. `create` writes under that lock.
     fn ensure_key_type(
         &self,
         id: &str,
         expected_type: u8,
-        create: &dyn Fn(&Self) -> Result<()>,
+        create: &dyn Fn(&Self, &std::fs::File) -> Result<()>,
     ) -> Result<()> {
-        let existing = self.stored_keys.read().unwrap().get(id).cloned();
+        let held = self.stored_keys.read().unwrap().get(id).cloned();
+        if held.is_some_and(|k| k.key_type == expected_type && self.stored_key_is_usable(&k)) {
+            return Ok(());
+        }
+        self.write_keystore(|lock| self.ensure_key_type_locked(id, expected_type, create, lock))
+    }
+
+    /// [`Self::ensure_key_type`]'s decision and change, while holding the
+    /// keystore lock `lock`; [`Self::write_keystore`] saves it.
+    fn ensure_key_type_locked(
+        &self,
+        id: &str,
+        expected_type: u8,
+        create: &dyn Fn(&Self, &std::fs::File) -> Result<()>,
+        lock: &std::fs::File,
+    ) -> Result<()> {
+        let unsaved = self.changed.lock().unwrap().contains(id);
+        let on_disk = if unsaved {
+            None
+        } else {
+            self.read_keystore_file()?
+        };
+        let existing = match &on_disk {
+            Some(file) => {
+                let found = file.get(id).cloned();
+                if let Some(key) = &found {
+                    self.take_key_from_file(key);
+                }
+                found
+            }
+            None => self.stored_keys.read().unwrap().get(id).cloned(),
+        };
         match existing {
-            None => create(self)?,
+            None => create(self, lock)?,
             // Right type AND the bytes are actually USABLE. The usability check is
             // Falcon-only (see `stored_key_is_usable`): a `q-prover-key` labeled
             // type-8 but holding wrong bytes (a partial/legacy migration) would
@@ -731,16 +1009,21 @@ impl FileKeyManager {
                 }
                 let legacy_id = {
                     let mut w = self.stored_keys.write().unwrap();
-                    // Never clobber a legacy entry preserved by an earlier run:
-                    // keep this key under the first free `-<n>` suffix, unless
-                    // that run already preserved this very entry.
+                    // Never clobber a legacy entry preserved by an earlier run,
+                    // this process or another one (the file read under the
+                    // lock): keep this key under the first free `-<n>` suffix,
+                    // unless that run already preserved this very entry.
                     let base = format!("{}-legacy-{}", id, key_type_name(k.key_type));
+                    let taken = |candidate: &str| {
+                        let in_file = on_disk.as_ref().and_then(|file| file.get(candidate));
+                        [w.get(candidate), in_file]
+                            .into_iter()
+                            .flatten()
+                            .any(|e| e.private_key != k.private_key)
+                    };
                     let mut legacy_id = base.clone();
                     let mut n = 2;
-                    while w
-                        .get(&legacy_id)
-                        .is_some_and(|e| e.private_key != k.private_key)
-                    {
+                    while taken(&legacy_id) {
                         legacy_id = format!("{base}-{n}");
                         n += 1;
                     }
@@ -750,6 +1033,9 @@ impl FileKeyManager {
                     // Drop the stale primary entry so `create` writes the new
                     // key cleanly under `id` (the old key survives as legacy).
                     w.remove(id);
+                    let mut changed = self.changed.lock().unwrap();
+                    changed.insert(legacy_id.clone());
+                    changed.insert(id.to_string());
                     legacy_id
                 };
                 tracing::warn!(
@@ -760,7 +1046,7 @@ impl FileKeyManager {
                     "keystore key has outdated type; preserved old key as a legacy \
                      entry and generating a replacement"
                 );
-                create(self)?;
+                create(self, lock)?;
             }
         }
         Ok(())
@@ -889,11 +1175,14 @@ impl FileKeyManager {
     /// Delete a key by id, returning whether it existed. Port of
     /// `KeyManager.DeleteKey`.
     pub fn delete_key(&self, id: &str) -> Result<bool> {
-        let removed = self.stored_keys.write().unwrap().remove(id).is_some();
-        if removed {
-            self.save_to_file()?;
-        }
-        Ok(removed)
+        self.write_keystore(|_| {
+            let mut keys = self.stored_keys.write().unwrap();
+            let removed = keys.remove(id).is_some();
+            if removed {
+                self.changed.lock().unwrap().insert(id.to_string());
+            }
+            Ok(removed)
+        })
     }
 
     /// Create a signing key of the given type, returning its public key.
@@ -929,11 +1218,10 @@ impl FileKeyManager {
             public_key: hex::encode(&public_key),
             private_key: encrypted,
         };
-        self.stored_keys
-            .write()
-            .unwrap()
-            .insert(id.to_string(), stored);
-        self.save_to_file()?;
+        self.write_keystore(|_| {
+            self.put_key(stored);
+            Ok(())
+        })?;
         Ok(public_key)
     }
 
@@ -959,11 +1247,10 @@ impl FileKeyManager {
             public_key: hex::encode(&public_key),
             private_key: encrypted,
         };
-        self.stored_keys
-            .write()
-            .unwrap()
-            .insert(id.to_string(), stored);
-        self.save_to_file()?;
+        self.write_keystore(|_| {
+            self.put_key(stored);
+            Ok(())
+        })?;
         Ok(public_key)
     }
 
@@ -1279,10 +1566,13 @@ pub(crate) mod tests {
         cleanup(&dir);
     }
 
-    /// Records the fields (message included) of every warn event.
-    struct WarnRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    /// Records the fields (message included) of every event at its level.
+    struct LevelRecorder(
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tracing::Level,
+    );
 
-    impl tracing::Subscriber for WarnRecorder {
+    impl tracing::Subscriber for LevelRecorder {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -1302,7 +1592,7 @@ pub(crate) mod tests {
                     self.0.push_str(&format!("{}={:?} ", field.name(), value));
                 }
             }
-            if *event.metadata().level() != tracing::Level::WARN {
+            if *event.metadata().level() != self.1 {
                 return;
             }
             let mut fields = Fields(String::new());
@@ -1314,10 +1604,498 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn warns_of(run: impl FnOnce()) -> Vec<String> {
-        let warns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(WarnRecorder(warns.clone()), run);
-        let recorded = warns.lock().unwrap().clone();
+        events_of(tracing::Level::WARN, run)
+    }
+
+    fn events_of(level: tracing::Level, run: impl FnOnce()) -> Vec<String> {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(LevelRecorder(events.clone(), level), run);
+        let recorded = events.lock().unwrap().clone();
         recorded
+    }
+
+    /// Two processes share a keystore holding no `q-wallet-key`, each
+    /// loaded before either creates it: the first creates it, the second
+    /// keeps that key instead of saving one of its own over it.
+    #[test]
+    fn a_key_another_process_created_is_kept_not_replaced() {
+        let (first, dir) = make_manager("agreement_key_once");
+        let open = || {
+            FileKeyManager::new(
+                dir.join("keys.yml"),
+                TEST_KEY_HEX,
+                "test-key-id".into(),
+                bls_constructor(),
+            )
+            .unwrap()
+        };
+        let second = open();
+        assert!(first.create_agreement_key_once("q-wallet-key", 9).unwrap());
+        let created = first.get_public_key_bytes_by_id("q-wallet-key").unwrap();
+        let second_created = second.create_agreement_key_once("q-wallet-key", 9).unwrap();
+        let held = |m: &FileKeyManager| m.get_public_key_bytes_by_id("q-wallet-key").unwrap();
+        assert!(
+            !second_created && held(&second) == created && held(&open()) == created,
+            "LOST: a second process created q-wallet-key over the first one's"
+        );
+        // Neither call replaces a key once created.
+        assert!(!first.create_agreement_key_once("q-wallet-key", 9).unwrap());
+        assert_eq!(held(&open()), created);
+    }
+
+    thread_local! {
+        /// Set by a test to record, at each keystore write, whether its lock
+        /// was held then (see [`in_locked_section`]).
+        static LOCK_PROBE: std::cell::RefCell<Option<Vec<bool>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Set by a test to run once where a keystore write first finds the
+        /// lock held (see [`on_first_lock_wait`]).
+        static LOCK_WAIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Set by a test to fail each keystore save just before it writes
+        /// the file, as a full disk would (see [`before_keystore_write`]).
+        static SAVE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Called by `save_locked` just before it writes the keystore: fails
+    /// the save while [`SAVE_FAULT`] is set.
+    pub(crate) fn before_keystore_write() -> Result<()> {
+        match SAVE_FAULT.with(|fault| fault.get()) {
+            true => Err(QuilError::Crypto(
+                "failed to write keystore: no space left (injected)".into(),
+            )),
+            false => Ok(()),
+        }
+    }
+
+    /// Called by `lock_keystore` when it first finds the lock held.
+    pub(crate) fn on_first_lock_wait() {
+        if let Some(hook) = LOCK_WAIT_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Called by `save_locked` before it reads the keystore again: records
+    /// whether another open of `lock_path` finds the lock taken.
+    pub(crate) fn in_locked_section(lock_path: &Path) {
+        LOCK_PROBE.with(|probe| {
+            if let Some(seen) = probe.borrow_mut().as_mut() {
+                let held = std::fs::File::open(lock_path)
+                    .map(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+                    .unwrap_or(false);
+                seen.push(held);
+            }
+        });
+    }
+
+    /// qclient creates `q-wallet-key` in a keystore a node (or another
+    /// qclient run) loaded earlier; that process then creates and deletes
+    /// a key of its own. Its saves keep the wallet key, and its deletion
+    /// holds.
+    #[test]
+    fn a_save_keeps_a_key_another_process_created_since_the_load() {
+        let (wallet, dir) = make_manager("save_keeps_other_key");
+        let node = reopen(&dir);
+        assert!(
+            node.public_key_by_id("q-wallet-key").unwrap().is_none(),
+            "premise: the second process loaded before q-wallet-key existed"
+        );
+        wallet.create_agreement_key("q-wallet-key", 9).unwrap();
+        let created = wallet.get_public_key_bytes_by_id("q-wallet-key").unwrap();
+        node.create_signing_key("q-extra-key", 4).unwrap();
+        node.delete_key("q-extra-key").unwrap();
+        let on_disk = reopen(&dir);
+        assert_eq!(
+            on_disk.public_key_by_id("q-wallet-key").unwrap(),
+            Some(created),
+            "LOST: a process that loaded the keystore earlier saved over q-wallet-key"
+        );
+        assert!(
+            on_disk.public_key_by_id("q-extra-key").unwrap().is_none(),
+            "a deleted key stays deleted"
+        );
+        cleanup(&dir);
+    }
+
+    /// A key another process replaced after this one loaded (a prover-key
+    /// upgrade, a wallet key deleted and created again) is never reverted
+    /// by this process's save, nor taken back from its own stale copy.
+    #[test]
+    fn a_save_never_reverts_a_key_another_process_replaced() {
+        let (first, dir) = make_manager("save_never_reverts");
+        first.create_agreement_key("q-wallet-key", 9).unwrap();
+        let stale = reopen(&dir);
+        first.delete_key("q-wallet-key").unwrap();
+        first.create_agreement_key("q-wallet-key", 9).unwrap();
+        let replaced = first.get_public_key_bytes_by_id("q-wallet-key").unwrap();
+        assert_ne!(
+            stale.get_public_key_bytes_by_id("q-wallet-key").unwrap(),
+            replaced,
+            "premise: the second process holds the earlier key"
+        );
+        stale.create_signing_key("q-extra-key", 4).unwrap();
+        assert_eq!(
+            reopen(&dir)
+                .get_public_key_bytes_by_id("q-wallet-key")
+                .unwrap(),
+            replaced,
+            "LOST: a save wrote back a stale copy of a key another process replaced"
+        );
+        assert!(!stale.create_agreement_key_once("q-wallet-key", 9).unwrap());
+        assert_eq!(
+            stale.get_public_key_bytes_by_id("q-wallet-key").unwrap(),
+            replaced,
+            "LOST: the check kept its stale copy over the keystore's key"
+        );
+        cleanup(&dir);
+    }
+
+    /// While another process holds the keystore lock (a suspended qclient,
+    /// for one), a write waits a bounded time, then fails naming the lock
+    /// and leaves the keystore as it was.
+    #[test]
+    fn a_held_keystore_lock_bounds_the_wait_and_names_its_path() {
+        let (m, dir) = make_manager("held_keystore_lock");
+        m.create_agreement_key("q-view-key", 4).unwrap();
+        let lock_path = dir.join("keys.yml.lock");
+        let holder = std::fs::File::open(&lock_path).unwrap();
+        holder.lock().unwrap();
+        let before = std::fs::read(dir.join("keys.yml")).unwrap();
+        let started = Instant::now();
+        let result = m.create_signing_key("q-extra-key", 4);
+        let waited = started.elapsed();
+        let error = match result {
+            Ok(_) => panic!("UNLOCKED: a keystore write went ahead under another process's lock"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains(lock_path.to_str().unwrap()), "{error}");
+        assert!(waited >= KEYSTORE_LOCK_WAIT, "gave up after {waited:?}");
+        assert_eq!(std::fs::read(dir.join("keys.yml")).unwrap(), before);
+        drop(holder);
+        m.create_signing_key("q-extra-key", 4).unwrap();
+        assert!(reopen(&dir)
+            .public_key_by_id("q-extra-key")
+            .unwrap()
+            .is_some());
+        cleanup(&dir);
+    }
+
+    /// A write that cannot take the keystore lock (another process holds
+    /// it past the wait) changes nothing in this manager: its keys and
+    /// signers stay those it had, and a later save writes none of what the
+    /// refused writes would have.
+    #[test]
+    fn a_write_refused_the_keystore_lock_changes_no_key() {
+        let (m, dir) = make_manager("refused_lock_changes_nothing");
+        let kept = m.create_signing_key("q-kept-key", 0).unwrap();
+        let ids = |m: &FileKeyManager| {
+            let mut ids: Vec<_> = m.list_keys().into_iter().map(|k| k.id).collect();
+            ids.sort();
+            ids
+        };
+        let before = ids(&m);
+        let holder = std::fs::File::open(dir.join("keys.yml.lock")).unwrap();
+        holder.lock().unwrap();
+        let refused = [
+            ("create_bls_key", m.create_bls_key("q-bls-key").map(drop)),
+            (
+                "an Ed448 create",
+                m.create_signing_key("q-ed-key", 0).map(drop),
+            ),
+            (
+                "import_signing_key",
+                m.import_signing_key("q-kept-key", 0, &[7u8; 57]).map(drop),
+            ),
+            ("delete_key", m.delete_key("q-kept-key").map(drop)),
+        ];
+        drop(holder);
+        for (name, result) in refused {
+            assert!(result.is_err(), "premise: {name} waited out the held lock");
+        }
+        let held = (
+            ids(&m),
+            m.public_key_by_id("q-kept-key").unwrap(),
+            m.get_signer(KeyType::Bls48581G1).is_ok(),
+        );
+        assert_eq!(
+            held,
+            (before, Some(kept.clone()), false),
+            "DIVERGED: writes refused the keystore lock changed this manager's keys"
+        );
+        m.create_agreement_key("q-view-key", 4).unwrap();
+        let file = reopen(&dir);
+        assert_eq!(
+            (ids(&file), file.public_key_by_id("q-kept-key").unwrap(),),
+            (
+                vec!["q-kept-key".to_string(), "q-view-key".to_string()],
+                Some(kept)
+            ),
+            "DIVERGED: a later save wrote what writes refused the lock had changed"
+        );
+        cleanup(&dir);
+    }
+
+    /// A write whose save fails after it took the lock and changed this
+    /// manager's keys (a full disk) changes nothing in this manager: no key
+    /// it created, replaced, upgraded or deleted, nor a signer it made, is
+    /// used afterwards, and a later save writes none of them.
+    #[test]
+    fn a_write_whose_save_fails_changes_no_key() {
+        let (m, dir) = make_manager("failed_save_changes_nothing");
+        let kept = m.create_signing_key("q-kept-key", 0).unwrap();
+        // A prover key of an earlier release, which ensure_standard_keys
+        // upgrades.
+        m.import_signing_key(PROVER_KEY_ID, 2, &[5; 32]).unwrap();
+        let state = |m: &FileKeyManager| {
+            m.list_keys()
+                .into_iter()
+                .map(|k| (k.id, k.key_type, k.public_key))
+                .collect::<Vec<_>>()
+        };
+        let signers = |m: &FileKeyManager| {
+            (
+                m.get_signer(KeyType::Bls48581G1).is_ok(),
+                m.get_public_key(KeyType::Falcon512).is_ok(),
+            )
+        };
+        let before = state(&m);
+        assert_eq!(
+            signers(&m),
+            (false, false),
+            "premise: no BLS or Falcon signer"
+        );
+        SAVE_FAULT.with(|fault| fault.set(true));
+        let failed = [
+            (
+                "create_agreement_key_once",
+                m.create_agreement_key_once("q-wallet-key", 9).map(drop),
+            ),
+            ("create_bls_key", m.create_bls_key("q-bls-key").map(drop)),
+            (
+                "an Ed448 create",
+                m.create_signing_key("q-ed-key", 0).map(drop),
+            ),
+            (
+                "import_signing_key",
+                m.import_signing_key("q-kept-key", 0, &[7u8; 57]).map(drop),
+            ),
+            ("delete_key", m.delete_key("q-kept-key").map(drop)),
+            ("the prover key upgrade", m.ensure_standard_keys()),
+        ];
+        SAVE_FAULT.with(|fault| fault.set(false));
+        for (name, result) in &failed {
+            assert!(result.is_err(), "premise: the save of {name} failed");
+        }
+        assert_eq!(
+            (state(&m), signers(&m)),
+            (before.clone(), (false, false)),
+            "UNSAVED: writes whose save failed changed this manager's keys or signers"
+        );
+        m.create_agreement_key("q-view-key", 4).unwrap();
+        let mut expected: Vec<String> = before.iter().map(|k| k.0.clone()).collect();
+        expected.push("q-view-key".into());
+        expected.sort();
+        let file = reopen(&dir);
+        let ids: Vec<String> = state(&file).into_iter().map(|k| k.0).collect();
+        assert_eq!(
+            (ids, file.public_key_by_id("q-kept-key").unwrap()),
+            (expected, Some(kept)),
+            "UNSAVED: a later save wrote what writes whose save failed had changed"
+        );
+        cleanup(&dir);
+    }
+
+    /// Every write path holds the keystore lock while it reads the file
+    /// again, merges and writes it.
+    #[test]
+    fn every_keystore_write_holds_its_lock() {
+        let (m, dir) = make_manager("writes_hold_lock");
+        LOCK_PROBE.with(|probe| *probe.borrow_mut() = Some(Vec::new()));
+        m.ensure_standard_keys().unwrap();
+        m.create_bls_key("bls-key").unwrap();
+        m.create_falcon_key("falcon-key").unwrap();
+        m.create_agreement_key("agreement-key", 4).unwrap();
+        assert!(m.create_agreement_key_once("q-wallet-key", 9).unwrap());
+        m.create_signing_key("ed448-key", 0).unwrap();
+        m.import_signing_key("imported-key", 0, &[7u8; 57]).unwrap();
+        assert!(m.delete_key("imported-key").unwrap());
+        let seen = LOCK_PROBE.with(|probe| probe.borrow_mut().take().unwrap());
+        assert_eq!(seen.len(), 13, "keystore writes seen");
+        assert!(
+            seen.iter().all(|&held| held),
+            "UNLOCKED: {} of {} keystore writes ran without the lock",
+            seen.iter().filter(|&&held| !held).count(),
+            seen.len()
+        );
+        cleanup(&dir);
+    }
+
+    /// A write that finds the keystore lock held waits; once the other
+    /// process releases it, the write goes ahead and logs that it waited.
+    #[test]
+    fn a_write_waiting_on_the_keystore_lock_goes_ahead_once_it_is_released() {
+        let (m, dir) = make_manager("released_keystore_lock");
+        m.create_agreement_key("q-view-key", 4).unwrap();
+        let holder = std::fs::File::open(dir.join("keys.yml.lock")).unwrap();
+        holder.lock().unwrap();
+        LOCK_WAIT_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || drop(holder))));
+        let mut result = None;
+        let infos = events_of(tracing::Level::INFO, || {
+            result = Some(m.create_signing_key("q-extra-key", 4));
+        });
+        let released = LOCK_WAIT_HOOK.with(|hook| hook.borrow_mut().take().is_none());
+        assert!(
+            released,
+            "UNLOCKED: the write never waited on the lock another process held"
+        );
+        result.unwrap().unwrap();
+        assert!(
+            infos
+                .iter()
+                .any(|i| i.contains("keystore lock released by the other process")),
+            "{infos:?}"
+        );
+        assert!(reopen(&dir)
+            .public_key_by_id("q-extra-key")
+            .unwrap()
+            .is_some());
+        cleanup(&dir);
+    }
+
+    /// Two processes load a keystore whose prover key is of the older BLS
+    /// type, and the first upgrades it. The second, upgrading after, takes
+    /// the first one's new key instead of replacing it with its own.
+    #[test]
+    fn a_key_another_process_upgraded_since_the_load_is_not_upgraded_again() {
+        let (first, dir) = make_manager("upgraded_by_another");
+        first.create_bls_key("q-prover-key").unwrap();
+        let second = reopen(&dir);
+        first.ensure_standard_keys().unwrap();
+        let upgraded = first.get_public_key_bytes_by_id("q-prover-key").unwrap();
+        let loaded = second.list_keys();
+        assert!(
+            loaded
+                .iter()
+                .any(|k| k.id == "q-prover-key" && k.key_type == 2),
+            "premise: the second process loaded the BLS key"
+        );
+        second.ensure_standard_keys().unwrap();
+        let on_disk = reopen(&dir);
+        assert_eq!(
+            on_disk.get_public_key_bytes_by_id("q-prover-key").unwrap(),
+            upgraded,
+            "LOST: a process that loaded the keystore earlier upgraded the prover key \
+             again, replacing the other one's"
+        );
+        assert_eq!(
+            second.get_public_key(KeyType::Falcon512).unwrap(),
+            upgraded,
+            "the second process signs with the keystore's prover key"
+        );
+        assert!(
+            on_disk
+                .public_key_by_id("q-prover-key-legacy-bls48581-2")
+                .unwrap()
+                .is_none(),
+            "the old key is kept once"
+        );
+        cleanup(&dir);
+    }
+
+    /// While this process held the keystore loaded, another one kept a
+    /// legacy entry under the id this process's upgrade would take first.
+    /// The upgrade keeps that entry and keeps its own old key under the
+    /// next free id.
+    #[test]
+    fn an_upgrade_keeps_a_legacy_key_another_process_saved_since_the_load() {
+        let (first, dir) = make_manager("legacy_saved_by_another");
+        first.create_bls_key("q-prover-key").unwrap();
+        let ours = first.get_public_key_bytes_by_id("q-prover-key").unwrap();
+        let second = reopen(&dir);
+        first
+            .create_bls_key("q-prover-key-legacy-bls48581")
+            .unwrap();
+        let theirs = first
+            .get_public_key_bytes_by_id("q-prover-key-legacy-bls48581")
+            .unwrap();
+        assert!(
+            second
+                .public_key_by_id("q-prover-key-legacy-bls48581")
+                .unwrap()
+                .is_none(),
+            "premise: the second process loaded before the legacy entry existed"
+        );
+        second.ensure_standard_keys().unwrap();
+        let on_disk = reopen(&dir);
+        assert_eq!(
+            on_disk
+                .public_key_by_id("q-prover-key-legacy-bls48581")
+                .unwrap(),
+            Some(theirs),
+            "LOST: an upgrade saved over a legacy key another process kept"
+        );
+        assert_eq!(
+            on_disk
+                .public_key_by_id("q-prover-key-legacy-bls48581-2")
+                .unwrap(),
+            Some(ours),
+            "the upgraded key is kept under the next free id"
+        );
+        cleanup(&dir);
+    }
+
+    /// Whether this process runs as root, read from a file it creates in
+    /// `dir`.
+    #[cfg(unix)]
+    fn running_as_root(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let probe = dir.join("probe");
+        std::fs::write(&probe, b"").unwrap();
+        let root = std::fs::metadata(&probe).unwrap().uid() == 0;
+        std::fs::remove_file(&probe).unwrap();
+        root
+    }
+
+    /// `sudo qclient token ...` on the node's keystore: the keystore lock a
+    /// root save creates there is the node user's, as the keystore stays
+    /// theirs, so the node and a plain qclient can still write it.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_save_leaves_the_keystore_lock_its_directorys_owners() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        const NOBODY: u32 = 65_534;
+        let (node, dir) = make_manager("root_save_lock_owner");
+        if !running_as_root(&dir) {
+            println!("skipped: only root can give a file another owner");
+            cleanup(&dir);
+            return;
+        }
+        println!("REACH root-owner keystore-lock");
+        node.create_agreement_key("q-view-key", 4).unwrap();
+        std::fs::remove_file(dir.join("keys.yml.lock")).unwrap();
+        chown(&dir, Some(NOBODY), Some(NOBODY)).unwrap();
+        chown(dir.join("keys.yml"), Some(NOBODY), Some(NOBODY)).unwrap();
+        let qclient = reopen(&dir);
+        assert!(qclient
+            .create_agreement_key_once("q-wallet-key", 9)
+            .unwrap());
+        let owner = |name: &str| {
+            let meta = std::fs::metadata(dir.join(name)).unwrap();
+            (meta.uid(), meta.gid())
+        };
+        assert_eq!(
+            owner("keys.yml.lock"),
+            (NOBODY, NOBODY),
+            "OWNER: a root save left keys.yml.lock root's, refusing the node user"
+        );
+        assert_eq!(owner("keys.yml"), (NOBODY, NOBODY));
+        cleanup(&dir);
     }
 
     #[test]
@@ -2049,13 +2827,13 @@ q-view-key:
     }
 
     fn store(m: &FileKeyManager, entries: &[StoredKey]) {
-        {
-            let mut w = m.stored_keys.write().unwrap();
+        m.write_keystore(|_| {
             for entry in entries {
-                w.insert(entry.id.clone(), entry.clone());
+                m.put_key(entry.clone());
             }
-        }
-        m.save_to_file().unwrap();
+            Ok(())
+        })
+        .unwrap();
     }
 
     // `load_from_file` walks a HashMap whose order changes from one load to
