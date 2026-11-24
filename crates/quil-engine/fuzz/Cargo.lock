@@ -5209,9 +5209,11 @@ name = "quil-config"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "serde",
  "serde_yaml",
  "thiserror 2.0.12",
+ "tracing",
 ]
 
 [[package]]
@@ -5556,7 +5558,12 @@ dependencies = [
 name = "quil-store"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "borsh",
+ "cc",
+ "getrandom 0.2.15",
  "hex",
+ "jmt",
  "libc",
  "num-bigint 0.4.6",
  "prost 0.13.5",
@@ -5564,6 +5571,7 @@ dependencies = [
  "quil-crypto",
  "quil-forest",
  "quil-hypergraph",
+ "quil-tries",
  "quil-types",
  "rocksdb",
  "serde_json",

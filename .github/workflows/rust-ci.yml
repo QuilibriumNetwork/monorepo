@@ -148,6 +148,12 @@ jobs:
           # every merge group then built from nothing.
           save-if: ${{ github.event_name == 'push' }}
 
+      # Crates outside the workspace keep their own lock; resolve each
+      # with --locked so a stale one fails here, without compiling.
+      # After the cache restore, so the registry is already local.
+      - name: nested lockfiles are current
+        run: .github/scripts/check-lockfiles.sh
+
       # Warnings fail the check: the workspace builds without any, and
       # a new one would otherwise land unnoticed. Only this job sets
       # RUSTFLAGS, so the test jobs' cache is untouched.
