@@ -1,11 +1,13 @@
 //! The own shard frames each running app engine may still read from its
 //! worker's store, published for that store's frame pruner.
 //!
-//! An engine pins its shard when its consensus host starts: the session
-//! floor ([`crate::app_handoff::session_floor`], or the journal genesis
-//! without a session) and its materialized cursor, which only rises. The
-//! pin goes when the engine drops or a later start replaces it. A shard
-//! without a pin keeps all its frames.
+//! An engine pins all its shard's frames when a consensus host start
+//! begins, so the start's reads find them, and once they are done lowers
+//! the pin to the session floor ([`crate::app_handoff::session_floor`], or
+//! the journal genesis without a session) and its materialized cursor,
+//! which only rises; a refused start keeps all. The pin goes when the
+//! engine drops or a later start replaces it. A shard without a pin keeps
+//! all its frames.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
