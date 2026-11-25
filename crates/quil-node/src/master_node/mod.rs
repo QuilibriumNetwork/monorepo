@@ -841,6 +841,7 @@ pub(crate) async fn start(
                 Arc::downgrade(&shard_engines),
             ),
             crate::clock_retention::committed_tips(Arc::downgrade(&crdt)),
+            network,
             "master".into(),
         );
     }

@@ -27,7 +27,11 @@
 //!   latest, below the frame GLOBAL committed for the shard and stamped more
 //!   than `QUIL_PRUNE_SERVED_SHARD_FRAMES_KEEP_SECS` (default and minimum two
 //!   days) ago. `estimate` logs what would go in each pass's summary and
-//!   deletes nothing; `delete` deletes; `0` turns it off.
+//!   deletes nothing; `delete` deletes; `0` turns it off. Each worker store's
+//!   own frames take the same window, also kept from the lowest frame its
+//!   engine's running consensus host may still read; a shard without one
+//!   keeps all. A local network may set the keep age down to a minute and
+//!   the first pass with `QUIL_PRUNE_FIRST_PASS_SECS`.
 //! - `QUIL_SNAPSHOT_PINNED_MAX=<n>`: keep store snapshots only on the newest
 //!   `n` (default 64, at least 16; `off` also disables it) published
 //!   generations.
@@ -242,34 +246,154 @@ pub(crate) fn spawn_unserved_frame_pruner(
     clock: &Arc<quil_store::RocksClockStore>,
     served: ServedShards,
     tips: CommittedTips,
+    network: u8,
     label: String,
 ) {
     let unserved = enabled("QUIL_PRUNE_UNSERVED_SHARD_FRAMES");
+    let idle = Duration::from_secs(unserved_idle_secs(setting(
+        "QUIL_PRUNE_UNSERVED_SHARD_FRAMES_IDLE_SECS",
+    )));
+    spawn_frame_pruner(
+        clock,
+        served,
+        tips,
+        FramePruner {
+            idle: unserved.then_some(idle),
+            first: first_frame_pass(network),
+            network,
+            copy: "the master's copy of shard frames",
+        },
+        label,
+    );
+}
+
+/// `QUIL_PRUNE_SERVED_SHARD_FRAMES` over the frames of core `core_id`'s own
+/// store: the window of each shard its engine runs a consensus host for,
+/// never at or above the lowest frame that host may still read
+/// ([`quil_engine::frame_retention`]) or GLOBAL has not committed. A shard
+/// without a running host keeps all its frames: this store serves no
+/// history, and its engine reads only its own chain. The first pass waits a
+/// slot per core after the master's, as the request prune does.
+pub(crate) fn spawn_worker_frame_pruner(
+    clock: &Arc<quil_store::RocksClockStore>,
+    core_id: u32,
+    network: u8,
+    label: String,
+) {
+    let committed: PinTips = Arc::new(|pin| match pin.global.as_ref() {
+        // A shard without GLOBAL state has no committed frame: kept.
+        None => Some(Vec::new()),
+        Some(global) => {
+            quil_engine::app_handoff::committed_tips(global, std::slice::from_ref(&pin.filter)).ok()
+        }
+    });
+    let (served, tips) = (worker_served(core_id), worker_tips(core_id, committed));
+    spawn_frame_pruner(
+        clock,
+        served,
+        tips,
+        FramePruner {
+            idle: None,
+            first: first_request_prune(first_frame_pass(network), core_id),
+            network,
+            copy: "the worker's own shard frames",
+        },
+        label,
+    );
+}
+
+/// The frames GLOBAL committed for a pinned shard, `None` when its
+/// GLOBAL state cannot be read.
+type PinTips =
+    Arc<dyn Fn(&quil_engine::frame_retention::Pinned) -> Option<Vec<(Vec<u8>, u64)>> + Send + Sync>;
+
+/// The shards core `core_id`'s engines pin; `None` (no pass) while none
+/// runs a consensus host.
+fn worker_served(core_id: u32) -> ServedShards {
+    Arc::new(move || {
+        let pinned = quil_engine::frame_retention::pinned(core_id);
+        (!pinned.is_empty()).then(|| pinned.into_iter().map(|pin| pin.filter).collect())
+    })
+}
+
+/// For each pinned shard of core `core_id`, the frame from which its store
+/// keeps all: the lower of the frame GLOBAL committed and the pin's floor.
+/// A shard without both keeps all its frames.
+fn worker_tips(core_id: u32, committed: PinTips) -> CommittedTips {
+    Arc::new(move |filters| {
+        let mut keep = HashMap::new();
+        for pin in quil_engine::frame_retention::pinned(core_id) {
+            if !filters.contains(&pin.filter) {
+                continue;
+            }
+            let tip = committed(&pin)?
+                .into_iter()
+                .find_map(|(filter, tip)| (filter == pin.filter).then_some(tip));
+            if let Some(tip) = tip {
+                keep.insert(pin.filter, tip.min(pin.floor));
+            }
+        }
+        Some(keep)
+    })
+}
+
+/// What a frame pruner thread prunes besides the served window.
+struct FramePruner {
+    /// [`UnservedPass::idle`].
+    idle: Option<Duration>,
+    /// The wait before the first pass.
+    first: Duration,
+    network: u8,
+    /// Names the frames in its logs.
+    copy: &'static str,
+}
+
+/// The wait before a store's first frame pass: an hour; on a local network
+/// `QUIL_PRUNE_FIRST_PASS_SECS` may set it.
+fn first_frame_pass(network: u8) -> Duration {
+    match setting("QUIL_PRUNE_FIRST_PASS_SECS") {
+        Some(secs) if network != 0 => Duration::from_secs(secs),
+        _ => UNSERVED_FIRST_PASS,
+    }
+}
+
+fn spawn_frame_pruner(
+    clock: &Arc<quil_store::RocksClockStore>,
+    served: ServedShards,
+    tips: CommittedTips,
+    plan: FramePruner,
+    label: String,
+) {
     let mode = served_mode(
         std::env::var("QUIL_PRUNE_SERVED_SHARD_FRAMES")
             .ok()
             .as_deref(),
     );
-    if !unserved && mode == ServedMode::Off {
+    if plan.idle.is_none() && mode == ServedMode::Off {
         return;
     }
     let clock: Weak<quil_store::RocksClockStore> = Arc::downgrade(clock);
-    let idle = Duration::from_secs(unserved_idle_secs(setting(
-        "QUIL_PRUNE_UNSERVED_SHARD_FRAMES_IDLE_SECS",
-    )));
-    let keep = Duration::from_secs(served_keep_secs(setting(
-        "QUIL_PRUNE_SERVED_SHARD_FRAMES_KEEP_SECS",
-    )));
+    let keep = Duration::from_secs(served_keep_secs(
+        setting("QUIL_PRUNE_SERVED_SHARD_FRAMES_KEEP_SECS"),
+        plan.network,
+    ));
     let interval = Duration::from_secs(setting("QUIL_PRUNE_INTERVAL_SECS").unwrap_or(600).max(10));
     let spawned = std::thread::Builder::new()
         .name(format!("unserved-prune-{label}"))
         .spawn(move || {
-            info!(store = %label, unserved, idle_secs = idle.as_secs(),
+            let copy = plan.copy;
+            let first = if plan.network == 0 {
+                plan.first.max(interval)
+            } else {
+                plan.first
+            };
+            info!(store = %label, unserved = plan.idle.is_some(),
+                idle_secs = plan.idle.map_or(0, |idle| idle.as_secs()),
                 served_mode = mode.name(), served_keep_secs = keep.as_secs(),
                 served_keep_frames = SERVED_KEEP_FRAMES,
-                first_pass_secs = UNSERVED_FIRST_PASS.as_secs(),
-                "pruning the master's copy of shard frames enabled");
-            let mut wait = UNSERVED_FIRST_PASS.max(interval);
+                first_pass_secs = first.as_secs(),
+                "pruning {copy} enabled");
+            let mut wait = first;
             let mut resume = None;
             let mut lagging = HashSet::new();
             loop {
@@ -277,7 +401,7 @@ pub(crate) fn spawn_unserved_frame_pruner(
                 wait = interval;
                 let Some(store) = clock.upgrade() else { return };
                 let pass = UnservedPass {
-                    idle: unserved.then_some(idle),
+                    idle: plan.idle,
                     served: (mode != ServedMode::Off).then(|| ServedPass {
                         estimate: mode == ServedMode::Estimate,
                         keep,
@@ -286,6 +410,7 @@ pub(crate) fn spawn_unserved_frame_pruner(
                     max: UNSERVED_PASS_MAX,
                     overrun: UNSERVED_PASS_OVERRUN,
                     pause: Duration::from_millis(50),
+                    copy,
                 };
                 let round = resume.is_none();
                 let totals = prune_unserved(
@@ -344,12 +469,19 @@ const SERVED_KEEP_FRAMES: u64 = 256;
 /// bodies.
 const SERVED_KEEP_MIN_SECS: u64 = 2 * 86_400;
 
-/// The configured age a served shard's frames are kept for, defaulted and
-/// floored to two days.
-fn served_keep_secs(configured: Option<u64>) -> u64 {
-    configured
-        .unwrap_or(SERVED_KEEP_MIN_SECS)
-        .max(SERVED_KEEP_MIN_SECS)
+/// The least a local network may set: a devnet measures deletion in
+/// minutes.
+const LOCAL_SERVED_KEEP_MIN_SECS: u64 = 60;
+
+/// The configured age a served shard's frames are kept for, defaulted to
+/// two days and floored to it on mainnet.
+fn served_keep_secs(configured: Option<u64>, network: u8) -> u64 {
+    let floor = if network == 0 {
+        SERVED_KEEP_MIN_SECS
+    } else {
+        LOCAL_SERVED_KEEP_MIN_SECS
+    };
+    configured.unwrap_or(SERVED_KEEP_MIN_SECS).max(floor)
 }
 
 /// What the pruner does with the frames of shards the node serves.
@@ -436,6 +568,8 @@ struct UnservedPass {
     max: u64,
     overrun: Duration,
     pause: Duration,
+    /// Names the frames in its logs.
+    copy: &'static str,
 }
 
 /// What one [`prune_unserved`] pass did, each shard counted once: in
@@ -617,7 +751,11 @@ fn prune_unserved(
     let (mut examined, mut announced, mut overran, mut listed) = (0u64, false, false, false);
     loop {
         let Some(set) = served() else {
-            info!(store = %label, "shard frame pass skipped: the served shards cannot be listed");
+            // A pass over served shards only (a worker's own store) has
+            // nothing to do until one is listed: no line.
+            if pass.idle.is_some() {
+                info!(store = %label, "shard frame pass skipped: the served shards cannot be listed");
+            }
             break;
         };
         listed = true;
@@ -666,7 +804,7 @@ fn prune_unserved(
                 }
                 Ok(dry) => info!(store = %label, served = set.len(), shards = dry.shards,
                     idle_secs = pass.idle.map_or(0, |idle| idle.as_secs()), max_frames = pass.max,
-                    "pruning the master's copy of shard frames"),
+                    "pruning {}", pass.copy),
                 Err(error) => {
                     warn!(store = %label, %error, "shard frame prune failed; retrying next pass");
                     break;
@@ -724,7 +862,9 @@ fn prune_unserved(
             totals.compacted += 1;
         }
     }
-    if listed {
+    // A pass over served shards only logs a summary when it pruned, or
+    // estimated, something.
+    if listed && (pass.idle.is_some() || totals.served_pruned > 0) {
         let served_mode = match &pass.served {
             None => ServedMode::Off,
             Some(served) if served.estimate => ServedMode::Estimate,
@@ -884,6 +1024,7 @@ mod unserved_tests {
             max,
             overrun: Duration::ZERO,
             pause: Duration::ZERO,
+            copy: "test frames",
         }
     }
 
@@ -1385,6 +1526,7 @@ mod unserved_tests {
                 max: UNSERVED_PASS_MAX,
                 overrun: UNSERVED_PASS_OVERRUN,
                 pause: Duration::from_millis(50),
+                copy: "measured frames",
             };
             let t = std::time::Instant::now();
             let done = prune_unserved(&s, &listed, &all_committed, &pass, &mut resume, "measure");
@@ -1437,13 +1579,13 @@ mod unserved_tests {
         assert_eq!(served_mode(Some(" delete ")), ServedMode::Delete);
         assert_eq!(served_mode(Some("1")), ServedMode::Delete);
         assert_eq!(served_mode(Some("0")), ServedMode::Off);
-        assert_eq!(served_keep_secs(None), 2 * 86_400);
+        assert_eq!(served_keep_secs(None, 0), 2 * 86_400);
         assert_eq!(
-            served_keep_secs(Some(600)),
+            served_keep_secs(Some(600), 0),
             2 * 86_400,
             "never below two days"
         );
-        assert_eq!(served_keep_secs(Some(5 * 86_400)), 5 * 86_400);
+        assert_eq!(served_keep_secs(Some(5 * 86_400), 0), 5 * 86_400);
     }
 
     fn served_pass(estimate: bool) -> UnservedPass {
@@ -1595,5 +1737,67 @@ mod unserved_tests {
         tracing::subscriber::with_default(subscriber, emit);
         let bytes = capture.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// A local network may keep a served shard's frames for minutes, so a
+    /// devnet measures deletion; mainnet keeps two days whatever is set.
+    #[test]
+    fn only_a_local_network_keeps_frames_less_than_two_days() {
+        assert_eq!(
+            served_keep_secs(Some(600), 1),
+            600,
+            "a local network keeps what it is set to"
+        );
+        assert_eq!(
+            served_keep_secs(Some(5), 1),
+            LOCAL_SERVED_KEEP_MIN_SECS,
+            "a minute at least"
+        );
+        assert_eq!(served_keep_secs(None, 1), 2 * 86_400, "unset: two days");
+        assert_eq!(served_keep_secs(Some(600), 0), 2 * 86_400);
+    }
+
+    /// A worker store prunes only the shards its engine pins, and only
+    /// below the lower of the frame GLOBAL committed and the pin's floor;
+    /// while no engine of the core runs a host, no pass runs.
+    #[test]
+    fn a_worker_store_keeps_every_frame_its_engine_may_read() {
+        use std::sync::atomic::AtomicU64;
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let (pinned, other) = (vec![3u8; 35], vec![4u8; 35]);
+        serve(&s, &pinned, 400, 3 * DAY);
+        serve(&s, &other, 400, 3 * DAY);
+        let core = 91_001;
+        let committed: PinTips =
+            Arc::new(|_| Some(vec![(vec![3u8; 35], 350), (vec![4u8; 35], 350)]));
+        let (served, tips) = (worker_served(core), worker_tips(core, committed));
+        let pass = UnservedPass {
+            idle: None,
+            ..served_pass(false)
+        };
+        let mut resume = None;
+
+        let idle = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        assert_eq!(
+            (
+                frames(&s, &pinned, 400),
+                frames(&s, &other, 400),
+                idle.shards
+            ),
+            (400, 400, 0),
+            "no host: no pass"
+        );
+
+        let cursor = Arc::new(AtomicU64::new(300));
+        let pin = quil_engine::frame_retention::pin(core, &pinned, 100, &cursor, None);
+        let done = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        assert_eq!(
+            (frames(&s, &pinned, 400), frames(&s, &other, 400)),
+            (301, 400),
+            "the pinned shard keeps from its floor; the other keeps all"
+        );
+        assert_eq!(done.served_frames, 99);
+        drop(pin);
     }
 }

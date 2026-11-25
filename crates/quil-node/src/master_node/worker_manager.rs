@@ -1026,8 +1026,15 @@ pub(crate) fn init(
                 .register_store(quil_forest::StoreRole::Worker(core_id));
             quil_store::large_vertex_index::start(&db_arc.inner(), format!("worker {core_id}"));
             let index = StopIndexUnlessRegistered(Some(db_arc.inner()));
-            let clock_store: Arc<dyn quil_types::store::ClockStore> =
-                Arc::new(quil_store::RocksClockStore::new(db_arc.inner()));
+            let rocks_clock = Arc::new(quil_store::RocksClockStore::new(db_arc.inner()));
+            // Its own shard chain: only frames its engine can no longer read go.
+            crate::clock_retention::spawn_worker_frame_pruner(
+                &rocks_clock,
+                core_id,
+                network_for_builder,
+                format!("worker-{core_id}"),
+            );
+            let clock_store: Arc<dyn quil_types::store::ClockStore> = rocks_clock;
             let hg_store_concrete = Arc::new(quil_store::RocksHypergraphStore::new(db_arc.inner()));
             let hg_store: Arc<dyn quil_types::store::HypergraphStore> = hg_store_concrete.clone();
             let inclusion_prover: Arc<dyn quil_types::crypto::InclusionProver> =

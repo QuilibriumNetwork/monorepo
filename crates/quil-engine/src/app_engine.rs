@@ -2963,6 +2963,98 @@ pub(crate) fn cw_app_storage_base(
     }
 }
 
+/// Bound the ended consensus journals of one shard's journal dir
+/// `shard_dir` (`cw-app-consensus/app-<address>`), unless
+/// `QUIL_PRUNE_ENDED_JOURNALS=0`: of the incompatible journals
+/// [`reset_stale_cw_journal`] preserved under `<shard_dir>.retired`, only
+/// the newest stays, and of the session journals under `shard_dir`
+/// (`session-<id>`), the running one (`current`) and the newest other. No
+/// code reads a preserved journal; the newest stays for diagnosis. A
+/// session journal binds only its own session's host, and a host runs the
+/// head session GLOBAL committed, so only the one before the running one
+/// could be resolved again, by a node whose GLOBAL view is behind. Failures
+/// warn and remove nothing more; they never stop a start.
+pub fn bound_ended_cw_journals(shard_dir: &std::path::Path, current: &std::path::Path) {
+    if std::env::var("QUIL_PRUNE_ENDED_JOURNALS").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let listed = |dir: &std::path::Path| -> Vec<(std::path::PathBuf, String)> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter_map(|entry| Some((entry.path(), entry.file_name().into_string().ok()?)))
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                warn!(dir = %dir.display(), error = %e,
+                    "ended consensus journals kept: their dir cannot be listed");
+                Vec::new()
+            }
+        }
+    };
+    let mut retired: Vec<(u64, std::path::PathBuf)> = listed(&shard_dir.with_extension("retired"))
+        .into_iter()
+        .filter_map(|(path, name)| Some((name.parse().ok()?, path)))
+        .collect();
+    retired.sort_unstable();
+    retired.pop();
+    let modified = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    };
+    let mut ended: Vec<(std::time::SystemTime, std::path::PathBuf)> = listed(shard_dir)
+        .into_iter()
+        .filter(|(path, name)| name.starts_with("session-") && path != current)
+        .map(|(path, _)| (modified(&path), path))
+        .collect();
+    ended.sort_unstable();
+    ended.pop();
+    let gone = retired
+        .into_iter()
+        .map(|(_, path)| path)
+        .chain(ended.into_iter().map(|(_, path)| path));
+    let (mut removed, mut bytes) = (0u64, 0u64);
+    for path in gone {
+        let size = dir_bytes(&path);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {
+                removed += 1;
+                bytes += size;
+            }
+            Err(e) => {
+                warn!(dir = %path.display(), error = %e,
+                    "an ended consensus journal could not be removed; the next start tries again");
+                break;
+            }
+        }
+    }
+    if removed > 0 {
+        info!(dir = %shard_dir.display(), removed, bytes,
+            "removed ended consensus journals; the running and newest ended ones stay");
+    }
+}
+
+/// The bytes of the files under `dir`, as far as they can be read.
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                Ok(_) => total += entry.metadata().map_or(0, |meta| meta.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
 /// Preserve incompatible simplex journals for recovery and diagnosis before
 /// opening a new session. Call only after joining the previous host. I/O errors
 /// stop startup; a failed rename must never fall through to journal replay.
@@ -3419,6 +3511,9 @@ pub struct AppConsensusEngine {
     /// The authorized committee session the running `cw_handle` was built for.
     /// `None` on the legacy registry-committee path.
     cw_session: Option<quil_cw_consensus::handoff::Session>,
+    /// This engine's hold on the own frames its running host may still read,
+    /// for its worker store's frame pruner ([`crate::frame_retention`]).
+    retention_pin: Option<crate::frame_retention::Pin>,
     /// Failed reads of `cw_session`'s state from committed GLOBAL state by
     /// [`Self::observe_consensus_phase`], other than this node's GLOBAL
     /// state sync withholding it: logged at the first, at most every ten
@@ -3711,6 +3806,7 @@ impl AppConsensusEngine {
             cw_discarded_through_epoch: None,
             cw_committee_fp: None,
             cw_session: None,
+            retention_pin: None,
             session_state_reads: Default::default(),
             cw_members: Vec::new(),
             session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -11442,6 +11538,12 @@ impl AppConsensusEngine {
             )
             .map_err(|e| QuilError::Internal(format!("prepare app consensus journal: {e}")))?;
         }
+        if let (Some(base), Some(current)) =
+            (self.cw_storage_base.as_ref(), cw_app_storage_dir.as_ref())
+        {
+            let shard_dir = base.join("cw-app-consensus").join(&partition);
+            bound_ended_cw_journals(&shard_dir, current);
+        }
         if (genesis_id, genesis_frame_number) != candidate_anchor {
             let empty_genesis = quil_crypto::poseidon::hash_bytes_to_32(&[0u8; 32])?;
             if genesis_frame_number != 0 || genesis_id != empty_genesis {
@@ -11827,6 +11929,30 @@ impl AppConsensusEngine {
         let mut members = member_pubkeys;
         members.sort_unstable();
         self.cw_members = members;
+        // The worker store's frame pruner keeps what this host may still
+        // read: its journal genesis, the frames a handoff reads of its
+        // same-filter origins, and from the materialized cursor on.
+        let floor = match (session.as_ref(), self.global_hypergraph.as_ref()) {
+            (Some(session), Some(global)) => {
+                match crate::app_handoff::session_floor(global, session) {
+                    Ok(floor) => floor.min(genesis_frame_number),
+                    Err(error) => {
+                        warn!(filter = %hex::encode(&self.filter), %error,
+                            "own shard frames all kept: the session's origins cannot be \
+                             read; the next host start reads them again");
+                        0
+                    }
+                }
+            }
+            _ => genesis_frame_number,
+        };
+        self.retention_pin = Some(crate::frame_retention::pin(
+            self.core_id,
+            &self.filter,
+            floor,
+            &self.shard_mat_frame,
+            self.global_hypergraph.as_ref(),
+        ));
         self.cw_session = session;
         Ok(handle)
     }
@@ -29303,6 +29429,64 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cw_app_storage_base(&empty, 0), None);
+    }
+
+    /// Of a shard's ended journals only the newest preserved one and the
+    /// newest ended session stay, besides the running session; other
+    /// shards' journals are untouched.
+    #[test]
+    fn only_the_newest_ended_journals_stay() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("cw-app-consensus");
+        let shard = root.join("app-aa");
+        let at = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let make = |dir: &std::path::Path, secs: u64| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("journal"), [7u8; 100]).unwrap();
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(at(secs))
+                .unwrap();
+        };
+        for generation in [0, 2, 10] {
+            make(&root.join("app-aa.retired").join(generation.to_string()), 1);
+        }
+        make(&root.join("app-bb.retired").join("0"), 1);
+        make(&shard.join("session-01"), 300);
+        make(&shard.join("session-02"), 100);
+        make(&shard.join("session-03"), 200);
+        make(&root.join("app-bb").join("session-04"), 50);
+        let current = shard.join("session-02");
+        let names = |dir: std::path::PathBuf| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        bound_ended_cw_journals(&shard, &current);
+
+        assert_eq!(
+            names(root.join("app-aa.retired")),
+            vec!["10"],
+            "the newest retired"
+        );
+        assert_eq!(
+            names(shard.clone()),
+            vec!["session-01", "session-02"],
+            "the running session and the newest ended one"
+        );
+        assert_eq!(names(root.join("app-bb.retired")), vec!["0"]);
+        assert_eq!(names(root.join("app-bb")), vec!["session-04"]);
+
+        bound_ended_cw_journals(&shard, &current);
+        assert_eq!(
+            names(shard),
+            vec!["session-01", "session-02"],
+            "a second start keeps them"
+        );
     }
 
     #[test]

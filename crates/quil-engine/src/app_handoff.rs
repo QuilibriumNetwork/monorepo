@@ -1852,6 +1852,27 @@ pub fn committed_tips(
         .collect())
 }
 
+/// The lowest of its own shard frames a member running `session` may still
+/// read: its base (the journal genesis), and of each same-filter origin it
+/// took over from, or was looked through to, the base and checkpoint. A
+/// handoff reads an origin's executed tip, its checkpoint and the frames past
+/// it ([`own_session_chain`], [`fence_rewind_held`],
+/// [`successor_state_matches_held`]); each lies at or above that origin's
+/// base.
+pub fn session_floor(global: &Arc<HypergraphCrdt>, session: &Session) -> Result<u64> {
+    let view = CommittedView::capture(global)?;
+    let effective = effective_origins(&view, session)?;
+    let origins = effective
+        .origins
+        .iter()
+        .filter(|(origin, _)| origin.filter == session.filter)
+        .flat_map(|(origin, checkpoint)| [origin.base_frame, checkpoint.frame]);
+    let looked_through = effective.looked_through.iter().map(|past| past.base_frame);
+    Ok(origins
+        .chain(looked_through)
+        .fold(session.base_frame, u64::min))
+}
+
 /// Whether `ended`, a session of `filter`, is one the current session was
 /// looked through to ([`effective_origins`]: same filter, ended at its base,
 /// none of its frames executed) at the current session's base, while GLOBAL
@@ -7951,6 +7972,27 @@ pub(crate) mod successor_tests {
         assert_eq!(
             sealable.checkpoint.history_root,
             handoff::history::root(records.as_ref(), &zero, 7).unwrap()
+        );
+    }
+
+    /// A member's session floor reaches down to what a handoff reads of the
+    /// same-filter sessions it took over from, also through a session it
+    /// looks through: here the fenced first session, based at 0, whose
+    /// checkpoint is frame 3.
+    #[test]
+    fn a_session_floor_covers_the_origins_a_handoff_reads() {
+        let past = past_fence();
+        assert_eq!(past.successor.base_frame, 3);
+        assert_eq!(
+            session_floor(&past.global, &past.successor).unwrap(),
+            0,
+            "the fenced origin's frames stay"
+        );
+        let next = past.fence_successor_at_its_base();
+        assert_eq!(
+            session_floor(&past.global, &next).unwrap(),
+            0,
+            "a session looked through leaves its origin's frames held"
         );
     }
 }
