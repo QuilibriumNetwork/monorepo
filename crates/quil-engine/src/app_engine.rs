@@ -3592,9 +3592,6 @@ pub struct AppConsensusEngine {
     /// every frame from a host start until its reads are done, or after a
     /// refused start.
     retention_pin: Option<crate::frame_retention::Pin>,
-    /// The journal genesis frame last found missing from this worker's
-    /// store, warned about once.
-    genesis_missing_warned: Option<u64>,
     /// Failed reads of `cw_session`'s state from committed GLOBAL state by
     /// [`Self::observe_consensus_phase`], other than this node's GLOBAL
     /// state sync withholding it: logged at the first, at most every ten
@@ -3888,7 +3885,6 @@ impl AppConsensusEngine {
             cw_committee_fp: None,
             cw_session: None,
             retention_pin: None,
-            genesis_missing_warned: None,
             session_state_reads: Default::default(),
             cw_members: Vec::new(),
             session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -7821,8 +7817,10 @@ impl AppConsensusEngine {
     /// wait is named; the legacy passive retry stays at debug.
     fn note_start_refused(&mut self, error: &QuilError, now: std::time::Instant) {
         debug!(core_id = self.core_id, %error, "cw retry: app consensus not startable yet");
+        // A missing journal genesis ends only by the operator's resync.
         if quil_types::consensus::committee_handoff_policy().is_none()
             && !refused_while_joining(error, &self.start_context)
+            && !error.to_string().contains(GENESIS_FRAME_MISSING)
         {
             return;
         }
@@ -11032,6 +11030,12 @@ impl AppConsensusEngine {
         &mut self,
         signer: Box<dyn quil_types::crypto::Signer>,
     ) -> Result<crate::cw_app_seams::AppConsensusCwHandle> {
+        // Every own frame stays while the start reads them (the rewind past
+        // a fence, the journal genesis, the frames a handoff reads), held
+        // before its first read: the last start's pin may hold from above
+        // them. The end of the start lowers the hold to its host's floor; a
+        // refused start keeps every frame.
+        self.retention_pin = Some(self.hold_own_frames(0));
         let result = self.start_consensus_cw_observed(signer).await;
         match &result {
             Ok(_) => self.observe_consensus_phase(),
@@ -11059,11 +11063,6 @@ impl AppConsensusEngine {
     ) -> Result<crate::cw_app_seams::AppConsensusCwHandle> {
         let filter = self.filter.clone();
         let app_address = self.app_address.clone();
-        // Every own frame stays while this start reads them (the rewind past
-        // a fence, the journal genesis, the frames a handoff reads): the last
-        // start's pin may hold from above them. The end of the start lowers
-        // the hold to its host's floor; a refused start keeps every frame.
-        self.retention_pin = Some(self.hold_own_frames(0));
         self.start_context = StartContext::default();
         self.history_walk.clear();
         self.prefetch_start_records().await;
@@ -11656,7 +11655,7 @@ impl AppConsensusEngine {
                     false,
                 ) {
                     Err(QuilError::NotFound(_)) => {
-                        return Err(self.genesis_frame_missing(genesis_frame_number))
+                        return Err(genesis_frame_missing(genesis_frame_number))
                     }
                     read => read?,
                 };
@@ -12056,27 +12055,6 @@ impl AppConsensusEngine {
         self.retention_pin = Some(self.hold_own_frames(floor));
         self.cw_session = session;
         Ok(handle)
-    }
-
-    /// The refusal of a start whose legacy journal replays from genesis
-    /// frame `frame`, which this worker's store lacks. No path fetches an
-    /// own frame below the head again, so every start would be refused
-    /// alike: the first refusal for `frame` warns with the fix.
-    fn genesis_frame_missing(&mut self, frame: u64) -> QuilError {
-        if self.genesis_missing_warned != Some(frame) {
-            self.genesis_missing_warned = Some(frame);
-            warn!(core_id = self.core_id, filter = %hex::encode(&self.filter), genesis_frame = frame,
-                scope = "this node",
-                action = "no path fetches it again, so every consensus start of this shard is refused; resync \
-                    this worker: stop the node, move this worker's store directory aside (db.workerPaths or \
-                    db.workerPathPrefix, default worker-store/<core>) and start the node; report this line if \
-                    it persists",
-                "this worker's store lacks the frame its consensus journal starts from");
-        }
-        QuilError::NotFound(format!(
-            "persisted app consensus genesis frame {frame} is missing from this worker's store; \
-             resync this worker"
-        ))
     }
 
     /// Pin this engine's own shard frames from `floor` (and from the
@@ -14116,6 +14094,20 @@ fn bootstrap_frame_route(
 /// A consensus start refused while the shard owes a re-anchor at its
 /// session fence ([`crate::app_handoff::ReanchorMarker`]).
 const REANCHOR_IN_PROGRESS: &str = "shard re-anchor from an archive is in progress";
+
+/// A consensus start refused because this worker's store lacks the frame
+/// its journal starts from ([`genesis_frame_missing`]).
+const GENESIS_FRAME_MISSING: &str = "the frame its consensus journal starts from is missing";
+
+/// The refusal of a start whose legacy journal replays from genesis frame
+/// `frame`, which this worker's store lacks. No path fetches an own frame
+/// below the head again, so every start is refused alike until the worker
+/// resyncs; the start-refusal line names that ([`classify_start_refusal`]).
+fn genesis_frame_missing(frame: u64) -> QuilError {
+    QuilError::NotFound(format!(
+        "{GENESIS_FRAME_MISSING} from this worker's store (genesis frame {frame})"
+    ))
+}
 
 /// A re-anchor's anchor refused because GLOBAL, as this node holds it, did
 /// not commit it.
@@ -18541,6 +18533,10 @@ fn classify_start_refusal(error: &QuilError, context: &StartContext) -> StartRef
     } else if text.contains("authenticated GLOBAL state") {
         (ThisNode, "this worker has no authenticated GLOBAL state yet; it waits for its master's GLOBAL sync; \
             check the master if it persists", true)
+    } else if text.contains(GENESIS_FRAME_MISSING) {
+        (ThisNode, "no path fetches that frame again, so every consensus start of this shard is refused; \
+            resync this worker: stop the node, move this worker's store directory aside (db.workerPaths or \
+            db.workerPathPrefix, default worker-store/<core>) and start the node", true)
     } else if matches!(error, QuilError::ExecutionUnavailable(_)) {
         (ThisNode, "this worker's shard state is not ready (sync or recovery in progress); it retries every 10 s; \
             report it with this line if it persists", true)
@@ -18927,6 +18923,26 @@ mod start_block_tests {
             paused.action.contains("resume") && !paused.action.contains("reconfirm"),
             "{}",
             paused.action
+        );
+    }
+
+    /// A journal genesis missing from the worker's store is one refusal on
+    /// this node whose one action is the resync that ends it.
+    #[test]
+    fn a_missing_journal_genesis_refusal_names_the_resync() {
+        let refusal = classify_start_refusal(&genesis_frame_missing(10), &StartContext::default());
+        assert_eq!(refusal.scope, StartScope::ThisNode);
+        assert!(
+            refusal.reason.contains("genesis frame 10"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            refusal.action.contains("resync this worker")
+                && !refusal.action.contains("retries")
+                && !refusal.action.contains("report"),
+            "{}",
+            refusal.action
         );
     }
 
@@ -23148,7 +23164,18 @@ mod tests {
         AppEngineHandle,
         mpsc::UnboundedReceiver<AppEngineEvent>,
     ) {
-        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        test_engine_on(registry, quil_store::RocksDb::open_in_memory().unwrap())
+    }
+
+    /// [`test_engine`] over the store `db`.
+    fn test_engine_on(
+        registry: Arc<crate::test_support::TestProverRegistry>,
+        db: quil_store::RocksDb,
+    ) -> (
+        AppConsensusEngine,
+        AppEngineHandle,
+        mpsc::UnboundedReceiver<AppEngineEvent>,
+    ) {
         let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
         let (events, received) = mpsc::unbounded_channel();
         let private = [7; 57];
@@ -29806,6 +29833,54 @@ mod tests {
             Some(0),
             "the start holds every own frame, genesis 10 among them"
         );
+    }
+
+    /// The hold on every frame comes before a start's first read of its
+    /// own frames: a start refused at reading its head (an unreadable one)
+    /// already holds every frame, not the last start's pin.
+    #[tokio::test]
+    async fn a_start_refused_at_its_head_read_already_holds_every_frame() {
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let raw = db.inner();
+        let (mut engine, _handle, _events) = test_engine_on(registry, db);
+        raw.put(
+            quil_store::encoding::clock_shard_latest_index(&engine.filter),
+            10u64.to_be_bytes(),
+        )
+        .unwrap();
+        raw.put(
+            quil_store::encoding::clock_shard_frame_key(&engine.filter, 10),
+            [0xff; 7],
+        )
+        .unwrap();
+        engine
+            .shard_mat_frame
+            .store(60, std::sync::atomic::Ordering::Release);
+        engine.retention_pin = Some(crate::frame_retention::pin(
+            engine.core_id,
+            &engine.filter,
+            50,
+            &engine.shard_mat_frame,
+            None,
+        ));
+
+        let private = [8; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let signer = Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap());
+        let Err(refused) = engine.start_consensus_cw(signer).await else {
+            panic!("a start over an unreadable head is refused");
+        };
+        assert!(
+            matches!(refused, QuilError::Serialization(_))
+                && engine.start_context.members.is_none(),
+            "refused at its head read: {refused}"
+        );
+        let held = crate::frame_retention::pinned(engine.core_id)
+            .into_iter()
+            .find(|pinned| pinned.filter == engine.filter)
+            .map(|pinned| pinned.floor);
+        assert_eq!(held, Some(0), "held before the head read");
     }
 
     #[test]

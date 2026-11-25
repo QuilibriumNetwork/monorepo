@@ -8,10 +8,15 @@
 //! which only rises; a refused start keeps all. The pin goes when the
 //! engine drops or a later start replaces it. A shard without a pin keeps
 //! all its frames.
+//!
+//! A pruner checks a deletion against the pins and writes it under the
+//! read side of [`deletion_barrier`]; [`pin`] takes the write side once its
+//! entry is in, so it returns only after any deletion checked against the
+//! pins before it has committed, and every later check sees it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use quil_hypergraph::HypergraphCrdt;
 
@@ -27,6 +32,13 @@ type Pins = HashMap<(u32, Vec<u8>), Entry>;
 
 static PINS: LazyLock<Mutex<Pins>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static DELETION_BARRIER: RwLock<()> = RwLock::new(());
+
+/// The barrier a worker store's frame pruner read-holds from checking a
+/// deletion against the pins until its write commits.
+pub fn deletion_barrier() -> &'static RwLock<()> {
+    &DELETION_BARRIER
+}
 
 fn pins() -> std::sync::MutexGuard<'static, Pins> {
     PINS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -53,7 +65,8 @@ impl Drop for Pin {
 /// Pin `filter`'s frames of core `core_id` from `floor` and from the
 /// materialized cursor on, for as long as the returned pin lives. `global`
 /// is the engine's authenticated GLOBAL state, which says how far GLOBAL
-/// committed the shard.
+/// committed the shard. Returns once no deletion checked against the pins
+/// before this one is still to be written (one pruner batch at most).
 pub fn pin(
     core_id: u32,
     filter: &[u8],
@@ -70,6 +83,11 @@ pub fn pin(
             materialized: Arc::downgrade(materialized),
             global: global.map(Arc::downgrade),
         },
+    );
+    drop(
+        DELETION_BARRIER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     Pin {
         core_id,

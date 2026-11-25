@@ -264,6 +264,7 @@ pub(crate) fn spawn_unserved_frame_pruner(
             first: first_frame_pass(network),
             network,
             copy: "the master's copy of shard frames",
+            hold: LocalHold::none(),
         },
         label,
     );
@@ -272,7 +273,8 @@ pub(crate) fn spawn_unserved_frame_pruner(
 /// `QUIL_PRUNE_SERVED_SHARD_FRAMES` over the frames of core `core_id`'s own
 /// store: the window of each shard its engine runs a consensus host for,
 /// never at or above the lowest frame that host may still read
-/// ([`quil_engine::frame_retention`]) or GLOBAL has not committed. A shard
+/// ([`quil_engine::frame_retention`], [`worker_hold`]) or GLOBAL has not
+/// committed ([`worker_tips`]). A shard
 /// without a running host keeps all its frames: this store serves no
 /// history, and its engine reads only its own chain. The first pass waits a
 /// slot per core after the master's, as the request prune does.
@@ -299,6 +301,7 @@ pub(crate) fn spawn_worker_frame_pruner(
             first: first_request_prune(first_frame_pass(network), core_id),
             network,
             copy: "the worker's own shard frames",
+            hold: worker_hold(core_id),
         },
         label,
     );
@@ -318,9 +321,10 @@ fn worker_served(core_id: u32) -> ServedShards {
     })
 }
 
-/// For each pinned shard of core `core_id`, the frame from which its store
-/// keeps all: the lower of the frame GLOBAL committed and the pin's floor.
-/// A shard without both keeps all its frames.
+/// For each pinned shard of core `core_id`, the frame GLOBAL committed, as
+/// its engine's GLOBAL state has it; a shard without one keeps all its
+/// frames. The pin's floor is the store's own hold ([`worker_hold`]), never
+/// GLOBAL's.
 fn worker_tips(core_id: u32, committed: PinTips) -> CommittedTips {
     Arc::new(move |filters| {
         let mut keep = HashMap::new();
@@ -332,11 +336,48 @@ fn worker_tips(core_id: u32, committed: PinTips) -> CommittedTips {
                 .into_iter()
                 .find_map(|(filter, tip)| (filter == pin.filter).then_some(tip));
             if let Some(tip) = tip {
-                keep.insert(pin.filter, tip.min(pin.floor));
+                keep.insert(pin.filter, tip);
             }
         }
         Some(keep)
     })
+}
+
+/// The frames core `core_id`'s running consensus hosts may still read: each
+/// pinned shard's floor, behind the pins' deletion barrier.
+fn worker_hold(core_id: u32) -> LocalHold {
+    LocalHold {
+        floors: Arc::new(move |filter| {
+            quil_engine::frame_retention::pinned(core_id)
+                .into_iter()
+                .find(|pin| pin.filter == filter)
+                .map(|pin| pin.floor)
+        }),
+        barrier: Some(quil_engine::frame_retention::deletion_barrier()),
+    }
+}
+
+/// A shard's lowest frame a store's own engines hold; `None` when nothing
+/// holds it.
+type HeldFloors = Arc<dyn Fn(&[u8]) -> Option<u64> + Send + Sync>;
+
+/// What a store's own engines hold of their shards' frames, apart from what
+/// GLOBAL committed ([`quil_store::ShardView::held_from`]).
+#[derive(Clone)]
+struct LocalHold {
+    floors: HeldFloors,
+    /// [`quil_store::ShardView::barrier`].
+    barrier: Option<&'static std::sync::RwLock<()>>,
+}
+
+impl LocalHold {
+    /// A store no engine reads (a master's copy): nothing held.
+    fn none() -> Self {
+        Self {
+            floors: Arc::new(|_| None),
+            barrier: None,
+        }
+    }
 }
 
 /// What a frame pruner thread prunes besides the served window.
@@ -348,6 +389,7 @@ struct FramePruner {
     network: u8,
     /// Names the frames in its logs.
     copy: &'static str,
+    hold: LocalHold,
 }
 
 /// The wait before a store's first frame pass: an hour; on a local network
@@ -422,6 +464,7 @@ fn spawn_frame_pruner(
                     overrun: UNSERVED_PASS_OVERRUN,
                     pause: Duration::from_millis(50),
                     copy,
+                    hold: plan.hold.clone(),
                 };
                 let round = resume.is_none();
                 let totals = prune_unserved(
@@ -591,6 +634,8 @@ struct UnservedPass {
     pause: Duration,
     /// Names the frames in its logs.
     copy: &'static str,
+    /// What the store's own engines hold.
+    hold: LocalHold,
 }
 
 /// What one [`prune_unserved`] pass did, each shard counted once: in
@@ -643,6 +688,8 @@ struct UnservedTotals {
     /// Kept whole: their keep-from frame, read again before their deletion,
     /// was below the frames to go or unreadable.
     lowered: u64,
+    /// Nothing below the store's own hold left to go ([`LocalHold`]).
+    held: u64,
     /// Served shards whose frames past the keep age stay only because
     /// GLOBAL has not committed them.
     tip_lagging: HashMap<Vec<u8>, quil_store::TipLag>,
@@ -695,6 +742,7 @@ impl UnservedTotals {
                 KeptShard::Left => self.left += 1,
                 KeptShard::Unlisted => self.unlisted += 1,
                 KeptShard::Lowered => self.lowered += 1,
+                KeptShard::Held => self.held += 1,
             }
         }
         self.shards = self.pruned
@@ -708,7 +756,8 @@ impl UnservedTotals {
             + self.window
             + self.left
             + self.unlisted
-            + self.lowered;
+            + self.lowered
+            + self.held;
     }
 }
 
@@ -775,10 +824,15 @@ fn prune_unserved(
     // Asked just before each deletion: whether the shard is served now and
     // its keep-from frame as GLOBAL and, on a worker store, its pin hold it
     // now, never the pass's earlier read, which a pin replaced meanwhile
-    // with a lower floor would leave too high.
+    // with a lower floor would leave too high. The hold is read first: under
+    // the hold's barrier no pin returns between that read and the write.
+    let held = |filter: &[u8]| (pass.hold.floors)(filter);
     let at_deletion = |filter: &[u8]| {
+        let hold = held(filter);
         let served = served()?.contains(filter);
-        let keep_from = tips(&[filter.to_vec()]).and_then(|tips| tips.get(filter).copied());
+        let keep_from = tips(&[filter.to_vec()])
+            .and_then(|tips| tips.get(filter).copied())
+            .map(|tip| hold.map_or(tip, |held| tip.min(held)));
         Some(quil_store::ShardNow { served, keep_from })
     };
     let mut served_listed = HashSet::new();
@@ -808,7 +862,9 @@ fn prune_unserved(
         let view = quil_store::ShardView {
             served: &is_served,
             committed_tip: &committed_tip,
+            held_from: &held,
             at_deletion: &at_deletion,
+            barrier: pass.hold.barrier,
         };
         let window = pass.served.as_ref().map(|served| quil_store::ServedWindow {
             keep_frames: SERVED_KEEP_FRAMES,
@@ -914,7 +970,7 @@ fn prune_unserved(
             above_tip_frames = totals.above_tip_frames, tips = totals.tips,
             tips_unreadable = totals.tips_unreadable, kept_window = totals.window,
             kept_left = totals.left, kept_unlisted = totals.unlisted,
-            kept_lowered = totals.lowered,
+            kept_lowered = totals.lowered, kept_held = totals.held,
             tip_lagging = totals.tip_lagging.len(),
             idle_secs = pass.idle.map_or(0, |idle| idle.as_secs()), done = resume.is_none(),
             millis = started.elapsed().as_millis() as u64,
@@ -1060,6 +1116,7 @@ mod unserved_tests {
             overrun: Duration::ZERO,
             pause: Duration::ZERO,
             copy: "test frames",
+            hold: LocalHold::none(),
         }
     }
 
@@ -1521,12 +1578,14 @@ mod unserved_tests {
                     &quil_store::ShardView {
                         served: &is_served,
                         committed_tip: &|_| Some(u64::MAX),
+                        held_from: &|_| None,
                         at_deletion: &|f| {
                             Some(quil_store::ShardNow {
                                 served: is_served(f),
                                 keep_from: Some(u64::MAX),
                             })
                         },
+                        barrier: None,
                     },
                     idle_before_ms,
                     None,
@@ -1567,6 +1626,7 @@ mod unserved_tests {
                 overrun: UNSERVED_PASS_OVERRUN,
                 pause: Duration::from_millis(50),
                 copy: "measured frames",
+                hold: LocalHold::none(),
             };
             let t = std::time::Instant::now();
             let done = prune_unserved(&s, &listed, &all_committed, &pass, &mut resume, "measure");
@@ -1836,6 +1896,7 @@ mod unserved_tests {
         let (served, tips) = (worker_served(core), worker_tips(core, committed));
         let pass = UnservedPass {
             idle: None,
+            hold: worker_hold(core),
             ..served_pass(false)
         };
         let mut resume = None;
@@ -1865,8 +1926,8 @@ mod unserved_tests {
 
     /// A pin replaced during a pass with a lower floor (a new host start
     /// of the same core and shard) keeps the frames from its floor on: the
-    /// deletion asks for the shard's keep-from frame again, never using the
-    /// one the pass read before its scan.
+    /// deletion asks for the shard's hold again, never using the one its
+    /// scan read.
     #[test]
     fn a_pin_lowered_during_a_pass_keeps_the_frames_from_its_floor() {
         use quil_engine::frame_retention::Pin;
@@ -1880,27 +1941,38 @@ mod unserved_tests {
         let first = quil_engine::frame_retention::pin(core, &pinned, 200, &cursor, None);
         let successor: Arc<std::sync::Mutex<Option<Pin>>> = Arc::default();
         let replaced = Arc::new(AtomicBool::new(false));
-        // GLOBAL is read for the pass with the first pin in force; right
-        // after, a new host start replaces it with floor 60.
-        let committed: PinTips = {
-            let (successor, replaced, cursor) =
-                (successor.clone(), replaced.clone(), cursor.clone());
-            Arc::new(move |pin| {
-                if !replaced.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    *successor.lock().unwrap() = Some(quil_engine::frame_retention::pin(
-                        core,
-                        &pin.filter,
-                        60,
-                        &cursor,
-                        None,
-                    ));
-                }
-                Some(vec![(pin.filter.clone(), 350)])
-            })
+        // In one step of all its frames, the dry step's scan and check read
+        // the hold first; the deletion's scan reads it third, with the first
+        // pin in force. Right after, a new host start replaces it with floor
+        // 60, before the deletion's check.
+        let hold = {
+            let (own, successor, replaced, cursor) = (
+                worker_hold(core),
+                successor.clone(),
+                replaced.clone(),
+                cursor.clone(),
+            );
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            LocalHold {
+                floors: Arc::new(move |filter| {
+                    let floor = (own.floors)(filter);
+                    if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                        replaced.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let lower =
+                            quil_engine::frame_retention::pin(core, filter, 60, &cursor, None);
+                        *successor.lock().unwrap() = Some(lower);
+                    }
+                    floor
+                }),
+                barrier: own.barrier,
+            }
         };
+        let committed: PinTips = Arc::new(|pin| Some(vec![(pin.filter.clone(), 350)]));
         let (served, tips) = (worker_served(core), worker_tips(core, committed));
         let pass = UnservedPass {
             idle: None,
+            hold,
+            step: 1_000,
             ..served_pass(false)
         };
         let mut resume = None;
@@ -1922,5 +1994,128 @@ mod unserved_tests {
         );
         drop(first);
         drop(successor.lock().unwrap().take());
+    }
+
+    /// A worker's own hold below the window is its own, not GLOBAL's: with
+    /// GLOBAL committed past the window, the pinned shard keeps from the
+    /// pin's floor and no pass reports GLOBAL as lagging.
+    #[test]
+    fn a_held_worker_shard_with_global_current_reports_no_lag() {
+        use std::sync::atomic::AtomicU64;
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let pinned = vec![7u8; 35];
+        serve(&s, &pinned, 400, 3 * DAY);
+        let core = 91_041;
+        let cursor = Arc::new(AtomicU64::new(300));
+        let pin = quil_engine::frame_retention::pin(core, &pinned, 100, &cursor, None);
+        let committed: PinTips = Arc::new(|pin| Some(vec![(pin.filter.clone(), 390)]));
+        let (served, tips) = (worker_served(core), worker_tips(core, committed));
+        let pass = UnservedPass {
+            idle: None,
+            hold: worker_hold(core),
+            ..served_pass(false)
+        };
+        let mut resume = None;
+
+        let done = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        assert_eq!(
+            frames(&s, &pinned, 400),
+            301,
+            "kept from the pin's floor: {done:?}"
+        );
+        assert!(
+            done.tip_lagging.is_empty(),
+            "GLOBAL committed past the window: {done:?}"
+        );
+        let mut lagging = HashSet::new();
+        let keep = Duration::from_secs(SERVED_KEEP_MIN_SECS);
+        let logged = captured(|| report_tip_lag(&mut lagging, &done, keep, "w"));
+        assert!(
+            !logged.contains("GLOBAL has not committed"),
+            "no lag warn for the worker's own hold: {logged}"
+        );
+        drop(pin);
+    }
+
+    /// A pin taken while a deletion is being checked and written returns
+    /// only once that deletion has committed, so nothing it may read goes
+    /// after it returns.
+    #[test]
+    fn a_pin_taken_during_a_deletion_returns_after_it_commits() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let pinned = vec![6u8; 35];
+        serve(&s, &pinned, 400, 3 * DAY);
+        let core = 91_031;
+        let cursor = Arc::new(AtomicU64::new(300));
+        let first = quil_engine::frame_retention::pin(core, &pinned, 100, &cursor, None);
+        let (go, start) = std::sync::mpsc::channel::<()>();
+        let returned = Arc::new(AtomicBool::new(false));
+        // The first read is the pass's, the second its dry step's check;
+        // the third is the deletion's check, made after its hold read: a
+        // new host start pins floor 0 there.
+        let committed: PinTips = {
+            let (go, returned) = (std::sync::Mutex::new(Some(go)), returned.clone());
+            let calls = AtomicUsize::new(0);
+            Arc::new(move |pin| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                    if let Some(go) = go.lock().unwrap().take() {
+                        go.send(()).unwrap();
+                    }
+                    let filter = pin.filter.clone();
+                    let inserted = std::time::Instant::now();
+                    while !quil_engine::frame_retention::pinned(core)
+                        .iter()
+                        .any(|now| now.filter == filter && now.floor == 0)
+                    {
+                        assert!(
+                            inserted.elapsed() < Duration::from_secs(10),
+                            "pin not taken"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let waited = std::time::Instant::now();
+                    while !returned.load(Ordering::SeqCst)
+                        && waited.elapsed() < Duration::from_secs(1)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Some(vec![(pin.filter.clone(), 350)])
+            })
+        };
+        let (served, tips) = (worker_served(core), worker_tips(core, committed));
+        let pass = UnservedPass {
+            idle: None,
+            hold: worker_hold(core),
+            ..served_pass(false)
+        };
+        let mut resume = None;
+
+        let (late, seen) = std::thread::scope(|scope| {
+            let (s, pinned, cursor, returned) = (&s, &pinned, &cursor, &returned);
+            let host = scope.spawn(move || {
+                start.recv().unwrap();
+                let late = quil_engine::frame_retention::pin(core, pinned, 0, cursor, None);
+                let seen = frames(s, pinned, 400);
+                returned.store(true, Ordering::SeqCst);
+                (late, seen)
+            });
+            let done = prune_unserved(s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+            assert!(
+                done.served_frames > 0,
+                "a deletion is checked as the pin is taken: {done:?}"
+            );
+            host.join().unwrap()
+        });
+        assert_eq!(
+            seen,
+            frames(&s, &pinned, 400),
+            "the late pin returned before the deletion checked without it committed"
+        );
+        drop(late);
+        drop(first);
     }
 }
