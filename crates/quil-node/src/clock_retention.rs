@@ -21,7 +21,7 @@
 //!   frames of shards no worker or engine of the node serves whose latest
 //!   frame is older than `QUIL_PRUNE_UNSERVED_SHARD_FRAMES_IDLE_SECS`
 //!   (default two days, at least one), keeping each shard's latest frame.
-//! - `QUIL_PRUNE_SERVED_SHARD_FRAMES` (default `estimate`): in the same
+//! - `QUIL_PRUNE_SERVED_SHARD_FRAMES` (default `delete`): in the same
 //!   passes, the master's copy of the frames of shards the node serves.
 //!   A frame goes only when it is more than 256 frames below the shard's
 //!   latest, below the frame GLOBAL committed for the shard and stamped more
@@ -242,7 +242,7 @@ pub(crate) fn served_shards(
 /// than `QUIL_PRUNE_UNSERVED_SHARD_FRAMES_IDLE_SECS` (default two days, at
 /// least one), keeping each shard's latest frame. Engines read their worker's
 /// own store, so only the master's copy, read by RPC and the explorer, goes.
-/// `QUIL_PRUNE_SERVED_SHARD_FRAMES` (default `estimate`) does the same passes
+/// `QUIL_PRUNE_SERVED_SHARD_FRAMES` (default `delete`) does the same passes
 /// over the served shards' frames past their window ([`served_mode`]).
 pub(crate) fn spawn_unserved_frame_pruner(
     clock: &Arc<quil_store::RocksClockStore>,
@@ -559,7 +559,7 @@ impl ServedMode {
 
 /// What served shards' frames get unless `QUIL_PRUNE_SERVED_SHARD_FRAMES`
 /// says otherwise.
-const SERVED_MODE_DEFAULT: ServedMode = ServedMode::Estimate;
+const SERVED_MODE_DEFAULT: ServedMode = ServedMode::Delete;
 
 /// `QUIL_PRUNE_SERVED_SHARD_FRAMES`, trimmed and in any case: `0`, `off` or
 /// `false` turns it off, `estimate` or `dry` only estimates, `delete`, `1`,
@@ -1666,16 +1666,16 @@ mod unserved_tests {
         assert_eq!(unserved_idle_secs(Some(7 * 86_400)), 7 * 86_400);
     }
 
-    /// Served-shard pruning only estimates unless switched to `delete` or
-    /// off, and keeps frames at least two days.
+    /// Served-shard pruning deletes unless switched to `estimate` or off,
+    /// and keeps frames at least two days.
     #[test]
-    fn served_frame_pruning_estimates_unless_switched() {
+    fn served_frame_pruning_deletes_unless_switched() {
         assert_eq!(
             served_mode(None),
-            Ok(ServedMode::Estimate),
-            "unset, it estimates"
+            Ok(ServedMode::Delete),
+            "unset, it deletes"
         );
-        assert_eq!(served_mode(Some(" ")), Ok(ServedMode::Estimate));
+        assert_eq!(served_mode(Some(" ")), Ok(ServedMode::Delete));
         assert_eq!(served_mode(Some("dry")), Ok(ServedMode::Estimate));
         assert_eq!(served_mode(Some(" delete ")), Ok(ServedMode::Delete));
         assert_eq!(served_mode(Some("1")), Ok(ServedMode::Delete));
