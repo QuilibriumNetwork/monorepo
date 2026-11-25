@@ -1,8 +1,14 @@
-//! Bounded removal of a regular master's copy of application shard frames.
-//! A regular master keeps a copy of every frame of every shard its workers
-//! ever served, and nothing deleted them outside repair ranges. A shard it no
-//! longer serves keeps only its latest frame; a shard it serves keeps the
-//! frames peers may still fetch from it (see [`ServedWindow`]).
+//! Bounded removal of stored application shard frames, from a regular
+//! master's copy and from a worker's own store. A regular master keeps a
+//! copy of every frame of every shard its workers ever served, and a
+//! worker's store every frame of the shards its engines ran; nothing
+//! deleted them outside repair ranges. A shard the caller no longer serves
+//! keeps only its latest frame; a shard it serves keeps the frames peers may
+//! still fetch from it (see [`ServedWindow`]). Neither loses a frame from
+//! its keep-from frame on ([`ShardView::committed_tip`]), asked again just
+//! before each deletion is written ([`ShardView::at_deletion`]): the frame
+//! GLOBAL committed and, on a worker store, the lowest one the shard's
+//! running consensus host may still read.
 //! The pass writes only through a [`quil_forest::DisjointBatch`] confined to
 //! the shard-frame keys, so it never invalidates an in-flight atomic execution
 //! plan, and it has a dry run that measures what it would delete.
@@ -55,20 +61,63 @@ pub enum KeptShard {
     /// The caller could not tell whether it serves the shard when its
     /// deletion was to be written.
     Unlisted,
+    /// Its keep-from frame, asked again when its deletion was to be written,
+    /// was below the frames scanned for deletion, or could not be read: a
+    /// pin replaced meanwhile with a lower floor.
+    Lowered,
 }
 
 /// What the caller knows of each shard.
 pub struct ShardView<'a> {
     /// Whether the caller serves the shard, asked before it is scanned.
     pub served: &'a dyn Fn(&[u8]) -> bool,
-    /// Whether it still does, asked again just before a deletion of the
-    /// shard's frames is written; `None` when the caller cannot tell, which
-    /// keeps them.
-    pub served_now: &'a dyn Fn(&[u8]) -> Option<bool>,
-    /// The frame GLOBAL committed for the shard. An archive holds a shard's
-    /// frames only up to what GLOBAL executed, so no frame from this one on
-    /// goes; `None` keeps all of them.
+    /// The shard's keep-from frame as the pass read it before the scan: no
+    /// frame from it on goes, and `None` keeps all of them. An archive holds
+    /// a shard's frames only up to what GLOBAL executed, so it is at most
+    /// the frame GLOBAL committed; on a worker store also at most the lowest
+    /// frame the shard's running consensus host may still read.
     pub committed_tip: &'a dyn Fn(&[u8]) -> Option<u64>,
+    /// The shard as the caller knows it now, asked again just before a
+    /// deletion of its frames is written; `None` when the caller cannot tell
+    /// whether it serves the shard. A deletion is written only when the shard
+    /// is still served as it was when scanned and every frame it deletes is
+    /// below the keep-from frame read then, so a bound lowered during the
+    /// pass keeps the frames above it.
+    pub at_deletion: &'a dyn Fn(&[u8]) -> Option<ShardNow>,
+}
+
+/// A shard as [`ShardView::at_deletion`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardNow {
+    /// Whether the caller serves the shard.
+    pub served: bool,
+    /// Its keep-from frame ([`ShardView::committed_tip`]); `None` keeps all
+    /// its frames.
+    pub keep_from: Option<u64>,
+}
+
+/// Why a deletion of `filter`'s frames below `below`, scanned while the
+/// shard was served as `served` says, is not written; `None` writes it.
+fn kept_at_deletion(
+    view: &ShardView<'_>,
+    filter: &[u8],
+    served: bool,
+    below: u64,
+) -> Option<KeptShard> {
+    let Some(now) = (view.at_deletion)(filter) else {
+        return Some(KeptShard::Unlisted);
+    };
+    if now.served != served {
+        return Some(if served {
+            KeptShard::Left
+        } else {
+            KeptShard::Served
+        });
+    }
+    match now.keep_from {
+        Some(keep_from) if below <= keep_from => None,
+        _ => Some(KeptShard::Lowered),
+    }
 }
 
 /// A served shard whose frames past the window's bounds stay, some of them,
@@ -217,12 +266,13 @@ impl RocksClockStore {
     /// whose latest frame's timestamp (milliseconds) is below
     /// `idle_before_ms`, keeping each shard's latest frame and its index;
     /// with a `window`, also the frames of served shards it lets go.
-    /// Neither kind loses a frame from the one GLOBAL committed for it on
+    /// Neither kind loses a frame from its keep-from frame on
     /// (`view.committed_tip`), and a shard without one keeps all its frames.
     /// `view.served` is asked for each shard before it is scanned and
-    /// `view.served_now` before its deletion is written; a shard served then
+    /// `view.at_deletion` before its deletion is written; a shard served then
     /// otherwise than when scanned, or that cannot be told, is kept, and so is
-    /// an unserved shard whose latest index moves meanwhile and a served one
+    /// one whose keep-from frame is then below a frame to be deleted, an
+    /// unserved shard whose latest index moves meanwhile and a served one
     /// whose index falls back below the window's cutoff. Nothing else is
     /// touched: staged frames, fee, settlement, accumulator and spend
     /// records, certified states and every GLOBAL record stay. Frame keys are
@@ -231,8 +281,12 @@ impl RocksClockStore {
     ///
     /// At most `max_frames` frame keys are examined, starting at the
     /// canonical frame key `resume` (or the first shard); pass the returned
-    /// `next` to continue. Only a store no engine executes or serves shard
-    /// history from may be pruned: a regular master's copy.
+    /// `next` to continue. The caller's keep-from frames are the contract
+    /// that makes a store safe to prune: on a regular master's copy, which
+    /// no engine executes from, the frame GLOBAL committed; on a worker's
+    /// own store, also the lowest frame each running consensus host may
+    /// still read (its pin's floor), and a shard without a running host is
+    /// not served there, so it is not pruned to a window.
     pub fn prune_shard_frames(
         &self,
         view: &ShardView<'_>,
@@ -311,11 +365,7 @@ impl RocksClockStore {
                 let index = encoding::clock_shard_latest_index(&filter);
                 if self.read_u64_index_checked(&index)? != Some(head) {
                     result.kept.push((filter.clone(), KeptShard::Unreadable));
-                } else if let Some(why) = match (view.served_now)(&filter) {
-                    Some(false) => None,
-                    Some(true) => Some(KeptShard::Served),
-                    None => Some(KeptShard::Unlisted),
-                } {
+                } else if let Some(why) = kept_at_deletion(view, &filter, false, below) {
                     result.kept.push((filter.clone(), why));
                 } else {
                     if !dry_run {
@@ -398,11 +448,7 @@ impl RocksClockStore {
             let now = self.read_u64_index_checked(&index)?;
             if now.is_none_or(|now| below > now.saturating_sub(window.keep_frames)) {
                 result.kept.push((filter.clone(), KeptShard::Unreadable));
-            } else if let Some(why) = match (call.view.served_now)(&filter) {
-                Some(true) => None,
-                Some(false) => Some(KeptShard::Left),
-                None => Some(KeptShard::Unlisted),
-            } {
+            } else if let Some(why) = kept_at_deletion(call.view, &filter, true, below) {
                 result.kept.push((filter.clone(), why));
             } else {
                 if !call.dry_run {
@@ -697,11 +743,16 @@ mod tests {
             (resume, max_frames): (Option<&[u8]>, usize),
             dry_run: bool,
         ) -> Result<ShardFramePrune> {
-            let again = |filter: &[u8]| Some(served(filter));
+            let again = |filter: &[u8]| {
+                Some(ShardNow {
+                    served: served(filter),
+                    keep_from: tip(filter),
+                })
+            };
             let view = ShardView {
                 served,
-                served_now: &again,
                 committed_tip: tip,
+                at_deletion: &again,
             };
             self.prune_shard_frames(&view, idle_before_ms, window, resume, max_frames, dry_run)
         }
@@ -791,8 +842,8 @@ mod tests {
         let is_served = |f: &[u8]| f == served.as_slice();
         let view = ShardView {
             served: &is_served,
-            served_now: &|_| None,
             committed_tip: &all_committed,
+            at_deletion: &|_| None,
         };
 
         let pass = s
@@ -1264,6 +1315,83 @@ mod tests {
             "a left shard keeps its frames"
         );
         assert_eq!(pass.kept(KeptShard::Left), 1);
+    }
+
+    /// A shard whose keep-from frame, asked again when its deletion is to be
+    /// written, is below the frames scanned for deletion keeps them, served
+    /// or unserved, and so does one whose keep-from frame is then unknown: a
+    /// pin replaced during the pass with a lower floor.
+    #[test]
+    fn a_keep_from_frame_lowered_before_its_deletion_keeps_the_frames() {
+        for lowered in [Some(50), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = open(dir.path());
+            let (left, served) = (vec![0x11; 35], vec![0x22; 35]);
+            serve(&s, &left, 40, OLD, 8);
+            serve(&s, &served, 400, OLD, 8);
+            let is_served = |f: &[u8]| f == served.as_slice();
+            let now = |f: &[u8]| {
+                Some(ShardNow {
+                    served: is_served(f),
+                    keep_from: if f == left.as_slice() {
+                        lowered.map(|_| 10)
+                    } else {
+                        lowered
+                    },
+                })
+            };
+            let view = ShardView {
+                served: &is_served,
+                committed_tip: &all_committed,
+                at_deletion: &now,
+            };
+
+            let pass = s
+                .prune_shard_frames(
+                    &view,
+                    BOUND,
+                    Some(&window(AGED, false)),
+                    None,
+                    usize::MAX,
+                    false,
+                )
+                .unwrap();
+
+            assert_eq!(
+                (stored(&s, &left).len(), stored(&s, &served).len()),
+                (40, 400),
+                "a lowered keep-from frame keeps the frames above it ({lowered:?})"
+            );
+            assert_eq!(pass.kept(KeptShard::Lowered), 2);
+            assert!(pass.pruned.is_empty());
+        }
+
+        // Still at or above the frames scanned: the deletion goes ahead.
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        let served = vec![0x22; 35];
+        serve(&s, &served, 400, OLD, 8);
+        let now = |_: &[u8]| {
+            Some(ShardNow {
+                served: true,
+                keep_from: Some(400 - KEEP),
+            })
+        };
+        let view = ShardView {
+            served: &|_| true,
+            committed_tip: &all_committed,
+            at_deletion: &now,
+        };
+        s.prune_shard_frames(
+            &view,
+            BOUND,
+            Some(&window(AGED, false)),
+            None,
+            usize::MAX,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stored(&s, &served).len(), KEEP as usize + 1);
     }
 
     /// A served shard whose filter extends a pruned served shard's (its keys

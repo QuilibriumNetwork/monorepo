@@ -26,8 +26,10 @@
 //!   A frame goes only when it is more than 256 frames below the shard's
 //!   latest, below the frame GLOBAL committed for the shard and stamped more
 //!   than `QUIL_PRUNE_SERVED_SHARD_FRAMES_KEEP_SECS` (default and minimum two
-//!   days) ago. `estimate` logs what would go in each pass's summary and
-//!   deletes nothing; `delete` deletes; `0` turns it off. Each worker store's
+//!   days) ago. `estimate` (or `dry`) logs what would go in each pass's
+//!   summary and deletes nothing; `delete` (`1`, `on`, `true`) deletes; `0`
+//!   (`off`, `false`) turns it off; any other value is refused with a
+//!   warning and served frames are not pruned. Each worker store's
 //!   own frames take the same window, also kept from the lowest frame its
 //!   engine's running consensus host may still read; a shard without one
 //!   keeps all. A local network may set the keep age down to a minute and
@@ -364,11 +366,20 @@ fn spawn_frame_pruner(
     plan: FramePruner,
     label: String,
 ) {
-    let mode = served_mode(
+    let mode = match served_mode(
         std::env::var("QUIL_PRUNE_SERVED_SHARD_FRAMES")
             .ok()
             .as_deref(),
-    );
+    ) {
+        Ok(mode) => mode,
+        Err(value) => {
+            warn!(store = %label, value = %value,
+                "QUIL_PRUNE_SERVED_SHARD_FRAMES refused: not one of delete, 1, on, true, \
+                 estimate, dry, 0, off, false; frames of served shards are not pruned; \
+                 set a listed value or unset it");
+            ServedMode::Off
+        }
+    };
     if plan.idle.is_none() && mode == ServedMode::Off {
         return;
     }
@@ -503,13 +514,23 @@ impl ServedMode {
     }
 }
 
-/// `QUIL_PRUNE_SERVED_SHARD_FRAMES`: `0` or `off` turns it off, `1` or
-/// `delete` deletes; anything else, unset included, only estimates.
-fn served_mode(setting: Option<&str>) -> ServedMode {
-    match setting.map(str::trim) {
-        Some("0" | "off") => ServedMode::Off,
-        Some("1" | "delete") => ServedMode::Delete,
-        _ => ServedMode::Estimate,
+/// What served shards' frames get unless `QUIL_PRUNE_SERVED_SHARD_FRAMES`
+/// says otherwise.
+const SERVED_MODE_DEFAULT: ServedMode = ServedMode::Estimate;
+
+/// `QUIL_PRUNE_SERVED_SHARD_FRAMES`, trimmed and in any case: `0`, `off` or
+/// `false` turns it off, `estimate` or `dry` only estimates, `delete`, `1`,
+/// `on` or `true` deletes; unset or empty, [`SERVED_MODE_DEFAULT`]. Any other
+/// value is refused (`Err` with it), so a mistyped switch never deletes.
+fn served_mode(setting: Option<&str>) -> Result<ServedMode, String> {
+    let Some(value) = setting.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(SERVED_MODE_DEFAULT);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Ok(ServedMode::Off),
+        "estimate" | "dry" => Ok(ServedMode::Estimate),
+        "delete" | "1" | "on" | "true" => Ok(ServedMode::Delete),
+        _ => Err(value.to_string()),
     }
 }
 
@@ -619,6 +640,9 @@ struct UnservedTotals {
     window: u64,
     /// Served when scanned, left before their deletion.
     left: u64,
+    /// Kept whole: their keep-from frame, read again before their deletion,
+    /// was below the frames to go or unreadable.
+    lowered: u64,
     /// Served shards whose frames past the keep age stay only because
     /// GLOBAL has not committed them.
     tip_lagging: HashMap<Vec<u8>, quil_store::TipLag>,
@@ -670,6 +694,7 @@ impl UnservedTotals {
                 KeptShard::Window => self.window += 1,
                 KeptShard::Left => self.left += 1,
                 KeptShard::Unlisted => self.unlisted += 1,
+                KeptShard::Lowered => self.lowered += 1,
             }
         }
         self.shards = self.pruned
@@ -682,7 +707,8 @@ impl UnservedTotals {
             + self.above_tip
             + self.window
             + self.left
-            + self.unlisted;
+            + self.unlisted
+            + self.lowered;
     }
 }
 
@@ -746,7 +772,15 @@ fn prune_unserved(
     let mut lagging: HashMap<Vec<u8>, quil_store::TipLag> = HashMap::new();
     let mut above_tip: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut committed: Option<HashMap<Vec<u8>, u64>> = None;
-    let served_now = |filter: &[u8]| served().map(|set| set.contains(filter));
+    // Asked just before each deletion: whether the shard is served now and
+    // its keep-from frame as GLOBAL and, on a worker store, its pin hold it
+    // now, never the pass's earlier read, which a pin replaced meanwhile
+    // with a lower floor would leave too high.
+    let at_deletion = |filter: &[u8]| {
+        let served = served()?.contains(filter);
+        let keep_from = tips(&[filter.to_vec()]).and_then(|tips| tips.get(filter).copied());
+        Some(quil_store::ShardNow { served, keep_from })
+    };
     let mut served_listed = HashSet::new();
     let (mut examined, mut announced, mut overran, mut listed) = (0u64, false, false, false);
     loop {
@@ -773,8 +807,8 @@ fn prune_unserved(
         let committed_tip = |filter: &[u8]| committed.get(filter).copied();
         let view = quil_store::ShardView {
             served: &is_served,
-            served_now: &served_now,
             committed_tip: &committed_tip,
+            at_deletion: &at_deletion,
         };
         let window = pass.served.as_ref().map(|served| quil_store::ServedWindow {
             keep_frames: SERVED_KEEP_FRAMES,
@@ -880,6 +914,7 @@ fn prune_unserved(
             above_tip_frames = totals.above_tip_frames, tips = totals.tips,
             tips_unreadable = totals.tips_unreadable, kept_window = totals.window,
             kept_left = totals.left, kept_unlisted = totals.unlisted,
+            kept_lowered = totals.lowered,
             tip_lagging = totals.tip_lagging.len(),
             idle_secs = pass.idle.map_or(0, |idle| idle.as_secs()), done = resume.is_none(),
             millis = started.elapsed().as_millis() as u64,
@@ -1485,8 +1520,13 @@ mod unserved_tests {
                 .prune_shard_frames(
                     &quil_store::ShardView {
                         served: &is_served,
-                        served_now: &|f| Some(is_served(f)),
                         committed_tip: &|_| Some(u64::MAX),
+                        at_deletion: &|f| {
+                            Some(quil_store::ShardNow {
+                                served: is_served(f),
+                                keep_from: Some(u64::MAX),
+                            })
+                        },
                     },
                     idle_before_ms,
                     None,
@@ -1572,13 +1612,15 @@ mod unserved_tests {
     fn served_frame_pruning_estimates_unless_switched() {
         assert_eq!(
             served_mode(None),
-            ServedMode::Estimate,
+            Ok(ServedMode::Estimate),
             "unset, it estimates"
         );
-        assert_eq!(served_mode(Some("dry")), ServedMode::Estimate);
-        assert_eq!(served_mode(Some(" delete ")), ServedMode::Delete);
-        assert_eq!(served_mode(Some("1")), ServedMode::Delete);
-        assert_eq!(served_mode(Some("0")), ServedMode::Off);
+        assert_eq!(served_mode(Some(" ")), Ok(ServedMode::Estimate));
+        assert_eq!(served_mode(Some("dry")), Ok(ServedMode::Estimate));
+        assert_eq!(served_mode(Some(" delete ")), Ok(ServedMode::Delete));
+        assert_eq!(served_mode(Some("1")), Ok(ServedMode::Delete));
+        assert_eq!(served_mode(Some("0")), Ok(ServedMode::Off));
+        assert_eq!(served_mode(Some("False")), Ok(ServedMode::Off));
         assert_eq!(served_keep_secs(None, 0), 2 * 86_400);
         assert_eq!(
             served_keep_secs(Some(600), 0),
@@ -1586,6 +1628,26 @@ mod unserved_tests {
             "never below two days"
         );
         assert_eq!(served_keep_secs(Some(5 * 86_400), 0), 5 * 86_400);
+    }
+
+    /// A served-frame switch set to anything but a listed value is refused,
+    /// never read as delete: a mistyped or negated value deletes nothing.
+    #[test]
+    fn an_unlisted_served_switch_value_is_refused() {
+        for value in ["false ", "no", "disable", "2", "deleted", "estimat"] {
+            assert_ne!(
+                served_mode(Some(value)),
+                Ok(ServedMode::Delete),
+                "an unlisted or negated value never deletes: {value:?}"
+            );
+        }
+        for value in ["no", "disable", "2", "deleted", "estimat"] {
+            assert_eq!(
+                served_mode(Some(value)),
+                Err(value.to_string()),
+                "an unlisted value is refused: {value:?}"
+            );
+        }
     }
 
     fn served_pass(estimate: bool) -> UnservedPass {
@@ -1799,5 +1861,66 @@ mod unserved_tests {
         );
         assert_eq!(done.served_frames, 99);
         drop(pin);
+    }
+
+    /// A pin replaced during a pass with a lower floor (a new host start
+    /// of the same core and shard) keeps the frames from its floor on: the
+    /// deletion asks for the shard's keep-from frame again, never using the
+    /// one the pass read before its scan.
+    #[test]
+    fn a_pin_lowered_during_a_pass_keeps_the_frames_from_its_floor() {
+        use quil_engine::frame_retention::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let pinned = vec![5u8; 35];
+        serve(&s, &pinned, 400, 3 * DAY);
+        let core = 91_021;
+        let cursor = Arc::new(AtomicU64::new(300));
+        let first = quil_engine::frame_retention::pin(core, &pinned, 200, &cursor, None);
+        let successor: Arc<std::sync::Mutex<Option<Pin>>> = Arc::default();
+        let replaced = Arc::new(AtomicBool::new(false));
+        // GLOBAL is read for the pass with the first pin in force; right
+        // after, a new host start replaces it with floor 60.
+        let committed: PinTips = {
+            let (successor, replaced, cursor) =
+                (successor.clone(), replaced.clone(), cursor.clone());
+            Arc::new(move |pin| {
+                if !replaced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    *successor.lock().unwrap() = Some(quil_engine::frame_retention::pin(
+                        core,
+                        &pin.filter,
+                        60,
+                        &cursor,
+                        None,
+                    ));
+                }
+                Some(vec![(pin.filter.clone(), 350)])
+            })
+        };
+        let (served, tips) = (worker_served(core), worker_tips(core, committed));
+        let pass = UnservedPass {
+            idle: None,
+            ..served_pass(false)
+        };
+        let mut resume = None;
+
+        let lowered = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            frames(&s, &pinned, 400),
+            400,
+            "a lowered keep-from frame keeps the frames from the new pin's floor: {lowered:?}"
+        );
+        assert_eq!(lowered.lowered, 1, "the shard counts as kept for it");
+
+        let next = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        assert_eq!(
+            frames(&s, &pinned, 400),
+            341,
+            "the next pass prunes below the new floor only: {next:?}"
+        );
+        drop(first);
+        drop(successor.lock().unwrap().take());
     }
 }

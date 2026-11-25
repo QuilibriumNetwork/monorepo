@@ -960,8 +960,13 @@ mod pruned_frame_tests {
         };
         let view = quil_store::ShardView {
             served: &|_| true,
-            served_now: &|_| Some(true),
             committed_tip: &|_| Some(1_000),
+            at_deletion: &|_| {
+                Some(quil_store::ShardNow {
+                    served: true,
+                    keep_from: Some(1_000),
+                })
+            },
         };
         let pruned = clock
             .prune_shard_frames(&view, 0, Some(&window), None, usize::MAX, false)

@@ -1014,7 +1014,7 @@ pub use retention::{CandidatePrune, StagedFrameCleanup};
 #[path = "shard_frame_retention.rs"]
 mod shard_retention;
 pub use shard_retention::{
-    KeptShard, PrunedShard, ServedWindow, ShardFramePrune, ShardView, TipLag,
+    KeptShard, PrunedShard, ServedWindow, ShardFramePrune, ShardNow, ShardView, TipLag,
 };
 
 #[cfg(test)]

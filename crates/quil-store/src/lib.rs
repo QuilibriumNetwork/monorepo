@@ -21,7 +21,7 @@ pub mod write_stats;
 
 pub use clock::{
     CandidatePrune, GlobalFrameCacheStats, KeptShard, PrunedShard, RocksClockStore, ServedWindow,
-    ShardFramePrune, ShardView, StagedFrameCleanup, TipLag,
+    ShardFramePrune, ShardNow, ShardView, StagedFrameCleanup, TipLag,
 };
 pub use clock_overlay::OverlayClockStore;
 pub use dispatch::{InboxUsage, RocksInboxStore, INBOX_MESSAGE_KEY_LEN};

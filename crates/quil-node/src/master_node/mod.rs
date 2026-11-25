@@ -1789,19 +1789,17 @@ pub(crate) async fn start(
                     const LOCAL: &str = "this archive's store";
                     let local = |number: u64| ingest.as_ref()
                         .and_then(|(_, verifier)| verifier.stored_above_cursor(&filter, number));
-                    type Attempt = Result<Result<Option<quil_types::proto::global::AppShardFrame>, String>,
-                        tokio::time::error::Elapsed>;
-                    let stored = local(frame_number)
-                        .map(|frame| (LOCAL.to_string(), None::<quil_p2p::PeerId>, Attempt::Ok(Ok(Some(frame)))));
+                    let stored = local(frame_number).map(|frame| {
+                        let attempt: peer_info_file::GapAttempt = Ok(Ok(Some(frame)));
+                        (LOCAL.to_string(), None::<quil_p2p::PeerId>, attempt)
+                    });
                     let mut attempts = futures::stream::iter(stored).chain(futures::stream::iter(endpoints.iter().cloned().map(|(addr, peer)| {
                         let attempt = fetch_from(addr.clone(), peer, frame_number);
                         async move { (addr, peer, attempt.await) }
                     })).buffer_unordered(CONCURRENT));
-                    while let Some((source, source_peer, attempt)) = attempts.next().await {
-                        let frame = match peer_info_file::gap_frame(&source, &filter, frame_number, attempt) {
-                            Ok(frame) => frame,
-                            Err(failure) => { failures.push(failure); continue; }
-                        };
+                    while let Some((source, source_peer, frame)) =
+                        peer_info_file::next_gap_frame(&mut attempts, &filter, frame_number, &mut failures).await
+                    {
                         // A frame anchored to a GLOBAL frame this archive has
                         // not stored cannot validate: it is parked below,
                         // unprepared, until that GLOBAL frame is stored.
