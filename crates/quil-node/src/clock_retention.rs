@@ -30,10 +30,14 @@
 //!   summary and deletes nothing; `delete` (`1`, `on`, `true`) deletes; `0`
 //!   (`off`, `false`) turns it off; any other value is refused with a
 //!   warning and served frames are not pruned. Each worker store's
-//!   own frames take the same window, also kept from the lowest frame its
-//!   engine's running consensus host may still read; a shard without one
-//!   keeps all. A local network may set the keep age down to a minute and
-//!   the first pass with `QUIL_PRUNE_FIRST_PASS_SECS`.
+//!   own frames take the same window. Every store, the master's copy too,
+//!   keeps a shard's frames from the lowest frame any running consensus
+//!   host of it may still read (a host whose worker store could not be
+//!   built reads the master's); a worker store's shard without one keeps
+//!   all. A shard a host holds whole for an hour is reported by a warning,
+//!   repeated every six hours while it lasts. A local network may set the
+//!   keep age down to a minute and the first pass with
+//!   `QUIL_PRUNE_FIRST_PASS_SECS`.
 //! - `QUIL_SNAPSHOT_PINNED_MAX=<n>`: keep store snapshots only on the newest
 //!   `n` (default 64, at least 16; `off` also disables it) published
 //!   generations.
@@ -240,10 +244,13 @@ pub(crate) fn served_shards(
 /// every `QUIL_PRUNE_INTERVAL_SECS`, delete the stored frames of shards no
 /// worker or engine of this node serves and whose latest frame is older
 /// than `QUIL_PRUNE_UNSERVED_SHARD_FRAMES_IDLE_SECS` (default two days, at
-/// least one), keeping each shard's latest frame. Engines read their worker's
-/// own store, so only the master's copy, read by RPC and the explorer, goes.
+/// least one), keeping each shard's latest frame.
 /// `QUIL_PRUNE_SERVED_SHARD_FRAMES` (default `delete`) does the same passes
-/// over the served shards' frames past their window ([`served_mode`]).
+/// over the served shards' frames past their window ([`served_mode`]). The
+/// master's copy is read by RPC and the explorer, and by an engine whose
+/// worker store could not be built (it runs on the master's stores), so no
+/// frame from the lowest floor any engine pins for its shard on goes
+/// ([`master_plan`]).
 pub(crate) fn spawn_unserved_frame_pruner(
     clock: &Arc<quil_store::RocksClockStore>,
     served: ServedShards,
@@ -259,21 +266,28 @@ pub(crate) fn spawn_unserved_frame_pruner(
         clock,
         served,
         tips,
-        FramePruner {
-            idle: unserved.then_some(idle),
-            first: first_frame_pass(network),
-            network,
-            copy: "the master's copy of shard frames",
-            hold: LocalHold::none(),
-        },
+        master_plan(unserved.then_some(idle), network),
         label,
     );
+}
+
+/// What the master's frame pruner prunes: unserved shards idle for `idle`
+/// when set, each served shard's window, and never a frame any engine of
+/// the node holds ([`engine_hold`]).
+fn master_plan(idle: Option<Duration>, network: u8) -> FramePruner {
+    FramePruner {
+        idle,
+        first: first_frame_pass(network),
+        network,
+        copy: "the master's copy of shard frames",
+        hold: engine_hold(),
+    }
 }
 
 /// `QUIL_PRUNE_SERVED_SHARD_FRAMES` over the frames of core `core_id`'s own
 /// store: the window of each shard its engine runs a consensus host for,
 /// never at or above the lowest frame that host may still read
-/// ([`quil_engine::frame_retention`], [`worker_hold`]) or GLOBAL has not
+/// ([`quil_engine::frame_retention`], [`engine_hold`]) or GLOBAL has not
 /// committed ([`worker_tips`]). A shard
 /// without a running host keeps all its frames: this store serves no
 /// history, and its engine reads only its own chain. The first pass waits a
@@ -301,7 +315,7 @@ pub(crate) fn spawn_worker_frame_pruner(
             first: first_request_prune(first_frame_pass(network), core_id),
             network,
             copy: "the worker's own shard frames",
-            hold: worker_hold(core_id),
+            hold: engine_hold(),
         },
         label,
     );
@@ -323,7 +337,7 @@ fn worker_served(core_id: u32) -> ServedShards {
 
 /// For each pinned shard of core `core_id`, the frame GLOBAL committed, as
 /// its engine's GLOBAL state has it; a shard without one keeps all its
-/// frames. The pin's floor is the store's own hold ([`worker_hold`]), never
+/// frames. The pin's floor is the store's own hold ([`engine_hold`]), never
 /// GLOBAL's.
 fn worker_tips(core_id: u32, committed: PinTips) -> CommittedTips {
     Arc::new(move |filters| {
@@ -343,16 +357,14 @@ fn worker_tips(core_id: u32, committed: PinTips) -> CommittedTips {
     })
 }
 
-/// The frames core `core_id`'s running consensus hosts may still read: each
-/// pinned shard's floor, behind the pins' deletion barrier.
-fn worker_hold(core_id: u32) -> LocalHold {
+/// The frames the node's running consensus hosts may still read, whichever
+/// store each reads: a shard's lowest pinned floor over every engine
+/// ([`quil_engine::frame_retention::held_floor`]), behind the pins'
+/// deletion barrier. Every frame pruner holds it: a thread worker whose
+/// own store could not be built runs its engine on the master's stores.
+fn engine_hold() -> LocalHold {
     LocalHold {
-        floors: Arc::new(move |filter| {
-            quil_engine::frame_retention::pinned(core_id)
-                .into_iter()
-                .find(|pin| pin.filter == filter)
-                .map(|pin| pin.floor)
-        }),
+        floors: Arc::new(quil_engine::frame_retention::held_floor),
         barrier: Some(quil_engine::frame_retention::deletion_barrier()),
     }
 }
@@ -370,8 +382,9 @@ struct LocalHold {
     barrier: Option<&'static std::sync::RwLock<()>>,
 }
 
+#[cfg(test)]
 impl LocalHold {
-    /// A store no engine reads (a master's copy): nothing held.
+    /// A store no engine reads: nothing held.
     fn none() -> Self {
         Self {
             floors: Arc::new(|_| None),
@@ -449,6 +462,7 @@ fn spawn_frame_pruner(
             let mut wait = first;
             let mut resume = None;
             let mut lagging = HashSet::new();
+            let mut held_all = HashMap::new();
             loop {
                 std::thread::sleep(wait);
                 wait = interval;
@@ -479,6 +493,7 @@ fn spawn_frame_pruner(
                 // longer lag.
                 if round && resume.is_none() && totals.shards > 0 {
                     report_tip_lag(&mut lagging, &totals, keep, &label);
+                    report_held_all(&mut held_all, &totals, std::time::Instant::now(), &label);
                 }
             }
         });
@@ -615,6 +630,63 @@ fn report_tip_lag(
     });
 }
 
+/// A shard held whole stays unreported this long: a host start holds every
+/// frame only while it reads them.
+const HELD_ALL_WARN_AFTER: Duration = Duration::from_secs(3600);
+/// A shard still held whole is reported again this often.
+const HELD_ALL_REPEAT: Duration = Duration::from_secs(6 * 3600);
+
+/// A shard whose every frame a host holds on this store
+/// ([`UnservedTotals::held_all`]): since the first pass that found it so,
+/// and when it was last reported.
+struct HeldAll {
+    since: std::time::Instant,
+    warned: Option<std::time::Instant>,
+}
+
+/// Report the shards of a pass that went over every shard whose frames a
+/// consensus host holds whole, so none past their window goes and the
+/// store grows with each frame: once held for [`HELD_ALL_WARN_AFTER`], then
+/// every [`HELD_ALL_REPEAT`], and the end of each one reported.
+fn report_held_all(
+    held: &mut HashMap<Vec<u8>, HeldAll>,
+    pass: &UnservedTotals,
+    now: std::time::Instant,
+    label: &str,
+) {
+    for filter in &pass.held_all {
+        let entry = held.entry(filter.clone()).or_insert(HeldAll {
+            since: now,
+            warned: None,
+        });
+        let held_for = now.saturating_duration_since(entry.since);
+        if held_for < HELD_ALL_WARN_AFTER
+            || entry
+                .warned
+                .is_some_and(|at| now.saturating_duration_since(at) < HELD_ALL_REPEAT)
+        {
+            continue;
+        }
+        entry.warned = Some(now);
+        warn!(store = %label, shard = %hex::encode(filter), held_secs = held_for.as_secs(),
+            repeat_secs = HELD_ALL_REPEAT.as_secs(),
+            "every frame of a shard stays on this store: a consensus host of it holds them all \
+             until one of its starts succeeds; check this shard's 'app consensus cannot start' \
+             and 'own shard frames all kept' lines in its worker's log");
+    }
+    held.retain(|filter, entry| {
+        if pass.held_all.contains(filter) {
+            return true;
+        }
+        if entry.warned.is_some() {
+            info!(store = %label, shard = %hex::encode(filter),
+                held_secs = now.saturating_duration_since(entry.since).as_secs(),
+                "a shard held whole is no longer: its frames past the window go again");
+        }
+        false
+    });
+}
+
 /// How one [`prune_unserved`] pass treats the frames of served shards.
 struct ServedPass {
     estimate: bool,
@@ -690,6 +762,9 @@ struct UnservedTotals {
     lowered: u64,
     /// Nothing below the store's own hold left to go ([`LocalHold`]).
     held: u64,
+    /// Of those, the shards held from frame 0: a host holds every frame (a
+    /// start not done or refused, or its session's origins unreadable).
+    held_all: HashSet<Vec<u8>>,
     /// Served shards whose frames past the keep age stay only because
     /// GLOBAL has not committed them.
     tip_lagging: HashMap<Vec<u8>, quil_store::TipLag>,
@@ -940,6 +1015,15 @@ fn prune_unserved(
         std::thread::sleep(pass.pause);
     }
     totals.count(&shards, &kept);
+    totals.held_all = kept
+        .iter()
+        .filter(|(filter, why)| {
+            **why == quil_store::KeptShard::Held
+                && !shards.contains_key(*filter)
+                && held(filter) == Some(0)
+        })
+        .map(|(filter, _)| filter.clone())
+        .collect();
     totals.tip_lagging = lagging;
     totals.above_tip_frames = above_tip.values().sum();
     totals.tips = committed.as_ref().map_or(0, |tips| tips.len() as u64);
@@ -971,6 +1055,7 @@ fn prune_unserved(
             tips_unreadable = totals.tips_unreadable, kept_window = totals.window,
             kept_left = totals.left, kept_unlisted = totals.unlisted,
             kept_lowered = totals.lowered, kept_held = totals.held,
+            kept_held_all = totals.held_all.len(),
             tip_lagging = totals.tip_lagging.len(),
             idle_secs = pass.idle.map_or(0, |idle| idle.as_secs()), done = resume.is_none(),
             millis = started.elapsed().as_millis() as u64,
@@ -1896,7 +1981,7 @@ mod unserved_tests {
         let (served, tips) = (worker_served(core), worker_tips(core, committed));
         let pass = UnservedPass {
             idle: None,
-            hold: worker_hold(core),
+            hold: engine_hold(),
             ..served_pass(false)
         };
         let mut resume = None;
@@ -1947,7 +2032,7 @@ mod unserved_tests {
         // 60, before the deletion's check.
         let hold = {
             let (own, successor, replaced, cursor) = (
-                worker_hold(core),
+                engine_hold(),
                 successor.clone(),
                 replaced.clone(),
                 cursor.clone(),
@@ -2013,7 +2098,7 @@ mod unserved_tests {
         let (served, tips) = (worker_served(core), worker_tips(core, committed));
         let pass = UnservedPass {
             idle: None,
-            hold: worker_hold(core),
+            hold: engine_hold(),
             ..served_pass(false)
         };
         let mut resume = None;
@@ -2089,7 +2174,7 @@ mod unserved_tests {
         let (served, tips) = (worker_served(core), worker_tips(core, committed));
         let pass = UnservedPass {
             idle: None,
-            hold: worker_hold(core),
+            hold: engine_hold(),
             ..served_pass(false)
         };
         let mut resume = None;
@@ -2117,5 +2202,139 @@ mod unserved_tests {
         );
         drop(late);
         drop(first);
+    }
+
+    /// The master's copy keeps a served shard's frames from the lowest
+    /// floor any engine pins for it: a thread worker whose own store could
+    /// not be built runs its engine on the master's stores, so the frames it
+    /// reads are there. A served shard no engine pins keeps its window.
+    #[test]
+    fn a_pin_on_a_master_served_shard_keeps_the_masters_frames_from_its_floor() {
+        use std::sync::atomic::AtomicU64;
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let (pinned, other) = (vec![11u8; 35], vec![12u8; 35]);
+        serve(&s, &pinned, 400, 3 * DAY);
+        serve(&s, &other, 400, 3 * DAY);
+        let set: HashSet<Vec<u8>> = [pinned.clone(), other.clone()].into();
+        let listed = move || Some(set.clone());
+        let tips = |filters: &[Vec<u8>]| {
+            Some(
+                filters
+                    .iter()
+                    .map(|f| (f.clone(), 390))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        // The engine on the master's stores, and another engine of the shard.
+        let cursor = Arc::new(AtomicU64::new(300));
+        let fallback = quil_engine::frame_retention::pin(91_061, &pinned, 100, &cursor, None);
+        let own = quil_engine::frame_retention::pin(91_062, &pinned, 200, &cursor, None);
+        let plan = master_plan(Some(Duration::from_secs(UNSERVED_IDLE_DEFAULT_SECS)), 1);
+        let pass = UnservedPass {
+            idle: plan.idle,
+            hold: plan.hold,
+            ..served_pass(false)
+        };
+        let mut resume = None;
+        let floors = |core| {
+            quil_engine::frame_retention::pinned(core)
+                .into_iter()
+                .map(|pin| pin.floor)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (floors(91_061), floors(91_062), frames(&s, &pinned, 400)),
+            (vec![100], vec![200], 400),
+            "both engines pin the shard, all its frames stored"
+        );
+
+        let done = prune_unserved(&s, &listed, &tips, &pass, &mut resume, "master");
+        assert_eq!(
+            frames(&s, &pinned, 400),
+            301,
+            "the master keeps the pinned shard from its lowest floor: {done:?}"
+        );
+        assert_eq!(
+            frames(&s, &other, 400),
+            SERVED_KEEP_FRAMES + 1,
+            "an unpinned served shard keeps its window: {done:?}"
+        );
+        drop(own);
+        drop(fallback);
+    }
+
+    /// A shard whose every frame a host holds (its start not done or
+    /// refused) is listed by the pass that keeps it; it is reported once
+    /// held an hour, again only every six hours, and its end once a start
+    /// lowers the hold and its frames past the window go.
+    #[test]
+    fn a_shard_held_whole_is_reported_after_an_hour_and_every_six_hours() {
+        use std::sync::atomic::AtomicU64;
+        fn report(
+            state: &mut HashMap<Vec<u8>, HeldAll>,
+            totals: &UnservedTotals,
+            now: std::time::Instant,
+        ) -> String {
+            captured(|| report_held_all(state, totals, now, "w"))
+        }
+        const WARN: &str = "every frame of a shard stays on this store";
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let pinned = vec![13u8; 35];
+        serve(&s, &pinned, 400, 3 * DAY);
+        let core = 91_071;
+        let cursor = Arc::new(AtomicU64::new(300));
+        let committed: PinTips = Arc::new(|pin| Some(vec![(pin.filter.clone(), 390)]));
+        let (served, tips) = (worker_served(core), worker_tips(core, committed));
+        let pass = UnservedPass {
+            idle: None,
+            hold: engine_hold(),
+            ..served_pass(false)
+        };
+        let mut resume = None;
+        let whole = quil_engine::frame_retention::pin(core, &pinned, 0, &cursor, None);
+
+        let held = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        assert_eq!(frames(&s, &pinned, 400), 400, "a start's hold keeps all");
+        assert_eq!(
+            held.held_all,
+            HashSet::from([pinned.clone()]),
+            "the pass lists the shard held whole: {held:?}"
+        );
+        let mut state = HashMap::new();
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert!(!report(&mut state, &held, at(0)).contains(WARN));
+        assert!(
+            !report(&mut state, &held, at(3_599)).contains(WARN),
+            "not before an hour"
+        );
+        let first = report(&mut state, &held, at(3_600));
+        assert!(
+            first.contains(WARN) && first.contains("held_secs=3600"),
+            "reported once held an hour: {first}"
+        );
+        assert!(
+            !report(&mut state, &held, at(3_600 + 6 * 3_600 - 1)).contains(WARN),
+            "not again within six hours"
+        );
+        assert!(
+            report(&mut state, &held, at(3_600 + 6 * 3_600)).contains(WARN),
+            "again after six hours"
+        );
+
+        let started = quil_engine::frame_retention::pin(core, &pinned, 100, &cursor, None);
+        drop(whole);
+        let lowered = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        assert_eq!(frames(&s, &pinned, 400), 301, "{lowered:?}");
+        assert!(lowered.held_all.is_empty(), "{lowered:?}");
+        let end = report(&mut state, &lowered, at(8 * 3_600));
+        assert!(
+            end.contains("a shard held whole is no longer"),
+            "its end is reported: {end}"
+        );
+        assert!(state.is_empty());
+        drop(started);
     }
 }

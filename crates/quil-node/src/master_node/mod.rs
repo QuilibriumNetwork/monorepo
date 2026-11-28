@@ -831,8 +831,9 @@ pub(crate) async fn start(
             proof_worker: proof_worker.clone(),
         },
     );
-    // Only a regular master's copy of shard frames may go: an archive serves
-    // their history, and engines read their own worker's store.
+    // Only a regular master's copy of shard frames may go (an archive serves
+    // their history), never one an engine still holds: an engine whose
+    // worker store could not be built reads the master's.
     if !archive_mode {
         crate::clock_retention::spawn_unserved_frame_pruner(
             &storage.clock_store,

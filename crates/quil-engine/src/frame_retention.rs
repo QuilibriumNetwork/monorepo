@@ -1,5 +1,9 @@
-//! The own shard frames each running app engine may still read from its
-//! worker's store, published for that store's frame pruner.
+//! The own shard frames each running app engine may still read, published
+//! for the frame pruners of the stores it may read them from: its worker's
+//! own store, or the master's when its worker's store could not be built
+//! (a thread worker then falls back to the master's stores). Every pruner
+//! keeps a shard's frames from the lowest floor any engine pins for it
+//! ([`held_floor`]).
 //!
 //! An engine pins all its shard's frames when a consensus host start
 //! begins, so the start's reads find them, and once they are done lowers
@@ -105,6 +109,15 @@ pub struct Pinned {
     pub global: Option<Arc<HypergraphCrdt>>,
 }
 
+impl Entry {
+    /// The lower of the pin's floor and its materialized cursor; `None`
+    /// once its engine has gone.
+    fn floor(&self) -> Option<u64> {
+        let materialized = self.materialized.upgrade()?.load(Ordering::Acquire);
+        Some(self.floor.min(materialized))
+    }
+}
+
 /// The shards core `core_id`'s engines pin; one whose engine has gone is
 /// left out. Empty when no engine of the core runs a consensus host.
 pub fn pinned(core_id: u32) -> Vec<Pinned> {
@@ -112,14 +125,24 @@ pub fn pinned(core_id: u32) -> Vec<Pinned> {
         .iter()
         .filter(|((core, _), _)| *core == core_id)
         .filter_map(|((_, filter), entry)| {
-            let materialized = entry.materialized.upgrade()?.load(Ordering::Acquire);
             Some(Pinned {
                 filter: filter.clone(),
-                floor: entry.floor.min(materialized),
+                floor: entry.floor()?,
                 global: entry.global.as_ref().and_then(Weak::upgrade),
             })
         })
         .collect()
+}
+
+/// The lowest own frame of `filter` any running engine of any core may
+/// still read, `None` when none pins it. A store's pruner keeps the shard's
+/// frames from it on, whichever store the engine reads.
+pub fn held_floor(filter: &[u8]) -> Option<u64> {
+    pins()
+        .iter()
+        .filter(|((_, pinned), _)| pinned.as_slice() == filter)
+        .filter_map(|(_, entry)| entry.floor())
+        .min()
 }
 
 #[cfg(test)]
