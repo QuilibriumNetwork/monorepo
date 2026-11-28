@@ -7,8 +7,9 @@
 //! still fetch from it (see [`ServedWindow`]). Neither loses a frame from
 //! its keep-from frame on, asked again just before each deletion is written
 //! ([`ShardView::at_deletion`]): the lower of the frame GLOBAL committed
-//! ([`ShardView::committed_tip`]) and, on a worker store, the lowest one the
-//! shard's running consensus host may still read ([`ShardView::held_from`]).
+//! ([`ShardView::committed_tip`]) and the lowest one any of the node's
+//! consensus hosts of the shard may still read ([`ShardView::held_from`]),
+//! on a worker's own store and on the master's copy alike.
 //! The pass writes only through a [`quil_forest::DisjointBatch`] confined to
 //! the shard-frame keys, so it never invalidates an in-flight atomic execution
 //! plan, and it has a dry run that measures what it would delete.
@@ -80,7 +81,8 @@ pub struct ShardView<'a> {
     /// Only this frame tells whether GLOBAL lags ([`TipLag`]).
     pub committed_tip: &'a dyn Fn(&[u8]) -> Option<u64>,
     /// The lowest frame the caller itself may still read, apart from GLOBAL:
-    /// on a worker store, the floor of the shard's running consensus host.
+    /// the lowest floor the node's consensus hosts of the shard pin, on any
+    /// store an engine may read.
     /// No frame from it on goes either; `None` when nothing of the caller's
     /// holds the shard's frames. Its keep-from frame is the lower of the two.
     pub held_from: &'a dyn Fn(&[u8]) -> Option<u64>,
@@ -313,13 +315,14 @@ impl RocksClockStore {
     /// At most `max_frames` frame keys are examined, starting at the
     /// canonical frame key `resume` (or the first shard); pass the returned
     /// `next` to continue. The caller's keep-from frames are the contract
-    /// that makes a store safe to prune: on a regular master's copy, which
-    /// no engine executes from, the frame GLOBAL committed; on a worker's
-    /// own store, also the lowest frame each running consensus host may
-    /// still read (its pin's floor, `view.held_from`, with `view.barrier`
-    /// ordering a new pin after any deletion checked before it), and a
-    /// shard without a running host is not served there, so it is not
-    /// pruned to a window.
+    /// that makes a store safe to prune: the frame GLOBAL committed and the
+    /// lowest frame any running consensus host of the node may still read
+    /// (the lowest pin floor, `view.held_from`, with `view.barrier` ordering
+    /// a new pin after any deletion checked before it), on a worker's own
+    /// store and on a regular master's copy alike, since an engine whose
+    /// worker store could not be built runs on the master's stores. On a
+    /// worker's own store a shard without a running host is not served
+    /// there, so it is not pruned to a window.
     pub fn prune_shard_frames(
         &self,
         view: &ShardView<'_>,

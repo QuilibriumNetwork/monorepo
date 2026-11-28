@@ -10,8 +10,9 @@
 //! the pin to the session floor ([`crate::app_handoff::session_floor`], or
 //! the journal genesis without a session) and its materialized cursor,
 //! which only rises; a refused start keeps all. The pin goes when the
-//! engine drops or a later start replaces it. A shard without a pin keeps
-//! all its frames.
+//! engine drops or a later start replaces it. On a worker store a shard
+//! without a pin keeps all its frames; on the master's it keeps its
+//! window.
 //!
 //! A pruner checks a deletion against the pins and writes it under the
 //! read side of [`deletion_barrier`]; [`pin`] takes the write side once its
@@ -38,8 +39,9 @@ static PINS: LazyLock<Mutex<Pins>> = LazyLock::new(|| Mutex::new(HashMap::new())
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static DELETION_BARRIER: RwLock<()> = RwLock::new(());
 
-/// The barrier a worker store's frame pruner read-holds from checking a
-/// deletion against the pins until its write commits.
+/// The barrier every frame pruner (the master's and each worker store's)
+/// read-holds from checking a deletion against the pins until its write
+/// commits.
 pub fn deletion_barrier() -> &'static RwLock<()> {
     &DELETION_BARRIER
 }

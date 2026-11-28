@@ -2964,7 +2964,7 @@ pub(crate) fn cw_app_storage_base(
 }
 
 /// The lowest own frame a consensus host started from journal genesis
-/// `genesis` may still read, which its worker store keeps
+/// `genesis` may still read, which every store it reads keeps
 /// ([`crate::frame_retention`]): the lower of genesis and the running
 /// session's floor ([`crate::app_handoff::session_floor`]); genesis without
 /// a session (or GLOBAL state); 0, keeping every frame, when the session's
@@ -3588,7 +3588,8 @@ pub struct AppConsensusEngine {
     /// `None` on the legacy registry-committee path.
     cw_session: Option<quil_cw_consensus::handoff::Session>,
     /// This engine's hold on the own frames its running host may still read,
-    /// for its worker store's frame pruner ([`crate::frame_retention`]):
+    /// for every frame pruner, its worker store's and the master's
+    /// ([`crate::frame_retention`]):
     /// every frame from a host start until its reads are done, or after a
     /// refused start.
     retention_pin: Option<crate::frame_retention::Pin>,
@@ -12038,8 +12039,8 @@ impl AppConsensusEngine {
         let mut members = member_pubkeys;
         members.sort_unstable();
         self.cw_members = members;
-        // The worker store's frame pruner keeps what this host may still
-        // read: its journal genesis, the frames a handoff reads of its
+        // Every frame pruner (its worker store's and the master's) keeps
+        // what this host may still read: its journal genesis, the frames a handoff reads of its
         // same-filter origins, and from the materialized cursor on.
         let session_floor = match (session.as_ref(), self.global_hypergraph.as_ref()) {
             (Some(session), Some(global)) => Some(
@@ -12058,8 +12059,9 @@ impl AppConsensusEngine {
     }
 
     /// Pin this engine's own shard frames from `floor` (and from the
-    /// materialized cursor) on for its worker store's frame pruner
-    /// ([`crate::frame_retention`]), in place of its previous pin.
+    /// materialized cursor) on for every frame pruner, its worker store's
+    /// and the master's ([`crate::frame_retention`]), in place of its
+    /// previous pin.
     fn hold_own_frames(&self, floor: u64) -> crate::frame_retention::Pin {
         crate::frame_retention::pin(
             self.core_id,

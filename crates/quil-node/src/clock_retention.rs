@@ -459,15 +459,11 @@ fn spawn_frame_pruner(
                 served_keep_frames = SERVED_KEEP_FRAMES,
                 first_pass_secs = first.as_secs(),
                 "pruning {copy} enabled");
-            let mut wait = first;
-            let mut resume = None;
-            let mut lagging = HashSet::new();
-            let mut held_all = HashMap::new();
-            loop {
-                std::thread::sleep(wait);
-                wait = interval;
-                let Some(store) = clock.upgrade() else { return };
-                let pass = UnservedPass {
+            let mut run = FramePrunerRun {
+                clock,
+                served,
+                tips,
+                pass: UnservedPass {
                     idle: plan.idle,
                     served: (mode != ServedMode::Off).then(|| ServedPass {
                         estimate: mode == ServedMode::Estimate,
@@ -478,27 +474,84 @@ fn spawn_frame_pruner(
                     overrun: UNSERVED_PASS_OVERRUN,
                     pause: Duration::from_millis(50),
                     copy,
-                    hold: plan.hold.clone(),
-                };
-                let round = resume.is_none();
-                let totals = prune_unserved(
-                    &store,
-                    served.as_ref(),
-                    tips.as_ref(),
-                    &pass,
-                    &mut resume,
-                    &label,
-                );
-                // Only a pass that went over every shard tells which no
-                // longer lag.
-                if round && resume.is_none() && totals.shards > 0 {
-                    report_tip_lag(&mut lagging, &totals, keep, &label);
-                    report_held_all(&mut held_all, &totals, std::time::Instant::now(), &label);
+                    hold: plan.hold,
+                },
+                keep,
+                label,
+                resume: None,
+                lagging: HashSet::new(),
+                held_all: HashMap::new(),
+            };
+            let mut wait = first;
+            loop {
+                std::thread::sleep(wait);
+                wait = interval;
+                if !run.wake(std::time::Instant::now()) {
+                    return;
                 }
             }
         });
     if let Err(error) = spawned {
         warn!(%error, "shard frame pruning not started");
+    }
+}
+
+/// A frame pruner thread's store and what its passes reported.
+struct FramePrunerRun {
+    clock: Weak<quil_store::RocksClockStore>,
+    served: ServedShards,
+    tips: CommittedTips,
+    pass: UnservedPass,
+    keep: Duration,
+    label: String,
+    resume: Option<Vec<u8>>,
+    /// [`report_tip_lag`]'s shards.
+    lagging: HashSet<Vec<u8>>,
+    /// [`report_held_all`]'s shards.
+    held_all: HashMap<Vec<u8>, HeldAll>,
+}
+
+impl FramePrunerRun {
+    /// One pass over the store, its shards reported when it went over every
+    /// one; `false` once the store is gone (its worker stopped), after the
+    /// end of each shard still reported is logged.
+    fn wake(&mut self, now: std::time::Instant) -> bool {
+        let Some(store) = self.clock.upgrade() else {
+            self.closed(now);
+            return false;
+        };
+        let round = self.resume.is_none();
+        let totals = prune_unserved(
+            &store,
+            self.served.as_ref(),
+            self.tips.as_ref(),
+            &self.pass,
+            &mut self.resume,
+            &self.label,
+        );
+        // Only a pass that went over every shard tells which no longer lag.
+        if round && self.resume.is_none() && totals.shards > 0 {
+            report_tip_lag(&mut self.lagging, &totals, self.keep, &self.label);
+            report_held_all(&mut self.held_all, &totals, now, &self.label);
+        }
+        true
+    }
+
+    /// The store is gone: each warning still open ends with it.
+    fn closed(&mut self, now: std::time::Instant) {
+        let label = &self.label;
+        for filter in self.lagging.drain() {
+            info!(store = %label, shard = %hex::encode(&filter), ended = "store_closed",
+                "a served shard GLOBAL held back is reported no longer: its store closed");
+        }
+        for (filter, entry) in self.held_all.drain() {
+            if entry.warned.is_some() {
+                info!(store = %label, shard = %hex::encode(&filter),
+                    held_secs = now.saturating_duration_since(entry.since).as_secs(),
+                    ended = "store_closed",
+                    "a shard held whole is reported no longer: its store closed");
+            }
+        }
     }
 }
 
@@ -647,7 +700,9 @@ struct HeldAll {
 /// Report the shards of a pass that went over every shard whose frames a
 /// consensus host holds whole, so none past their window goes and the
 /// store grows with each frame: once held for [`HELD_ALL_WARN_AFTER`], then
-/// every [`HELD_ALL_REPEAT`], and the end of each one reported.
+/// every [`HELD_ALL_REPEAT`], and the end of each one reported. A thread
+/// worker's shard is held on its own store and on the master's copy, so
+/// each store reports it, its line naming the store.
 fn report_held_all(
     held: &mut HashMap<Vec<u8>, HeldAll>,
     pass: &UnservedTotals,
@@ -765,6 +820,9 @@ struct UnservedTotals {
     /// Of those, the shards held from frame 0: a host holds every frame (a
     /// start not done or refused, or its session's origins unreadable).
     held_all: HashSet<Vec<u8>>,
+    /// Each shard of the pass an engine pins, with the lowest frame the
+    /// pins hold it from, lowest first.
+    held_floors: Vec<(Vec<u8>, u64)>,
     /// Served shards whose frames past the keep age stay only because
     /// GLOBAL has not committed them.
     tip_lagging: HashMap<Vec<u8>, quil_store::TipLag>,
@@ -897,10 +955,10 @@ fn prune_unserved(
     let mut above_tip: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut committed: Option<HashMap<Vec<u8>, u64>> = None;
     // Asked just before each deletion: whether the shard is served now and
-    // its keep-from frame as GLOBAL and, on a worker store, its pin hold it
-    // now, never the pass's earlier read, which a pin replaced meanwhile
-    // with a lower floor would leave too high. The hold is read first: under
-    // the hold's barrier no pin returns between that read and the write.
+    // its keep-from frame as GLOBAL and the engines' pins hold it now,
+    // never the pass's earlier read, which a pin replaced meanwhile with a
+    // lower floor would leave too high. The hold is read first: under the
+    // hold's barrier no pin returns between that read and the write.
     let held = |filter: &[u8]| (pass.hold.floors)(filter);
     let at_deletion = |filter: &[u8]| {
         let hold = held(filter);
@@ -1024,6 +1082,14 @@ fn prune_unserved(
         })
         .map(|(filter, _)| filter.clone())
         .collect();
+    let examined: HashSet<&Vec<u8>> = kept.keys().chain(shards.keys()).collect();
+    totals.held_floors = examined
+        .into_iter()
+        .filter_map(|filter| held(filter).map(|floor| (filter.clone(), floor)))
+        .collect();
+    totals
+        .held_floors
+        .sort_unstable_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     totals.tip_lagging = lagging;
     totals.above_tip_frames = above_tip.values().sum();
     totals.tips = committed.as_ref().map_or(0, |tips| tips.len() as u64);
@@ -1037,8 +1103,9 @@ fn prune_unserved(
         }
     }
     // A pass over served shards only logs a summary when it pruned, or
-    // estimated, something.
-    if listed && (pass.idle.is_some() || totals.served_pruned > 0) {
+    // estimated, something, or an engine pins one of its shards.
+    if listed && (pass.idle.is_some() || totals.served_pruned > 0 || !totals.held_floors.is_empty())
+    {
         let served_mode = match &pass.served {
             None => ServedMode::Off,
             Some(served) if served.estimate => ServedMode::Estimate,
@@ -1055,7 +1122,8 @@ fn prune_unserved(
             tips_unreadable = totals.tips_unreadable, kept_window = totals.window,
             kept_left = totals.left, kept_unlisted = totals.unlisted,
             kept_lowered = totals.lowered, kept_held = totals.held,
-            kept_held_all = totals.held_all.len(),
+            kept_held_all = totals.held_all.len(), held_shards = totals.held_floors.len(),
+            held_floors = %held_floors_text(&totals.held_floors),
             tip_lagging = totals.tip_lagging.len(),
             idle_secs = pass.idle.map_or(0, |idle| idle.as_secs()), done = resume.is_none(),
             millis = started.elapsed().as_millis() as u64,
@@ -1063,6 +1131,26 @@ fn prune_unserved(
     }
     totals
 }
+
+/// The pinned shards a pass summary names, lowest floor first: more than
+/// a node's workers serve, in at most about 3 KB of line.
+const HELD_FLOORS_LOGGED: usize = 32;
+
+/// `<filter>:<floor>` of each pinned shard, lowest floor first, or of the
+/// lowest [`HELD_FLOORS_LOGGED`] and how many more.
+fn held_floors_text(floors: &[(Vec<u8>, u64)]) -> String {
+    let mut text = floors
+        .iter()
+        .take(HELD_FLOORS_LOGGED)
+        .map(|(filter, floor)| format!("{}:{floor}", hex::encode(filter)))
+        .collect::<Vec<_>>()
+        .join(",");
+    if floors.len() > HELD_FLOORS_LOGGED {
+        text.push_str(&format!(",+{} more", floors.len() - HELD_FLOORS_LOGGED));
+    }
+    text
+}
+
 fn prune_staged(db: &quil_forest::WeakCoordinatedDb, label: &str) {
     let mut after: Option<Vec<u8>> = None;
     let (mut scanned, mut deleted, mut bytes, mut kept) = (0u64, 0u64, 0u64, 0u64);
@@ -2335,6 +2423,176 @@ mod unserved_tests {
             "its end is reported: {end}"
         );
         assert!(state.is_empty());
+
+        // Held from frame 100 with nothing left below it to go: held, not
+        // held whole, and its floor named in the pass summary.
+        let mut again = UnservedTotals::default();
+        let summary = captured(|| {
+            again = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        });
+        assert_eq!(frames(&s, &pinned, 400), 301, "{again:?}");
+        assert_eq!(
+            (again.held, again.served_pruned),
+            (1, 0),
+            "held from its floor, nothing pruned: {again:?}"
+        );
+        assert!(
+            again.held_all.is_empty(),
+            "a shard held from frame 100 is not held whole: {again:?}"
+        );
+        assert!(
+            summary.contains("held_shards=1")
+                && summary.contains(&format!("held_floors={}:100", hex::encode(&pinned))),
+            "the pass summary names the pin floor: {summary}"
+        );
         drop(started);
+    }
+
+    /// A pass names every pinned shard with its floor, lowest floor first
+    /// and a tie by filter: ten shards, more than the eight it once named.
+    #[test]
+    fn a_pass_names_each_pinned_shards_floor_lowest_first() {
+        use std::sync::atomic::AtomicU64;
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let core = 91_091;
+        let cursor = Arc::new(AtomicU64::new(300));
+        // Floors out of filter order, two of them equal.
+        let floors = [9u64, 4, 4, 10, 7, 2, 8, 1, 6, 3];
+        let filters: Vec<Vec<u8>> = (0..floors.len()).map(|k| vec![40 + k as u8; 35]).collect();
+        let pins: Vec<_> = filters
+            .iter()
+            .zip(floors)
+            .map(|(filter, floor)| {
+                serve(&s, filter, 20, 3 * DAY);
+                quil_engine::frame_retention::pin(core, filter, floor, &cursor, None)
+            })
+            .collect();
+        let committed: PinTips = Arc::new(|pin| Some(vec![(pin.filter.clone(), 390)]));
+        let (served, tips) = (worker_served(core), worker_tips(core, committed));
+        let pass = UnservedPass {
+            idle: None,
+            hold: engine_hold(),
+            ..served_pass(false)
+        };
+        let mut resume = None;
+        let mut done = UnservedTotals::default();
+        let summary = captured(|| {
+            done = prune_unserved(&s, served.as_ref(), tips.as_ref(), &pass, &mut resume, "w");
+        });
+        let expected = [7usize, 5, 9, 1, 2, 8, 4, 6, 0, 3]
+            .map(|k| format!("{}:{}", hex::encode(&filters[k]), floors[k]))
+            .join(",");
+        assert!(
+            summary.contains("held_shards=10")
+                && summary.contains(&format!("held_floors={expected} ")),
+            "every pinned shard by its floor, lowest first: {done:?} {summary}"
+        );
+        drop(pins);
+    }
+
+    /// Past [`HELD_FLOORS_LOGGED`] pinned shards a summary names the lowest
+    /// floors and how many more, in a bounded line; below it, all of them.
+    #[test]
+    fn a_pass_summary_names_the_lowest_floors_and_how_many_more() {
+        let floors: Vec<(Vec<u8>, u64)> = (0..HELD_FLOORS_LOGGED as u64 + 2)
+            .map(|n| (vec![n as u8; 35], 10_000_000 + n))
+            .collect();
+        let entry = |n: usize| format!("{}:{}", hex::encode(&floors[n].0), floors[n].1);
+        let text = held_floors_text(&floors);
+        let named: Vec<&str> = text.split(',').collect();
+        assert_eq!(
+            named.len(),
+            HELD_FLOORS_LOGGED + 1,
+            "the lowest floors and how many more: {text}"
+        );
+        assert_eq!(named[0], entry(0));
+        assert_eq!(named[HELD_FLOORS_LOGGED - 1], entry(HELD_FLOORS_LOGGED - 1));
+        assert_eq!(named[HELD_FLOORS_LOGGED], "+2 more", "{text}");
+        assert!(text.len() <= 3 * 1024, "a bounded line: {}", text.len());
+        let fit = held_floors_text(&floors[..HELD_FLOORS_LOGGED]);
+        assert_eq!(
+            fit.split(',').count(),
+            HELD_FLOORS_LOGGED,
+            "all named when they fit: {fit}"
+        );
+        assert!(!fit.contains("more"), "{fit}");
+    }
+
+    /// A pruner whose store closes (its worker stopped) while it reports a
+    /// shard, held whole or held back by GLOBAL, logs the end of each and
+    /// stops.
+    #[test]
+    fn a_pruner_whose_store_closes_logs_the_end_of_each_open_warning() {
+        use std::sync::atomic::AtomicU64;
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let s = Arc::new(s);
+        let (whole, behind) = (vec![15u8; 35], vec![16u8; 35]);
+        serve(&s, &whole, 400, 3 * DAY);
+        serve(&s, &behind, 400, 3 * DAY);
+        let core = 91_101;
+        let cursor = Arc::new(AtomicU64::new(390));
+        let held = quil_engine::frame_retention::pin(core, &whole, 0, &cursor, None);
+        let lag = quil_engine::frame_retention::pin(core, &behind, 300, &cursor, None);
+        let lagging = behind.clone();
+        let committed: PinTips = Arc::new(move |pin| {
+            let tip = if pin.filter == lagging { 50 } else { 390 };
+            Some(vec![(pin.filter.clone(), tip)])
+        });
+        let mut run = FramePrunerRun {
+            clock: Arc::downgrade(&s),
+            served: worker_served(core),
+            tips: worker_tips(core, committed),
+            pass: UnservedPass {
+                idle: None,
+                hold: engine_hold(),
+                ..served_pass(false)
+            },
+            keep: Duration::from_secs(SERVED_KEEP_MIN_SECS),
+            label: "worker-91101".to_string(),
+            resume: None,
+            lagging: HashSet::new(),
+            held_all: HashMap::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let first = captured(|| assert!(run.wake(t0)));
+        assert!(
+            first.contains("GLOBAL has not committed") && first.contains(&hex::encode(&behind)),
+            "the lag is reported: {first}"
+        );
+        let hour = captured(|| assert!(run.wake(t0 + HELD_ALL_WARN_AFTER)));
+        assert!(
+            hour.contains("every frame of a shard stays on this store")
+                && hour.contains(&hex::encode(&whole)),
+            "the whole hold is reported: {hour}"
+        );
+
+        drop(s);
+        let mut stopped = false;
+        let end = captured(|| stopped = !run.wake(t0 + 2 * HELD_ALL_WARN_AFTER));
+        assert!(stopped, "no store: the pruner stops");
+        let ended = |message: &str, filter: &[u8]| {
+            end.lines().any(|line| {
+                line.contains(message)
+                    && line.contains(&format!("shard={}", hex::encode(filter)))
+                    && line.contains("store=worker-91101")
+                    && line.contains("ended=\"store_closed\"")
+            })
+        };
+        assert!(
+            ended("a shard held whole is reported no longer", &whole)
+                && end.contains("held_secs=7200"),
+            "the whole hold's end: {end}"
+        );
+        assert!(
+            ended(
+                "a served shard GLOBAL held back is reported no longer",
+                &behind
+            ),
+            "the lag's end: {end}"
+        );
+        assert!(run.held_all.is_empty() && run.lagging.is_empty());
+        drop((held, lag));
     }
 }
