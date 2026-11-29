@@ -24,7 +24,7 @@ fn critical() -> HostMemory {
     }
 }
 
-fn running() -> bool {
+pub(super) fn running() -> bool {
     false
 }
 
@@ -48,7 +48,7 @@ const PROMPT: Duration = Duration::from_secs(3);
 
 /// A strict admission with `available` bytes on a host of `memory`,
 /// stopping as `stopping` says; frames' checks wait `place` in their place.
-fn strict(
+pub(super) fn strict(
     available: u64,
     memory: fn() -> HostMemory,
     stopping: fn() -> bool,
@@ -313,7 +313,11 @@ fn due(admission: &'static Admission, bytes: u64) -> mpsc::Receiver<Option<Reser
 
 /// Returns once a pass of `admission` found the work due now on `receiver`
 /// waiting and left it waiting; panics with `passed` if it was granted.
-fn held(admission: &Admission, receiver: &mpsc::Receiver<Option<Reservation>>, passed: &str) {
+pub(super) fn held(
+    admission: &Admission,
+    receiver: &mpsc::Receiver<Option<Reservation>>,
+    passed: &str,
+) {
     let hang = Instant::now() + HANG;
     loop {
         match receiver.try_recv() {
@@ -344,7 +348,7 @@ fn held(admission: &Admission, receiver: &mpsc::Receiver<Option<Reservation>>, p
 /// What the work due now on `receiver` returned, granted by a pass of
 /// `admission` after this call; panics with `kept` once such a pass left
 /// it waiting.
-fn started(
+pub(super) fn started(
     admission: &Admission,
     receiver: &mpsc::Receiver<Option<Reservation>>,
     kept: &str,

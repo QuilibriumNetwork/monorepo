@@ -101,6 +101,9 @@ mod macos_memory;
 #[cfg(test)]
 mod frame_verifier_tests;
 
+#[cfg(test)]
+mod due_near_tests;
+
 /// The lane of the node's epoch proofs (`storage_epoch_batch`).
 pub const EPOCH_PROOF_LANE: &[u8] = b"epoch proofs";
 
@@ -777,6 +780,21 @@ pub fn reserve(bytes: u64) -> Reservation {
 /// waits, which then leaves the queue, holding neither memory nor a place.
 pub fn reserve_until(bytes: u64, expired: &dyn Fn() -> bool) -> Option<Reservation> {
     admission().reserve_until(bytes, Urgency::Due, expired)
+}
+
+/// [`reserve_until`] for work whose window ends at a known point (a seat's
+/// encode by its renewal's grace frame), `near` saying when that end is
+/// near, looked at whenever it looks at the memory again. Near it, with
+/// nothing else of the node holding memory, strict (macOS) admission starts
+/// it alone on the host within the host's room (pressure not critical, the
+/// job within capacity: `Admission::due_alone_near`) rather than wait for
+/// the pressure to return to normal; never at critical pressure.
+pub fn reserve_until_near(
+    bytes: u64,
+    expired: &dyn Fn() -> bool,
+    near: &dyn Fn() -> bool,
+) -> Option<Reservation> {
+    admission().reserve_until_near(bytes, Urgency::Due, expired, near)
 }
 
 /// How long a verification a finalized frame waits on waits for memory in
@@ -1830,6 +1848,9 @@ struct Waiting {
     /// Whether it is work ahead in parallel ([`ahead_in_parallel`]), not
     /// counted against [`AHEAD_JOBS`].
     parallel: bool,
+    /// Whether its work's window ends soon, as its waiter last looked
+    /// ([`reserve_until_near`]).
+    near: bool,
 }
 
 impl Waiting {
@@ -2146,6 +2167,18 @@ impl Admission {
         self.reserve_ordered(bytes, urgency, None, true, expired)
     }
 
+    /// [`Self::reserve_until`] for work that may start alone near its
+    /// window's end, as `near` says ([`reserve_until_near`]).
+    pub fn reserve_until_near(
+        &'static self,
+        bytes: u64,
+        urgency: Urgency,
+        expired: &dyn Fn() -> bool,
+        near: &dyn Fn() -> bool,
+    ) -> Option<Reservation> {
+        self.reserve_classed(bytes, urgency, None, true, false, expired, near)
+    }
+
     /// [`reserve_verifier_until`] on this admission.
     pub fn reserve_verifier(
         &'static self,
@@ -2198,7 +2231,7 @@ impl Admission {
         yields: bool,
         expired: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
-        self.reserve_classed(bytes, urgency, order, yields, false, expired)
+        self.reserve_classed(bytes, urgency, order, yields, false, expired, &|| false)
     }
 
     /// [`Self::reserve_ordered`] for work ahead, in parallel
@@ -2211,9 +2244,21 @@ impl Admission {
         parallel: bool,
         expired: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
-        self.reserve_classed(bytes, Urgency::Ahead, order, yields, parallel, expired)
+        self.reserve_classed(
+            bytes,
+            Urgency::Ahead,
+            order,
+            yields,
+            parallel,
+            expired,
+            &|| false,
+        )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one private entry for every class of reservation; each caller names its own"
+    )]
     fn reserve_classed(
         &'static self,
         bytes: u64,
@@ -2222,8 +2267,11 @@ impl Admission {
         yields: bool,
         parallel: bool,
         expired: &dyn Fn() -> bool,
+        near: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
         let parallel = parallel && urgency == Urgency::Ahead;
+        // Not under the lock, as `expired`.
+        let mut is_near = urgency == Urgency::Due && near();
         let mut state = self.state();
         let ticket = state.next_ticket;
         state.next_ticket += 1;
@@ -2263,6 +2311,7 @@ impl Admission {
                 place,
                 yields: yields && urgency == Urgency::Ahead,
                 parallel,
+                near: is_near,
             },
         );
         state.stale = true;
@@ -2351,7 +2400,15 @@ impl Admission {
             // Not under the lock: the caller's look may take its own.
             drop(state);
             let gone = expired();
+            let now_near = urgency == Urgency::Due && near();
             state = self.state();
+            if now_near != is_near {
+                is_near = now_near;
+                if let Some(waiting) = state.waiting.iter_mut().find(|w| w.ticket == ticket) {
+                    waiting.near = now_near;
+                }
+                state.stale = true;
+            }
             if urgency.verification() {
                 // A different process may have yielded since the last look.
                 state.stale = true;
@@ -2362,6 +2419,7 @@ impl Admission {
             }
         }
         let jobs = state.holders;
+        let look = state.last_look;
         if urgency.verification() {
             state
                 .verifier_starved
@@ -2373,8 +2431,14 @@ impl Admission {
                 bytes,
                 jobs,
                 due = urgency != Urgency::Ahead,
+                near = is_near,
                 seconds = started.elapsed().as_secs_f64(),
-                "storage job has its memory"
+                pressure = (self.memory)().pressure,
+                available = look.map(|look| look.available),
+                share = look.map(|look| look.share),
+                "storage job has its memory: `pressure` (macOS: normal 1, warning 2, critical \
+                 4), `available` and `share` as last looked; `near` work due near its window's \
+                 end may start alone within the host's room"
             );
         }
         // The next in line may fit beside this one.
@@ -2500,7 +2564,7 @@ impl Admission {
                 continue;
             }
             let alone = state.holders == 0;
-            if self.fits(state, waiting.bytes, waiting.urgency) {
+            if self.fits(state, waiting.bytes, waiting.urgency, waiting.near) {
                 ahead_granted |= waiting.urgency == Urgency::Ahead;
                 state.waiting.remove(index);
                 state.reserved = state.reserved.saturating_add(waiting.bytes);
@@ -3075,12 +3139,13 @@ impl Admission {
     /// The host's other processes' reservations count as held
     /// ([`install_host_ledger`]). Work due now beyond the share runs alone
     /// on the host: while no other process's jobs hold memory and it holds
-    /// the host's alone lock, so one process at a time decides it; not
-    /// under strict (macOS) admission, and a verification never, except
-    /// one a finalized frame waits on ([`Self::frame_alone`]). Work ahead
+    /// the host's alone lock, so one process at a time decides it; under
+    /// strict (macOS) admission only `near` its window's end and within the
+    /// host's room ([`Self::due_alone_near`]), and a verification never,
+    /// except one a finalized frame waits on ([`Self::frame_alone`]). Work ahead
     /// starts nowhere while another process's work due now waits for
     /// memory or runs alone.
-    fn fits(&self, state: &mut State, bytes: u64, urgency: Urgency) -> bool {
+    fn fits(&self, state: &mut State, bytes: u64, urgency: Urgency, near: bool) -> bool {
         let now = Instant::now();
         let others = state.others.bytes;
         if urgency == Urgency::Ahead && (state.others.due_waiting || state.alone_elsewhere) {
@@ -3098,9 +3163,11 @@ impl Admission {
                 });
             return match urgency {
                 // Alone on the host, beyond the share: one process at a time.
-                Urgency::Due => {
-                    within || (!self.strict_due && others == 0 && self.take_alone(state))
+                Urgency::Due if within => true,
+                Urgency::Due if self.strict_due => {
+                    near && self.due_alone_near(state, bytes, others)
                 }
+                Urgency::Due => others == 0 && self.take_alone(state),
                 Urgency::Verification => within,
                 Urgency::FrameVerification if within => {
                     self.frame_fits_again(state, bytes, now);
@@ -3257,6 +3324,36 @@ impl Admission {
              share: nothing else holds memory; within the host's room (pressure not critical, \
              within capacity) unless `past_room`; the host may compress or swap other memory \
              until it ends, else the frame would never execute; logged at most once a minute"
+        );
+        true
+    }
+
+    /// Whether work due now, near its window's end and not fitting the share
+    /// under strict (macOS) admission, starts alone on the host
+    /// ([`reserve_until_near`]): as a frame's check does within the host's
+    /// room ([`frame_alone_allowed`] says [`FrameAlone::Fits`]: no other
+    /// process of the node holds memory, pressure not critical, the job
+    /// within capacity), with the host's alone lock taken. Never past the
+    /// room: unlike a frame's check, a seat given up renews without its
+    /// registration, and the node goes on.
+    fn due_alone_near(&self, state: &mut State, bytes: u64, others: u64) -> bool {
+        let memory = (self.memory)();
+        let alone =
+            frame_alone_allowed(others, memory, bytes, Duration::ZERO, Duration::MAX, false);
+        if alone != FrameAlone::Fits || !self.take_alone(state) {
+            return false;
+        }
+        info!(
+            bytes,
+            available = state.idle_available,
+            pressure = memory.pressure,
+            capacity = memory.capacity,
+            action = "the host may compress or swap other memory while it runs; quit other \
+                      applications, or lower the database cache or the worker count",
+            "storage job due near its window's end (a seat's encode near its renewal's grace) \
+             starts alone on the host beyond the memory share: nothing else of the node holds \
+             memory, the kernel's pressure is not critical (normal 1, warning 2, critical 4) \
+             and it fits the host's capacity; waiting for normal pressure would give the seat up"
         );
         true
     }
