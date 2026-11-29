@@ -155,7 +155,7 @@ pub(crate) struct DrainSummary {
     pub shielded: usize,
     /// Kept workers idle at the configured count with no draining seat to
     /// join in place of: each draining seat the shield holds, whose storage
-    /// renewal is under way, or that holds a storage slot keeps its worker.
+    /// renewal is under way, or already lent keeps its worker.
     pub idle_kept: usize,
     /// Each draining worker, by core, with its filter and seat.
     pub seats: Vec<(u32, Vec<u8>, DrainSeat)>,
@@ -209,8 +209,9 @@ impl DrainSummary {
             scope = "this node",
             "workers above the configured count are draining: they take no new seat, their seats leave through \
              the surplus leave (eligible seats with no storage slot first, then lowest reward; a kept worker idle \
-             at the count joins in place of a draining seat with no slot, which leaves once that join is \
-             confirmed), and each stops once it holds no seat or join. Expected waits: a leave departs at its \
+             at the count joins in place of a draining seat, which leaves once that join is confirmed and its \
+             storage slot registers, or an epoch after the confirm), and each stops once it holds no seat or join. \
+             Expected waits: a leave departs at its \
              epoch once confirmed; a shielded seat is held until its shard has more than 4 active provers, even \
              while kept workers idle; a seat whose storage renewal is under way is spared until it lands or its \
              grace frame passes; a kept seat is not surplus (lower-reward draining seats make up the surplus, or \
