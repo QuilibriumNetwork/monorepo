@@ -1103,8 +1103,14 @@ fn prune_unserved(
         }
     }
     // A pass over served shards only logs a summary when it pruned, or
-    // estimated, something, or an engine pins one of its shards.
-    if listed && (pass.idle.is_some() || totals.served_pruned > 0 || !totals.held_floors.is_empty())
+    // estimated, something, an engine pins one of its shards, or it
+    // logged its start or an overrun: each of those gets its end.
+    if listed
+        && (pass.idle.is_some()
+            || totals.served_pruned > 0
+            || !totals.held_floors.is_empty()
+            || announced
+            || overran)
     {
         let served_mode = match &pass.served {
             None => ServedMode::Off,
@@ -2446,6 +2452,45 @@ mod unserved_tests {
             "the pass summary names the pin floor: {summary}"
         );
         drop(started);
+    }
+
+    /// A pass that logged its start or an overrun logs its end even when
+    /// it pruned nothing and no engine pins a shard: here the shard stops
+    /// being listed once the pass has announced itself, as when the
+    /// engine that pinned it dropped mid-pass.
+    #[test]
+    fn a_pass_that_announced_itself_logs_its_end_without_a_pin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let filter = vec![60u8; 35];
+        serve(&s, &filter, 400, 3 * DAY);
+        let set: HashSet<Vec<u8>> = [filter.clone()].into();
+        // The pass's listing, then the dry step's check at deletion, see
+        // the shard; the real step's check does not.
+        let calls = AtomicUsize::new(0);
+        let listed = move || (calls.fetch_add(1, Ordering::SeqCst) < 2).then(|| set.clone());
+        let pass = UnservedPass {
+            idle: None,
+            ..served_pass(false)
+        };
+        let mut resume = None;
+        let mut done = UnservedTotals::default();
+        let text = captured(|| {
+            done = prune_unserved(&s, &listed, &all_committed, &pass, &mut resume, "w");
+        });
+        assert!(
+            done.served_pruned == 0 && done.held_floors.is_empty(),
+            "nothing was pruned or pinned: {done:?}"
+        );
+        assert!(
+            text.contains("pruning") && text.contains("running long"),
+            "the pass announced itself and overran: {text}"
+        );
+        assert!(
+            text.contains("shard frame pass finished"),
+            "a pass that announced itself logs its end: {text}"
+        );
     }
 
     /// A pass names every pinned shard with its floor, lowest floor first

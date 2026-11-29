@@ -11,8 +11,8 @@
 //! the journal genesis without a session) and its materialized cursor,
 //! which only rises; a refused start keeps all. The pin goes when the
 //! engine drops or a later start replaces it. On a worker store a shard
-//! without a pin keeps all its frames; on the master's it keeps its
-//! window.
+//! without a pin keeps all its frames; on the master's a served shard
+//! keeps its window and an idle unserved one only its latest frame.
 //!
 //! A pruner checks a deletion against the pins and writes it under the
 //! read side of [`deletion_barrier`]; [`pin`] takes the write side once its
