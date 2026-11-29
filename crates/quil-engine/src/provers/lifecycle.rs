@@ -690,6 +690,9 @@ pub struct ProverLifecycle {
     capacity_logged: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     /// Whether free workers are waiting on capacity; see [`capacity_wait_note`].
     capacity_wait: std::sync::Mutex<Option<CapacityWait>>,
+    /// Whether a replacement wave waits for pending leaves; see
+    /// [`deferred_replacements_note`].
+    deferred_replacements: std::sync::Mutex<Option<CapacityWait>>,
     /// Halt-risk leave penalty notices already logged (#976).
     seniority_guard: std::sync::Mutex<SeniorityGuard>,
     /// How long each bound seat's worker has not hosted the committee
@@ -924,6 +927,7 @@ impl ProverLifecycle {
             buckets_logged: std::sync::Mutex::new(None),
             capacity_logged: std::sync::Mutex::new(None),
             capacity_wait: std::sync::Mutex::new(None),
+            deferred_replacements: std::sync::Mutex::new(None),
             seniority_guard: Default::default(),
             session_hosting: Default::default(),
             recovery_wait: std::sync::Mutex::new(
@@ -1266,42 +1270,154 @@ impl ProverLifecycle {
     /// previous wave are available. Per-cycle pairing cannot prevent the same
     /// destination from funding another leave while its first source still
     /// serves notice. Use chain state so this also survives restarts.
-    fn replacement_leave_pending(
+    ///
+    /// Each pending leave of an auto-bound worker's seat, as it stands: none
+    /// means a replacement wave may be planned.
+    fn pending_departures(
         &self,
         prover: Option<&quil_types::consensus::ProverInfo>,
         workers: &[crate::worker::WorkerInfo],
         frame_number: u64,
-    ) -> bool {
-        use quil_types::consensus::EffectiveStatus;
-        let auto_bound: std::collections::HashSet<&Vec<u8>> = workers
+    ) -> Vec<PendingDeparture> {
+        use quil_types::consensus::{epoch_for_frame, epoch_start_frame, EffectiveStatus};
+        let auto_bound: std::collections::BTreeSet<&Vec<u8>> = workers
             .iter()
             .filter(|w| !w.manually_managed && !w.filter.is_empty())
             .map(|w| &w.filter)
             .collect();
-        if prover.is_some_and(|p| {
-            p.allocations.iter().any(|a| {
+        let mut pending: Vec<PendingDeparture> = prover
+            .into_iter()
+            .flat_map(|p| p.allocations.iter())
+            .filter(|a| {
                 auto_bound.contains(&a.confirmation_filter)
                     && a.effective_status(frame_number) == EffectiveStatus::Leaving
             })
-        }) {
-            return true;
-        }
+            .map(|a| {
+                // A confirmed leave departs at the boundary after its
+                // confirm; an unconfirmed one by then at the latest, as it
+                // expires unless confirmed in the next epoch.
+                let release = if a.leave_confirm_frame_number > 0 {
+                    epoch_start_frame(epoch_for_frame(a.leave_confirm_frame_number) + 1)
+                } else {
+                    epoch_start_frame(epoch_for_frame(a.leave_frame_number) + 2)
+                };
+                PendingDeparture {
+                    filter: a.confirmation_filter.clone(),
+                    proposed: a.leave_frame_number,
+                    stage: if a.leave_confirm_frame_number > 0 {
+                        "confirmed, serving notice"
+                    } else {
+                        "proposed, awaiting its confirm"
+                    },
+                    release: Some(release),
+                }
+            })
+            .collect();
         // Before publication, the registry still calls the source Active.
         // Keep the existing bounded retry window for a failed submission,
         // and past it wait for the registry to show an included leave.
-        auto_bound
+        let attempts = self.last_leave_attempt.read().ok();
+        for filter in auto_bound {
+            if pending.iter().any(|p| &p.filter == filter) {
+                continue;
+            }
+            let attempt = attempts.as_ref().and_then(|a| a.get(filter).copied());
+            if let Some(included) = self.leave_unseen(filter, frame_number) {
+                pending.push(PendingDeparture {
+                    filter: filter.clone(),
+                    proposed: attempt.unwrap_or(included),
+                    stage: "included, not yet shown by the registry",
+                    release: None,
+                });
+            } else if let Some(last) =
+                attempt.filter(|last| frame_number.saturating_sub(*last) < LEAVE_COOLDOWN_FRAMES)
+            {
+                pending.push(PendingDeparture {
+                    filter: filter.clone(),
+                    proposed: last,
+                    stage: "submitted, awaiting inclusion",
+                    release: Some(last.saturating_add(LEAVE_COOLDOWN_FRAMES)),
+                });
+            }
+        }
+        if attempts.is_none() && pending.is_empty() {
+            // An unreadable attempt record blocks, as it always did.
+            pending.push(PendingDeparture {
+                filter: Vec::new(),
+                proposed: frame_number,
+                stage: "leave attempts unreadable",
+                release: None,
+            });
+        }
+        pending
+    }
+
+    /// Log a replacement wave held back by `departures` while
+    /// `candidates` better shards wait: once at its start, every
+    /// [`CAPACITY_WAIT_LOG_EVERY`] while it lasts, once at its end.
+    fn note_deferred_replacements(
+        &self,
+        frame_number: u64,
+        departures: &[PendingDeparture],
+        candidates: usize,
+    ) {
+        let detail = (candidates > 0 && !departures.is_empty())
+            .then(|| self.deferred_replacements_detail(frame_number, departures, candidates));
+        let note = self
+            .deferred_replacements
+            .lock()
+            .map(|mut state| {
+                deferred_replacements_note(
+                    &mut state,
+                    frame_number,
+                    detail,
+                    departures.is_empty(),
+                    std::time::Instant::now(),
+                )
+            })
+            .unwrap_or(None);
+        if let Some(note) = note {
+            log_deferred_replacements(frame_number, &note);
+        }
+    }
+
+    /// What holds a replacement wave back at `frame_number`: the pending
+    /// leaves by the cause that proposed them, and the oldest of them.
+    fn deferred_replacements_detail(
+        &self,
+        frame_number: u64,
+        departures: &[PendingDeparture],
+        candidates: usize,
+    ) -> DeferredReplacements {
+        let mut causes = std::collections::BTreeMap::<String, usize>::new();
+        for d in departures {
+            *causes
+                .entry(self.leave_cause(&d.filter, d.proposed))
+                .or_default() += 1;
+        }
+        let causes = causes
             .iter()
-            .any(|filter| self.leave_unseen(filter, frame_number).is_some())
-            || self
-                .last_leave_attempt
-                .read()
-                .map(|attempts| {
-                    attempts.iter().any(|(filter, last)| {
-                        auto_bound.contains(filter)
-                            && frame_number.saturating_sub(*last) < LEAVE_COOLDOWN_FRAMES
-                    })
-                })
-                .unwrap_or(true)
+            .map(|(cause, n)| format!("{cause} ({n})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let oldest = departures
+            .iter()
+            .min_by_key(|d| (d.proposed, &d.filter))
+            .expect("a deferral has a pending leave");
+        DeferredReplacements {
+            pending_leaves: departures.len(),
+            causes,
+            oldest_shard: hex::encode(&oldest.filter),
+            oldest_stage: oldest.stage,
+            oldest_waited_frames: frame_number.saturating_sub(oldest.proposed),
+            // Replacements resume once every pending leave is gone.
+            resumes_by: departures
+                .iter()
+                .map(|d| d.release)
+                .collect::<Option<Vec<_>>>()
+                .and_then(|r| r.into_iter().max()),
+            candidates,
+        }
     }
 
     /// Who proposed this node's leave of `filter` at `proposed`, as the
@@ -4569,14 +4685,9 @@ impl ProverLifecycle {
             // notice, so inspect effective allocation status instead. This
             // only gates discretionary replacements; cleanup and confirmation
             // below retain their own eligibility and security checks.
-            let replacement_pending =
-                self.replacement_leave_pending(prover_info.as_ref(), &workers, frame_number);
-            if replacement_pending && !proposal_descriptors.is_empty() {
-                info!(
-                    frame = frame_number,
-                    "replacement leaves deferred until pending departures release their workers"
-                );
-            }
+            let departures = self.pending_departures(prover_info.as_ref(), &workers, frame_number);
+            let replacement_pending = !departures.is_empty();
+            self.note_deferred_replacements(frame_number, &departures, proposal_descriptors.len());
             let replacement_descriptors = if replacement_pending {
                 &[][..]
             } else {
@@ -5918,7 +6029,8 @@ fn build_decide_descriptors(
 /// How often a continuing capacity wait is logged again.
 const CAPACITY_WAIT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// A capacity wait in progress: free workers, but no join may be proposed.
+/// A wait in progress: free workers but no join may be proposed, or a
+/// replacement wave held back by pending leaves.
 #[derive(Debug)]
 struct CapacityWait {
     since_frame: u64,
@@ -6044,6 +6156,123 @@ fn log_capacity_wait(note: &CapacityWaitNote) {
         reason = d.reason,
         expected = d.expected,
         "no join is proposed: free workers wait for capacity"
+    );
+}
+
+/// A pending leave of an auto-bound worker's seat, which holds a replacement
+/// wave back until it releases the worker ([`ProverLifecycle::pending_departures`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingDeparture {
+    filter: Vec<u8>,
+    /// The frame its leave was proposed at.
+    proposed: u64,
+    stage: &'static str,
+    /// The frame by which it releases its worker, when known.
+    release: Option<u64>,
+}
+
+/// What a deferred replacement wave waits for, as its line reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeferredReplacements {
+    pending_leaves: usize,
+    /// The pending leaves by the cause that proposed them, with counts.
+    causes: String,
+    oldest_shard: String,
+    oldest_stage: &'static str,
+    oldest_waited_frames: u64,
+    resumes_by: Option<u64>,
+    candidates: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeferredReplacementsNote {
+    Began(DeferredReplacements),
+    Continues(DeferredReplacements, u64),
+    Ended {
+        secs: u64,
+        frames: u64,
+        outcome: &'static str,
+    },
+}
+
+/// The line, if any, a replacement wave deferred by pending leaves logs at
+/// `frame` (`deferred` the wait's detail, none once it is over): one on
+/// entering the wait, a repeat every [`CAPACITY_WAIT_LOG_EVERY`] while it
+/// lasts, one when it ends (`released`: no leave is pending any more).
+fn deferred_replacements_note(
+    state: &mut Option<CapacityWait>,
+    frame: u64,
+    deferred: Option<DeferredReplacements>,
+    released: bool,
+    now: std::time::Instant,
+) -> Option<DeferredReplacementsNote> {
+    let Some(detail) = deferred else {
+        return state.take().map(|w| DeferredReplacementsNote::Ended {
+            secs: now.duration_since(w.since).as_secs(),
+            frames: frame.saturating_sub(w.since_frame),
+            outcome: if released {
+                "the pending leaves released their workers"
+            } else {
+                "no better shard waits for a replacement any more"
+            },
+        });
+    };
+    match state {
+        None => {
+            *state = Some(CapacityWait {
+                since_frame: frame,
+                since: now,
+                logged: now,
+            });
+            Some(DeferredReplacementsNote::Began(detail))
+        }
+        Some(w) if now.duration_since(w.logged) >= CAPACITY_WAIT_LOG_EVERY => {
+            w.logged = now;
+            Some(DeferredReplacementsNote::Continues(
+                detail,
+                now.duration_since(w.since).as_secs(),
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
+fn log_deferred_replacements(frame: u64, note: &DeferredReplacementsNote) {
+    let (d, waited) = match note {
+        DeferredReplacementsNote::Began(d) => (d, 0),
+        DeferredReplacementsNote::Continues(d, secs) => (d, *secs),
+        DeferredReplacementsNote::Ended {
+            secs,
+            frames,
+            outcome,
+        } => {
+            info!(
+                frame,
+                secs,
+                frames,
+                outcome,
+                scope = "local",
+                "replacement leaves no longer wait for this node's pending leaves"
+            );
+            return;
+        }
+    };
+    info!(
+        frame,
+        pending_leaves = d.pending_leaves,
+        causes = %d.causes,
+        oldest_shard = %d.oldest_shard,
+        oldest_stage = d.oldest_stage,
+        oldest_waited_frames = d.oldest_waited_frames,
+        resumes_by = ?d.resumes_by,
+        candidates = d.candidates,
+        waited_secs = waited,
+        scope = "local",
+        action = "wait",
+        "replacement leaves wait: this node's pending leaves, proposed for the causes named, \
+         still hold their workers; a score replacement or halt-risk swap is proposed once \
+         they release them, by frame resumes_by (logged at the start, every 10 min while it \
+         lasts, and at its end)"
     );
 }
 
@@ -6810,6 +7039,74 @@ mod buckets_tests {
             None,
             "a node with nothing free logs nothing"
         );
+    }
+
+    fn deferred(pending_leaves: usize) -> DeferredReplacements {
+        DeferredReplacements {
+            pending_leaves,
+            causes: "planner: capacity shed (2)".into(),
+            oldest_shard: "aa".into(),
+            oldest_stage: "proposed, awaiting its confirm",
+            oldest_waited_frames: 30,
+            resumes_by: Some(1440),
+            candidates: 4,
+        }
+    }
+
+    /// A replacement wave held back by pending leaves logs its start, a
+    /// repeat every ten minutes while it lasts, and its end with why it
+    /// ended; nothing in between or after.
+    #[test]
+    fn a_deferred_replacement_wave_logs_its_start_a_bounded_repeat_and_its_end() {
+        println!("REACH deferred-note");
+        let start = std::time::Instant::now();
+        let later = |s| start + std::time::Duration::from_secs(s);
+        let mut state = None;
+        assert_eq!(
+            deferred_replacements_note(&mut state, 100, Some(deferred(2)), false, start),
+            Some(DeferredReplacementsNote::Began(deferred(2))),
+            "DEFER-START-UNLOGGED: entering the wait logs"
+        );
+        for (frame, secs) in [(101, 1), (150, 300), (199, 599)] {
+            assert_eq!(
+                deferred_replacements_note(
+                    &mut state,
+                    frame,
+                    Some(deferred(2)),
+                    false,
+                    later(secs)
+                ),
+                None,
+                "DEFER-REPEATED: quiet inside the interval, at {secs} s"
+            );
+        }
+        assert_eq!(
+            deferred_replacements_note(&mut state, 200, Some(deferred(1)), false, later(600)),
+            Some(DeferredReplacementsNote::Continues(deferred(1), 600)),
+            "DEFER-NOT-REPEATED: a repeat every ten minutes, with the current count"
+        );
+        assert_eq!(
+            deferred_replacements_note(&mut state, 260, None, true, later(900)),
+            Some(DeferredReplacementsNote::Ended {
+                secs: 900,
+                frames: 160,
+                outcome: "the pending leaves released their workers",
+            }),
+            "DEFER-END-UNLOGGED: the end logs once, with why"
+        );
+        assert_eq!(
+            deferred_replacements_note(&mut state, 261, None, true, later(910)),
+            None,
+            "DEFER-END-REPEATED: nothing once the wait is over"
+        );
+        deferred_replacements_note(&mut state, 300, Some(deferred(2)), false, later(1000));
+        assert!(matches!(
+            deferred_replacements_note(&mut state, 301, None, false, later(1010)),
+            Some(DeferredReplacementsNote::Ended {
+                outcome: "no better shard waits for a replacement any more",
+                ..
+            })
+        ));
     }
 
     /// The buckets line logs a change at once and repeats unchanged contents
@@ -9347,7 +9644,8 @@ mod proposal_loop_tests {
                 "the included leave is not proposed again"
             );
             assert!(
-                lc.replacement_leave_pending(Some(&info), &workers, resume),
+                !lc.pending_departures(Some(&info), &workers, resume)
+                    .is_empty(),
                 "the included leave still counts as pending"
             );
             let back = if synced {
@@ -9371,7 +9669,9 @@ mod proposal_loop_tests {
                 lc.filter_recent_leave_attempts(vec![held.clone()], back),
                 vec![held.clone()]
             );
-            assert!(!lc.replacement_leave_pending(Some(&info), &workers, back));
+            assert!(lc
+                .pending_departures(Some(&info), &workers, back)
+                .is_empty());
         }
     }
 
@@ -10856,6 +11156,77 @@ mod proposal_loop_tests {
                 "unpublished/rejected proposals must not reserve capacity forever"
             );
         }
+    }
+
+    /// A replacement wave held back by pending leaves is logged once as it
+    /// begins, naming the cause the pending leaves were proposed for and the
+    /// frame they release their workers by, and once as it ends, not at each
+    /// frame it lasts (2026-11-29: 1,080 lines in 6.4 h on a regular node,
+    /// for capacity-shed leaves the line called replacements).
+    #[test]
+    fn a_deferred_replacement_wave_names_its_pending_leaves_cause_on_a_bound() {
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let (lc, reg, wm, address, mut allocations) = pending_replacement_fixture(false);
+        let shed: Vec<Vec<u8>> = allocations[..2]
+            .iter()
+            .map(|a| a.confirmation_filter.clone())
+            .collect();
+        for a in &mut allocations[..2] {
+            a.status = ProverStatus::Leaving;
+            a.leave_frame_number = 500;
+        }
+        reg.set_prover(prover(address.clone(), allocations.clone()));
+        lc.allocation_reasons
+            .record(&shed, false, 500, "C")
+            .unwrap();
+        println!("REACH deferred-replacements");
+        let mut logged = String::new();
+        for frame in 530..560 {
+            lc.set_prover_root_verified_frame(frame);
+            let (actions, log) = evaluate_logged(&lc, frame, reg.as_ref(), wm.as_ref());
+            assert!(
+                proposed_leave_filters(&actions).is_empty(),
+                "DEFER-BROKEN: a replacement was proposed at {frame} while two leaves pend"
+            );
+            logged.push_str(&log);
+        }
+        let waits: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("replacement leaves"))
+            .collect();
+        assert!(
+            waits.len() == 1,
+            "DEFER-UNBOUNDED: {} deferral lines in 30 frames, not one:\n{logged}",
+            waits.len()
+        );
+        assert!(
+            waits[0].contains("planner: capacity shed (2)")
+                && waits[0].contains("pending_leaves=2")
+                && waits[0].contains("resumes_by=Some(1440)"),
+            "DEFER-CAUSE-UNNAMED: the line does not name the pending leaves' cause and \
+             release: {}",
+            waits[0]
+        );
+        // Confirmed in epoch 0, the leaves depart at epoch 1: the wait ends,
+        // once. The replacements then proposed at 720 open a wave of their
+        // own by 724, which the fixture never includes.
+        for a in &mut allocations[..2] {
+            a.leave_confirm_frame_number = 600;
+        }
+        reg.set_prover(prover(address.clone(), allocations.clone()));
+        let mut logged = String::new();
+        for frame in 720..724 {
+            lc.set_prover_root_verified_frame(frame);
+            logged.push_str(&evaluate_logged(&lc, frame, reg.as_ref(), wm.as_ref()).1);
+        }
+        let ends: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("replacement leaves no longer wait"))
+            .collect();
+        assert!(
+            ends.len() == 1 && ends[0].contains("released their workers"),
+            "DEFER-END-UNLOGGED: the wait's end was not logged once:\n{logged}"
+        );
     }
 
     #[test]

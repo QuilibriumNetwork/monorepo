@@ -1810,8 +1810,7 @@ pub fn request_member(
             .map(|size| data_node_count(u64::try_from(size).unwrap_or(u64::MAX)))
             .collect();
         let largest = least.iter().copied().max().unwrap_or(0);
-        let grace_frame = quil_types::consensus::storage_snapshot_frame(epoch)
-            .saturating_add(crate::app_shard_metadata::storage_snapshot_grace());
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(epoch);
         info!(epoch, leaves = captured.prefixes.len(), filter = %hex::encode(&filter),
             lane = %shown_lane, nodes_at_least = least.iter().sum::<u64>(),
             largest_leaf_nodes = largest,
