@@ -636,18 +636,102 @@ struct SurplusSelection {
 struct DrainingSeats<'a> {
     filters: &'a std::collections::HashSet<Vec<u8>>,
     /// Auto-managed workers within the count that are free, owed no held
-    /// seat, and get no slot because the node holds its count.
+    /// seat, and get no slot although each yielding seat lends one.
     idle_kept: usize,
+    /// What each held seat's storage slot earns (`SlotTier`).
+    tiers: &'a HashMap<Vec<u8>, SlotTier>,
+    /// Our joins confirmed but not yet active: each takes a slot at the
+    /// next boundary, so the shed counts it held.
+    confirmed_joins: usize,
+}
+
+/// What a held seat's storage slot earns, as the capacity sheds rank it
+/// (hash storage proofs), from the prover registry's seat slots
+/// (`ProverRegistry::get_storage_seat_slot`), which the refresh each
+/// evaluation reads fills. GLOBAL credits a seat whose epoch proof sealed
+/// its slot (`kind=held` in the reward lines) and nothing to a seat with
+/// none, so a shed leaving a credited seat for one with no slot costs the
+/// node its credit until a new registration seals. Seats rank by tier
+/// first, lowest first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotTier {
+    /// No slot this epoch or the next: the seat earns no issuance.
+    #[default]
+    None,
+    /// A slot registered for this epoch or the next, not sealed this
+    /// epoch; or a registry it could not be read from, which spares the
+    /// seat rather than shed it on no evidence.
+    Sealing,
+    /// This epoch's slot sealed: GLOBAL credits the seat.
+    Credited,
+}
+
+impl SlotTier {
+    fn of(registry: &dyn ProverRegistry, member: &[u8], filter: &[u8], frame_number: u64) -> Self {
+        let epoch = quil_types::consensus::epoch_for_frame(frame_number);
+        let slot = |epoch| registry.get_storage_seat_slot(member, filter, epoch);
+        match (slot(epoch), slot(epoch + 1)) {
+            (Ok(Some(now)), _) if now.sealed_at.is_some() => Self::Credited,
+            (Ok(None), Ok(None)) => Self::None,
+            _ => Self::Sealing,
+        }
+    }
 }
 
 /// How many seats a capacity shed leaves: the `held` seats above
-/// `capacity`, or one of the `draining` seats it may take (neither shielded
-/// nor spared) per kept worker idle for want of a slot, whichever is more.
-/// A draining seat counts towards the capacity, so without the second term
-/// a kept worker that lost its seat while a draining one kept its own stays
-/// idle, no seat is surplus, and the draining worker never stops.
-fn shed_count(held: usize, capacity: usize, draining: usize, idle_kept: usize) -> usize {
-    held.saturating_sub(capacity).max(draining.min(idle_kept))
+/// `capacity`. A draining seat does not leave for a kept worker idle at the
+/// count; that worker joins first (`yielding_seats`), and the shed takes the
+/// draining seat once the join is confirmed, so the node never serves fewer
+/// than its count. Leaving it first ran the node below its count until the
+/// replacement joined: over six hours on an operator's node (2026-11-29).
+fn shed_count(held: usize, capacity: usize) -> usize {
+    held.saturating_sub(capacity)
+}
+
+/// The draining seats a kept worker may join in place of: Active, auto,
+/// rankable (`descriptors`), not shielded, without storage under way, and
+/// holding no storage slot. A seat with a slot keeps its worker: its
+/// replacement would earn nothing until its own registration seals.
+fn yielding_seats(
+    descriptors: &[ShardDescriptor],
+    draining: &std::collections::HashSet<Vec<u8>>,
+    tiers: &HashMap<Vec<u8>, SlotTier>,
+    shielded: &std::collections::HashSet<Vec<u8>>,
+    manual: &std::collections::HashSet<Vec<u8>>,
+    storage_protected: &HashMap<Vec<u8>, RenewalStorage>,
+) -> std::collections::HashSet<Vec<u8>> {
+    descriptors
+        .iter()
+        .map(|d| &d.filter)
+        .filter(|f| {
+            draining.contains(*f)
+                && !manual.contains(*f)
+                && !shielded.contains(*f)
+                && !storage_protected.contains_key(*f)
+                && tiers.get(*f).copied().unwrap_or_default() == SlotTier::None
+        })
+        .cloned()
+        .collect()
+}
+
+/// Bound auto seats the halt-risk shield keeps from the surplus leave:
+/// those whose shard our departure would put at the halt-risk count or
+/// below (`active_count` includes us). See `select_excess_active_filters`.
+fn surplus_shielded(
+    descriptors: &[ShardDescriptor],
+    bound: &std::collections::HashSet<Vec<u8>>,
+    manual: &std::collections::HashSet<Vec<u8>>,
+) -> std::collections::HashSet<Vec<u8>> {
+    descriptors
+        .iter()
+        .filter(|d| {
+            d.size > 0
+                && d.active_count <= proposer::HALT_RISK_PROVER_COUNT + 1
+                && bound.contains(&d.filter)
+                && !manual.contains(&d.filter)
+        })
+        .map(|d| d.filter.clone())
+        .collect()
 }
 
 pub use super::renewal_storage::RenewalStorage;
@@ -1817,8 +1901,9 @@ impl ProverLifecycle {
             pending_leaves = leaving.len(),
             scope = "local",
             "lifecycle capacity: seats held against the workers that can serve them; a surplus \
-             is proposed to leave, worst-scoring first, unless the halt-risk shield keeps it, and \
-             a draining worker's seat yields to each kept worker idle at the count \
+             is proposed to leave, seats with no storage slot first, then worst-scoring, unless \
+             the halt-risk shield keeps it; a kept worker idle at the count joins in place of a \
+             draining worker's seat with no slot, which leaves once that join is confirmed \
              (logged on change, else every 10 min)"
         );
     }
@@ -2281,11 +2366,11 @@ impl ProverLifecycle {
     }
 
     /// Pick auto-managed Active filters to leave when the prover holds
-    /// more than it may. Picks (`SurplusSelection::picks`) the seats of
-    /// draining workers first, then the lowest-scoring active filters, when
-    /// total active allocs exceed `total_capacity` (the configured worker
-    /// count), and a draining seat for each kept worker idle at that count
-    /// (`shed_count`). Manually-managed pins are
+    /// more than it may: Active seats and confirmed joins above
+    /// `total_capacity` (the configured worker count; `shed_count`). Picks
+    /// (`SurplusSelection::picks`) seats with no storage slot first, then
+    /// sealing, then credited ones (`SlotTier`); within each, the seats of
+    /// draining workers first, then the lowest-scoring. Manually-managed pins are
     /// protected — they're never picked as leave candidates — but
     /// they DO count toward capacity (an idle manual worker is still
     /// a worker, capable of hosting whichever filter the operator
@@ -2358,16 +2443,7 @@ impl ProverLifecycle {
         // shard's count after our departure (`active_count` includes us), and
         // shielded seats are dropped before ranking, so a shielded low scorer
         // never takes a pick an eligible seat could have.
-        let shielded: std::collections::HashSet<Vec<u8>> = allocated_descriptors
-            .iter()
-            .filter(|d| {
-                d.size > 0
-                    && d.active_count <= proposer::HALT_RISK_PROVER_COUNT + 1
-                    && bound_filters.contains(&d.filter)
-                    && !mm_filters.contains(&d.filter)
-            })
-            .map(|d| d.filter.clone())
-            .collect();
+        let shielded = surplus_shielded(allocated_descriptors, &bound_filters, &mm_filters);
         let mut excluded = mm_filters.clone();
         excluded.extend(shielded.iter().cloned());
         let mut ranked = proposer::rank_allocated_by_score_ascending(
@@ -2378,17 +2454,23 @@ impl ProverLifecycle {
             self.strategy,
             &excluded,
         );
-        // A seat bound to a draining worker (one above the configured count)
-        // goes before any other, lowest score first, so the draining worker
-        // can stop. Shedding a kept worker's seat instead idles that worker
-        // while the draining one keeps its seat; the node is then at its
-        // count and the idle worker cannot join, so a draining seat the shed
-        // may take also counts as surplus while a kept worker idles
-        // (`shed_count`).
+        // A seat with no storage slot goes before a sealing one, and that
+        // before a credited one (`SlotTier`): shedding a credited seat while
+        // one with no slot stays cut the node's credit to a quarter
+        // (2026-11-29). Within a tier, a seat bound to a draining worker (one
+        // above the configured count) goes first, lowest score first, so the
+        // draining worker can stop; a draining seat with no slot also leaves
+        // once a kept worker's join in its place is confirmed
+        // (`yielding_seats`).
+        let tier = |f: &Vec<u8>| draining.tiers.get(f).copied().unwrap_or_default();
         ranked.sort_by(|a, b| {
-            draining_filters
-                .contains(&b.0)
-                .cmp(&draining_filters.contains(&a.0))
+            tier(&a.0)
+                .cmp(&tier(&b.0))
+                .then_with(|| {
+                    draining_filters
+                        .contains(&b.0)
+                        .cmp(&draining_filters.contains(&a.0))
+                })
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| {
                     bound_filters
@@ -2397,21 +2479,9 @@ impl ProverLifecycle {
                 })
         });
         let eligible = ranked.len();
-        // Draining seats the shed may take: neither manual nor shielded, and
-        // in their own count, not spared below.
-        let draining_ranked = ranked
-            .iter()
-            .filter(|(f, _)| draining_filters.contains(f))
-            .count();
-        let yielding = ranked
-            .iter()
-            .filter(|(f, _)| draining_filters.contains(f) && !storage_protected.contains_key(f))
-            .count();
         let surplus = shed_count(
-            total_active_count,
+            total_active_count + draining.confirmed_joins,
             total_capacity,
-            yielding,
-            draining.idle_kept,
         );
         // A filter that's `Active` but absent from `allocated_descriptors`
         // is, in practice, a size-0 shard (build_decide_descriptors
@@ -2424,18 +2494,10 @@ impl ProverLifecycle {
         // A seat whose storage for the next epoch is being encoded or is
         // encoded is spared while its renewal's grace frame is ahead
         // (`storage_renewals_under_way`): the next-worst seat goes instead,
-        // or the shed waits for the renewal to land or the grace to pass. A
-        // draining seat that would yield to an idle kept worker is spared and
-        // reported the same way; no other seat yields in its place.
-        let wanted = shed_count(
-            total_active_count,
-            total_capacity,
-            draining_ranked,
-            draining.idle_kept,
-        );
+        // or the shed waits for the renewal to land or the grace to pass.
         let spared: Vec<Vec<u8>> = ranked
             .iter()
-            .take(wanted.min(MAX_PROPOSALS_PER_CYCLE))
+            .take(surplus.min(MAX_PROPOSALS_PER_CYCLE))
             .filter(|(f, _)| storage_protected.contains_key(f))
             .map(|(f, _)| f.clone())
             .collect();
@@ -2779,6 +2841,22 @@ impl ProverLifecycle {
             .unwrap_or_default();
         self.release_refused_joins(own_allocations, frame_number);
         crate::storage_registration_landed::log_observed(own_allocations, frame_number);
+        // What each held seat's storage slot earns, for the capacity sheds.
+        let slot_tiers: HashMap<Vec<u8>, SlotTier> = all_our_filters
+            .iter()
+            .map(|f| {
+                let tier = SlotTier::of(registry, &self.prover_address, f, frame_number);
+                (f.clone(), tier)
+            })
+            .collect();
+        let confirmed_joins = own_allocations
+            .iter()
+            .filter(|a| {
+                !a.confirmation_filter.is_empty()
+                    && a.phase(frame_number)
+                        == Some(quil_types::consensus::AllocationPhase::Activating)
+            })
+            .count();
         // Cloned because the re-confirm path below consumes the original and
         // the orphan-leave sweep needs it again: an ExpiredEpoch allocation is
         // still on-chain Active, so it is a valid Leave target when nothing is
@@ -3368,6 +3446,16 @@ impl ProverLifecycle {
             .filter(|f| !worker_bound_filters.contains(*f))
             .collect::<std::collections::HashSet<_>>()
             .len();
+        // Bound seats whose renewal has not landed and whose storage for it
+        // is being encoded or is encoded: the capacity shed spares them
+        // until the renewal lands or its grace frame passes.
+        let storage_protected = self.storage_renewals_under_way(
+            expired_epoch_filters
+                .iter()
+                .filter(|f| worker_bound_filters.contains(*f)),
+            frame_number,
+        );
+        self.end_storage_spares(frame_number, &storage_protected, &expired_epoch_filters);
         // Nor may joins take the node past its capacity: every filter held or
         // bound occupies a slot, whichever worker record serves it. A join
         // published but not yet in the registry is not counted: after the
@@ -3383,6 +3471,27 @@ impl ProverLifecycle {
             .chain(expiry_held.iter().copied())
             .collect::<std::collections::HashSet<_>>()
             .len();
+        // A draining seat with no storage slot lends its slot to a kept
+        // worker idle at the count: the kept worker joins past the count,
+        // and once its join is confirmed the surplus leave takes the
+        // draining seat (`shed_count`). The node serves its count meanwhile,
+        // and one more seat from the activation to the departure, about an
+        // epoch. Once the join is in the registry it occupies the slot, so
+        // the allowance lends each seat once.
+        let manual_filters = manually_managed_filters(&workers);
+        let shed_shielded = surplus_shielded(
+            &allocated_descriptors,
+            &worker_bound_filters,
+            &manual_filters,
+        );
+        let yielding = yielding_seats(
+            &allocated_descriptors,
+            &draining_filters,
+            &slot_tiers,
+            &shed_shielded,
+            &manual_filters,
+            &storage_protected,
+        );
         let assignable_worker_ids: Vec<u32> = free_worker_ids
             .iter()
             .copied()
@@ -3390,11 +3499,11 @@ impl ProverLifecycle {
                 free_worker_ids
                     .len()
                     .saturating_sub(unbound_held_count)
-                    .min(worker_capacity.saturating_sub(occupied)),
+                    .min(worker_capacity.saturating_sub(occupied.saturating_sub(yielding.len()))),
             )
             .collect();
         // Kept workers the capacity leaves idle: free, owed no held seat, and
-        // past the slots left. A draining seat yields to each (`shed_count`).
+        // past the slots left, those lent included.
         let idle_kept = free_worker_ids
             .len()
             .saturating_sub(unbound_held_count)
@@ -3551,16 +3660,6 @@ impl ProverLifecycle {
         // no vote in that session while the other members vote (decided
         // 2026-10-22): it renews once the worker votes or its engine restarts,
         // or under a shield, and until then the worker takes no new seats.
-        // Bound seats whose renewal has not landed and whose storage for it
-        // is being encoded or is encoded: the capacity shed spares them
-        // until the renewal lands or its grace frame passes.
-        let storage_protected = self.storage_renewals_under_way(
-            expired_epoch_filters
-                .iter()
-                .filter(|f| worker_bound_filters.contains(*f)),
-            frame_number,
-        );
-        self.end_storage_spares(frame_number, &storage_protected, &expired_epoch_filters);
         let epoch_frames = quil_types::consensus::epoch_length_frames();
         let mut settling: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut withheld_renewals = Vec::new();
@@ -3782,6 +3881,8 @@ impl ProverLifecycle {
             &DrainingSeats {
                 filters: &draining_filters,
                 idle_kept,
+                tiers: &slot_tiers,
+                confirmed_joins,
             },
             &storage_protected,
         );
@@ -3823,7 +3924,9 @@ impl ProverLifecycle {
                     let reason = if active_filters.len() > worker_capacity {
                         "capacity reduction (active count exceeds worker count)"
                     } else {
-                        "draining workers' seats yield to kept workers idle at the worker count"
+                        "confirmed joins take the node past its worker count: draining \
+                         workers' seats with no storage slot leave for the kept workers \
+                         joining in their place"
                     };
                     info!(
                         frame = frame_number,
@@ -4147,7 +4250,7 @@ impl ProverLifecycle {
                 .filter(|w| !w.allocated)
                 .count()
                 .saturating_sub(owed_workers)
-                .min(worker_capacity.saturating_sub(held.len()));
+                .min(worker_capacity.saturating_sub(held.len().saturating_sub(yielding.len())));
 
             // Manual bucket: confirm up to capacity, reject excess
             // (capacity-only, deterministic lexicographic order so
@@ -4446,13 +4549,18 @@ impl ProverLifecycle {
                     self.strategy,
                     &excluded,
                 );
-                // As the surplus leave picks: a draining worker's seat
-                // first, then lowest score first, unbound seats first among
-                // equals.
+                // As the surplus leave picks: by storage slot (`SlotTier`),
+                // then a draining worker's seat first, then lowest score
+                // first, unbound seats first among equals.
+                let tier = |f: &Vec<u8>| slot_tiers.get(f).copied().unwrap_or_default();
                 ranked.sort_by(|a, b| {
-                    draining_filters
-                        .contains(&b.0)
-                        .cmp(&draining_filters.contains(&a.0))
+                    tier(&a.0)
+                        .cmp(&tier(&b.0))
+                        .then_with(|| {
+                            draining_filters
+                                .contains(&b.0)
+                                .cmp(&draining_filters.contains(&a.0))
+                        })
                         .then_with(|| a.1.cmp(&b.1))
                         .then_with(|| {
                             bound_filters
@@ -4988,11 +5096,11 @@ impl ProverLifecycle {
                 .filter(|d| d.size > 0 && d.active_count <= proposer::HALT_RISK_PROVER_COUNT)
                 .map(|d| d.filter.clone())
                 .collect();
-            // As the surplus leave picks: a draining worker's seat first, then
-            // lowest score first. As it counts, too (`shed_count`): a draining
-            // seat's leave confirms while a kept worker idles at the count,
-            // or the score rule rejects the leave the surplus proposed for it
-            // and the kept worker stays idle.
+            // As the surplus leave picks: by storage slot (`SlotTier`), then a
+            // draining worker's seat first, then lowest score first. As it
+            // counts, too (`shed_count`): the leave the surplus proposed for a
+            // draining seat once a kept worker's join in its place confirmed
+            // goes through here, as that join is served by now.
             let mut capacity_ranked = proposer::rank_allocated_by_score_ascending(
                 &held_descriptors,
                 difficulty,
@@ -5001,17 +5109,18 @@ impl ProverLifecycle {
                 self.strategy,
                 &shielded,
             );
+            let tier = |f: &Vec<u8>| slot_tiers.get(f).copied().unwrap_or_default();
             capacity_ranked.sort_by(|a, b| {
-                draining_filters
-                    .contains(&b.0)
-                    .cmp(&draining_filters.contains(&a.0))
+                tier(&a.0)
+                    .cmp(&tier(&b.0))
+                    .then_with(|| {
+                        draining_filters
+                            .contains(&b.0)
+                            .cmp(&draining_filters.contains(&a.0))
+                    })
                     .then_with(|| a.1.cmp(&b.1))
             });
-            let yielding = capacity_ranked
-                .iter()
-                .filter(|(f, _)| draining_filters.contains(f) && auto_ready.contains(f))
-                .count();
-            let capacity_needed = shed_count(serving, worker_capacity, yielding, idle_kept);
+            let capacity_needed = shed_count(serving, worker_capacity);
             let capacity_ready: Vec<Vec<u8>> = capacity_ranked
                 .into_iter()
                 .map(|(f, _)| f)
@@ -12041,13 +12150,13 @@ mod proposal_loop_tests {
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
 
-    /// While a kept worker idles at the count, the draining seat that would
-    /// yield to it is spared while its storage renewal is under way, as any
-    /// seat the capacity shed would take: no kept seat leaves in its place,
-    /// the spare is reported once, and the draining seat leaves once the
-    /// renewal's grace frame passes.
+    /// While a kept worker idles at the count, a draining seat whose storage
+    /// renewal is under way keeps its slot: the kept worker joins nothing in
+    /// its place and no seat leaves. Once the renewal's grace frame passes,
+    /// the kept worker joins in its place, and still no seat leaves before
+    /// that join is confirmed.
     #[test]
-    fn a_draining_seat_renewing_its_storage_yields_to_an_idle_kept_worker_after_the_grace() {
+    fn a_draining_seat_renewing_its_storage_lends_its_slot_after_the_grace() {
         let _epoch = super::buckets_tests::epoch_length_guard();
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
         let grace_frame = quil_types::consensus::storage_snapshot_frame(2)
@@ -12067,29 +12176,32 @@ mod proposal_loop_tests {
                 renewing(draining.clone()),
             ],
         ));
-        reg.set_summaries(sized_summaries(&[kept.clone(), draining.clone()]));
+        // A third shard, smaller than both held, is open to a join: no held
+        // seat would move there.
+        reg.set_summaries(sized_summaries(&[
+            filter_bytes(0xA3),
+            kept.clone(),
+            draining.clone(),
+        ]));
         let lc = make_lifecycle(address, wm.clone(), reg.clone());
         note_storage(&lc, 790, &draining, RenewalStorage::Encoding);
         let evaluate = |frame: u64| {
             lc.set_prover_root_verified_frame(frame);
             evaluate_logged(&lc, frame, reg.as_ref(), wm.as_ref())
         };
-        let (actions, logged) = evaluate(800);
+        let (actions, _) = evaluate(800);
         println!("REACH drain-yield");
-        assert!(
-            proposed_leaves(&actions).is_empty(),
-            "SPARE-KEPT: no seat leaves while the draining one's storage renews: {actions:?}"
-        );
-        let spares = "capacity shed spares seats whose storage";
-        assert!(
-            logged.matches(spares).count() == 1 && logged.contains(&hex::encode(&draining)),
-            "SPARE-LOGGED: the spared draining seat is reported: {logged}"
+        assert_eq!(
+            (proposed_leaves(&actions), count_proposed_joins(&actions)),
+            (Vec::<Vec<u8>>::new(), 0),
+            "SPARE-KEPT: while the draining seat's storage renews it keeps its slot: {actions:?}"
         );
         let (actions, _) = evaluate(grace_frame);
         assert_eq!(
-            proposed_leaves(&actions),
-            vec![draining],
-            "SPARED-YIELD: past the grace frame the draining seat leaves: {actions:?}"
+            (proposed_leaves(&actions), proposed_join_pairs(&actions)),
+            (Vec::<Vec<u8>>::new(), vec![(filter_bytes(0xA3), 2)]),
+            "SPARED-LEND: past the grace frame the kept worker joins in the draining seat's \
+             place: {actions:?}"
         );
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
@@ -14638,56 +14750,370 @@ mod proposal_loop_tests {
         );
 
         // Shard 9 gains one active prover, to the shield's edge: the shield
-        // no longer holds the draining seat, and it yields to the idle kept
-        // worker.
+        // no longer holds the draining seat, which holds no storage slot, so
+        // the idle kept worker joins in its place before it leaves.
         reg.set_summaries(
             (1..=10u32)
                 .map(|core| shard_summary(seat(core), actives(core) + u32::from(core == 9)))
                 .collect(),
         );
+        let evaluate = |frame: u64| {
+            lifecycle.set_prover_root_verified_frame(frame);
+            lifecycle
+                .evaluate(frame, 1, reg.as_ref(), wm.as_ref())
+                .unwrap()
+        };
         let grown = after + 1;
-        lifecycle.set_prover_root_verified_frame(grown);
-        let actions = lifecycle
-            .evaluate(grown, 1, reg.as_ref(), wm.as_ref())
-            .unwrap();
+        let actions = evaluate(grown);
         println!("REACH drain-yield");
+        let joined: Vec<(Vec<u8>, u32)> = proposed_join_pairs(&actions);
+        assert_eq!(
+            (
+                joined.iter().map(|(_, core)| *core).collect::<Vec<u32>>(),
+                count_proposed_leaves(&actions)
+            ),
+            (vec![kept], 0),
+            "DRAIN-LEND: idle core {kept} joins in the draining seat's place and nothing \
+             leaves yet: {actions:?}"
+        );
+        let joined = joined[0].0.clone();
+        // Its join is confirmed in the next epoch; nothing leaves meanwhile.
+        allocs.push(alloc(joined.clone(), ProverStatus::Joining, grown));
+        reg.set_prover(prover(address.clone(), allocs.clone()));
+        wm.add(pending_worker(kept, joined.clone()));
+        let confirm = quil_types::consensus::epoch_length_frames() + 80;
+        let actions = evaluate(confirm);
+        assert_eq!(
+            (count_confirms(&actions), count_proposed_leaves(&actions)),
+            (vec![joined.clone()], 0),
+            "DRAIN-LEND: the kept worker's join is confirmed: {actions:?}"
+        );
+        // Confirmed, the join takes a slot at the next boundary: the
+        // draining seat leaves.
+        let last = allocs.len() - 1;
+        allocs[last].status = ProverStatus::Active;
+        allocs[last].join_confirm_frame_number = confirm;
+        reg.set_prover(prover(address.clone(), allocs.clone()));
+        wm.add(allocated_worker(kept, joined.clone()));
+        let proposed = confirm + 10;
+        let actions = evaluate(proposed);
         assert_eq!(
             (
                 count_proposed_joins(&actions),
                 proposed_leave_filters(&actions)
             ),
             (0, vec![seat(9)]),
-            "DRAIN-YIELD: the draining seat leaves for idle core {kept}: {actions:?}"
+            "DRAIN-YIELD: once the join is confirmed the draining seat leaves: {actions:?}"
         );
-        // The leave departs: the draining worker retires and the kept one
-        // joins.
+        // The leave is confirmed while the kept worker's seat serves.
+        let nine = allocs
+            .iter()
+            .position(|a| a.confirmation_filter == seat(9))
+            .unwrap();
+        allocs[nine].status = ProverStatus::Leaving;
+        allocs[nine].leave_frame_number = proposed;
+        reg.set_prover(prover(address.clone(), allocs.clone()));
+        let boundary = 2 * quil_types::consensus::epoch_length_frames() + 10;
+        let actions = evaluate(boundary);
+        assert!(
+            confirmed_leaves(&actions).contains(&seat(9)),
+            "DRAIN-YIELD: the draining seat's leave is confirmed: {actions:?}"
+        );
+        // The leave departs: the draining worker retires.
         allocs.retain(|a| a.confirmation_filter != seat(9));
         reg.set_prover(prover(address, allocs));
         wm.deallocate_worker(9).unwrap();
-        let departed = grown + JOIN_COOLDOWN_FRAMES;
-        lifecycle.set_prover_root_verified_frame(departed);
-        let actions = lifecycle
-            .evaluate(departed, 1, reg.as_ref(), wm.as_ref())
-            .unwrap();
+        let departed = 3 * quil_types::consensus::epoch_length_frames() + 10;
+        let actions = evaluate(departed);
         let mut retired = wm.retired();
         retired.sort_unstable();
         assert_eq!(
-            retired,
-            vec![7, 8, 9],
+            (retired, count_proposed_leaves(&actions)),
+            (vec![7, 8, 9], 0),
             "DRAIN-YIELD: core 9 retires: {actions:?}"
         );
-        let joined: Vec<u32> = actions
+    }
+
+    /// The (filter, worker) pairs of every proposed join.
+    fn proposed_join_pairs(actions: &[LifecycleAction]) -> Vec<(Vec<u8>, u32)> {
+        actions
             .iter()
             .filter_map(|a| match a {
-                LifecycleAction::ProposeJoin { worker_ids, .. } => Some(worker_ids.clone()),
+                LifecycleAction::ProposeJoin {
+                    filters,
+                    worker_ids,
+                    ..
+                } => Some(filters.iter().cloned().zip(worker_ids.iter().copied())),
                 _ => None,
             })
             .flatten()
-            .collect();
+            .collect()
+    }
+
+    /// The filters of every confirmed leave.
+    fn confirmed_leaves(actions: &[LifecycleAction]) -> Vec<Vec<u8>> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                LifecycleAction::ConfirmLeaves { filters, .. } => Some(filters.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// A free worker a pending join of ours is bound to.
+    fn pending_worker(core_id: u32, filter: Vec<u8>) -> WorkerInfo {
+        WorkerInfo {
+            filter,
+            ..idle_worker(core_id)
+        }
+    }
+
+    /// A storage seat slot for `epoch`, its epoch proof sealed or not.
+    fn seat_slot(epoch: u64, sealed: bool) -> quil_types::consensus::StorageSeatSlot {
+        quil_types::consensus::StorageSeatSlot {
+            epoch,
+            leaves: Vec::new(),
+            registered_at: 1,
+            sealed_at: sealed.then_some(2),
+            frames: 0,
+            accumulator: [0; 32],
+            chained: Vec::new(),
+            open: true,
+        }
+    }
+
+    /// A node holding 9 seats under a count of 6 sheds 3. The seats of
+    /// draining workers 7 and 8 hold credited storage slots and kept seat 1
+    /// a sealing one; no other seat holds a slot. The shed leaves three
+    /// seats with no slot, draining seat 9 first, and keeps every seat
+    /// that earns: shedding the credited seats while keeping those with no
+    /// slot cut an operator's credit to a quarter (2026-11-29).
+    #[test]
+    fn the_capacity_shed_keeps_the_seats_whose_storage_slot_earns() {
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let address = vec![0xCDu8; 32];
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        let reg = Arc::new(ConfigurableRegistry::new());
+        let seat = |core: u32| filter_bytes(0xC0 + core as u8);
+        let mut allocs: Vec<ProverAllocationInfo> = Vec::new();
+        for core in 1..=9u32 {
+            wm.add(allocated_worker(core, seat(core)));
+            allocs.push(alloc(seat(core), ProverStatus::Active, 10));
+        }
+        wm.set_configured_count(6);
+        reg.set_prover(prover(address.clone(), allocs));
+        reg.set_summaries(
+            (1..=9u32)
+                .map(|core| shard_summary(seat(core), 10))
+                .collect(),
+        );
+        let frame = 100;
+        let epoch = quil_types::consensus::epoch_for_frame(frame);
+        reg.set_storage_seat_slot(&address, &seat(7), seat_slot(epoch, true));
+        reg.set_storage_seat_slot(&address, &seat(8), seat_slot(epoch, true));
+        reg.set_storage_seat_slot(&address, &seat(1), seat_slot(epoch + 1, false));
+        let earning = [seat(1), seat(7), seat(8)];
+        for core in 1..=9u32 {
+            let slots = [epoch, epoch + 1]
+                .iter()
+                .filter(|e| {
+                    reg.get_storage_seat_slot(&address, &seat(core), **e)
+                        .unwrap()
+                        .is_some()
+                })
+                .count();
+            assert_eq!(
+                slots > 0,
+                earning.contains(&seat(core)),
+                "the input: seats 1, 7 and 8 hold slots, core {core}"
+            );
+        }
         assert_eq!(
-            (joined, count_proposed_leaves(&actions)),
-            (vec![kept], 0),
-            "DRAIN-YIELD: the idle kept worker joins: {actions:?}"
+            wm.draining_workers(),
+            [7, 8, 9].into_iter().collect(),
+            "the input: cores 7 to 9 drain"
+        );
+        let lifecycle = make_lifecycle(
+            address,
+            wm.clone() as Arc<dyn WorkerManager>,
+            reg.clone() as Arc<dyn ProverRegistry>,
+        );
+        lifecycle.set_prover_root_verified_frame(frame);
+        let actions = lifecycle
+            .evaluate(frame, 1, reg.as_ref(), wm.as_ref())
+            .unwrap();
+        println!("REACH shed-tier");
+        let left = proposed_leave_filters(&actions);
+        assert_eq!(
+            left.len(),
+            3,
+            "SHED-COUNT: the 3 surplus seats leave: {actions:?}"
+        );
+        assert!(
+            left.iter().all(|f| !earning.contains(f)),
+            "SHED-EARNING: no seat holding a storage slot leaves: {actions:?}"
+        );
+        assert!(
+            left.contains(&seat(9)),
+            "SHED-DRAINING: the draining seat with no slot leaves first: {actions:?}"
+        );
+    }
+
+    /// An operator's node at a lowered count (2026-11-29): 8 workers, a
+    /// count of 6, 6 seats held, two of them on draining workers 7 and 8
+    /// with no storage slot, and kept workers 1 and 3 idle. No seat leaves
+    /// first: the kept workers join, and only once their joins are
+    /// confirmed do the draining seats leave, so the node serves its 6
+    /// seats throughout and 8 for an epoch. Leaving first ran the node on
+    /// 4 seats until the replacements joined, hours later.
+    #[test]
+    fn a_draining_seat_leaves_only_once_a_kept_workers_join_in_its_place_is_confirmed() {
+        use quil_types::consensus::EffectiveStatus;
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let length = quil_types::consensus::epoch_length_frames();
+        let address = vec![0xCDu8; 32];
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        let reg = Arc::new(ConfigurableRegistry::new());
+        let seat = |core: u32| filter_bytes(0xD0 + core as u8);
+        let held = [2u32, 4, 5, 6, 7, 8];
+        let mut allocs: Vec<ProverAllocationInfo> = Vec::new();
+        for core in 1..=8u32 {
+            if held.contains(&core) {
+                wm.add(allocated_worker(core, seat(core)));
+                allocs.push(alloc(seat(core), ProverStatus::Active, 10));
+            } else {
+                wm.add(idle_worker(core));
+            }
+        }
+        wm.set_configured_count(6);
+        reg.set_prover(prover(address.clone(), allocs.clone()));
+        // Shards 9 to 12 are open to a join.
+        reg.set_summaries(
+            held.iter()
+                .copied()
+                .chain(9..=12)
+                .map(|core| shard_summary(seat(core), 10))
+                .collect(),
+        );
+        assert_eq!(
+            wm.draining_workers(),
+            [7, 8].into_iter().collect(),
+            "the input: cores 7 and 8 drain"
+        );
+        let lifecycle = make_lifecycle(
+            address.clone(),
+            wm.clone() as Arc<dyn WorkerManager>,
+            reg.clone() as Arc<dyn ProverRegistry>,
+        );
+        let evaluate = |frame: u64| {
+            lifecycle.set_prover_root_verified_frame(frame);
+            lifecycle
+                .evaluate(frame, 1, reg.as_ref(), wm.as_ref())
+                .unwrap()
+        };
+        // Seats in or leaving the committee at `frame`.
+        let serving = |allocs: &[ProverAllocationInfo], frame: u64| {
+            allocs
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a.effective_status(frame),
+                        EffectiveStatus::Active | EffectiveStatus::Leaving
+                    )
+                })
+                .count()
+        };
+        let start = 100;
+        assert_eq!(serving(&allocs, start), 6, "the input: 6 seats serve");
+        let actions = evaluate(start);
+        println!("REACH lend");
+        assert_eq!(
+            proposed_leave_filters(&actions),
+            Vec::<Vec<u8>>::new(),
+            "LEND-NO-LEAVE: no seat leaves while the node serves only its count: {actions:?}"
+        );
+        let joined = proposed_join_pairs(&actions);
+        let mut cores: Vec<u32> = joined.iter().map(|(_, core)| *core).collect();
+        cores.sort_unstable();
+        assert_eq!(
+            cores,
+            vec![1, 3],
+            "LEND-JOIN: both idle kept workers join in the draining seats' place: {actions:?}"
+        );
+
+        // The joins are confirmed in the next epoch; nothing leaves yet.
+        for (filter, core) in &joined {
+            allocs.push(alloc(filter.clone(), ProverStatus::Joining, start));
+            wm.add(pending_worker(*core, filter.clone()));
+        }
+        reg.set_prover(prover(address.clone(), allocs.clone()));
+        let confirm = length + 80;
+        let actions = evaluate(confirm);
+        let mut confirmed = count_confirms(&actions);
+        confirmed.sort();
+        let mut want: Vec<Vec<u8>> = joined.iter().map(|(f, _)| f.clone()).collect();
+        want.sort();
+        assert_eq!(
+            confirmed, want,
+            "LEND-CONFIRM: both joins are confirmed past the count: {actions:?}"
+        );
+        assert_eq!(
+            proposed_leave_filters(&actions),
+            Vec::<Vec<u8>>::new(),
+            "LEND-NO-LEAVE: no seat leaves before the joins are confirmed: {actions:?}"
+        );
+        assert_eq!(serving(&allocs, confirm), 6, "6 seats serve");
+
+        // Confirmed, the joins take their slots at the next boundary: the
+        // draining seats leave.
+        for a in allocs
+            .iter_mut()
+            .filter(|a| a.status == ProverStatus::Joining)
+        {
+            a.status = ProverStatus::Active;
+            a.join_confirm_frame_number = confirm;
+        }
+        for (filter, core) in &joined {
+            wm.add(allocated_worker(*core, filter.clone()));
+        }
+        reg.set_prover(prover(address.clone(), allocs.clone()));
+        let proposed = confirm + 10;
+        let actions = evaluate(proposed);
+        let mut left = proposed_leave_filters(&actions);
+        left.sort();
+        assert_eq!(
+            left,
+            vec![seat(7), seat(8)],
+            "LEND-YIELD: once the joins are confirmed the draining seats leave: {actions:?}"
+        );
+        assert_eq!(serving(&allocs, proposed), 6, "6 seats serve");
+
+        // In the next epoch the joined seats serve, and the leaves confirm.
+        for a in allocs
+            .iter_mut()
+            .filter(|a| [seat(7), seat(8)].contains(&a.confirmation_filter))
+        {
+            a.status = ProverStatus::Leaving;
+            a.leave_frame_number = proposed;
+        }
+        reg.set_prover(prover(address.clone(), allocs.clone()));
+        let boundary = 2 * length + 10;
+        assert_eq!(serving(&allocs, boundary), 8, "8 seats serve for the epoch");
+        let actions = evaluate(boundary);
+        let mut departing = confirmed_leaves(&actions);
+        departing.sort();
+        assert_eq!(
+            departing,
+            vec![seat(7), seat(8)],
+            "LEND-DEPART: the draining seats' leaves are confirmed: {actions:?}"
+        );
+        allocs.retain(|a| a.status != ProverStatus::Leaving);
+        assert_eq!(
+            serving(&allocs, 3 * length),
+            6,
+            "6 seats serve once they depart"
         );
     }
 
@@ -14763,30 +15189,61 @@ mod proposal_loop_tests {
         );
     }
 
-    /// At the confirm boundary, a draining worker's pending leave confirms
-    /// while a kept worker idles at the count, although the node serves no
-    /// more seats than its count and no better shard is open: the score rule
-    /// would reject it, the draining worker keep its seat, and the kept one
-    /// stay idle.
+    /// At the confirm boundary, a draining worker's pending leave is
+    /// rejected while a kept worker idles at the count and no better shard
+    /// is open: confirming it would leave the node below its count until
+    /// the kept worker joined. Once a kept worker's seat serves in its
+    /// place, the node serves more seats than its count and the leave
+    /// confirms.
     #[test]
-    fn a_draining_seats_leave_confirms_while_a_kept_worker_idles_at_the_count() {
+    fn a_draining_seats_leave_confirms_once_a_kept_workers_seat_serves_in_its_place() {
         let _epoch = super::buckets_tests::epoch_length_guard();
+        let (idle, replaced) = (
+            decide_a_draining_seats_leave(false),
+            decide_a_draining_seats_leave(true),
+        );
+        assert_eq!(
+            idle,
+            (Vec::<Vec<u8>>::new(), vec![filter_bytes(0xD5)]),
+            "YIELD-IDLE: below the count the leave is rejected"
+        );
+        assert_eq!(
+            replaced,
+            (vec![filter_bytes(0xD5)], Vec::<Vec<u8>>::new()),
+            "YIELD-CONFIRM: with the replacement serving the leave confirms"
+        );
+    }
+
+    /// The leaves a node with kept worker 1 on a seat, kept worker 2 idle
+    /// (or, `replaced`, serving a seat of its own) and draining worker 3
+    /// confirms and rejects in the confirm epoch of the draining seat's
+    /// pending leave.
+    fn decide_a_draining_seats_leave(replaced: bool) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let address = vec![0xCDu8; 32];
-        let (kept, draining) = (filter_bytes(0xD4), filter_bytes(0xD5));
+        let (kept, draining, joined) = (filter_bytes(0xD4), filter_bytes(0xD5), filter_bytes(0xD6));
         let wm = Arc::new(ConfigurableWorkerManager::new());
         wm.add(allocated_worker(1, kept.clone()));
-        wm.add(idle_worker(2));
+        wm.add(if replaced {
+            allocated_worker(2, joined.clone())
+        } else {
+            idle_worker(2)
+        });
         wm.add(allocated_worker(3, draining.clone()));
         wm.set_configured_count(2);
         let reg = Arc::new(ConfigurableRegistry::new());
-        reg.set_summaries(vec![
+        let mut summaries = vec![
             shard_summary(kept.clone(), 10),
             shard_summary(draining.clone(), 10),
-        ]);
+        ];
         let mut allocs = vec![
             alloc(kept.clone(), ProverStatus::Active, 10),
             alloc(draining.clone(), ProverStatus::Active, 10),
         ];
+        if replaced {
+            summaries.push(shard_summary(joined.clone(), 10));
+            allocs.push(alloc(joined, ProverStatus::Active, 10));
+        }
+        reg.set_summaries(summaries);
         reg.set_prover(prover(address.clone(), allocs.clone()));
         let lifecycle = make_lifecycle(
             address.clone(),
@@ -14819,18 +15276,15 @@ mod proposal_loop_tests {
                 .cloned()
                 .collect()
         };
-        assert_eq!(
-            (decided(true), decided(false)),
-            (vec![draining], Vec::<Vec<u8>>::new()),
-            "YIELD-CONFIRM: {actions:?}"
-        );
+        (decided(true), decided(false))
     }
 
     /// One evaluation of a node at its count of `count`: kept worker 1
     /// serves a seat, kept worker 2 is free, and worker `count + 1` drains
-    /// on a seat past the halt-risk shield; `alter` adds seats first. At
-    /// count 2 the draining seat yields to worker 2 (`shed_count`). Returns
-    /// the actions and the draining seat.
+    /// on a seat past the halt-risk shield; `alter` adds seats first, and a
+    /// shard no one holds is open to a join. At count 2 worker 2 joins in
+    /// the draining seat's place (`yielding_seats`). Returns the actions
+    /// and the draining seat.
     fn evaluate_beside_a_free_kept_worker(
         count: u32,
         alter: impl FnOnce(&mut Vec<ProverAllocationInfo>),
@@ -14851,7 +15305,9 @@ mod proposal_loop_tests {
         reg.set_summaries(
             allocs
                 .iter()
-                .map(|a| shard_summary(a.confirmation_filter.clone(), 10))
+                .map(|a| a.confirmation_filter.clone())
+                .chain([filter_bytes(0xE9)])
+                .map(|filter| shard_summary(filter, 10))
                 .collect(),
         );
         reg.set_prover(prover(address.clone(), allocs));
@@ -14868,63 +15324,65 @@ mod proposal_loop_tests {
     }
 
     /// The setup the idle-kept tests below vary: at count 2 the free kept
-    /// worker idles, and the draining seat yields to it.
-    fn assert_the_draining_seat_yields_at_the_count() {
-        let (actions, draining) = evaluate_beside_a_free_kept_worker(2, |_| {});
+    /// worker joins in the draining seat's place, and nothing leaves before
+    /// that join is confirmed.
+    fn assert_the_kept_worker_joins_in_the_draining_seats_place_at_the_count() {
+        let (actions, _) = evaluate_beside_a_free_kept_worker(2, |_| {});
         assert_eq!(
-            proposed_leaves(&actions),
-            vec![draining],
-            "IDLE-BASE: at its count the draining seat yields to the free kept worker: \
-             {actions:?}"
+            (proposed_leaves(&actions), proposed_join_pairs(&actions)),
+            (Vec::<Vec<u8>>::new(), vec![(filter_bytes(0xE9), 2)]),
+            "IDLE-BASE: at its count the free kept worker joins in the draining seat's \
+             place: {actions:?}"
         );
     }
 
-    /// Below its count, a free kept worker has an open slot: it joins, so
-    /// no draining seat yields to it and nothing leaves a healthy shard.
+    /// Below its count, a free kept worker has an open slot: it joins once,
+    /// and nothing leaves a healthy shard.
     #[test]
     fn a_draining_seat_does_not_yield_to_a_kept_worker_with_an_open_slot() {
         let _epoch = super::buckets_tests::epoch_length_guard();
-        assert_the_draining_seat_yields_at_the_count();
+        assert_the_kept_worker_joins_in_the_draining_seats_place_at_the_count();
         let (actions, _) = evaluate_beside_a_free_kept_worker(3, |_| {});
         assert_eq!(
-            proposed_leaves(&actions),
-            Vec::<Vec<u8>>::new(),
+            (proposed_leaves(&actions), count_proposed_joins(&actions)),
+            (Vec::<Vec<u8>>::new(), 1),
             "IDLE-OPEN: below its count no seat leaves: {actions:?}"
         );
     }
 
     /// A free kept worker owed a seat the node holds with no worker bound
-    /// to it is not idle: the reconcile binds it there, so no draining seat
-    /// yields to it.
+    /// to it is not idle: the reconcile binds it there, so it joins nothing
+    /// in a draining seat's place and no seat leaves.
     #[test]
     fn a_draining_seat_does_not_yield_to_a_kept_worker_owed_an_unbound_seat() {
         let _epoch = super::buckets_tests::epoch_length_guard();
-        assert_the_draining_seat_yields_at_the_count();
+        assert_the_kept_worker_joins_in_the_draining_seats_place_at_the_count();
         let (actions, _) = evaluate_beside_a_free_kept_worker(3, |allocs| {
             allocs.push(alloc(filter_bytes(0xE3), ProverStatus::Active, 10));
         });
         assert_eq!(
-            proposed_leaves(&actions),
-            Vec::<Vec<u8>>::new(),
-            "IDLE-OWED: with the free worker owed a held seat, no seat leaves: {actions:?}"
+            (proposed_leaves(&actions), count_proposed_joins(&actions)),
+            (Vec::<Vec<u8>>::new(), 0),
+            "IDLE-OWED: with the free worker owed a held seat, nothing joins or leaves: \
+             {actions:?}"
         );
     }
 
     /// A free kept worker whose store stopped writing takes no new seat, so
-    /// no draining seat yields to it: the leave would drop a seat with no
-    /// worker to replace it.
+    /// it joins nothing in a draining seat's place and no seat leaves.
     #[test]
     fn a_draining_seat_does_not_yield_to_a_kept_worker_whose_store_stopped() {
         let _epoch = super::buckets_tests::epoch_length_guard();
-        assert_the_draining_seat_yields_at_the_count();
+        assert_the_kept_worker_joins_in_the_draining_seats_place_at_the_count();
         let role = quil_forest::StoreRole::Worker(2);
         quil_forest::storage_health::hold_store(role);
         let (actions, _) = evaluate_beside_a_free_kept_worker(2, |_| {});
         quil_forest::storage_health::release_store(role);
         assert_eq!(
-            proposed_leaves(&actions),
-            Vec::<Vec<u8>>::new(),
-            "IDLE-UNFIT: with the free worker's store stopped, no seat leaves: {actions:?}"
+            (proposed_leaves(&actions), count_proposed_joins(&actions)),
+            (Vec::<Vec<u8>>::new(), 0),
+            "IDLE-UNFIT: with the free worker's store stopped, nothing joins or leaves: \
+             {actions:?}"
         );
     }
 
