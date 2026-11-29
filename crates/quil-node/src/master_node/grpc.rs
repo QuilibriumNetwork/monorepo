@@ -2446,9 +2446,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     // A standalone worker's shard consensus messages, delivered by this node
     // to the members they name (the worker's own connections cannot be
     // attributed to its committee key). Members not served directly get a
-    // topic copy sent from here, after the answer: the worker sends to the
-    // topic itself only when this node does not take the request (too many
-    // copies in flight, or an earlier build's "not delivered").
+    // topic copy sent from here: the worker sends to the topic itself only
+    // when this node does not take the request (too many copies in flight,
+    // or an earlier build's "not delivered").
     .with_shard_direct_relay({
         let p2p = p2p_handle.clone();
         let peers = super::direct_delivery::CommitteePeers::new(peer_info_cache.clone());
