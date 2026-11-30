@@ -1943,6 +1943,58 @@ mod unserved_tests {
         assert_eq!(resume, None);
     }
 
+    /// A node stopped while a pass is part way through a served shard's
+    /// frames (its budget ran out, its resume point is lost with it) and
+    /// started again on the same store goes on pruning: its passes start
+    /// over from the first shard and delete every frame past each window,
+    /// keeping the window whole.
+    #[test]
+    fn a_node_restarted_mid_pass_finishes_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (vec![2u8; 35], vec![5u8; 35]);
+        let pass = || UnservedPass {
+            max: 40,
+            ..served_pass(false)
+        };
+        let set: HashSet<Vec<u8>> = [one.clone(), two.clone()].into();
+        let listed = move || Some(set.clone());
+        {
+            let (_db, s) = open(dir.path());
+            serve(&s, &one, 400, 3 * DAY);
+            serve(&s, &two, 400, 3 * DAY);
+            let mut resume = None;
+            let stopped = prune_unserved(&s, &listed, &all_committed, &pass(), &mut resume, "test");
+            assert!(resume.is_some(), "the pass stopped part way: {stopped:?}");
+            let left = frames(&s, &one, 400);
+            assert!(
+                stopped.served_frames > 0 && left > SERVED_KEEP_FRAMES + 1,
+                "it deleted some of the first shard's old frames and left others: \
+                 {} deleted, {left} left",
+                stopped.served_frames
+            );
+            assert_eq!(frames(&s, &two, 400), 400, "the second shard not reached");
+        }
+
+        let (_db, s) = open(dir.path());
+        let mut resume = None;
+        let mut passes = 0;
+        loop {
+            prune_unserved(&s, &listed, &all_committed, &pass(), &mut resume, "test");
+            passes += 1;
+            if resume.is_none() {
+                break;
+            }
+            assert!(passes < 100, "the passes make progress");
+        }
+        for filter in [&one, &two] {
+            assert_eq!(
+                frames(&s, filter, 400),
+                SERVED_KEEP_FRAMES + 1,
+                "every frame past the window went after the restart; the window stayed"
+            );
+        }
+    }
+
     /// A served shard held back by GLOBAL is logged once when it starts,
     /// with its latest and aged frames, and once when it ends, saying why:
     /// GLOBAL committed it, the shard left, or its committed frame could

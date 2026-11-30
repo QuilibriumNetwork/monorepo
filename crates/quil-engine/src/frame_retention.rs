@@ -9,8 +9,11 @@
 //! begins, so the start's reads find them, and once they are done lowers
 //! the pin to the session floor ([`crate::app_handoff::session_floor`], or
 //! the journal genesis without a session) and its materialized cursor,
-//! which only rises; a refused start keeps all. The pin goes when the
-//! engine drops or a later start replaces it. On a worker store a shard
+//! which only rises; a refused start keeps all. Once GLOBAL has executed
+//! the running session past its base, the engine raises the pin to what
+//! the session still reads ([`crate::app_handoff::executed_session_floor`]),
+//! so a long session holds no more than a short one. The pin goes when the
+//! engine drops or a later start or raise replaces it. On a worker store a shard
 //! without a pin keeps all its frames; on the master's a served shard
 //! keeps its window and an idle unserved one only its latest frame.
 //!
@@ -56,6 +59,14 @@ pub struct Pin {
     core_id: u32,
     filter: Vec<u8>,
     id: u64,
+    floor: u64,
+}
+
+impl Pin {
+    /// The floor this pin was taken at.
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
 }
 
 impl Drop for Pin {
@@ -99,6 +110,7 @@ pub fn pin(
         core_id,
         filter: filter.to_vec(),
         id,
+        floor,
     }
 }
 

@@ -1873,6 +1873,45 @@ pub fn session_floor(global: &Arc<HypergraphCrdt>, session: &Session) -> Result<
         .fold(session.base_frame, u64::min))
 }
 
+/// The lowest of its own shard frames a member running `session` still
+/// reads once GLOBAL has executed the session past its base: GLOBAL's
+/// executed tip of it, when the member holds GLOBAL's frame there and its
+/// materialized cursor `cursor` is at or past it. `None` otherwise, and for
+/// generation zero, whose restart reads its legacy journal's genesis frame:
+/// the [`session_floor`] its start pinned still holds.
+///
+/// Past its start a session reads its frames from its head down only to
+/// publish a seal ([`drained_seal`]: GLOBAL's executed tip to the
+/// checkpoint). A restart of it reads, through [`fence_rewind_held`] and
+/// [`successor_state_matches_held`], the frame at that tip and returns
+/// there ([`holds_executed_tip`]); a frame it reads below it, the one after
+/// the checkpoint, is optional (a member holding none there is not
+/// checked). Its genesis comes from GLOBAL, not this store. GLOBAL never
+/// discards the frames it executed, so a successor's checkpoint lies at or
+/// past the tip.
+pub fn executed_session_floor(
+    global: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    session: &Session,
+    cursor: u64,
+) -> Result<Option<u64>> {
+    if session.generation == 0 {
+        return Ok(None);
+    }
+    let view = CommittedView::capture(global)?;
+    let Some(tip) = handoff::session_tip(&view, &session.id()?)? else {
+        return Ok(None);
+    };
+    let held = clock
+        .get_shard_clock_frame(&session.filter, tip.frame, false)
+        .ok()
+        .and_then(|frame| frame.header)
+        .map(|header| quil_crypto::poseidon::hash_bytes_to_32(&header.output))
+        .transpose()?;
+    let past_base = tip.frame > session.base_frame && cursor >= tip.frame;
+    Ok((past_base && held == Some(tip.digest)).then_some(tip.frame))
+}
+
 /// Which ended session journals of a shard may go while `running` runs,
 /// judged by session identity (a journal dir is named for its session's id).
 ///

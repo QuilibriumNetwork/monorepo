@@ -3593,6 +3593,10 @@ pub struct AppConsensusEngine {
     /// every frame from a host start until its reads are done, or after a
     /// refused start.
     retention_pin: Option<crate::frame_retention::Pin>,
+    /// Whether `retention_pin` is the floor a host start of `cw_session`
+    /// ended with, which [`Self::raise_frame_hold`] may raise; not while a
+    /// start runs or after a refused one.
+    session_pinned: bool,
     /// Failed reads of `cw_session`'s state from committed GLOBAL state by
     /// [`Self::observe_consensus_phase`], other than this node's GLOBAL
     /// state sync withholding it: logged at the first, at most every ten
@@ -3886,6 +3890,7 @@ impl AppConsensusEngine {
             cw_committee_fp: None,
             cw_session: None,
             retention_pin: None,
+            session_pinned: false,
             session_state_reads: Default::default(),
             cw_members: Vec::new(),
             session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -11037,6 +11042,7 @@ impl AppConsensusEngine {
         // them. The end of the start lowers the hold to its host's floor; a
         // refused start keeps every frame.
         self.retention_pin = Some(self.hold_own_frames(0));
+        self.session_pinned = false;
         let result = self.start_consensus_cw_observed(signer).await;
         match &result {
             Ok(_) => self.observe_consensus_phase(),
@@ -12054,6 +12060,7 @@ impl AppConsensusEngine {
         };
         let floor = host_frame_floor(session_floor, genesis_frame_number);
         self.retention_pin = Some(self.hold_own_frames(floor));
+        self.session_pinned = true;
         self.cw_session = session;
         Ok(handle)
     }
@@ -12070,6 +12077,44 @@ impl AppConsensusEngine {
             &self.shard_mat_frame,
             self.global_hypergraph.as_ref(),
         )
+    }
+
+    /// Raise this engine's pin to what its running session still reads
+    /// once GLOBAL has executed it past its base
+    /// ([`crate::app_handoff::executed_session_floor`]). A start pins its
+    /// session floor, which would otherwise hold every frame of a session
+    /// for as long as it runs. A pin only rises here; the next start pins
+    /// all its frames again before it reads them.
+    fn raise_frame_hold(&mut self) {
+        if !self.session_pinned {
+            return;
+        }
+        let (Some(session), Some(global), Some(pin)) = (
+            self.cw_session.as_ref(),
+            self.global_hypergraph.as_ref(),
+            self.retention_pin.as_ref(),
+        ) else {
+            return;
+        };
+        let cursor = self
+            .shard_mat_frame
+            .load(std::sync::atomic::Ordering::Acquire);
+        let floor = match crate::app_handoff::executed_session_floor(
+            global,
+            self.clock_store.as_ref(),
+            session,
+            cursor,
+        ) {
+            Ok(Some(floor)) if floor > pin.floor() => floor,
+            Ok(_) => return,
+            Err(error) => {
+                debug!(core_id = self.core_id, filter = %hex::encode(&self.filter), %error,
+                    "own shard frames stay held from the session floor: GLOBAL's executed tip \
+                     cannot be read; the next cleanup reads it again");
+                return;
+            }
+        };
+        self.retention_pin = Some(self.hold_own_frames(floor));
     }
 
     /// Whether a consensus block from `from` may enter the block store: only
@@ -13925,6 +13970,7 @@ impl AppConsensusEngine {
             self.try_materialize_follower_frames().await;
         }
         self.cleanup_frame_store();
+        self.raise_frame_hold();
         prune_routing_clock(
             &mut self.routing_seen.lock().unwrap_or_else(|e| e.into_inner()),
             now,
@@ -29883,6 +29929,194 @@ mod tests {
             .find(|pinned| pinned.filter == engine.filter)
             .map(|pinned| pinned.floor);
         assert_eq!(held, Some(0), "held before the head read");
+    }
+
+    /// An engine running a generation-1 session based at frame 10 whose
+    /// start pinned its floor at 5 (an origin's base), with its own frames
+    /// 1..=40 stored and materialized through `cursor`, and GLOBAL's state
+    /// of the session.
+    fn session_pinned_engine(
+        cursor: u64,
+    ) -> (
+        AppConsensusEngine,
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        quil_cw_consensus::handoff::Session,
+    ) {
+        use quil_types::crypto::Signer as _;
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut engine, _handle, _events) = test_engine(registry);
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let global = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        global.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        let session = quil_cw_consensus::handoff::Session {
+            chain_id: [7; 32],
+            filter: engine.filter.clone(),
+            generation: 1,
+            genesis: [3; 32],
+            base_frame: 10,
+            authorization: [0; 32],
+            members: vec![quil_crypto::FalconSigner::generate().public_key().to_vec()],
+        };
+        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+        quil_execution::global_intrinsic::handoff::initialize(&state, 1, &session).unwrap();
+        state.commit().unwrap();
+        state.abort();
+        global
+            .commit_with_global_cursor(1, &quil_store::encoding::global_materialized_cursor_key())
+            .unwrap();
+        for number in 1..=40u64 {
+            let header = quil_types::proto::global::FrameHeader {
+                address: engine.filter.clone(),
+                frame_number: number,
+                rank: number,
+                output: vec![number as u8; 516],
+                ..Default::default()
+            };
+            let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap();
+            let frame = quil_types::proto::global::AppShardFrame {
+                header: Some(header),
+                ..Default::default()
+            };
+            // The store's commit reads the staged frame from the store, so
+            // each is its own transaction.
+            let clock = engine.clock_store.clone();
+            let txn = clock.new_transaction(false).unwrap();
+            clock
+                .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+                .unwrap();
+            txn.commit().unwrap();
+            let txn = clock.new_transaction(false).unwrap();
+            clock
+                .commit_shard_clock_frame(&engine.filter, number, &selector, txn.as_ref(), false)
+                .unwrap();
+            txn.commit().unwrap();
+            assert!(clock
+                .get_shard_clock_frame(&engine.filter, number, false)
+                .is_ok());
+        }
+        engine
+            .shard_mat_frame
+            .store(cursor, std::sync::atomic::Ordering::Release);
+        engine.global_hypergraph = Some(global.clone());
+        engine.cw_session = Some(session.clone());
+        engine.retention_pin = Some(engine.hold_own_frames(5));
+        engine.session_pinned = true;
+        (engine, global, session)
+    }
+
+    /// GLOBAL executes `session` through frame `frame`, whose digest it
+    /// records as `digest`, in GLOBAL frame `global_frame`.
+    fn execute_session_to(
+        global: &Arc<quil_hypergraph::HypergraphCrdt>,
+        session: &quil_cw_consensus::handoff::Session,
+        frame: u64,
+        digest: [u8; 32],
+        global_frame: u64,
+    ) {
+        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+        let tip = quil_cw_consensus::handoff::Checkpoint {
+            frame,
+            view: frame,
+            digest,
+            state_roots: [[0; 32]; 4],
+            history_root: [0; 32],
+        };
+        quil_execution::global_intrinsic::handoff::record_session_tip(
+            &state,
+            global_frame,
+            &session.id().unwrap(),
+            &tip,
+        )
+        .unwrap();
+        state.commit().unwrap();
+        state.abort();
+        global
+            .commit_with_global_cursor(
+                global_frame,
+                &quil_store::encoding::global_materialized_cursor_key(),
+            )
+            .unwrap();
+    }
+
+    /// The floor every frame pruner holds `engine`'s shard from.
+    fn held_from(engine: &AppConsensusEngine) -> Option<u64> {
+        crate::frame_retention::held_floor(&engine.filter)
+    }
+
+    /// The digest GLOBAL records for own frame `number` of
+    /// [`session_pinned_engine`].
+    fn own_frame_digest(number: u64) -> [u8; 32] {
+        quil_crypto::poseidon::hash_bytes_to_32(&[number as u8; 516]).unwrap()
+    }
+
+    /// A session that runs on past its start, which GLOBAL has executed
+    /// through frame 30 as this member holds it, holds its frames from 30,
+    /// not from the floor its start pinned (5) for as long as it runs, and
+    /// follows the tip as it moves.
+    #[test]
+    fn a_running_session_holds_its_frames_from_globals_executed_tip() {
+        let (mut engine, global, session) = session_pinned_engine(40);
+        assert_eq!(held_from(&engine), Some(5), "the start's floor");
+
+        execute_session_to(&global, &session, 30, own_frame_digest(30), 2);
+        engine.raise_frame_hold();
+        assert_eq!(
+            held_from(&engine),
+            Some(30),
+            "frames below GLOBAL's executed tip are no longer held"
+        );
+        execute_session_to(&global, &session, 36, own_frame_digest(36), 3);
+        engine.raise_frame_hold();
+        assert_eq!(held_from(&engine), Some(36), "the hold follows the tip");
+    }
+
+    /// Each frame a restart of the running session would still read stays
+    /// held from the start's floor: before GLOBAL executes it past its
+    /// base, while this member's frame at GLOBAL's tip is not the one GLOBAL
+    /// executed, and while its cursor is behind that tip; a pin is never
+    /// lowered; a refused start's hold on every frame stays.
+    #[test]
+    fn a_running_session_keeps_each_frame_a_restart_still_reads() {
+        let (mut engine, global, session) = session_pinned_engine(40);
+        engine.raise_frame_hold();
+        assert_eq!(held_from(&engine), Some(5), "GLOBAL executed nothing");
+        execute_session_to(&global, &session, 10, own_frame_digest(10), 2);
+        engine.raise_frame_hold();
+        assert_eq!(held_from(&engine), Some(5), "executed only to its base");
+        execute_session_to(&global, &session, 30, [0xee; 32], 3);
+        engine.raise_frame_hold();
+        assert_eq!(
+            held_from(&engine),
+            Some(5),
+            "this member's frame at the tip is not GLOBAL's: a restart reads below it"
+        );
+        drop(engine);
+
+        let (mut behind, global, session) = session_pinned_engine(20);
+        execute_session_to(&global, &session, 30, own_frame_digest(30), 2);
+        behind.raise_frame_hold();
+        assert_eq!(held_from(&behind), Some(5), "a cursor behind the tip");
+        drop(behind);
+
+        let (mut higher, global, session) = session_pinned_engine(40);
+        higher.retention_pin = Some(higher.hold_own_frames(35));
+        execute_session_to(&global, &session, 30, own_frame_digest(30), 2);
+        higher.raise_frame_hold();
+        assert_eq!(held_from(&higher), Some(35), "never lowered");
+        higher.retention_pin = Some(higher.hold_own_frames(0));
+        higher.session_pinned = false;
+        higher.raise_frame_hold();
+        assert_eq!(
+            held_from(&higher),
+            Some(0),
+            "a refused start holds every frame"
+        );
     }
 
     #[test]
