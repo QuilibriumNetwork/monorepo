@@ -43,6 +43,16 @@ pub(crate) trait DirectSend: Send + Sync {
         needs_taken: bool,
     ) -> quil_p2p::DirectOutcome;
 
+    /// What a send to `peer` on `topic` would get now without being sent, if
+    /// anything: the network task's one record of peers it skips
+    /// (`quil_p2p::direct::DirectAnswers`).
+    fn direct_skip(
+        &self,
+        peer: &quil_p2p::PeerId,
+        topic: &[u8],
+        needs_taken: bool,
+    ) -> Option<quil_p2p::DirectOutcome>;
+
     /// Where its sends are counted.
     fn committee_sends(&self) -> &CommitteeSends {
         &COMMITTEE_SENDS
@@ -63,6 +73,15 @@ impl DirectSend for quil_p2p::node::P2PHandle {
         } else {
             quil_p2p::node::P2PHandle::send_direct(self, peer, topic, data).await
         }
+    }
+
+    fn direct_skip(
+        &self,
+        peer: &quil_p2p::PeerId,
+        topic: &[u8],
+        needs_taken: bool,
+    ) -> Option<quil_p2p::DirectOutcome> {
+        quil_p2p::node::P2PHandle::direct_skip(self, peer, topic, needs_taken)
     }
 }
 
@@ -414,15 +433,7 @@ pub(crate) fn log_committee_sends(
 pub(crate) struct CommitteePeers {
     peer_info: Arc<parking_lot::RwLock<HashMap<Vec<u8>, quil_p2p::CanonicalPeerInfo>>>,
     known: Arc<parking_lot::Mutex<HashMap<Vec<u8>, quil_p2p::PeerId>>>,
-    /// Members whose last consensus send on a topic showed they need its
-    /// topic copy (an earlier build, or refusing direct messages there):
-    /// how, and since when.
-    topic_only: Arc<parking_lot::Mutex<TopicOnly>>,
 }
-
-/// (member key, topic) → how the member showed it needs the topic copy,
-/// and when.
-type TopicOnly = HashMap<(Vec<u8>, Vec<u8>), (Served, tokio::time::Instant)>;
 
 impl CommitteePeers {
     pub(crate) fn new(
@@ -431,7 +442,6 @@ impl CommitteePeers {
         Self {
             peer_info,
             known: Default::default(),
-            topic_only: Default::default(),
         }
     }
 
@@ -456,46 +466,6 @@ impl CommitteePeers {
     pub(crate) fn forget(&self, key: &[u8]) {
         self.known.lock().remove(key);
     }
-
-    /// How a send to `key` on `topic` showed, within
-    /// [`quil_p2p::direct::UNSUPPORTED_RETRY_AFTER`], that the member needs
-    /// the topic copy: [`Served::Earlier`] or [`Served::Refused`].
-    fn needs_topic(&self, key: &[u8], topic: &[u8]) -> Option<Served> {
-        let mut topic_only = self.topic_only.lock();
-        let entry = (key.to_vec(), topic.to_vec());
-        let (served, since) = *topic_only.get(&entry)?;
-        if since.elapsed() < quil_p2p::direct::UNSUPPORTED_RETRY_AFTER {
-            return Some(served);
-        }
-        topic_only.remove(&entry);
-        None
-    }
-
-    /// Remember what a send to `key` on `topic` showed: a member on an
-    /// earlier build or refusing needs the topic copy for a while; one whose
-    /// application took the copy no longer does.
-    fn note_answer(
-        &self,
-        key: &[u8],
-        topic: &[u8],
-        sent: Option<quil_p2p::DirectOutcome>,
-        served: Served,
-    ) {
-        let entry = (key.to_vec(), topic.to_vec());
-        let mut topic_only = self.topic_only.lock();
-        match (sent, served) {
-            (_, Served::Earlier | Served::Refused) => {
-                if topic_only.len() >= 4096 {
-                    topic_only.clear();
-                }
-                topic_only.insert(entry, (served, tokio::time::Instant::now()));
-            }
-            (Some(quil_p2p::DirectOutcome::Delivered), _) => {
-                topic_only.remove(&entry);
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Deliver a shard CW message to its recipients, each over its existing
@@ -507,9 +477,10 @@ impl CommitteePeers {
 /// (unless it is for one member), and this node publishes it to every
 /// connected subscriber of the topic (flood publish), so a direct copy adds
 /// only bytes beside it. When the topic copy is certain before any send (a
-/// recipient has no known peer, or answered a send on this topic within
-/// [`quil_p2p::direct::UNSUPPORTED_RETRY_AFTER`] as an earlier build or by
-/// refusing), it is published at once and no member is sent a direct copy.
+/// recipient has no known peer, or one the network task would not send to:
+/// an earlier build, or one refusing consensus sends on this topic in a row,
+/// [`DirectSend::direct_skip`]), it is published at once and no member is
+/// sent a direct copy.
 /// Otherwise every member is sent its copy at once, and the topic copy
 /// leaves when the first member is not served, not after the slowest send
 /// ([`committee_send_timeout`]).
@@ -557,14 +528,18 @@ where
     // not for consensus.
     let queued_serves = channel == CW_APP_RESOLVER_CHANNEL;
     let consensus = !queued_serves;
+    let needs_taken = consensus;
     // Each recipient's peer, or why only the topic copy can serve it.
     let routes: Vec<Result<quil_p2p::PeerId, Served>> = recipients
         .iter()
         .map(|key| {
             let peer = peers.peer(key).ok_or(Served::Unmapped)?;
-            match peers.needs_topic(key, topic) {
-                Some(served) if consensus => Err(served),
-                _ => Ok(peer),
+            match consensus
+                .then(|| sender.direct_skip(&peer, topic, needs_taken))
+                .flatten()
+            {
+                Some(skipped) => Err(Served::from_answer(Some(skipped), queued_serves)),
+                None => Ok(peer),
             }
         })
         .collect();
@@ -578,7 +553,6 @@ where
         return recipients.to_vec();
     }
     let timeout = committee_send_timeout(recipients.len(), bytes.len());
-    let needs_taken = consensus;
     let mut sends: futures::stream::FuturesUnordered<_> = routes
         .iter()
         .zip(recipients)
@@ -607,7 +581,6 @@ where
             let key = &recipients[index];
             let outcome = Served::from_answer(sent, queued_serves);
             counted.note_bytes(channel, sent, outcome, len);
-            peers.note_answer(key, topic, sent, outcome);
             if !matches!(outcome, Served::Yes | Served::Earlier) {
                 peers.forget(key);
             }
@@ -769,12 +742,16 @@ mod tests {
     type Published = (Vec<u8>, Vec<u8>);
 
     /// Answers each peer after its delay with its outcome; records each send
-    /// and topic copy, and counts its own committee sends. Peers it would
-    /// skip are skipped as the network task does ([`quil_p2p::direct::DirectAnswers`]).
+    /// and topic copy, and counts its own committee sends. It keeps and asks
+    /// the network task's record of peers to skip
+    /// ([`quil_p2p::direct::DirectAnswers`]) as that task does, on a clock
+    /// that follows tokio's paused time.
     #[derive(Default, Clone)]
     struct Peers {
         answers: HashMap<quil_p2p::PeerId, (Duration, DirectOutcome)>,
         skipping: Arc<parking_lot::Mutex<quil_p2p::direct::DirectAnswers>>,
+        /// The wall clock and tokio's at the first reading.
+        clock: Arc<parking_lot::Mutex<Option<(std::time::Instant, tokio::time::Instant)>>>,
         sent: Arc<parking_lot::Mutex<Vec<Sent>>>,
         published: Arc<parking_lot::Mutex<Vec<Published>>>,
         /// When each topic copy was published.
@@ -795,6 +772,14 @@ mod tests {
             }
             peers
         }
+
+        /// The network task's clock, advanced with tokio's.
+        fn now(&self) -> std::time::Instant {
+            let mut clock = self.clock.lock();
+            let (wall, paused) = *clock
+                .get_or_insert_with(|| (std::time::Instant::now(), tokio::time::Instant::now()));
+            wall + paused.elapsed()
+        }
     }
 
     #[async_trait::async_trait]
@@ -806,15 +791,27 @@ mod tests {
             data: Vec<u8>,
             needs_taken: bool,
         ) -> DirectOutcome {
-            let now = std::time::Instant::now();
-            if let Some(skipped) = self.skipping.lock().skip(&peer, &topic, needs_taken, now) {
+            if let Some(skipped) = self.direct_skip(&peer, &topic, needs_taken) {
                 return skipped;
             }
             self.sent.lock().push((peer, data));
             let (delay, outcome) = self.answers[&peer];
             tokio::time::sleep(delay).await;
-            self.skipping.lock().note(peer, &topic, outcome, now);
+            let now = self.now();
+            self.skipping
+                .lock()
+                .note(peer, &topic, outcome, needs_taken, now);
             outcome
+        }
+
+        fn direct_skip(
+            &self,
+            peer: &quil_p2p::PeerId,
+            topic: &[u8],
+            needs_taken: bool,
+        ) -> Option<DirectOutcome> {
+            let now = self.now();
+            self.skipping.lock().skip(peer, topic, needs_taken, now)
         }
 
         fn committee_sends(&self) -> &CommitteeSends {
@@ -1218,12 +1215,11 @@ mod tests {
     }
 
     /// A vote whose topic copy is certain before any send (a member without
-    /// a known peer, or one that answered as an earlier build or by
-    /// refusing) goes to the topic at once, as one copy every member reads,
-    /// and to no member directly: this node publishes that copy to every
-    /// connected subscriber, so a direct copy would only add bytes. An
-    /// answer is trusted for the retry window, then each member is sent its
-    /// copy again.
+    /// a known peer, or one that answered as an earlier build) goes to the
+    /// topic at once, as one copy every member reads, and to no member
+    /// directly: this node publishes that copy to every connected
+    /// subscriber, so a direct copy would only add bytes. The answer is
+    /// trusted for the whole retry window, and only for it.
     #[tokio::test(start_paused = true)]
     async fn a_certain_topic_copy_sends_no_direct_copy() {
         let filter = [1u8; 32];
@@ -1250,38 +1246,178 @@ mod tests {
         let waited = sender.published_at.lock()[0] - started;
         assert_eq!(waited, Duration::ZERO, "certain_copy_waited {waited:?}");
 
-        for answer in [DirectOutcome::Queued, DirectOutcome::Refused] {
-            let mut sender = Peers::answering(&committee, Duration::ZERO, DirectOutcome::Delivered);
+        let mut sender = Peers::answering(&committee, Duration::ZERO, DirectOutcome::Delivered);
+        sender
+            .answers
+            .insert(committee[0].0, (Duration::ZERO, DirectOutcome::Queued));
+        let peers = mapped(&committee);
+        let recipients = keys(&committee);
+        send_committee(&sender, &peers, 0, &filter, 0, b"vote", &recipients).await;
+        assert_eq!(
+            sender.sent.lock().len(),
+            4,
+            "the first vote goes to each member"
+        );
+        let window = quil_p2p::direct::UNSUPPORTED_RETRY_AFTER;
+        for (at, message) in [
+            (Duration::ZERO, b"cert".as_slice()),
+            (window - Duration::from_millis(1), b"cert 2".as_slice()),
+        ] {
+            let sent = sender.sent.lock().len();
+            tokio::time::advance(at.saturating_sub(started.elapsed())).await;
+            send_committee(&sender, &peers, 0, &filter, 1, message, &recipients).await;
+            println!("REACH committee send");
+            let direct = sender.sent.lock().len() - sent;
+            assert_eq!(
+                direct, 0,
+                "certain_copy_sent_direct: {direct} direct copies {at:?} after a member answered as an earlier build"
+            );
+        }
+        assert_eq!(
+            sender.published.lock().len(),
+            3,
+            "each message has its topic copy"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let sent = sender.sent.lock().len();
+        send_committee(&sender, &peers, 0, &filter, 1, b"cert 3", &recipients).await;
+        assert_eq!(
+            sender.sent.lock().len() - sent,
+            4,
+            "retry_window_overran: each member is sent its copy again once the window has passed"
+        );
+    }
+
+    /// A committee whose member refused one vote, as a member whose
+    /// application stalls once does, still gets the next vote directly:
+    /// only that member's send fell back to the topic. A take in between
+    /// forgets the refusal.
+    #[tokio::test(start_paused = true)]
+    async fn one_refusal_does_not_send_the_committee_to_the_topic() {
+        let filter = [1u8; 32];
+        let committee = members(1, 4);
+        let mut sender = Peers::answering(&committee, Duration::ZERO, DirectOutcome::Delivered);
+        let peers = mapped(&committee);
+        let recipients = keys(&committee);
+        for (round, answer) in [
+            DirectOutcome::Refused,
+            DirectOutcome::Delivered,
+            DirectOutcome::Refused,
+            DirectOutcome::Delivered,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             sender
                 .answers
                 .insert(committee[0].0, (Duration::ZERO, answer));
-            let peers = mapped(&committee);
-            let recipients = keys(&committee);
-            send_committee(&sender, &peers, 0, &filter, 0, b"vote", &recipients).await;
-            assert_eq!(
-                sender.sent.lock().len(),
-                4,
-                "{answer:?}: the first vote goes to each member"
-            );
-            send_committee(&sender, &peers, 0, &filter, 1, b"cert", &recipients).await;
+            let sent = sender.sent.lock().len();
+            send_committee(&sender, &peers, 0, &filter, 0, &[round as u8], &recipients).await;
             println!("REACH committee send");
-            let direct = sender.sent.lock().len() - 4;
+            let direct = sender.sent.lock().len() - sent;
             assert_eq!(
-                direct, 0,
-                "certain_copy_sent_direct: {direct} direct copies after a member answered {answer:?}"
-            );
-            assert_eq!(
-                sender.published.lock().len(),
-                2,
-                "{answer:?}: each message has its topic copy"
-            );
-            tokio::time::advance(quil_p2p::direct::UNSUPPORTED_RETRY_AFTER).await;
-            send_committee(&sender, &peers, 0, &filter, 1, b"cert 2", &recipients).await;
-            assert!(
-                sender.sent.lock().len() > 4,
-                "{answer:?}: sent directly again after the retry window"
+                direct, 4,
+                "one_refusal_skipped: vote {round} went to {direct} of 4 members directly"
             );
         }
+    }
+
+    /// A member that refuses consensus sends on a topic in a row is not
+    /// stalled once but not taking them: the committee's votes go to the
+    /// topic at once, for the short refusal window only, then each member
+    /// is sent its copy again.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_in_a_row_send_the_committee_to_the_topic_for_a_short_window() {
+        let filter = [1u8; 32];
+        let committee = members(1, 4);
+        let mut sender = Peers::answering(&committee, Duration::ZERO, DirectOutcome::Delivered);
+        sender
+            .answers
+            .insert(committee[0].0, (Duration::ZERO, DirectOutcome::Refused));
+        let peers = mapped(&committee);
+        let recipients = keys(&committee);
+        let window = quil_p2p::direct::REFUSED_RETRY_AFTER;
+        send_committee(&sender, &peers, 0, &filter, 0, b"vote 1", &recipients).await;
+        tokio::time::advance(window - Duration::from_millis(1)).await;
+        send_committee(&sender, &peers, 0, &filter, 0, b"vote 2", &recipients).await;
+        assert_eq!(
+            sender.sent.lock().len(),
+            8,
+            "both refused votes went to each member"
+        );
+        let started = tokio::time::Instant::now();
+        for (at, message) in [
+            (Duration::ZERO, b"vote 3".as_slice()),
+            (window - Duration::from_millis(1), b"vote 4".as_slice()),
+        ] {
+            tokio::time::advance(at.saturating_sub(started.elapsed())).await;
+            send_committee(&sender, &peers, 0, &filter, 0, message, &recipients).await;
+            println!("REACH committee send");
+            let direct = sender.sent.lock().len() - 8;
+            assert_eq!(
+                direct, 0,
+                "refused_window_short: {direct} direct copies {at:?} after the second refusal in a row"
+            );
+        }
+        let published = sender.published.lock().clone();
+        assert_eq!(
+            quil_engine::bitmasks::shard_cw_addressee(&published[published.len() - 1].1),
+            None,
+            "every member reads the skipped vote's topic copy"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        send_committee(&sender, &peers, 0, &filter, 0, b"vote 5", &recipients).await;
+        let direct = sender.sent.lock().len() - 8;
+        assert_eq!(
+            direct, 4,
+            "refused_window_overran: {direct} of 4 members sent their copy once the window passed"
+        );
+    }
+
+    /// A member refusing resolver messages, which this node sends without
+    /// needing a take, may still take consensus sends on the same topic:
+    /// its refusals there never send the committee's votes to the topic.
+    #[tokio::test(start_paused = true)]
+    async fn a_resolver_refusal_does_not_skip_consensus_sends() {
+        let filter = [1u8; 32];
+        let committee = members(1, 4);
+        let mut sender = Peers::answering(&committee, Duration::ZERO, DirectOutcome::Delivered);
+        sender
+            .answers
+            .insert(committee[0].0, (Duration::ZERO, DirectOutcome::Refused));
+        let peers = mapped(&committee);
+        let recipients = keys(&committee);
+        for request in [
+            b"request 1".as_slice(),
+            b"request 2".as_slice(),
+            b"request 3".as_slice(),
+        ] {
+            send_committee(
+                &sender,
+                &peers,
+                0,
+                &filter,
+                CW_APP_RESOLVER_CHANNEL,
+                request,
+                &recipients,
+            )
+            .await;
+        }
+        assert_eq!(
+            sender.sent.lock().len(),
+            12,
+            "each request went to each member"
+        );
+        sender
+            .answers
+            .insert(committee[0].0, (Duration::ZERO, DirectOutcome::Delivered));
+        send_committee(&sender, &peers, 0, &filter, 0, b"vote", &recipients).await;
+        println!("REACH committee send");
+        let direct = sender.sent.lock().len() - 12;
+        assert_eq!(
+            direct, 4,
+            "resolver_refusal_skipped: the vote went to {direct} of 4 members directly"
+        );
     }
 
     /// A vote whose topic copy is not certain still goes to each member
@@ -1431,7 +1567,8 @@ mod tests {
     /// The send line counts each member by why it was not served, the
     /// direct bytes by outcome (a send to a peer not connected sends none),
     /// and each topic copy by its wait; a message whose topic copy was
-    /// certain counts the members it sent nothing as skipped.
+    /// certain counts the members it sent nothing as skipped, a member that
+    /// refused once among them.
     #[tokio::test(start_paused = true)]
     async fn the_send_line_splits_unserved_members_by_cause_and_bytes_by_outcome() {
         let filter = [1u8; 32];
@@ -1488,9 +1625,8 @@ mod tests {
             ChannelSendCounts {
                 messages: 1,
                 members: 6,
-                skipped: 4,
+                skipped: 5,
                 earlier: 1,
-                refused: 1,
                 copies: 1,
                 delays: [1, 0, 0, 0, 0, 0, 0],
                 ..Default::default()

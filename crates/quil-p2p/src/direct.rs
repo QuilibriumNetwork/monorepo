@@ -46,6 +46,15 @@ pub const DIRECT_TAKE_WAIT: std::time::Duration = std::time::Duration::from_mill
 /// How long a peer that lacks the protocol, or answers only "queued" to a
 /// send that needs a take ([`DirectAnswers`]), is not asked again.
 pub const UNSUPPORTED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a peer that refused [`REFUSALS_TO_SKIP`] sends in a row that
+/// needed a take on a bitmask is not asked again there, and how close
+/// together those refusals must come. Short: a refusal can be transient
+/// (the receiver's application did not take the message within
+/// [`DIRECT_TAKE_WAIT`], or its queue was low), unlike a missing protocol.
+pub const REFUSED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+/// Refusals in a row, each within [`REFUSED_RETRY_AFTER`] of the last, after
+/// which a peer is skipped: one refusal can be a single stalled take.
+pub const REFUSALS_TO_SKIP: u32 = 2;
 
 /// How long one member's direct send of a small committee message (a vote,
 /// certificate or block) may take before that member is served by the topic
@@ -342,24 +351,40 @@ impl DirectStats {
     }
 }
 
-/// Peers a direct send skips for [`UNSUPPORTED_RETRY_AFTER`]: those that lack
-/// the protocol, and, for a send that needs its message taken, those that
-/// answered "queued" on its bitmask (an earlier build, or a node whose
-/// standalone worker for that shard is one). Such a send would cost a copy
-/// that serves nothing, and its sender sends the gossip copy anyway. An
-/// answer "taken" on a bitmask forgets that bitmask's "queued": a node's
-/// workers for other shards may be later builds.
+/// Peers a direct send skips, the one record of them (the network task
+/// keeps it; a sender asks it before sending, [`crate::P2PHandle::direct_skip`]):
+/// for [`UNSUPPORTED_RETRY_AFTER`], those that lack the protocol, and, for a
+/// send that needs its message taken, those that answered "queued" on its
+/// bitmask (an earlier build, or a node whose standalone worker for that
+/// shard is one); for [`REFUSED_RETRY_AFTER`], for a send that needs a take,
+/// those that refused [`REFUSALS_TO_SKIP`] such sends on its bitmask in a
+/// row. Such a send would cost a copy that serves nothing, and its sender
+/// sends the gossip copy anyway. A send that needs no take (a resolver
+/// message) neither counts a refusal nor is skipped for one. An answer
+/// "taken" on a bitmask forgets that bitmask's "queued" and refusals: a
+/// node's workers for other shards may be later builds.
 #[derive(Debug, Default)]
 pub struct DirectAnswers {
     /// Peers without the protocol, since when.
     unsupported: HashMap<PeerId, Instant>,
     /// Peers that answered "queued" on a bitmask, since when.
     queued: HashMap<(PeerId, Vec<u8>), Instant>,
+    /// Peers that refused sends needing a take on a bitmask: how many in a
+    /// row, and when the last was.
+    refused: HashMap<(PeerId, Vec<u8>), (u32, Instant)>,
 }
 
 impl DirectAnswers {
-    /// Remember what `peer` answered at `now` to a send on `bitmask`.
-    pub fn note(&mut self, peer: PeerId, bitmask: &[u8], outcome: DirectOutcome, now: Instant) {
+    /// Remember what `peer` answered at `now` to a send on `bitmask` that
+    /// `needs_taken` or not.
+    pub fn note(
+        &mut self,
+        peer: PeerId,
+        bitmask: &[u8],
+        outcome: DirectOutcome,
+        needs_taken: bool,
+        now: Instant,
+    ) {
         match outcome {
             DirectOutcome::Unsupported => {
                 self.unsupported.insert(peer, now);
@@ -368,7 +393,20 @@ impl DirectAnswers {
                 self.queued.insert((peer, bitmask.to_vec()), now);
             }
             DirectOutcome::Delivered => {
-                self.queued.remove(&(peer, bitmask.to_vec()));
+                let entry = (peer, bitmask.to_vec());
+                self.queued.remove(&entry);
+                self.refused.remove(&entry);
+            }
+            DirectOutcome::Refused if needs_taken => {
+                let (count, last) = self
+                    .refused
+                    .entry((peer, bitmask.to_vec()))
+                    .or_insert((0, now));
+                if now.saturating_duration_since(*last) >= REFUSED_RETRY_AFTER {
+                    *count = 0;
+                }
+                *count += 1;
+                *last = now;
             }
             _ => {}
         }
@@ -377,7 +415,9 @@ impl DirectAnswers {
     /// The outcome a send to `peer` on `bitmask` at `now` gets without being
     /// sent, if any: [`DirectOutcome::Unsupported`] for a peer without the
     /// protocol, and for one that answers only "queued" on `bitmask` when
-    /// the send `needs_taken`.
+    /// the send `needs_taken`; [`DirectOutcome::Refused`] for one that
+    /// refused [`REFUSALS_TO_SKIP`] sends in a row there, when the send
+    /// `needs_taken`.
     pub fn skip(
         &mut self,
         peer: &PeerId,
@@ -385,14 +425,27 @@ impl DirectAnswers {
         needs_taken: bool,
         now: Instant,
     ) -> Option<DirectOutcome> {
-        let fresh = |since: Instant| now.saturating_duration_since(since) < UNSUPPORTED_RETRY_AFTER;
-        self.unsupported.retain(|_, since| fresh(*since));
-        self.queued.retain(|_, since| fresh(*since));
+        let within = |since: Instant, window| now.saturating_duration_since(since) < window;
+        self.unsupported
+            .retain(|_, since| within(*since, UNSUPPORTED_RETRY_AFTER));
+        self.queued
+            .retain(|_, since| within(*since, UNSUPPORTED_RETRY_AFTER));
+        self.refused
+            .retain(|_, (_, last)| within(*last, REFUSED_RETRY_AFTER));
         if self.unsupported.contains_key(peer) {
             return Some(DirectOutcome::Unsupported);
         }
-        (needs_taken && self.queued.contains_key(&(*peer, bitmask.to_vec())))
-            .then_some(DirectOutcome::Unsupported)
+        if !needs_taken {
+            return None;
+        }
+        let entry = (*peer, bitmask.to_vec());
+        if self.queued.contains_key(&entry) {
+            return Some(DirectOutcome::Unsupported);
+        }
+        self.refused
+            .get(&entry)
+            .is_some_and(|(count, _)| *count >= REFUSALS_TO_SKIP)
+            .then_some(DirectOutcome::Refused)
     }
 }
 
@@ -583,10 +636,10 @@ mod tests {
         let start = Instant::now();
         let shard = b"shard".as_slice();
         let (earlier, without, upgraded) = (PeerId::random(), PeerId::random(), PeerId::random());
-        peers.note(earlier, shard, DirectOutcome::Queued, start);
-        peers.note(without, shard, DirectOutcome::Unsupported, start);
-        peers.note(upgraded, shard, DirectOutcome::Queued, start);
-        peers.note(upgraded, shard, DirectOutcome::Delivered, start);
+        peers.note(earlier, shard, DirectOutcome::Queued, true, start);
+        peers.note(without, shard, DirectOutcome::Unsupported, true, start);
+        peers.note(upgraded, shard, DirectOutcome::Queued, true, start);
+        peers.note(upgraded, shard, DirectOutcome::Delivered, true, start);
         for (row, peer, needs_taken, skipped) in [
             (
                 "a queued peer, a vote",
@@ -638,8 +691,8 @@ mod tests {
         let now = Instant::now();
         let (earlier_worker, later_worker) = (b"shard a".as_slice(), b"shard b".as_slice());
         let node = PeerId::random();
-        peers.note(node, earlier_worker, DirectOutcome::Queued, now);
-        peers.note(node, later_worker, DirectOutcome::Delivered, now);
+        peers.note(node, earlier_worker, DirectOutcome::Queued, true, now);
+        peers.note(node, later_worker, DirectOutcome::Delivered, true, now);
         assert_eq!(
             peers.skip(&node, earlier_worker, true, now),
             Some(DirectOutcome::Unsupported),
