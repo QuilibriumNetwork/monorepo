@@ -472,9 +472,10 @@ impl ExecutionPublicationGuard<'_> {
             && write
                 .watched_write_sequence()
                 .is_some_and(|watched| watched <= plan.base_sequence());
-        plan.commit_locked(&mut write).map_err(|e| {
-            QuilError::ExecutionUnavailable(format!("canonical execution commit: {e}"))
-        })?;
+        crdt.commit_storage(|| plan.commit_locked(&mut write))
+            .map_err(|e| {
+                QuilError::ExecutionUnavailable(format!("canonical execution commit: {e}"))
+            })?;
         timing.mark("synced commit");
         let published = db.latest_sequence_number();
         let snapshot = Arc::new(quil_store::RocksHypergraphSnapshot::from_database(

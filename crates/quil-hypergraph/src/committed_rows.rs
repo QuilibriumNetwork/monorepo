@@ -24,12 +24,19 @@
 //! unless a commit or another watched write came in between. A sampled share
 //! of answered reads is read from the store as well; a difference disables
 //! the rows for the life of the process and is logged.
+//!
+//! An execution branch ([`BranchRows`]) reads the rows too, while its own
+//! view of them is theirs: it was captured at the watched sequence they hold
+//! at, and has written none of them. A publication of the branch then gives
+//! the rows the ones its commits wrote, as an in-place commit would
+//! ([`RowsPublication`]), when every watched write the branch holds is one
+//! of those commits'.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use quil_forest::{CoordinatedDb, UncapturedWatchedWrite, WatchedCapture};
+use quil_forest::{CoordinatedDb, ExecutionOverlay, UncapturedWatchedWrite, WatchedCapture};
 
 /// The phase index (0 vertex adds, 1 vertex removes) and data address of the
 /// prover-shard row a watched store key writes; `None` for any other key.
@@ -225,9 +232,19 @@ impl CommittedRows {
     }
 
     pub(crate) fn lookup(&self, phase: usize, address: &[u8; 32]) -> Lookup {
+        self.lookup_at(None, phase, address)
+    }
+
+    /// [`Self::lookup`] for a reader whose view holds the watched state at
+    /// `at`: unanswered, with no ticket, unless the rows hold there too.
+    fn lookup_at(&self, at: Option<u64>, phase: usize, address: &[u8; 32]) -> Lookup {
         let Some(mut state) = self.current() else {
             return Lookup::Miss(None);
         };
+        if at.is_some_and(|at| at != state.valid_at) {
+            state.stats.misses += 1;
+            return Lookup::Miss(None);
+        }
         let key = RowKey {
             phase: phase as u8,
             address: *address,
@@ -389,7 +406,7 @@ enum Kept {
 impl KeptBatch {
     /// Each candidate's removal row, and its added row unless staged.
     pub(crate) fn look_up<V>(
-        rows: Option<&CommittedRows>,
+        rows: Option<&KeptRows>,
         candidates: &[[u8; 32]],
         staged_adds: &std::collections::BTreeMap<[u8; 32], V>,
     ) -> Self {
@@ -432,7 +449,7 @@ impl KeptBatch {
     /// rest from `read`, which the kept rows then take.
     pub(crate) fn resolve(
         &mut self,
-        rows: Option<&CommittedRows>,
+        rows: Option<&KeptRows>,
         phase: usize,
         addresses: &[[u8; 32]],
         read: impl FnOnce(&[[u8; 32]]) -> quil_types::error::Result<Vec<Option<Vec<u8>>>>,
@@ -498,8 +515,21 @@ impl CommitWindow<'_> {
     /// The commit wrote `captured`; `staged(phase, address)` is the blob it
     /// staged for that prover-shard row, if any.
     pub(crate) fn finish(
+        self,
+        captured: &WatchedCapture,
+        staged: impl Fn(usize, &[u8; 32]) -> Option<Vec<u8>>,
+    ) {
+        self.finish_from(captured, None, staged);
+    }
+
+    /// [`Self::finish`] for a batch whose writes were made over the watched
+    /// state at `base`: unless that is where the batch found the store, its
+    /// rows may have been computed from another state, and every row is
+    /// dropped.
+    fn finish_from(
         mut self,
         captured: &WatchedCapture,
+        base: Option<u64>,
         staged: impl Fn(usize, &[u8; 32]) -> Option<Vec<u8>>,
     ) {
         self.finished = true;
@@ -507,6 +537,14 @@ impl CommitWindow<'_> {
         let mut state = rows.lock();
         state.committing = false;
         state.generation += 1;
+        if let (WatchedCapture::Batch(batch), Some(base)) = (captured, base) {
+            if batch.before != base {
+                rows.note_emptied(&mut state);
+                state.clear();
+                state.valid_at = batch.after;
+                return;
+            }
+        }
         let batch = match captured {
             // Nothing under the watched prefixes: the rows are as valid as
             // the store's sequence says.
@@ -568,6 +606,294 @@ impl Drop for CommitWindow<'_> {
             state.committing = false;
             state.clear();
         }
+    }
+}
+
+/// The kept rows a CRDT reads: its own, or, for an execution branch, the
+/// durable CRDT's it was forked from.
+#[derive(Clone)]
+pub(crate) enum KeptRows {
+    Own(Arc<CommittedRows>),
+    Branch(Arc<BranchRows>),
+}
+
+impl KeptRows {
+    /// The kept rows of a branch forked over `overlay` from a CRDT reading
+    /// these.
+    pub(crate) fn for_branch(&self, overlay: &Arc<ExecutionOverlay>) -> Self {
+        let kept = match self {
+            Self::Own(kept) => kept,
+            Self::Branch(branch) => &branch.kept,
+        };
+        Self::Branch(Arc::new(BranchRows::new(kept.clone(), overlay.clone())))
+    }
+
+    /// This CRDT's own rows, which its commits keep.
+    pub(crate) fn own(&self) -> Option<&Arc<CommittedRows>> {
+        match self {
+            Self::Own(kept) => Some(kept),
+            Self::Branch(_) => None,
+        }
+    }
+
+    pub(crate) fn branch(&self) -> Option<&Arc<BranchRows>> {
+        match self {
+            Self::Own(_) => None,
+            Self::Branch(branch) => Some(branch),
+        }
+    }
+
+    fn kept(&self) -> &CommittedRows {
+        match self {
+            Self::Own(kept) => kept,
+            Self::Branch(branch) => &branch.kept,
+        }
+    }
+
+    pub(crate) fn lookup(&self, phase: usize, address: &[u8; 32]) -> Lookup {
+        match self {
+            Self::Own(kept) => kept.lookup(phase, address),
+            Self::Branch(branch) => branch.lookup(phase, address),
+        }
+    }
+
+    pub(crate) fn sample(&self) -> bool {
+        self.kept().sample()
+    }
+
+    pub(crate) fn fill(
+        &self,
+        ticket: Ticket,
+        phase: usize,
+        address: &[u8; 32],
+        value: Option<&[u8]>,
+    ) {
+        match self {
+            Self::Own(kept) => kept.fill(ticket, phase, address, value),
+            Self::Branch(branch) => {
+                if branch.answers() == Some(ticket.valid_at) {
+                    branch.kept.fill(ticket, phase, address, value);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn mismatch(&self, answered: Ticket, phase: usize, address: &[u8; 32]) {
+        match self {
+            Self::Own(kept) => kept.mismatch(answered, phase, address),
+            // A branch that has written watched rows since reads its own
+            // writes: no sign the rows are wrong.
+            Self::Branch(branch) => {
+                if branch.answers() == Some(answered.valid_at) {
+                    branch.kept.mismatch(answered, phase, address);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn verified(&self) {
+        self.kept().verified();
+    }
+
+    /// The rows' stats: a branch's are the durable CRDT's, its reads
+    /// included.
+    pub(crate) fn stats(&self) -> CommittedRowStats {
+        self.kept().stats()
+    }
+
+    pub(crate) fn emptied_by(&self) -> Option<UncapturedWatchedWrite> {
+        self.kept().emptied_by()
+    }
+}
+
+/// A branch's reads of the durable CRDT's kept rows, and the prover-shard
+/// rows its own commits wrote.
+///
+/// The rows answer while the branch's view of them is theirs: the overlay
+/// holds no write under the watched prefixes
+/// ([`ExecutionOverlay::capture_point`], monotone: once `None`, never again
+/// `Some`), and the rows hold at its captured watched sequence. A read of
+/// the overlay then reads its snapshot, which the rows may keep. An answer
+/// leaves the publication's conflict check the dependency the read it
+/// replaces would have ([`ExecutionOverlay::depend_on_watched`]).
+pub(crate) struct BranchRows {
+    kept: Arc<CommittedRows>,
+    overlay: Arc<ExecutionOverlay>,
+    /// The watched sequence the branch's view was captured at, when it held
+    /// no watched write then.
+    base: Option<u64>,
+    depends: AtomicBool,
+    written: Mutex<BranchWrites>,
+}
+
+struct BranchWrites {
+    /// The overlay's watched-write count after the last commit of this
+    /// branch's CRDT; another count means a write those commits did not make.
+    seen: u64,
+    /// The overlay holds a watched write not accounted for below.
+    tainted: bool,
+    /// Each row the commits staged, how many times, and the last blob.
+    rows: HashMap<RowKey, (u32, Vec<u8>)>,
+}
+
+impl BranchRows {
+    fn new(kept: Arc<CommittedRows>, overlay: Arc<ExecutionOverlay>) -> Self {
+        let base = overlay
+            .capture_point()
+            .filter(|point| point.database == kept.db.instance())
+            .map(|point| point.watched);
+        let seen = overlay.watched_write_count();
+        Self {
+            kept,
+            overlay,
+            base,
+            depends: AtomicBool::new(false),
+            written: Mutex::new(BranchWrites {
+                seen,
+                tainted: base.is_none(),
+                rows: HashMap::new(),
+            }),
+        }
+    }
+
+    /// The watched sequence the rows may answer this branch at: its view's,
+    /// while it has written no watched key.
+    fn answers(&self) -> Option<u64> {
+        let base = self.base?;
+        let point = self.overlay.capture_point()?;
+        (point.watched == base).then_some(base)
+    }
+
+    fn lookup(&self, phase: usize, address: &[u8; 32]) -> Lookup {
+        let Some(at) = self.answers() else {
+            return Lookup::Miss(None);
+        };
+        match self.kept.lookup_at(Some(at), phase, address) {
+            Lookup::Hit(..) if !self.depend() => Lookup::Miss(None),
+            found => found,
+        }
+    }
+
+    /// Whether the publication's conflict check holds the dependency a read
+    /// of the watched rows would have left; an answer needs it.
+    fn depend(&self) -> bool {
+        if self.depends.load(Ordering::Acquire) {
+            return true;
+        }
+        let kept = self.overlay.depend_on_watched().is_ok();
+        if kept {
+            self.depends.store(true, Ordering::Release);
+        }
+        kept
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BranchWrites> {
+        self.written.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The overlay's watched-write count, read before a commit of this
+    /// branch's CRDT writes it.
+    pub(crate) fn before_commit(&self) -> u64 {
+        self.overlay.watched_write_count()
+    }
+
+    /// A commit of this branch's CRDT that found the overlay's watched-write
+    /// count at `before` wrote, and staged `rows` (phase, address, blob).
+    /// The rows are accounted for when its write was the only watched write
+    /// since the last such commit's.
+    pub(crate) fn committed<'a>(
+        &self,
+        before: u64,
+        rows: impl Iterator<Item = (usize, [u8; 32], &'a [u8])>,
+    ) {
+        let after = self.overlay.watched_write_count();
+        let mut written = self.lock();
+        let mut staged = 0usize;
+        for (phase, address, blob) in rows {
+            staged += 1;
+            let row = written
+                .rows
+                .entry(RowKey {
+                    phase: phase as u8,
+                    address,
+                })
+                .or_insert_with(|| (0, Vec::new()));
+            row.0 += 1;
+            row.1 = blob.to_vec();
+        }
+        let own = if staged == 0 {
+            after == before
+        } else {
+            after == before + 1
+        };
+        if before != written.seen || !own {
+            written.tainted = true;
+        }
+        written.seen = after;
+    }
+
+    /// A commit of this branch's CRDT failed: what it wrote is unknown.
+    pub(crate) fn taint(&self) {
+        self.lock().tainted = true;
+    }
+
+    /// What a publication of this branch gives the kept rows: `None` when the
+    /// overlay holds a watched write its CRDT's commits did not account for.
+    pub(crate) fn publication(&self) -> Option<RowsPublication> {
+        let base = self.base?;
+        let written = self.lock();
+        if written.tainted || written.seen != self.overlay.watched_write_count() {
+            return None;
+        }
+        Some(RowsPublication {
+            kept: self.kept.clone(),
+            base,
+            staged: written
+                .rows
+                .iter()
+                .filter(|(_, (writes, _))| *writes == 1)
+                .map(|(key, (_, blob))| (*key, blob.clone()))
+                .collect(),
+        })
+    }
+}
+
+/// The rows a branch's commits wrote, for the durable CRDT's kept rows to
+/// take when the branch's storage publishes.
+pub(crate) struct RowsPublication {
+    kept: Arc<CommittedRows>,
+    /// The watched sequence the branch was captured at.
+    base: u64,
+    /// Each row the branch's commits staged once, and its blob.
+    staged: HashMap<RowKey, Vec<u8>>,
+}
+
+impl RowsPublication {
+    /// Whether these are the kept rows of `kept`.
+    pub(crate) fn for_rows(&self, kept: &Arc<CommittedRows>) -> bool {
+        Arc::ptr_eq(&self.kept, kept)
+    }
+
+    /// Publish the branch's storage with `write`: the kept rows then take
+    /// each row its one batch wrote once that a commit of the branch staged,
+    /// and drop every other row it wrote, as for a commit of the durable
+    /// CRDT ([`CommitWindow::finish`]). Unless the batch found the store at
+    /// the branch's captured watched sequence, or `write` fails, every row
+    /// is dropped.
+    pub(crate) fn commit<T, E>(&self, write: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let window = self.kept.begin_commit();
+        let (written, captured) = quil_forest::capture_watched_write(write);
+        if written.is_ok() {
+            window.finish_from(&captured, Some(self.base), |phase, address| {
+                self.staged
+                    .get(&RowKey {
+                        phase: phase as u8,
+                        address: *address,
+                    })
+                    .cloned()
+            });
+        }
+        written
     }
 }
 

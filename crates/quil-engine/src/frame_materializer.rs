@@ -57,6 +57,11 @@ const COMMITTED_ROWS_DEFAULT_MB: usize = 512;
 /// commit takes them as written. `QUIL_COMMITTED_ROWS_MB` bounds them; 0
 /// keeps none.
 fn keep_committed_prover_rows(hypergraph: &quil_hypergraph::HypergraphCrdt) {
+    // A branch's CRDT already reads the rows of the durable CRDT it was
+    // forked from, and its overlay has no database to keep its own over.
+    if hypergraph.committed_row_stats().is_some() {
+        return;
+    }
     let max_mb = std::env::var("QUIL_COMMITTED_ROWS_MB")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())

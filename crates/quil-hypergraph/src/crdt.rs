@@ -1326,8 +1326,9 @@ pub struct HypergraphCrdt {
     sync_completions: std::sync::Mutex<HashMap<Vec<u8>, tokio::sync::watch::Sender<u64>>>,
     /// The prover shard's rows as the store last committed them, kept
     /// across frames once enabled ([`Self::enable_committed_rows`]). They
-    /// follow the store's database, which a CRDT never replaces.
-    committed_rows: RwLock<Option<Arc<crate::committed_rows::CommittedRows>>>,
+    /// follow the store's database, which a CRDT never replaces. A branch
+    /// forked from a CRDT keeping them reads them through its overlay.
+    committed_rows: RwLock<Option<crate::committed_rows::KeptRows>>,
 }
 
 /// READ-ONLY snapshot of where an app's forest leaves actually live — the
@@ -1504,7 +1505,8 @@ impl HypergraphCrdt {
         };
         let rows = crate::committed_rows::CommittedRows::new(db, row_of_key, max_bytes);
         let enabled = rows.is_some();
-        *self.committed_rows.write().unwrap() = rows.map(Arc::new);
+        *self.committed_rows.write().unwrap() =
+            rows.map(|rows| crate::committed_rows::KeptRows::Own(Arc::new(rows)));
         enabled
     }
 
@@ -1519,7 +1521,7 @@ impl HypergraphCrdt {
         self.committed_rows().and_then(|rows| rows.emptied_by())
     }
 
-    fn committed_rows(&self) -> Option<Arc<crate::committed_rows::CommittedRows>> {
+    pub(crate) fn committed_rows(&self) -> Option<crate::committed_rows::KeptRows> {
         self.committed_rows
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1533,7 +1535,7 @@ impl HypergraphCrdt {
         shard: &ShardKey,
         phase_idx: usize,
         id: &[u8],
-    ) -> Option<(Arc<crate::committed_rows::CommittedRows>, [u8; 32])> {
+    ) -> Option<(crate::committed_rows::KeptRows, [u8; 32])> {
         use crate::committed_rows::PROVER_SHARD;
         if phase_idx > 1
             || shard.l2 != PROVER_SHARD
@@ -1564,6 +1566,7 @@ impl HypergraphCrdt {
             _ => return None,
         };
         self.committed_rows()?
+            .own()?
             .committed_for_registry(point, phase_idx, address, max_bytes)
     }
 
@@ -3121,20 +3124,49 @@ impl HypergraphCrdt {
         timing.records = lap();
         // The kept prover-shard rows take this batch's own writes, as the
         // write barrier records them; an error drops them all.
+        // A branch's commit instead records the rows it wrote, for its
+        // publication to give the durable CRDT's kept rows.
         let kept_rows = self.committed_rows();
-        let window = kept_rows.as_ref().map(|rows| rows.begin_commit());
+        let window = kept_rows
+            .as_ref()
+            .and_then(|rows| rows.own())
+            .map(|rows| rows.begin_commit());
+        let branch_rows = kept_rows.as_ref().and_then(|rows| rows.branch());
+        let branch_before = branch_rows.map(|rows| rows.before_commit());
         let (written, captured) = match &window {
             Some(_) => quil_forest::capture_watched_write(|| txn.commit()),
             None => (txn.commit(), quil_forest::WatchedCapture::None),
         };
         timing.write = lap();
+        let prover_shard = ShardKey {
+            l1: [0u8; 3],
+            l2: crate::committed_rows::PROVER_SHARD,
+        };
+        if let (Some(rows), Some(before)) = (branch_rows, branch_before) {
+            if written.is_ok() {
+                rows.committed(
+                    before,
+                    (0..2).flat_map(|phase| {
+                        pending_blobs
+                            .get(&(prover_shard.clone(), phase))
+                            .into_iter()
+                            .flatten()
+                            .filter_map(move |(id, blob)| {
+                                let address: [u8; 32] = id
+                                    .strip_prefix(&crate::committed_rows::PROVER_SHARD[..])?
+                                    .try_into()
+                                    .ok()?;
+                                Some((phase, address, blob.as_slice()))
+                            })
+                    }),
+                );
+            } else {
+                rows.taint();
+            }
+        }
         written?;
         staged.committed = true;
         if let Some(window) = window {
-            let prover_shard = ShardKey {
-                l1: [0u8; 3],
-                l2: crate::committed_rows::PROVER_SHARD,
-            };
             window.finish(&captured, |phase, address| {
                 let id = [&crate::committed_rows::PROVER_SHARD[..], &address[..]].concat();
                 pending_blobs
@@ -7166,7 +7198,7 @@ impl HypergraphCrdt {
             }
             // Kept rows are looked up where the snapshot is taken, so a
             // commit between the two cannot add a row read before it.
-            let known = KeptBatch::look_up(kept.as_deref(), &candidates, &rows);
+            let known = KeptBatch::look_up(kept.as_ref(), &candidates, &rows);
             let snapshot = if known.complete() {
                 None
             } else {
@@ -7194,9 +7226,7 @@ impl HypergraphCrdt {
                     .collect()
             }
         };
-        let removes = known.resolve(kept.as_deref(), 1, &candidates, |keys| {
-            read("removes", keys)
-        })?;
+        let removes = known.resolve(kept.as_ref(), 1, &candidates, |keys| read("removes", keys))?;
         let mut missing = Vec::new();
         for (address, removed) in candidates.into_iter().zip(removes) {
             if removed.is_some() {
@@ -7205,7 +7235,7 @@ impl HypergraphCrdt {
                 missing.push(address);
             }
         }
-        let adds = known.resolve(kept.as_deref(), 0, &missing, |keys| read("adds", keys))?;
+        let adds = known.resolve(kept.as_ref(), 0, &missing, |keys| read("adds", keys))?;
         rows.extend(
             missing
                 .into_iter()

@@ -424,8 +424,13 @@ impl ExecutionCapture<'_> {
                 // A fork installs no sync anyone waits on.
                 sync_completions: Default::default(),
                 // A fork writes its overlay, whose rows the store's watched
-                // sequence does not follow: it keeps none.
-                committed_rows: RwLock::new(None),
+                // sequence does not follow: it keeps none of its own, and
+                // reads the source's while its overlay holds none it wrote.
+                committed_rows: RwLock::new(
+                    source
+                        .committed_rows()
+                        .map(|rows| rows.for_branch(&overlay)),
+                ),
             });
             Ok(ExecutionFork {
                 crdt,
