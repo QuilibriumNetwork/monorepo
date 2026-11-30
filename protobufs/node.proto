@@ -1066,10 +1066,10 @@ message ListCoinChangesResponse {
   bool reset = 5;
 }
 
-// An empty root_record answers a fresh scan of an application that has no
-// coin root: no confidential coin exists in it yet. Such a page has no
-// coins, no address cursor and has_more false; every other page carries the
-// root. An empty application can still return a change_cursor.
+// An empty root_record means this snapshot has no coin root. Such a page has
+// no coins; it may advance through non-coin records with a cursor and
+// has_more true. Only the final rootless page establishes that this snapshot
+// contains no Coin. An empty application can still return a change_cursor.
 message ListCoinsResponse {
   bytes network = 1;
   bytes snapshot_id = 2;

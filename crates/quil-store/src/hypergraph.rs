@@ -1906,7 +1906,7 @@ impl RocksHypergraphStore {
                 };
                 if canonical_pending || legacy_pending {
                     return Err(QuilError::Store(
-                        "apply snapshot: unfinished installation has no retry source".into(),
+                        "apply snapshot: unfinished installation has no retry source; restore the snapshot staging directory or rebuild this store".into(),
                     ));
                 }
                 return Ok(());
@@ -1949,7 +1949,7 @@ impl RocksHypergraphStore {
             if crate::large_vertex_index::is_walk_record(&k)
                 || k.starts_with(crate::coin_changes::NAMESPACE)
                 || k.as_ref() == crate::coin_changes::SNAPSHOT_INSTALL_STATE
-                || k.starts_with(b"\0quil/node/coin-feed-proxy/routes/v1")
+                || k.starts_with(crate::encoding::COIN_FEED_ROUTES_KEY)
             {
                 continue;
             }

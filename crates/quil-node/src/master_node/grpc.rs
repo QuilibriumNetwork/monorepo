@@ -942,24 +942,12 @@ fn coin_store_page(
         max_entries: 8,
         max_bytes: 240 * 1024,
     };
-    let page = match scan_wallet_page(snapshot, network, domain, after, limits) {
-        // `after` belongs to the entire application. A later, empty worker
-        // still has to be classified from the start of its retained view.
-        Err(error @ QuilError::NotFound(_)) if after.is_some() => {
-            match scan_wallet_page(snapshot, network, domain, None, limits) {
-                Ok(WalletPage::NoRoot) => WalletPage::NoRoot,
-                Ok(WalletPage::UnrootedCoins) => return Err(unrooted_coins_error()),
-                Ok(WalletPage::Page(_)) => return Err(error),
-                Err(error) => return Err(error),
-            }
-        }
-        result => result?,
-    };
+    let page = scan_wallet_page(snapshot, network, domain, after, limits)?;
     match page {
-        WalletPage::NoRoot => Ok(StorePage {
+        WalletPage::NoRoot { cursor, has_more } => Ok(StorePage {
             entries: Vec::new(),
-            cursor: None,
-            has_more: false,
+            cursor,
+            has_more,
             root_record: None,
         }),
         WalletPage::UnrootedCoins => Err(unrooted_coins_error()),
@@ -1637,7 +1625,7 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
         let sources = self.coin_scan_sources(domain)?;
         if sources.len() > 1 {
             let network = network_identifier(self.network);
-            let (id, root, coins, cursor, has_more) = composite_page_with_coin_domain(
+            let (id, mut root, coins, cursor, has_more) = composite_page_with_coin_domain(
                 &self.composite_scans,
                 &sources,
                 snapshot_id,
@@ -1645,11 +1633,72 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
                 Some(domain),
                 |_, snapshot, after| coin_store_page(snapshot, &network, domain, after),
             )?;
+            // A bounded empty probe in the first worker can end before a
+            // later worker whose retained snapshot already has the root.
+            // Pin that root on the first response, before the wallet sees a
+            // rootless continuation that would change identity mid-scan.
+            if root.is_none() && has_more {
+                let store_ids = self
+                    .composite_scans
+                    .lock()
+                    .get(&id)
+                    .map(|scan| scan.stores.clone())
+                    .ok_or_else(|| {
+                        QuilError::NotFound(
+                            "coin scan snapshot unavailable or expired; restart scan".into(),
+                        )
+                    })?;
+                for (filter, crdt) in &sources {
+                    let store_id = store_ids
+                        .iter()
+                        .find(|(candidate, _)| candidate == filter)
+                        .map(|(_, store_id)| store_id)
+                        .ok_or_else(|| {
+                            QuilError::NotFound("coin scan source changed; restart scan".into())
+                        })?;
+                    let generation = crdt
+                        .acquire_or_capture_scan_snapshot(Some(store_id))?
+                        .ok_or_else(|| {
+                            QuilError::NotFound(
+                                "coin scan snapshot unavailable or expired; restart scan".into(),
+                            )
+                        })?;
+                    let snapshot = generation.db_snapshot.as_ref().ok_or_else(|| {
+                        QuilError::NotFound(
+                            "coin scan snapshot unavailable or expired; restart scan".into(),
+                        )
+                    })?;
+                    match quil_execution::token_intrinsic::scan::snapshot_root(
+                        snapshot.as_ref(),
+                        &network,
+                        domain,
+                    ) {
+                        Ok(record) => {
+                            root = Some(
+                                record
+                                    .encode()
+                                    .map_err(|e| {
+                                        QuilError::Internal(format!("coin scan root: {e:?}"))
+                                    })?
+                                    .to_vec(),
+                            );
+                            break;
+                        }
+                        Err(QuilError::NotFound(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(record) = &root {
+                    if let Some(scan) = self.composite_scans.lock().get_mut(&id) {
+                        scan.root_record = Some(record.clone());
+                    }
+                }
+            }
             let root_record = match root {
                 Some(root) => root,
                 // No store has a root or a coin: the answer a single store
                 // gives for an application without confidential coins.
-                None if after.is_none() && coins.is_empty() && !has_more => Vec::new(),
+                None if coins.is_empty() => Vec::new(),
                 None => return Err(QuilError::NotFound("coin scan: no root in snapshot".into())),
             };
             return Ok(Some(CoinPageData {
@@ -1702,17 +1751,16 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
             },
         )? {
             WalletPage::Page(page) => page,
-            // No confidential coin exists in the application yet: one empty,
-            // final page without a root answers the scan.
-            WalletPage::NoRoot => {
+            // No confidential coin was found in this bounded rootless page.
+            WalletPage::NoRoot { cursor, has_more } => {
                 return Ok(Some(CoinPageData {
                     change_cursor,
                     network,
                     snapshot_id: generation.scan_id.unwrap(),
                     root_record: Vec::new(),
                     coins: Vec::new(),
-                    cursor: None,
-                    has_more: false,
+                    cursor,
+                    has_more,
                 }))
             }
             WalletPage::UnrootedCoins => return Err(unrooted_coins_error()),
@@ -6283,6 +6331,108 @@ mod composite_scan_tests {
             (changes.coins[0].address, changes.coins[0].frame_number),
             (address, 7)
         );
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[test]
+    fn a_composite_rootless_prefix_uses_a_later_workers_retained_root() {
+        use quil_execution::{
+            hypergraph_state::{vertex_adds_discriminator, HypergraphState},
+            token_intrinsic::{
+                escrow::StoredEscrow,
+                roots,
+                state::{network_identifier, SnapshotLimits},
+            },
+        };
+        use quil_lattice_ct::confidential::{
+            memo::EscrowRecoveryMemo,
+            pending_claim::EscrowPolicy,
+            relation::membership::IDENTITY_BYTES,
+            transfer::{parameter_context, Output},
+            AmountOpening, CommitmentKey,
+        };
+        use quil_types::store::CoinWitnessProvider;
+
+        let domain = [3; 32];
+        let network = network_identifier(0);
+        let low_filter = quil_forest::encode_shard_bit_path(&domain, &[false]);
+        let high_filter = quil_forest::encode_shard_bit_path(&domain, &[true]);
+        let (low, high) = (wallet_worker(), wallet_worker());
+        let low_state = HypergraphState::new(low.crdt.clone());
+        let context = parameter_context(&network, &domain);
+        let output = Output {
+            owner: [3; IDENTITY_BYTES],
+            commitment: CommitmentKey::derive(&context)
+                .commit(5, &AmountOpening::from_seed(&context, &[4; 32])),
+            memo: [0; 1115],
+        };
+        let mut escrow = StoredEscrow {
+            frame_number: 73,
+            output,
+            policy: EscrowPolicy {
+                recipient: [6; 897],
+                refund: [7; 897],
+                refund_after_global_frame: 100,
+            },
+            refund_recovery: EscrowRecoveryMemo {
+                owner: [8; IDENTITY_BYTES],
+                ciphertext: [9; 1115],
+            },
+        };
+        let disc = vertex_adds_discriminator().unwrap();
+        let range = shard_range(&low_filter).unwrap().0;
+        let mut addresses = std::collections::BTreeSet::new();
+        for frame in 100..500 {
+            escrow.policy.refund_after_global_frame = frame;
+            let (address, blob) = escrow.encode(&context).unwrap();
+            if range.covers(&address) && addresses.insert(address) {
+                low_state.set(&domain, &address, &disc, 0, blob).unwrap();
+                if addresses.len() == 65 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(addresses.len(), 65);
+        low_state.commit().unwrap();
+        low_state.abort();
+        low.crdt.commit(1).unwrap();
+
+        let high_state = HypergraphState::new(high.crdt.clone());
+        let root = roots::refresh_root(
+            &high_state,
+            &network,
+            &domain,
+            SnapshotLimits {
+                max_coins: 8,
+                max_depth: 32,
+                max_nodes: 1 << 12,
+            },
+        )
+        .unwrap();
+        high_state.commit().unwrap();
+        high_state.abort();
+        high.crdt.commit(1).unwrap();
+        let expected = root.encode().unwrap().to_vec();
+
+        let (_supervisor, provider) =
+            wallet_provider(vec![(low_filter, low), (high_filter, high)], false);
+        let first = provider.coin_page(&domain, None, None).unwrap().unwrap();
+        assert!(first.coins.is_empty() && first.has_more);
+        assert_eq!(first.root_record, expected);
+        let mut cursor = first.cursor;
+        for _ in 0..20 {
+            let page = provider
+                .coin_page(&domain, Some(&first.snapshot_id), cursor.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.root_record, expected);
+            assert!(page.coins.is_empty());
+            if !page.has_more {
+                return;
+            }
+            cursor = page.cursor;
+        }
+        panic!("the rootless prefix did not finish");
     }
 
     #[cfg(feature = "confidential-tokens")]

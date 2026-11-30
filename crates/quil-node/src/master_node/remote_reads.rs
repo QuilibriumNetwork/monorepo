@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quil_rpc::ArchiveClientError;
+use quil_store::encoding::{COIN_FEED_ROUTES_KEY, COIN_FEED_ROUTE_TAGS};
 use quil_types::store::{CoinData, CoinPageData, EscrowPageData};
 
 /// Separate budgets for covering peers and archive fallback. Unreachable or
@@ -586,9 +587,6 @@ impl From<&str> for ReadEndpoint {
 
 // Feed cursors outlive a scan's RAM-only snapshot pin. Only server-selected
 // routes are stored here; a cursor never supplies a dial address.
-const COIN_FEED_ROUTES_KEY: &[u8] = b"\x00quil/node/coin-feed-proxy/routes/v1";
-// Auxiliary clock tag reserved for this node-local routing cache.
-const COIN_FEED_ROUTE_TAGS: &[[u8; 2]] = &[[0x00, b'q']];
 const MAX_COIN_FEED_ROUTES: usize = 256;
 const MAX_COIN_FEED_CURSOR: usize = quil_rpc::node_service::MAX_COIN_CHANGE_CURSOR_BYTES;
 
@@ -984,6 +982,11 @@ impl PeerCoinReader {
         });
         let page = match tokio::time::timeout(self.page_attempt, call).await {
             Ok(Ok(page)) => page,
+            Ok(Err(CallError::Call(ArchiveClientError::Rpc(status))))
+                if status.code() == tonic::Code::Unimplemented =>
+            {
+                return Ok(reset());
+            }
             Ok(Err(CallError::Call(ArchiveClientError::Rpc(status)))) => return Err(status),
             Ok(Err(CallError::Call(error))) => {
                 return Err(tonic::Status::unavailable(format!("coin changes: {error}")))
@@ -1584,7 +1587,8 @@ impl PeerCoinReader {
             }
             tokio::time::sleep(delay).await;
         };
-        // A rootless answer is final and pins nothing.
+        // A final rootless first page needs no pin. Progress pages and all
+        // continuations keep the peer snapshot pinned until completion.
         let Some(endpoint) = endpoint else {
             return Ok(page);
         };
@@ -1658,7 +1662,8 @@ impl PeerCoinReader {
         }
     }
 
-    /// A page and the endpoint that served it; `None` for a rootless answer.
+    /// A page and the endpoint that served it; `None` for a final rootless
+    /// first page that needs no continuation.
     async fn coin_page_once(
         &self,
         domain: [u8; 32],
@@ -1698,7 +1703,9 @@ impl PeerCoinReader {
             {
                 Ok(page) if page.root_record.is_empty() => {
                     if rootless.is_none() {
-                        rootless = Some((page, None));
+                        let pin =
+                            (page.has_more || snapshot_id.is_some()).then(|| endpoint.clone());
+                        rootless = Some((page, pin));
                     }
                 }
                 Ok(page) => {
@@ -2085,7 +2092,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwarded_feed_preserves_old_peer_unimplemented_and_backend_reset() {
+    async fn forwarded_feed_resets_after_old_peer_unimplemented_and_backend_reset() {
         let (endpoint, _) = serve_peer(1).await;
         let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
         pool.add(endpoint.clone()).await;
@@ -2103,12 +2110,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let status = reader
-            .coin_changes([3; 32], old, 8)
-            .await
-            .err()
-            .expect("old peer must refuse");
-        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        let old_page = reader.coin_changes([3; 32], old, 8).await.unwrap();
+        assert!(old_page.reset, "old peer requires a new snapshot");
+        assert!(old_page.cursor.is_empty());
+        assert!(old_page.coins.is_empty());
         let obsolete = reader
             .wrap_coin_feed_cursor(&[3; 32], &ReadEndpoint::archive(endpoint), &[1, 254])
             .await
@@ -2211,6 +2216,7 @@ mod tests {
     /// vertex and an empty legacy listing.
     struct Peer {
         pages: u8,
+        rootless_pages: bool,
         /// Sizes a page by the request, with coins of this many memo bytes;
         /// zero serves pages of two empty coins as a peer without the field.
         memo_bytes: usize,
@@ -2224,6 +2230,7 @@ mod tests {
         fn of_pages(pages: u8) -> Self {
             Self {
                 pages,
+                rootless_pages: false,
                 memo_bytes: 0,
                 asked: Arc::default(),
                 stall_above: u32::MAX,
@@ -2262,6 +2269,16 @@ mod tests {
                     network: vec![0; 32],
                     snapshot_id: vec![7; 32],
                     change_cursor: vec![1, 0],
+                    ..Default::default()
+                }));
+            }
+            if self.rootless_pages {
+                let next = after.first().map_or(0, |last| last.saturating_add(1));
+                return Ok(Response::new(ListShardCoinsResponse {
+                    network: vec![0; 32],
+                    snapshot_id: vec![7; 32],
+                    cursor: vec![next; 32],
+                    has_more: next.saturating_add(1) < self.pages,
                     ..Default::default()
                 }));
             }
@@ -2370,6 +2387,28 @@ mod tests {
     /// and the count of connections it accepted.
     async fn serve_peer(pages: u8) -> (String, Arc<AtomicU64>) {
         serve(Peer::of_pages(pages)).await
+    }
+
+    #[tokio::test]
+    async fn forwarded_rootless_progress_keeps_its_peer_snapshot_pinned() {
+        let (endpoint, _) = serve(Peer {
+            rootless_pages: true,
+            ..Peer::of_pages(2)
+        })
+        .await;
+        let pool = no_archives();
+        pool.add(endpoint).await;
+        let reader =
+            PeerCoinReader::new(Arc::default(), pool, vec![0; 32], 1).with_dial(plaintext_dial());
+        let first = reader.coin_page([3; 32], None, None, 8).await.unwrap();
+        assert!(first.has_more);
+        assert_eq!(first.cursor, Some([0; 32]));
+        let last = reader
+            .coin_page([3; 32], Some(first.snapshot_id), first.cursor, 8)
+            .await
+            .unwrap();
+        assert!(!last.has_more);
+        assert_eq!(last.cursor, Some([1; 32]));
     }
 
     async fn serve(peer: Peer) -> (String, Arc<AtomicU64>) {
@@ -3229,6 +3268,7 @@ mod tests {
         let asked: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
         let (peer, _) = serve(Peer {
             pages: 96,
+            rootless_pages: false,
             memo_bytes: 4 * 1024,
             asked: asked.clone(),
             stall_above: u32::MAX,
@@ -3261,6 +3301,7 @@ mod tests {
         let asked: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
         let (peer, _) = serve(Peer {
             pages: 8,
+            rootless_pages: false,
             memo_bytes: 1024,
             asked: asked.clone(),
             stall_above: 8,
@@ -3285,6 +3326,7 @@ mod tests {
     async fn a_page_nobody_delivers_ends_within_the_page_bound() {
         let (peer, _) = serve(Peer {
             pages: 8,
+            rootless_pages: false,
             memo_bytes: 1024,
             asked: Arc::default(),
             stall_above: 0,
@@ -3311,6 +3353,7 @@ mod tests {
         let asked: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
         let (peer, _) = serve(Peer {
             pages: 16,
+            rootless_pages: false,
             memo_bytes: 8 * 1024,
             asked: asked.clone(),
             stall_above: u32::MAX,

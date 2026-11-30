@@ -1522,14 +1522,10 @@ impl NodeService for NodeRpcServer {
                     ))
                 })?
         };
-        // An empty root record answers a scan of an application without any
-        // coin root: no confidential coin exists in it yet. It is valid only
-        // as a fresh scan's single page, empty and final.
+        // A rootless page can advance past non-coin records. It never carries
+        // coins; only a final page proves this snapshot contains none.
         let root_valid = if page.root_record.is_empty() {
-            snapshot_id.is_none()
-                && page.coins.is_empty()
-                && !page.has_more
-                && page.cursor.is_none()
+            page.coins.is_empty()
         } else {
             page.root_record.len() == ROOT_RECORD_BYTES
                 && page.root_record.get(..8) == Some(b"QCT3RT\0\x02".as_slice())
@@ -3282,8 +3278,8 @@ mod witness_tests {
     }
 
     /// QUIL before its first confidential coin has no root anywhere (#698):
-    /// the scan's one page is empty, final and rootless, and that is an
-    /// answer rather than a malformed page. Only there is a page rootless.
+    /// an empty final rootless page answers the scan. Nonfinal rootless pages
+    /// can also advance past non-coin records.
     #[tokio::test]
     async fn a_rootless_page_ends_a_fresh_scan_empty() {
         struct Rootless {
@@ -3340,7 +3336,7 @@ mod witness_tests {
                 && !page.has_more
         );
         assert_eq!(page.snapshot_id, vec![7; 32]);
-        for (coins, has_more) in [(1, false), (0, true)] {
+        for (coins, has_more) in [(1, false), (1, true)] {
             assert_eq!(
                 server(coins, has_more)
                     .list_coins(request(vec![], vec![]))
@@ -3360,6 +3356,60 @@ mod witness_tests {
             tonic::Code::Internal,
             "a continuation cannot lose its root"
         );
+    }
+
+    #[tokio::test]
+    async fn rootless_empty_pages_can_resume_on_the_same_snapshot() {
+        struct RootlessProgress;
+        impl CoinWitnessProvider for RootlessProgress {
+            fn coin_page(
+                &self,
+                _: &[u8; 32],
+                snapshot_id: Option<&[u8; 32]>,
+                after: Option<&[u8; 32]>,
+            ) -> quil_types::error::Result<Option<CoinPageData>> {
+                assert!(snapshot_id.is_none() || snapshot_id == Some(&[7; 32]));
+                let (cursor, has_more) = match after {
+                    None => ([8; 32], true),
+                    Some(cursor) if *cursor == [8; 32] => ([9; 32], false),
+                    _ => panic!("unexpected rootless cursor"),
+                };
+                Ok(Some(CoinPageData {
+                    change_cursor: Vec::new(),
+                    network: [0; 32],
+                    snapshot_id: [7; 32],
+                    root_record: Vec::new(),
+                    coins: Vec::new(),
+                    cursor: Some(cursor),
+                    has_more,
+                }))
+            }
+        }
+        let server = NodeRpcServer::new().with_coin_witness_provider(Arc::new(RootlessProgress));
+        let request = |snapshot_id, after| {
+            Request::new(node::ListCoinsRequest {
+                domain: vec![1; 32],
+                snapshot_id,
+                after,
+                max_coins: 8,
+            })
+        };
+        let first = server
+            .list_coins(request(Vec::new(), Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(first.root_record.is_empty() && first.coins.is_empty());
+        assert!(first.has_more);
+        assert_eq!(first.cursor, vec![8; 32]);
+        let final_page = server
+            .list_coins(request(first.snapshot_id, first.cursor))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(final_page.root_record.is_empty() && final_page.coins.is_empty());
+        assert!(!final_page.has_more);
+        assert_eq!(final_page.cursor, vec![9; 32]);
     }
 
     /// A node that does not hold the application forwards the scan; when

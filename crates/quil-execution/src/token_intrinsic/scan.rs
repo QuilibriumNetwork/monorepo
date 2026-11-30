@@ -160,8 +160,12 @@ pub fn scan_page(
 pub enum WalletPage {
     /// A page listed against the application's root.
     Page(CoinPage),
-    /// No root and no coin: no confidential coin exists in the application.
-    NoRoot,
+    /// No root and no coin in the examined rows. An empty page can advance
+    /// through non-coin records until the retained snapshot is exhausted.
+    NoRoot {
+        cursor: Option<[u8; 32]>,
+        has_more: bool,
+    },
     /// No root, yet the store holds a coin: its root has not arrived.
     UnrootedCoins,
 }
@@ -173,13 +177,12 @@ pub fn unrooted_coins_error() -> QuilError {
     )
 }
 
-/// A rootless scan returns [`WalletPage::NoRoot`] after exhausting its
-/// candidate rows without finding a Coin. Coin rows can arrive before a root.
+/// A rootless scan returns [`WalletPage::NoRoot`] with a cursor after each
+/// bounded probe. Only `has_more == false` proves this snapshot has no Coin.
+/// Coin rows can arrive before a root.
 ///
-/// Only a fresh scan gets that answer. A continuation without a root is an
-/// error, and a rootless scan that finds a coin is
-/// [`WalletPage::UnrootedCoins`]: a store whose root has not arrived, not an
-/// empty application.
+/// A rootless scan that finds a coin is [`WalletPage::UnrootedCoins`]: a store
+/// whose root has not arrived, not an empty application.
 pub fn scan_wallet_page(
     snapshot: &dyn SnapshotReadable,
     network: &[u8; 32],
@@ -191,12 +194,9 @@ pub fn scan_wallet_page(
         return scan_page_with_root(snapshot, network, application, after, limits, root)
             .map(WalletPage::Page);
     }
-    if after.is_some() {
-        return Err(no_root());
-    }
     // Pages can contain only escrows. Check later rows before issuing an
-    // empty bootstrap.
-    let mut probe_after = None;
+    // empty bootstrap. Each request examines at most eight backend pages.
+    let mut probe_after = after.copied();
     for _ in 0..8 {
         let (coins, cursor, has_more) =
             scan_coins(snapshot, network, application, probe_after.as_ref(), limits)?;
@@ -204,13 +204,17 @@ pub fn scan_wallet_page(
             return Ok(WalletPage::UnrootedCoins);
         }
         if !has_more {
-            return Ok(WalletPage::NoRoot);
+            return Ok(WalletPage::NoRoot {
+                cursor,
+                has_more: false,
+            });
         }
         probe_after = cursor;
     }
-    Err(QuilError::ExecutionUnavailable(
-        "coin scan: no root and emptiness is not established within the probe budget; retry after root publication".into(),
-    ))
+    Ok(WalletPage::NoRoot {
+        cursor: probe_after,
+        has_more: true,
+    })
 }
 
 /// Internal index scan. Wallet pages continue to advertise the canonical root.
@@ -510,6 +514,90 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_rootless_scan_with_nine_non_coin_pages_can_continue() {
+        use super::super::escrow::StoredEscrow;
+        use quil_lattice_ct::confidential::{
+            memo::EscrowRecoveryMemo, pending_claim::EscrowPolicy,
+        };
+
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let state = HypergraphState::new(Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            Arc::new(NoopInclusionProver),
+        )));
+        let (network, application) = ([1; 32], [2; 32]);
+        let context = parameter_context(&network, &application);
+        let output = Output {
+            owner: [3; IDENTITY_BYTES],
+            commitment: CommitmentKey::derive(&context)
+                .commit(5, &AmountOpening::from_seed(&context, &[4; 32])),
+            memo: [0; 1115],
+        };
+        let mut escrow = StoredEscrow {
+            frame_number: 73,
+            output,
+            policy: EscrowPolicy {
+                recipient: [6; 897],
+                refund: [7; 897],
+                refund_after_global_frame: 100,
+            },
+            refund_recovery: EscrowRecoveryMemo {
+                owner: [8; IDENTITY_BYTES],
+                ciphertext: [9; 1115],
+            },
+        };
+        let disc = vertex_adds_discriminator().unwrap();
+        let mut addresses = std::collections::BTreeSet::new();
+        for frame in 100..165 {
+            escrow.policy.refund_after_global_frame = frame;
+            let (address, blob) = escrow.encode(&context).unwrap();
+            assert!(addresses.insert(address));
+            state.set(&application, &address, &disc, 0, blob).unwrap();
+        }
+        state.commit().unwrap();
+        state.abort();
+        state.crdt().commit(1).unwrap();
+
+        let snapshot = store.capture_snapshot().unwrap();
+        let first = scan_wallet_page(
+            snapshot.as_ref(),
+            &network,
+            &application,
+            None,
+            VertexPageLimits {
+                max_entries: 8,
+                max_bytes: 240 * 1024,
+            },
+        );
+        let WalletPage::NoRoot {
+            cursor: Some(cursor),
+            has_more: true,
+        } = first.unwrap()
+        else {
+            panic!("a rootless scan must continue after eight pages");
+        };
+        let last = scan_wallet_page(
+            snapshot.as_ref(),
+            &network,
+            &application,
+            Some(&cursor),
+            VertexPageLimits {
+                max_entries: 8,
+                max_bytes: 240 * 1024,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            last,
+            WalletPage::NoRoot {
+                cursor: Some(next),
+                has_more: false,
+            } if next > cursor
+        ));
+    }
+
+    #[test]
     fn a_rootless_scan_cannot_skip_a_coin_after_a_non_coin_page() {
         use super::super::escrow::StoredEscrow;
         use quil_lattice_ct::confidential::{
@@ -592,7 +680,10 @@ mod tests {
                     None,
                     limits
                 ),
-                Ok(WalletPage::NoRoot)
+                Ok(WalletPage::NoRoot {
+                    has_more: false,
+                    ..
+                })
             ),
             "escrows alone do not require a coin root"
         );
@@ -617,22 +708,27 @@ mod tests {
             ),
             "a bounded non-coin prefix cannot prove the application empty"
         );
-        assert!(
-            matches!(
-                scan_wallet_page(
-                    unrooted.as_ref(),
-                    &network,
-                    &application,
-                    None,
-                    VertexPageLimits {
-                        max_entries: 1,
-                        ..limits
-                    }
-                ),
-                Err(QuilError::ExecutionUnavailable(_))
+        let tiny = VertexPageLimits {
+            max_entries: 1,
+            ..limits
+        };
+        let WalletPage::NoRoot {
+            cursor: Some(cursor),
+            has_more: true,
+        } = scan_wallet_page(unrooted.as_ref(), &network, &application, None, tiny).unwrap()
+        else {
+            panic!("eight escrow pages must keep the rootless scan open");
+        };
+        assert!(matches!(
+            scan_wallet_page(
+                unrooted.as_ref(),
+                &network,
+                &application,
+                Some(&cursor),
+                tiny
             ),
-            "an exhausted rootless probe must not issue an empty bootstrap"
-        );
+            Ok(WalletPage::UnrootedCoins)
+        ));
 
         // Publishing the root exposes the existing Coin without rewriting it.
         roots::refresh_root(&state, &network, &application, snapshot_limits).unwrap();
@@ -1063,7 +1159,10 @@ mod tests {
         let empty = empty_store.capture_snapshot().unwrap();
         assert!(matches!(
             scan_wallet_page(empty.as_ref(), &network, &application, None, limits),
-            Ok(WalletPage::NoRoot)
+            Ok(WalletPage::NoRoot {
+                has_more: false,
+                ..
+            })
         ));
         assert!(matches!(
             snapshot_root(empty.as_ref(), &network, &application),
@@ -1077,7 +1176,10 @@ mod tests {
                 Some(&[1; 32]),
                 limits
             ),
-            Err(QuilError::NotFound(_))
+            Ok(WalletPage::NoRoot {
+                has_more: false,
+                ..
+            })
         ));
 
         let (_dir, _db, store, _, _) = store_with_coin(false);

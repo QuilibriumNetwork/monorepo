@@ -124,16 +124,6 @@ fn event_bytes(blob_len: usize) -> usize {
 /// Configure the journal before exposing the store. A clean restart keeps
 /// the existing cursor epoch.
 pub(crate) fn configure(db: &CoordinatedDb, enabled: bool) -> Result<()> {
-    if db.get(SNAPSHOT_INSTALL_STATE).map_err(error)?.is_none() {
-        let snapshot_request = [INSTALL_REQUESTS, b"snapshot-install"].concat();
-        let snapshot_scope = [INSTALL_SCOPES, b"snapshot-install"].concat();
-        let request = db.get(&snapshot_request).map_err(error)?;
-        let scope = db.get(&snapshot_scope).map_err(error)?;
-        let legacy_import = legacy_snapshot_import_pending(request.as_deref(), scope.as_deref());
-        if legacy_import {
-            db.put(SNAPSHOT_INSTALL_STATE, b"1").map_err(error)?;
-        }
-    }
     let canonical_import_pending = db
         .get(SNAPSHOT_INSTALL_STATE)
         .map_err(error)?
@@ -389,10 +379,6 @@ pub(crate) fn completed_snapshot_import(value: &[u8]) -> bool {
     value == b"0"
 }
 
-fn legacy_snapshot_import_pending(request: Option<&[u8]>, scope: Option<&[u8]>) -> bool {
-    request == Some(&[1]) || (request != Some(&[0]) && scope == Some(b"1"))
-}
-
 /// A semantic state replacement invalidates all cursors of this local store.
 pub fn reset(db: &CoordinatedDb) -> Result<()> {
     if db.has_local_projection(NAMESPACE).map_err(error)? {
@@ -464,20 +450,9 @@ pub(crate) fn is_installing(
 /// A missing watermark leaves incremental discovery unavailable.
 pub fn snapshot_cursor(snapshot: &dyn SnapshotReadable, domain: &[u8; 32]) -> Result<Vec<u8>> {
     let import_state = snapshot.read_record(SNAPSHOT_INSTALL_STATE)?;
-    let completed = import_state
-        .as_deref()
-        .is_some_and(completed_snapshot_import);
-    let legacy_import = if completed {
-        false
-    } else {
-        let request = snapshot.read_record(&[INSTALL_REQUESTS, b"snapshot-install"].concat())?;
-        let scope = snapshot.read_record(&[INSTALL_SCOPES, b"snapshot-install"].concat())?;
-        legacy_snapshot_import_pending(request.as_deref(), scope.as_deref())
-    };
     if import_state
         .as_deref()
         .is_some_and(|value| !completed_snapshot_import(value))
-        || legacy_import
     {
         return Err(QuilError::ExecutionUnavailable(
             "Coin scan snapshot contains an incomplete snapshot import".into(),

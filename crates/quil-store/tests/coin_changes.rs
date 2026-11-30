@@ -772,7 +772,28 @@ fn snapshot_import_missing_staging_is_an_error_while_its_scope_is_active() {
         "a missing retry source must not report successful installation"
     );
     let snapshot = RocksHypergraphSnapshot::capture(db.clone()).unwrap();
-    assert!(coin_changes::snapshot_cursor(&snapshot, &[1; 32]).is_err());
+    assert!(coin_changes::snapshot_cursor(&snapshot, &[1; 32])
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_legacy_snapshot_scope_alone_does_not_invent_a_canonical_import() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = RocksDb::open_with_coin_changes(directory.path(), true).unwrap();
+    coin_changes::begin_install(&store.inner(), b"snapshot-install").unwrap();
+    drop(store);
+
+    let reopened = RocksDb::open_with_coin_changes(directory.path(), true).unwrap();
+    assert!(reopened
+        .inner()
+        .get(coin_changes::SNAPSHOT_INSTALL_STATE)
+        .unwrap()
+        .is_none());
+    let snapshot = RocksHypergraphSnapshot::capture(reopened.inner()).unwrap();
+    assert!(coin_changes::snapshot_cursor(&snapshot, &[1; 32])
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -1691,6 +1712,30 @@ fn private_maintenance_keeps_prior_durable_scope_visible_without_read_budget() {
             .unwrap(),
         1u64.to_be_bytes()
     );
+}
+
+#[test]
+fn oversized_private_maintenance_rejects_commit_without_an_untracked_fence() {
+    let db = memory_store();
+    let before = cursor(&db, 1);
+    let overlay =
+        std::sync::Arc::new(ExecutionOverlay::capture(db.clone(), overlay_limits()).unwrap());
+    let branch = quil_store::OverlayHypergraphStore::new(overlay.clone());
+    for index in 0..512 {
+        branch
+            .set_coin_changes_installing(format!("scope/{index:03}").as_bytes(), true)
+            .unwrap();
+    }
+    assert!(branch
+        .set_coin_changes_installing(b"scope/512", true)
+        .is_err());
+    assert!(!overlay.execution_healthy());
+    assert!(overlay.prepare_commit().is_err());
+    assert!(db
+        .get(b"quil/local/coin-changes/v1/install-overflow")
+        .unwrap()
+        .is_none());
+    assert_eq!(cursor(&db, 1), before);
 }
 
 #[test]
