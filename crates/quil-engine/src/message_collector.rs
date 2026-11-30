@@ -7329,6 +7329,94 @@ mod tests {
         );
     }
 
+    /// A committee handoff leaving the reserve frees its part: with the
+    /// room outside the reserve still full, removing the held handoffs
+    /// lets a new one in. A part that kept them would refuse handoffs for
+    /// the rank's life, and ranks have stalled for 10 to 25 minutes.
+    #[test]
+    fn a_handoff_leaving_the_reserve_frees_its_part() {
+        let mc = global_collector();
+        let next = fill_unreserved(&mc, 1, 0);
+        let mut held = Vec::new();
+        let refused = (0..HANDOFF_MESSAGES_PER_RANK as u32 + 8).find_map(|id| {
+            let data = handoff_bundle(id, 64 << 10);
+            match mc.add_message_outcome(1, data.clone()) {
+                SubmitOutcome::Accepted => {
+                    held.push(data);
+                    None
+                }
+                outcome => Some(outcome),
+            }
+        });
+        assert_eq!(
+            refused,
+            Some(SubmitOutcome::Filtered(Refusal::ShareFull(Share::Handoff))),
+            "premise: handoffs fill their part of the reserve"
+        );
+        mc.remove(&held);
+        let mut other = vec![0u8; 4096];
+        other[..4].copy_from_slice(&next.to_be_bytes());
+        assert_eq!(
+            mc.add_message_outcome(1, other),
+            SubmitOutcome::Filtered(Refusal::ShareFull(Share::Unreserved)),
+            "premise: the room outside the reserve stays full"
+        );
+        let handoff = mc.buffers.read().unwrap()[&1].shares.handoff;
+        let outcome = mc.add_message_outcome(1, handoff_bundle(u32::MAX, 64 << 10));
+        eprintln!(
+            "REACH handoff-freed removed={} handoff={handoff:?} outcome={outcome:?}",
+            held.len()
+        );
+        assert!(
+            handoff == (0, 0) && outcome == SubmitOutcome::Accepted,
+            "HANDOFF-FREED: {} handoffs removed left {handoff:?} held, a new one {outcome:?}",
+            held.len()
+        );
+    }
+
+    /// Only bundles of committee handoffs alone take the reserve: one
+    /// bundled with another kind is refused like any other message once
+    /// the room outside the reserve is full, so other requests cannot
+    /// ride into the reserve beside a handoff.
+    #[test]
+    fn a_handoff_bundled_with_another_kind_takes_no_reserve() {
+        use quil_execution::global_intrinsic::handoff::{
+            TYPE_COMMITTEE_HANDOFF, TYPE_PRESENCE_REPORT,
+        };
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let mc = global_collector();
+        fill_unreserved(&mc, 1, 0);
+        assert_eq!(
+            mc.add_message_outcome(1, handoff_bundle(1, 4096)),
+            SubmitOutcome::Accepted,
+            "premise: a handoff alone takes the reserve"
+        );
+        let request = |inner_type_prefix: u32| {
+            let mut inner_bytes = inner_type_prefix.to_be_bytes().to_vec();
+            inner_bytes.resize(4096, 0);
+            Some(CanonicalMessageRequest {
+                inner_type_prefix,
+                inner_bytes,
+            })
+        };
+        let mixed = CanonicalMessageBundle {
+            requests: vec![
+                request(TYPE_COMMITTEE_HANDOFF),
+                request(TYPE_PRESENCE_REPORT),
+            ],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let outcome = mc.add_message_outcome(1, mixed);
+        eprintln!("REACH handoff-mixed outcome={outcome:?}");
+        assert_eq!(
+            outcome,
+            SubmitOutcome::Filtered(Refusal::ShareFull(Share::Unreserved)),
+            "HANDOFF-MIXED: a handoff bundled with another kind took the reserve"
+        );
+    }
+
     /// The collector's line refusing submits over class shares names the
     /// first refusal since its previous line, with what that rank held by
     /// kind, beside its own refusal's rank. On 2026-11-29 a line named a
