@@ -5009,7 +5009,12 @@ impl MessageCollector {
         // Capacity messages go last, behind every storage epoch proof in the
         // seal budget, and only up to their share: until 2026-11-08 five
         // capacity certificates filled the seal budget ahead of members'
-        // storage epoch proofs.
+        // storage epoch proofs. Within their share they go oldest first: a
+        // collector drops one 10 finalized frames after its rank, and its
+        // sender waits up to 120 frames to send it again. Taken newest
+        // first, those that later arrivals passed over aged out untaken,
+        // and sectors waited days for their certificates (2026-11-30).
+        capacity.sort_unstable_by_key(|c| (c.0, c.1));
         let (mut capacity_taken, mut capacity_bytes, mut capacity_left) = (0usize, 0usize, 0usize);
         for candidate in capacity {
             let len = candidate.2.data.len();
@@ -7274,6 +7279,75 @@ mod tests {
             "class-share proposal-share: a proposal takes {capacity_bytes} bytes of capacity messages"
         );
         assert!(capacity_bytes > 0, "capacity messages still ride");
+    }
+
+    /// What a proposal at `rank` takes of `certificates`, with `max_bytes`
+    /// of room.
+    fn certificates_taken(
+        mc: &MessageCollector,
+        rank: u64,
+        max_bytes: usize,
+        certificates: &[Vec<u8>],
+    ) -> Vec<usize> {
+        let taken: Vec<Vec<u8>> = mc
+            .snapshot_for_proposal(rank, max_bytes, 1000, None, &[])
+            .unwrap()
+            .into_iter()
+            .map(|(data, _)| data)
+            .collect();
+        let picked: Vec<usize> = (0..certificates.len())
+            .filter(|&i| taken.contains(&certificates[i]))
+            .collect();
+        eprintln!("REACH capacity-order rank={rank} max_bytes={max_bytes} taken={picked:?}");
+        picked
+    }
+
+    /// Capacity certificates at three ranks with room for two: a proposal
+    /// takes the two oldest. Taken newest first, the oldest aged out of the
+    /// collector untaken.
+    #[test]
+    fn a_proposal_takes_the_oldest_capacity_certificates_first() {
+        let mc = global_collector();
+        let certificates: Vec<Vec<u8>> = (1..=3u8)
+            .map(|member| capacity_bundle(member, 1, 0, 800_000))
+            .collect();
+        for (rank, certificate) in (1..).zip(&certificates) {
+            assert_eq!(
+                mc.add_message_outcome(rank, certificate.clone()),
+                SubmitOutcome::Accepted
+            );
+        }
+        assert_eq!(
+            certificates_taken(&mc, 3, 12 << 20, &certificates),
+            [0, 1],
+            "CAPACITY-NEWEST-FIRST: a proposal took later certificates over the oldest"
+        );
+    }
+
+    /// A capacity certificate that full proposals passed over rides with
+    /// the next one that has room, ahead of certificates that arrived after
+    /// it.
+    #[test]
+    fn a_capacity_certificate_passed_over_rides_before_later_ones() {
+        let mc = global_collector();
+        let certificates: Vec<Vec<u8>> = (1..=4u8)
+            .map(|member| capacity_bundle(member, 1, 0, 800_000))
+            .collect();
+        for (rank, certificate) in (1..).zip(&certificates) {
+            assert_eq!(
+                mc.add_message_outcome(rank, certificate.clone()),
+                SubmitOutcome::Accepted
+            );
+            assert!(
+                certificates_taken(&mc, rank, 500_000, &certificates).is_empty(),
+                "a full proposal has no room for a certificate"
+            );
+        }
+        assert_eq!(
+            certificates_taken(&mc, 4, 12 << 20, &certificates),
+            [0, 1],
+            "CAPACITY-NEWEST-FIRST: a certificate passed over 4 times waited behind later ones"
+        );
     }
 
     /// A storage epoch proof of `len` proof bytes, distinct for each `id`.
