@@ -997,13 +997,14 @@ impl P2PNode {
             );
             traffic_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut traffic_logged = loop_gossip_traffic.snapshot();
-            // Direct delivery state: sends awaiting their outcome, by bitmask;
+            // Direct delivery state: sends awaiting their outcome, by bitmask,
+            // with when each was sent;
             // peers that lack the protocol or answer only "queued" on a bitmask
             // (until `UNSUPPORTED_RETRY_AFTER`); and the bitmasks this node takes
             // direct messages on.
             let mut direct_pending: std::collections::HashMap<
                 libp2p::request_response::OutboundRequestId,
-                (Vec<u8>, bool, oneshot::Sender<crate::direct::DirectOutcome>),
+                (Vec<u8>, bool, std::time::Instant, oneshot::Sender<crate::direct::DirectOutcome>),
             > = std::collections::HashMap::new();
             let mut direct_allowed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
             // Per-peer budgets of inbound direct messages, and the receive
@@ -1570,9 +1571,9 @@ impl P2PNode {
                                             }
                                         }
                                         Event::Message { peer, message: Message::Response { request_id, response }, .. } => {
-                                            if let Some((bitmask, needs_taken, ack)) = direct_pending.remove(&request_id) {
+                                            if let Some((bitmask, needs_taken, sent, ack)) = direct_pending.remove(&request_id) {
                                                 let outcome = DirectOutcome::answered(response);
-                                                lock_answers(&direct_answers).note(peer, &bitmask, outcome, needs_taken, std::time::Instant::now());
+                                                lock_answers(&direct_answers).note(peer, &bitmask, outcome, needs_taken, sent, std::time::Instant::now());
                                                 direct_stats.note(outcome);
                                                 let _ = ack.send(outcome);
                                             }
@@ -1581,7 +1582,8 @@ impl P2PNode {
                                             let outcome = match error {
                                                 OutboundFailure::UnsupportedProtocols => {
                                                     // Kept per peer: the bitmask does not matter.
-                                                    lock_answers(&direct_answers).note(peer, &[], DirectOutcome::Unsupported, false, std::time::Instant::now());
+                                                    let now = std::time::Instant::now();
+                                                    lock_answers(&direct_answers).note(peer, &[], DirectOutcome::Unsupported, false, now, now);
                                                     DirectOutcome::Unsupported
                                                 }
                                                 OutboundFailure::DialFailure => DirectOutcome::NotConnected,
@@ -1590,7 +1592,7 @@ impl P2PNode {
                                                     DirectOutcome::Failed
                                                 }
                                             };
-                                            if let Some((_, _, ack)) = direct_pending.remove(&request_id) {
+                                            if let Some((_, _, _, ack)) = direct_pending.remove(&request_id) {
                                                 direct_stats.note(outcome);
                                                 let _ = ack.send(outcome);
                                             }
@@ -1732,7 +1734,7 @@ impl P2PNode {
                                             &peer,
                                             crate::direct::DirectRequest { bitmask: bitmask.clone(), data },
                                         );
-                                        direct_pending.insert(id, (bitmask, needs_taken, ack));
+                                        direct_pending.insert(id, (bitmask, needs_taken, std::time::Instant::now(), ack));
                                     }
                                 }
                             }

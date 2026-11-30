@@ -53,7 +53,9 @@ pub const UNSUPPORTED_RETRY_AFTER: std::time::Duration = std::time::Duration::fr
 /// [`DIRECT_TAKE_WAIT`], or its queue was low), unlike a missing protocol.
 pub const REFUSED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// Refusals in a row, each within [`REFUSED_RETRY_AFTER`] of the last, after
-/// which a peer is skipped: one refusal can be a single stalled take.
+/// which a peer is skipped: one refusal can be a single stalled take. A
+/// refusal of a send started before the previous refusal was noted does not
+/// count: one stall refuses every send already in flight.
 pub const REFUSALS_TO_SKIP: u32 = 2;
 
 /// How long one member's direct send of a small committee message (a vote,
@@ -358,7 +360,7 @@ impl DirectStats {
 /// bitmask (an earlier build, or a node whose standalone worker for that
 /// shard is one); for [`REFUSED_RETRY_AFTER`], for a send that needs a take,
 /// those that refused [`REFUSALS_TO_SKIP`] such sends on its bitmask in a
-/// row. Such a send would cost a copy that serves nothing, and its sender
+/// row, each sent after the previous refusal. Such a send would cost a copy that serves nothing, and its sender
 /// sends the gossip copy anyway. A send that needs no take (a resolver
 /// message) neither counts a refusal nor is skipped for one. An answer
 /// "taken" on a bitmask forgets that bitmask's "queued" and refusals: a
@@ -375,14 +377,15 @@ pub struct DirectAnswers {
 }
 
 impl DirectAnswers {
-    /// Remember what `peer` answered at `now` to a send on `bitmask` that
-    /// `needs_taken` or not.
+    /// Remember what `peer` answered at `now` to a send on `bitmask`, started
+    /// at `sent`, that `needs_taken` or not.
     pub fn note(
         &mut self,
         peer: PeerId,
         bitmask: &[u8],
         outcome: DirectOutcome,
         needs_taken: bool,
+        sent: Instant,
         now: Instant,
     ) {
         match outcome {
@@ -401,7 +404,12 @@ impl DirectAnswers {
                 let (count, last) = self
                     .refused
                     .entry((peer, bitmask.to_vec()))
-                    .or_insert((0, now));
+                    .or_insert((0, sent));
+                if sent < *last {
+                    // In flight when the previous refusal was noted: the
+                    // same stall, not a refusal in a row.
+                    return;
+                }
                 if now.saturating_duration_since(*last) >= REFUSED_RETRY_AFTER {
                     *count = 0;
                 }
@@ -636,10 +644,14 @@ mod tests {
         let start = Instant::now();
         let shard = b"shard".as_slice();
         let (earlier, without, upgraded) = (PeerId::random(), PeerId::random(), PeerId::random());
-        peers.note(earlier, shard, DirectOutcome::Queued, true, start);
-        peers.note(without, shard, DirectOutcome::Unsupported, true, start);
-        peers.note(upgraded, shard, DirectOutcome::Queued, true, start);
-        peers.note(upgraded, shard, DirectOutcome::Delivered, true, start);
+        for (peer, answer) in [
+            (earlier, DirectOutcome::Queued),
+            (without, DirectOutcome::Unsupported),
+            (upgraded, DirectOutcome::Queued),
+            (upgraded, DirectOutcome::Delivered),
+        ] {
+            peers.note(peer, shard, answer, true, start, start);
+        }
         for (row, peer, needs_taken, skipped) in [
             (
                 "a queued peer, a vote",
@@ -691,8 +703,8 @@ mod tests {
         let now = Instant::now();
         let (earlier_worker, later_worker) = (b"shard a".as_slice(), b"shard b".as_slice());
         let node = PeerId::random();
-        peers.note(node, earlier_worker, DirectOutcome::Queued, true, now);
-        peers.note(node, later_worker, DirectOutcome::Delivered, true, now);
+        peers.note(node, earlier_worker, DirectOutcome::Queued, true, now, now);
+        peers.note(node, later_worker, DirectOutcome::Delivered, true, now, now);
         assert_eq!(
             peers.skip(&node, earlier_worker, true, now),
             Some(DirectOutcome::Unsupported),
@@ -703,6 +715,40 @@ mod tests {
             None,
             "a vote for the later worker's shard is still sent"
         );
+    }
+
+    /// Refusals are in a row only when the second comes within
+    /// [`REFUSED_RETRY_AFTER`] of the first: a peer that refused once and
+    /// again a window or more later stalled twice, and is still asked; one
+    /// that refused again just within the window is skipped.
+    #[test]
+    fn refusals_a_window_or_more_apart_are_not_in_a_row() {
+        let shard = b"shard".as_slice();
+        let window = REFUSED_RETRY_AFTER;
+        let second = std::time::Duration::from_secs(1);
+        for (row, apart, skipped) in [
+            ("a window apart", window, None),
+            ("more than a window apart", window + second, None),
+            (
+                "just within the window",
+                window - std::time::Duration::from_millis(1),
+                Some(DirectOutcome::Refused),
+            ),
+        ] {
+            let mut peers = DirectAnswers::default();
+            let peer = PeerId::random();
+            let start = Instant::now();
+            peers.note(peer, shard, DirectOutcome::Refused, true, start, start);
+            // Sent after the first refusal was noted, answered `apart` after it.
+            let again = start + apart;
+            let sent = again - DIRECT_TAKE_WAIT;
+            peers.note(peer, shard, DirectOutcome::Refused, true, sent, again);
+            assert_eq!(
+                peers.skip(&peer, shard, true, again),
+                skipped,
+                "refusals_apart_skipped: {row}"
+            );
+        }
     }
 
     #[test]

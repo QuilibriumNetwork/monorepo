@@ -795,12 +795,13 @@ mod tests {
                 return skipped;
             }
             self.sent.lock().push((peer, data));
+            let sent = self.now();
             let (delay, outcome) = self.answers[&peer];
             tokio::time::sleep(delay).await;
             let now = self.now();
             self.skipping
                 .lock()
-                .note(peer, &topic, outcome, needs_taken, now);
+                .note(peer, &topic, outcome, needs_taken, sent, now);
             outcome
         }
 
@@ -1320,6 +1321,40 @@ mod tests {
                 "one_refusal_skipped: vote {round} went to {direct} of 4 members directly"
             );
         }
+    }
+
+    /// One stall of a member's application refuses every send already in
+    /// flight to it, as two messages a member sends together (a
+    /// notarization and its finalize vote): both refused are one refusal,
+    /// not two in a row, so the next vote still goes to each member
+    /// directly.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_of_sends_in_flight_together_are_one_refusal() {
+        let filter = [1u8; 32];
+        let committee = members(1, 4);
+        let mut sender = Peers::answering(&committee, Duration::ZERO, DirectOutcome::Delivered);
+        let stall = quil_p2p::direct::DIRECT_TAKE_WAIT;
+        sender
+            .answers
+            .insert(committee[0].0, (stall, DirectOutcome::Refused));
+        let peers = mapped(&committee);
+        let recipients = keys(&committee);
+        tokio::join!(
+            send_committee(&sender, &peers, 0, &filter, 1, b"notarization", &recipients),
+            send_committee(&sender, &peers, 0, &filter, 0, b"finalize", &recipients),
+        );
+        assert_eq!(
+            sender.sent.lock().len(),
+            8,
+            "both messages went to each member"
+        );
+        send_committee(&sender, &peers, 0, &filter, 0, b"next vote", &recipients).await;
+        println!("REACH committee send");
+        let direct = sender.sent.lock().len() - 8;
+        assert_eq!(
+            direct, 4,
+            "stall_counted_twice: the next vote went to {direct} of 4 members directly"
+        );
     }
 
     /// A member that refuses consensus sends on a topic in a row is not
