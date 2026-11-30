@@ -92,6 +92,12 @@ struct CollectedMessage {
     seal: bool,
     /// Its share of a rank and of a proposal.
     class: Class,
+    /// What it carries, for its rank's fill by kind.
+    kind: Kind,
+    /// A committee handoff held in its rank's reserve
+    /// ([`HANDOFF_BYTES_PER_RANK`]), not the room outside it: set as its
+    /// rank buffer takes it ([`RankBuffer::add`]).
+    reserve: bool,
     /// For a persistent-sector capacity message: its member, and which
     /// precommit it is.
     capacity: Option<CapacityParts>,
@@ -181,6 +187,10 @@ impl CollectedMessage {
             Class::Capacity
         } else if proof || kinds.epoch_proof {
             Class::Reserved
+        } else if kinds.kind
+            == Kind::Global(quil_execution::global_engine::MessageKindGlobal::CommitteeHandoff)
+        {
+            Class::Handoff
         } else {
             Class::Other
         };
@@ -192,6 +202,8 @@ impl CollectedMessage {
             verified: false,
             seal: kinds.seal,
             class,
+            kind: kinds.kind,
+            reserve: false,
             capacity: kinds.capacity,
             prover: true,
             window_end: kinds.window_end,
@@ -305,8 +317,115 @@ enum Class {
     /// capped per rank and per member. On 2026-11-08 they filled every
     /// archive's rank buffer, and shard headers were refused.
     Capacity,
+    /// Committee handoffs (bundles of `committee_handoff` requests only),
+    /// which successor committees wait on: once the room outside the
+    /// reserve is full, they take their own part of it
+    /// ([`HANDOFF_BYTES_PER_RANK`]).
+    Handoff,
     /// Anything else.
     Other,
+}
+
+/// What a message carries, for a rank's fill by kind in the collector's
+/// line refusing submits over class shares: the GLOBAL kind its requests
+/// share, several kinds, or none it names (unreadable, empty or unknown).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kind {
+    Global(quil_execution::global_engine::MessageKindGlobal),
+    Mixed,
+    #[default]
+    Other,
+}
+
+/// The kinds a rank's fill counts: every GLOBAL kind, mixed and other.
+const KINDS: usize = quil_execution::global_engine::MessageKindGlobal::all().len() + 2;
+
+impl Kind {
+    /// The kind `bundle`'s requests carry.
+    fn of(bundle: &quil_execution::message_envelope::CanonicalMessageBundle) -> Self {
+        use quil_execution::global_engine::peek_global_message_kind;
+        let mut kinds = bundle.requests.iter().map(|request| {
+            request.as_ref().and_then(|request| {
+                peek_global_message_kind(&request.inner_type_prefix.to_be_bytes()).ok()
+            })
+        });
+        let Some(Some(first)) = kinds.next() else {
+            return Self::Other;
+        };
+        let mut kind = Self::Global(first);
+        for next in kinds {
+            match next {
+                Some(next) if next == first => {}
+                Some(_) => kind = Self::Mixed,
+                None => return Self::Other,
+            }
+        }
+        kind
+    }
+
+    /// Its place in a rank's fill ([`Fill`]).
+    fn index(self) -> usize {
+        use quil_execution::global_engine::MessageKindGlobal;
+        match self {
+            Self::Global(kind) => MessageKindGlobal::all()
+                .iter()
+                .position(|k| *k == kind)
+                .unwrap_or(KINDS - 1),
+            Self::Mixed => KINDS - 2,
+            Self::Other => KINDS - 1,
+        }
+    }
+
+    /// Its name in a log line.
+    fn label(index: usize) -> &'static str {
+        use quil_execution::global_engine::MessageKindGlobal;
+        match MessageKindGlobal::all().get(index) {
+            Some(kind) => kind.label(),
+            None if index == KINDS - 2 => "mixed",
+            None => "other",
+        }
+    }
+}
+
+/// The kind of the request bundle `data`, as log lines name it
+/// (`committee_handoff`, `shard`, ...): `mixed` for several kinds, `other`
+/// for an unreadable bundle or one naming no GLOBAL kind.
+pub fn message_kind(data: &[u8]) -> &'static str {
+    let kind = quil_execution::message_envelope::CanonicalMessageBundle::from_canonical_bytes(data)
+        .map_or(Kind::Other, |bundle| Kind::of(&bundle));
+    Kind::label(kind.index())
+}
+
+/// What a rank holds of each kind ([`Kind`]), as (messages, bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fill([(usize, usize); KINDS]);
+
+impl Default for Fill {
+    fn default() -> Self {
+        Self([(0, 0); KINDS])
+    }
+}
+
+impl std::fmt::Display for Fill {
+    /// `kind=messages/bytes` for each kind held, most bytes first, or `none`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut held: Vec<(usize, (usize, usize))> = self
+            .0
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, (count, _))| *count > 0)
+            .collect();
+        if held.is_empty() {
+            return f.write_str("none");
+        }
+        held.sort_by_key(|(index, (_, bytes))| (std::cmp::Reverse(*bytes), *index));
+        let parts: Vec<String> = held
+            .iter()
+            .map(|(index, (count, bytes))| format!("{}={count}/{bytes}", Kind::label(*index)))
+            .collect();
+        f.write_str(&parts.join(","))
+    }
 }
 
 /// What a persistent-sector capacity message names.
@@ -353,6 +472,8 @@ struct StorageKinds {
     seat_parts: Vec<Vec<([u8; 32], u64)>>,
     /// They prove more seats than that; the rest are not in `seat_keys`.
     too_many_seats: bool,
+    /// What the bundle carries ([`Kind::of`]).
+    kind: Kind,
 }
 
 /// A window ending at `end` has ended by `frame`, the next GLOBAL frame to
@@ -410,12 +531,14 @@ fn storage_kinds_with(data: &[u8], seats: bool) -> StorageKinds {
         seat_keys: Vec::new(),
         seat_parts: Vec::new(),
         too_many_seats: false,
+        kind: Kind::Other,
     };
     let Ok(bundle) =
         quil_execution::message_envelope::CanonicalMessageBundle::from_canonical_bytes(data)
     else {
         return kinds;
     };
+    kinds.kind = Kind::of(&bundle);
     let only = bundle.requests.len() == 1;
     // Every request so far is a proof whose seat parts were read.
     let mut every_proof = !bundle.requests.is_empty();
@@ -1026,16 +1149,30 @@ const MAX_BYTES_PER_RANK: usize = 64 * 1024 * 1024;
 /// covers both shares and [`HEADER_BYTES_PER_RANK`] beside them. A quarter
 /// of the rank (16 MiB) no longer did once the shares grew to 22 MiB
 /// (2026-11-15): with both full beside a flood, every header was refused.
-/// The other classes keep 36 MiB, three proposals' worth.
-const RESERVED_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 4;
-const RESERVED_BYTES_PER_RANK: usize = 28 << 20;
+/// It also holds the committee handoffs' part ([`HANDOFF_BYTES_PER_RANK`])
+/// beside them. The other classes keep 34 MiB, nearly three proposals'
+/// worth.
+const RESERVED_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 4 + HANDOFF_MESSAGES_PER_RANK;
+const RESERVED_BYTES_PER_RANK: usize = (28 << 20) + HANDOFF_BYTES_PER_RANK;
+
+/// The part of a rank's reserved room committee handoffs ([`Class::Handoff`])
+/// may hold once the room outside the reserve is full. Successor committees
+/// wait on each closing committee's handoff; at each epoch boundary every
+/// closing member sends one. On 2026-11-29, 656 of 665 refusals of an
+/// archive's boundary burst were the room outside the reserve full while
+/// the reserve had room, and each refused handoff waited about 30 s for a
+/// resend. The reserve grows by this part, so the room shard frame headers
+/// and storage epoch proofs keep is unchanged.
+const HANDOFF_MESSAGES_PER_RANK: usize = 1024;
+const HANDOFF_BYTES_PER_RANK: usize = 2 << 20;
 
 /// Bytes of a rank's reserved room shard frame headers keep with both shares
 /// of held storage epoch proofs full: what they kept before the shares grew
 /// (16 MiB less 6 and 4 MiB).
 const HEADER_BYTES_PER_RANK: usize = 6 << 20;
 const _: () = assert!(
-    SEAL_BYTES_HELD + OTHER_SEAL_BYTES_HELD + HEADER_BYTES_PER_RANK <= RESERVED_BYTES_PER_RANK
+    SEAL_BYTES_HELD + OTHER_SEAL_BYTES_HELD + HEADER_BYTES_PER_RANK + HANDOFF_BYTES_PER_RANK
+        <= RESERVED_BYTES_PER_RANK
 );
 
 /// The share of a rank persistent-sector capacity messages may hold. A
@@ -1421,6 +1558,9 @@ pub enum Share {
     /// One sender's storage epoch proofs held across all ranks
     /// ([`SEAL_BYTES_PER_SENDER`]), or its copy of a seat it holds a proof of.
     Sender,
+    /// The committee handoffs' part of the reserve
+    /// ([`HANDOFF_BYTES_PER_RANK`]), with the room outside it full.
+    Handoff,
 }
 
 impl Share {
@@ -1431,7 +1571,7 @@ impl Share {
     pub fn expected(self) -> bool {
         match self {
             Share::Seals | Share::OtherSeals | Share::Sender => true,
-            Share::Unreserved | Share::Capacity | Share::Member => false,
+            Share::Unreserved | Share::Capacity | Share::Member | Share::Handoff => false,
         }
     }
 
@@ -1441,7 +1581,11 @@ impl Share {
     pub fn capacity(self) -> bool {
         match self {
             Share::Capacity | Share::Member => true,
-            Share::Unreserved | Share::Seals | Share::OtherSeals | Share::Sender => false,
+            Share::Unreserved
+            | Share::Seals
+            | Share::OtherSeals
+            | Share::Sender
+            | Share::Handoff => false,
         }
     }
 
@@ -1458,7 +1602,8 @@ impl Share {
             | Share::Unreserved
             | Share::Capacity
             | Share::Member
-            | Share::Sender => false,
+            | Share::Sender
+            | Share::Handoff => false,
         }
     }
 }
@@ -1466,8 +1611,13 @@ impl Share {
 /// What a rank buffer holds of each class with a share, as (messages, bytes).
 #[derive(Default)]
 struct Shares {
-    /// Outside [`Class::Reserved`].
+    /// Outside [`Class::Reserved`], but for committee handoffs held in the
+    /// reserve.
     unreserved: (usize, usize),
+    /// Committee handoffs held in the reserve ([`CollectedMessage::reserve`]).
+    handoff: (usize, usize),
+    /// Every held message, by kind.
+    kinds: Fill,
     /// Capacity messages, in all and by member and sender
     /// ([`CapacityParts::share`]).
     capacity: (usize, usize),
@@ -1644,7 +1794,9 @@ impl SenderSeals {
             Share::Sender => "its sender holds other proofs",
             Share::Seals => "the active provers' share is full",
             Share::OtherSeals => "other senders' share is full",
-            Share::Unreserved | Share::Capacity | Share::Member => "its rank's share is full",
+            Share::Unreserved | Share::Capacity | Share::Member | Share::Handoff => {
+                "its rank's share is full"
+            }
         }
     }
 }
@@ -1732,7 +1884,13 @@ impl Seals {
 impl Shares {
     fn add(&mut self, message: &CollectedMessage) {
         let len = message.data.len();
-        if message.class != Class::Reserved {
+        let held = &mut self.kinds.0[message.kind.index()];
+        held.0 += 1;
+        held.1 += len;
+        if message.reserve {
+            self.handoff.0 += 1;
+            self.handoff.1 += len;
+        } else if message.class != Class::Reserved {
             self.unreserved.0 += 1;
             self.unreserved.1 += len;
         }
@@ -1765,7 +1923,13 @@ impl Shares {
 
     fn remove(&mut self, message: &CollectedMessage) {
         let len = message.data.len();
-        if message.class != Class::Reserved {
+        let held = &mut self.kinds.0[message.kind.index()];
+        held.0 -= 1;
+        held.1 -= len;
+        if message.reserve {
+            self.handoff.0 -= 1;
+            self.handoff.1 -= len;
+        } else if message.class != Class::Reserved {
             self.unreserved.0 -= 1;
             self.unreserved.1 -= len;
         }
@@ -1871,9 +2035,9 @@ impl RankBuffer {
     }
 
     /// The share of this rank `message` would go over, if any: messages
-    /// outside [`Class::Reserved`] stay out of the reserved room, and
-    /// capacity messages within their share and their member's from their
-    /// sender.
+    /// outside [`Class::Reserved`] stay out of the reserved room but for
+    /// committee handoffs within their part of it, and capacity messages
+    /// within their share and their member's from their sender.
     fn over_share(&self, message: &CollectedMessage) -> Option<Share> {
         let len = message.data.len();
         let over = |(count, bytes): (usize, usize), max_count: usize, max_bytes: usize| {
@@ -1882,12 +2046,16 @@ impl RankBuffer {
         if message.class == Class::Reserved {
             return None;
         }
-        if over(
-            self.shares.unreserved,
-            MAX_MESSAGES_PER_RANK - RESERVED_MESSAGES_PER_RANK,
-            MAX_BYTES_PER_RANK - RESERVED_BYTES_PER_RANK,
-        ) {
-            return Some(Share::Unreserved);
+        if self.unreserved_full(len) {
+            if message.class != Class::Handoff {
+                return Some(Share::Unreserved);
+            }
+            return over(
+                self.shares.handoff,
+                HANDOFF_MESSAGES_PER_RANK,
+                HANDOFF_BYTES_PER_RANK,
+            )
+            .then_some(Share::Handoff);
         }
         let parts = message.capacity.as_ref()?;
         if over(
@@ -1913,8 +2081,17 @@ impl RankBuffer {
         None
     }
 
-    /// Add a message if not already seen and the rank isn't over its cap.
-    fn add(&mut self, message: CollectedMessage) -> AddOutcome {
+    /// The room outside the reserve has none for a message of `len` bytes.
+    fn unreserved_full(&self, len: usize) -> bool {
+        let (count, bytes) = self.shares.unreserved;
+        count >= MAX_MESSAGES_PER_RANK - RESERVED_MESSAGES_PER_RANK
+            || bytes.saturating_add(len) > MAX_BYTES_PER_RANK - RESERVED_BYTES_PER_RANK
+    }
+
+    /// Add a message if not already seen and the rank isn't over its cap. A
+    /// committee handoff the room outside the reserve has none for is held
+    /// in the reserve ([`CollectedMessage::reserve`]).
+    fn add(&mut self, mut message: CollectedMessage) -> AddOutcome {
         if self.seen.contains_key(&message.hash) {
             return AddOutcome::Duplicate;
         }
@@ -1923,6 +2100,8 @@ impl RankBuffer {
         {
             return AddOutcome::Full;
         }
+        message.reserve =
+            message.class == Class::Handoff && self.unreserved_full(message.data.len());
         let arrival = self.arrivals;
         self.arrivals += 1;
         self.seen.insert(message.hash, arrival);
@@ -2189,6 +2368,9 @@ impl Refusal {
             }
             Self::ShareFull(Share::Sender) => {
                 "rank buffer full: this sender's storage epoch proof share"
+            }
+            Self::ShareFull(Share::Handoff) => {
+                "rank buffer full: the committee handoffs' part of the reserve"
             }
             Self::InvalidShardFrame => "shard frame failed verification",
             Self::AwaitingExecution => "shard frame waits for this node's GLOBAL execution, which holds such frames only from active provers and up to a cap per shard",
@@ -3108,6 +3290,7 @@ fn share_label(share: Share) -> &'static str {
         Share::Seals => "seals",
         Share::OtherSeals => "other_seals",
         Share::Sender => "sender",
+        Share::Handoff => "handoff",
     }
 }
 
@@ -3128,6 +3311,11 @@ struct ShareFullLog {
     seals: u64,
     other_seals: u64,
     sender: u64,
+    handoff: u64,
+    /// The first refusal since the last line: its rank, the share it was
+    /// over and what that rank held by kind. A line names its own
+    /// refusal's rank, often a later one.
+    first: Option<(u64, Share, Fill)>,
     /// The shares accepted again this many times since the last line.
     reopened: u64,
     /// The last event was a refusal.
@@ -3145,7 +3333,8 @@ struct ShareFullLog {
 
 impl ShareFullLog {
     /// The refusals since the last line, cleared.
-    fn take_counts(&mut self) -> (u64, u64, u64, u64, u64, u64) {
+    fn take_counts(&mut self) -> (u64, u64, u64, u64, u64, u64, u64) {
+        self.first = None;
         (
             std::mem::take(&mut self.unreserved),
             std::mem::take(&mut self.capacity),
@@ -3153,6 +3342,7 @@ impl ShareFullLog {
             std::mem::take(&mut self.seals),
             std::mem::take(&mut self.other_seals),
             std::mem::take(&mut self.sender),
+            std::mem::take(&mut self.handoff),
         )
     }
 
@@ -3177,7 +3367,8 @@ impl ShareFullLog {
             .map_or(0, |(since, last)| {
                 last.saturating_duration_since(since).as_secs()
             });
-        let (unreserved, capacity, member, seals, other_seals, sender) = self.take_counts();
+        let (unreserved, capacity, member, seals, other_seals, sender, handoff) =
+            self.take_counts();
         self.not_only_seals = false;
         self.refusing = false;
         ShareFullEnd {
@@ -3187,6 +3378,7 @@ impl ShareFullLog {
             seals,
             other_seals,
             sender,
+            handoff,
             reopened: std::mem::take(&mut self.reopened),
             total: std::mem::take(&mut self.total),
             lasted_secs,
@@ -3203,6 +3395,7 @@ struct ShareFullEnd {
     seals: u64,
     other_seals: u64,
     sender: u64,
+    handoff: u64,
     reopened: u64,
     total: u64,
     lasted_secs: u64,
@@ -3326,6 +3519,10 @@ struct ShareFullState {
     rank: u64,
     share: Share,
     unreserved: (usize, usize),
+    /// Committee handoffs the rank holds in its reserve.
+    handoff: (usize, usize),
+    /// What the rank holds by kind.
+    fill: Fill,
     capacity: (usize, usize),
     /// The storage epoch proofs held across all ranks.
     seals: Seals,
@@ -3448,6 +3645,10 @@ impl MessageCollector {
             Share::Seals => log.seals += 1,
             Share::OtherSeals => log.other_seals += 1,
             Share::Sender => log.sender += 1,
+            Share::Handoff => log.handoff += 1,
+        }
+        if log.first.is_none() {
+            log.first = Some((state.rank, state.share, state.fill));
         }
         if !state.share.expected() {
             log.not_only_seals = true;
@@ -3461,7 +3662,9 @@ impl MessageCollector {
         }
         log.logged = Some(now);
         let secs = now.saturating_duration_since(since).as_secs();
-        let (unreserved, capacity, member, seals, other_seals, sender) = log.take_counts();
+        let (first_rank, first_share, first_fill) =
+            log.first.unwrap_or((state.rank, state.share, state.fill));
+        let (unreserved, capacity, member, seals, other_seals, sender, handoff) = log.take_counts();
         let reopened = std::mem::take(&mut log.reopened);
         let total = log.total;
         let not_only_seals = std::mem::take(&mut log.not_only_seals);
@@ -3507,8 +3710,16 @@ impl MessageCollector {
                     unreserved_pending = state.unreserved.0,
                     unreserved_bytes = state.unreserved.1,
                     reserved_bytes = RESERVED_BYTES_PER_RANK,
+                    handoff_refused = handoff,
+                    handoff_pending = state.handoff.0,
+                    handoff_bytes = state.handoff.1,
+                    handoff_max_bytes = HANDOFF_BYTES_PER_RANK,
+                    rank_fill = %state.fill,
+                    first_rank,
+                    first_share = share_label(first_share),
+                    first_rank_fill = %first_fill,
                     latest_member = %state.member.map(hex::encode).unwrap_or_default(),
-                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused and member_refused are persistent-sector capacity messages over the rank's share or one member's from one sender (latest_member names the last), unreserved_refused any other message over the room outside the reserve, seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part); refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal already refused, sent again since; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_member's release. Ends once a whole interval passes without a refusal"
+                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused and member_refused are persistent-sector capacity messages over the rank's share or one member's from one sender (latest_member names the last), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal already refused, sent again since; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_member's release. Ends once a whole interval passes without a refusal"
                 )
             };
         }
@@ -3552,14 +3763,20 @@ impl MessageCollector {
         tracing::info!(
             rank,
             refused_total = end.total,
-            refused_since_last_line =
-                end.unreserved + end.capacity + end.member + end.seals + end.other_seals + end.sender,
+            refused_since_last_line = end.unreserved
+                + end.capacity
+                + end.member
+                + end.seals
+                + end.other_seals
+                + end.sender
+                + end.handoff,
             capacity_refused = end.capacity,
             member_refused = end.member,
             unreserved_refused = end.unreserved,
             seal_refused = end.seals,
             other_seal_refused = end.other_seals,
             sender_seal_refused = end.sender,
+            handoff_refused = end.handoff,
             reopened = end.reopened,
             lasted_secs = end.lasted_secs,
             "message collector: refusals over class shares ended, none for a whole interval; counts are since the previous line, refused_total over the whole episode of lasted_secs"
@@ -4464,6 +4681,8 @@ impl MessageCollector {
                 rank,
                 share,
                 unreserved: buffer.shares.unreserved,
+                handoff: buffer.shares.handoff,
+                fill: buffer.shares.kinds,
                 capacity: buffer.shares.capacity,
                 seals,
                 member: message.capacity.as_ref().map(|c| c.member),
@@ -5481,6 +5700,8 @@ impl MessageCollector {
                 rank,
                 share,
                 unreserved: buffer.shares.unreserved,
+                handoff: buffer.shares.handoff,
+                fill: buffer.shares.kinds,
                 capacity: buffer.shares.capacity,
                 seals,
                 member: None,
@@ -6995,6 +7216,202 @@ mod tests {
             MAX_BYTES_PER_RANK >> 20,
             "class-share whole-rank: a shard's mempool refused 1 MiB message {mib} of the rank's {}",
             MAX_BYTES_PER_RANK >> 20
+        );
+    }
+
+    /// A committee handoff of `len` request bytes, distinct for each `id`.
+    fn handoff_bundle(id: u32, len: usize) -> Vec<u8> {
+        use quil_execution::global_intrinsic::handoff::TYPE_COMMITTEE_HANDOFF;
+        let mut request = TYPE_COMMITTEE_HANDOFF.to_be_bytes().to_vec();
+        request.extend_from_slice(&id.to_be_bytes());
+        request.resize(len.max(8), 0);
+        one_request(TYPE_COMMITTEE_HANDOFF, request)
+    }
+
+    /// Fill the room outside rank `rank`'s reserve to the byte with other
+    /// messages, numbered from `first`; returns the next number.
+    fn fill_unreserved(mc: &MessageCollector, rank: u64, first: u32) -> u32 {
+        let mut n = first;
+        let refused = std::iter::successors(Some(1usize << 20), |len| Some(len / 2))
+            .take_while(|len| *len >= 16)
+            .filter(|len| {
+                (0..80).any(|_| {
+                    n += 1;
+                    let mut filler = vec![0u8; *len];
+                    filler[..4].copy_from_slice(&n.to_be_bytes());
+                    mc.add_message_outcome(rank, filler)
+                        == SubmitOutcome::Filtered(Refusal::ShareFull(Share::Unreserved))
+                })
+            })
+            .count();
+        assert_eq!(
+            refused, 17,
+            "premise: other messages of every size fill the room"
+        );
+        n + 1
+    }
+
+    /// A committee handoff is held once the room outside the reserve is
+    /// full while the reserve has room: successor committees wait on it.
+    /// On 2026-11-29 an archive's boundary burst refused 656 of 665
+    /// submits for that room alone, and each refused handoff waited about
+    /// 30 s for its resend.
+    #[test]
+    fn a_committee_handoff_takes_the_reserve_once_the_room_outside_it_is_full() {
+        let mc = global_collector();
+        let next = fill_unreserved(&mc, 1, 0);
+        let mut other = vec![0u8; 4096];
+        other[..4].copy_from_slice(&next.to_be_bytes());
+        assert_eq!(
+            mc.add_message_outcome(1, other),
+            SubmitOutcome::Filtered(Refusal::ShareFull(Share::Unreserved)),
+            "premise: the room outside the reserve refuses another message"
+        );
+        let outcome = mc.add_message_outcome(1, handoff_bundle(1, 4096));
+        eprintln!("REACH handoff-reserve outcome={outcome:?}");
+        assert_eq!(
+            outcome,
+            SubmitOutcome::Accepted,
+            "HANDOFF-RESERVE: a committee handoff was refused with the reserve's room free"
+        );
+    }
+
+    /// Committee handoffs hold at most their part of the reserve, by bytes
+    /// and by count, and the reserve grows by it: with it full, shard
+    /// frame headers and both shares of held storage epoch proofs keep
+    /// all the room they had.
+    #[test]
+    fn committee_handoffs_hold_at_most_their_part_of_the_reserve() {
+        let mc = global_collector();
+        fill_unreserved(&mc, 1, 0);
+        let len = handoff_bundle(0, 64 << 10).len();
+        let mut held = 0usize;
+        let mut refused = None;
+        for id in 0..2 * (HANDOFF_BYTES_PER_RANK / len) as u32 + 2 {
+            match mc.add_message_outcome(1, handoff_bundle(id, 64 << 10)) {
+                SubmitOutcome::Accepted => held += len,
+                outcome => {
+                    refused = Some(outcome);
+                    break;
+                }
+            }
+        }
+        let free = {
+            let buffers = mc.buffers.read().unwrap();
+            MAX_BYTES_PER_RANK - buffers[&1].bytes
+        };
+        eprintln!("REACH handoff-bound held={held} refused={refused:?} free={free}");
+        assert!(
+            refused == Some(SubmitOutcome::Filtered(Refusal::ShareFull(Share::Handoff)))
+                && held <= HANDOFF_BYTES_PER_RANK
+                && held + len > HANDOFF_BYTES_PER_RANK,
+            "HANDOFF-BOUND: handoffs held {held} bytes of the reserve, refused {refused:?}"
+        );
+        assert!(
+            free >= SEAL_BYTES_HELD + OTHER_SEAL_BYTES_HELD + HEADER_BYTES_PER_RANK,
+            "HANDOFF-BOUND: {free} bytes left for headers and storage epoch proofs"
+        );
+        assert_eq!(
+            mc.add_message_outcome(1, shard_bundle(0x11, 5, 0, 1)),
+            SubmitOutcome::Accepted,
+            "HANDOFF-BOUND: a shard header refused beside full handoffs"
+        );
+        // By count: small handoffs stop at their part's count.
+        fill_unreserved(&mc, 2, 1 << 20);
+        let taken = (0..HANDOFF_MESSAGES_PER_RANK as u32 + 8)
+            .take_while(|id| {
+                mc.add_message_outcome(2, handoff_bundle(*id, 64)) == SubmitOutcome::Accepted
+            })
+            .count();
+        assert_eq!(
+            taken, HANDOFF_MESSAGES_PER_RANK,
+            "HANDOFF-BOUND: {taken} small handoffs held in the reserve"
+        );
+    }
+
+    /// The collector's line refusing submits over class shares names the
+    /// first refusal since its previous line, with what that rank held by
+    /// kind, beside its own refusal's rank. On 2026-11-29 a line named a
+    /// rank seven past the one that refused committee handoffs, holding
+    /// 7.1 MB, so what had filled the refused rank was not logged.
+    #[test]
+    fn the_share_full_line_names_the_first_refused_ranks_fill_by_kind() {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let fill_of = |messages: &[Vec<u8>]| {
+            let mut shares = Shares::default();
+            for data in messages {
+                shares.add(&CollectedMessage::new(data.clone()));
+            }
+            shares.kinds
+        };
+        let state = |rank: u64, fill: Fill| ShareFullState {
+            rank,
+            share: Share::Unreserved,
+            unreserved: (0, 0),
+            handoff: (0, 0),
+            fill,
+            capacity: (0, 0),
+            seals: Seals::default(),
+            member: None,
+            sender: None,
+        };
+        let detail = || ShareFullDetail {
+            seat: String::new(),
+            refused_held: (0, 0),
+        };
+        let handoffs = fill_of(&[handoff_bundle(1, 100), handoff_bundle(2, 100)]);
+        let header = fill_of(&[shard_bundle(0x11, 5, 0, 1)]);
+        let mc = global_collector();
+        let t0 = Instant::now();
+        tracing::subscriber::with_default(subscriber, || {
+            mc.note_share_full(t0, state(7, Fill::default()), detail);
+            mc.note_share_full(t0 + Duration::from_secs(1), state(8, handoffs), detail);
+            mc.note_share_full(
+                t0 + Duration::from_secs(2),
+                state(9, Fill::default()),
+                detail,
+            );
+            let due = t0 + RANK_FULL_LOG_EVERY + Duration::from_secs(1);
+            mc.note_share_full(due, state(15, header), detail);
+        });
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let found: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("refusing submits over their class share"))
+            .collect();
+        eprintln!("REACH share-fill lines={}", found.len());
+        assert_eq!(found.len(), 2, "premise: two lines: {text:?}");
+        let handoff_len = handoff_bundle(1, 100).len();
+        let header_len = shard_bundle(0x11, 5, 0, 1).len();
+        assert!(
+            found[1].contains(" first_rank=8 ")
+                && (found[1].contains(" first_share=\"unreserved\" ")
+                    || found[1].contains(" first_share=unreserved "))
+                && found[1].contains(&format!(
+                    " first_rank_fill=committee_handoff=2/{} ",
+                    2 * handoff_len
+                ))
+                && found[1].contains(" rank=15 ")
+                && found[1].contains(&format!(" rank_fill=shard=1/{header_len} ")),
+            "SHARE-FILL: the line did not name the first refused rank's fill by kind: {}",
+            found[1]
         );
     }
 
