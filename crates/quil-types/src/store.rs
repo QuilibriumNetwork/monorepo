@@ -532,6 +532,19 @@ pub trait ClockStore: Send + Sync {
     ) -> Result<Vec<proto::global::GlobalFrame>> {
         Ok(Vec::new())
     }
+    /// The highest candidate frame in `[min_frame_number, max_frame_number]`
+    /// whose header carries a finalization certificate: a frame the network
+    /// finalized that this node holds durably but has not yet published
+    /// canonically. Proposals and votes kept as candidates carry none, so
+    /// they are never returned. `None` when there is none in the range, and
+    /// for backends that don't store candidates.
+    fn highest_certified_global_clock_frame_candidate(
+        &self,
+        _min_frame_number: u64,
+        _max_frame_number: u64,
+    ) -> Result<Option<proto::global::GlobalFrame>> {
+        Ok(None)
+    }
     fn delete_global_clock_frame_range(&self, min_frame: u64, max_frame: u64) -> Result<()>;
     fn reset_global_clock_frames(&self) -> Result<()>;
 

@@ -423,6 +423,9 @@ impl ExecutionCapture<'_> {
                 unified_tree: AtomicBool::new(source.unified_tree.load(Ordering::Acquire)),
                 // A fork installs no sync anyone waits on.
                 sync_completions: Default::default(),
+                // A fork writes its overlay, whose rows the store's watched
+                // sequence does not follow: it keeps none.
+                committed_rows: RwLock::new(None),
             });
             Ok(ExecutionFork {
                 crdt,

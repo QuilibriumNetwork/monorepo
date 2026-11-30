@@ -859,8 +859,10 @@ pub struct WindowInfo {
     /// From self-reported GLOBAL header timestamps.
     pub median_frame_interval_ms: Option<i64>,
     /// The node's stored GLOBAL head and its self-reported header timestamp
-    /// (ms): the received head when its frame is stored, else the highest
-    /// stored frame; `null` when unreadable.
+    /// (ms): the received head when its frame is stored canonically, else
+    /// the highest frame it holds, counting certified frames waiting above
+    /// the canonical head to publish with their execution; `null` when
+    /// unreadable.
     pub stored_head_frame: Option<u64>,
     pub stored_head_timestamp_ms: Option<i64>,
     /// The GLOBAL frame the classes, counts and shards describe:

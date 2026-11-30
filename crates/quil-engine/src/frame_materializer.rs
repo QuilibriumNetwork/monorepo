@@ -46,6 +46,103 @@ pub use selected_parent::{
 /// parameter). Wired separately via `with_eviction_registry`.
 type ConcreteProverRegistry = quil_execution::prover_registry::SharedProverRegistry;
 
+/// Megabytes of prover-shard rows an archive keeps across GLOBAL frames by
+/// default ([`quil_hypergraph::committed_rows`]). Mainnet's (2026-11-29)
+/// participants' seats, allocations and provers take some tens.
+const COMMITTED_ROWS_DEFAULT_MB: usize = 512;
+
+/// Keep the prover shard's committed rows across GLOBAL frames, so a frame
+/// reads the seats, allocations and provers the previous frame's commit
+/// wrote without a store read each, and the registry catch-up after a
+/// commit takes them as written. `QUIL_COMMITTED_ROWS_MB` bounds them; 0
+/// keeps none.
+fn keep_committed_prover_rows(hypergraph: &quil_hypergraph::HypergraphCrdt) {
+    let max_mb = std::env::var("QUIL_COMMITTED_ROWS_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(COMMITTED_ROWS_DEFAULT_MB);
+    if max_mb == 0 {
+        info!("QUIL_COMMITTED_ROWS_MB=0: every prover-shard row is read from the store");
+        return;
+    }
+    let kept = hypergraph.enable_committed_rows(
+        Arc::new(quil_store::encoding::prover_registry_row_of_key),
+        max_mb << 20,
+    );
+    // Stage timing also names, by its stack, a writer that drops them.
+    if kept && std::env::var("QUIL_MAT_STAGE_TIMING").is_ok() {
+        quil_forest::trace_uncaptured_watched_writes(true);
+    }
+    if !kept {
+        warn!(
+            "prover-shard rows are read from the store: the store's database does not watch them"
+        );
+    }
+}
+
+/// The parts of a GLOBAL frame's CRDT commit (`QUIL_MAT_STAGE_TIMING`).
+fn log_commit_parts(frame_number: u64, parts: &quil_hypergraph::CommitTiming) {
+    let ms = |d: std::time::Duration| d.as_millis() as u64;
+    let (slowest_shard, slowest_shard_ms) = parts
+        .slowest_shard
+        .as_ref()
+        .map_or((String::new(), 0), |(shard, took)| {
+            (shard.clone(), ms(*took))
+        });
+    info!(
+        frame = frame_number,
+        commits = parts.commits,
+        total_ms = ms(parts.total()),
+        lock_wait_ms = ms(parts.lock_wait),
+        setup_ms = ms(parts.setup),
+        prover_shard_ms = ms(parts.prover_shard),
+        prover_deltas = parts.prover_deltas,
+        other_shards_ms = ms(parts.other_shards),
+        other_shards = parts.other_shard_count,
+        other_deltas = parts.other_deltas,
+        slowest_shard,
+        slowest_shard_ms,
+        buckets_ms = ms(parts.buckets),
+        records_ms = ms(parts.records),
+        write_ms = ms(parts.write),
+        after_ms = ms(parts.after),
+        "MAT stage: commit parts (the commit's time by part: phase trees of the prover shard and of the others, level-1 buckets, records and sizes, the write, publication)"
+    );
+}
+
+/// Writers [`log_rows_emptied_by`] logged, and when.
+static ROWS_EMPTIED_LOGGED: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The stack of a write outside the CRDT's commits that dropped the kept
+/// prover-shard rows, once per writer every ten minutes.
+fn log_rows_emptied_by(frame_number: u64, write: &quil_forest::UncapturedWatchedWrite) {
+    let stack = write.workspace_frames(12);
+    if stack.is_empty() {
+        return;
+    }
+    let writer = write.writer();
+    let now = std::time::Instant::now();
+    {
+        let mut logged = ROWS_EMPTIED_LOGGED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        logged.retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(600));
+        if logged.iter().any(|(seen, _)| *seen == writer) {
+            return;
+        }
+        logged.push((writer.clone(), now));
+    }
+    info!(
+        frame = frame_number,
+        writer = %writer,
+        sequence = write.sequence,
+        keys = ?write.keys,
+        stack = %stack.join(" <- "),
+        "MAT stage: kept prover-shard rows dropped by a write outside the CRDT's commits (stack innermost first)"
+    );
+}
+
 /// An eviction candidate in the pass log: the first 8 bytes of the prover
 /// address, the full shard filter and the inactive frames counted against it.
 fn describe_eviction(candidate: &quil_execution::prover_registry::EvictionCandidate) -> String {
@@ -383,6 +480,9 @@ impl FrameMaterializer {
         // between startup and the first frame need no full read. A branch's
         // forest has no database of its own, so this is a no-op there.
         hypergraph.enable_watched_journal();
+        if archive_mode {
+            keep_committed_prover_rows(&hypergraph);
+        }
         Self {
             frame_execution: std::sync::Mutex::new(()),
             tentative_execution: false,
@@ -614,6 +714,7 @@ impl FrameMaterializer {
         // commit + root capture) against the prover-tree sync and any other
         // forest writer. Nothing may advance the forest mid-materialize, so the
         // verify below reads a stable N-1 forest and cannot fork the prover root.
+        let rows_before = self.hypergraph.committed_row_stats();
         let execution_checkpoint = self.begin_execution_checkpoint(frame)?;
         if self.global_maintenance.is_none() && !self.tentative_execution {
             self.apply_legacy_maintenance(frame_number);
@@ -1367,6 +1468,8 @@ impl FrameMaterializer {
             info!(frame = frame_number, ms = mat_start.elapsed().as_millis() as u64,
                 "MAT stage: apply_due_shard_changes done (delta = split/merge reassign + grid flip)");
         }
+        // Only this commit's parts: the sum is this thread's.
+        let _ = quil_hypergraph::take_commit_timing();
         if let Err(e) = self
             .execution_manager
             .commit_frame_with_global_cursor(frame_number)
@@ -1380,6 +1483,7 @@ impl FrameMaterializer {
                 ms = mat_start.elapsed().as_millis() as u64,
                 "MAT stage: commit_frame_with_global_cursor done (delta = the main CRDT commit)"
             );
+            log_commit_parts(frame_number, &quil_hypergraph::take_commit_timing());
         }
         // Quote the actual pricing inputs only when this frame's routing rule
         // permits global QUIL execution. Covered applications require their
@@ -1770,6 +1874,13 @@ impl FrameMaterializer {
         }
 
         self.finish_execution_checkpoint(execution_checkpoint)?;
+        if mat_stage_timing {
+            info!(
+                frame = frame_number,
+                ms = mat_start.elapsed().as_millis() as u64,
+                "MAT stage: execution checkpoint done (delta = its state hash and receipt write)"
+            );
+        }
 
         // 9. Update state
         self.last_materialized_frame
@@ -1796,17 +1907,70 @@ impl FrameMaterializer {
             // the racy live forest. Single source of truth, network-identical.
             self.hypergraph.record_prover_root(frame_number, mroot);
         }
+        if mat_stage_timing {
+            info!(
+                frame = frame_number,
+                ms = mat_start.elapsed().as_millis() as u64,
+                "MAT stage: prover root recorded (delta = the live prover root read)"
+            );
+        }
         // Take in the rows this frame wrote, so the next capture (a proposal,
         // a vote or an atomic attempt) copies the registry instead of reading
         // every prover row again (~10 s on a mainnet archive).
         if !self.tentative_execution {
             self.catch_up_registry(frame_number);
         }
+        if mat_stage_timing {
+            info!(
+                frame = frame_number,
+                ms = mat_start.elapsed().as_millis() as u64,
+                "MAT stage: registry caught up (delta = the rows this frame wrote, re-read or kept)"
+            );
+        }
 
+        // Prover-shard reads the kept rows answered (`row_hits`) or left to
+        // the store (`row_misses`) since this frame began, on any thread.
+        // `rows_emptied` counts the times a watched write no commit of this
+        // CRDT made dropped them (`rows_emptied_by` names the last writer);
+        // `rows_emptied_in_commit` the times a read dropped them for this
+        // CRDT's own write before its commit had applied it.
+        let rows = self.hypergraph.committed_row_stats();
+        let (row_hits, row_misses, rows_emptied, rows_emptied_in_commit) = match (rows_before, rows)
+        {
+            (Some(before), Some(after)) => (
+                after.hits.saturating_sub(before.hits),
+                after.misses.saturating_sub(before.misses),
+                after.emptied.saturating_sub(before.emptied),
+                after
+                    .emptied_in_commit
+                    .saturating_sub(before.emptied_in_commit),
+            ),
+            _ => (0, 0, 0, 0),
+        };
+        let emptied_by = (rows_emptied > 0)
+            .then(|| self.hypergraph.committed_rows_emptied_by())
+            .flatten();
         info!(
             frame = frame_number,
-            processed, skipped, prover_root_matched, "frame materialized"
+            processed,
+            skipped,
+            prover_root_matched,
+            row_hits,
+            row_misses,
+            rows_kept = rows.map_or(0, |rows| rows.rows),
+            rows_emptied,
+            rows_emptied_in_commit,
+            rows_emptied_by = emptied_by
+                .as_ref()
+                .map(|write| write.writer())
+                .unwrap_or_default(),
+            "frame materialized"
         );
+        if mat_stage_timing {
+            if let Some(write) = &emptied_by {
+                log_rows_emptied_by(frame_number, write);
+            }
+        }
         // A branch executes a frame once per proposal, vote and finalization;
         // its publication logs the tally that counts.
         if !self.tentative_execution {
@@ -2651,9 +2815,20 @@ impl FrameMaterializer {
         {
             return;
         }
-        let caught_up = registry.catch_up(self.hypergraph_store.as_ref(), |database, sequence| {
-            self.hypergraph.watched_writes_since(database, sequence)
-        });
+        // The rows this CRDT's last commit wrote, while no other write has
+        // landed since, are the store's: they need no read.
+        let committed = |point: &quil_types::store::ScanPoint,
+                         phase: &str,
+                         address: &[u8; 32],
+                         max_bytes: usize| {
+            self.hypergraph
+                .committed_registry_row(point, phase, address, max_bytes)
+        };
+        let caught_up = registry.catch_up_knowing(
+            self.hypergraph_store.as_ref(),
+            |database, sequence| self.hypergraph.watched_writes_since(database, sequence),
+            Some(&committed),
+        );
         match caught_up {
             Ok(outcome) => {
                 if outcome == quil_execution::prover_registry::RegistryCatchUp::Refreshed {

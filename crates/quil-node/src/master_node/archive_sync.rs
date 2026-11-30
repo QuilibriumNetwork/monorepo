@@ -2045,6 +2045,9 @@ fn sequenced_ingest_hook(
         // The flag day's discard precedes the first GLOBAL frame from
         // activation, so no session frame it sequences is ever discarded.
         quil_engine::archive_ingest::lock_ingest(ingest).discard_legacy_history_at(frame_number)?;
+        // Each part's time, logged under `QUIL_MAT_STAGE_TIMING`: this runs
+        // between GLOBAL frames, and the next one waits for it.
+        let sequencing = std::time::Instant::now();
         let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
         let VouchedHeaders {
             shards: vouched,
@@ -2057,6 +2060,7 @@ fn sequenced_ingest_hook(
             frame_prover.as_ref(),
             prover_registry.as_ref(),
         );
+        let vouch = sequencing.elapsed();
         // Verify the frames' confidential proofs before taking the ingest:
         // a batch shield takes about two minutes, and while a backlog of
         // them verified under it, gossip ingest, its retry pass and the gap
@@ -2077,9 +2081,14 @@ fn sequenced_ingest_hook(
             .collect();
         quil_engine::archive_preverify::preverify_through(ingest, frame_number, &targets);
         drop(preverify);
+        let preverified = sequencing.elapsed();
         let mut ingest = quil_engine::archive_ingest::lock_ingest(ingest);
+        let locked = sequencing.elapsed();
         // Marked for the watchdog: gossip ingest waits for the lock this holds.
         let sequenced = probe::section(ProbeSection::SequencedIngest);
+        let headers_vouched: usize = vouched.values().map(|headers| headers.len()).sum();
+        let _ = quil_engine::archive_ingest::take_materialize_steps();
+        let _ = quil_hypergraph::take_commit_timing();
         let mut missing = Vec::new();
         for (address, headers) in vouched {
             let Some(&through) = headers.keys().max() else {
@@ -2095,6 +2104,20 @@ fn sequenced_ingest_hook(
             }
         }
         drop(sequenced);
+        if std::env::var_os("QUIL_MAT_STAGE_TIMING").is_some() {
+            log_sequenced_parts(
+                frame_number,
+                headers_vouched,
+                [
+                    vouch,
+                    preverified - vouch,
+                    locked - preverified,
+                    sequencing.elapsed() - locked,
+                ],
+                &quil_engine::archive_ingest::take_materialize_steps(),
+                &quil_hypergraph::take_commit_timing(),
+            );
+        }
         if missing.is_empty() && unheld_anchors.is_empty() {
             return Ok(true);
         }
@@ -2175,6 +2198,49 @@ struct VouchedHeaders {
 /// of a genuine header, whose certificate still verifies, requires nothing.
 ///
 /// [`GlobalIntrinsic::check_anchor_and_output`]: quil_execution::global_intrinsic::intrinsic::GlobalIntrinsic::check_anchor_and_output
+/// The parts of one GLOBAL frame's sequenced application-frame ingest
+/// (`QUIL_MAT_STAGE_TIMING`), which runs between GLOBAL frames: `parts` are
+/// the header checks, the proof preverify, the ingest lock wait and the
+/// materializations; `steps` and `commits` sum the materializations' steps
+/// and their CRDT commits' parts.
+fn log_sequenced_parts(
+    frame_number: u64,
+    headers: usize,
+    parts: [std::time::Duration; 4],
+    steps: &quil_engine::archive_ingest::MaterializeStepSum,
+    commits: &quil_hypergraph::CommitTiming,
+) {
+    let ms = |d: std::time::Duration| d.as_millis() as u64;
+    let [vouch, preverify, lock_wait, materialize] = parts;
+    tracing::info!(
+        frame = frame_number,
+        headers,
+        total_ms = ms(vouch + preverify + lock_wait + materialize),
+        vouch_ms = ms(vouch),
+        preverify_ms = ms(preverify),
+        lock_wait_ms = ms(lock_wait),
+        materialize_ms = ms(materialize),
+        app_frames = steps.frames,
+        empty_app_frames = steps.empty,
+        app_frames_ms = ms(steps.total),
+        app_preverify_ms = ms(steps.preverify),
+        app_pricing_ms = ms(steps.pricing),
+        app_process_ms = ms(steps.process),
+        app_commit_ms = ms(steps.commit),
+        crdt_commits = commits.commits,
+        crdt_commit_ms = ms(commits.total()),
+        crdt_lock_wait_ms = ms(commits.lock_wait),
+        crdt_setup_ms = ms(commits.setup),
+        crdt_shards_ms = ms(commits.prover_shard + commits.other_shards),
+        crdt_shards = commits.other_shard_count,
+        crdt_buckets_ms = ms(commits.buckets),
+        crdt_records_ms = ms(commits.records),
+        crdt_write_ms = ms(commits.write),
+        crdt_after_ms = ms(commits.after),
+        "MAT stage: application frames sequenced before this GLOBAL frame (header checks, proof preverify, ingest lock wait, materializations; app_commit_ms less crdt_commit_ms is the placed-coin fold and accumulator reports)"
+    );
+}
+
 fn vouched_shard_headers(
     frame: &quil_types::proto::global::GlobalFrame,
     frame_number: u64,
@@ -2184,26 +2250,38 @@ fn vouched_shard_headers(
     prover_registry: &quil_execution::SharedProverRegistry,
 ) -> VouchedHeaders {
     use quil_types::proto::global::message_request::Request;
+    use rayon::prelude::*;
     let mut vouched = VouchedHeaders {
         shards: Default::default(),
         unheld_anchors: Default::default(),
     };
-    for request in frame
+    let headers: Vec<&quil_types::proto::global::FrameHeader> = frame
         .requests
         .iter()
         .flat_map(|bundle| bundle.requests.iter())
-    {
-        let Some(Request::Shard(header)) = request.request.as_ref() else {
-            continue;
-        };
-        match vouch_shard_header(
-            header,
-            frame_number,
-            clock,
-            state,
-            frame_prover,
-            prover_registry,
-        ) {
+        .filter_map(|request| match request.request.as_ref() {
+            Some(Request::Shard(header)) => Some(header),
+            _ => None,
+        })
+        .collect();
+    // Each check only reads (the clock, committed state, the registry) and
+    // verifies a certificate, so the frame's headers are checked at once;
+    // their verdicts are taken in the frame's order, as one by one.
+    let verdicts: Vec<HeaderVouch> = headers
+        .par_iter()
+        .map(|header| {
+            vouch_shard_header(
+                header,
+                frame_number,
+                clock,
+                state,
+                frame_prover,
+                prover_registry,
+            )
+        })
+        .collect();
+    for (header, verdict) in headers.into_iter().zip(verdicts) {
+        match verdict {
             HeaderVouch::Vouched => {
                 vouched
                     .shards

@@ -525,6 +525,14 @@ fn read_row(
 /// snapshot's version iterator across each page of changed addresses.
 /// Batched rows are paired with their addresses; a request out of that
 /// order is an error, never another address's row.
+/// A row the caller holds exactly as a snapshot at the given point reads it
+/// (`phase`, address, the fixed read's byte bound): `Some` answers, `None`
+/// reads the snapshot. An archive's CRDT holds the rows its own commit
+/// wrote ([`quil_hypergraph::HypergraphCrdt::committed_registry_row`]).
+pub type KnownRow<'a> =
+    &'a dyn Fn(&quil_types::store::ScanPoint, &str, &[u8; 32], usize) -> Option<Option<Vec<u8>>>;
+
+#[cfg(test)]
 pub(super) fn phase_reader<'a>(
     snapshot: &'a dyn SnapshotReadable,
     shard: &'a ShardKey,
@@ -533,13 +541,32 @@ pub(super) fn phase_reader<'a>(
     limits: VertexPageLimits,
     batch: bool,
 ) -> impl FnMut(&[u8; 32]) -> QuilResult<Option<Vec<u8>>> + 'a {
+    phase_reader_knowing(snapshot, shard, phase, written, limits, batch, None)
+}
+
+/// [`phase_reader`], asking `known` for each row before the snapshot.
+pub(super) fn phase_reader_knowing<'a>(
+    snapshot: &'a dyn SnapshotReadable,
+    shard: &'a ShardKey,
+    phase: &'static str,
+    written: &'a BTreeMap<[u8; 32], Written>,
+    limits: VertexPageLimits,
+    batch: bool,
+    known: Option<(quil_types::store::ScanPoint, KnownRow<'a>)>,
+) -> impl FnMut(&[u8; 32]) -> QuilResult<Option<Vec<u8>>> + 'a {
     let mut remaining = written
         .iter()
         .filter(move |(_, w)| if phase == "adds" { w.adds } else { w.removes })
         .map(|(a, _)| *a);
     let mut buffered = Vec::new().into_iter();
+    let known_row = move |address: &[u8; 32]| {
+        known.and_then(|(point, row)| row(&point, phase, address, limits.max_bytes))
+    };
     move |address| {
         if !batch {
+            if let Some(row) = known_row(address) {
+                return Ok(row);
+            }
             return read_row(snapshot, phase, shard, address, limits);
         }
         let out_of_order = || QuilError::Store("registry row read out of address order".into());
@@ -556,18 +583,32 @@ pub(super) fn phase_reader<'a>(
         if addresses.first() != Some(address) {
             return Err(out_of_order());
         }
-        let rows = snapshot.vertex_batch(
-            phase,
-            shard,
-            &shard.l2,
-            &addresses,
-            quil_types::store::VertexBatchRead::Registry {
-                max_bytes: limits.max_bytes,
-            },
-        )?;
-        if rows.len() != addresses.len() {
-            return Err(QuilError::Store("incomplete registry row batch".into()));
+        let mut rows: Vec<Option<Option<Vec<u8>>>> = addresses.iter().map(&known_row).collect();
+        let unknown: Vec<[u8; 32]> = addresses
+            .iter()
+            .zip(&rows)
+            .filter(|(_, row)| row.is_none())
+            .map(|(address, _)| *address)
+            .collect();
+        if !unknown.is_empty() {
+            let read = snapshot.vertex_batch(
+                phase,
+                shard,
+                &shard.l2,
+                &unknown,
+                quil_types::store::VertexBatchRead::Registry {
+                    max_bytes: limits.max_bytes,
+                },
+            )?;
+            if read.len() != unknown.len() {
+                return Err(QuilError::Store("incomplete registry row batch".into()));
+            }
+            let mut read = read.into_iter();
+            for row in rows.iter_mut().filter(|row| row.is_none()) {
+                *row = read.next();
+            }
         }
+        let rows: Vec<Option<Vec<u8>>> = rows.into_iter().map(Option::unwrap_or_default).collect();
         let pairs: Vec<_> = addresses.into_iter().zip(rows).collect();
         buffered = pairs.into_iter();
         buffered
@@ -710,7 +751,20 @@ impl InMemoryProverRegistry {
         snapshot: &dyn SnapshotReadable,
         written: &BTreeMap<[u8; 32], Written>,
         limits: RegistryLimits,
+        timing: Option<&mut RegistryUpdateTiming>,
+    ) -> QuilResult<bool> {
+        self.update_rows_knowing(snapshot, written, limits, timing, None)
+    }
+
+    /// [`Self::update_rows`], asking `known` for each row before reading it
+    /// from `snapshot`.
+    pub(super) fn update_rows_knowing(
+        &mut self,
+        snapshot: &dyn SnapshotReadable,
+        written: &BTreeMap<[u8; 32], Written>,
+        limits: RegistryLimits,
         mut timing: Option<&mut RegistryUpdateTiming>,
+        known: Option<KnownRow<'_>>,
     ) -> QuilResult<bool> {
         if self.diverged || !self.from_rows {
             return Ok(false);
@@ -720,21 +774,25 @@ impl InMemoryProverRegistry {
         };
         let shard = quil_store::encoding::prover_registry_shard();
         let page = limits.page();
-        let mut read_add = phase_reader(
+        // Known rows answer only for the snapshot point they were asked at.
+        let known = known.and_then(|row| snapshot.scan_point().map(|point| (point, row)));
+        let mut read_add = phase_reader_knowing(
             snapshot,
             &shard,
             "adds",
             written,
             page,
             rows.committee_indexed(),
+            known,
         );
-        let mut read_remove = phase_reader(
+        let mut read_remove = phase_reader_knowing(
             snapshot,
             &shard,
             "removes",
             written,
             page,
             rows.committee_indexed(),
+            known,
         );
         // Read and decode first, so a failure changes nothing.
         let mut changes = Vec::with_capacity(written.len());

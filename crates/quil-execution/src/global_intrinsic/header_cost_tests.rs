@@ -376,3 +376,164 @@ fn measure_global_frame_header_cost() {
         }
     }
 }
+
+/// In-place GLOBAL frames at mainnet's 2026-11-29 shape (165 headers of 22
+/// participants), each executed with seats, committed, and followed by the
+/// registry catch-up, as an archive trailing the head runs them: once
+/// reading every prover-shard row from the store, once keeping the rows
+/// the previous commit wrote. Reports each frame's time by step and, with
+/// the rows kept, the store reads they answered; on mainnet an archive's
+/// read costs about 1.5 ms.
+#[test]
+#[ignore = "measurement"]
+fn measure_in_place_frames_with_kept_rows() {
+    const HEADERS: usize = 165;
+    const PARTICIPANTS: usize = 22;
+    const FRAMES: u64 = 4;
+    quil_crypto::init();
+    for keep in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let db = quil_store::RocksDb::open(directory.path()).unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            Arc::new(quil_tries::ShaInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        if keep {
+            assert!(crdt.enable_committed_rows(
+                Arc::new(quil_store::encoding::prover_registry_row_of_key),
+                512 << 20,
+            ));
+        }
+        let state = HypergraphState::new(crdt.clone());
+        let va_disc = vertex_adds_discriminator().unwrap();
+        let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
+        let seats: Vec<Vec<Seat>> = (0..HEADERS)
+            .map(|h| (0..PARTICIPANTS).map(|m| seat(h, m)).collect())
+            .collect();
+        for (h, members) in seats.iter().enumerate() {
+            let filter = shard_filter(h);
+            for seat in members {
+                let join = materialize::materialize_prover_join(
+                    &seat.public_key,
+                    std::slice::from_ref(&filter),
+                    1,
+                    1_000,
+                )
+                .unwrap();
+                state
+                    .set(
+                        domain,
+                        &join.prover_address,
+                        &va_disc,
+                        1,
+                        vertex_tree_to_blob(&join.prover_tree),
+                    )
+                    .unwrap();
+                for (address, tree) in &join.allocations {
+                    state
+                        .set(domain, address, &va_disc, 1, vertex_tree_to_blob(tree))
+                        .unwrap();
+                }
+            }
+        }
+        state.commit().unwrap();
+        state.abort();
+        crdt.commit(1).unwrap();
+        let registry = crate::prover_registry::SharedProverRegistry::new();
+        registry.refresh_from_store(store.as_ref()).unwrap();
+        let journal = |database: u64, sequence: u64| crdt.watched_writes_since(database, sequence);
+        let known =
+            |point: &quil_types::store::ScanPoint, phase: &str, address: &[u8; 32], max: usize| {
+                crdt.committed_registry_row(point, phase, address, max)
+            };
+
+        let registry_dyn: Arc<dyn quil_types::consensus::ProverRegistry> =
+            Arc::new(crate::prover_registry::SharedProverRegistry::new());
+        let frame_prover: Arc<dyn quil_types::crypto::FrameProver> =
+            Arc::new(quil_crypto::WesolowskiFrameProver::new(2048));
+        let issuance: Arc<dyn RewardIssuance> = Arc::new(PomwIssuance);
+        let participants: Vec<usize> = (0..PARTICIPANTS).collect();
+        let provers: Vec<Vec<ProverInfo>> = (0..HEADERS)
+            .map(|h| {
+                seats[h]
+                    .iter()
+                    .map(|s| prover_info(s, &shard_filter(h), 0))
+                    .collect()
+            })
+            .collect();
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        let first = 2_000u64;
+        for frame in first..first + FRAMES {
+            let rows_before = crdt.committed_row_stats().unwrap_or_default();
+            let anchor = frame - 1;
+            let mut storage = crate::global_intrinsic::prover_shard_update::StorageFrame {
+                epoch: quil_types::consensus::epoch_for_frame(anchor),
+                commitment: None,
+                kicks: Vec::new(),
+            };
+            let started = Instant::now();
+            let archive = crate::archive_frame::ArchiveFrame::begin(frame);
+            for h in 0..HEADERS {
+                let op = FrameHeader {
+                    address: shard_filter(h),
+                    frame_number: frame,
+                    difficulty: 100_000,
+                    prover: seats[h][0].address.to_vec(),
+                    global_frame_number: anchor,
+                    ..Default::default()
+                };
+                materialize_prover_shard_update_with_fees(
+                    &op,
+                    frame,
+                    &state,
+                    &registry_dyn,
+                    &frame_prover,
+                    &issuance,
+                    WORLD_SIZE,
+                    provers[h].clone(),
+                    &participants,
+                    ShardMetadata {
+                        state_size: SHARD_SIZE,
+                        shard_count: 1,
+                    },
+                    0,
+                    None,
+                    Some(&mut storage),
+                    HeaderIssuance::claimed(&op),
+                )
+                .unwrap();
+                state.commit().unwrap();
+                state.abort();
+            }
+            drop(archive);
+            let executed = started.elapsed();
+            let started = Instant::now();
+            let _ = quil_hypergraph::take_commit_timing();
+            crdt.commit_with_global_cursor(frame, &cursor).unwrap();
+            let committed = started.elapsed();
+            let parts = quil_hypergraph::take_commit_timing();
+            let started = Instant::now();
+            let caught_up = registry
+                .catch_up_knowing(store.as_ref(), journal, keep.then_some(&known as _))
+                .unwrap();
+            let catch_up = started.elapsed();
+            let rows = crdt.committed_row_stats().unwrap_or_default();
+            eprintln!(
+                "keep={keep} frame {frame}: execute {:.0} ms, commit {:.0} ms, registry {:.0} ms ({caught_up:?}); \
+                 kept rows answered {} reads, left {} to the store ({} rows kept)",
+                ms(executed),
+                ms(committed),
+                ms(catch_up),
+                rows.hits - rows_before.hits,
+                rows.misses - rows_before.misses,
+                rows.rows,
+            );
+            eprintln!("    commit parts: {parts:?}");
+        }
+    }
+}

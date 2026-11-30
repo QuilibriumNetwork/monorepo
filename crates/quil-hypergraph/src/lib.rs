@@ -1,4 +1,6 @@
 pub mod addressing;
+pub mod commit_timing;
+pub mod committed_rows;
 pub mod crdt;
 pub mod retention;
 pub mod snapshot;
@@ -7,6 +9,8 @@ pub mod snapshot;
 pub mod testing;
 
 pub use addressing::{shard_key_for_location, Location};
+pub use commit_timing::{take_commit_timing, CommitTiming};
+pub use committed_rows::{CommittedRowStats, RowOfKey};
 pub use crdt::{
     commit_lock_wait_on_this_thread, ExecutionCapture, ExecutionFork, ExecutionForkLimits,
     ExecutionMetadataUsage, ForestConfinement, ForestWriteGuard, HypergraphCrdt, LineageRecord,
