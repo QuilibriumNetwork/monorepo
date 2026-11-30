@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::storage_health::{StoreRole, StoreState};
 use quil_types::store::{
-    BackingStoreIdentity, CapturePoint, ScanPoint, LOCAL_WITNESS_INDEX_PREFIX,
+    BackingStoreIdentity, BlobFileBytes, CapturePoint, ScanPoint, LOCAL_WITNESS_INDEX_PREFIX,
 };
 use rocksdb::{
     DBIterator, DBRawIterator, IteratorMode, ReadOptions, Snapshot, WriteBatch, WriteOptions, DB,
@@ -169,14 +169,99 @@ impl UncapturedWatchedWrite {
 }
 
 impl DatabaseInner {
-    /// The bytes of the store's SST files as RocksDB counts them (no
-    /// directory walk); `None` when the property cannot be read.
-    pub(crate) fn sst_bytes(&self) -> Option<u64> {
-        self.db
-            .property_int_value("rocksdb.total-sst-files-size")
-            .ok()
-            .flatten()
+    /// [`file_bytes`] of the store.
+    pub(crate) fn file_bytes(&self) -> Option<FileBytes> {
+        file_bytes(&self.db)
     }
+}
+
+/// The column family in which a worker's store keeps its replica chunks,
+/// beside the default one holding the rest: the one family with blob
+/// files, so what they hold and free is the chunks'.
+pub const REPLICA_CHUNKS_FAMILY: &str = "replica_chunks";
+
+/// The column families a store may hold beside the default one.
+const FAMILIES: [&str; 1] = [REPLICA_CHUNKS_FAMILY];
+
+/// The column families `db` opened: `None` for the default one, first.
+fn families(db: &DB) -> impl Iterator<Item = Option<&rocksdb::ColumnFamily>> {
+    std::iter::once(None).chain(
+        FAMILIES
+            .iter()
+            .filter_map(|name| db.cf_handle(name))
+            .map(Some),
+    )
+}
+
+/// The integer property `name` of `family` of `db` (`None`: the default
+/// one); `None` when it cannot be read.
+fn family_property(db: &DB, family: Option<&rocksdb::ColumnFamily>, name: &str) -> Option<u64> {
+    match family {
+        None => db.property_int_value(name),
+        Some(family) => db.property_int_value_cf(family, name),
+    }
+    .ok()
+    .flatten()
+}
+
+/// What a store's files take as its RocksDB counts them (no directory
+/// walk): the one reader of its blob files' bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileBytes {
+    /// Its table files, those only an older version still reads included.
+    pub tables: u64,
+    /// Its blob files, those only an older version still reads included:
+    /// the replica chunks a worker's store keeps beside its table files.
+    pub blobs: u64,
+    /// Of those, the live version's blob files.
+    pub live_blobs: u64,
+    /// Of the live blob files' bytes, the values no table file reads any
+    /// more: what blob garbage collection frees.
+    pub blob_garbage: u64,
+}
+
+impl FileBytes {
+    /// What the store takes on disk.
+    pub fn total(self) -> u64 {
+        self.tables.saturating_add(self.blobs)
+    }
+
+    /// The live blob files, or `None` where the store has none.
+    pub fn live_blob_files(self) -> Option<BlobFileBytes> {
+        (self.live_blobs > 0).then_some(BlobFileBytes {
+            live: self.live_blobs,
+            garbage: self.blob_garbage,
+        })
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            tables: self.tables.saturating_add(other.tables),
+            blobs: self.blobs.saturating_add(other.blobs),
+            live_blobs: self.live_blobs.saturating_add(other.live_blobs),
+            blob_garbage: self.blob_garbage.saturating_add(other.blob_garbage),
+        }
+    }
+}
+
+/// [`FileBytes`] of `family` of `db` (`None`: the default one); `None`
+/// when a count cannot be read. RocksDB counts each family's files apart.
+fn family_file_bytes(db: &DB, family: Option<&rocksdb::ColumnFamily>) -> Option<FileBytes> {
+    let bytes = |name: &str| family_property(db, family, name);
+    Some(FileBytes {
+        tables: bytes("rocksdb.total-sst-files-size")?,
+        blobs: bytes("rocksdb.total-blob-file-size")?,
+        live_blobs: bytes("rocksdb.live-blob-file-size")?,
+        blob_garbage: bytes("rocksdb.live-blob-file-garbage-size")?,
+    })
+}
+
+/// [`FileBytes`] of all of `db`'s column families; `None` when a count
+/// cannot be read.
+fn file_bytes(db: &DB) -> Option<FileBytes> {
+    families(db).try_fold(FileBytes::default(), |sum, family| {
+        Some(sum.plus(family_file_bytes(db, family)?))
+    })
 }
 
 impl Drop for DatabaseInner {
@@ -1051,14 +1136,96 @@ impl CoordinatedDb {
         self.0.db.live_files()
     }
 
+    /// The default column family's integer property `name`.
     pub fn property_int_value(&self, name: &str) -> Result<Option<u64>, rocksdb::Error> {
         self.0.db.property_int_value(name)
+    }
+    /// The integer property `name` of each column family the store opened,
+    /// the default one first; `0` where it cannot be read. RocksDB keeps
+    /// memtables, table files and compactions per family.
+    pub fn family_properties(&self, name: &str) -> Vec<u64> {
+        families(&self.0.db)
+            .map(|family| family_property(&self.0.db, family, name).unwrap_or(0))
+            .collect()
+    }
+    /// What the store's table and blob files take ([`FileBytes`]), all its
+    /// column families'; `None` when a count cannot be read.
+    pub fn file_bytes(&self) -> Option<FileBytes> {
+        self.0.file_bytes()
+    }
+    /// [`FileBytes`] of the column family `name`; `None` where the store
+    /// did not open it or a count cannot be read.
+    pub fn family_file_bytes(&self, name: &str) -> Option<FileBytes> {
+        family_file_bytes(&self.0.db, Some(self.0.db.cf_handle(name)?))
+    }
+    /// The column family `name`, where the store opened it: reads and
+    /// compactions of its keys go through the `_cf` methods, writes through
+    /// a [`WriteBatch`]'s.
+    pub fn cf_handle(&self, name: &str) -> Option<&rocksdb::ColumnFamily> {
+        self.0.db.cf_handle(name)
+    }
+    pub fn get_cf(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        key: impl AsRef<[u8]>,
+    ) -> Result<Option<Vec<u8>>, rocksdb::Error> {
+        self.0.db.get_cf(family, key)
+    }
+    pub fn get_pinned_cf(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        key: impl AsRef<[u8]>,
+    ) -> Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error> {
+        self.0.db.get_pinned_cf(family, key)
+    }
+    pub fn raw_iterator_cf_opt(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        options: ReadOptions,
+    ) -> DBRawIterator<'_> {
+        self.0.db.raw_iterator_cf_opt(family, options)
+    }
+    pub fn iterator_cf_opt(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        mode: IteratorMode<'_>,
+        options: ReadOptions,
+    ) -> DBIterator<'_> {
+        self.0.db.iterator_cf_opt(family, options, mode)
+    }
+    pub fn compact_range_cf_opt<S: AsRef<[u8]>, E: AsRef<[u8]>>(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        start: Option<S>,
+        end: Option<E>,
+        opts: &rocksdb::CompactOptions,
+    ) {
+        self.0.db.compact_range_cf_opt(family, start, end, opts);
+    }
+    /// Change the default column family's mutable options `options` (name,
+    /// value) while the store is open, as RocksDB's `SetOptions`.
+    pub fn set_options(&self, options: &[(&str, &str)]) -> Result<(), rocksdb::Error> {
+        self.0.db.set_options(options)
+    }
+    /// Change the column family `family`'s mutable options `options`
+    /// (name, value) while the store is open, as RocksDB's `SetOptions`.
+    pub fn set_options_cf(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        options: &[(&str, &str)],
+    ) -> Result<(), rocksdb::Error> {
+        self.0.db.set_options_cf(family, options)
     }
     pub fn path(&self) -> &Path {
         self.0.db.path()
     }
+    /// Flush the memtables of every column family the store opened.
     pub fn flush(&self) -> Result<(), rocksdb::Error> {
-        self.0.db.flush()
+        self.0.db.flush()?;
+        for family in families(&self.0.db).flatten() {
+            self.0.db.flush_cf(family)?;
+        }
+        Ok(())
     }
     pub fn flush_wal(&self, sync: bool) -> Result<(), rocksdb::Error> {
         self.0.db.flush_wal(sync)
@@ -1879,5 +2046,92 @@ mod write_times_tests {
         assert_eq!(thread_store_write_time(), before);
         db.put(b"b", b"2").unwrap();
         assert!(thread_store_write_time() > before);
+    }
+}
+
+#[cfg(test)]
+mod file_bytes_tests {
+    use super::*;
+
+    /// A store opened with the replica chunks' column family, blob files
+    /// in it alone.
+    fn chunks_store(dir: &Path) -> CoordinatedDb {
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let mut chunks = rocksdb::Options::default();
+        chunks.set_enable_blob_files(true);
+        chunks.set_min_blob_size(16 << 10);
+        let families = [
+            rocksdb::ColumnFamilyDescriptor::new("default", rocksdb::Options::default()),
+            rocksdb::ColumnFamilyDescriptor::new(REPLICA_CHUNKS_FAMILY, chunks),
+        ];
+        CoordinatedDb::new(DB::open_cf_descriptors(&opts, dir, families).unwrap())
+    }
+
+    /// The chunks' column family counts its blob files, and the store's
+    /// total counts them beside the default family's table files: RocksDB
+    /// reads each family's files apart, and the default family's count
+    /// alone left the chunks out. A blob file an iterator's older version
+    /// still reads stays on disk, counted in the total, but is not live:
+    /// counted live, a compaction freeing it read as freeing nothing.
+    #[test]
+    fn a_family_counts_its_blob_files_but_not_those_only_an_older_version_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = chunks_store(dir.path());
+        let family = db.cf_handle(REPLICA_CHUNKS_FAMILY).unwrap();
+        let value = 1u64 << 20;
+        let mut batch = WriteBatch::default();
+        for key in 0..4u8 {
+            batch.put_cf(family, [key], vec![key; value as usize]);
+        }
+        db.write(batch).unwrap();
+        db.put(b"small", b"value").unwrap();
+        db.flush().unwrap();
+        let chunks = db.family_file_bytes(REPLICA_CHUNKS_FAMILY).unwrap();
+        let before = db.file_bytes().unwrap();
+        let default_tables = db
+            .property_int_value("rocksdb.total-sst-files-size")
+            .unwrap()
+            .unwrap();
+        eprintln!("REACH family-bytes chunks={chunks:?} store={before:?}");
+        assert!(
+            chunks.live_blobs >= 4 * value && default_tables > 0,
+            "the control: {chunks:?} in the chunks' family, {default_tables} bytes of the \
+             default family's table files"
+        );
+        assert_eq!(
+            before,
+            FileBytes {
+                tables: chunks.tables + default_tables,
+                ..chunks
+            },
+            "FAMILY-UNCOUNTED: the store's files {before:?}, the chunks' family's {chunks:?}"
+        );
+        let pinned = db.raw_iterator_cf_opt(family, ReadOptions::default());
+        let mut batch = WriteBatch::default();
+        for key in 0..4u8 {
+            batch.delete_cf(family, [key]);
+        }
+        db.write(batch).unwrap();
+        db.flush().unwrap();
+        db.compact_range_cf_opt::<&[u8], &[u8]>(
+            family,
+            None,
+            None,
+            &rocksdb::CompactOptions::default(),
+        );
+        let after = db.family_file_bytes(REPLICA_CHUNKS_FAMILY).unwrap();
+        eprintln!("REACH blobs-pinned after={after:?}");
+        assert!(
+            after.live_blobs < value && after.blobs >= 4 * value,
+            "the control: an iterator keeps the deleted values' blob file on disk, {after:?}"
+        );
+        assert_eq!(
+            after.live_blob_files(),
+            None,
+            "BLOBS-HELD-PINNED: live blob files once the values are deleted, {after:?}"
+        );
+        drop(pinned);
     }
 }
