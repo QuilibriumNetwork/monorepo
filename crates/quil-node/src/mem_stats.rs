@@ -6,7 +6,7 @@
 //! could accumulate state. The deltas between consecutive samples
 //! point at which structure is bleeding memory.
 //!
-//! Linux reads `/proc/self/statm`. macOS uses Mach `task_info`. Other
+//! Linux reads `/proc/self/status`. macOS uses Mach `task_info`. Other
 //! platforms return `None` — the structural counts still log.
 //!
 //! For deeper analysis (per-allocation provenance), build the node
@@ -15,12 +15,22 @@
 
 use std::sync::Arc;
 
-/// OS resident-set-size snapshot in bytes.
+/// OS memory snapshot of this process, in bytes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessMemory {
     pub rss_bytes: u64,
     /// Virtual-size; only populated on Linux.
     pub vsize_bytes: u64,
+    /// Anonymous memory swapped out (`VmSwap`); Linux only. The
+    /// resident size excludes it.
+    pub swap_bytes: Option<u64>,
+    /// macOS `phys_footprint`: the process's memory whether resident,
+    /// compressed or swapped (Activity Monitor's Memory column). The
+    /// Mach resident size excludes the last two.
+    pub footprint_bytes: Option<u64>,
+    /// macOS: the part of the footprint the memory compressor holds,
+    /// in RAM or swapped (macOS swaps only compressed pages).
+    pub compressed_bytes: Option<u64>,
 }
 
 /// Collected, structural sizes that could grow without bound. Add
@@ -64,37 +74,57 @@ pub fn process_memory() -> Option<ProcessMemory> {
         // no page-size lookup needed. Slower than statm but doesn't
         // require pulling in libc just for `sysconf`.
         let raw = std::fs::read_to_string("/proc/self/status").ok()?;
-        let mut rss_kb: u64 = 0;
-        let mut vsize_kb: u64 = 0;
-        for line in raw.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                rss_kb = parse_kb(rest).unwrap_or(0);
-            } else if let Some(rest) = line.strip_prefix("VmSize:") {
-                vsize_kb = parse_kb(rest).unwrap_or(0);
-            }
-        }
-        if rss_kb == 0 && vsize_kb == 0 {
-            return None;
-        }
-        return Some(ProcessMemory {
-            rss_bytes: rss_kb * 1024,
-            vsize_bytes: vsize_kb * 1024,
-        });
+        return parse_proc_status(&raw);
     }
     #[cfg(target_os = "macos")]
     {
-        // Mach task_info(MACH_TASK_BASIC_INFO). RSS only — vsize
-        // requires a separate call we skip.
+        // Mach task_info: RSS from MACH_TASK_BASIC_INFO, footprint and
+        // compressed from TASK_VM_INFO. vsize is skipped.
+        let (footprint_bytes, compressed_bytes) = mach_vm_info()
+            .map(|(info, count)| info.footprint_and_compressed(count))
+            .unwrap_or((None, None));
         return mach_rss_bytes().map(|rss| ProcessMemory {
             rss_bytes: rss,
             vsize_bytes: 0,
+            swap_bytes: None,
+            footprint_bytes,
+            compressed_bytes,
         });
     }
     #[allow(unreachable_code)]
     None
 }
 
-#[cfg(target_os = "linux")]
+/// Parse the text of `/proc/self/status`. `None` unless `VmRSS` or
+/// `VmSize` is nonzero; a missing or malformed `VmSwap` leaves
+/// `swap_bytes` unset, never 0. Never panics.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status(text: &str) -> Option<ProcessMemory> {
+    let mut rss_kb: u64 = 0;
+    let mut vsize_kb: u64 = 0;
+    let mut swap_kb = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kb = parse_kb(rest).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("VmSize:") {
+            vsize_kb = parse_kb(rest).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+            swap_kb = parse_kb(rest);
+        }
+    }
+    if rss_kb == 0 && vsize_kb == 0 {
+        return None;
+    }
+    Some(ProcessMemory {
+        rss_bytes: rss_kb.saturating_mul(1024),
+        vsize_bytes: vsize_kb.saturating_mul(1024),
+        swap_bytes: swap_kb.and_then(|kb: u64| kb.checked_mul(1024)),
+        footprint_bytes: None,
+        compressed_bytes: None,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn parse_kb(line: &str) -> Option<u64> {
     // " 123456 kB"
     let trimmed = line.trim();
@@ -154,6 +184,86 @@ fn mach_rss_bytes() -> Option<u64> {
         }
         Some(info.assume_init().resident_size)
     }
+}
+
+/// xnu's `struct task_vm_info` (`mach/task_info.h`) through rev1's
+/// `phys_footprint`; later revisions are not requested.
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+#[allow(dead_code)] // Mirrors the kernel layout; only two fields are read.
+struct TaskVmInfo {
+    virtual_size: u64,
+    region_count: i32,
+    page_size: i32,
+    resident_size: u64,
+    resident_size_peak: u64,
+    device: u64,
+    device_peak: u64,
+    internal: u64,
+    internal_peak: u64,
+    external: u64,
+    external_peak: u64,
+    reusable: u64,
+    reusable_peak: u64,
+    purgeable_volatile_pmap: u64,
+    purgeable_volatile_resident: u64,
+    purgeable_volatile_virtual: u64,
+    compressed: u64,
+    compressed_peak: u64,
+    compressed_lifetime: u64,
+    phys_footprint: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl TaskVmInfo {
+    /// `TASK_VM_INFO_REV1_COUNT`, in 32-bit words.
+    const REV1_COUNT: u32 = (std::mem::size_of::<TaskVmInfo>() / 4) as u32;
+    /// `TASK_VM_INFO_REV0_COUNT`: rev1 less `phys_footprint`.
+    const REV0_COUNT: u32 = Self::REV1_COUNT - 2;
+
+    /// `(footprint, compressed)` from a reply of `count` words; a field
+    /// the kernel did not fill is `None`.
+    fn footprint_and_compressed(&self, count: u32) -> (Option<u64>, Option<u64>) {
+        (
+            (count >= Self::REV1_COUNT).then_some(self.phys_footprint),
+            (count >= Self::REV0_COUNT).then_some(self.compressed),
+        )
+    }
+}
+
+/// Mach `task_info(TASK_VM_INFO)` for this task, with the count of
+/// words the kernel filled.
+#[cfg(target_os = "macos")]
+fn mach_vm_info() -> Option<(TaskVmInfo, u32)> {
+    use std::mem::MaybeUninit;
+    const TASK_VM_INFO: i32 = 22;
+    extern "C" {
+        fn mach_task_self() -> u32;
+        fn task_info(
+            target_task: u32,
+            flavor: i32,
+            task_info_out: *mut i32,
+            task_info_count: *mut u32,
+        ) -> i32;
+    }
+    // Zeroed, so words past the kernel's reply count read as 0.
+    let mut info = MaybeUninit::<TaskVmInfo>::zeroed();
+    let mut count = TaskVmInfo::REV1_COUNT;
+    // SAFETY: the buffer holds `count` 32-bit words, as task_info
+    // requires; mach_task_self() is the current task port.
+    let kr = unsafe {
+        task_info(
+            mach_task_self(),
+            TASK_VM_INFO,
+            info.as_mut_ptr() as *mut i32,
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        return None;
+    }
+    // SAFETY: all-integer struct, zero-initialized.
+    Some((unsafe { info.assume_init() }, count))
 }
 
 /// Host-wide memory from `/proc/meminfo`, in bytes. Covers every process
@@ -979,5 +1089,83 @@ mod host_memory_tests {
             w.observe(&mem(100, 3), t4),
             HostMemoryAction::Warn { low_secs: 0 }
         );
+    }
+}
+
+#[cfg(test)]
+mod process_memory_tests {
+    use super::*;
+
+    const STATUS: &str = "Name:\tquil-node\nVmPeak:\t 9000000 kB\n\
+        VmSize:\t 8000000 kB\nVmRSS:\t 4000000 kB\nRssAnon:\t 3900000 kB\n\
+        VmSwap:\t 2270000 kB\nThreads:\t64\n";
+
+    #[test]
+    fn proc_status_reads_vmswap_beside_rss() {
+        let m = parse_proc_status(STATUS).expect("fixture has VmRSS");
+        println!("REACH process_memory parsed");
+        assert_eq!(m.rss_bytes, 4_000_000 * 1024);
+        assert_eq!(m.vsize_bytes, 8_000_000 * 1024);
+        assert_eq!(m.swap_bytes, Some(2_270_000 * 1024), "vmswap_unread");
+        assert_eq!((m.footprint_bytes, m.compressed_bytes), (None, None));
+        let none_swapped = STATUS.replace("2270000", "0");
+        let m = parse_proc_status(&none_swapped).expect("fixture has VmRSS");
+        assert_eq!(m.swap_bytes, Some(0), "vmswap_zero_unread");
+    }
+
+    #[test]
+    fn proc_status_omits_a_missing_or_malformed_vmswap() {
+        let without = STATUS.replace("VmSwap:\t 2270000 kB\n", "");
+        let bad = [
+            without.as_str(),
+            "VmRSS:\t 1 kB\nVmSwap:\t abc kB\n",
+            "VmRSS:\t 1 kB\nVmSwap:\n",
+            "VmRSS:\t 1 kB\nVmSwap:\t -4 kB\n",
+            "VmRSS:\t 1 kB\nVmSwap:\t 99999999999999999999 kB\n",
+            // Parses, but overflows in bytes.
+            "VmRSS:\t 1 kB\nVmSwap:\t 18014398509481984 kB\n",
+        ];
+        for text in bad {
+            let m = parse_proc_status(text).expect("VmRSS still parses");
+            println!("REACH process_memory parsed");
+            assert!(m.rss_bytes > 0, "{text:?}");
+            assert_eq!(m.swap_bytes, None, "vmswap_absent_not_omitted: {text:?}");
+        }
+        assert!(parse_proc_status("").is_none());
+        assert!(parse_proc_status("VmSwap:\t 5 kB\n").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_process_reports_its_swap_on_linux() {
+        let m = process_memory().expect("/proc/self/status is readable on Linux");
+        println!("REACH process_memory parsed");
+        assert!(m.rss_bytes > 0);
+        assert!(m.swap_bytes.is_some(), "vmswap_unread from this process");
+    }
+
+    #[test]
+    fn task_vm_info_matches_the_xnu_rev1_layout() {
+        // Offsets from xnu's mach/task_info.h: a u64, two i32, then u64s.
+        assert_eq!(std::mem::size_of::<TaskVmInfo>(), 152);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, resident_size), 16);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, compressed), 120);
+        assert_eq!(std::mem::offset_of!(TaskVmInfo, phys_footprint), 144);
+        assert_eq!((TaskVmInfo::REV0_COUNT, TaskVmInfo::REV1_COUNT), (36, 38));
+
+        // SAFETY: all-integer struct.
+        let mut info: TaskVmInfo = unsafe { std::mem::zeroed() };
+        info.compressed = 7;
+        info.phys_footprint = 9;
+        let full = info.footprint_and_compressed(38);
+        println!("REACH process_memory parsed");
+        assert_eq!(full, (Some(9), Some(7)), "rev1_reply_unread");
+        // A rev0 reply has no footprint; a shorter one has neither.
+        assert_eq!(
+            info.footprint_and_compressed(36),
+            (None, Some(7)),
+            "footprint_past_reply"
+        );
+        assert_eq!(info.footprint_and_compressed(35), (None, None));
     }
 }

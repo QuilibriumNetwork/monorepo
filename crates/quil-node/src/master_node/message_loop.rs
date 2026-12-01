@@ -2772,6 +2772,19 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                         vsize_mb = proc_mem
                             .map(|m| crate::mem_stats::fmt_mb(m.vsize_bytes))
                             .unwrap_or_else(|| "?".to_string()),
+                        // This process's memory outside rss_mb: on macOS its
+                        // footprint (resident, compressed and swapped) and the
+                        // compressor's share; on Linux its swapped-out pages.
+                        // Omitted where the OS does not report them.
+                        footprint_mb = proc_mem
+                            .and_then(|m| m.footprint_bytes)
+                            .map(crate::mem_stats::fmt_mb),
+                        compressed_mb = proc_mem
+                            .and_then(|m| m.compressed_bytes)
+                            .map(crate::mem_stats::fmt_mb),
+                        swap_mb = proc_mem
+                            .and_then(|m| m.swap_bytes)
+                            .map(crate::mem_stats::fmt_mb),
                         // Whole host (all processes), from /proc/meminfo
                         // or macOS page counts; omitted when unavailable.
                         host_mem_total_mb = host_mem.map(|h| crate::mem_stats::fmt_mb(h.total_bytes)),
