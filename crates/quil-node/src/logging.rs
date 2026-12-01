@@ -382,6 +382,38 @@ pub fn build_env_filter(
     EnvFilter::try_new(&joined).unwrap_or_else(|_| EnvFilter::new(base))
 }
 
+/// The target of libp2p-request-response's one warning (0.29.0,
+/// `handler.rs`): an inbound stream dropped at a connection's stream cap.
+/// It names no peer and repeats per stream, up to dozens a second, so it is
+/// written nowhere: [`StreamCapDrops`] counts it into the swarm's summary of
+/// inbound direct messages refused or dropped at a stream cap
+/// (`quil_p2p::direct::HeldSummary`). A `logFilters` entry raising this
+/// target above `warn` stops the count.
+const STREAM_CAP_DROP_TARGET: &str = "libp2p_request_response::handler";
+
+fn is_stream_cap_drop(meta: &tracing::Metadata<'_>) -> bool {
+    *meta.level() == tracing::Level::WARN && meta.target() == STREAM_CAP_DROP_TARGET
+}
+
+/// The filter that keeps [`STREAM_CAP_DROP_TARGET`]'s warning out of an
+/// output layer.
+fn without_stream_cap_drops(
+) -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Metadata<'_>) -> bool> {
+    tracing_subscriber::filter::filter_fn(|meta| !is_stream_cap_drop(meta))
+}
+
+/// Counts [`STREAM_CAP_DROP_TARGET`]'s warnings
+/// (`quil_p2p::direct::note_inbound_stream_dropped`).
+struct StreamCapDrops;
+
+impl<S: tracing::Subscriber> Layer<S> for StreamCapDrops {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if is_stream_cap_drop(event.metadata()) {
+            quil_p2p::direct::note_inbound_stream_dropped();
+        }
+    }
+}
+
 /// `master.log` for `core_id=0`, `worker-N.log` otherwise.
 pub fn log_filename_for_core(core_id: u32) -> String {
     if core_id == 0 {
@@ -419,7 +451,8 @@ pub fn init_logging(
     let Some(dir) = cfg.log_dir(config_dir) else {
         tracing_subscriber::registry()
             .with(filter)
-            .with(stderr_layer)
+            .with(StreamCapDrops)
+            .with(stderr_layer.with_filter(without_stream_cap_drops()))
             .init();
         return None;
     };
@@ -454,14 +487,17 @@ pub fn init_logging(
 
     tracing_subscriber::registry()
         .with(filter)
+        .with(StreamCapDrops)
         .with(
-            stderr_layer.with_filter(
-                cfg.stderr_level()
-                    .parse()
-                    .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN),
-            ),
+            stderr_layer
+                .with_filter(
+                    cfg.stderr_level()
+                        .parse()
+                        .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN),
+                )
+                .with_filter(without_stream_cap_drops()),
         )
-        .with(file_layer)
+        .with(file_layer.with_filter(without_stream_cap_drops()))
         .init();
     // Master appender is held by `PER_CORE_FILES`; its guard lives in
     // `LOG_GUARDS` until `shutdown_logging`.
@@ -562,4 +598,59 @@ fn reap_once(dir: &Path, base: &str, max_age: i32, max_backups: i32) -> std::io:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// libp2p-request-response's warning for a stream dropped at its cap is
+    /// counted for the swarm's summary and written to no output; another
+    /// warning of that crate, or another target's, is written and not
+    /// counted.
+    #[test]
+    fn a_stream_cap_drop_warning_is_counted_and_written_nowhere() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let output = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        let subscriber = tracing_subscriber::registry()
+            .with(StreamCapDrops)
+            .with(output.with_filter(without_stream_cap_drops()));
+        let before = quil_p2p::direct::inbound_streams_dropped();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "libp2p_request_response::handler",
+                "Dropping inbound stream because we are at capacity"
+            );
+            tracing::warn!(
+                target: "libp2p_request_response::handler",
+                "Dropping inbound stream because we are at capacity"
+            );
+            tracing::info!(target: "libp2p_request_response::handler", "kept at info");
+            tracing::warn!(target: "libp2p_swarm", "kept warning");
+        });
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        println!("REACH stream cap drop warning emitted");
+        assert!(
+            !text.contains("at capacity"),
+            "the drop warning was written: {text}"
+        );
+        assert!(
+            text.contains("kept at info") && text.contains("kept warning"),
+            "{text}"
+        );
+        assert_eq!(quil_p2p::direct::inbound_streams_dropped() - before, 2);
+    }
 }

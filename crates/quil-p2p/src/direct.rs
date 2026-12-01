@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use libp2p::swarm::ConnectionId;
 use libp2p::{PeerId, StreamProtocol};
 
 /// Largest bitmask a direct message may name.
@@ -132,6 +133,174 @@ impl DirectAdmission {
         }
         *tokens -= 1.0;
         true
+    }
+}
+
+/// Streams, inbound and outbound together, one connection's direct-protocol
+/// handler runs at once. A stream beyond it is dropped by libp2p unanswered:
+/// an inbound one with only a warning that names no peer, an outbound one
+/// as a failed send.
+pub const MAX_CONCURRENT_STREAMS: usize = 256;
+
+/// Inbound messages one connection may hold untaken before further ones are
+/// answered "refused" at once: three quarters of [`MAX_CONCURRENT_STREAMS`].
+/// A held message keeps its stream for up to [`DIRECT_TAKE_WAIT`]; the
+/// quarter left covers requests still being read (a message of up to
+/// [`MAX_DIRECT_DATA`] holds its stream through the read), refusals being
+/// written, this node's own sends on that connection, and a sender reusing a
+/// stream before this side has closed it. A connection that holds this many
+/// is one whose messages the application is not keeping up with: answering
+/// at once sends that sender to gossip now, not after the take wait, and
+/// frees the stream for the next message.
+pub const DIRECT_HELD_PER_CONNECTION: usize = MAX_CONCURRENT_STREAMS * 3 / 4;
+
+/// The most peers one interval of [`DirectHeld`] counts refusals for by
+/// peer; refusals of further peers count only in the total.
+const MAX_REFUSING_PEERS: usize = 1024;
+
+/// Inbound streams any request-response handler of this process dropped at
+/// its stream cap ([`note_inbound_stream_dropped`]).
+static INBOUND_STREAMS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Count one inbound stream a request-response handler dropped at its
+/// stream cap. libp2p reports such a drop only by a warning, so the node's
+/// logging counts it here from that warning.
+pub fn note_inbound_stream_dropped() {
+    INBOUND_STREAMS_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Inbound streams dropped at a stream cap since this process started.
+pub fn inbound_streams_dropped() -> u64 {
+    INBOUND_STREAMS_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Inbound direct messages each connection holds until the application takes
+/// them, and what an interval refused at [`DIRECT_HELD_PER_CONNECTION`].
+#[derive(Debug, Default)]
+pub struct DirectHeld {
+    /// Messages held per connection.
+    held: HashMap<ConnectionId, usize>,
+    /// Most messages one connection held this interval.
+    peak: usize,
+    /// Messages refused at the cap this interval.
+    refused: u64,
+    /// Of them, by peer.
+    refused_by_peer: HashMap<PeerId, u64>,
+}
+
+impl DirectHeld {
+    /// Whether `connection`, to `peer`, may hold one more message; a refusal
+    /// is counted.
+    pub fn admit(&mut self, peer: PeerId, connection: ConnectionId) -> bool {
+        if self.held.get(&connection).copied().unwrap_or(0) < DIRECT_HELD_PER_CONNECTION {
+            return true;
+        }
+        self.refused += 1;
+        if self.refused_by_peer.len() < MAX_REFUSING_PEERS
+            || self.refused_by_peer.contains_key(&peer)
+        {
+            *self.refused_by_peer.entry(peer).or_default() += 1;
+        }
+        false
+    }
+
+    /// `connection` holds one more message.
+    pub fn hold(&mut self, connection: ConnectionId) {
+        let held = self.held.entry(connection).or_default();
+        *held += 1;
+        self.peak = self.peak.max(*held);
+    }
+
+    /// One of `connection`'s held messages was answered.
+    pub fn release(&mut self, connection: ConnectionId) {
+        if let Some(held) = self.held.get_mut(&connection) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                self.held.remove(&connection);
+            }
+        }
+    }
+
+    /// The interval's summary, given the inbound streams `dropped` in it:
+    /// none when nothing was refused or dropped. Starts the next interval.
+    pub fn take_summary(&mut self, dropped: u64) -> Option<HeldSummary> {
+        let mut top_refused: Vec<(PeerId, u64)> = self.refused_by_peer.drain().collect();
+        top_refused.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_refused.truncate(3);
+        let held = self.held.values().sum();
+        let summary = HeldSummary {
+            held,
+            peak: self.peak,
+            refused: std::mem::take(&mut self.refused),
+            dropped,
+            top_refused,
+        };
+        self.peak = self.held.values().copied().max().unwrap_or(0);
+        (summary.refused > 0 || summary.dropped > 0).then_some(summary)
+    }
+}
+
+/// One interval of inbound direct messages refused or dropped at a stream
+/// cap ([`DirectHeld::take_summary`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSummary {
+    /// Messages held untaken at the interval's end, over all connections.
+    pub held: usize,
+    /// Most messages one connection held in the interval.
+    pub peak: usize,
+    /// Messages answered "refused" at once at [`DIRECT_HELD_PER_CONNECTION`].
+    pub refused: u64,
+    /// Inbound streams libp2p dropped unanswered at a stream cap.
+    pub dropped: u64,
+    /// The three peers refused most, with their counts.
+    pub top_refused: Vec<(PeerId, u64)>,
+}
+
+impl HeldSummary {
+    /// Whether the interval is a warning: a dropped stream means a stream
+    /// cap was reached despite the refusals, where this node's own sends on
+    /// that connection fail too. Refusals alone are the cap working: each
+    /// sender sends a gossip copy at once.
+    pub fn warns(&self) -> bool {
+        self.dropped > 0
+    }
+
+    /// The top refused peers as `peer=count`, comma-separated.
+    pub fn top_refused_text(&self) -> String {
+        self.top_refused
+            .iter()
+            .map(|(peer, count)| format!("{peer}={count}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The operator line for an interval of `interval`.
+    pub fn log(&self, interval: std::time::Duration) {
+        macro_rules! line {
+            ($level:ident) => {
+                tracing::$level!(
+                    interval_secs = interval.as_secs(),
+                    held = self.held,
+                    held_peak = self.peak,
+                    held_cap = DIRECT_HELD_PER_CONNECTION,
+                    refused_at_cap = self.refused,
+                    dropped = self.dropped,
+                    top_refused = %self.top_refused_text(),
+                    "inbound direct messages refused or dropped at a connection's stream cap: \
+                     refused_at_cap were answered refused at once because their connection held \
+                     held_cap messages this node had not yet taken (top_refused: by peer); \
+                     dropped were streams libp2p closed unanswered at its cap (direct or AutoNAT, \
+                     peer unknown), where this node's own sends on that connection fail too; \
+                     senders send a gossip copy instead, so this costs latency, not delivery; \
+                     if it persists, check this node's CPU and message processing"
+                )
+            };
+        }
+        if self.warns() {
+            line!(warn);
+        } else {
+            line!(info);
+        }
     }
 }
 
@@ -864,6 +1033,129 @@ mod tests {
                 received_refused: 1,
                 ..Default::default()
             }
+        );
+    }
+
+    /// A connection holding [`DIRECT_HELD_PER_CONNECTION`] untaken messages
+    /// has its next one refused, counted for its peer; one holding fewer, or
+    /// another connection, is admitted, and an answered message frees room.
+    #[test]
+    fn a_connection_is_refused_at_its_held_cap_and_admitted_below_it() {
+        let mut held = DirectHeld::default();
+        let peer = PeerId::random();
+        let (full, other) = (
+            ConnectionId::new_unchecked(1),
+            ConnectionId::new_unchecked(2),
+        );
+        for _ in 0..DIRECT_HELD_PER_CONNECTION {
+            assert!(held.admit(peer, full), "refused below the cap");
+            held.hold(full);
+        }
+        assert!(!held.admit(peer, full), "admitted at the cap");
+        assert!(held.admit(peer, other), "another connection was refused");
+        held.release(full);
+        assert!(
+            held.admit(peer, full),
+            "refused once a held message was answered"
+        );
+        println!("REACH held cap {DIRECT_HELD_PER_CONNECTION} refused and freed");
+        assert_eq!(
+            held.take_summary(0),
+            Some(HeldSummary {
+                held: DIRECT_HELD_PER_CONNECTION - 1,
+                peak: DIRECT_HELD_PER_CONNECTION,
+                refused: 1,
+                dropped: 0,
+                top_refused: vec![(peer, 1)],
+            })
+        );
+    }
+
+    /// The text of one held summary's log line.
+    fn held_summary_line(summary: &HeldSummary) -> String {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            summary.log(std::time::Duration::from_secs(60))
+        });
+        let bytes = lines.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// An interval's summary carries what was held, refused at the cap and
+    /// dropped, and the three peers refused most; it is a warning only when
+    /// streams were dropped, and an interval without either is not logged.
+    #[test]
+    fn a_held_summary_names_its_counts_and_the_peers_refused_most() {
+        let mut held = DirectHeld::default();
+        let connection = ConnectionId::new_unchecked(1);
+        for _ in 0..DIRECT_HELD_PER_CONNECTION {
+            held.hold(connection);
+        }
+        let peers: Vec<PeerId> = (0..4).map(|_| PeerId::random()).collect();
+        for (peer, refusals) in peers.iter().zip([5, 1, 4, 3]) {
+            for _ in 0..refusals {
+                assert!(!held.admit(*peer, connection));
+            }
+        }
+        let summary = held.take_summary(7).expect("refusals and drops are logged");
+        assert_eq!(
+            summary.top_refused,
+            vec![(peers[0], 5), (peers[2], 4), (peers[3], 3)]
+        );
+        let line = held_summary_line(&summary);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(
+            line.contains("WARN"),
+            "dropped streams are a warning: {line}"
+        );
+        for field in [
+            format!("held={DIRECT_HELD_PER_CONNECTION}"),
+            format!("held_peak={DIRECT_HELD_PER_CONNECTION}"),
+            format!("held_cap={DIRECT_HELD_PER_CONNECTION}"),
+            "refused_at_cap=13".to_string(),
+            "dropped=7".to_string(),
+            format!(
+                "top_refused={}={},{}={},{}={}",
+                peers[0], 5, peers[2], 4, peers[3], 3
+            ),
+        ] {
+            assert!(line.contains(&field), "{field} missing: {line}");
+        }
+
+        for _ in 0..DIRECT_HELD_PER_CONNECTION {
+            held.release(connection);
+        }
+        assert_eq!(held.take_summary(0), None, "a quiet interval was logged");
+        let refused_only = HeldSummary {
+            held: 1,
+            peak: 1,
+            refused: 2,
+            dropped: 0,
+            top_refused: vec![(peers[1], 2)],
+        };
+        let line = held_summary_line(&refused_only);
+        println!("REACH held summary logged");
+        assert!(
+            line.contains("INFO"),
+            "refusals alone are not a warning: {line}"
         );
     }
 }
