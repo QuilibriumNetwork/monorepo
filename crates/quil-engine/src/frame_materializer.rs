@@ -134,8 +134,6 @@ fn log_commit_parts(frame_number: u64, parts: &quil_hypergraph::CommitTiming) {
 static ROWS_EMPTIED_LOGGED: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// The stack of a write outside the CRDT's commits that dropped the kept
-/// prover-shard rows, once per writer every ten minutes.
 /// What the kept prover-shard rows did between two frames' lines.
 #[derive(Default)]
 struct CommittedRowCycle {
@@ -165,6 +163,8 @@ impl CommittedRowCycle {
     }
 }
 
+/// The stack of a write outside the CRDT's commits that dropped the kept
+/// prover-shard rows, once per writer every ten minutes.
 fn log_rows_emptied_by(frame_number: u64, write: &quil_forest::UncapturedWatchedWrite) {
     let stack = write.workspace_frames(12);
     if stack.is_empty() {
