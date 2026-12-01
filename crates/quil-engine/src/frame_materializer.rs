@@ -51,16 +51,29 @@ type ConcreteProverRegistry = quil_execution::prover_registry::SharedProverRegis
 /// participants' seats, allocations and provers take some tens.
 const COMMITTED_ROWS_DEFAULT_MB: usize = 512;
 
+/// What [`keep_committed_prover_rows`] did with a CRDT.
+#[derive(Debug, PartialEq, Eq)]
+enum RowsSetup {
+    /// Nothing, silently: the CRDT keeps rows already, or it is an execution
+    /// branch's, whose forest has no database and which reads its durable
+    /// CRDT's rows, when that keeps any. A branch is made per proposal,
+    /// vote and attempt; only the durable CRDT's materializer reports.
+    Skipped,
+    /// `QUIL_COMMITTED_ROWS_MB=0`.
+    Disabled,
+    Kept,
+    /// Its database does not watch them.
+    Unwatched,
+}
+
 /// Keep the prover shard's committed rows across GLOBAL frames, so a frame
 /// reads the seats, allocations and provers the previous frame's commit
 /// wrote without a store read each, and the registry catch-up after a
 /// commit takes them as written. `QUIL_COMMITTED_ROWS_MB` bounds them; 0
 /// keeps none.
-fn keep_committed_prover_rows(hypergraph: &quil_hypergraph::HypergraphCrdt) {
-    // A branch's CRDT already reads the rows of the durable CRDT it was
-    // forked from, and its overlay has no database to keep its own over.
-    if hypergraph.committed_row_stats().is_some() {
-        return;
+fn keep_committed_prover_rows(hypergraph: &quil_hypergraph::HypergraphCrdt) -> RowsSetup {
+    if hypergraph.committed_row_stats().is_some() || !hypergraph.has_forest_database() {
+        return RowsSetup::Skipped;
     }
     let max_mb = std::env::var("QUIL_COMMITTED_ROWS_MB")
         .ok()
@@ -68,21 +81,23 @@ fn keep_committed_prover_rows(hypergraph: &quil_hypergraph::HypergraphCrdt) {
         .unwrap_or(COMMITTED_ROWS_DEFAULT_MB);
     if max_mb == 0 {
         info!("QUIL_COMMITTED_ROWS_MB=0: every prover-shard row is read from the store");
-        return;
+        return RowsSetup::Disabled;
     }
     let kept = hypergraph.enable_committed_rows(
         Arc::new(quil_store::encoding::prover_registry_row_of_key),
         max_mb << 20,
     );
-    // Stage timing also names, by its stack, a writer that drops them.
-    if kept && std::env::var("QUIL_MAT_STAGE_TIMING").is_ok() {
-        quil_forest::trace_uncaptured_watched_writes(true);
-    }
     if !kept {
         warn!(
             "prover-shard rows are read from the store: the store's database does not watch them"
         );
+        return RowsSetup::Unwatched;
     }
+    // Stage timing also names, by its stack, a writer that drops them.
+    if std::env::var("QUIL_MAT_STAGE_TIMING").is_ok() {
+        quil_forest::trace_uncaptured_watched_writes(true);
+    }
+    RowsSetup::Kept
 }
 
 /// The parts of a GLOBAL frame's CRDT commit (`QUIL_MAT_STAGE_TIMING`).
@@ -515,7 +530,7 @@ impl FrameMaterializer {
         // forest has no database of its own, so this is a no-op there.
         hypergraph.enable_watched_journal();
         if archive_mode {
-            keep_committed_prover_rows(&hypergraph);
+            let _ = keep_committed_prover_rows(&hypergraph);
         }
         Self {
             frame_execution: std::sync::Mutex::new(()),
@@ -3182,6 +3197,75 @@ fn alt_shard_roots_storable(update: &quil_types::proto::global::AltShardUpdate) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a materializer over the durable CRDT sets up or reports the kept
+    /// prover-shard rows: a branch's, made per proposal, vote and attempt,
+    /// does neither, whether its durable CRDT keeps rows or not.
+    #[test]
+    fn only_the_durable_crdt_sets_up_the_kept_rows() {
+        let limits = quil_hypergraph::ExecutionForkLimits {
+            overlay: quil_forest::OverlayLimits {
+                max_delta_bytes: 1 << 20,
+                max_delta_entries: 1_000,
+                max_record_bytes: 1 << 20,
+                max_read_bytes: 1 << 20,
+                max_read_operations: 1_000,
+                max_cursors: 8,
+            },
+            max_metadata_entries: 1_000,
+            max_metadata_bytes: 1 << 20,
+        };
+        let record_store = |overlay: Arc<quil_forest::ExecutionOverlay>| {
+            Ok(Arc::new(quil_store::OverlayHypergraphStore::new(overlay))
+                as Arc<dyn HypergraphStore>)
+        };
+        let durable = |db: &quil_store::RocksDb| {
+            let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+            let crdt = quil_hypergraph::HypergraphCrdt::new(
+                store,
+                Arc::new(quil_types::crypto::NoopInclusionProver),
+            );
+            crdt.set_forest(quil_forest::Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE,
+            ));
+            crdt.set_app_shard_prefixes([0xff; 32], vec![vec![]]);
+            crdt.warm_sizes(&[[0xff; 32]]).unwrap();
+            crdt
+        };
+        let branch_of = |crdt: &quil_hypergraph::HypergraphCrdt| {
+            crdt.lock_execution_capture()
+                .unwrap()
+                .fork(limits, record_store)
+                .unwrap()
+        };
+
+        // A durable CRDT keeping none: its branches skip, and report nothing.
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let plain = durable(&db);
+        let branch = branch_of(&plain);
+        assert!(!branch.crdt.has_forest_database());
+        assert_eq!(keep_committed_prover_rows(&branch.crdt), RowsSetup::Skipped);
+        assert!(branch.crdt.committed_row_stats().is_none());
+        branch.overlay.close();
+
+        // The durable CRDT keeps them, once; its branches read them.
+        assert!(plain.has_forest_database());
+        assert_eq!(keep_committed_prover_rows(&plain), RowsSetup::Kept);
+        assert_eq!(keep_committed_prover_rows(&plain), RowsSetup::Skipped);
+        let branch = branch_of(&plain);
+        assert_eq!(keep_committed_prover_rows(&branch.crdt), RowsSetup::Skipped);
+        assert!(branch.crdt.committed_row_stats().is_some());
+        branch.overlay.close();
+
+        // A CRDT with no database at all.
+        let memory = quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        );
+        memory.set_forest(quil_forest::Forest::in_memory());
+        assert_eq!(keep_committed_prover_rows(&memory), RowsSetup::Skipped);
+    }
 
     /// Each root is checked, and each length a commit holds passes.
     #[test]

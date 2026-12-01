@@ -1510,6 +1510,14 @@ impl HypergraphCrdt {
         enabled
     }
 
+    /// Whether this CRDT's forest commits to a database of its own, over
+    /// which [`Self::enable_committed_rows`] may keep rows. An execution
+    /// branch's forest, over its overlay, has none: the branch reads its
+    /// durable CRDT's rows, when that keeps any.
+    pub fn has_forest_database(&self) -> bool {
+        self.forest.read().is_ok_and(|forest| forest.db().is_some())
+    }
+
     /// What the kept prover-shard rows have done; `None` when none are kept.
     pub fn committed_row_stats(&self) -> Option<crate::committed_rows::CommittedRowStats> {
         self.committed_rows().map(|rows| rows.stats())

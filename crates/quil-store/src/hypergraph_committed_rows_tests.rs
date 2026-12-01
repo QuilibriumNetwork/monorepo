@@ -569,6 +569,80 @@ fn a_branch_reads_the_kept_rows_and_publishes_its_own() {
     expected.overlay.close();
 }
 
+/// A branch that commits twice, its second commit rewriting a row its first
+/// staged: it reads its own writes, never the rows, from its first commit
+/// on; its registry reads the rewritten row; and its publication gives the
+/// rows each row one commit wrote and drops the rewritten one, whose newest
+/// version only the store then answers for.
+#[test]
+fn a_branch_committing_twice_publishes_only_rows_written_once() {
+    let db = RocksDb::open_in_memory().unwrap();
+    let kept = forkable(&db, true);
+    let plain = forkable(&db, false);
+    for n in 0..4 {
+        kept.add_vertex(&location(n), &[n; 40]).unwrap();
+    }
+    kept.commit(1).unwrap();
+    assert_reads_match(&kept, &plain, 4, 0);
+
+    let ours = branch(&kept);
+    let theirs = branch(&plain);
+    let both = |write: &dyn Fn(&HypergraphCrdt)| {
+        write(&ours.crdt);
+        write(&theirs.crdt);
+    };
+    assert_branch_reads(&ours.crdt, &theirs.crdt, 4, 1);
+    both(&|crdt| {
+        crdt.add_vertex(&location(0), b"first").unwrap();
+        crdt.add_vertex(&location(1), b"first").unwrap();
+        crdt.commit(2).unwrap();
+    });
+    let before = kept.committed_row_stats().unwrap();
+    assert_branch_reads(&ours.crdt, &theirs.crdt, 4, 2);
+    // From its first commit on, every read is of its overlay.
+    let read = kept.committed_row_stats().unwrap();
+    assert_eq!((read.hits, read.misses), (before.hits, before.misses));
+    both(&|crdt| {
+        crdt.add_vertex(&location(1), b"second").unwrap();
+        crdt.add_vertex(&location(2), b"second").unwrap();
+        crdt.commit(3).unwrap();
+    });
+    assert_branch_reads(&ours.crdt, &theirs.crdt, 4, 3);
+    assert_eq!(
+        ours.crdt.get_vertex_data_checked(&location(1)).unwrap(),
+        Some(b"second".to_vec())
+    );
+    // Rows 0 and 2 are held for the registry; row 1, staged twice, is read.
+    assert_eq!(assert_held_rows_read(&ours, 4, 4), 2);
+    assert_eq!(
+        ours.crdt
+            .branch_written_row(&ours.overlay, "adds", &address(1), 1 << 20),
+        None
+    );
+
+    publish(&db, &kept, &ours).unwrap();
+    theirs.overlay.close();
+    let published = kept.committed_row_stats().unwrap();
+    assert_eq!(published.published - read.published, 1, "{published:?}");
+    assert_eq!(published.committed - read.committed, 2, "{published:?}");
+    assert_reads_match(&kept, &plain, 4, 5);
+    assert_eq!(
+        kept.get_vertex_data_checked(&location(1)).unwrap(),
+        Some(b"second".to_vec())
+    );
+    let after = kept.committed_row_stats().unwrap();
+    assert_eq!(after.mismatches, 0);
+
+    // The next branch answers each row from the rows, the dropped one as
+    // the reads above refilled it.
+    let next = branch(&kept);
+    let expected = branch(&plain);
+    assert_branch_reads(&next.crdt, &expected.crdt, 4, 6);
+    assert_eq!(kept.committed_row_stats().unwrap().misses, after.misses);
+    next.overlay.close();
+    expected.overlay.close();
+}
+
 /// A branch reads its snapshot, never the rows, once the store's watched
 /// state moved past its view; and a branch holding a watched write its
 /// commits did not make gives its publication no rows.
