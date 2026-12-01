@@ -69,6 +69,7 @@ mod verify_migration;
 mod clock_retention;
 mod master_node;
 
+mod jemalloc_purge;
 mod mem_stats;
 mod storage_watch;
 

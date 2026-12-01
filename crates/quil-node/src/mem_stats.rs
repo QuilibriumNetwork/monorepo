@@ -516,7 +516,18 @@ pub struct JemallocStats {
     pub retained: u64,
     /// Bytes in the address space mapping.
     pub mapped: u64,
+    /// Bytes in unused dirty pages: freed memory jemalloc still holds
+    /// resident until decay or a purge returns it to the OS.
+    pub dirty: u64,
+    /// Bytes in unused pages already advised lazily free (Linux
+    /// `MADV_FREE`); the OS reclaims them under pressure.
+    pub muzzy: u64,
 }
+
+/// jemalloc's index for "every arena" in `arena.<i>.*` and the merged
+/// `stats.arenas.<i>.*` (`MALLCTL_ARENAS_ALL`).
+#[cfg(not(target_env = "msvc"))]
+pub(crate) const ARENAS_ALL: usize = 4096;
 
 /// Sample jemalloc's live statistics. Advances the stats epoch first (jemalloc
 /// caches stats and only refreshes them on epoch advance). Returns `None` if
@@ -526,13 +537,25 @@ pub fn jemalloc_stats() -> Option<JemallocStats> {
     use tikv_jemalloc_ctl::{epoch, stats};
     // Refresh the cached statistics.
     epoch::advance().ok()?;
+    let page = jemalloc_read_usize(b"arenas.page\0")?;
     Some(JemallocStats {
         allocated: stats::allocated::read().ok()? as u64,
         active: stats::active::read().ok()? as u64,
         resident: stats::resident::read().ok()? as u64,
         retained: stats::retained::read().ok()? as u64,
         mapped: stats::mapped::read().ok()? as u64,
+        dirty: (jemalloc_read_usize(format!("stats.arenas.{ARENAS_ALL}.pdirty\0").as_bytes())?
+            * page) as u64,
+        muzzy: (jemalloc_read_usize(format!("stats.arenas.{ARENAS_ALL}.pmuzzy\0").as_bytes())?
+            * page) as u64,
     })
+}
+
+/// One `size_t` mallctl value, or `None` when the read fails.
+#[cfg(not(target_env = "msvc"))]
+fn jemalloc_read_usize(name: &[u8]) -> Option<usize> {
+    // SAFETY: callers name only mallctls whose C type is `size_t`.
+    unsafe { tikv_jemalloc_ctl::raw::read::<usize>(name).ok() }
 }
 
 #[cfg(target_env = "msvc")]
@@ -563,8 +586,7 @@ pub struct JemallocBreakdown {
 #[cfg(not(target_env = "msvc"))]
 pub fn jemalloc_size_classes() -> JemallocBreakdown {
     use tikv_jemalloc_ctl::{epoch, raw};
-    // jemalloc's "merged across all arenas" stats index (MALLCTL_ARENAS_ALL).
-    const MERGED: usize = 4096;
+    const MERGED: usize = ARENAS_ALL;
     // SAFETY: every `raw::read` names a real mallctl with the matching C type
     // (`unsigned`→u32 counts, `size_t`→usize sizes/regions). Errors are mapped
     // to defaults so a missing name never panics. Requires the `stats` feature.

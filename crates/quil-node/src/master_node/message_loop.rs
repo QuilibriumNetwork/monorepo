@@ -2892,8 +2892,13 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             resident_mb = %crate::mem_stats::fmt_mb(j.resident),
                             retained_mb = %crate::mem_stats::fmt_mb(j.retained),
                             mapped_mb = %crate::mem_stats::fmt_mb(j.mapped),
+                            dirty_mb = %crate::mem_stats::fmt_mb(j.dirty),
+                            muzzy_mb = %crate::mem_stats::fmt_mb(j.muzzy),
                             "jemalloc stats"
                         );
+                        // Freed pages an idle arena keeps resident: purged
+                        // on a blocking thread past the bound.
+                        crate::jemalloc_purge::spawn_if_due(j);
                         // Localize the leak BY ALLOCATION SIZE: the dominant
                         // size class says small-objects-leak vs big-buffers-leak
                         // and the exact byte size to cross-reference. Sampled
