@@ -11,10 +11,10 @@ use quil_client::context::GlobalArgs;
 
 fn main() {
     // Errors are printed to stderr with a non-zero exit, matching Go's
-    // `Execute()`.
+    // `Execute()`: 1, but a download's own class (`qclient download`).
     if let Err(e) = real_main() {
         eprintln!("Error: {}", quil_client::util::error_text(&e));
-        std::process::exit(1);
+        std::process::exit(quil_client::release::exit_code(&e));
     }
 }
 
@@ -29,8 +29,32 @@ fn real_main() -> anyhow::Result<()> {
 
     // After parsing: `--help` and `--version` exit there, usable by any build.
     let cli = Cli::parse();
+    let result = run(&cli);
+    if downloads(&cli) {
+        // A download exits 75 only on an error a retry may clear; one it
+        // did not class (this binary's own check, the runtime) exits 3.
+        return result.map_err(quil_client::release::DownloadError::classify);
+    }
+    result
+}
+
+/// Whether the command downloads a release into a directory: then every
+/// failure exits with its [`quil_client::release::DownloadFailure`] class.
+fn downloads(cli: &Cli) -> bool {
+    use quil_client::commands::node::NodeCommand;
+    matches!(
+        cli.command,
+        Commands::Download(_)
+            | Commands::Node {
+                command: NodeCommand::Download(_)
+            }
+    )
+}
+
+/// Run the parsed command line.
+fn run(cli: &Cli) -> anyhow::Result<()> {
     quil_client::verbosity::set(cli.global.verbose);
-    signature_check(&cli)?;
+    signature_check(cli)?;
     let global = GlobalArgs::from(&cli.global);
 
     match &cli.command {
@@ -60,6 +84,10 @@ fn real_main() -> anyhow::Result<()> {
             version.as_deref(),
             *allow_downgrade,
             source,
+        )),
+        Commands::Download(args) => runtime()?.block_on(commands::release_cmds::download(
+            quil_client::system::RELEASE_TYPE_QCLIENT,
+            args,
         )),
         Commands::DownloadSignatures { version } => runtime()?.block_on(
             commands::release_cmds::download_signatures(version.as_deref()),
@@ -222,6 +250,8 @@ mod tests {
             &["node", "install"],
             &["node", "update", "--restart"],
             &["node", "auto-update", "enable"],
+            &["download", "--out", "DIR"],
+            &["node", "download", "--out", "DIR"],
         ] {
             let mut args = vec!["qclient"];
             args.extend_from_slice(cmd);
@@ -229,6 +259,10 @@ mod tests {
             let cli = super::Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
             let source = match cli.command {
                 super::Commands::Update { source, .. } => source,
+                super::Commands::Download(args)
+                | super::Commands::Node {
+                    command: NodeCommand::Download(args),
+                } => args.source,
                 super::Commands::Node {
                     command:
                         NodeCommand::Install { source, .. }
