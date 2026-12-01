@@ -1212,8 +1212,15 @@ fn resent(
     }
     let queued = pending.remove(index).expect("present");
     let Some(proof) = &queued.proof else {
+        drop(pending);
+        let kind = quil_engine::message_collector::message_kind(&queued.bytes);
+        let (attempts, secs) = (queued.attempts + 1, queued.queued.elapsed().as_secs());
         if delivery.accepted == 0 {
-            warn!("queued prover submission refused for good — dropping");
+            warn!(kind, attempts, secs, refusals = %refusals(delivery),
+                "queued prover submission refused for good — dropping");
+        } else {
+            info!(kind, attempts, secs, accepted = delivery.accepted, refusals = %refusals(delivery),
+                "queued prover submission delivered when sent again");
         }
         return Resent::Done;
     };
@@ -1271,11 +1278,15 @@ fn window_over(
 /// Returns the window ends of the storage epoch proofs dropped.
 fn expire(pending: &mut VecDeque<Queued>, timing: RetryTiming, frame: Option<u64>) -> Vec<u64> {
     let mut given_up = 0;
+    let mut kinds = std::collections::BTreeSet::new();
     let mut undelivered = Vec::new();
     pending.retain(|queued| {
         let Some(proof) = &queued.proof else {
             let keep = queued.queued.elapsed() < timing.give_up;
-            given_up += usize::from(!keep);
+            if !keep {
+                given_up += 1;
+                kinds.insert(quil_engine::message_collector::message_kind(&queued.bytes));
+            }
             return keep;
         };
         let closed = window_over(proof, queued.queued, timing, frame);
@@ -1292,6 +1303,7 @@ fn expire(pending: &mut VecDeque<Queued>, timing: RetryTiming, frame: Option<u64
     if given_up > 0 {
         warn!(
             given_up,
+            ?kinds,
             "prover submissions still refused by every archive — giving up"
         );
     }
@@ -1641,6 +1653,12 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         // queue unless the engine sends it again ([`retried`]).
         let resent = outcome.is_err() && delivery.retry > 0;
         let queued = resent && retried(proof.as_ref());
+        // What a message no archive took carries, for its line.
+        let kind = if archive_count > 0 && grpc_ok_count == 0 && proof.is_none() {
+            quil_engine::message_collector::message_kind(&bundle_bytes)
+        } else {
+            ""
+        };
         if queued && self.retry_queue.push(bundle_bytes) {
             self.start_retries();
         }
@@ -1707,6 +1725,7 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         if archive_count > 0 && grpc_ok_count == 0 && proof.is_none() {
             if queued {
                 warn!(
+                    kind,
                     archive_count,
                     refused_for_now = delivery.retry,
                     queued = self.retry_queue.len(),
@@ -1715,8 +1734,10 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 );
             } else {
                 warn!(
+                    kind,
                     archive_count,
-                    publish_bs, "no archive accepted submission — message likely dropped"
+                    publish_bs,
+                    "no archive accepted submission — message likely dropped"
                 );
             }
         }
@@ -5514,6 +5535,74 @@ mod tests {
         assert!(
             given,
             "KEPT-RESENT-REFUSED: a resent proof refused for good was not given up"
+        );
+    }
+
+    /// A queued submission delivered when sent again logs one line per
+    /// delivery, naming its kind and how many sends it took; a resend
+    /// still refused logs none of it. Until 2026-11-29 a delivery on a
+    /// resend logged nothing, so a refused committee handoff's fate was
+    /// not in the log.
+    #[tokio::test]
+    async fn a_queued_submission_delivered_when_sent_again_logs_once() {
+        use quil_execution::global_intrinsic::handoff::TYPE_COMMITTEE_HANDOFF;
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let handoff = CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_COMMITTEE_HANDOFF,
+                inner_bytes: TYPE_COMMITTEE_HANDOFF.to_be_bytes().repeat(8),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        queue.push(handoff.clone());
+        queue.push(b"two".to_vec());
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = sends.clone();
+        run_retries(
+            queue.clone(),
+            FAST,
+            move |_| {
+                // The first resend is refused for now; each later one lands.
+                let first = sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        Delivery {
+                            retry: 1,
+                            refusals: vec!["a: rank buffer full".into()],
+                            ..Default::default()
+                        }
+                    } else {
+                        Delivery {
+                            accepted: 1,
+                            ..Default::default()
+                        }
+                    }
+                }
+            },
+            || None,
+        )
+        .await;
+        assert_eq!(queue.len(), 0, "premise: both were delivered");
+        let lines = logs.lines("queued prover submission delivered when sent again");
+        eprintln!("REACH resend-delivered lines={}", lines.len());
+        assert_eq!(
+            lines.len(),
+            2,
+            "RESEND-DELIVERED: one line per delivery on a resend: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("kind=\"committee_handoff\"")
+                || lines[0].contains("kind=committee_handoff"),
+            "RESEND-DELIVERED: the line names no kind: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(" attempts=2 ") && lines[1].contains(" attempts=1 "),
+            "RESEND-DELIVERED: the lines name no send count: {lines:?}"
         );
     }
 
