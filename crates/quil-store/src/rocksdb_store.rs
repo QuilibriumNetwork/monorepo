@@ -1,7 +1,12 @@
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use quil_types::error::{QuilError, Result};
 use quil_types::store;
+
+use crate::open_files::{
+    FileLimits, OpenFilesPlan, ProcessLimit, ARCHIVE_TABLE_FILES, NODE_MAX_OPEN_FILES,
+};
 
 /// Detected on-disk layout of a key-value store directory. The Rust
 /// node uses RocksDB; the Go node used Pebble. Both write SST/MANIFEST
@@ -339,19 +344,20 @@ impl RocksDb {
     /// unless `QUIL_ROCKSDB_BLOCK_CACHE_MB` gives each store its own of that
     /// size, as before the shared cache.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_block_cache(path, None, None)
+        Self::open_with_block_cache(path, None, None, NODE_MAX_OPEN_FILES)
     }
 
     /// [`Self::open`] for an archive's store, with its own block cache sized
-    /// from memory ([`archive_block_cache_bytes`]).
+    /// from memory ([`archive_block_cache_bytes`]) and its table files kept
+    /// open as this process's open file limit allows ([`crate::open_files`]).
     pub fn open_archive(path: &Path) -> Result<Self> {
-        Self::open_with_block_cache(path, Some(archive_block_cache_bytes()), None)
+        Ok(Self::open_archive_with(path, None, &ProcessLimit, &ARCHIVE_TABLE_FILES)?.0)
     }
 
     /// [`Self::open`] for one of the node's stores, its disk writes counted
     /// under `class` ([`crate::write_stats`]).
     pub fn open_counted(path: &Path, class: crate::write_stats::StoreClass) -> Result<Self> {
-        Self::open_with_block_cache(path, None, Some(class))
+        Self::open_with_block_cache(path, None, Some(class), NODE_MAX_OPEN_FILES)
     }
 
     /// [`Self::open_archive`], its disk writes counted under `class`.
@@ -359,18 +365,43 @@ impl RocksDb {
         path: &Path,
         class: crate::write_stats::StoreClass,
     ) -> Result<Self> {
-        Self::open_with_block_cache(path, Some(archive_block_cache_bytes()), Some(class))
+        Ok(Self::open_archive_with(path, Some(class), &ProcessLimit, &ARCHIVE_TABLE_FILES)?.0)
+    }
+
+    /// An archive's store under `limits`: the soft open file limit raised to
+    /// the hard one, the table files budgeted from it and logged in one line,
+    /// and the budget claimed in `claims` for the peer listener
+    /// ([`crate::open_files`]).
+    pub(crate) fn open_archive_with(
+        path: &Path,
+        class: Option<crate::write_stats::StoreClass>,
+        limits: &dyn FileLimits,
+        claims: &AtomicU64,
+    ) -> Result<(Self, OpenFilesPlan)> {
+        let plan = crate::open_files::archive_plan(path, limits);
+        let started = std::time::Instant::now();
+        let store = Self::open_with_block_cache(
+            path,
+            Some(archive_block_cache_bytes()),
+            class,
+            plan.max_open_files,
+        )?;
+        plan.log(started.elapsed());
+        crate::open_files::claim(&plan, claims);
+        Ok((store, plan))
     }
 
     /// A store with its own block cache of `block_cache_bytes`, or the
     /// shared one (`None`); `QUIL_ROCKSDB_BLOCK_CACHE_MB` gives every store
-    /// its own of that size. Its writes are counted under `class`, if any.
+    /// its own of that size. Its writes are counted under `class`, if any;
+    /// it keeps `max_open_files` table files open.
     fn open_with_block_cache(
         path: &Path,
         block_cache_bytes: Option<usize>,
         class: Option<crate::write_stats::StoreClass>,
+        max_open_files: i32,
     ) -> Result<Self> {
-        let (opts, shared) = Self::store_options_for(block_cache_bytes, class);
+        let (opts, shared) = Self::store_options_for(block_cache_bytes, class, max_open_files);
         let db = rocksdb::DB::open(&opts, path)
             .map_err(|e| QuilError::Store(format!("failed to open rocksdb: {}", e)))?;
 
@@ -389,7 +420,7 @@ impl RocksDb {
     /// open with them too.
     #[cfg(test)]
     pub(crate) fn store_options(block_cache_bytes: usize) -> rocksdb::Options {
-        Self::store_options_for(Some(block_cache_bytes), None).0
+        Self::store_options_for(Some(block_cache_bytes), None, NODE_MAX_OPEN_FILES).0
     }
 
     /// A store opened with `opts` as they are, without migrations: tests
@@ -405,18 +436,20 @@ impl RocksDb {
     }
 
     /// [`Self::store_options`], with the process's shared block cache for
-    /// `None`, counting writes under `class` if any; and whether the cache
-    /// is the shared one.
+    /// `None`, counting writes under `class` if any, keeping
+    /// `max_open_files` table files open; and whether the cache is the
+    /// shared one.
     fn store_options_for(
         block_cache_bytes: Option<usize>,
         class: Option<crate::write_stats::StoreClass>,
+        max_open_files: i32,
     ) -> (rocksdb::Options, bool) {
         let mut opts = class.map_or_else(rocksdb::Options::default, |class| class.options());
         opts.create_if_missing(true);
 
         opts.set_write_buffer_size(64 * 1024 * 1024);
 
-        opts.set_max_open_files(1000);
+        opts.set_max_open_files(max_open_files);
         opts.set_level_zero_file_num_compaction_trigger(8);
         opts.set_level_zero_slowdown_writes_trigger(16);
         opts.set_level_zero_stop_writes_trigger(32);

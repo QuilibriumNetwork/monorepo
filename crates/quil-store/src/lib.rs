@@ -9,6 +9,7 @@ pub mod import;
 mod key;
 pub mod large_vertex_index;
 pub mod migration;
+pub mod open_files;
 mod overlay;
 pub mod replica_store;
 mod retention;
