@@ -745,12 +745,8 @@ impl InMemoryProverRegistry {
         Ok(())
     }
 
-    /// Bring the caches up to date with the `written` rows of `snapshot`, as a
-    /// refresh of `snapshot` would leave them when this registry matched every
-    /// other row. `Ok(false)`, changing nothing, when only a refresh can: the
-    /// registry is not built from rows, a cache was edited directly, or no
-    /// `adds` row would remain (a refresh falls back to the legacy tree). An
-    /// error is one a refresh would fail with, and changes nothing.
+    /// [`Self::update_rows_holding`], reading every row from `snapshot`.
+    #[cfg(test)]
     pub(super) fn update_rows(
         &mut self,
         snapshot: &dyn SnapshotReadable,
@@ -761,8 +757,9 @@ impl InMemoryProverRegistry {
         self.update_rows_holding(snapshot, written, limits, timing, None)
     }
 
-    /// [`Self::update_rows`], asking `known` for each row before reading it
-    /// from `snapshot`.
+    /// [`Self::update_rows_holding`], asking `known` for each row before
+    /// reading it from `snapshot`: its rows answer only for the snapshot
+    /// point they were asked at.
     pub(super) fn update_rows_knowing(
         &mut self,
         snapshot: &dyn SnapshotReadable,
@@ -771,7 +768,6 @@ impl InMemoryProverRegistry {
         timing: Option<&mut RegistryUpdateTiming>,
         known: Option<KnownRow<'_>>,
     ) -> QuilResult<bool> {
-        // Known rows answer only for the snapshot point they were asked at.
         let point = snapshot.scan_point();
         let at_point = |phase: &str, address: &[u8; 32], max_bytes: usize| {
             known?(point.as_ref()?, phase, address, max_bytes)
@@ -780,8 +776,13 @@ impl InMemoryProverRegistry {
         self.update_rows_holding(snapshot, written, limits, timing, held)
     }
 
-    /// [`Self::update_rows`], taking each row `held` answers instead of
-    /// reading it from `snapshot`.
+    /// Bring the caches up to date with the `written` rows of `snapshot`, as a
+    /// refresh of `snapshot` would leave them when this registry matched every
+    /// other row, taking each row `known` answers instead of reading it from
+    /// `snapshot`. `Ok(false)`, changing nothing, when only a refresh can: the
+    /// registry is not built from rows, a cache was edited directly, or no
+    /// `adds` row would remain (a refresh falls back to the legacy tree). An
+    /// error is one a refresh would fail with, and changes nothing.
     pub(super) fn update_rows_holding(
         &mut self,
         snapshot: &dyn SnapshotReadable,
