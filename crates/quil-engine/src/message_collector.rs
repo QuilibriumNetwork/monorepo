@@ -16,6 +16,9 @@ use quil_execution::manager::ShieldClaim;
 use quil_types::execution::{SeatPartChange, SeatPartKind};
 
 mod cert_union;
+mod held_carry;
+#[cfg(test)]
+mod held_carry_tests;
 #[cfg(test)]
 mod held_seal_tests;
 #[cfg(test)]
@@ -4995,16 +4998,35 @@ impl MessageCollector {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut shards: HashMap<&[u8], Vec<Candidate>> = HashMap::new();
         let mut applied_skipped = 0usize;
+        // A GLOBAL proposal's held storage epoch proofs, for its line.
+        let mut held = held_carry::HeldCarry::default();
+        let mut tally = |m: &CollectedMessage, why: Option<held_carry::Left>| {
+            let first = frame.is_some() && held.hold(m);
+            if let Some(why) = why.filter(|_| first) {
+                held.left(why);
+            }
+        };
+        let gone = |m: &CollectedMessage| {
+            if finalized.contains(&m.hash) {
+                Some(held_carry::Left::Finalized)
+            } else if consumed_keys.contains(&m.hash) {
+                Some(held_carry::Left::Ancestor)
+            } else {
+                None
+            }
+        };
         for rank in ranks {
             for (arrival, m) in buffers[&rank].iter() {
-                if finalized.contains(&m.hash)
-                    || consumed_keys.contains(&m.hash)
-                    || !seen.insert(m.hash)
-                {
+                if let Some(why) = gone(m) {
+                    tally(m, Some(why));
+                    continue;
+                }
+                if !seen.insert(m.hash) {
                     continue;
                 }
                 if applied.refuses(m) {
                     applied_skipped += 1;
+                    tally(m, Some(held_carry::Left::Applied));
                     continue;
                 }
                 if m.class == Class::Capacity && !m.proof {
@@ -5012,7 +5034,10 @@ impl MessageCollector {
                 } else if m.held_seal() {
                     // Past its window, execution refuses it.
                     let closed = frame.is_some_and(|frame| m.window_ended(frame));
-                    if !closed {
+                    if closed {
+                        tally(m, Some(held_carry::Left::Closed));
+                    } else {
+                        tally(m, None);
                         seals.push((rank, arrival, m));
                     }
                 } else if !m.proof {
@@ -5026,6 +5051,16 @@ impl MessageCollector {
                         None => bundles.push((rank, arrival, m)),
                     }
                 }
+            }
+        }
+        if frame.is_some() {
+            for m in buffers
+                .iter()
+                .filter(|(r, _)| **r > rank)
+                .flat_map(|(_, buffer)| buffer.iter().map(|(_, m)| m))
+                .filter(|m| m.held_seal())
+            {
+                tally(m, Some(gone(m).unwrap_or(held_carry::Left::AboveRank)));
             }
         }
         // Storage epoch proofs go after the other messages, active provers'
@@ -5291,7 +5326,14 @@ impl MessageCollector {
             }
         }
         let mut taken = copied.taken;
-        if frame.is_some() {
+        if let Some(frame) = frame {
+            for (_, _, m) in taken.iter().filter(|(_, _, m)| m.held_seal()) {
+                held.carry(m);
+            }
+            for &(_, _, skip) in &passed {
+                held.left(held_carry::Left::Room(skip));
+            }
+            held.log(frame, rank);
             let carried = taken.iter().filter(|(_, _, m)| m.seal);
             let (seals, bytes) =
                 carried.fold((0, 0), |(n, b), (_, _, m)| (n + 1, b + m.data.len()));
