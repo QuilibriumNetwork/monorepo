@@ -581,13 +581,16 @@ impl CommitWindow<'_> {
                 return;
             }
         }
-        if base.is_some() {
-            state.stats.published += 1;
-        }
+        // A publication counts once its batch is accounted for; one that is
+        // not counts as unaccounted only.
+        let publication = u64::from(base.is_some());
         let batch = match captured {
             // Nothing under the watched prefixes: the rows are as valid as
             // the store's sequence says.
-            WatchedCapture::None => return,
+            WatchedCapture::None => {
+                state.stats.published += publication;
+                return;
+            }
             WatchedCapture::Unknown => {
                 state.stats.unaccounted += 1;
                 state.clear();
@@ -621,6 +624,7 @@ impl CommitWindow<'_> {
                 })
                 .or_default() += 1;
         }
+        state.stats.published += publication;
         for (key, writes) in touched {
             let blob = (writes == 1)
                 .then(|| staged(key.phase as usize, &key.address))
@@ -1120,6 +1124,71 @@ mod tests {
         fill(&rows);
         drop(rows.begin_commit());
         assert_eq!(answer(&rows, 0, &A), None);
+    }
+
+    /// A branch publication whose batch the rows cannot account for (two
+    /// batches, another database's, a watched key that names no row) counts
+    /// as unaccounted only; one they take, or one that writes no watched
+    /// key, counts as published.
+    #[test]
+    fn an_unaccounted_publication_is_not_published() {
+        let (_dir, db, rows) = rows();
+        let rows = Arc::new(rows);
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = CoordinatedDb::with_watched_prefixes(
+            rocksdb::DB::open_default(other_dir.path()).unwrap(),
+            vec![vec![0xa0]],
+        );
+        let watched = |db: &CoordinatedDb| db.current_capture_point().unwrap().unwrap().watched;
+        let row = RowKey {
+            phase: 0,
+            address: A,
+        };
+        let publish = |base: u64, write: &dyn Fn()| {
+            RowsPublication {
+                kept: rows.clone(),
+                base,
+                staged: HashMap::from([(row, b"new".to_vec())]),
+            }
+            .commit(|| -> Result<(), ()> {
+                write();
+                Ok(())
+            })
+            .unwrap();
+            let stats = rows.stats();
+            eprintln!(
+                "REACH publication published={} unaccounted={}",
+                stats.published, stats.unaccounted
+            );
+            (stats.published, stats.unaccounted)
+        };
+
+        let counts = publish(watched(&db), &|| {
+            db.put(key(0, &A), b"new").unwrap();
+            db.put(key(0, &B), b"new").unwrap();
+        });
+        assert_eq!(counts, (0, 1), "PUBLISHED-UNACCOUNTED: two batches");
+
+        let counts = publish(watched(&other), &|| other.put(key(0, &A), b"new").unwrap());
+        assert_eq!(
+            counts,
+            (0, 2),
+            "PUBLISHED-UNACCOUNTED: another database's batch"
+        );
+
+        let counts = publish(watched(&db), &|| db.put(vec![0xa0, 0], b"new").unwrap());
+        assert_eq!(
+            counts,
+            (0, 3),
+            "PUBLISHED-UNACCOUNTED: a watched key that names no row"
+        );
+
+        let counts = publish(watched(&db), &|| db.put(key(0, &A), b"new").unwrap());
+        assert_eq!(counts, (1, 3), "a batch the rows take");
+        assert_eq!(answer(&rows, 0, &A), Some(Some(b"new".to_vec())));
+
+        let counts = publish(watched(&db), &|| db.put(vec![0xb0, 0], b"new").unwrap());
+        assert_eq!(counts, (2, 3), "PUBLISHED-NONE: no watched write");
     }
 
     /// Rows dropped for a write no commit of this CRDT made are counted with
