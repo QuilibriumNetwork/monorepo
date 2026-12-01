@@ -33,6 +33,9 @@ pub struct PreparedCrdtAdoption<'a> {
     covered: RwLockWriteGuard<'a, Vec<i32>>,
     state: Option<Metadata>,
     notifications: Vec<PreparedVertexNotification>,
+    /// The prover-shard rows the branch's commits wrote, for the source's
+    /// kept rows to take as the branch's storage publishes.
+    rows: Option<crate::committed_rows::RowsPublication>,
     // Registration takes this lock for writing. Retain it through publication
     // so a cache either participates below or bootstraps after this adoption.
     _observers: RwLockReadGuard<'a, Vec<Arc<dyn quil_types::store::LocalVertexCommitObserver>>>,
@@ -109,6 +112,19 @@ impl ExecutionCapture<'_> {
                 "execution adoption requires its own healthy private CRDT",
             ));
         }
+        use crate::committed_rows::KeptRows;
+        let rows = match (self.source.committed_rows(), incoming.committed_rows()) {
+            (Some(KeptRows::Own(kept)), Some(KeptRows::Branch(branch))) => {
+                let rows = branch
+                    .publication()
+                    .filter(|publication| publication.for_rows(&kept));
+                if rows.is_none() {
+                    kept.note_unpublished();
+                }
+                rows
+            }
+            _ => None,
+        };
         let captured = incoming
             .lock_execution_capture()?
             .fork(limits, store_for_overlay)?;
@@ -216,12 +232,27 @@ impl ExecutionCapture<'_> {
             covered,
             state: Some(state),
             notifications,
+            rows,
             _observers: observers,
         })
     }
 }
 
 impl PreparedCrdtAdoption<'_> {
+    /// Commit the matching overlay's storage with `write`, once. When the
+    /// source keeps prover-shard rows, they take the rows the branch's
+    /// commits wrote, as after a commit of the source itself; without this,
+    /// the write drops them as a write no commit of the source made.
+    pub fn commit_storage<T, E>(
+        &mut self,
+        write: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        match self.rows.take() {
+            Some(rows) => rows.commit(write),
+            None => write(),
+        }
+    }
+
     /// Call only after the matching overlay has committed, while retaining its
     /// database write barrier. Metadata adoption does no I/O, locking or
     /// allocation. Best-effort observer callbacks obey their nonblocking,

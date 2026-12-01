@@ -151,11 +151,28 @@ pub async fn handle_frames(
     if !is_get(&method) {
         return method_not_allowed();
     }
-    let (frame, cacheable) = if id == "latest" {
-        (state.clock_store.get_latest_global_clock_frame(), false)
+    // A held frame (`canonical: false`) is never cached: it is published,
+    // with its outcomes, once this node's execution reaches it.
+    let (frame, cacheable, canonical) = if id == "latest" {
+        match state.clock_store.get_latest_global_clock_frame() {
+            Ok(latest) => {
+                let number = latest.header.as_ref().map_or(0, |h| h.frame_number);
+                match held_above(&state, number, u64::MAX) {
+                    Some(held) => (Ok(held), false, false),
+                    None => (Ok(latest), false, true),
+                }
+            }
+            Err(e) => (Err(e), false, true),
+        }
     } else {
         match id.parse::<u64>() {
-            Ok(n) => (state.clock_store.get_global_clock_frame(n), true),
+            Ok(n) => match state.clock_store.get_global_clock_frame(n) {
+                Err(QuilError::NotFound(missing)) => match held_at(&state, n) {
+                    Some(held) => (Ok(held), false, false),
+                    None => (Err(QuilError::NotFound(missing)), true, true),
+                },
+                found => (found, true, true),
+            },
             Err(_) => return error(StatusCode::BAD_REQUEST, "invalid frame number"),
         }
     };
@@ -171,7 +188,7 @@ pub async fn handle_frames(
     // Don't cache a frame immutably until its outcomes exist (materialization
     // runs a beat after finalization); an empty-request frame needs none.
     let cacheable = cacheable && (frame.requests.is_empty() || !outcomes.is_empty());
-    match frame_body(&frame, &outcomes) {
+    match frame_body(&frame, &outcomes, canonical) {
         Ok(body) => build_response(
             StatusCode::OK,
             body,
@@ -187,10 +204,13 @@ pub async fn handle_frames(
 /// some are rejected/failed at materialize). `requestOutcomes[i]` aligns to
 /// `requests[i]`. Built as one JSON value, whose objects sort their keys as
 /// the body always has, instead of writing the protojson, parsing it back
-/// and writing it again.
+/// and writing it again. A held frame (not `canonical`) says so with
+/// `"canonical": false`: the network finalized it, and this node publishes
+/// it, with its outcomes, once its execution reaches it.
 fn frame_body(
     frame: &quil_types::proto::global::GlobalFrame,
     outcomes: &[quil_types::store::RequestOutcome],
+    canonical: bool,
 ) -> Result<Vec<u8>, QuilError> {
     let mut body = protojson::to_protojson_value(protojson::GLOBAL_FRAME, frame)?;
     if let Some(object) = body.as_object_mut() {
@@ -202,8 +222,47 @@ fn frame_body(
             "requestOutcomes".to_string(),
             serde_json::Value::Array(outcomes),
         );
+        if !canonical {
+            object.insert("canonical".to_string(), serde_json::Value::Bool(false));
+        }
     }
     serde_json::to_vec(&body).map_err(|e| QuilError::Serialization(e.to_string()))
+}
+
+/// Heights above the canonical head at which the GLOBAL finalization
+/// pipeline holds finalized frames as durable candidates, published with
+/// their execution: `quil_engine`'s `GlobalFinalizationLimits::max_ahead`
+/// (a test keeps the two equal).
+const HELD_WINDOW: u64 = 64;
+
+/// The certified frame this node holds highest above its canonical head
+/// `canonical`, at most `upto` and within [`HELD_WINDOW`]. A finalized frame
+/// within that window waits as a durable candidate to publish with its
+/// execution, so an archive whose execution trails by more than the window
+/// holds the network's newest frames this way while its canonical head
+/// stands still between canonical writes.
+fn held_above(
+    state: &ExplorerState,
+    canonical: u64,
+    upto: u64,
+) -> Option<quil_types::proto::global::GlobalFrame> {
+    let max = canonical.saturating_add(HELD_WINDOW).min(upto);
+    state
+        .clock_store
+        .highest_certified_global_clock_frame_candidate(canonical.saturating_add(1), max)
+        .ok()
+        .flatten()
+}
+
+/// The certified frame this node holds at `number` without a canonical
+/// record there: one of the frames the canonical writes past the window
+/// skipped over, which publish once execution reaches them.
+fn held_at(state: &ExplorerState, number: u64) -> Option<quil_types::proto::global::GlobalFrame> {
+    state
+        .clock_store
+        .highest_certified_global_clock_frame_candidate(number, number)
+        .ok()
+        .flatten()
 }
 
 pub async fn handle_certified(
@@ -2001,16 +2060,21 @@ fn read_grid(state: &ExplorerState, head: u64) -> production::GridView {
 }
 
 /// The node's stored GLOBAL head and its header timestamp: the received
-/// head's header when stored (a header read), else the latest stored frame.
+/// head's header when stored canonically (a header read), else the highest
+/// frame it holds, counting a certified frame waiting above the canonical
+/// head to publish with its execution ([`held_above`]).
 fn stored_head(state: &ExplorerState, head: u64) -> Option<(u64, i64)> {
     if let Ok(header) = state.clock_store.get_global_clock_frame_header(head) {
         return Some((header.frame_number, header.timestamp));
     }
-    let header = state
+    let latest = state
         .clock_store
         .get_latest_global_clock_frame()
         .ok()?
         .header?;
+    let header = held_above(state, latest.frame_number, head)
+        .and_then(|frame| frame.header)
+        .unwrap_or(latest);
     Some((header.frame_number, header.timestamp))
 }
 
@@ -4090,11 +4154,123 @@ mod tests {
             ]),
         );
         assert_eq!(
-            frame_body(&frame, &outcomes).unwrap(),
+            frame_body(&frame, &outcomes, true).unwrap(),
             serde_json::to_vec(&v).unwrap()
         );
-        let without = frame_body(&frame, &[]).unwrap();
+        let without = frame_body(&frame, &[], true).unwrap();
         assert!(without.windows(20).any(|w| w == b"\"requestOutcomes\":[]"));
+    }
+
+    /// While an archive's execution trails by more than the finalization
+    /// window, the network's newest frames wait above its canonical head as
+    /// certified candidates, and the canonical head moves only when a frame
+    /// past the window is written. `/frames/latest` serves the highest held
+    /// frame within the window, marked `canonical: false` and uncached;
+    /// `/frames/{n}` serves one where no canonical record is; the stored head
+    /// counts it. A candidate without a certificate (a proposal) never is.
+    #[test]
+    fn the_held_window_is_the_finalization_pipelines() {
+        assert_eq!(
+            HELD_WINDOW,
+            quil_engine::global_finalization::GlobalFinalizationLimits::default().max_ahead
+        );
+    }
+
+    #[tokio::test]
+    async fn frames_held_above_a_still_canonical_head_are_served_as_held() {
+        use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
+        let state = empty_state();
+        let frame = |n: u64, certified: bool| GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: n,
+                timestamp: n as i64 * 1_000,
+                output: vec![n as u8; 516],
+                public_key_signature_bls48581: certified.then(|| {
+                    quil_types::proto::keys::Bls48581AggregateSignature {
+                        signature: vec![7; 74],
+                        ..Default::default()
+                    }
+                }),
+                ..Default::default()
+            }),
+            requests: Vec::new(),
+        };
+        let put = |frame: GlobalFrame, candidate: bool| {
+            let txn = state.clock_store.new_transaction(false).unwrap();
+            if candidate {
+                state
+                    .clock_store
+                    .put_global_clock_frame_candidate(&frame, txn.as_ref())
+                    .unwrap();
+            } else {
+                state
+                    .clock_store
+                    .put_global_clock_frame(&frame, txn.as_ref())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        };
+        // (frame number, "canonical" flag, Cache-Control), or the status.
+        let get = |id: &str| {
+            let state = state.clone();
+            let id = id.to_string();
+            async move {
+                let resp = handle_frames(Method::GET, State(state), Path(id)).await;
+                if resp.status() != StatusCode::OK {
+                    return Err(resp.status());
+                }
+                let cache = resp
+                    .headers()
+                    .get("Cache-Control")
+                    .map(|v| v.to_str().unwrap().to_string());
+                let body = body_json(resp).await;
+                let number = &body["header"]["frameNumber"];
+                let number = number
+                    .as_u64()
+                    .or_else(|| number.as_str().and_then(|n| n.parse().ok()))
+                    .unwrap();
+                Ok((number, body.get("canonical").cloned(), cache))
+            }
+        };
+        let held = Some(serde_json::Value::Bool(false));
+
+        put(frame(100, true), false);
+        put(frame(130, false), true);
+        assert_eq!(
+            get("latest").await,
+            Ok((100, None, None)),
+            "a proposal is not held"
+        );
+
+        put(frame(101, true), true);
+        put(frame(140, true), true);
+        put(frame(200, true), true);
+        assert_eq!(
+            get("latest").await,
+            Ok((140, held.clone(), None)),
+            "the highest held frame within the window above the canonical head"
+        );
+        assert_eq!(get("101").await, Ok((101, held.clone(), None)));
+        assert_eq!(
+            get("100").await,
+            Ok((100, None, Some(CACHE_LONG.to_string())))
+        );
+        assert_eq!(get("102").await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(get("130").await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(stored_head(&state, 205), Some((140, 140_000)));
+
+        // A frame past the window is written canonically: the canonical head
+        // jumps over the held frames, which stay served where no record is.
+        put(frame(165, true), false);
+        assert_eq!(get("latest").await, Ok((200, held.clone(), None)));
+        assert_eq!(get("140").await, Ok((140, held.clone(), None)));
+        assert_eq!(stored_head(&state, 205), Some((200, 200_000)));
+        assert_eq!(stored_head(&state, 165), Some((165, 165_000)));
+        assert_eq!(
+            stored_head(&state, 190),
+            Some((165, 165_000)),
+            "nothing held above the received head counts"
+        );
     }
 
     #[test]

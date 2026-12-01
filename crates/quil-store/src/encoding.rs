@@ -834,6 +834,33 @@ pub fn prover_registry_row_prefixes() -> Vec<(&'static str, Vec<u8>)> {
     prefixes
 }
 
+/// The phase index (0 adds, 1 removes) and data address of the prover-shard
+/// vertex row a store key writes: one of [`prover_registry_row_prefixes`]
+/// followed by the address, then, versioned, its version. `None` for any
+/// other key, including one under those prefixes of another length.
+pub fn prover_registry_row_of_key(key: &[u8]) -> Option<(usize, [u8; 32])> {
+    static PREFIXES: std::sync::OnceLock<Vec<(usize, usize, Vec<u8>)>> = std::sync::OnceLock::new();
+    let prefixes = PREFIXES.get_or_init(|| {
+        prover_registry_row_prefixes()
+            .into_iter()
+            .map(|(phase, prefix)| {
+                let index = usize::from(phase == "removes");
+                let versioned = prefix.first() == Some(&HG_VERTEX_DATA_V2);
+                (
+                    index,
+                    prefix.len() + 32 + if versioned { 8 } else { 0 },
+                    prefix,
+                )
+            })
+            .collect()
+    });
+    let (phase, _, prefix) = prefixes
+        .iter()
+        .find(|(_, len, prefix)| key.len() == *len && key.starts_with(prefix))?;
+    let address = key.get(prefix.len()..prefix.len() + 32)?.try_into().ok()?;
+    Some((*phase, address))
+}
+
 /// `…vk_prefix ‖ version_be(8)` — the full MVCC key for one vertex at one version.
 pub fn hypergraph_vertex_data_v2_key(
     set_type: &str,

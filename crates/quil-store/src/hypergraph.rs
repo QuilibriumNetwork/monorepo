@@ -1870,6 +1870,10 @@ mod selective_tests;
 mod mvcc_seek_tests;
 
 #[cfg(test)]
+#[path = "hypergraph_committed_rows_tests.rs"]
+mod committed_rows_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rocksdb_store::RocksDb;
