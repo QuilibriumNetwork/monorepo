@@ -105,7 +105,7 @@ fn create_private_dirs(dir: &Path) -> io::Result<()> {
         let next = open_dir(Some(&at), &name, false)?;
         if made {
             if let Some((uid, gid)) = owner {
-                give_new_entry_owner(&next, &made_path, (uid, gid)).map_err(|e| {
+                give_new_entry_owner(&next, &made_path, (uid, gid), NO_REPLACE).map_err(|e| {
                     io::Error::new(
                         e.kind(),
                         format!(
@@ -139,13 +139,26 @@ fn new_entry_owner(dir: &std::fs::Metadata) -> Option<(u32, u32)> {
     Some((dir.uid(), dir.gid()))
 }
 
+/// What the user owning the directory may be refused on an entry of
+/// root's: replacing a file or directory, appending to a log.
+#[cfg(unix)]
+const NO_REPLACE: &str = "that user may be refused replacing it";
+#[cfg(unix)]
+const NO_APPEND: &str =
+    "that user cannot append to it, so a qclient run as that user records no action in it";
+
 /// Give `entry`, just created at `path` in another user's directory,
 /// that owner (`uid`, `gid`; [`new_entry_owner`]). A root run that may not
 /// (no CAP_CHOWN, or an owner its user namespace does not map) leaves the
-/// entry its own, as earlier releases did, and warns: the write goes
-/// ahead, though that user may not be able to replace the entry.
+/// entry its own, as earlier releases did, and warns with `effect`, what
+/// that user is then refused: the write goes ahead.
 #[cfg(unix)]
-fn give_new_entry_owner(entry: &File, path: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
+fn give_new_entry_owner(
+    entry: &File,
+    path: &Path,
+    (uid, gid): (u32, u32),
+    effect: &str,
+) -> io::Result<()> {
     match set_owner(entry, path, (uid, gid)) {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) => {
             tracing::warn!(
@@ -155,8 +168,7 @@ fn give_new_entry_owner(entry: &File, path: &Path, (uid, gid): (u32, u32)) -> io
                 error = %e,
                 "created this in another user's directory but may not give it that user's owner \
                  (no right to change owners, or that owner is not mapped here); it stays this \
-                 user's, so that user may be refused replacing it: chown it to uid:gid, or run \
-                 as that user"
+                 user's, so {effect}: chown it to uid:gid, or run as that user"
             );
             Ok(())
         }
@@ -314,7 +326,7 @@ fn write_new_file(
             }
             None => {
                 if let Some((uid, gid)) = new_entry_owner(&parent_metadata(target)?) {
-                    give_new_entry_owner(&file, target, (uid, gid)).map_err(|e| {
+                    give_new_entry_owner(&file, target, (uid, gid), NO_REPLACE).map_err(|e| {
                         io::Error::new(
                             e.kind(),
                             format!(
@@ -518,7 +530,7 @@ fn create_owned(
     // root's.
     let placed = (|| {
         match how {
-            PrivateCreate::Append => give_new_entry_owner(&file, path, (uid, gid)),
+            PrivateCreate::Append => give_new_entry_owner(&file, path, (uid, gid), NO_APPEND),
             PrivateCreate::Lock => set_owner(&file, path, (uid, gid)),
         }
         .map_err(|e| {

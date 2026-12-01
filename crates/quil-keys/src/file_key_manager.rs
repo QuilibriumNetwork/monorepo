@@ -798,11 +798,16 @@ impl FileKeyManager {
         // `master_node/archive_sync.rs`). Legacy keystores may still contain a
         // distinct `q-consensus-key`; it is left untouched (never deleted) but
         // is no longer consulted.
+        // The new identity is announced once its key is saved: a save that
+        // fails leaves the identity as it was.
+        let created_prover = std::cell::RefCell::new(None);
         self.ensure_key_type("q-prover-key", 8, &|s, lock| {
-            let public_key = s.create_falcon_key_locked("q-prover-key", lock)?;
-            s.warn_new_prover_identity(&public_key);
+            *created_prover.borrow_mut() = Some(s.create_falcon_key_locked("q-prover-key", lock)?);
             Ok(())
         })?;
+        if let Some(public_key) = created_prover.take() {
+            self.warn_new_prover_identity(&public_key);
+        }
         // sntrup761 (post-quantum KEM) onion-routing key.
         self.ensure_key_type("q-onion-key", 9, &|s, lock| {
             s.create_agreement_key_locked("q-onion-key", 9, lock)
@@ -2132,6 +2137,35 @@ pub(crate) mod tests {
             !warns.iter().any(|w| w.contains("new prover identity")),
             "a loaded prover key is no new identity: {warns:?}"
         );
+        cleanup(&dir);
+    }
+
+    /// A prover key whose save fails is no new identity: nothing warns of
+    /// one until a save holds it, and then once.
+    #[test]
+    fn a_prover_key_whose_save_fails_warns_of_no_new_identity() {
+        let (m, dir) = make_manager("unsaved_prover_identity");
+        let new_identity = |warns: &[String]| {
+            warns
+                .iter()
+                .filter(|w| w.contains("new prover identity"))
+                .count()
+        };
+        SAVE_FAULT.with(|fault| fault.set(true));
+        let mut failed = None;
+        let warns = warns_of(|| failed = Some(m.ensure_standard_keys()));
+        SAVE_FAULT.with(|fault| fault.set(false));
+        assert!(
+            failed.is_some_and(|result| result.is_err()),
+            "premise: the prover key's save failed"
+        );
+        assert_eq!(
+            new_identity(&warns),
+            0,
+            "WARNED: a prover key whose save failed was announced as a new identity: {warns:?}"
+        );
+        let warns = warns_of(|| m.ensure_standard_keys().unwrap());
+        assert_eq!(new_identity(&warns), 1, "{warns:?}");
         cleanup(&dir);
     }
 
