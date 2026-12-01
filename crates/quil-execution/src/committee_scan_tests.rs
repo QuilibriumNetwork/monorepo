@@ -308,6 +308,52 @@ fn archive_publication_distinguishes_incremental_copy_and_full_refresh() {
     }
 }
 
+/// A publication whose branch holds the rows it wrote takes them instead of
+/// reading the overlay, and leaves the registry a read would.
+#[test]
+fn archive_publication_takes_the_rows_its_branch_holds() {
+    let f = Fixture::new();
+    let mut updates = Vec::new();
+    let mut held = HashMap::new();
+    for id in 32..160 {
+        if id % 3 != 1 {
+            updates.push(OverlayMutation::Put(
+                physical("adds", id, Some(8)),
+                prover(id, 1),
+            ));
+            held.insert(("adds", [id; 32]), prover(id, 1));
+        }
+        if id % 3 != 0 {
+            updates.push(OverlayMutation::Put(
+                physical("removes", id, Some(9)),
+                vec![],
+            ));
+            held.insert(("removes", [id; 32]), vec![]);
+        }
+    }
+    // One written row the branch does not hold is read.
+    held.remove(&("adds", [32; 32]));
+    let answer = |phase: &str, address: &[u8; 32], _: usize| {
+        held.get(&(phase, *address)).cloned().map(Some)
+    };
+    let mut sought = Vec::new();
+    for answer in [None, Some(&answer as HeldRow<'_>)] {
+        let (overlay, registry, crdt) = f.branch(None);
+        overlay.apply(&updates).unwrap();
+        let store = quil_store::OverlayHypergraphStore::new(overlay.clone());
+        let mut t = RegistryUpdateTiming::default();
+        let (updated, rows) = quil_forest::count_batch_rows(|| {
+            registry.update_written_rows_holding(&store, Some(&mut t), answer)
+        });
+        updated.unwrap();
+        assert_eq!((t.mode, t.changed_rows), ("incremental", Some(128)));
+        compare(&registry, &crdt, &[1, 2]);
+        sought.push(rows.sought);
+    }
+    assert!(sought[0] >= 128, "{sought:?}");
+    assert_eq!(sought[1], 1, "{sought:?}");
+}
+
 #[test]
 fn archive_publication_batches_sparse_phases_across_multiple_pages() {
     let f = Fixture::new();

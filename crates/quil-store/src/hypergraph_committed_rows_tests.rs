@@ -450,6 +450,52 @@ fn assert_branch_reads(
     assert_reads_match(branch, expected, addresses, step);
 }
 
+/// What `branch`'s registry reads of its overlay for row `n`.
+fn registry_read(
+    branch: &quil_hypergraph::ExecutionFork,
+    phase: &str,
+    n: u8,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use quil_types::store::HypergraphStore;
+    let store = OverlayHypergraphStore::new(branch.overlay.clone());
+    let snapshot = store.capture_tree_snapshot().unwrap().unwrap();
+    let shard = shard();
+    snapshot
+        .vertex_batch(
+            phase,
+            &shard,
+            &shard.l2,
+            &[address(n)],
+            quil_types::store::VertexBatchRead::Registry { max_bytes },
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+}
+
+/// Every row `branch`'s CRDT holds for its registry is what the registry's
+/// read of its overlay gives; the count held.
+fn assert_held_rows_read(branch: &quil_hypergraph::ExecutionFork, rows: u8, step: usize) -> usize {
+    let mut held = 0;
+    for n in 0..rows {
+        for phase in ["adds", "removes"] {
+            let row = branch
+                .crdt
+                .branch_written_row(&branch.overlay, phase, &address(n), 1 << 20);
+            if let Some(row) = row {
+                assert_eq!(
+                    row,
+                    registry_read(branch, phase, n, 1 << 20),
+                    "step {step}: {phase} row {n}"
+                );
+                held += 1;
+            }
+        }
+    }
+    held
+}
+
 /// A branch reads the kept rows as its snapshot holds them, and keeps what
 /// it reads for the durable CRDT; its publication leaves the rows its
 /// commit wrote answering, with no store read, for the next frame.
@@ -503,6 +549,7 @@ fn a_branch_reads_the_kept_rows_and_publishes_its_own() {
     let published = kept.committed_row_stats().unwrap();
     // Rows 0..3's adds rows and row 5's removes row.
     assert_eq!(published.committed - read.committed, 4, "{published:?}");
+    assert_eq!(published.published - read.published, 1, "{published:?}");
     assert_reads_match(&kept, &plain, 8, 5);
     assert_eq!(
         kept.get_vertex_data_checked(&location(0)).unwrap(),
@@ -577,6 +624,73 @@ fn a_branch_keeps_to_its_own_view() {
     let after = kept.committed_row_stats().unwrap();
     assert_eq!(after.committed, before.committed, "{after:?}");
     assert!(after.cleared > before.cleared, "{after:?}");
+    assert_eq!(after.unpublished - before.unpublished, 1, "{after:?}");
+    assert_eq!(after.published, before.published, "{after:?}");
+}
+
+/// A branch's registry takes the rows its CRDT's commits staged, as a read
+/// of its overlay gives them, and reads the overlay for every row those
+/// commits may not hold as it does.
+#[test]
+fn a_branch_registry_takes_the_rows_its_commits_staged() {
+    let db = RocksDb::open_in_memory().unwrap();
+    let kept = forkable(&db, true);
+    let plain = forkable(&db, false);
+    for n in 0..6 {
+        kept.add_vertex(&location(n), &[n; 40]).unwrap();
+    }
+    kept.commit(1).unwrap();
+
+    let ours = branch(&kept);
+    let held = |overlay: &quil_forest::ExecutionOverlay, phase, n, max_bytes| {
+        ours.crdt
+            .branch_written_row(overlay, phase, &address(n), max_bytes)
+    };
+    assert_eq!(assert_held_rows_read(&ours, 6, 0), 0);
+    for n in 0..3 {
+        ours.crdt.add_vertex(&location(n), b"branch").unwrap();
+    }
+    ours.crdt.remove_vertex(&location(4)).unwrap();
+    ours.crdt.commit(2).unwrap();
+    // Rows 0..3's adds rows and row 4's removes row.
+    assert_eq!(assert_held_rows_read(&ours, 6, 1), 4);
+    assert_eq!(
+        held(&ours.overlay, "adds", 0, 1 << 20),
+        Some(Some(b"branch".to_vec()))
+    );
+    // A row no commit staged, one over the read's bound less its key, or
+    // one asked of another overlay is read.
+    assert_eq!(held(&ours.overlay, "adds", 5, 1 << 20), None);
+    assert_eq!(
+        held(&ours.overlay, "adds", 0, 64 + 6),
+        Some(Some(b"branch".to_vec()))
+    );
+    assert_eq!(held(&ours.overlay, "adds", 0, 64 + 5), None);
+    let other = branch(&plain);
+    assert_eq!(held(&other.overlay, "adds", 0, 1 << 20), None);
+    other.overlay.close();
+    // The durable CRDT holds no branch's rows.
+    assert_eq!(
+        kept.branch_written_row(&ours.overlay, "adds", &address(0), 1 << 20),
+        None
+    );
+
+    // A row a second commit staged again is read; the others still held.
+    ours.crdt.add_vertex(&location(1), b"again").unwrap();
+    ours.crdt.commit(3).unwrap();
+    assert_eq!(held(&ours.overlay, "adds", 1, 1 << 20), None);
+    assert_eq!(assert_held_rows_read(&ours, 6, 2), 3);
+
+    // A watched write no commit of the CRDT made: every row is read.
+    let foreign = newest_version_key(&db, "adds", 5).unwrap();
+    ours.overlay
+        .apply(&[quil_forest::OverlayMutation::Put(
+            foreign,
+            b"foreign".to_vec(),
+        )])
+        .unwrap();
+    assert_eq!(assert_held_rows_read(&ours, 6, 3), 0);
+    ours.overlay.close();
 }
 
 /// Frames executed in place or on branches, published or abandoned, with
@@ -591,6 +705,7 @@ fn kept_rows_read_as_the_store_does_through_branches() {
     let plain = forkable(&db, false);
     let mut choices = Choices(0x2545_f491_4f6c_dd1d);
     let mut published = 0;
+    let mut held = 0;
     for frame in 1..=60u64 {
         let on_branch = choices.next(4) != 0;
         let ours = on_branch.then(|| branch(&kept));
@@ -647,6 +762,7 @@ fn kept_rows_read_as_the_store_does_through_branches() {
                 }
             }
             assert_branch_reads(&ours.crdt, &theirs.crdt, ROWS, frame as usize);
+            held += assert_held_rows_read(ours, ROWS, frame as usize);
             // A fifth of the branches are abandoned.
             if choices.next(5) != 0 && publish(&db, &kept, ours).is_ok() {
                 published += 1;
@@ -661,5 +777,6 @@ fn kept_rows_read_as_the_store_does_through_branches() {
     }
     let stats = kept.committed_row_stats().unwrap();
     assert!(published > 20, "{published} published");
+    assert!(held > 50, "{held} rows held for registries");
     assert!(stats.hits > stats.misses, "{stats:?}");
 }

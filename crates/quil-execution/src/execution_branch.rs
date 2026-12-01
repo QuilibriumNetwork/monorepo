@@ -378,12 +378,22 @@ impl ExecutionPublicationGuard<'_> {
         // if the branch's once-per-epoch maintenance refresh preceded it. Only
         // the records the branch's registry rows feed are re-read.
         let refreshed = branch.overlay().delta_generation();
+        // The rows the branch's frames wrote, as its CRDT's commits staged
+        // them, need no read of the overlay.
+        let staged = |phase: &str, address: &[u8; 32], max_bytes: usize| {
+            branch
+                .manager
+                .crdt
+                .branch_written_row(branch.overlay(), phase, address, max_bytes)
+        };
+        let staged: crate::prover_registry::HeldRow<'_> = &staged;
         if let Some(registry_timing) = timing.registry.as_mut() {
             let ((updated, reads), rows) = quil_forest::count_batch_rows(|| {
                 quil_forest::store_io::count_thread_reads(|| {
-                    branch.registry.update_written_rows_timed(
+                    branch.registry.update_written_rows_holding(
                         branch.store.as_ref(),
                         Some(&mut *registry_timing),
+                        Some(staged),
                     )
                 })
             });
@@ -395,9 +405,11 @@ impl ExecutionPublicationGuard<'_> {
             registry_timing.reads = reads;
             updated?;
         } else {
-            branch
-                .registry
-                .update_written_rows_timed(branch.store.as_ref(), None)?;
+            branch.registry.update_written_rows_holding(
+                branch.store.as_ref(),
+                None,
+                Some(staged),
+            )?;
         }
         timing.mark("update registry");
         let branch_engines = branch.manager.engines.try_read().map_err(|_| {

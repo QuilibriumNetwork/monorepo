@@ -114,9 +114,15 @@ impl ExecutionCapture<'_> {
         }
         use crate::committed_rows::KeptRows;
         let rows = match (self.source.committed_rows(), incoming.committed_rows()) {
-            (Some(KeptRows::Own(kept)), Some(KeptRows::Branch(branch))) => branch
-                .publication()
-                .filter(|publication| publication.for_rows(&kept)),
+            (Some(KeptRows::Own(kept)), Some(KeptRows::Branch(branch))) => {
+                let rows = branch
+                    .publication()
+                    .filter(|publication| publication.for_rows(&kept));
+                if rows.is_none() {
+                    kept.note_unpublished();
+                }
+                rows
+            }
             _ => None,
         };
         let captured = incoming

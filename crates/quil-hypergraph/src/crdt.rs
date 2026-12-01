@@ -1515,6 +1515,18 @@ impl HypergraphCrdt {
         self.committed_rows().map(|rows| rows.stats())
     }
 
+    /// The kept prover-shard rows' stats as the last call returned them, and
+    /// now (a branch's are its durable CRDT's): the difference covers every
+    /// reader, commit and publication between two calls.
+    pub fn committed_row_report(
+        &self,
+    ) -> Option<(
+        crate::committed_rows::CommittedRowStats,
+        crate::committed_rows::CommittedRowStats,
+    )> {
+        self.committed_rows().map(|rows| rows.report())
+    }
+
     /// The last watched write no commit of this CRDT made that dropped the
     /// kept prover-shard rows, when one did.
     pub fn committed_rows_emptied_by(&self) -> Option<quil_forest::UncapturedWatchedWrite> {
@@ -1568,6 +1580,35 @@ impl HypergraphCrdt {
         self.committed_rows()?
             .own()?
             .committed_for_registry(point, phase_idx, address, max_bytes)
+    }
+
+    /// A prover-shard row the registry of this execution branch reads of
+    /// `overlay`, the branch's own, as a commit of this CRDT staged it, while
+    /// every watched write in the overlay is accounted for by those commits:
+    /// `None` reads the overlay. The branch's registry reads the rows its
+    /// frames wrote before it publishes; each read of the overlay resolves
+    /// the row's newest version beneath it too (~0.6 ms a row on a mainnet
+    /// archive, ~3.5 s a frame). `phase` is `"adds"` or `"removes"`; a row
+    /// over `max_bytes` less its 64-byte key is left to the overlay read, as
+    /// [`Self::committed_registry_row`] leaves it.
+    pub fn branch_written_row(
+        &self,
+        overlay: &quil_forest::ExecutionOverlay,
+        phase: &str,
+        address: &[u8; 32],
+        max_bytes: usize,
+    ) -> Option<Option<Vec<u8>>> {
+        let phase_idx = match phase {
+            "adds" => 0,
+            "removes" => 1,
+            _ => return None,
+        };
+        let blob = self
+            .committed_rows()?
+            .branch()?
+            .written_row(overlay, phase_idx, address)?;
+        let max_value = max_bytes.checked_sub(64)?;
+        (blob.len() <= max_value).then_some(Some(blob))
     }
 
     /// A receiver whose value changes at each commit that completes a sync

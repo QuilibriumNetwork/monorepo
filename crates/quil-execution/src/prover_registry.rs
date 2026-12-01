@@ -49,6 +49,7 @@ use registry_budget::{collect_legacy, RegistryBudget};
 pub use registry_budget::{RegistryLimits, RegistryUsage};
 #[path = "registry_rows.rs"]
 mod registry_rows;
+pub(crate) use registry_rows::HeldRow;
 pub use registry_rows::KnownRow;
 use registry_rows::RegistryRows;
 #[path = "prover_registry_penalties.rs"]
@@ -2351,7 +2352,18 @@ impl SharedProverRegistry {
     pub(crate) fn update_written_rows_timed(
         &self,
         store: &dyn HypergraphStore,
+        timing: Option<&mut RegistryUpdateTiming>,
+    ) -> QuilResult<RegistryCatchUp> {
+        self.update_written_rows_holding(store, timing, None)
+    }
+
+    /// [`Self::update_written_rows_timed`], taking each written row `held`
+    /// answers for `store`'s view instead of reading it there.
+    pub(crate) fn update_written_rows_holding(
+        &self,
+        store: &dyn HypergraphStore,
         mut timing: Option<&mut RegistryUpdateTiming>,
+        held: Option<registry_rows::HeldRow<'_>>,
     ) -> QuilResult<RegistryCatchUp> {
         if let Some(t) = timing.as_mut() {
             t.mode = "full";
@@ -2389,7 +2401,13 @@ impl SharedProverRegistry {
                     return Ok(RegistryCatchUp::Current);
                 }
                 if guard
-                    .update_rows(snapshot.as_ref(), &written, *limits, timing.as_deref_mut())
+                    .update_rows_holding(
+                        snapshot.as_ref(),
+                        &written,
+                        *limits,
+                        timing.as_deref_mut(),
+                        held,
+                    )
                     .map_err(unavailable)?
                 {
                     if let Some(t) = timing.as_mut() {

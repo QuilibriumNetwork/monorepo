@@ -71,6 +71,22 @@ pub struct CommittedRowStats {
     /// applied it to the rows, which drops them too.
     pub emptied: u64,
     pub emptied_in_commit: u64,
+    /// Sampled answers a store read contradicted once a watched write had
+    /// landed since the answer, which the read may have seen: every row
+    /// was dropped.
+    pub raced: u64,
+    /// Commits whose watched writes the rows could not account for (more
+    /// than one batch, a range deletion, another database, a key no row
+    /// names): every row was dropped.
+    pub unaccounted: u64,
+    /// Execution branch publications whose rows the rows took; those whose
+    /// write found the store past the branch's view, which dropped every
+    /// row; and those prepared with no rows to give, as the branch was
+    /// forked over a watched write or holds one its commits did not make
+    /// (its write then empties the rows, as any other writer's).
+    pub published: u64,
+    pub moved: u64,
+    pub unpublished: u64,
     /// Rows and their bytes now.
     pub rows: usize,
     pub bytes: usize,
@@ -160,6 +176,8 @@ pub(crate) struct CommittedRows {
     disabled: AtomicBool,
     lookups: AtomicU64,
     state: Mutex<State>,
+    /// The stats the last [`Self::report`] returned.
+    reported: Mutex<CommittedRowStats>,
 }
 
 impl CommittedRows {
@@ -172,6 +190,7 @@ impl CommittedRows {
             max_bytes,
             disabled: AtomicBool::new(false),
             lookups: AtomicU64::new(0),
+            reported: Mutex::new(CommittedRowStats::default()),
             state: Mutex::new(State {
                 valid_at,
                 generation: 0,
@@ -316,6 +335,7 @@ impl CommittedRows {
         state.stats.verified += 1;
         state.clear();
         if watched != Some(answered.valid_at) {
+            state.stats.raced += 1;
             return;
         }
         state.stats.mismatches += 1;
@@ -332,6 +352,12 @@ impl CommittedRows {
 
     pub(crate) fn verified(&self) {
         self.lock().stats.verified += 1;
+    }
+
+    /// A publication of an execution branch reading these rows was
+    /// prepared with no rows to give them.
+    pub(crate) fn note_unpublished(&self) {
+        self.lock().stats.unpublished += 1;
     }
 
     /// The committed row for the registry's fixed-row read of a snapshot at
@@ -385,6 +411,15 @@ impl CommittedRows {
             bytes: state.bytes,
             ..state.stats
         }
+    }
+
+    /// The stats as the last report returned them, and now: between the two
+    /// is what the rows did since, whichever reader, commit or publication
+    /// did it.
+    pub(crate) fn report(&self) -> (CommittedRowStats, CommittedRowStats) {
+        let now = self.stats();
+        let mut reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::replace(&mut *reported, now), now)
     }
 }
 
@@ -539,23 +574,29 @@ impl CommitWindow<'_> {
         state.generation += 1;
         if let (WatchedCapture::Batch(batch), Some(base)) = (captured, base) {
             if batch.before != base {
+                state.stats.moved += 1;
                 rows.note_emptied(&mut state);
                 state.clear();
                 state.valid_at = batch.after;
                 return;
             }
         }
+        if base.is_some() {
+            state.stats.published += 1;
+        }
         let batch = match captured {
             // Nothing under the watched prefixes: the rows are as valid as
             // the store's sequence says.
             WatchedCapture::None => return,
             WatchedCapture::Unknown => {
+                state.stats.unaccounted += 1;
                 state.clear();
                 return;
             }
             WatchedCapture::Batch(batch) => batch,
         };
         if batch.database != rows.db.instance() {
+            state.stats.unaccounted += 1;
             state.clear();
             return;
         }
@@ -569,6 +610,7 @@ impl CommitWindow<'_> {
         for key in &batch.keys {
             let Some((phase, address)) = (rows.row_of_key)(key) else {
                 // A watched key that is no prover-shard row: unaccountable.
+                state.stats.unaccounted += 1;
                 state.clear();
                 return;
             };
@@ -704,6 +746,10 @@ impl KeptRows {
     pub(crate) fn emptied_by(&self) -> Option<UncapturedWatchedWrite> {
         self.kept().emptied_by()
     }
+
+    pub(crate) fn report(&self) -> (CommittedRowStats, CommittedRowStats) {
+        self.kept().report()
+    }
 }
 
 /// A branch's reads of the durable CRDT's kept rows, and the prover-shard
@@ -835,6 +881,34 @@ impl BranchRows {
     /// A commit of this branch's CRDT failed: what it wrote is unknown.
     pub(crate) fn taint(&self) {
         self.lock().tainted = true;
+    }
+
+    /// The blob one commit of this branch's CRDT staged for a row, which
+    /// `overlay`, this branch's, holds as the row's newest version while
+    /// every watched write in it is accounted for by those commits and no
+    /// other staged the row: a commit writes a prover-shard row only as the
+    /// blob it stages, at a version above every one beneath. `None` leaves
+    /// the row to a read of the overlay.
+    pub(crate) fn written_row(
+        &self,
+        overlay: &ExecutionOverlay,
+        phase: usize,
+        address: &[u8; 32],
+    ) -> Option<Vec<u8>> {
+        if !std::ptr::eq(Arc::as_ptr(&self.overlay), overlay) {
+            return None;
+        }
+        let written = self.lock();
+        if written.tainted || written.seen != self.overlay.watched_write_count() {
+            return None;
+        }
+        match written.rows.get(&RowKey {
+            phase: phase as u8,
+            address: *address,
+        }) {
+            Some((1, blob)) => Some(blob.clone()),
+            _ => None,
+        }
     }
 
     /// What a publication of this branch gives the kept rows: `None` when the
@@ -1035,11 +1109,13 @@ mod tests {
         fill(&rows);
         commit(&rows, vec![0xa0, 0]);
         assert_eq!(answer(&rows, 0, &A), None);
+        assert_eq!(rows.stats().unaccounted, 1);
 
         fill(&rows);
         rows.begin_commit()
             .finish(&WatchedCapture::Unknown, |_, _| None);
         assert_eq!(answer(&rows, 0, &A), None);
+        assert_eq!(rows.stats().unaccounted, 2);
 
         fill(&rows);
         drop(rows.begin_commit());
@@ -1108,6 +1184,7 @@ mod tests {
         rows.mismatch(before, 0, &A);
         assert_eq!(answer(&rows, 0, &A), None);
         assert_eq!(rows.stats().mismatches, 0);
+        assert_eq!(rows.stats().raced, 1);
 
         // Nothing landed since: the rows were wrong, and never answer again.
         rows.fill(ticket(&rows, 0, &A), 0, &A, Some(b"a"));

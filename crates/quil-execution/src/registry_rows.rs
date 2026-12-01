@@ -532,6 +532,12 @@ fn read_row(
 pub type KnownRow<'a> =
     &'a dyn Fn(&quil_types::store::ScanPoint, &str, &[u8; 32], usize) -> Option<Option<Vec<u8>>>;
 
+/// A row the caller holds exactly as the snapshot being read holds it
+/// (`phase`, address, the fixed read's byte bound): `Some` answers, `None`
+/// reads the snapshot. An execution branch's CRDT holds the rows its own
+/// commits staged ([`quil_hypergraph::HypergraphCrdt::branch_written_row`]).
+pub(crate) type HeldRow<'a> = &'a dyn Fn(&str, &[u8; 32], usize) -> Option<Option<Vec<u8>>>;
+
 #[cfg(test)]
 pub(super) fn phase_reader<'a>(
     snapshot: &'a dyn SnapshotReadable,
@@ -552,16 +558,15 @@ pub(super) fn phase_reader_knowing<'a>(
     written: &'a BTreeMap<[u8; 32], Written>,
     limits: VertexPageLimits,
     batch: bool,
-    known: Option<(quil_types::store::ScanPoint, KnownRow<'a>)>,
+    known: Option<HeldRow<'a>>,
 ) -> impl FnMut(&[u8; 32]) -> QuilResult<Option<Vec<u8>>> + 'a {
     let mut remaining = written
         .iter()
         .filter(move |(_, w)| if phase == "adds" { w.adds } else { w.removes })
         .map(|(a, _)| *a);
     let mut buffered = Vec::new().into_iter();
-    let known_row = move |address: &[u8; 32]| {
-        known.and_then(|(point, row)| row(&point, phase, address, limits.max_bytes))
-    };
+    let known_row =
+        move |address: &[u8; 32]| known.and_then(|row| row(phase, address, limits.max_bytes));
     move |address| {
         if !batch {
             if let Some(row) = known_row(address) {
@@ -753,7 +758,7 @@ impl InMemoryProverRegistry {
         limits: RegistryLimits,
         timing: Option<&mut RegistryUpdateTiming>,
     ) -> QuilResult<bool> {
-        self.update_rows_knowing(snapshot, written, limits, timing, None)
+        self.update_rows_holding(snapshot, written, limits, timing, None)
     }
 
     /// [`Self::update_rows`], asking `known` for each row before reading it
@@ -763,8 +768,27 @@ impl InMemoryProverRegistry {
         snapshot: &dyn SnapshotReadable,
         written: &BTreeMap<[u8; 32], Written>,
         limits: RegistryLimits,
-        mut timing: Option<&mut RegistryUpdateTiming>,
+        timing: Option<&mut RegistryUpdateTiming>,
         known: Option<KnownRow<'_>>,
+    ) -> QuilResult<bool> {
+        // Known rows answer only for the snapshot point they were asked at.
+        let point = snapshot.scan_point();
+        let at_point = |phase: &str, address: &[u8; 32], max_bytes: usize| {
+            known?(point.as_ref()?, phase, address, max_bytes)
+        };
+        let held: Option<HeldRow<'_>> = known.is_some().then_some(&at_point);
+        self.update_rows_holding(snapshot, written, limits, timing, held)
+    }
+
+    /// [`Self::update_rows`], taking each row `held` answers instead of
+    /// reading it from `snapshot`.
+    pub(super) fn update_rows_holding(
+        &mut self,
+        snapshot: &dyn SnapshotReadable,
+        written: &BTreeMap<[u8; 32], Written>,
+        limits: RegistryLimits,
+        mut timing: Option<&mut RegistryUpdateTiming>,
+        known: Option<HeldRow<'_>>,
     ) -> QuilResult<bool> {
         if self.diverged || !self.from_rows {
             return Ok(false);
@@ -774,8 +798,6 @@ impl InMemoryProverRegistry {
         };
         let shard = quil_store::encoding::prover_registry_shard();
         let page = limits.page();
-        // Known rows answer only for the snapshot point they were asked at.
-        let known = known.and_then(|row| snapshot.scan_point().map(|point| (point, row)));
         let mut read_add = phase_reader_knowing(
             snapshot,
             &shard,

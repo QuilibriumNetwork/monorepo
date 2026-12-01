@@ -121,6 +121,35 @@ static ROWS_EMPTIED_LOGGED: std::sync::Mutex<Vec<(String, std::time::Instant)>> 
 
 /// The stack of a write outside the CRDT's commits that dropped the kept
 /// prover-shard rows, once per writer every ten minutes.
+/// What the kept prover-shard rows did between two frames' lines.
+#[derive(Default)]
+struct CommittedRowCycle {
+    cleared: u64,
+    emptied: u64,
+    raced: u64,
+    unaccounted: u64,
+    moved: u64,
+    published: u64,
+    unpublished: u64,
+}
+
+impl CommittedRowCycle {
+    fn between(
+        last: &quil_hypergraph::CommittedRowStats,
+        now: &quil_hypergraph::CommittedRowStats,
+    ) -> Self {
+        Self {
+            cleared: now.cleared.saturating_sub(last.cleared),
+            emptied: now.emptied.saturating_sub(last.emptied),
+            raced: now.raced.saturating_sub(last.raced),
+            unaccounted: now.unaccounted.saturating_sub(last.unaccounted),
+            moved: now.moved.saturating_sub(last.moved),
+            published: now.published.saturating_sub(last.published),
+            unpublished: now.unpublished.saturating_sub(last.unpublished),
+        }
+    }
+}
+
 fn log_rows_emptied_by(frame_number: u64, write: &quil_forest::UncapturedWatchedWrite) {
     let stack = write.workspace_frames(12);
     if stack.is_empty() {
@@ -1952,7 +1981,22 @@ impl FrameMaterializer {
             ),
             _ => (0, 0, 0, 0),
         };
-        let emptied_by = (rows_emptied > 0)
+        // Since the previous published frame's line, so its publication and
+        // whatever ran between the two frames are counted too: the times
+        // every row was dropped (`rows_cleared`), and why. `cycle_emptied`
+        // by a watched write no commit of this CRDT made, a branch
+        // publication's among them (named in `rows_emptied_by`); `raced`
+        // for a sampled answer a store read saw a later write against;
+        // `unaccounted` for a commit's watched writes the rows could not
+        // place; `moved` for a publication whose write found the store past
+        // its branch's view. Of the branch publications, `published` gave
+        // the rows the rows their commits wrote, and `unpublished` none.
+        let cycle = (!self.tentative_execution)
+            .then(|| self.hypergraph.committed_row_report())
+            .flatten()
+            .map(|(last, now)| CommittedRowCycle::between(&last, &now))
+            .unwrap_or_default();
+        let emptied_by = (rows_emptied > 0 || cycle.emptied > 0)
             .then(|| self.hypergraph.committed_rows_emptied_by())
             .flatten();
         info!(
@@ -1969,6 +2013,13 @@ impl FrameMaterializer {
                 .as_ref()
                 .map(|write| write.writer())
                 .unwrap_or_default(),
+            rows_cleared = cycle.cleared,
+            cycle_emptied = cycle.emptied,
+            cycle_raced = cycle.raced,
+            cycle_unaccounted = cycle.unaccounted,
+            cycle_moved = cycle.moved,
+            cycle_published = cycle.published,
+            cycle_unpublished = cycle.unpublished,
             "frame materialized"
         );
         if mat_stage_timing {
