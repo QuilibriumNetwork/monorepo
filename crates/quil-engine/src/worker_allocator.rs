@@ -2907,7 +2907,13 @@ impl WorkerAllocator {
                     // epoch is stale is effectively inactive until its
                     // re-confirmation lands, so it must not pin a scarce
                     // worker while a live allocation is unbound.
-                    match self.gives_up(alloc, frame_number).filter(|_| !retained) {
+                    match self.gives_up(alloc, frame_number) {
+                        // Held while its session or settlement retains it:
+                        // the hold logs its start and end, and the pass
+                        // below keeps its engine running.
+                        Some(GivenUp::Lapsed | GivenUp::LeftLapsed) if retained => {
+                            self.release_worker(worker, retained, frame_number, times)?;
+                        }
                         Some(GivenUp::Lapsed) => {
                             info!(
                                 core_id = worker.core_id,
@@ -3043,15 +3049,28 @@ impl WorkerAllocator {
                                 && self.expiry_awaits_view(alloc, frame_number).is_none()
                             {
                                 desired_allocated = runs_consensus;
+                                // A retained worker's release is held, and
+                                // the hold logs its start and end; the seat
+                                // logs here once, when the worker is freed.
                                 if !retained {
+                                    let departed = alloc.departure_epoch().map_or(
+                                        frame_number,
+                                        quil_types::consensus::epoch_start_frame,
+                                    );
                                     info!(
                                         core_id = worker.core_id,
                                         filter = hex::encode(&worker.filter),
+                                        frame = frame_number,
+                                        reason = "leave_departed",
                                         leave_frame = alloc.leave_frame_number,
-                                        "leave expired after 720 frames, clearing worker"
+                                        departed_frame = departed,
+                                        frames_held = frame_number.saturating_sub(departed),
+                                        "seat departed after its leave, clearing worker; \
+                                         frames_held counts the frames its committee session \
+                                         or storage settlement kept it bound past departure"
                                     );
-                                    self.release_worker(worker, retained, frame_number, times)?;
                                 }
+                                self.release_worker(worker, retained, frame_number, times)?;
                             }
                         }
                         _ => {}
@@ -8146,5 +8165,134 @@ mod tests {
                 held == 20 && outcome == "allocation recovered; worker kept"
             }));
         assert!(holds.end(6, &filter, true, 40).is_none());
+    }
+
+    /// A worker bound to `filter` for a prover with `public_key` holding
+    /// `seat`, its committee session counting this prover.
+    fn retained_fixture(
+        filter: &[u8],
+        public_key: &[u8],
+        seat: ProverAllocationInfo,
+    ) -> (Arc<MockWorkerManager>, WorkerAllocator, quil_store::RocksDb) {
+        let wm = Arc::new(MockWorkerManager::new());
+        wm.allocate_worker(1, filter).unwrap();
+        wm.set_allocated(1, true).unwrap();
+        let allocator = WorkerAllocator::new(
+            wm.clone(),
+            Arc::new(TestProverRegistry::with_prover(ProverInfo {
+                public_key: public_key.to_vec(),
+                ..prover_with(vec![seat])
+            })),
+            vec![0xAA; 32],
+        );
+        let (db, global) = global_with_session(filter.to_vec(), 0, vec![public_key.to_vec()]);
+        allocator.set_session_authority(global);
+        (wm, allocator, db)
+    }
+
+    /// Point `allocator` at a session on `filter` that no longer counts this
+    /// prover.
+    fn release_session(allocator: &WorkerAllocator, filter: &[u8]) -> quil_store::RocksDb {
+        use quil_types::crypto::Signer as _;
+        let other = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let (db, global) = global_with_session(filter.to_vec(), 0, vec![other]);
+        allocator.set_session_authority(global);
+        db
+    }
+
+    /// A seat whose leave departed while its committee session still counts
+    /// this prover: the worker stays bound and running, its held release
+    /// logged once, not silently; once the session lets it go the worker is
+    /// freed and the release says why and for how long it was held.
+    #[test]
+    fn a_departed_seat_held_by_its_session_logs_the_hold_and_the_release() {
+        use quil_types::crypto::Signer as _;
+        let e = EPOCH_LENGTH_FRAMES;
+        let filter = vec![0x05; 32];
+        let local = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let leaving = ProverAllocationInfo {
+            status: ProverStatus::Leaving,
+            leave_frame_number: e + 1,
+            ..make_alloc(filter.clone())
+        };
+        let departed = 3 * e;
+        assert_eq!(
+            leaving.effective_status(departed),
+            quil_types::consensus::EffectiveStatus::ExpiredLeaving
+        );
+        let (wm, allocator, _db) = retained_fixture(&filter, &local, leaving);
+        let state = || {
+            let worker = wm.range_workers().unwrap().remove(0);
+            (worker.filter == filter, worker.allocated)
+        };
+        const HELD: &str = "worker release held";
+        for frame in [departed, departed + 5] {
+            let logged = reconcile_logged(&allocator, frame);
+            println!("REACH retained-release departed seat judged at {frame}");
+            assert_eq!(state(), (true, true), "retained at {frame}: {logged}");
+            assert_eq!(
+                logged.matches(HELD).count(),
+                usize::from(frame == departed),
+                "the held release logs once, at {departed}: {logged}"
+            );
+            assert_eq!(
+                logged.contains("reason=\"committee_session\""),
+                frame == departed,
+                "{logged}"
+            );
+            assert!(!logged.contains("clearing worker"), "{logged}");
+        }
+
+        let _released = release_session(&allocator, &filter);
+        let logged = reconcile_logged(&allocator, departed + 9);
+        assert_eq!(state(), (false, false), "freed once released: {logged}");
+        for field in [
+            "held_frames=9",
+            "outcome=\"committee session ended\"",
+            "reason=\"leave_departed\"",
+            &format!("departed_frame={departed}"),
+            "frames_held=9",
+        ] {
+            assert!(logged.contains(field), "{field}: {logged}");
+        }
+        assert_eq!(logged.matches("clearing worker").count(), 1, "{logged}");
+    }
+
+    /// A lapsed seat the node gives up, while its committee session still
+    /// counts this prover, logs its held release rather than keeping the
+    /// worker silently, and frees it once the session lets it go.
+    #[test]
+    fn a_lapsed_seat_held_by_its_session_logs_the_hold() {
+        use quil_types::crypto::Signer as _;
+        let frame = 10_000;
+        let filter = vec![0x06; 32];
+        let local = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let mut stale = make_alloc(filter.clone());
+        stale.epoch = 0;
+        let (wm, allocator, _db) = retained_fixture(&filter, &local, stale.clone());
+        allocator.note_renewals_offered();
+        assert_eq!(
+            allocator.gives_up(&stale, frame),
+            Some(GivenUp::Lapsed),
+            "the fixture's seat is given up"
+        );
+        let bound = || wm.range_workers().unwrap()[0].filter == filter;
+        let logged = reconcile_logged(&allocator, frame);
+        println!("REACH retained-release lapsed seat judged at {frame}");
+        assert!(bound(), "retained: {logged}");
+        assert_eq!(
+            logged.matches("worker release held").count(),
+            1,
+            "a lapsed seat's held release logs once: {logged}"
+        );
+
+        let _released = release_session(&allocator, &filter);
+        let logged = reconcile_logged(&allocator, frame + 3);
+        assert!(!bound(), "freed once released: {logged}");
+        assert!(logged.contains("held_frames=3"), "{logged}");
+        assert!(
+            logged.contains("epoch-expired allocation released"),
+            "{logged}"
+        );
     }
 }
