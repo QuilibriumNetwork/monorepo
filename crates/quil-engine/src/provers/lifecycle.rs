@@ -8856,7 +8856,9 @@ mod proposal_loop_tests {
             }
         }
 
-        // An archive state sync of GLOBAL has installed its first chunk only.
+        // An archive state sync of GLOBAL has installed its first chunk only,
+        // on a node that then kept no committed view from before it, as after
+        // a restart.
         let archive_address = [0xff; 32];
         let archive = Arc::new(quil_hypergraph::HypergraphCrdt::new(
             Arc::new(quil_hypergraph::testing::MemStore::new()),
@@ -8898,6 +8900,7 @@ mod proposal_loop_tests {
             )
             .unwrap();
         assert!(!plan.remaining().is_empty());
+        global.forget_whole_views_for_test();
         let error = handoff::CommittedView::capture(&global)
             .err()
             .expect("the view is withheld");

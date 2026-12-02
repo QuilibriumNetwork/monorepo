@@ -702,10 +702,11 @@ pub async fn sync_single_shard_verified(
 /// and failing once `pace` gives up on the archive
 /// ([`crate::archive_pace`]); chunks installed before that stay.
 ///
-/// With `hold_view`, the committed GLOBAL view is withheld from the first
-/// installed chunk until the caller records the frame the root belongs to
-/// with `HypergraphCrdt::checkpoint_synced_view`. Committee session reads
-/// (`CommittedView::capture`) then never see the synced records with the
+/// With `hold_view`, the synced GLOBAL records are held from the committed
+/// view from the first installed chunk until the caller records the frame
+/// the root belongs to with `HypergraphCrdt::checkpoint_synced_view`.
+/// Committee session reads (`CommittedView::capture`) are served the view
+/// from before the sync until then, never the synced records with the
 /// cursor from before them. A hold left by a failed sync or checkpoint ends
 /// at the next successful checkpoint.
 pub async fn sync_prover_tree_paced(

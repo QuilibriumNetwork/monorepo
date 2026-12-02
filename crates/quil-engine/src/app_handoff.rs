@@ -343,9 +343,9 @@ impl ParentSource {
     }
 
     /// Behind for longer than a leader's parent waits: the committed GLOBAL
-    /// view is withheld while a state sync installs its chunks, so no parent
-    /// reads until the sync records its cursor
-    /// (`HandoffProposer::with_behind_probe`).
+    /// view is withheld while a state sync installs its chunks and no view
+    /// from before it was kept, so no parent reads until the sync records
+    /// its cursor (`HandoffProposer::with_behind_probe`).
     pub fn behind_probe(self: &Arc<Self>) -> BehindProbe {
         let source = self.clone();
         Arc::new(move || match CommittedView::capture(&source.global) {
@@ -3100,19 +3100,19 @@ pub(crate) mod successor_tests {
     }
 
     /// While an archive state sync of GLOBAL installs its chunks, the
-    /// committed view is withheld, and a member of the head session keeps
-    /// its worker: the wait says nothing about the session, unlike a node
-    /// with no GLOBAL state yet. Once the sync is in, the view shows the
-    /// archive's state (here without the session). Meanwhile its leaders
-    /// are behind: they give their turns up at once.
+    /// committed view from before it is served: a member of the head session
+    /// keeps its worker and its session retains it, and its leaders are not
+    /// behind. Once the sync is in, the view shows the archive's state (here
+    /// without the session).
     #[test]
-    fn a_global_sync_between_chunks_withholds_the_view_but_keeps_the_worker() {
-        use quil_execution::global_intrinsic::handoff::global_sync_in_progress;
+    fn a_global_sync_between_chunks_serves_the_prior_view_and_keeps_the_worker() {
         let (global, state) = global_state();
         let filter = vec![0x0c; 32];
         let (source, _, _) = closing_session(&global, &state, &filter);
         let member = source.members[0].clone();
         assert!(retains_worker(&global, &filter, &member));
+        let retention = worker_retention(&global, &filter, &member);
+        assert!(retention.is_some(), "{retention:?}");
         let behind = ParentSource::new(
             source.clone(),
             global.clone(),
@@ -3125,63 +3125,37 @@ pub(crate) mod successor_tests {
         .behind_probe();
         assert_eq!(behind(), None);
 
-        let address = [0xff; 32];
-        let archive = Arc::new(HypergraphCrdt::new(
-            Arc::new(quil_hypergraph::testing::MemStore::new()),
-            Arc::new(quil_hypergraph::testing::StubProver),
-        ));
-        for byte in 1..=3u8 {
-            let location = quil_hypergraph::Location {
-                app_address: address,
-                data_address: [byte; 32],
-            };
-            archive.add_vertex(&location, &[byte; 48]).unwrap();
-        }
-        archive.commit(1).unwrap();
-        let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
-        let reader = quil_hypergraph::testing::CrdtTreeReader {
-            source: archive,
-            shard_id: address.to_vec(),
-            phase: 0,
-        };
-        let mut plan = global
-            .prepare_phase_sync(
-                &reader,
-                version,
-                &address,
-                0,
-                &[],
-                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
-            )
-            .unwrap();
-        // The archive's records replace the local ones, which it lacks.
-        let blob = |(key, leaf): &([u8; 32], Option<Vec<u8>>)| {
-            if leaf.is_some() {
-                vec![key[0]; 48]
-            } else {
-                Vec::new()
-            }
-        };
-        let first = vec![blob(&plan.remaining()[0])];
-        global.apply_sync_chunk(&mut plan, &first).unwrap();
+        let archive = global_archive(1..=3);
+        let (mut plan, blobs, root) = global_sync_plan(&archive, &global);
+        global.apply_sync_chunk(&mut plan, &blobs[..1]).unwrap();
         assert!(!plan.remaining().is_empty());
-        let error = CommittedView::capture(&global)
-            .err()
-            .expect("no committed view between a sync's chunks");
-        assert!(global_sync_in_progress(&error), "{error}");
-        assert_eq!(behind(), Some(error.to_string()));
+        let view = CommittedView::capture(&global)
+            .expect("the view from before the sync is served between its chunks");
+        assert_eq!(view.frame(), 3);
+        assert_eq!(
+            handoff::head(&view, &filter)
+                .unwrap()
+                .map(|head| head.generation),
+            Some(1),
+            "the session head of the view from before the sync"
+        );
+        drop(view);
+        assert_eq!(
+            behind(),
+            None,
+            "leaders are not behind while the sync installs"
+        );
         assert!(
             retains_worker(&global, &filter, &member),
             "the member keeps its worker while the sync installs"
         );
         assert_eq!(
             worker_retention(&global, &filter, &member),
-            None,
-            "whether the session retains it is unknown meanwhile"
+            retention,
+            "its session retains it as before the sync"
         );
 
-        let rest: Vec<_> = plan.remaining().iter().map(blob).collect();
-        global.apply_sync_chunk(&mut plan, &rest).unwrap();
+        global.apply_sync_chunk(&mut plan, &blobs[1..]).unwrap();
         assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
         let view = CommittedView::capture(&global).unwrap();
         assert_eq!(behind(), None);
@@ -3194,6 +3168,39 @@ pub(crate) mod successor_tests {
     /// verified prover-tree sync does, in one chunk, before its cursor is
     /// recorded.
     pub(crate) fn sync_global_from(archive: &Arc<HypergraphCrdt>, global: &Arc<HypergraphCrdt>) {
+        let (mut plan, blobs, root) = global_sync_plan(archive, global);
+        plan.hold_view();
+        if !blobs.is_empty() {
+            global.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        }
+        assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
+    }
+
+    /// An archive whose GLOBAL shard holds one record per byte of `bytes`.
+    pub(crate) fn global_archive(bytes: std::ops::RangeInclusive<u8>) -> Arc<HypergraphCrdt> {
+        let archive = crdt();
+        for byte in bytes {
+            let location = quil_hypergraph::Location {
+                app_address: [0xff; 32],
+                data_address: [byte; 32],
+            };
+            archive.add_vertex(&location, &[byte; 48]).unwrap();
+        }
+        archive.commit(1).unwrap();
+        archive
+    }
+
+    /// An unheld sync of `archive`'s GLOBAL records into `global`, the blob
+    /// of each leaf it plans, in order, and the root it installs. The
+    /// archive's records replace the local ones, which it lacks.
+    pub(crate) fn global_sync_plan(
+        archive: &Arc<HypergraphCrdt>,
+        global: &Arc<HypergraphCrdt>,
+    ) -> (
+        quil_hypergraph::crdt::ForestSyncPlan,
+        Vec<Vec<u8>>,
+        [u8; 32],
+    ) {
         let address = [0xff; 32];
         let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
         let reader = quil_hypergraph::testing::CrdtTreeReader {
@@ -3201,7 +3208,7 @@ pub(crate) mod successor_tests {
             shard_id: address.to_vec(),
             phase: 0,
         };
-        let mut plan = global
+        let plan = global
             .prepare_phase_sync(
                 &reader,
                 version,
@@ -3211,7 +3218,6 @@ pub(crate) mod successor_tests {
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
             )
             .unwrap();
-        plan.hold_view();
         let blob = |key: &[u8; 32]| {
             let location = quil_hypergraph::Location {
                 app_address: address,
@@ -3219,15 +3225,250 @@ pub(crate) mod successor_tests {
             };
             archive.get_vertex_data_checked(&location).unwrap()
         };
-        let blobs: Vec<Vec<u8>> = plan
+        let blobs = plan
             .remaining()
             .iter()
             .map(|(key, leaf)| leaf.as_ref().and_then(|_| blob(key)).unwrap_or_default())
             .collect();
-        if !blobs.is_empty() {
-            global.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        (plan, blobs, root)
+    }
+
+    /// A regular node's verified GLOBAL sync, held and installed one leaf
+    /// per chunk, swaps the committed view in one step: a reader on another
+    /// thread is served the view from before it, cursor and records
+    /// together, until the cursor record ends the hold, then the synced
+    /// view; never part of either, a refusal or a step back.
+    #[test]
+    fn a_held_global_sync_swaps_the_committed_view_in_one_step() {
+        use std::sync::atomic::Ordering;
+        let filter = vec![0x0f; 32];
+        let (archive, archive_state) = global_state();
+        let _ = closing_session(&archive, &archive_state, &filter);
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        // The frame of a view that is the state before the sync or the
+        // synced one.
+        let whole = |view: &CommittedView| {
+            let head = handoff::head(view, &filter).unwrap();
+            assert!(
+                matches!((view.frame(), head.is_some()), (1, false) | (3, true)),
+                "the committed view pairs frame {} with the session head {:?}",
+                view.frame(),
+                head.map(|session| session.generation),
+            );
+            view.frame()
+        };
+        let prior = |when: &str| {
+            let view = CommittedView::capture(&global)
+                .unwrap_or_else(|error| panic!("no committed view {when}: {error}"));
+            assert_eq!(whole(&view), 1, "{when}");
+        };
+        prior("before the sync");
+        let done = AtomicBool::new(false);
+        // Stops the reader also when this thread panics.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
         }
-        assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
+        std::thread::scope(|scope| {
+            let stop = Stop(&done);
+            let reader = scope.spawn(|| {
+                let mut frames: Vec<u64> = Vec::new();
+                loop {
+                    let last = done.load(Ordering::SeqCst);
+                    let view = CommittedView::capture(&global)
+                        .unwrap_or_else(|error| panic!("no committed view mid-sync: {error}"));
+                    let frame = whole(&view);
+                    if frames.last() != Some(&frame) {
+                        frames.push(frame);
+                    }
+                    if last {
+                        return frames;
+                    }
+                }
+            });
+            let (mut plan, blobs, root) = global_sync_plan(&archive, &global);
+            plan.hold_view();
+            assert!(blobs.len() >= 2, "{} leaves", blobs.len());
+            for blob in &blobs {
+                global
+                    .apply_sync_chunk(&mut plan, std::slice::from_ref(blob))
+                    .unwrap();
+                prior("between the sync's chunks");
+            }
+            assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
+            prior("with every chunk in and the cursor not yet recorded");
+            let checkpoint = global
+                .checkpoint_synced_view(&[0xff; 32], 3, &cursor)
+                .unwrap();
+            assert_eq!((checkpoint.previous, checkpoint.held), (Some(1), true));
+            let view = CommittedView::capture(&global).unwrap();
+            assert_eq!(whole(&view), 3, "the synced view once its cursor is in");
+            drop(view);
+            drop(stop);
+            let frames = reader.join().unwrap();
+            assert!(
+                frames == [1, 3] || frames == [3],
+                "the reader saw the frames {frames:?}"
+            );
+        });
+    }
+
+    /// A held GLOBAL sync given up after a chunk, or whose cursor record
+    /// fails, leaves the view from before it served; the next verified sync
+    /// that records its cursor swaps the synced view in.
+    #[test]
+    fn a_failed_or_abandoned_global_sync_keeps_the_prior_view() {
+        let filter = vec![0x10; 32];
+        let (archive, archive_state) = global_state();
+        let _ = closing_session(&archive, &archive_state, &filter);
+        let (global, store) = failing_global();
+        let state = HypergraphState::new(global.clone());
+        commit(&global, &state, 1);
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        let prior = |when: &str| {
+            let view = CommittedView::capture(&global)
+                .unwrap_or_else(|error| panic!("no committed view {when}: {error}"));
+            assert_eq!(view.frame(), 1, "{when}");
+            assert!(handoff::head(&view, &filter).unwrap().is_none(), "{when}");
+        };
+        prior("before the sync");
+
+        let (mut plan, blobs, _) = global_sync_plan(&archive, &global);
+        plan.hold_view();
+        assert!(blobs.len() >= 2, "{} leaves", blobs.len());
+        global.apply_sync_chunk(&mut plan, &blobs[..1]).unwrap();
+        drop(plan);
+        prior("after a sync given up after its first chunk");
+
+        sync_global_from(&archive, &global);
+        store.fail_commit_for_test(true);
+        let failed = global.checkpoint_synced_view(&[0xff; 32], 3, &cursor);
+        assert!(failed.is_err(), "{failed:?}");
+        store.fail_commit_for_test(false);
+        prior("after a failed cursor record");
+
+        sync_global_from(&archive, &global);
+        let checkpoint = global
+            .checkpoint_synced_view(&[0xff; 32], 3, &cursor)
+            .unwrap();
+        assert_eq!((checkpoint.previous, checkpoint.held), (Some(1), true));
+        let view = CommittedView::capture(&global).unwrap();
+        assert_eq!(view.frame(), 3);
+        assert!(handoff::head(&view, &filter).unwrap().is_some());
+    }
+
+    /// The reconcile's end line counts the reads a GLOBAL sync served from
+    /// the view before it and those it refused: none before the sync, one
+    /// per read while it is held with a view kept, and a refusal on a node
+    /// that kept none, as after a restart during the sync. A view watched
+    /// before the sync starts is kept with no read before it.
+    #[test]
+    fn reads_during_a_global_sync_are_counted_as_prior_or_refused() {
+        use quil_hypergraph::crdt::WholeViewReads;
+        let address = [0xff; 32];
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        let archive = global_archive(1..=3);
+        let reads = |prior, refused| WholeViewReads { prior, refused };
+
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        CommittedView::capture(&global).unwrap();
+        let start = global.whole_view_reads(&address);
+        assert_eq!(start, reads(0, 0));
+        sync_global_from(&archive, &global);
+        CommittedView::capture(&global).unwrap();
+        CommittedView::capture(&global).unwrap();
+        global.checkpoint_synced_view(&address, 3, &cursor).unwrap();
+        CommittedView::capture(&global).unwrap();
+        assert_eq!(
+            global.whole_view_reads(&address).since(start),
+            reads(2, 0),
+            "prior_reads_counted"
+        );
+
+        // A node whose first read comes mid-sync kept no view to serve.
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        sync_global_from(&archive, &global);
+        let error = CommittedView::capture(&global)
+            .err()
+            .expect("no view kept to serve");
+        assert!(
+            quil_execution::global_intrinsic::handoff::global_sync_in_progress(&error),
+            "{error}"
+        );
+        assert_eq!(
+            global.whole_view_reads(&address),
+            reads(0, 1),
+            "refused_reads_counted"
+        );
+
+        // Watched before the sync, as the reconcile does, the view is kept
+        // though no read came before it.
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        global.watch_whole_view(&address).unwrap();
+        sync_global_from(&archive, &global);
+        let view = CommittedView::capture(&global)
+            .unwrap_or_else(|error| panic!("watched_view_not_kept: {error}"));
+        assert_eq!(view.frame(), 1);
+        assert_eq!(global.whole_view_reads(&address), reads(1, 0));
+    }
+
+    /// The reconcile's end line reports how long the view from before a
+    /// GLOBAL sync has been kept while the sync holds it: none while the
+    /// latest view is whole, from when the view was kept through a failed
+    /// cursor record, and none again once a sync records its cursor.
+    #[test]
+    fn a_kept_global_view_reports_its_age_while_a_sync_holds_it() {
+        use std::time::Instant;
+        let address = [0xff; 32];
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        let archive = global_archive(1..=3);
+        let (global, store) = failing_global();
+        let state = HypergraphState::new(global.clone());
+        let before_kept = Instant::now();
+        commit(&global, &state, 1);
+        global.watch_whole_view(&address).unwrap();
+        assert_eq!(
+            global.prior_view_age(&address).unwrap(),
+            None,
+            "prior_view_age_when_whole"
+        );
+        // A capture of the whole shard, as the call above makes, keeps the
+        // view again; the sync below keeps none.
+        let kept = Instant::now();
+
+        sync_global_from(&archive, &global);
+        let at_least = kept.elapsed();
+        let age = global
+            .prior_view_age(&address)
+            .unwrap()
+            .expect("an age while the sync holds the view");
+        let at_most = before_kept.elapsed();
+        assert!(
+            at_least <= age && age <= at_most,
+            "age {age:?} outside {at_least:?}..={at_most:?}"
+        );
+
+        store.fail_commit_for_test(true);
+        let failed = global.checkpoint_synced_view(&address, 3, &cursor);
+        assert!(failed.is_err(), "{failed:?}");
+        store.fail_commit_for_test(false);
+        let at_least = kept.elapsed();
+        let age = global
+            .prior_view_age(&address)
+            .unwrap()
+            .expect("an age after a failed cursor record");
+        assert!(at_least <= age, "age {age:?} below {at_least:?}: kept anew");
+
+        sync_global_from(&archive, &global);
+        global.checkpoint_synced_view(&address, 3, &cursor).unwrap();
+        assert_eq!(global.prior_view_age(&address).unwrap(), None);
     }
 
     /// A regular node's verified GLOBAL sync installs the archive's records

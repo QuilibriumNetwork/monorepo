@@ -5430,13 +5430,26 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             // has no other writer for the GLOBAL cursor after boot.
                             // Committee-session reads take the cursor and the
                             // authorization records from one snapshot, so it records
-                            // each root-verified sync, and the sync withholds the
-                            // committed view until then: the header binds the state
-                            // BEFORE its frame.
+                            // each root-verified sync, and the sync holds its records
+                            // from the committed view until then: the header binds
+                            // the state BEFORE its frame. Meanwhile those reads are
+                            // served the view from before the sync.
                             let record_view = !expected_root.is_empty()
                                 && sync_mat.is_none()
                                 && quil_types::consensus::committee_handoff_policy().is_some()
                                 && anchor.cursor.is_some();
+                            // Committee-session reads served the view from before
+                            // this pass's sync, or refused for want of one; logged
+                            // when the pass ends. Watched from here, the view is
+                            // kept though no read came before the sync.
+                            if record_view {
+                                if let Err(error) = sync_crdt.watch_whole_view(&[0xffu8; 32]) {
+                                    warn!(%error, registry_sync,
+                                        "could not keep the committed GLOBAL view from before this sync; \
+                                         committee-session reads may be refused while it installs");
+                                }
+                            }
+                            let view_reads = sync_crdt.whole_view_reads(&[0xffu8; 32]);
                             // Each archive pulled from under a pace watchdog; one
                             // serving below the floor is given up on for the next,
                             // a bounded number of times a pass.
@@ -5481,8 +5494,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         // captured header, even if gossip advanced during it.
                                         // Recorded with the end of the sync's hold in one
                                         // commit, before the registry refresh. A failure
-                                        // keeps the view withheld until a later verified
-                                        // sync records its cursor.
+                                        // keeps the view from before the sync until a later
+                                        // verified sync records its cursor.
                                         if let Some(frame) = anchor.cursor.filter(|_| record_view) {
                                             let crdt = sync_crdt.clone();
                                             let recorded = tokio::task::spawn_blocking(move || {
@@ -5503,15 +5516,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 Ok(Err(error)) => {
                                                     warn!(%error, frame, registry_sync,
                                                         "could not record the authenticated GLOBAL cursor; \
-                                                         committee-session reads wait until a later verified \
-                                                         sync records it");
+                                                         committee-session reads keep the view from before \
+                                                         this sync until a later verified sync records it");
                                                     continue;
                                                 }
                                                 Err(error) => {
                                                     warn!(%error, frame, registry_sync,
                                                         "recording the authenticated GLOBAL cursor failed; \
-                                                         committee-session reads wait until a later verified \
-                                                         sync records it");
+                                                         committee-session reads keep the view from before \
+                                                         this sync until a later verified sync records it");
                                                     continue;
                                                 }
                                             }
@@ -5682,6 +5695,53 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     peers = reconcile_peers.len(),
                                     "reconcile: no reachable peer holds the finalized prover root this round — will retry next cycle"
                                 );
+                            }
+                            if record_view {
+                                let reads = sync_crdt.whole_view_reads(&[0xffu8; 32]).since(view_reads);
+                                let duration_ms = pull_started.elapsed().as_millis() as u64;
+                                // How long the view from before a sync has been
+                                // served in place of the latest; none once a sync
+                                // recorded its cursor. It holds a store snapshot open.
+                                let prior_view_age_secs = match sync_crdt.prior_view_age(&[0xffu8; 32]) {
+                                    Ok(age) => age.map(|age| age.as_secs()),
+                                    Err(error) => {
+                                        warn!(%error, registry_sync,
+                                            "could not read how long the committed GLOBAL view from before \
+                                             a sync has been kept; its age is left out of the reconcile's end line");
+                                        None
+                                    }
+                                };
+                                let epoch_secs = quil_types::consensus::epoch_length_frames()
+                                    .saturating_mul(quil_types::consensus::ideal_frame_time_ms())
+                                    / 1000;
+                                if reads.refused == 0
+                                    && prior_view_age_secs.is_some_and(|age| age > epoch_secs)
+                                {
+                                    warn!(registry_sync, converged = reconcile_converged, duration_ms,
+                                        prior_view_reads = reads.prior, prior_view_age_secs = ?prior_view_age_secs,
+                                        epoch_secs,
+                                        "prover registry reconcile ended; committee-session reads have been served \
+                                         the committed GLOBAL view from before a sync for over an epoch: syncs keep \
+                                         failing to record their cursor, and the kept view holds a store snapshot \
+                                         open (disk use; compaction keeps what it supersedes). Check this node's archive sync \
+                                         warnings (archives unreachable or too slow, cursor record failures); the \
+                                         next recorded sync releases it");
+                                } else if reads.refused == 0 {
+                                    info!(registry_sync, converged = reconcile_converged, duration_ms,
+                                        prior_view_reads = reads.prior, prior_view_age_secs = ?prior_view_age_secs,
+                                        "prover registry reconcile ended; committee-session reads were served \
+                                         a committed GLOBAL view throughout, prior_view_reads of them the one \
+                                         from before its sync");
+                                } else {
+                                    warn!(registry_sync, converged = reconcile_converged, duration_ms,
+                                        prior_view_reads = reads.prior, refused_reads = reads.refused,
+                                        prior_view_age_secs = ?prior_view_age_secs,
+                                        "prover registry reconcile ended; committee-session reads were refused \
+                                         while its sync installed: no committed GLOBAL view from before it was \
+                                         kept, as after a restart during a sync. Members waited for their parent \
+                                         and may have refused proposals as 'parent unavailable'; the next \
+                                         recorded sync ends it");
+                                }
                             }
                             let committed_view = sync_cs.get_global_materialized_cursor();
                             if let Some(view) = committed_view {

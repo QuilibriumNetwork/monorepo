@@ -28709,8 +28709,9 @@ mod tests {
     }
 
     /// Starts an archive state sync of `global`'s GLOBAL tree and installs
-    /// only its first chunk: until the last one is in, the committed view is
-    /// withheld
+    /// only its first chunk on a node that then kept no committed view from
+    /// before it, as after a restart: until the last one is in, the committed
+    /// view is withheld
     /// ([`quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS`]).
     fn begin_global_sync(global: &Arc<quil_hypergraph::HypergraphCrdt>) {
         use quil_execution::global_intrinsic::handoff::{global_sync_in_progress, CommittedView};
@@ -28752,6 +28753,7 @@ mod tests {
         }];
         global.apply_sync_chunk(&mut plan, &first).unwrap();
         assert!(!plan.remaining().is_empty());
+        global.forget_whole_views_for_test();
         let error = CommittedView::capture(global)
             .err()
             .expect("no committed view between a sync's chunks");
