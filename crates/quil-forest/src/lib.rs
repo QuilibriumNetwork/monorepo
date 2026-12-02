@@ -60,8 +60,8 @@ pub use sync::{
 pub use database::{
     capture_watched_write, take_all_stores_write_times, thread_store_write_time,
     trace_uncaptured_watched_writes, CoordinatedDb, DatabaseCommitError, DatabaseWriteGuard,
-    DisjointBatch, ExitHold, KeyPrefixSet, UncapturedWatchedWrite, WatchedBatch, WatchedCapture,
-    WeakCoordinatedDb, WriteTimesSample,
+    DisjointBatch, ExitHold, FileBytes, KeyPrefixSet, UncapturedWatchedWrite, WatchedBatch,
+    WatchedCapture, WeakCoordinatedDb, WriteTimesSample, REPLICA_CHUNKS_FAMILY,
 };
 pub use jmt::storage::TreeReader;
 pub use jmt::KeyHash;

@@ -226,11 +226,7 @@ pub fn open_stores_memory() -> (usize, u64, u64) {
     // Drop the closed stores' entries.
     open.retain(|weak| weak.upgrade().is_some());
     drop(open);
-    let sum = |name: &str| -> u64 {
-        live.iter()
-            .map(|db| db.property_int_value(name).ok().flatten().unwrap_or(0))
-            .sum()
-    };
+    let sum = |name: &str| -> u64 { live.iter().flat_map(|db| db.family_properties(name)).sum() };
     (
         live.len(),
         sum("rocksdb.cur-size-all-mem-tables"),
@@ -321,6 +317,213 @@ pub fn effective_block_cache_bytes(archive: bool) -> usize {
     )
 }
 
+/// Values at least this large go to blob files in the column family that
+/// keeps them there ([`keep_large_values_in_blob_files`]): a whole replica
+/// chunk.
+const MIN_BLOB_BYTES: u64 = crate::replica_store::CHUNK_BYTES;
+/// Largest blob file a flush or compaction writes before it starts the
+/// next: a flush writes at most a memtable's.
+const BLOB_FILE_BYTES: u64 = 256 << 20;
+/// Garbage collection rewrites the live values of the oldest quarter of a
+/// store's blob files as compactions read their keys: the oldest hold the
+/// most dead chunks (evictions drop the oldest epochs'), so a byte freed
+/// costs least there.
+const BLOB_GC_AGE_CUTOFF: f64 = 0.25;
+/// Once a quarter of the oldest blob files' bytes is dead, RocksDB
+/// compacts the table files that keep them, rewriting their live values:
+/// dead chunks there take at most about a third of the live ones' space,
+/// as an eviction's compaction allowed when it rewrote them all.
+const BLOB_GC_FORCE_THRESHOLD: f64 = 0.25;
+
+/// Keep values of [`MIN_BLOB_BYTES`] or more, a worker's replica chunks,
+/// in blob files beside the table files (RocksDB's integrated BlobDB): a
+/// flush writes each chunk there once, and compactions then rewrite only
+/// its key and reference. In table files every compaction through the
+/// levels wrote the chunks again, and an eviction's compaction wrote the
+/// kept ones again to drop the dead: on a regular node in 2026-11 its
+/// worker stores wrote 64 GB a day compacting and 47 GB evicting, 2.65
+/// bytes per byte freed. A dead chunk becomes blob garbage when a
+/// compaction drops its key; a blob file wholly garbage is deleted, and
+/// garbage collection ([`BLOB_GC_AGE_CUTOFF`], [`BLOB_GC_FORCE_THRESHOLD`])
+/// rewrites the live chunks of the oldest. Uncompressed: chunks are hash
+/// output.
+///
+/// Blob files are written and synced by the flush or compaction whose
+/// table files reference them, before those enter the store, so a crash
+/// leaves none referenced and missing. Only a worker's store keeps them,
+/// and there only its replica chunks' column family
+/// ([`quil_forest::REPLICA_CHUNKS_FAMILY`]): the other values of the store
+/// (frames, vertices of up to megabytes) stay in the default family's table
+/// files, so the family's blob files hold chunks alone, and what they hold
+/// and free, which an eviction measures, is the chunks'.
+fn keep_large_values_in_blob_files(opts: &mut rocksdb::Options) {
+    opts.set_enable_blob_files(true);
+    opts.set_min_blob_size(MIN_BLOB_BYTES);
+    opts.set_blob_file_size(BLOB_FILE_BYTES);
+    opts.set_blob_compression_type(rocksdb::DBCompressionType::None);
+    opts.set_enable_blob_gc(true);
+    opts.set_blob_gc_age_cutoff(BLOB_GC_AGE_CUTOFF);
+    opts.set_blob_gc_force_threshold(BLOB_GC_FORCE_THRESHOLD);
+}
+
+/// The column families of the store at `path`; none where it reads none,
+/// as where there is no store yet.
+fn families_at(path: &Path) -> Vec<String> {
+    rocksdb::DB::list_cf(&rocksdb::Options::default(), path).unwrap_or_default()
+}
+
+/// Bytes a column family's memtable takes before RocksDB flushes it.
+const WRITE_BUFFER_BYTES: usize = 64 << 20;
+/// Memtables a column family holds at most, the one it fills and those
+/// waiting for their flush: it stalls writes beyond them.
+const WRITE_BUFFERS: i32 = 4;
+
+/// Give the column families of a store, together, the memtables of one
+/// family of `write_buffer_bytes` ([`WRITE_BUFFERS`] of them, 256 MiB for a
+/// node's store) and a write-ahead log of that size: what a store of one
+/// family takes. A log file is deleted once every family has flushed what
+/// it holds, so a family written rarely, as a worker's default family is
+/// beside its chunks', kept the log RocksDB's default limit of four times
+/// all the families' memtables: 2 GiB per worker store, which neither the
+/// stores' size nor the low disk trigger counted. Past the limit RocksDB
+/// flushes the families holding the oldest log file.
+fn share_one_familys_write_budget(opts: &mut rocksdb::Options, write_buffer_bytes: usize) {
+    let budget = write_buffer_bytes * WRITE_BUFFERS as usize;
+    opts.set_db_write_buffer_size(budget);
+    opts.set_max_total_wal_size(budget as u64);
+}
+
+/// Open the store at `path` with `opts`, its replica chunks in a column
+/// family of their own keeping them in blob files
+/// ([`keep_large_values_in_blob_files`]), created where missing, each
+/// family's memtables of `write_buffer_bytes`, within one budget for the
+/// store ([`share_one_familys_write_budget`]). A build before it cannot
+/// open the store: RocksDB refuses to open a store without all of its
+/// column families.
+fn open_keeping_chunks_apart(
+    opts: &rocksdb::Options,
+    path: &Path,
+    write_buffer_bytes: usize,
+) -> std::result::Result<rocksdb::DB, rocksdb::Error> {
+    let mut default = opts.clone();
+    default.set_write_buffer_size(write_buffer_bytes);
+    let mut chunks = default.clone();
+    keep_large_values_in_blob_files(&mut chunks);
+    let mut db_opts = default.clone();
+    db_opts.create_missing_column_families(true);
+    share_one_familys_write_budget(&mut db_opts, write_buffer_bytes);
+    rocksdb::DB::open_cf_descriptors(
+        &db_opts,
+        path,
+        [
+            rocksdb::ColumnFamilyDescriptor::new(rocksdb::DEFAULT_COLUMN_FAMILY_NAME, default),
+            rocksdb::ColumnFamilyDescriptor::new(quil_forest::REPLICA_CHUNKS_FAMILY, chunks),
+        ],
+    )
+}
+
+/// Chunk bytes one atomic batch of [`move_chunks_apart`] moves.
+const MOVE_BATCH_BYTES: usize = 64 << 20;
+/// Chunk bytes [`move_chunks_apart`] moves between compactions of the
+/// default family's moved keys: what the store takes twice meanwhile.
+const MOVE_COMPACT_BYTES: u64 = 1 << 30;
+/// The interval of [`move_chunks_apart`]'s progress lines.
+const MOVE_PROGRESS: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Move the replica chunks the store at `path` wrote in its default column
+/// family into theirs ([`quil_forest::REPLICA_CHUNKS_FAMILY`]), where it
+/// keeps one: a worker's store written before it kept them apart. A replica
+/// missing a chunk cannot be read, so they are moved, not dropped. Each
+/// batch puts its chunks in their family and deletes them from the default
+/// one atomically, so a chunk is in one of them whenever the move stops,
+/// and the next open resumes it. Every [`MOVE_COMPACT_BYTES`] it compacts
+/// the default family's moved keys, so the store takes at most that much
+/// twice. It logs its start, its progress every [`MOVE_PROGRESS`] and its
+/// end; a store with none to move costs one seek.
+fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
+    let Some(family) = db.cf_handle(quil_forest::REPLICA_CHUNKS_FAMILY) else {
+        return Ok(());
+    };
+    let (start, end) = crate::replica_store::CHUNK_KEYS;
+    let failed = |error: rocksdb::Error| {
+        QuilError::Store(format!(
+            "moving the replica chunks into their column family failed, so the worker's store \
+             does not open; its next open resumes the move: {error}"
+        ))
+    };
+    let started = std::time::Instant::now();
+    let mut logged = started;
+    let (mut keys, mut bytes, mut compacted_at) = (0u64, 0u64, 0u64);
+    // The last key moved: deleted, so a seek to it lands past it.
+    let mut from = start.to_vec();
+    loop {
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_upper_bound(end.to_vec());
+        options.fill_cache(false);
+        let mut iter = db.raw_iterator_opt(options);
+        iter.seek(&from);
+        let mut batch = rocksdb::WriteBatch::default();
+        let (mut batch_keys, mut batch_bytes) = (0u64, 0);
+        let mut last = None;
+        while let (Some(key), Some(value)) = (iter.key(), iter.value()) {
+            if batch_bytes >= MOVE_BATCH_BYTES {
+                break;
+            }
+            batch.put_cf(family, key, value);
+            batch.delete(key);
+            batch_keys += 1;
+            batch_bytes += key.len() + value.len();
+            last = Some(key.to_vec());
+            iter.next();
+        }
+        iter.status().map_err(failed)?;
+        // No iterator holds the moved keys' files past their compaction.
+        drop(iter);
+        let Some(last) = last else {
+            break;
+        };
+        if keys == 0 {
+            tracing::info!(
+                store = %path.display(),
+                "moving the replica chunks of a worker's store into their own column family: \
+                 the worker starts once they are moved, at disk speed"
+            );
+        }
+        db.write(batch).map_err(failed)?;
+        keys += batch_keys;
+        bytes += batch_bytes as u64;
+        from = last;
+        if bytes - compacted_at >= MOVE_COMPACT_BYTES {
+            db.compact_range(Some(start), Some(from.as_slice()));
+            compacted_at = bytes;
+        }
+        if logged.elapsed() >= MOVE_PROGRESS {
+            logged = std::time::Instant::now();
+            tracing::info!(
+                store = %path.display(),
+                keys,
+                moved_mb = bytes >> 20,
+                ms = started.elapsed().as_millis() as u64,
+                "moving the replica chunks of a worker's store into their own column family"
+            );
+        }
+    }
+    if keys > 0 {
+        // The moved chunks into blob files, so the write-ahead log holding
+        // them can go.
+        db.flush_cf(family).map_err(failed)?;
+        db.compact_range(Some(start), Some(end));
+        tracing::info!(
+            store = %path.display(),
+            keys,
+            moved_mb = bytes >> 20,
+            ms = started.elapsed().as_millis() as u64,
+            "moved the replica chunks of a worker's store into their own column family"
+        );
+    }
+    Ok(())
+}
+
 /// RocksDB background flush and compaction threads per store:
 /// `QUIL_ROCKSDB_BG_THREADS`, else the CPUs available, within 2..=8.
 pub fn background_threads() -> i32 {
@@ -402,12 +605,21 @@ impl RocksDb {
         max_open_files: i32,
     ) -> Result<Self> {
         let (opts, shared) = Self::store_options_for(block_cache_bytes, class, max_open_files);
-        let db = rocksdb::DB::open(&opts, path)
-            .map_err(|e| QuilError::Store(format!("failed to open rocksdb: {}", e)))?;
+        let chunks_apart = class == Some(crate::write_stats::StoreClass::Workers)
+            || families_at(path)
+                .iter()
+                .any(|name| name == quil_forest::REPLICA_CHUNKS_FAMILY);
+        let db = if chunks_apart {
+            open_keeping_chunks_apart(&opts, path, WRITE_BUFFER_BYTES)
+        } else {
+            rocksdb::DB::open(&opts, path)
+        }
+        .map_err(|e| QuilError::Store(format!("failed to open rocksdb: {}", e)))?;
 
         // Run pending migrations
         let migrations = crate::migration::rust_node_migrations();
         crate::migration::run_migrations(&db, &migrations)?;
+        move_chunks_apart(&db, path)?;
 
         Ok(Self {
             db: Self::coordinated(db),
@@ -421,6 +633,20 @@ impl RocksDb {
     #[cfg(test)]
     pub(crate) fn store_options(block_cache_bytes: usize) -> rocksdb::Options {
         Self::store_options_for(Some(block_cache_bytes), None, NODE_MAX_OPEN_FILES).0
+    }
+
+    /// A worker's store as [`Self::open_counted`] opens one, its writes
+    /// uncounted, with memtables of `write_buffer_bytes`: tests that fill
+    /// its write-ahead log at a test's scale.
+    #[cfg(test)]
+    pub(crate) fn open_chunks_apart_with(path: &Path, write_buffer_bytes: usize) -> Result<Self> {
+        let opts = Self::store_options(DEFAULT_BLOCK_CACHE_BYTES);
+        let db = open_keeping_chunks_apart(&opts, path, write_buffer_bytes)
+            .map_err(|e| QuilError::Store(format!("failed to open rocksdb: {}", e)))?;
+        Ok(Self {
+            db: Self::coordinated(db),
+            shared_block_cache: false,
+        })
     }
 
     /// A store opened with `opts` as they are, without migrations: tests
@@ -447,7 +673,7 @@ impl RocksDb {
         let mut opts = class.map_or_else(rocksdb::Options::default, |class| class.options());
         opts.create_if_missing(true);
 
-        opts.set_write_buffer_size(64 * 1024 * 1024);
+        opts.set_write_buffer_size(WRITE_BUFFER_BYTES);
 
         opts.set_max_open_files(max_open_files);
         opts.set_level_zero_file_num_compaction_trigger(8);
@@ -471,7 +697,7 @@ impl RocksDb {
         // More memtables in flight (default 2) so a flush stall doesn't immediately
         // block writes; the commit can keep filling a fresh buffer while older ones
         // flush in the background.
-        opts.set_max_write_buffer_number(4);
+        opts.set_max_write_buffer_number(WRITE_BUFFERS);
 
         // LZ4 compression: ~50% size reduction at ~5% CPU cost.
         // RocksDB's default is Snappy (worse ratio); LZ4 is the
@@ -513,7 +739,7 @@ impl RocksDb {
     pub fn open_for_read_only(path: &Path) -> Result<Self> {
         let mut opts = rocksdb::Options::default();
         opts.set_max_open_files(64);
-        let db = rocksdb::DB::open_for_read_only(&opts, path, false)
+        let db = rocksdb::DB::open_cf_for_read_only(&opts, path, families_at(path), false)
             .map_err(|e| QuilError::Store(format!("failed to open rocksdb read-only: {e}")))?;
         Ok(Self {
             db: quil_forest::CoordinatedDb::new(db),
@@ -530,9 +756,10 @@ impl RocksDb {
     pub fn open_for_read_only_live(path: &Path) -> Result<Self> {
         let mut opts = rocksdb::Options::default();
         opts.set_max_open_files(-1);
-        let db = rocksdb::DB::open_for_read_only(&opts, path, false).map_err(|e| {
-            QuilError::Store(format!("failed to open rocksdb read-only (live): {e}"))
-        })?;
+        let db = rocksdb::DB::open_cf_for_read_only(&opts, path, families_at(path), false)
+            .map_err(|e| {
+                QuilError::Store(format!("failed to open rocksdb read-only (live): {e}"))
+            })?;
         Ok(Self {
             db: quil_forest::CoordinatedDb::new(db),
             shared_block_cache: false,
@@ -552,8 +779,12 @@ impl RocksDb {
     pub fn open_as_secondary(primary_path: &Path, secondary_path: &Path) -> Result<Self> {
         let mut opts = rocksdb::Options::default();
         opts.set_max_open_files(64);
-        let db = rocksdb::DB::open_as_secondary(&opts, primary_path, secondary_path)
-            .map_err(|e| QuilError::Store(format!("failed to open rocksdb as secondary: {}", e)))?;
+        let families = families_at(primary_path);
+        let failed = |e: rocksdb::Error| {
+            QuilError::Store(format!("failed to open rocksdb as secondary: {e}"))
+        };
+        let db = rocksdb::DB::open_cf_as_secondary(&opts, primary_path, secondary_path, families)
+            .map_err(failed)?;
         // Skip migrations on secondary — only the primary may write.
         Ok(Self {
             db: quil_forest::CoordinatedDb::new(db),
@@ -597,6 +828,14 @@ impl RocksDb {
         self.db.clone()
     }
 
+    /// What the store's table and blob files take
+    /// ([`quil_forest::FileBytes`]), the one reader of both.
+    fn file_bytes(&self) -> Result<quil_forest::FileBytes> {
+        self.db
+            .file_bytes()
+            .ok_or_else(|| QuilError::Store("the store's file bytes could not be read".into()))
+    }
+
     /// RocksDB's own memory accounting for this instance, in bytes. Each
     /// open DB holds a block cache (256 MB default) + live memtables +
     /// table-reader (index/filter) memory. A node runs one of these per
@@ -605,11 +844,14 @@ impl RocksDb {
     /// number when diagnosing OOM on a node running many workers.
     pub fn memory_usage(&self) -> RocksDbMemory {
         let prop = |name: &str| self.db.property_int_value(name).ok().flatten().unwrap_or(0);
+        // Memtables and table readers are each column family's; the block
+        // cache is one for them all.
+        let families = |name: &str| self.db.family_properties(name).into_iter().sum();
         RocksDbMemory {
             block_cache: prop("rocksdb.block-cache-usage"),
             block_cache_pinned: prop("rocksdb.block-cache-pinned-usage"),
-            memtables: prop("rocksdb.cur-size-all-mem-tables"),
-            table_readers: prop("rocksdb.estimate-table-readers-mem"),
+            memtables: families("rocksdb.cur-size-all-mem-tables"),
+            table_readers: families("rocksdb.estimate-table-readers-mem"),
             block_cache_shared: self.shared_block_cache,
         }
     }
@@ -619,9 +861,16 @@ impl RocksDb {
     /// smaller than the index blocks turns reads into disk seeks.
     pub fn health(&self) -> RocksDbHealth {
         let prop = |name: &str| self.db.property_int_value(name).ok().flatten().unwrap_or(0);
+        let families = |name: &str| self.db.family_properties(name);
         RocksDbHealth {
-            level0_files: prop("rocksdb.num-files-at-level0"),
-            pending_compaction_bytes: prop("rocksdb.estimate-pending-compaction-bytes"),
+            // Each column family slows writes on its own level-0 files.
+            level0_files: families("rocksdb.num-files-at-level0")
+                .into_iter()
+                .max()
+                .unwrap_or(0),
+            pending_compaction_bytes: families("rocksdb.estimate-pending-compaction-bytes")
+                .into_iter()
+                .sum(),
             running_compactions: prop("rocksdb.num-running-compactions"),
             write_stopped: prop("rocksdb.is-write-stopped") != 0,
             delayed_write_rate: prop("rocksdb.actual-delayed-write-rate"),
@@ -649,6 +898,20 @@ impl RocksDb {
             } else {
                 now.saturating_sub(oldest)
             },
+        }
+    }
+
+    /// Compact `[start, end)` with `options`, each part in its column
+    /// family ([`parts`]).
+    fn compact_parts(&self, start: &[u8], end: &[u8], options: &rocksdb::CompactOptions) {
+        for (family, start, end) in parts(&self.db, start, end) {
+            match family {
+                Some(family) => {
+                    self.db
+                        .compact_range_cf_opt(family, Some(start), Some(end), options)
+                }
+                None => self.db.compact_range_opt(Some(start), Some(end), options),
+            }
         }
     }
 
@@ -915,30 +1178,186 @@ fn file_overlaps(file: &rocksdb::LiveFile, start: &[u8], end: &[u8]) -> bool {
     }
 }
 
+/// The column family of `db` keeping the replica chunks
+/// ([`quil_forest::REPLICA_CHUNKS_FAMILY`]), where `db` keeps them apart:
+/// a worker's store does.
+fn chunk_family(db: &quil_forest::CoordinatedDb) -> Option<&rocksdb::ColumnFamily> {
+    db.cf_handle(quil_forest::REPLICA_CHUNKS_FAMILY)
+}
+
+/// The column family of `db` holding `key`: the chunks' for a replica
+/// chunk's key ([`crate::replica_store::CHUNK_KEYS`]) where `db` keeps them
+/// apart, else the default one (`None`).
+fn family_of<'a>(
+    db: &'a quil_forest::CoordinatedDb,
+    key: &[u8],
+) -> Option<&'a rocksdb::ColumnFamily> {
+    let (start, end) = crate::replica_store::CHUNK_KEYS;
+    (start <= key && key < end)
+        .then(|| chunk_family(db))
+        .flatten()
+}
+
+/// A part of a key range in one column family ([`parts`]): the family
+/// (`None`: the default one) and the part's bounds.
+type Part<'a> = (Option<&'a rocksdb::ColumnFamily>, &'a [u8], &'a [u8]);
+
+/// The keys `[lower, upper)` of `db` in parts by column family
+/// ([`family_of`]), in key order: those below the chunks' keys, the chunks'
+/// and those above, each where not empty. Where `db` keeps no family apart
+/// the range is the default family's whole.
+fn parts<'a>(
+    db: &'a quil_forest::CoordinatedDb,
+    lower: &'a [u8],
+    upper: &'a [u8],
+) -> Vec<Part<'a>> {
+    let Some(family) = chunk_family(db) else {
+        return vec![(None, lower, upper)];
+    };
+    let (start, end) = crate::replica_store::CHUNK_KEYS;
+    [
+        (None, lower, upper.min(start)),
+        (Some(family), lower.max(start), upper.min(end)),
+        (None, lower.max(end), upper),
+    ]
+    .into_iter()
+    .filter(|(_, lower, upper)| lower < upper)
+    .collect()
+}
+
+/// The name of the column family `family` ([`parts`]).
+fn family_name(family: Option<&rocksdb::ColumnFamily>) -> &'static str {
+    match family {
+        Some(_) => quil_forest::REPLICA_CHUNKS_FAMILY,
+        None => rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
+    }
+}
+
+/// Whether `file` holds keys of `[lower, upper)` of `db`: it is of the
+/// family of a part of the range ([`parts`]) and spans into that part.
+fn file_within(
+    db: &quil_forest::CoordinatedDb,
+    file: &rocksdb::LiveFile,
+    lower: &[u8],
+    upper: &[u8],
+) -> bool {
+    parts(db, lower, upper)
+        .into_iter()
+        .any(|(family, lower, upper)| {
+            file.column_family_name == family_name(family) && file_overlaps(file, lower, upper)
+        })
+}
+
+/// `key` of `db`, read in its column family ([`family_of`]).
+fn get_from(db: &quil_forest::CoordinatedDb, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    match family_of(db, key) {
+        Some(family) => db.get_cf(family, key),
+        None => db.get(key),
+    }
+    .map_err(|e| QuilError::Store(e.to_string()))
+}
+
+/// A raw iterator over `family` of `db` (`None`: the default one).
+fn raw_iterator<'a>(
+    db: &'a quil_forest::CoordinatedDb,
+    family: Option<&rocksdb::ColumnFamily>,
+    options: rocksdb::ReadOptions,
+) -> rocksdb::DBRawIterator<'a> {
+    match family {
+        Some(family) => db.raw_iterator_cf_opt(family, options),
+        None => db.raw_iterator_opt(options),
+    }
+}
+
+/// Put `key` in `batch`, in its column family of `db` ([`family_of`]).
+fn batch_put(
+    db: &quil_forest::CoordinatedDb,
+    batch: &mut rocksdb::WriteBatch,
+    key: &[u8],
+    value: &[u8],
+) {
+    match family_of(db, key) {
+        Some(family) => batch.put_cf(family, key, value),
+        None => batch.put(key, value),
+    }
+}
+
+/// Delete `key` in `batch`, in its column family of `db` ([`family_of`]).
+fn batch_delete(db: &quil_forest::CoordinatedDb, batch: &mut rocksdb::WriteBatch, key: &[u8]) {
+    match family_of(db, key) {
+        Some(family) => batch.delete_cf(family, key),
+        None => batch.delete(key),
+    }
+}
+
+/// Delete `[lower, upper)` of `db` in `batch`, each part in its column
+/// family ([`parts`]).
+fn batch_delete_range(
+    db: &quil_forest::CoordinatedDb,
+    batch: &mut rocksdb::WriteBatch,
+    lower: &[u8],
+    upper: &[u8],
+) {
+    for (family, lower, upper) in parts(db, lower, upper) {
+        match family {
+            Some(family) => batch.delete_range_cf(family, lower, upper),
+            None => batch.delete_range(lower, upper),
+        }
+    }
+}
+
+/// A disjoint batch keeps to the default column family: a key of `db`'s
+/// chunks' family ([`family_of`]) is refused, so the batch stays atomic.
+fn refuse_chunk_key(db: &quil_forest::CoordinatedDb, key: &[u8]) -> Result<()> {
+    match family_of(db, key) {
+        Some(_) => Err(QuilError::Store(
+            "a replica chunk's key is kept in its own column family, which a disjoint batch \
+             does not write"
+                .into(),
+        )),
+        None => Ok(()),
+    }
+}
+
 impl store::KvDb for RocksDb {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.db
-            .get(key)
-            .map_err(|e| QuilError::Store(e.to_string()))
+        get_from(&self.db, key)
     }
 
     fn get_with(&self, key: &[u8], read: &mut dyn FnMut(&[u8])) -> Result<bool> {
-        let value = self
-            .db
-            .get_pinned(key)
-            .map_err(|e| QuilError::Store(e.to_string()))?;
+        let value = match family_of(&self.db, key) {
+            Some(family) => self.db.get_pinned_cf(family, key),
+            None => self.db.get_pinned(key),
+        }
+        .map_err(|e| QuilError::Store(e.to_string()))?;
         Ok(value.map(|value| read(&value)).is_some())
     }
 
     fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        if family_of(&self.db, key).is_none() {
+            return self
+                .db
+                .put(key, value)
+                .map_err(|e| QuilError::Store(e.to_string()));
+        }
+        let mut batch = rocksdb::WriteBatch::default();
+        batch_put(&self.db, &mut batch, key, value);
         self.db
-            .put(key, value)
+            .write(batch)
             .map_err(|e| QuilError::Store(e.to_string()))
     }
 
     fn delete(&self, key: &[u8]) -> Result<()> {
+        if family_of(&self.db, key).is_none() {
+            return self
+                .db
+                .delete(key)
+                .map_err(|e| QuilError::Store(e.to_string()));
+        }
+        let mut batch = rocksdb::WriteBatch::default();
+        batch_delete(&self.db, &mut batch, key);
         self.db
-            .delete(key)
+            .write(batch)
             .map_err(|e| QuilError::Store(e.to_string()))
     }
 
@@ -969,6 +1388,7 @@ impl store::KvDb for RocksDb {
         let store_error = |e: quil_forest::DatabaseCommitError| QuilError::Store(e.to_string());
         let mut batch = quil_forest::DisjointBatch::new(prefixes);
         for mutation in mutations {
+            refuse_chunk_key(&self.db, &mutation.key)?;
             match &mutation.value {
                 Some(value) => batch.put(&mutation.key, value),
                 None => batch.delete(&mutation.key),
@@ -984,17 +1404,19 @@ impl store::KvDb for RocksDb {
         if lower >= upper || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut options = rocksdb::ReadOptions::default();
-        options.set_iterate_upper_bound(upper.to_vec());
-        options.fill_cache(false);
-        let mut iter = self.db.raw_iterator_opt(options);
-        iter.seek(lower);
         let mut keys = Vec::new();
-        while let Some(key) = iter.key().filter(|_| keys.len() < limit) {
-            keys.push(key.to_vec());
-            iter.next();
+        for (family, lower, upper) in parts(&self.db, lower, upper) {
+            let mut options = rocksdb::ReadOptions::default();
+            options.set_iterate_upper_bound(upper.to_vec());
+            options.fill_cache(false);
+            let mut iter = raw_iterator(&self.db, family, options);
+            iter.seek(lower);
+            while let Some(key) = iter.key().filter(|_| keys.len() < limit) {
+                keys.push(key.to_vec());
+                iter.next();
+            }
+            iter.status().map_err(|e| QuilError::Store(e.to_string()))?;
         }
-        iter.status().map_err(|e| QuilError::Store(e.to_string()))?;
         Ok(keys)
     }
 
@@ -1005,20 +1427,22 @@ impl store::KvDb for RocksDb {
         if lower >= upper {
             return Ok(None);
         }
-        let mut options = rocksdb::ReadOptions::default();
-        options.set_iterate_upper_bound(upper.to_vec());
-        options.fill_cache(false);
-        let mut iter = self.db.raw_iterator_opt(options);
-        iter.seek(lower);
-        if let Some(key) = iter.key() {
-            return Ok(Some(key.to_vec()));
+        for (family, lower, upper) in parts(&self.db, lower, upper) {
+            let mut options = rocksdb::ReadOptions::default();
+            options.set_iterate_upper_bound(upper.to_vec());
+            options.fill_cache(false);
+            let mut iter = raw_iterator(&self.db, family, options);
+            iter.seek(lower);
+            if let Some(key) = iter.key() {
+                return Ok(Some(key.to_vec()));
+            }
+            iter.status().map_err(|e| QuilError::Store(e.to_string()))?;
         }
-        iter.status().map_err(|e| QuilError::Store(e.to_string()))?;
         Ok(None)
     }
 
     fn compact(&self, start: &[u8], end: &[u8], _parallelize: bool) -> Result<()> {
-        self.db.compact_range(Some(start), Some(end));
+        self.compact_parts(start, end, &rocksdb::CompactOptions::default());
         Ok(())
     }
 
@@ -1027,9 +1451,9 @@ impl store::KvDb for RocksDb {
             .db
             .live_files()
             .map_err(|e| QuilError::Store(e.to_string()))?;
-        Ok(files
-            .iter()
-            .any(|file| file.size as u64 >= min_file_bytes && file_overlaps(file, start, end)))
+        Ok(files.iter().any(|file| {
+            file.size as u64 >= min_file_bytes && file_within(&self.db, file, start, end)
+        }))
     }
 
     fn live_file_bytes(&self, range: Option<(&[u8], &[u8])>) -> Result<u64> {
@@ -1039,9 +1463,56 @@ impl store::KvDb for RocksDb {
             .map_err(|e| QuilError::Store(e.to_string()))?;
         Ok(files
             .iter()
-            .filter(|file| range.is_none_or(|(start, end)| file_overlaps(file, start, end)))
+            .filter(|file| range.is_none_or(|(start, end)| file_within(&self.db, file, start, end)))
             .map(|file| file.size as u64)
             .sum())
+    }
+
+    /// The chunks' column family's blob files, where the store keeps the
+    /// chunks apart; else the default family's, as one without blob files
+    /// has none.
+    fn blob_file_bytes(&self) -> Result<Option<store::BlobFileBytes>> {
+        if chunk_family(&self.db).is_none() {
+            return Ok(self.file_bytes()?.live_blob_files());
+        }
+        let bytes = self
+            .db
+            .family_file_bytes(quil_forest::REPLICA_CHUNKS_FAMILY)
+            .ok_or_else(|| {
+                QuilError::Store("the chunks' blob file bytes could not be read".into())
+            })?;
+        Ok(bytes.live_blob_files())
+    }
+
+    fn store_file_bytes(&self) -> Result<u64> {
+        Ok(self.file_bytes()?.total())
+    }
+
+    /// The compaction runs with the blob garbage collection age cutoff of
+    /// the family holding the blob files (the chunks', where the store
+    /// keeps them apart) at 1.0, every blob file then counting as old, and
+    /// then restores [`BLOB_GC_AGE_CUTOFF`]; automatic compactions
+    /// meanwhile collect as it does. A failed restore is the error, naming
+    /// the option: it stays at 1.0 until the store reopens, every automatic
+    /// compaction collecting all the blob files it reads.
+    fn compact_collecting_blobs(&self, start: &[u8], end: &[u8]) -> Result<bool> {
+        let cutoff = |cutoff: &str| {
+            let option = [("blob_garbage_collection_age_cutoff", cutoff)];
+            match chunk_family(&self.db) {
+                Some(family) => self.db.set_options_cf(family, &option),
+                None => self.db.set_options(&option),
+            }
+        };
+        cutoff("1.0").map_err(|e| QuilError::Store(e.to_string()))?;
+        let compacted = self.compact_reclaiming(start, end, 0);
+        cutoff(&BLOB_GC_AGE_CUTOFF.to_string()).map_err(|e| {
+            QuilError::Store(format!(
+                "restoring blob_garbage_collection_age_cutoff to {BLOB_GC_AGE_CUTOFF} failed: \
+                 it stays 1.0 until the node restarts, so every compaction rewrites all the \
+                 blob files it reads: {e}"
+            ))
+        })?;
+        compacted
     }
 
     fn compact_reclaiming(&self, start: &[u8], end: &[u8], min_file_bytes: u64) -> Result<bool> {
@@ -1051,12 +1522,20 @@ impl store::KvDb for RocksDb {
         let mut options = rocksdb::CompactOptions::default();
         options.set_exclusive_manual_compaction(false);
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
-        self.db.compact_range_opt(Some(start), Some(end), &options);
+        self.compact_parts(start, end, &options);
         Ok(true)
     }
 
     fn compact_all(&self) -> Result<()> {
         self.db.compact_range::<&[u8], &[u8]>(None, None);
+        if let Some(family) = chunk_family(&self.db) {
+            self.db.compact_range_cf_opt::<&[u8], &[u8]>(
+                family,
+                None,
+                None,
+                &rocksdb::CompactOptions::default(),
+            );
+        }
         Ok(())
     }
 
@@ -1072,7 +1551,7 @@ impl store::KvDb for RocksDb {
 
     fn delete_range(&self, start: &[u8], end: &[u8]) -> Result<()> {
         let mut batch = rocksdb::WriteBatch::default();
-        batch.delete_range(start, end);
+        batch_delete_range(&self.db, &mut batch, start, end);
         self.db
             .write(batch)
             .map_err(|e| QuilError::Store(e.to_string()))
@@ -1117,17 +1596,18 @@ impl RocksTransaction {
 
 impl store::Transaction for RocksTransaction {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.db
-            .get(key)
-            .map_err(|e| QuilError::Store(e.to_string()))
+        get_from(&self.db, key)
     }
 
     fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
         match &mut *self.batch.lock().unwrap() {
-            TransactionBatch::General(batch) => batch.put(key, value),
-            TransactionBatch::Disjoint(batch) => batch
-                .put(key, value)
-                .map_err(|e| QuilError::Store(e.to_string()))?,
+            TransactionBatch::General(batch) => batch_put(&self.db, batch, key, value),
+            TransactionBatch::Disjoint(batch) => {
+                refuse_chunk_key(&self.db, key)?;
+                batch
+                    .put(key, value)
+                    .map_err(|e| QuilError::Store(e.to_string()))?
+            }
         }
         Ok(())
     }
@@ -1144,10 +1624,13 @@ impl store::Transaction for RocksTransaction {
 
     fn delete(&self, key: &[u8]) -> Result<()> {
         match &mut *self.batch.lock().unwrap() {
-            TransactionBatch::General(batch) => batch.delete(key),
-            TransactionBatch::Disjoint(batch) => batch
-                .delete(key)
-                .map_err(|e| QuilError::Store(e.to_string()))?,
+            TransactionBatch::General(batch) => batch_delete(&self.db, batch, key),
+            TransactionBatch::Disjoint(batch) => {
+                refuse_chunk_key(&self.db, key)?;
+                batch
+                    .delete(key)
+                    .map_err(|e| QuilError::Store(e.to_string()))?
+            }
         }
         Ok(())
     }
@@ -1162,7 +1645,7 @@ impl store::Transaction for RocksTransaction {
 
     fn delete_range(&self, lower: &[u8], upper: &[u8]) -> Result<()> {
         match &mut *self.batch.lock().unwrap() {
-            TransactionBatch::General(batch) => batch.delete_range(lower, upper),
+            TransactionBatch::General(batch) => batch_delete_range(&self.db, batch, lower, upper),
             TransactionBatch::Disjoint(batch) => batch
                 .delete_range(lower, upper)
                 .map_err(|e| QuilError::Store(e.to_string()))?,
@@ -1205,19 +1688,27 @@ impl RocksIterator {
             return;
         }
         self.loaded = true;
-        let mut read_opts = rocksdb::ReadOptions::default();
-        read_opts.set_iterate_lower_bound(self.lower.clone());
-        read_opts.set_iterate_upper_bound(self.upper.clone());
+        for (family, lower, upper) in parts(&self.db, &self.lower, &self.upper) {
+            let mut read_opts = rocksdb::ReadOptions::default();
+            read_opts.set_iterate_lower_bound(lower.to_vec());
+            read_opts.set_iterate_upper_bound(upper.to_vec());
 
-        let iter = self
-            .db
-            .iterator_opt(rocksdb::IteratorMode::Start, read_opts);
-        for item in iter {
-            match item {
-                Ok((k, v)) => {
-                    self.entries.push((k.to_vec(), v.to_vec()));
+            let iter = match family {
+                Some(family) => {
+                    self.db
+                        .iterator_cf_opt(family, rocksdb::IteratorMode::Start, read_opts)
                 }
-                Err(_) => break,
+                None => self
+                    .db
+                    .iterator_opt(rocksdb::IteratorMode::Start, read_opts),
+            };
+            for item in iter {
+                match item {
+                    Ok((k, v)) => {
+                        self.entries.push((k.to_vec(), v.to_vec()));
+                    }
+                    Err(_) => return,
+                }
             }
         }
     }
