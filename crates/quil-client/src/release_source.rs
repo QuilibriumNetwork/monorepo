@@ -451,6 +451,19 @@ mod tests {
 
     /// Serve `files` over plain HTTP on loopback; returns the base URL.
     async fn serve(files: HashMap<String, Vec<u8>>) -> String {
+        serve_failing(files, Vec::new()).await
+    }
+
+    /// [`serve`], answering each of `failing` with HTTP 500.
+    async fn serve_failing(files: HashMap<String, Vec<u8>>, failing: Vec<String>) -> String {
+        serve_answering(files, failing.into_iter().map(|f| (f, 500)).collect()).await
+    }
+
+    /// [`serve`], answering each file of `answers` with its HTTP status.
+    async fn serve_answering(
+        files: HashMap<String, Vec<u8>>,
+        answers: Vec<(String, u16)>,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -460,6 +473,7 @@ mod tests {
                     return;
                 };
                 let files = files.clone();
+                let answers = answers.clone();
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let mut buf = [0u8; 1024];
@@ -471,10 +485,14 @@ mod tests {
                     }
                     let line = String::from_utf8_lossy(&req);
                     let path = line.split_whitespace().nth(1).unwrap_or("/");
-                    let (status, body) = match files.get(path.trim_start_matches('/')) {
-                        Some(body) => ("200 OK", body.clone()),
-                        None => ("404 Not Found", Vec::new()),
+                    let file = path.trim_start_matches('/');
+                    let answer = answers.iter().find(|(f, _)| f == file).map(|(_, s)| *s);
+                    let (status, body) = match (answer, files.get(file)) {
+                        (Some(code), _) => (code, Vec::new()),
+                        (None, Some(body)) => (200, body.clone()),
+                        (None, None) => (404, Vec::new()),
                     };
+                    let status = reqwest::StatusCode::from_u16(status).unwrap();
                     let head = format!(
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -1082,5 +1100,465 @@ mod tests {
             }
         }
         assert_eq!(load_stored_at(&path, &root_only).unwrap(), Some(source));
+    }
+
+    /// Download release 2.1.0.25 from a loopback source at `url` trusting
+    /// `keys` and `quorum` into the empty directory `<tmp>/parent/out`;
+    /// returns the result, the tmp dir and `parent`, canonical.
+    async fn download(
+        url: String,
+        keys: &[String],
+        quorum: usize,
+    ) -> (
+        Result<release::Downloaded, release::DownloadError>,
+        tempfile::TempDir,
+        PathBuf,
+    ) {
+        download_of(url, keys, quorum, Some("2.1.0.25")).await
+    }
+
+    /// [`download`] of `version`, else of the source's latest.
+    async fn download_of(
+        url: String,
+        keys: &[String],
+        quorum: usize,
+        version: Option<&str>,
+    ) -> (
+        Result<release::Downloaded, release::DownloadError>,
+        tempfile::TempDir,
+        PathBuf,
+    ) {
+        let source = loopback_source(url, keys, quorum);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent = std::fs::canonicalize(tmp.path()).unwrap().join("parent");
+        std::fs::create_dir_all(parent.join("out")).unwrap();
+        let result = release::download_verified(
+            &source,
+            system::RELEASE_TYPE_NODE,
+            version,
+            &parent.join("out"),
+        )
+        .await;
+        (result, tmp, parent)
+    }
+
+    /// The names in `dir`, sorted; a listing that fails panics with the
+    /// calling test's `tag`.
+    fn names(dir: &Path, tag: &str) -> Vec<String> {
+        fn fail(tag: &str, dir: &Path, e: impl std::fmt::Display) -> ! {
+            panic!("{tag}: {}: {e}", dir.display())
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| fail(tag, dir, e))
+            .map(|e| {
+                let name = e.unwrap_or_else(|e| fail(tag, dir, e)).file_name();
+                name.into_string()
+                    .unwrap_or_else(|n| fail(tag, dir, n.to_string_lossy()))
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The failure of a download that must fail, with its exit status.
+    fn failure(
+        result: Result<release::Downloaded, release::DownloadError>,
+        tag: &str,
+    ) -> (release::DownloadFailure, i32, String) {
+        match result {
+            Ok(d) => panic!("{tag}: downloaded {}", d.line()),
+            Err(e) => (e.failure, e.failure.exit_code(), e.to_string()),
+        }
+    }
+
+    /// Signed by one of the two signers a quorum of two needs, the other
+    /// signature not served (404): a quorum not met yet, exit 75, which a
+    /// retry may clear once the other signer signs; nothing reaches the
+    /// directory.
+    #[tokio::test]
+    async fn a_download_below_the_quorum_exits_75_and_writes_nothing() {
+        let (signer, keys) = signers(&[7, 8]);
+        let served = served(None, &[(1, &signer[0])]);
+        let (result, _tmp, parent) = download(serve(served.files).await, &keys, 2).await;
+        let (failure, code, err) = failure(result, "below_quorum_downloaded");
+        println!("REACH download below-quorum {code}: {err}");
+        assert_eq!(
+            (failure, code),
+            (release::DownloadFailure::Temporary, 75),
+            "below_quorum_not_temporary: {err}"
+        );
+        assert!(
+            err.contains("quorum not met (1/2)"),
+            "below_quorum_not_temporary: {err}"
+        );
+        assert!(
+            names(&parent.join("out"), "below_quorum_written").is_empty(),
+            "below_quorum_written: {:?}",
+            names(&parent.join("out"), "below_quorum_written")
+        );
+    }
+
+    /// A binary that does not match its signed digest: refused, exit 1,
+    /// nothing written.
+    #[tokio::test]
+    async fn a_download_of_a_tampered_binary_exits_1_and_writes_nothing() {
+        let (signer, keys) = signers(&[7]);
+        let mut served = served(None, &[(1, &signer[0])]);
+        served
+            .files
+            .insert(served.base.clone(), b"node release, altered".to_vec());
+        let (result, _tmp, parent) = download(serve(served.files).await, &keys, 1).await;
+        let (failure, code, err) = failure(result, "tampered_downloaded");
+        println!("REACH download tampered {code}: {err}");
+        assert_eq!(
+            (failure, code),
+            (release::DownloadFailure::Refused, 1),
+            "tampered_not_refused: {err}"
+        );
+        assert!(
+            err.contains("does not match"),
+            "tampered_not_refused: {err}"
+        );
+        assert!(
+            names(&parent.join("out"), "tampered_written").is_empty(),
+            "tampered_written: {:?}",
+            names(&parent.join("out"), "tampered_written")
+        );
+    }
+
+    /// No server at the source: a network failure, exit 75, which a retry
+    /// may clear; nothing written.
+    #[tokio::test]
+    async fn a_download_from_an_unreachable_source_exits_75() {
+        let (_, keys) = signers(&[7]);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let (result, _tmp, parent) = download(url, &keys, 1).await;
+        let (failure, code, err) = failure(result, "unreachable_downloaded");
+        println!("REACH download unreachable {code}: {err}");
+        assert_eq!(
+            (failure, code),
+            (release::DownloadFailure::Temporary, 75),
+            "unreachable_not_temporary: {err}"
+        );
+        assert!(
+            names(&parent.join("out"), "unreachable_written").is_empty(),
+            "unreachable_written"
+        );
+    }
+
+    /// A signature file the source fails to serve (HTTP 500) leaves the
+    /// quorum short: exit 75, its error naming the file it lacks.
+    #[tokio::test]
+    async fn a_download_short_of_an_unserved_signature_exits_75_naming_it() {
+        let (signer, keys) = signers(&[7, 8]);
+        let served = served(None, &[(1, &signer[0]), (2, &signer[1])]);
+        let unserved = format!("{}.dgst.sig.2", served.base);
+        let url = serve_failing(served.files, vec![unserved.clone()]).await;
+        let (result, _tmp, parent) = download(url, &keys, 2).await;
+        let (failure, code, err) = failure(result, "unserved_downloaded");
+        println!("REACH download unserved-signature {code}: {err}");
+        assert_eq!(
+            (failure, code),
+            (release::DownloadFailure::Temporary, 75),
+            "unserved_not_temporary: {err}"
+        );
+        assert!(
+            err.contains(&format!("{unserved}: HTTP 500")),
+            "unserved_not_named: {err}"
+        );
+        assert!(
+            names(&parent.join("out"), "unserved_written").is_empty(),
+            "unserved_written"
+        );
+    }
+
+    /// The release list, binary and `.dgst` each fetched by a download,
+    /// the list only for the latest version.
+    fn fetched_files(served: &Served) -> [(String, Option<&'static str>); 3] {
+        [
+            ("release".to_string(), None),
+            (served.base.clone(), Some("2.1.0.25")),
+            (format!("{}.dgst", served.base), Some("2.1.0.25")),
+        ]
+    }
+
+    /// The release list, binary or `.dgst` not found (HTTP 404), as while
+    /// a release is being published: exit 75, which a retry may clear
+    /// once the file appears, the status named; nothing written.
+    #[tokio::test]
+    async fn a_download_of_a_release_not_published_yet_exits_75_and_writes_nothing() {
+        let (signer, keys) = signers(&[7]);
+        let served = served(None, &[(1, &signer[0])]);
+        for (file, version) in fetched_files(&served) {
+            let mut files = served.files.clone();
+            assert!(files.remove(&file).is_some(), "{file} not served");
+            let (result, _tmp, parent) = download_of(serve(files).await, &keys, 1, version).await;
+            let (failure, code, err) = failure(result, "unpublished_downloaded");
+            println!("REACH download unpublished {file} {code}: {err}");
+            assert_eq!(
+                (failure, code),
+                (release::DownloadFailure::Temporary, 75),
+                "unpublished_not_temporary {file}: {err}"
+            );
+            assert!(
+                err.contains(&format!("/{file}: HTTP 404 Not Found")),
+                "unpublished_not_named {file}: {err}"
+            );
+            assert!(
+                names(&parent.join("out"), "unpublished_written").is_empty(),
+                "unpublished_written {file}"
+            );
+        }
+    }
+
+    /// The release list, binary or `.dgst` answered with a client error
+    /// other than 404 (400, 401, 403, 410): the source refuses the
+    /// request, and a retry asks it again, so exit 3, the status named,
+    /// never 75; nothing written.
+    #[tokio::test]
+    async fn a_download_refused_by_its_source_exits_3_and_writes_nothing() {
+        let (signer, keys) = signers(&[7]);
+        let served = served(None, &[(1, &signer[0])]);
+        for (file, version) in fetched_files(&served) {
+            for status in [400, 401, 403, 410] {
+                let answers = vec![(file.clone(), status)];
+                let url = serve_answering(served.files.clone(), answers).await;
+                let (result, _tmp, parent) = download_of(url, &keys, 1, version).await;
+                let (failure, code, err) = failure(result, "client_error_downloaded");
+                println!("REACH download client-error {file} {status} {code}: {err}");
+                assert_eq!(
+                    (failure, code),
+                    (release::DownloadFailure::Failed, 3),
+                    "client_error_not_persistent {file} {status}: {err}"
+                );
+                assert!(
+                    err.contains(&format!("/{file}: HTTP {status} ")),
+                    "client_error_not_named {file} {status}: {err}"
+                );
+                assert!(
+                    names(&parent.join("out"), "client_error_written").is_empty(),
+                    "client_error_written {file} {status}"
+                );
+            }
+        }
+    }
+
+    /// A signature that does not verify, also while another signature
+    /// file is unserved, or a quorum short under a label naming another
+    /// file: refused, exit 1, since no signature file can clear it;
+    /// nothing written.
+    #[tokio::test]
+    async fn a_download_refused_by_a_signature_or_its_label_exits_1_and_writes_nothing() {
+        let (signer, keys) = signers(&[7, 8, 9]);
+        // Signatory 2's file, signed by signatory 3's key.
+        let forged = || served(None, &[(1, &signer[0]), (2, &signer[2]), (3, &signer[2])]);
+        let relabelled = served(Some("node-2.1.0.24-linux-amd64"), &[(1, &signer[0])]);
+        let unserved = vec![format!("{}.dgst.sig.3", relabelled.base)];
+        let invalid = "Failed signature check for signatory #2";
+        let other = "signed for another file";
+        // Each case's tag names it in a failure.
+        let cases = [
+            ("forged_not_1", forged(), vec![], invalid),
+            ("unserved_forged_not_1", forged(), unserved, invalid),
+            ("relabelled_not_1", relabelled, vec![], other),
+        ];
+        for (case, served, failing, text) in cases {
+            let url = serve_failing(served.files, failing).await;
+            let (result, _tmp, parent) = download(url, &keys, 2).await;
+            let (failure, code, err) = failure(result, "refused_downloaded");
+            println!("REACH download refused {case} {code}: {err}");
+            assert_eq!(
+                (failure, code),
+                (release::DownloadFailure::Refused, 1),
+                "{case}: {err}"
+            );
+            assert!(err.contains(text), "{case}: {err}");
+            assert!(
+                names(&parent.join("out"), "refused_written").is_empty(),
+                "refused_written {case}"
+            );
+        }
+    }
+
+    /// A download its directory cannot take (a directory holds the name
+    /// of its first file): exit 3, an error a retry cannot clear, with no
+    /// root hint, since a download needs no root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_cannot_write_exits_3_without_a_root_hint() {
+        let (signer, keys) = signers(&[7]);
+        let served = served(None, &[(1, &signer[0])]);
+        let blocked = format!("{}.dgst.sig.1", served.base);
+        let source = loopback_source(serve(served.files).await, &keys, 1);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let out = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(out.join(&blocked)).unwrap();
+        let result =
+            release::download_verified(&source, system::RELEASE_TYPE_NODE, Some("2.1.0.25"), &out)
+                .await;
+        let (failure, code, err) = failure(result, "unwritable_downloaded");
+        println!("REACH download unwritable {code}: {err}");
+        assert_eq!(
+            (failure, code),
+            (release::DownloadFailure::Failed, 3),
+            "unwritable_not_3: {err}"
+        );
+        assert!(err.contains(&blocked), "unwritable_not_3: {err}");
+        assert!(!err.contains("root required"), "download_root_hint: {err}");
+    }
+
+    /// An install its tree cannot take (a file holds its release
+    /// directory's name) keeps the hint that the tree needs root.
+    #[tokio::test]
+    async fn an_install_that_cannot_write_names_root() {
+        let (signer, keys) = signers(&[7]);
+        let served = served(None, &[(1, &signer[0])]);
+        let source = loopback_source(serve(served.files).await, &keys, 1);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let stored = ReleaseSource::custom("https://releases.example.org", &keys, None);
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        store_at(&path, Some(stored.unwrap()), &root_only, &[]).unwrap();
+        std::fs::create_dir_all(root.join("bin/node")).unwrap();
+        std::fs::write(root.join("bin/node/2.1.0.25"), b"").unwrap();
+        let result = release::download_and_install_in(
+            &source,
+            &root.join("bin"),
+            system::RELEASE_TYPE_NODE,
+            "2.1.0.25",
+            &root.join("quilibrium-node"),
+            false,
+            &root_only,
+        )
+        .await;
+        let err = match result {
+            Ok(installed) => panic!("unwritable_installed: {}", installed.path.display()),
+            Err(e) => format!("{e:#}"),
+        };
+        println!("REACH download install-unwritable: {err}");
+        assert!(err.contains("2.1.0.25"), "unwritable_installed: {err}");
+        assert!(
+            err.ends_with("(root required)"),
+            "install_root_hint_missing: {err}"
+        );
+    }
+
+    /// A verified download prints `VERIFIED <path> <sha256>`: the
+    /// binary's absolute path without symlinks or `..`, and the SHA-256
+    /// of the bytes at that path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_prints_its_binarys_absolute_path_and_sha256() {
+        use sha2::{Digest, Sha256};
+        let (signer, keys) = signers(&[7]);
+        let served = served(None, &[(1, &signer[0])]);
+        let base = served.base.clone();
+        let source = loopback_source(serve(served.files).await, &keys, 1);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("out")).unwrap();
+        std::os::unix::fs::symlink(root.join("out"), root.join("via")).unwrap();
+        let named = root.join("via").join("..").join("via");
+        let downloaded =
+            release::download_verified(&source, system::RELEASE_TYPE_NODE, None, &named)
+                .await
+                .unwrap_or_else(|e| panic!("line_not_downloaded: {e}"));
+        let line = downloaded.line();
+        println!("REACH download line {line}");
+        let bin = root.join("out").join(&base);
+        let bytes = std::fs::read(&bin)
+            .unwrap_or_else(|e| panic!("line_wrong: {} unreadable: {e}; {line}", bin.display()));
+        let sha256 = hex::encode(Sha256::digest(bytes));
+        assert_eq!(
+            line,
+            format!("VERIFIED {} {sha256}", bin.display()),
+            "line_wrong"
+        );
+        let fields: Vec<&str> = line.split(' ').collect();
+        assert_eq!(fields.len(), 3, "line_wrong: {line}");
+        assert!(Path::new(fields[1]).is_absolute(), "line_wrong: {line}");
+        assert_eq!(fields[2].len(), 64, "line_wrong: {line}");
+        assert!(
+            fields[2]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "line_wrong: {line}"
+        );
+    }
+
+    /// A verified download writes the binary (0755), its `.dgst` and its
+    /// signature into its directory and nothing beside it: no temporary
+    /// file is left, and the parent holds the directory alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_writes_only_into_its_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (signer, keys) = signers(&[7]);
+        let served = served(None, &[(1, &signer[0])]);
+        let base = served.base.clone();
+        let (result, _tmp, parent) = download(serve(served.files).await, &keys, 1).await;
+        let downloaded = result.unwrap_or_else(|e| panic!("outside_not_downloaded: {e}"));
+        println!("REACH download outside {}", downloaded.line());
+        let out = parent.join("out");
+        assert_eq!(downloaded.path, out.join(&base), "outside_written");
+        assert_eq!(
+            names(&parent, "outside_written"),
+            ["out"],
+            "outside_written"
+        );
+        assert_eq!(
+            names(&out, "outside_written"),
+            [
+                base.clone(),
+                format!("{base}.dgst"),
+                format!("{base}.dgst.sig.1")
+            ],
+            "outside_written"
+        );
+        let mode = std::fs::metadata(out.join(&base))
+            .unwrap_or_else(|e| panic!("outside_written: {e}"))
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "outside_written: mode {mode:o}");
+        let bytes =
+            std::fs::read(out.join(&base)).unwrap_or_else(|e| panic!("outside_written: {e}"));
+        assert_eq!(bytes, b"node release", "outside_written");
+    }
+
+    /// An invalid version or a directory that is not one: usage, exit 2,
+    /// before any fetch.
+    #[tokio::test]
+    async fn a_download_naming_an_invalid_version_or_directory_exits_2() {
+        let (_, keys) = signers(&[7]);
+        // No server: a fetch would fail as a network error, exit 75.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = loopback_source(format!("http://{}", closed.local_addr().unwrap()), &keys, 1);
+        drop(closed);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let spaced = tmp.path().join("a dir");
+        std::fs::create_dir(&spaced).unwrap();
+        let cases = [
+            ("../x", tmp.path().to_path_buf()),
+            ("2.1.0.25", tmp.path().join("absent")),
+            ("2.1.0.25", file),
+            ("2.1.0.25", spaced),
+        ];
+        for (version, out) in cases {
+            let result =
+                release::download_verified(&source, system::RELEASE_TYPE_NODE, Some(version), &out)
+                    .await;
+            let (failure, code, err) = failure(result, "usage_downloaded");
+            println!("REACH download usage {code}: {err}");
+            assert_eq!(
+                (failure, code),
+                (release::DownloadFailure::Usage, 2),
+                "usage_not_2 {version} {}: {err}",
+                out.display()
+            );
+        }
     }
 }

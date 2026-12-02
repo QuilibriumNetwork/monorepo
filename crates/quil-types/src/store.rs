@@ -86,6 +86,17 @@ pub struct DiskSpace {
     pub free_bytes: u64,
 }
 
+/// What a database's live blob files take: the large values it keeps
+/// beside its table files rather than in them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlobFileBytes {
+    /// Bytes of the live blob files.
+    pub live: u64,
+    /// Of those, the bytes of values no table file reads any more: what
+    /// blob garbage collection frees, or deleting a file wholly garbage.
+    pub garbage: u64,
+}
+
 /// Low-level key-value database interface (Pebble in Go, RocksDB in Rust).
 pub trait KvDb: Send + Sync {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
@@ -178,6 +189,14 @@ pub trait KvDb: Send + Sync {
         let _ = (start, end, min_file_bytes);
         Ok(true)
     }
+    /// [`Self::compact_reclaiming`] of `[start, end)` that also moves the
+    /// live values its keys read out of every blob file, not only the
+    /// oldest: a blob file only those keys read then holds nothing live
+    /// and is deleted, its garbage with it. It writes every such value
+    /// again. Where the store keeps no blob files it is that compaction.
+    fn compact_collecting_blobs(&self, start: &[u8], end: &[u8]) -> Result<bool> {
+        self.compact_reclaiming(start, end, 0)
+    }
     /// Bytes of the store's live table files: all of them, or with `range`
     /// `[start, end)` those whose keys overlap it (an upper bound on what the
     /// range takes: a file there may also hold keys beside it). `0` where
@@ -185,6 +204,16 @@ pub trait KvDb: Send + Sync {
     fn live_file_bytes(&self, range: Option<(&[u8], &[u8])>) -> Result<u64> {
         let _ = range;
         Ok(0)
+    }
+    /// Bytes of all the store's files, its table files' and its blob
+    /// files': what it takes on disk. `0` where it keeps no files.
+    fn store_file_bytes(&self) -> Result<u64> {
+        self.live_file_bytes(None)
+    }
+    /// What the store's live blob files take, or `None` where it keeps
+    /// none: its values then all lie in its table files.
+    fn blob_file_bytes(&self) -> Result<Option<BlobFileBytes>> {
+        Ok(None)
     }
     fn compact_all(&self) -> Result<()>;
     /// Write the store's write-ahead log to disk and wait until it is

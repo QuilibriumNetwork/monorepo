@@ -722,13 +722,13 @@ pub fn store_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The bytes of the SST files of this process's open registered stores,
-/// as each store's RocksDB counts them: no directory walk. `None` without
-/// an open store whose count could be read.
+/// The bytes of the files of this process's open registered stores, table
+/// and blob files, as each store's RocksDB counts them: no directory walk.
+/// `None` without an open store whose count could be read.
 pub fn stores_file_bytes() -> Option<u64> {
     open_databases()
         .into_iter()
-        .filter_map(|(_, database)| database.upgrade()?.sst_bytes())
+        .filter_map(|(_, database)| Some(database.upgrade()?.file_bytes()?.total()))
         .reduce(u64::saturating_add)
 }
 
@@ -1700,6 +1700,40 @@ mod tests {
             stores_file_bytes(),
             Some(sst(&first)),
             "a closed store is not counted"
+        );
+    }
+
+    /// The stores' size counts their blob files: a worker's store keeps
+    /// its replica chunks there, nearly all it takes, and the diagnostics'
+    /// stores figure counting table files alone left them out.
+    #[test]
+    fn the_stores_size_counts_their_blob_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.set_enable_blob_files(true);
+        opts.set_min_blob_size(16 << 10);
+        let db = CoordinatedDb::new(rocksdb::DB::open(&opts, dir.path()).unwrap());
+        db.register_store(StoreRole::Worker(7_033));
+        let value = 1u64 << 20;
+        for key in 0..4u8 {
+            db.put([key], vec![key; value as usize]).unwrap();
+        }
+        db.flush().unwrap();
+        let property = |name: &str| db.property_int_value(name).unwrap().unwrap();
+        let (tables, blobs) = (
+            property("rocksdb.total-sst-files-size"),
+            property("rocksdb.total-blob-file-size"),
+        );
+        eprintln!("REACH stores tables={tables} blobs={blobs}");
+        assert!(
+            blobs >= 4 * value && tables < value,
+            "the control: {blobs} bytes of blob files, {tables} of table files"
+        );
+        assert_eq!(
+            stores_file_bytes(),
+            Some(tables + blobs),
+            "BLOBS-UNCOUNTED: the stores' size left out their {blobs} bytes of blob files"
         );
     }
 

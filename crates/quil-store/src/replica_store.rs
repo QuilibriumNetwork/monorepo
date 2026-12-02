@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use quil_crypto::storage_proof::{MerkleCap, NODE_BYTES};
 use quil_types::error::{QuilError, Result};
-use quil_types::store::{DiskSpace, KvDb};
+use quil_types::store::{BlobFileBytes, DiskSpace, KvDb};
 
 use crate::encoding::STORAGE_REPLICA;
 
@@ -62,6 +62,13 @@ const HASH_LEAF: u8 = 0x05;
 const HASH_NODES: u8 = 0x06;
 /// Optional snapshot-data cap for sparse seal preparation.
 const DATA_CAP: u8 = 0x07;
+/// The keys of the replica chunks ([`HASH_NODES`]), `[start, end)`: a
+/// worker's store keeps them in a column family of their own
+/// ([`crate::rocksdb_store`]).
+pub(crate) const CHUNK_KEYS: (&[u8], &[u8]) = (
+    &[STORAGE_REPLICA, META, HASH_NODES],
+    &[STORAGE_REPLICA, META, HASH_NODES + 1],
+);
 /// Latest immutable snapshot fingerprint and its epoch, by logical leaf.
 const SNAPSHOT_REUSE: u8 = 0x08;
 /// What a member's snapshot encoded a hash-proof epoch's leaf from, by leaf
@@ -141,7 +148,7 @@ const EVICTED_LOW_DISK_SHARE: u64 = 16;
 /// the range deletions lookups there step over.
 const EVICTED_COMPACTION_EPOCHS: u64 = 8;
 /// Bytes of a whole chunk of nodes.
-const CHUNK_BYTES: u64 = CHUNK_NODES * NODE_BYTES as u64;
+pub(crate) const CHUNK_BYTES: u64 = CHUNK_NODES * NODE_BYTES as u64;
 /// What the cached leaf records ([`ReplicaStore::get_hash_leaf`]) may hold:
 /// a 1 GiB replica's cap is about 2 MiB.
 const LEAF_CACHE_BYTES: usize = 128 << 20;
@@ -478,14 +485,77 @@ fn reclaim(db: &Arc<dyn KvDb>, lo: &[u8], hi: &[u8], what: &'static str) {
 /// store's replicas.
 static RECLAIMING: Mutex<()> = Mutex::new(());
 
+/// What compacting an eviction's range can free ([`evicted_compaction`]):
+/// one measure, by where it lies, less what the store's last compaction
+/// left ([`LastCompaction`]). An old store's chunks lie in both kinds of
+/// file until a compaction moves them into blob files; there each part
+/// counts the kept chunks against itself, so both read low.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Reclaimable {
+    /// Bytes of the range's table files past the chunks it keeps.
+    tables: u64,
+    /// Bytes of the blob files no live chunk takes and no compaction has
+    /// counted as garbage: dead chunks whose keys a compaction drops,
+    /// deleting the blob files holding nothing else and counting the rest
+    /// as garbage.
+    blob_dead: u64,
+    /// Bytes of blob garbage: dead values in blob files still holding live
+    /// ones, which only blob garbage collection frees.
+    blob_garbage: u64,
+}
+
+impl Reclaimable {
+    /// For a range of `range` bytes in table files whose chunks live leaves
+    /// read take `kept`, `above` the live chunks past it, a store keeping
+    /// `blobs`, after `last`.
+    fn new(
+        range: u64,
+        kept: u64,
+        above: u64,
+        blobs: Option<BlobFileBytes>,
+        last: Option<LastCompaction>,
+    ) -> Self {
+        let tables = range
+            .saturating_sub(kept)
+            .saturating_sub(last.map_or(0, |last| last.residual));
+        let (blob_dead, blob_garbage) = blobs.map_or((0, 0), |blobs| {
+            let dead = blobs
+                .live
+                .saturating_sub(blobs.garbage)
+                .saturating_sub(kept.saturating_add(above))
+                .saturating_sub(last.map_or(0, |last| last.blob_residual));
+            let garbage = blobs
+                .garbage
+                .saturating_sub(last.map_or(0, |last| last.blob_garbage_residual));
+            (dead, garbage)
+        });
+        Self {
+            tables,
+            blob_dead,
+            blob_garbage,
+        }
+    }
+
+    /// All of it: what compacting the range frees once blob garbage
+    /// collection has rewritten the live chunks its keys read.
+    fn total(self) -> u64 {
+        self.by_keys().saturating_add(self.blob_garbage)
+    }
+
+    /// What a compaction of the range's keys alone frees, or counts as
+    /// blob garbage.
+    fn by_keys(self) -> u64 {
+        self.tables.saturating_add(self.blob_dead)
+    }
+}
+
 /// Whether an eviction compacts its range now ([`compact_evicted`]).
 #[derive(Debug, PartialEq, Eq)]
 struct EvictedCompaction {
     /// Why it compacts, or `None` to leave the range as it is.
     reason: Option<&'static str>,
-    /// Bytes the range holds past the chunks it keeps and the last
-    /// compaction's residual: what a compaction would free, at most.
-    garbage: u64,
+    /// What a compaction would free, at most.
+    reclaimable: Reclaimable,
     /// The fewest such bytes it compacts for.
     compact_at: u64,
     /// The epoch below which it compacts whatever it can free.
@@ -498,50 +568,64 @@ struct EvictedCompaction {
     compact_below: Option<u64>,
     /// The fewest bytes it can free it compacts for below `compact_below`.
     low_disk_at: u64,
+    /// In a store keeping blob files, for a compaction run for space (the
+    /// garbage share, low disk): the bytes still reclaimable once the
+    /// keys are compacted at or past which it collects the blob files too
+    /// ([`KvDb::compact_collecting_blobs`]).
+    collect_at: Option<u64>,
 }
 
 /// [`EvictedCompaction`] for a range of `range` bytes in table files, of
 /// which the chunks live leaves read take `kept`, below `keep_from`, after
-/// `last`, on a filesystem with `space`. It compacts once the bytes it can
-/// free reach 1/[`EVICTED_GARBAGE_SHARE`] of `kept`, 1/[`EVICTED_LOW_DISK_SHARE`]
-/// while free space is below [`compact_below_free`], or
-/// [`EVICTED_COMPACTION_EPOCHS`] epochs after `last` (after this eviction,
-/// without one): space comes back within that many epochs, sooner as dead
-/// chunks pile up, and sooner still once labels can no longer make room.
+/// `last`, on a filesystem with `space`, with `above` the bytes of the
+/// chunks from `keep_from` on and `blobs` the store's blob files, if it
+/// keeps any. One measure ([`Reclaimable`]) feeds every rule. It compacts
+/// once the bytes it can free reach 1/[`EVICTED_GARBAGE_SHARE`] of `kept`;
+/// 1/[`EVICTED_LOW_DISK_SHARE`] while free space is below
+/// [`compact_below_free`]; or [`EVICTED_COMPACTION_EPOCHS`] epochs after
+/// `last` (after this eviction, without one): space comes back within that
+/// many epochs, sooner as dead chunks pile up, and sooner still once labels
+/// can no longer make room.
+/// For the first two it collects the blob files if what is left after the
+/// keys still reaches the share: blob garbage collection otherwise rewrites
+/// only the oldest quarter of them ([`crate::rocksdb_store`]), so the dead
+/// chunks of the others took space without bound, and the space a
+/// compaction kept was the kept chunks' and a quarter, plus one epoch's.
 fn evicted_compaction(
     range: u64,
     kept: u64,
     last: Option<LastCompaction>,
     keep_from: u64,
     space: Option<DiskSpace>,
+    above: u64,
+    blobs: Option<BlobFileBytes>,
 ) -> EvictedCompaction {
     let since = last.map_or(keep_from, |last| last.below);
-    let garbage = range
-        .saturating_sub(kept)
-        .saturating_sub(last.map_or(0, |last| last.residual));
+    let reclaimable = Reclaimable::new(range, kept, above, blobs, last);
     let compact_at = (kept / EVICTED_GARBAGE_SHARE).max(1);
     let by_epoch = since.saturating_add(EVICTED_COMPACTION_EPOCHS);
     let compact_below = space.map(|space| compact_below_free(space.total_bytes));
     let free = space.map(|space| space.free_bytes);
     let low_disk_at = (kept / EVICTED_LOW_DISK_SHARE).max(1);
-    let reason = if garbage >= compact_at {
-        Some("garbage")
-    } else if garbage >= low_disk_at && free.zip(compact_below).is_some_and(|(free, at)| free < at)
-    {
-        Some("low disk")
+    let low_disk = free.zip(compact_below).is_some_and(|(free, at)| free < at);
+    let (reason, collect_at) = if reclaimable.total() >= compact_at {
+        (Some("garbage"), Some(compact_at))
+    } else if low_disk && reclaimable.total() >= low_disk_at {
+        (Some("low disk"), Some(low_disk_at))
     } else if keep_from >= by_epoch {
-        Some("epochs")
+        (Some("epochs"), None)
     } else {
-        None
+        (None, None)
     };
     EvictedCompaction {
         reason,
-        garbage,
+        reclaimable,
         compact_at,
         by_epoch,
         free,
         compact_below,
         low_disk_at,
+        collect_at: collect_at.filter(|_| blobs.is_some()),
     }
 }
 
@@ -591,13 +675,21 @@ fn note_evicted_compaction(db: &Arc<dyn KvDb>, last: LastCompaction) {
 /// Compact the evicted chunks `[lo, hi)` of the replicas below `keep_from`
 /// in `store`, when [`evicted_compaction`] says to, `kept` the bytes of the
 /// chunks there that live leaves read, `above` those of the live chunks
-/// from `keep_from` on; else log why not. It logs its start
+/// from `keep_from` on and `blobs` the store's blob files, all read at the
+/// eviction: chunks of the next epoch written to blob files since then
+/// count as neither dead nor kept. Else it logs why not. It logs its start
 /// and end, and a warning once it runs past
 /// [`EVICTED_COMPACTION_BUDGET`]. The lines give the bytes of the table
 /// files overlapping the range (`range_mb`, about: [`bytes_within`])
-/// and of the whole store (which the next epoch's encoding may be filling
-/// meanwhile): a range still as large after its compaction is held by a
-/// snapshot or iterator older than the eviction.
+/// and of the whole store, its blob files included (which the next
+/// epoch's encoding may be filling meanwhile): a range still as large
+/// after its compaction is held by a snapshot or iterator older than the
+/// eviction. In a store keeping blob files they give what it can free
+/// ([`Reclaimable`]): the dead chunks no compaction has counted yet
+/// (`blob_dead_mb`) and the blob garbage (`blob_garbage_mb`: dead chunks a
+/// compaction found in blob files still holding live ones), and whether
+/// it collected the blob files too (`collected`).
+#[allow(clippy::too_many_arguments)] // each is a measure the eviction took
 fn compact_evicted(
     db: &Arc<dyn KvDb>,
     lo: &[u8],
@@ -605,6 +697,7 @@ fn compact_evicted(
     keep_from: u64,
     kept: u64,
     above: u64,
+    blobs: Result<Option<BlobFileBytes>>,
     store: &str,
 ) {
     let _one = RECLAIMING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -617,6 +710,7 @@ fn compact_evicted(
     };
     // The keys of the range's kind past it: the newest epochs' chunks.
     let end = meta_key(HASH_NODES + 1, 0, &[]);
+    // The range's table file bytes and the store's with its blob files.
     let measure = || -> Result<(u64, u64)> {
         Ok((
             bytes_within(
@@ -625,11 +719,10 @@ fn compact_evicted(
                 db.live_file_bytes(Some((hi, &end)))?,
                 above,
             ),
-            db.live_file_bytes(None)?,
+            db.store_file_bytes()?,
         ))
     };
-    let (in_range, before) = match measure() {
-        Ok((0, _)) => return,
+    let (blobs, (in_range, before)) = match blobs.and_then(|blobs| Ok((blobs, measure()?))) {
         Ok(bytes) => bytes,
         Err(error) => return failed(&error, 0),
     };
@@ -638,8 +731,23 @@ fn compact_evicted(
         .get(&id)
         .filter(|(open, _)| open.strong_count() > 0)
         .map(|&(_, last)| last);
-    let decided = evicted_compaction(in_range, kept, last, keep_from, db.disk_space());
+    let decided = evicted_compaction(
+        in_range,
+        kept,
+        last,
+        keep_from,
+        db.disk_space(),
+        above,
+        blobs,
+    );
+    let reclaimable = decided.reclaimable;
+    if in_range == 0 && reclaimable.total() == 0 {
+        return;
+    }
+    let blob_mb = |blobs: Option<BlobFileBytes>| blobs.map(|blobs| blobs.live >> 20);
+    let garbage_mb = |blobs: Option<BlobFileBytes>| blobs.map(|blobs| blobs.garbage >> 20);
     let mb = |bytes: Option<u64>| bytes.map(|bytes| bytes >> 20);
+    let blob_dead_mb = blobs.map(|_| reclaimable.blob_dead >> 20);
     let Some(reason) = decided.reason else {
         // Free space is named only where the store's filesystem reads.
         let low_disk = if decided.compact_below.is_some() {
@@ -653,6 +761,8 @@ fn compact_evicted(
                 LastCompaction {
                     below: keep_from,
                     residual: 0,
+                    blob_residual: 0,
+                    blob_garbage_residual: 0,
                 },
             );
         }
@@ -661,12 +771,15 @@ fn compact_evicted(
             below_epoch = keep_from,
             range_mb = in_range >> 20,
             kept_mb = kept >> 20,
-            garbage_mb = decided.garbage >> 20,
+            garbage_mb = reclaimable.total() >> 20,
             compact_at_mb = decided.compact_at >> 20,
             compact_by_epoch = decided.by_epoch,
             free_mb = mb(decided.free),
             compact_below_free_mb = mb(decided.compact_below),
             low_disk_at_mb = decided.low_disk_at >> 20,
+            blob_mb = blob_mb(blobs),
+            blob_garbage_mb = garbage_mb(blobs),
+            blob_dead_mb,
             reason = "little to free",
             "evicted storage replicas left uncompacted: a compaction would write their kept \
              chunks again for little space; it runs once garbage_mb reaches compact_at_mb\
@@ -679,14 +792,25 @@ fn compact_evicted(
         below_epoch = keep_from,
         range_mb = in_range >> 20,
         kept_mb = kept >> 20,
-        garbage_mb = decided.garbage >> 20,
+        garbage_mb = reclaimable.total() >> 20,
         store_mb = before >> 20,
+        blob_mb = blob_mb(blobs),
+        blob_garbage_mb = garbage_mb(blobs),
+        blob_dead_mb,
         free_mb = mb(decided.free),
         compact_below_free_mb = mb(decided.compact_below),
         budget_s = EVICTED_COMPACTION_BUDGET.as_secs(),
         reason,
         "compacting evicted storage replicas: their disk space returns when it ends"
     );
+    // The blob files' bytes the live chunks of the eviction leave: of those
+    // read now, at most what it read then.
+    let held = |now: Option<BlobFileBytes>| {
+        now.zip(blobs).map(|(now, then)| BlobFileBytes {
+            live: now.live.min(then.live),
+            garbage: now.garbage.min(then.live),
+        })
+    };
     let started = std::time::Instant::now();
     let (finished, finishing) = std::sync::mpsc::channel::<()>();
     let compacted = std::thread::scope(|scope| {
@@ -709,21 +833,47 @@ fn compact_evicted(
                     );
                 }
             });
-        let compacted = db.compact_reclaiming(lo, hi, 0);
+        let compacted = db.compact_reclaiming(lo, hi, 0).and_then(|_| {
+            // What the keys' compaction left, by the measure that
+            // decided it (the last compaction's residuals out).
+            let left =
+                Reclaimable::new(measure()?.0, kept, above, held(db.blob_file_bytes()?), last);
+            match decided.collect_at {
+                Some(at) if left.total() >= at => db.compact_collecting_blobs(lo, hi),
+                _ => Ok(false),
+            }
+        });
         drop(finished);
         compacted
     });
     let ms = started.elapsed().as_millis() as u64;
-    let (in_range_after, after) = match compacted.and_then(|_| measure()) {
+    let measured = compacted.and_then(|collected| {
+        let (in_range, store) = measure()?;
+        Ok((collected, in_range, store, db.blob_file_bytes()?))
+    });
+    let (collected, in_range_after, after, blobs_after) = match measured {
         Ok(bytes) => bytes,
         Err(error) => return failed(&error, ms),
     };
     let residual = in_range_after.saturating_sub(kept);
+    let blob_residual = held(blobs_after).map_or(0, |held| {
+        held.live
+            .saturating_sub(held.garbage)
+            .saturating_sub(kept.saturating_add(above))
+    });
+    let garbage_after = blobs_after.map_or(0, |blobs| blobs.garbage);
+    let blob_garbage_residual = if collected {
+        garbage_after
+    } else {
+        last.map_or(0, |last| last.blob_garbage_residual.min(garbage_after))
+    };
     note_evicted_compaction(
         db,
         LastCompaction {
             below: keep_from,
             residual,
+            blob_residual,
+            blob_garbage_residual,
         },
     );
     tracing::info!(
@@ -732,8 +882,15 @@ fn compact_evicted(
         range_mb_before = in_range >> 20,
         range_mb_after = in_range_after >> 20,
         residual_mb = residual >> 20,
+        blob_residual_mb = blobs.map(|_| blob_residual >> 20),
+        blob_garbage_residual_mb = blobs.map(|_| blob_garbage_residual >> 20),
         store_mb_before = before >> 20,
         store_mb_after = after >> 20,
+        blob_mb_before = blob_mb(blobs),
+        blob_mb_after = blob_mb(blobs_after),
+        blob_garbage_mb_before = garbage_mb(blobs),
+        blob_garbage_mb_after = garbage_mb(blobs_after),
+        collected,
         ms,
         "compacted evicted storage replicas"
     );
@@ -1082,6 +1239,18 @@ struct LastCompaction {
     /// snapshot held.
     /// Later estimates leave them out.
     residual: u64,
+    /// Bytes the store's blob files held once it compacted past the live
+    /// chunks and the garbage: each record's header and key, values other
+    /// than chunks as large, chunks the next epoch wrote meanwhile. Later
+    /// estimates leave them out.
+    blob_residual: u64,
+    /// Bytes of blob garbage its last collection of the blob files
+    /// ([`KvDb::compact_collecting_blobs`]) left, or less where automatic
+    /// collection freed some since: later estimates leave them out, so
+    /// garbage no collection frees starts no compaction at every eviction.
+    /// A compaction of keys alone keeps it, so garbage those leave counts
+    /// until collected.
+    blob_garbage_residual: u64,
 }
 
 type EvictedCompactions = HashMap<usize, (std::sync::Weak<dyn KvDb>, LastCompaction)>;
@@ -2089,7 +2258,10 @@ impl ReplicaStore {
         }
         delete_gap(&at, &until)?;
         let above = self.own_chunk_bytes(keep_from)?;
-        self.compact_evicted_in_background(keep_from, kept, above, store);
+        // Read with the writes held: what the next epoch writes after
+        // counts as neither dead nor kept.
+        let blobs = self.db.blob_file_bytes();
+        self.compact_evicted_in_background(keep_from, kept, above, blobs, store);
         Ok(())
     }
 
@@ -2146,7 +2318,14 @@ impl ReplicaStore {
     /// leaves are written in changed chunks, and a compaction writes them
     /// all again: so only once there is enough to free
     /// ([`evicted_compaction`]).
-    fn compact_evicted_in_background(&self, keep_from: u64, kept: u64, above: u64, store: &str) {
+    fn compact_evicted_in_background(
+        &self,
+        keep_from: u64,
+        kept: u64,
+        above: u64,
+        blobs: Result<Option<BlobFileBytes>>,
+        store: &str,
+    ) {
         let lo = meta_key(HASH_NODES, 0, &[]);
         let hi = meta_key(HASH_NODES, keep_from, &[]);
         match self
@@ -2168,7 +2347,7 @@ impl ReplicaStore {
             .name("replica-reclaim".into())
             .spawn(move || {
                 let _running = running;
-                compact_evicted(&db, &lo, &hi, keep_from, kept, above, &name);
+                compact_evicted(&db, &lo, &hi, keep_from, kept, above, blobs, &name);
                 // The store may close here: before the thread is counted out.
                 drop(db);
             });
@@ -2782,11 +2961,582 @@ mod tests {
         assert!(s.db.get(&chunk_key(4, b"leaf", 0)).unwrap().is_none());
     }
 
+    /// Random nodes, as a replica's are: `chunks` whole chunks of them,
+    /// each word below the field's modulus.
+    fn random_chunks(chunks: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..chunks * CHUNK_BYTES as usize / 4)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 2).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// The Merkle cap of `nodes`, as a stored replica's.
+    fn cap_of(nodes: &[u8]) -> Vec<u8> {
+        quil_crypto::storage_proof::MerkleTree::from_nodes(nodes)
+            .unwrap()
+            .cap(quil_crypto::storage_proof::CAP_HEIGHT)
+            .to_bytes()
+    }
+
+    /// RocksDB's integer property `name` of `db`, summed over its column
+    /// families.
+    fn property(db: &crate::RocksDb, name: &str) -> u64 {
+        db.inner().family_properties(name).into_iter().sum()
+    }
+
+    /// Bytes of `db`'s live blob files.
+    fn blob_bytes(db: &crate::RocksDb) -> u64 {
+        property(db, "rocksdb.live-blob-file-size")
+    }
+
+    /// Whether the leaf stored at `epoch` reads back as `nodes`.
+    fn reads_back(s: &ReplicaStore, epoch: u64, nodes: &[u8]) -> bool {
+        let Some(leaf) = s.get_hash_leaf(epoch, b"leaf").unwrap() else {
+            return false;
+        };
+        s.read_nodes(epoch, b"leaf", &leaf, 0..leaf.n)
+            .ok()
+            .as_deref()
+            == Some(nodes)
+    }
+
+    /// A worker's store keeps a new replica's chunks in blob files: their
+    /// flush writes them once, and compactions through the levels move only
+    /// their keys. In table files they were written again at each level,
+    /// 64 GB a day on a regular node. The flush counts the blob files it
+    /// wrote, so the node's epoch lines show what its workers wrote.
+    #[test]
+    fn a_worker_store_keeps_new_chunks_in_blob_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = crate::write_stats::StoreClass::Workers.written();
+        let db = Arc::new(
+            crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                .unwrap(),
+        );
+        let s = ReplicaStore::new(db.clone());
+        let nodes = random_chunks(64, 7);
+        let bytes = nodes.len() as u64;
+        put_epoch(&s, &db, 3, &nodes, &cap_of(&nodes));
+        let (blobs, tables) = (blob_bytes(&db), table_bytes(&db));
+        eprintln!("REACH new-chunk blob_bytes={blobs} table_bytes={tables} chunk_bytes={bytes}");
+        assert!(
+            blobs >= bytes && tables < bytes / 16,
+            "CHUNKS-INLINE: {bytes} bytes of chunks flushed, {blobs} in blob files, \
+             {tables} in table files"
+        );
+        let wrote = crate::write_stats::StoreClass::Workers
+            .written()
+            .since(before);
+        assert!(
+            wrote.flush >= blobs,
+            "BLOB-UNCOUNTED: the flush counted {wrote:?} for {blobs} bytes of blob files"
+        );
+        assert!(reads_back(&s, 3, &nodes), "NEW-CHUNK-UNREAD");
+    }
+
+    /// A worker's store keeps its write-ahead log within the memtables of
+    /// one family while it writes chunks, and its default family a record
+    /// now and then: a log file is deleted once every family has flushed
+    /// what it holds, so the default family, seldom flushed, kept them all
+    /// up to RocksDB's limit of four times both families' memtables (2 GiB
+    /// at a node's 64 MiB, 32 MiB here). At memtables of 1 MiB, a budget of
+    /// 4 MiB, the store writes 24 MiB of chunks; the log files are counted
+    /// after each write once its flushes are done.
+    #[test]
+    fn a_worker_store_keeps_its_log_within_one_familys_memtables() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = 1 << 20;
+        let budget = 4 * buffer as u64;
+        let db = crate::RocksDb::open_chunks_apart_with(dir.path(), buffer).unwrap();
+        let nodes = random_chunks(1, 5);
+        let chunks = (24 << 20) / CHUNK_BYTES as u32;
+        let (mut peak, mut records) = (0, 0);
+        for chunk in 0..chunks {
+            if chunk % 64 == 0 {
+                db.set(&leaf_key(3, &chunk.to_be_bytes()), b"record")
+                    .unwrap();
+                records += 1;
+            }
+            db.set(&chunk_key(3, b"leaf", chunk), &nodes).unwrap();
+            wait_for_flushes(&db);
+            peak = peak.max(log_bytes(dir.path()));
+        }
+        let wrote = u64::from(chunks) * CHUNK_BYTES;
+        eprintln!(
+            "REACH log peak_bytes={peak} budget={budget} chunk_bytes={wrote} records={records}"
+        );
+        assert!(
+            peak <= budget + 2 * buffer as u64,
+            "LOG-UNCAPPED: the log files took {peak} bytes for {wrote} bytes of chunks, \
+             over the budget of {budget}"
+        );
+        assert_eq!(
+            db.get(&chunk_key(3, b"leaf", chunks - 1)).unwrap(),
+            Some(nodes),
+            "LAST-CHUNK-UNREAD"
+        );
+    }
+
+    /// Wait until `db` has no flush running or pending, and with it the
+    /// deletion of the log files the flushes freed; fails once none ends
+    /// for 30 s.
+    fn wait_for_flushes(db: &crate::RocksDb) {
+        let busy = || {
+            property(db, "rocksdb.num-running-flushes")
+                + property(db, "rocksdb.mem-table-flush-pending")
+                + property(db, "rocksdb.num-immutable-mem-table")
+        };
+        let (mut last, mut since) = (busy(), Instant::now());
+        while last > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            let now = busy();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(30),
+                "FLUSH-STUCK: {last} flushes and memtables waiting for 30 s"
+            );
+        }
+    }
+
+    /// Bytes of the write-ahead log files in the store at `path`.
+    fn log_bytes(path: &std::path::Path) -> u64 {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+            .map(|entry| entry.metadata().map_or(0, |meta| meta.len()))
+            .sum()
+    }
+
+    /// An eviction in a worker's store frees the blob space of its dead
+    /// chunks: its compaction deletes a blob file holding only dead chunks,
+    /// and counts those of one still holding live ones as its garbage,
+    /// left for blob garbage collection. Neither it nor the next eviction
+    /// compacts again for that garbage: 10 dead chunks beside 54 kept are
+    /// under a quarter of them, 20 (counted again as dead chunks) over it.
+    #[test]
+    fn an_eviction_frees_blob_space_and_counts_the_garbage_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, db, counts) = counting_over(Arc::new(
+            crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                .unwrap(),
+        ));
+        let chunk = CHUNK_BYTES as usize;
+        // A leaf no later epoch stores: its chunks all die, in a blob file
+        // of their own.
+        let gone = random_chunks(64, 3);
+        s.put_hash(3, b"gone", &gone, &cap_of(&gone), &[3u8; 96])
+            .unwrap();
+        db.inner().flush().unwrap();
+        // A leaf whose next epoch changes 10 of its 64 chunks: those 10
+        // die, the other 54 stay read from epoch 4.
+        let old = random_chunks(64, 4);
+        put_epoch(&s, &db, 4, &old, &cap_of(&old));
+        let mut new = old.clone();
+        new[..10 * chunk].copy_from_slice(&random_chunks(10, 6));
+        put_epoch(&s, &db, 6, &new, &cap_of(&new));
+        let before = blob_bytes(&db);
+        eprintln!("REACH evicting blob_bytes={before}");
+        assert!(
+            before >= (64 + 64 + 10) * CHUNK_BYTES,
+            "CHUNKS-INLINE: {before} bytes in blob files before the eviction"
+        );
+        let compactions = evict_counted(&s, 5, &counts);
+        let after = blob_bytes(&db);
+        let garbage = property(&db, "rocksdb.live-blob-file-garbage-size");
+        eprintln!(
+            "evicted compactions={compactions} blob_before={before} blob_after={after} \
+             garbage={garbage}"
+        );
+        assert!(
+            after + 64 * CHUNK_BYTES <= before,
+            "BLOB-NOT-FREED: the dead leaf's {} bytes of chunks still in blob files: {before} \
+             bytes before the eviction, {after} after",
+            64 * CHUNK_BYTES
+        );
+        assert_eq!(
+            compactions, 1,
+            "GARBAGE-RECOMPACTED: the eviction below 5 collected the blob files for 10 dead \
+             chunks beside 54 kept"
+        );
+        assert!(
+            garbage >= 10 * CHUNK_BYTES,
+            "GARBAGE-UNCOUNTED: 10 dead chunks beside live ones, {garbage} bytes of blob garbage"
+        );
+        // Nothing more dies below epoch 6: epoch 6 reads the rest of 4's.
+        let again = evict_counted(&s, 6, &counts);
+        eprintln!("evicted again compactions={again}");
+        assert_eq!(
+            again, compactions,
+            "GARBAGE-RECOMPACTED: the eviction below 6 compacted for the blob garbage the one \
+             below 5 counted"
+        );
+        assert!(reads_back(&s, 6, &new), "KEPT-UNREAD");
+    }
+
+    /// An eviction whose dead chunks reach a quarter of the kept chunks'
+    /// bytes, nearly all of them beside live ones in blob files, collects
+    /// those blob files: blob garbage collection otherwise rewrote only the
+    /// oldest quarter of them, and the dead chunks in the others kept their
+    /// space. The rewrite counts as the store's compaction writes.
+    #[test]
+    fn an_eviction_collects_blob_garbage_past_a_quarter_of_the_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, db, counts) = counting_over(Arc::new(
+            crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                .unwrap(),
+        ));
+        let chunk = CHUNK_BYTES as usize;
+        // Epoch 4 changes 20 of epoch 3's 64 chunks, epoch 5 16 of those
+        // again: below 5 die 20 chunks of 3's blob file and 16 of 4's, each
+        // beside chunks epoch 5 reads (44 and 4).
+        let e3 = random_chunks(64, 11);
+        put_epoch(&s, &db, 3, &e3, &cap_of(&e3));
+        let mut e4 = e3.clone();
+        e4[..20 * chunk].copy_from_slice(&random_chunks(20, 12));
+        put_epoch(&s, &db, 4, &e4, &cap_of(&e4));
+        let mut e5 = e4.clone();
+        e5[..16 * chunk].copy_from_slice(&random_chunks(16, 13));
+        put_epoch(&s, &db, 5, &e5, &cap_of(&e5));
+        let before = crate::write_stats::StoreClass::Workers.written();
+        let compactions = evict_counted(&s, 5, &counts);
+        let wrote = crate::write_stats::StoreClass::Workers
+            .written()
+            .since(before);
+        let garbage = property(&db, "rocksdb.live-blob-file-garbage-size");
+        let blobs = blob_bytes(&db);
+        eprintln!(
+            "REACH collect compactions={compactions} garbage={garbage} blob_bytes={blobs} \
+             wrote={wrote:?}"
+        );
+        assert!(
+            compactions == 2 && garbage < CHUNK_BYTES,
+            "GARBAGE-LEFT: 36 dead chunks beside 48 kept in blob files; {compactions} \
+             compactions left {garbage} bytes of blob garbage, {blobs} bytes of blob files"
+        );
+        assert!(
+            wrote.compaction >= 48 * CHUNK_BYTES,
+            "GC-UNCOUNTED: collecting the blob files rewrote 48 kept chunks, the compactions \
+             counted {wrote:?}"
+        );
+        assert!(reads_back(&s, 5, &e5), "KEPT-UNREAD");
+    }
+
+    /// A leaf of 100 chunks whose changes sweep across it, each epoch
+    /// changing again the chunks the last one changed and 4 more, each
+    /// evicted as the next is stored: the worker's blob files never hold
+    /// more than the live chunks' bytes and a quarter, and an epoch's.
+    /// Each epoch's blob file dies whole at the next eviction, so the store
+    /// keeps two or three blob files: too few for automatic garbage
+    /// collection, which takes only the oldest of every four, so only the
+    /// eviction's collection frees the dead chunks of the first. It
+    /// reports what the compactions wrote per byte of chunks evicted.
+    #[test]
+    fn blob_files_stay_within_a_quarter_of_the_live_chunks_through_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, db, counts) = counting_over(Arc::new(
+            crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                .unwrap(),
+        ));
+        let chunk = CHUNK_BYTES as usize;
+        let (live, churn) = (100u64, 4u64);
+        let mut nodes = random_chunks(live as usize, 21);
+        put_epoch(&s, &db, 1, &nodes, &cap_of(&nodes));
+        let bound = live * CHUNK_BYTES * 5 / 4 + churn * CHUNK_BYTES;
+        let before = crate::write_stats::StoreClass::Workers.written();
+        let (mut most, mut evicted) = (0, 0);
+        for epoch in 2..17u64 {
+            let changed = (epoch - 1) * churn;
+            let at = changed as usize * chunk;
+            nodes[..at].copy_from_slice(&random_chunks(changed as usize, (epoch as u32) << 8));
+            put_epoch(&s, &db, epoch, &nodes, &cap_of(&nodes));
+            evict_counted(&s, epoch, &counts);
+            evicted += changed * CHUNK_BYTES;
+            let blobs = blob_bytes(&db);
+            most = most.max(blobs);
+            assert!(
+                blobs <= bound,
+                "GARBAGE-LEFT: at epoch {epoch} {blobs} bytes of blob files for {} bytes of \
+                 live chunks, at most {bound}; garbage {}, {} blob files",
+                live * CHUNK_BYTES,
+                property(&db, "rocksdb.live-blob-file-garbage-size"),
+                property(&db, "rocksdb.num-blob-files")
+            );
+        }
+        let wrote = crate::write_stats::StoreClass::Workers
+            .written()
+            .since(before);
+        let (compactions, collected) = (
+            counts.evicted.load(Ordering::SeqCst),
+            counts.collected.load(Ordering::SeqCst),
+        );
+        eprintln!(
+            "REACH blob-space most={most} bound={bound} compactions={compactions} \
+             collected={collected} evicted={evicted} compaction_written={} \
+             written_per_evicted={:.2}",
+            wrote.compaction,
+            wrote.compaction as f64 / evicted as f64
+        );
+        assert!(
+            collected > 0,
+            "GARBAGE-LEFT: no eviction collected the blob files; {compactions} compactions"
+        );
+        assert!(reads_back(&s, 16, &nodes), "KEPT-UNREAD");
+    }
+
+    /// Large values a worker's store keeps beside its chunks (vertices of
+    /// up to megabytes) stay out of the chunks' blob files, so an eviction
+    /// counts none of them as dead chunks: values of a quarter of the kept
+    /// chunks, with no chunk dead since the last eviction, start no
+    /// compaction. In blob files shared with the chunks, they read as dead
+    /// chunks, and an eviction compacted and collected the blob files at
+    /// once, rewriting every kept chunk to free nothing.
+    #[test]
+    fn values_beside_the_chunks_start_no_collection_of_the_blob_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, db, counts) = counting_over(Arc::new(
+            crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                .unwrap(),
+        ));
+        let chunk = CHUNK_BYTES as usize;
+        let mut nodes = random_chunks(64, 31);
+        put_epoch(&s, &db, 1, &nodes, &cap_of(&nodes));
+        // 4 of 64 chunks die: too few to compact for.
+        nodes[..4 * chunk].copy_from_slice(&random_chunks(4, 32));
+        put_epoch(&s, &db, 2, &nodes, &cap_of(&nodes));
+        evict_counted(&s, 2, &counts);
+        put_epoch(&s, &db, 3, &nodes, &cap_of(&nodes));
+        let (evicted, collected) = (
+            counts.evicted.load(Ordering::SeqCst),
+            counts.collected.load(Ordering::SeqCst),
+        );
+        let blobs = blob_bytes(&db);
+        // Values beside the chunks, each as large as a chunk: 20 of them,
+        // over a quarter of the 64 kept.
+        for value in 0..20u8 {
+            db.set(
+                &[0x0C, 0x09, value],
+                &random_chunks(1, 40 + u32::from(value)),
+            )
+            .unwrap();
+        }
+        db.inner().flush().unwrap();
+        evict_counted(&s, 3, &counts);
+        let (evicted_after, collected_after) = (
+            counts.evicted.load(Ordering::SeqCst),
+            counts.collected.load(Ordering::SeqCst),
+        );
+        let blobs_after = blob_bytes(&db);
+        eprintln!(
+            "REACH values-beside compactions={evicted}->{evicted_after} \
+             collected={collected}->{collected_after} blob_bytes={blobs}->{blobs_after}"
+        );
+        assert!(
+            collected_after == collected && evicted_after == evicted,
+            "VALUES-COLLECTED: values beside the chunks started {} compactions, {} collecting \
+             the blob files",
+            evicted_after - evicted,
+            collected_after - collected
+        );
+        assert!(
+            blobs_after < blobs + CHUNK_BYTES,
+            "VALUES-IN-BLOBS: the chunks' blob files grew from {blobs} to {blobs_after} bytes"
+        );
+        assert!(reads_back(&s, 3, &nodes), "KEPT-UNREAD");
+    }
+
+    /// The eviction's KPI: compactions write at most a bounded number of
+    /// bytes per byte of chunks evicted. A leaf stored far ahead shares the
+    /// first epoch's blob file, most of its keys in table files of their
+    /// own (as past the evicted range's table files on a node, emulated
+    /// with small table files), so a collection of the evicted range leaves
+    /// garbage in that blob file: no compaction of the range reads those
+    /// keys, and the garbage stays under a quarter of the file, short of
+    /// RocksDB's forced collection. Counted again at each eviction, that
+    /// garbage started a collection at every one, rewriting every kept
+    /// chunk to free nothing; the last collection's residual garbage leaves
+    /// it out, so only new dead chunks start one.
+    #[test]
+    fn compactions_write_a_bounded_share_per_byte_evicted_beside_garbage_none_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, db, counts) = counting_over(Arc::new(
+            crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                .unwrap(),
+        ));
+        let inner = db.inner();
+        let family = inner.cf_handle(quil_forest::REPLICA_CHUNKS_FAMILY).unwrap();
+        inner
+            .set_options_cf(family, &[("target_file_size_base", "512")])
+            .unwrap();
+        let chunk = CHUNK_BYTES as usize;
+        let far = random_chunks(1024, 50);
+        s.put_hash(1000, b"leaf", &far, &cap_of(&far), &[0xEEu8; 96])
+            .unwrap();
+        let mut nodes = random_chunks(64, 51);
+        put_epoch(&s, &db, 1, &nodes, &cap_of(&nodes));
+        // The keys out of the flush's one table file, into small ones (a
+        // rewrite: a move keeps the file whole); the values stay in their
+        // one blob file, too few to collect.
+        let mut compact = rocksdb::CompactOptions::default();
+        compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        inner.compact_range_cf_opt::<&[u8], &[u8]>(family, None, None, &compact);
+        let before = crate::write_stats::StoreClass::Workers.written();
+        let mut evicted = 0;
+        for epoch in 2..15u64 {
+            // 24 chunks change at first, enough to collect for, then 8 of
+            // them each epoch, too few.
+            let churn = if epoch == 2 { 24 } else { 8 };
+            nodes[..churn * chunk].copy_from_slice(&random_chunks(churn, (epoch as u32) << 8));
+            put_epoch(&s, &db, epoch, &nodes, &cap_of(&nodes));
+            evict_counted(&s, epoch, &counts);
+            evicted += churn as u64 * CHUNK_BYTES;
+        }
+        let wrote = crate::write_stats::StoreClass::Workers
+            .written()
+            .since(before);
+        let per_evicted = wrote.compaction as f64 / evicted as f64;
+        let (compactions, collected) = (
+            counts.evicted.load(Ordering::SeqCst),
+            counts.collected.load(Ordering::SeqCst),
+        );
+        eprintln!(
+            "REACH write-share compactions={compactions} collected={collected} \
+             evicted={evicted} compaction_written={} written_per_evicted={per_evicted:.2} \
+             blob_bytes={} garbage={} blob_files={}",
+            wrote.compaction,
+            blob_bytes(&db),
+            property(&db, "rocksdb.live-blob-file-garbage-size"),
+            property(&db, "rocksdb.num-blob-files")
+        );
+        assert!(
+            per_evicted <= WRITTEN_PER_EVICTED,
+            "WRITES-PER-EVICTED: compactions wrote {per_evicted:.2} bytes per byte evicted, at \
+             most {WRITTEN_PER_EVICTED}; {compactions} compactions, {collected} collecting"
+        );
+        assert!(
+            reads_back(&s, 14, &nodes) && reads_back(&s, 1000, &far),
+            "KEPT-UNREAD"
+        );
+    }
+
+    /// The bound of
+    /// [`compactions_write_a_bounded_share_per_byte_evicted_beside_garbage_none_frees`]:
+    /// twice the 1.48 it measured, against 18.49 with that garbage counted
+    /// again at each eviction.
+    const WRITTEN_PER_EVICTED: f64 = 3.0;
+
+    /// The replica chunks' keys left in `dir`'s default column family.
+    fn chunks_left_in_default(dir: &std::path::Path) -> usize {
+        let families = rocksdb::DB::list_cf(&rocksdb::Options::default(), dir).unwrap();
+        let db =
+            rocksdb::DB::open_cf_for_read_only(&rocksdb::Options::default(), dir, families, false)
+                .unwrap();
+        let (start, end) = CHUNK_KEYS;
+        let from = rocksdb::IteratorMode::From(start, rocksdb::Direction::Forward);
+        db.iterator(from)
+            .map(|item| item.unwrap().0)
+            .take_while(|key| &key[..] < end)
+            .count()
+    }
+
+    /// A worker's store written before its chunks had a column family of
+    /// their own (in table files, as every build before blob files wrote
+    /// them) opens with them moved into theirs, in blob files, and reads
+    /// them back; the default family keeps none of them, its moved keys
+    /// compacted away. A move cut short resumes at the next open, each
+    /// chunk in one family: one chunk moved by hand before. A build without
+    /// the family does not open the store: RocksDB refuses one whose
+    /// families it does not all open.
+    #[test]
+    fn an_old_worker_store_moves_its_chunks_into_their_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk = CHUNK_BYTES as usize;
+        let old = random_chunks(64, 4);
+        let mut new = old.clone();
+        new[..16 * chunk].copy_from_slice(&random_chunks(16, 6));
+        let bytes = (64 + 16) * CHUNK_BYTES;
+        // Written as the build before wrote it: chunks in table files.
+        {
+            let db = Arc::new(crate::RocksDb::open(dir.path()).unwrap());
+            let s = ReplicaStore::new(db.clone());
+            put_epoch(&s, &db, 4, &old, &cap_of(&old));
+            put_epoch(&s, &db, 6, &new, &cap_of(&new));
+            assert_eq!(blob_bytes(&db), 0, "the control: no blob files before");
+        }
+        // 80 chunks and the empty value witnessing that the second epoch's
+        // leaf reads the first's chunks ([`RUNS_WITNESS`]).
+        let written = chunks_left_in_default(dir.path());
+        assert_eq!(written, 81, "the control: 80 chunks and a witness");
+        // A move cut short after one chunk.
+        {
+            let mut opts = rocksdb::Options::default();
+            opts.create_missing_column_families(true);
+            let families = [
+                rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
+                quil_forest::REPLICA_CHUNKS_FAMILY,
+            ];
+            let db = rocksdb::DB::open_cf(&opts, dir.path(), families).unwrap();
+            let family = db.cf_handle(quil_forest::REPLICA_CHUNKS_FAMILY).unwrap();
+            let from = rocksdb::IteratorMode::From(CHUNK_KEYS.0, rocksdb::Direction::Forward);
+            let (key, value) = db.iterator(from).next().unwrap().unwrap();
+            let mut batch = rocksdb::WriteBatch::default();
+            batch.put_cf(family, &key, &value);
+            batch.delete(&key);
+            db.write(batch).unwrap();
+        }
+        {
+            let db = Arc::new(
+                crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                    .unwrap(),
+            );
+            let s = ReplicaStore::new(db.clone());
+            let (blobs, tables) = (blob_bytes(&db), table_bytes(&db));
+            eprintln!("REACH moved blob_bytes={blobs} table_bytes={tables} chunk_bytes={bytes}");
+            assert!(
+                reads_back(&s, 4, &old) && reads_back(&s, 6, &new),
+                "MOVED-UNREAD"
+            );
+            assert!(
+                blobs >= bytes - CHUNK_BYTES && tables < bytes / 16,
+                "CHUNKS-INLINE: {bytes} bytes of chunks moved, {blobs} in blob files, \
+                 {tables} in table files"
+            );
+        }
+        let left = chunks_left_in_default(dir.path());
+        assert_eq!(left, 0, "MOVE-LEFT: {left} chunks in the default family");
+        // Reopened, a store with none to move reads them as before.
+        {
+            let db = Arc::new(
+                crate::RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+                    .unwrap(),
+            );
+            let s = ReplicaStore::new(db.clone());
+            assert!(
+                reads_back(&s, 4, &old) && reads_back(&s, 6, &new),
+                "REOPENED-UNREAD"
+            );
+        }
+        let before = rocksdb::DB::open(&rocksdb::Options::default(), dir.path());
+        assert!(
+            before.is_err(),
+            "ROLLBACK-OPENED: a build without the family opened the store"
+        );
+    }
+
     /// What a [`CountingCompactions`] counts.
     #[derive(Default)]
     struct Counts {
         /// Compactions of evicted chunks ([`compact_evicted`]).
         evicted: AtomicU64,
+        /// Of those, the ones collecting the blob files too.
+        collected: AtomicU64,
         /// Range deletions of chunks.
         chunk_ranges: AtomicU64,
         /// Where each range deletion of chunks starts.
@@ -2847,11 +3597,25 @@ mod tests {
             }
             Ok(ran)
         }
+        fn compact_collecting_blobs(&self, start: &[u8], end: &[u8]) -> Result<bool> {
+            let ran = self.inner.compact_collecting_blobs(start, end)?;
+            if ran && start == meta_key(HASH_NODES, 0, &[]).as_slice() {
+                self.counts.evicted.fetch_add(1, Ordering::SeqCst);
+                self.counts.collected.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(ran)
+        }
         fn holds_file_of(&self, start: &[u8], end: &[u8], min_file_bytes: u64) -> Result<bool> {
             self.inner.holds_file_of(start, end, min_file_bytes)
         }
         fn live_file_bytes(&self, range: Option<(&[u8], &[u8])>) -> Result<u64> {
             self.inner.live_file_bytes(range)
+        }
+        fn blob_file_bytes(&self) -> Result<Option<BlobFileBytes>> {
+            self.inner.blob_file_bytes()
+        }
+        fn store_file_bytes(&self) -> Result<u64> {
+            self.inner.store_file_bytes()
         }
         fn compact_all(&self) -> Result<()> {
             self.inner.compact_all()
@@ -3017,7 +3781,79 @@ mod tests {
             total_bytes: 1 << 40,
             free_bytes: free,
         };
-        evicted_compaction(kept + garbage, kept, None, 4, Some(space)).reason
+        evicted_compaction(kept + garbage, kept, None, 4, Some(space), 0, None).reason
+    }
+
+    /// The decision for a range of 1 MiB of keys keeping 16 GiB of chunks
+    /// in blob files beside `garbage` bytes of blob garbage, first evicted
+    /// below epoch 4, the filesystem unread: what it compacts for and the
+    /// bytes it collects at.
+    fn decide_blobs(garbage: u64) -> (Option<&'static str>, Option<u64>) {
+        let kept = 16u64 << 30;
+        let blobs = BlobFileBytes {
+            live: kept + garbage,
+            garbage,
+        };
+        let decided = evicted_compaction(1 << 20, kept, None, 4, None, 0, Some(blobs));
+        (decided.reason, decided.collect_at)
+    }
+
+    /// Blob garbage alone reaching a quarter of the kept chunks compacts
+    /// the range and collects its blob files: only that frees it.
+    #[test]
+    fn blob_garbage_at_a_quarter_of_the_kept_collects_the_blob_files() {
+        let at = (16u64 << 30) / EVICTED_GARBAGE_SHARE;
+        assert_eq!(
+            decide_blobs(at),
+            (Some("garbage"), Some(at)),
+            "GARBAGE-UNSEEN: {at} bytes of blob garbage for 16 GiB kept"
+        );
+    }
+
+    /// A byte less blob garbage than a quarter of the kept chunks leaves
+    /// the range as it is: collecting writes every kept chunk again.
+    #[test]
+    fn blob_garbage_under_a_quarter_of_the_kept_leaves_the_blob_files() {
+        let at = (16u64 << 30) / EVICTED_GARBAGE_SHARE;
+        assert_eq!(
+            decide_blobs(at - 1),
+            (None, None),
+            "GARBAGE-COMPACTED-EARLY: {} bytes of blob garbage for 16 GiB kept",
+            at - 1
+        );
+    }
+
+    /// Blob garbage alone starts the low-disk compaction, which collects
+    /// the blob files: dead chunks in blob files still holding live ones
+    /// take space no compaction of keys frees, and they counted nowhere.
+    #[test]
+    fn blob_garbage_alone_compacts_on_low_disk() {
+        let kept = 16u64 << 30;
+        let floor = quil_forest::storage_health::disk_floor(1 << 40);
+        let decide = |free: u64| {
+            let space = DiskSpace {
+                total_bytes: 1 << 40,
+                free_bytes: free,
+            };
+            // Keys alone in the range's table files, 2 GiB of garbage
+            // beside the kept chunks in blob files, nothing else dead.
+            let blobs = BlobFileBytes {
+                live: kept + (2 << 30),
+                garbage: 2 << 30,
+            };
+            let decided = evicted_compaction(1 << 20, kept, None, 4, Some(space), 0, Some(blobs));
+            (decided.reason, decided.collect_at)
+        };
+        assert_eq!(
+            decide(floor - 1),
+            (Some("low disk"), Some(kept / EVICTED_LOW_DISK_SHARE)),
+            "GARBAGE-UNSEEN: 2 GiB of blob garbage for 16 GiB kept below the floor"
+        );
+        assert_eq!(
+            decide(floor),
+            (None, None),
+            "GARBAGE-COMPACTED: 2 GiB of blob garbage for 16 GiB kept at the floor"
+        );
     }
 
     /// The low-disk trigger starts strictly below the labels' floor: at
