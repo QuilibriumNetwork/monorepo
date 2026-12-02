@@ -1,12 +1,15 @@
-//! Top-level `update` and `download-signatures` commands.
+//! Top-level `update`, `download` and `download-signatures` commands.
 //!
 //! Port of `client/cmd/update.go` + `client/cmd/download-signatures.go`.
+//! `download` (and `node download`) only fetches and verifies a release
+//! into a directory ([`release::download_verified`]).
 //! Download the qclient release + its signatory signatures, verify the
 //! quorum, install to `<root>/bin/qclient/{version}`, and symlink
 //! `/usr/local/bin/qclient`. The root is `/var/quilibrium` on Linux and
 //! `/opt/quilibrium` on macOS ([`system::InstallLayout`]). (Install paths
 //! require root.) Nothing reaches the install path before it verifies.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::release_source::{self, ReleaseSource, ReleaseSourceArgs};
@@ -64,8 +67,48 @@ pub async fn download_signatures(version: Option<&str>) -> anyhow::Result<()> {
         );
     }
     release::check_digest_label(&digest, &base)?;
-    release::write_signature_files(&dest, &base, &digest, &sigs)?;
+    release::write_signature_files(&dest, &base, &digest, &sigs).map_err(release::root_required)?;
     println!("Wrote the signature files to {}", dest.display());
+    Ok(())
+}
+
+/// The arguments of `qclient download` and `qclient node download`.
+#[derive(Debug, clap::Args)]
+pub struct DownloadArgs {
+    /// The release version (default: the source's latest).
+    pub version: Option<String>,
+    /// The existing directory to write the release into.
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    #[command(flatten)]
+    pub source: ReleaseSourceArgs,
+}
+
+/// `qclient download` (`release_type` qclient) and `qclient node
+/// download` (node): download and verify a release into `--out` from the
+/// source the flags name (else the stored or official one), then print its
+/// `VERIFIED <path> <sha256>` line, the only line on stdout. Each error is
+/// a [`release::DownloadError`].
+pub async fn download(release_type: &str, args: &DownloadArgs) -> anyhow::Result<()> {
+    use release::{DownloadError, DownloadFailure};
+    let named = args
+        .source
+        .named()
+        .map_err(|e| DownloadError::new(DownloadFailure::Usage, e))?;
+    let source = release_source::resolve(named, release_source::load_stored)
+        .map_err(|e| DownloadError::new(DownloadFailure::Failed, e))?;
+    let downloaded =
+        release::download_verified(&source, release_type, args.version.as_deref(), &args.out)
+            .await?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", downloaded.line())
+        .and_then(|()| stdout.flush())
+        .map_err(|e| {
+            DownloadError::new(
+                DownloadFailure::Failed,
+                anyhow::anyhow!("write stdout: {e}"),
+            )
+        })?;
     Ok(())
 }
 

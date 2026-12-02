@@ -91,6 +91,14 @@ fn each_subcommand_parses_to_its_command() {
             &["download-signatures", "--version", "2.1.0.25"],
             |c| matches!(c, Commands::DownloadSignatures { version: Some(v) } if v == "2.1.0.25"),
         ),
+        (&["download", "2.1.0.25", "--out", "DIR"], |c| {
+            matches!(c, Commands::Download(a)
+                if a.version.as_deref() == Some("2.1.0.25") && a.out.as_os_str() == "DIR")
+        }),
+        (&["node", "download", "--out", "DIR"], |c| {
+            matches!(c, Commands::Node { command: NodeCommand::Download(a) }
+                if a.version.is_none() && a.out.as_os_str() == "DIR")
+        }),
         (&["link"], |c| matches!(c, Commands::Link)),
         (&["diagnostics", "keygen", "--out", "FILE"], |c| {
             matches!(c, Commands::Diagnostics { .. })
@@ -125,6 +133,50 @@ fn config_is_refused_outside_token() {
         match try_parse(argv) {
             Ok(cli) => panic!("accepted_out_of_scope {argv:?}: {cli:?}"),
             Err(e) => assert_eq!(e.kind(), ErrorKind::UnknownArgument, "{argv:?}: {e}"),
+        }
+    }
+}
+
+/// `download` and `node download` need `--out` (a usage error, exit 2) and
+/// their help names each exit status.
+#[test]
+fn downloads_need_a_directory_and_name_their_exit_statuses() {
+    for argv in [
+        &["qclient", "download"][..],
+        &["qclient", "node", "download", "2.1.0.25"],
+    ] {
+        match try_parse(argv) {
+            Ok(cli) => panic!("download_without_out {argv:?}: {cli:?}"),
+            Err(e) => {
+                assert_eq!(
+                    e.kind(),
+                    ErrorKind::MissingRequiredArgument,
+                    "{argv:?}: {e}"
+                );
+                assert_eq!(e.exit_code(), 2, "download_without_out {argv:?}");
+            }
+        }
+    }
+    let mut cli = Cli::command();
+    for path in [&["download"][..], &["node", "download"]] {
+        let sub = path
+            .iter()
+            .fold(&mut cli, |c, name| c.find_subcommand_mut(name).unwrap());
+        let help = sub.render_long_help().to_string();
+        println!("REACH download help {path:?}");
+        for status in [
+            "0 verified",
+            "1 verification refused",
+            "2 usage",
+            "3 an error a retry cannot clear",
+            "75 an error a retry may clear",
+            "HTTP 4xx other than 404",
+            "HTTP 404 on the release list, binary or .dgst: not published yet",
+        ] {
+            assert!(
+                help.contains(status),
+                "help_without_exit {path:?} {status}: {help}"
+            );
         }
     }
 }
