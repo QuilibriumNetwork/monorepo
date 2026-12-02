@@ -1015,6 +1015,232 @@ fn a_child_anchored_below_its_parent_is_refused() {
     );
 }
 
+/// A member holding no header for the parent frame has no anchor floor to
+/// judge a child by: the floor passes it (the other checks still judge it)
+/// rather than nullify every view while the header is missing. Once the
+/// member holds the header, the same child meets the floor.
+#[test]
+fn a_child_of_a_parent_without_a_held_header_passes_the_anchor_floor() {
+    const PARENT_ANCHOR: u64 = 4;
+    const FLOOR: &str = "not anchored above the parent frame's anchor";
+    let rig = rig();
+    hold_global_frames(&rig, 6);
+    let executor = executor(
+        &rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    );
+    let (frame, digest) = parent(&rig, PARENT_ANCHOR);
+    offer(&rig, &frame);
+    let prepared = executor.prepare(digest, RANK).unwrap();
+    let mut below = child_of(&rig, &prepared, digest);
+    below.header.as_mut().unwrap().global_frame_number = PARENT_ANCHOR - 1;
+    drop(prepared);
+
+    // At the parent frame, without its header.
+    rig.materialized.store(1, Ordering::SeqCst);
+    let canonical = canonical_check(&rig);
+    let verdict = canonical(&below).map_err(|(reason, _)| reason);
+    eprintln!("REACH anchor-floor absent parent: {verdict:?}");
+    assert_ne!(
+        verdict,
+        Err(FLOOR),
+        "HALT: a voter without the parent frame's header refused a child by the anchor floor"
+    );
+    commit_canonical_parent(&rig, &frame);
+    assert_eq!(
+        canonical(&below).map_err(|(reason, _)| reason),
+        Err(FLOOR),
+        "harness: the child must meet the floor once the parent's header is held"
+    );
+}
+
+/// The leader's cadence gate and the voters' floor are one rule: no child
+/// anchors below its parent, and an anchored child of a frame past genesis
+/// anchors above it. A child of genesis may share its anchor, and an
+/// unanchored child of an unanchored parent passes, as leaders propose.
+#[test]
+fn the_anchor_floor_is_strict_past_genesis_for_an_anchored_child() {
+    for (anchor, parent_frame, parent_anchor, under) in [
+        (0, 1, 4, true),
+        (3, 1, 4, true),
+        (4, 1, 4, true),
+        (5, 1, 4, false),
+        (3, 0, 4, true),
+        (4, 0, 4, false),
+        (5, 0, 4, false),
+        (0, 0, 0, false),
+        (0, 1, 0, false),
+        (1, 1, 0, false),
+    ] {
+        assert_eq!(
+            under_anchor_floor(anchor, parent_frame, parent_anchor),
+            under,
+            "the anchor floor misjudged anchor {anchor} under parent frame {parent_frame} \
+             anchored at {parent_anchor}"
+        );
+    }
+}
+
+/// A member whose store fails to read the parent frame's header, rather
+/// than holding none, judges a child as a member without the header does:
+/// the floor passes it, with a warning, rather than nullify every view
+/// while the store fails.
+#[test]
+fn a_parent_header_the_store_fails_to_read_passes_the_anchor_floor() {
+    const PARENT_ANCHOR: u64 = 4;
+    const FLOOR: &str = "not anchored above the parent frame's anchor";
+    let rig = rig();
+    hold_global_frames(&rig, 6);
+    let executor = executor(
+        &rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    );
+    let (frame, digest) = parent(&rig, PARENT_ANCHOR);
+    offer(&rig, &frame);
+    let prepared = executor.prepare(digest, RANK).unwrap();
+    let mut below = child_of(&rig, &prepared, digest);
+    below.header.as_mut().unwrap().global_frame_number = PARENT_ANCHOR - 1;
+    drop(prepared);
+
+    rig.materialized.store(1, Ordering::SeqCst);
+    let canonical = canonical_check(&rig);
+    let absent = canonical(&below).map_err(|(reason, _)| reason);
+    rig.db
+        .inner()
+        .put(
+            quil_store::encoding::clock_shard_frame_key(&rig.filter, 1),
+            [0xff; 16],
+        )
+        .unwrap();
+    let read = rig.clock.get_shard_clock_frame_header(&rig.filter, 1);
+    assert!(
+        matches!(&read, Err(error) if !matches!(error, QuilError::NotFound(_))),
+        "harness: the store must fail to read the parent's header, not miss it: {read:?}"
+    );
+    let verdict = canonical(&below).map_err(|(reason, _)| reason);
+    eprintln!("REACH anchor-floor unreadable parent: {verdict:?}, absent parent: {absent:?}");
+    assert_eq!(
+        verdict, absent,
+        "HALT: a voter whose store failed to read the parent frame's header judged a child \
+         otherwise than a voter without the header"
+    );
+    commit_canonical_parent(&rig, &frame);
+    assert_eq!(
+        canonical(&below).map_err(|(reason, _)| reason),
+        Err(FLOOR),
+        "harness: the child must meet the floor once the parent's header is readable"
+    );
+}
+
+/// The leader's cadence gate is the voters' floor: a leader whose GLOBAL
+/// store yields no frame (anchor 0) declines to extend an anchored parent,
+/// a frame its committee would refuse, and proposes once it anchors above
+/// the parent's anchor.
+#[test]
+fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    use quil_types::consensus::{ProverAllocationInfo, ProverInfo, ProverStatus};
+    const PARENT_ANCHOR: u64 = 4;
+    let rig = rig();
+    let (frame, _) = parent(&rig, PARENT_ANCHOR);
+    commit_canonical_parent(&rig, &frame);
+    rig.materialized.store(1, Ordering::SeqCst);
+    let held = rig.clock.get_latest_shard_clock_frame(&rig.filter).unwrap();
+    assert_eq!(
+        held.header.map(|h| (h.frame_number, h.global_frame_number)),
+        Some((1, PARENT_ANCHOR)),
+        "harness: the leader's shard head must be the anchored parent"
+    );
+    let allocation = ProverAllocationInfo {
+        status: ProverStatus::Active,
+        confirmation_filter: rig.filter.clone(),
+        rejection_filter: Vec::new(),
+        join_frame_number: 0,
+        leave_frame_number: 0,
+        pause_frame_number: 0,
+        resume_frame_number: 0,
+        kick_frame_number: 0,
+        join_confirm_frame_number: 0,
+        join_reject_frame_number: 0,
+        leave_confirm_frame_number: 0,
+        leave_reject_frame_number: 0,
+        last_active_frame_number: 0,
+        last_signed_frame_number: 0,
+        epoch: 0,
+        ring: 0,
+        vertex_address: Vec::new(),
+    };
+    let registry = Arc::new(crate::test_support::TestProverRegistry::with_prover(
+        ProverInfo {
+            public_key: Vec::new(),
+            address: vec![1; 32],
+            status: ProverStatus::Active,
+            kick_frame_number: 0,
+            allocations: vec![allocation],
+            available_storage: 0,
+            seniority: 0,
+            delegate_address: Vec::new(),
+        },
+    ));
+    let parent_id: quil_consensus::models::Identity =
+        quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+            .unwrap()
+            .to_vec();
+    let propose_at = |anchor: u64| {
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+        if anchor > 0 {
+            let txn = store.new_transaction(false).unwrap();
+            store
+                .put_global_clock_frame(
+                    &GlobalFrame {
+                        header: Some(GlobalFrameHeader {
+                            frame_number: anchor,
+                            output: vec![7; 516],
+                            ..Default::default()
+                        }),
+                        requests: vec![],
+                    },
+                    txn.as_ref(),
+                )
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let resolved = crate::app_engine::resolve_global_anchor(&*store).0;
+        assert_eq!(
+            resolved, anchor,
+            "harness: the proposal anchors where the test says"
+        );
+        let led = leader_with(&rig, store, registry.clone());
+        led.prove_next_state(RANK + 1, &rig.filter, 1, &parent_id)
+    };
+    let declined = match propose_at(0) {
+        Ok(_) => panic!(
+            "VULNERABLE: a leader without a GLOBAL anchor proposed a child of a parent anchored \
+             at {PARENT_ANCHOR}"
+        ),
+        Err(error) => error.to_string(),
+    };
+    eprintln!("REACH anchor-floor leader at anchor 0: {declined}");
+    assert!(
+        declined.contains("cadence gate"),
+        "VULNERABLE: a leader without a GLOBAL anchor reached past the cadence gate under a \
+         parent anchored at {PARENT_ANCHOR}: {declined}"
+    );
+    let proposed = propose_at(PARENT_ANCHOR + 1)
+        .map(|state| state.state.global_frame_number)
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        proposed,
+        Ok(PARENT_ANCHOR + 1),
+        "HALT: a leader anchored above its parent's anchor did not propose"
+    );
+}
+
 #[test]
 fn a_thread_worker_parent_reads_global_frames_through_a_bounded_anchor() {
     let mut rig = rig();
@@ -1728,9 +1954,11 @@ fn a_body_taken_beside_a_refused_one_waits_for_its_cited_frame() {
     let anchors_db = quil_store::RocksDb::open_in_memory().unwrap();
     let anchors = Arc::new(quil_store::RocksClockStore::new(anchors_db.inner()));
     let txn = anchors.new_transaction(false).unwrap();
-    anchors
-        .put_global_clock_frame(&cf::global_frame(cf::ANCHOR), txn.as_ref())
-        .unwrap();
+    for number in [cf::ANCHOR - 1, cf::ANCHOR] {
+        anchors
+            .put_global_clock_frame(&cf::global_frame(number), txn.as_ref())
+            .unwrap();
+    }
     txn.commit().unwrap();
     let manager = Arc::try_unwrap(rig.manager).ok().unwrap();
     rig.manager = Arc::new(cf::with_token_suite(manager, anchors.clone(), &dir));
@@ -1746,7 +1974,8 @@ fn a_body_taken_beside_a_refused_one_waits_for_its_cited_frame() {
         Some(cf::master_source(&master, &calls)),
         Some(runtime.handle().clone()),
     );
-    let (first, first_digest) = parent(&rig, cf::ANCHOR);
+    // The child anchors above its parent, as an honest leader does.
+    let (first, first_digest) = parent(&rig, cf::ANCHOR - 1);
     offer(&rig, &first);
     let below = executor.prepare(first_digest, RANK).unwrap();
     let mut second = child_of(&rig, &below, first_digest);
@@ -1819,9 +2048,11 @@ fn a_members_body_under_a_deeper_frame_forces_no_cited_frame_fetch() {
     let anchors_db = quil_store::RocksDb::open_in_memory().unwrap();
     let anchors = Arc::new(quil_store::RocksClockStore::new(anchors_db.inner()));
     let txn = anchors.new_transaction(false).unwrap();
-    anchors
-        .put_global_clock_frame(&cf::global_frame(cf::ANCHOR), txn.as_ref())
-        .unwrap();
+    for number in [cf::ANCHOR - 1, cf::ANCHOR] {
+        anchors
+            .put_global_clock_frame(&cf::global_frame(number), txn.as_ref())
+            .unwrap();
+    }
     txn.commit().unwrap();
     let manager = Arc::try_unwrap(rig.manager).ok().unwrap();
     rig.manager = Arc::new(cf::with_token_suite(manager, anchors.clone(), &dir));
@@ -1837,7 +2068,8 @@ fn a_members_body_under_a_deeper_frame_forces_no_cited_frame_fetch() {
         Some(cf::master_source(&master, &calls)),
         Some(runtime.handle().clone()),
     );
-    let (first, first_digest) = parent(&rig, cf::ANCHOR);
+    // The child anchors above its parent, as an honest leader does.
+    let (first, first_digest) = parent(&rig, cf::ANCHOR - 1);
     offer(&rig, &first);
     let below = executor.prepare(first_digest, RANK).unwrap();
     let mut second = child_of(&rig, &below, first_digest);
