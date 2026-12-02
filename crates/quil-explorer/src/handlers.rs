@@ -308,7 +308,7 @@ fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// The `/messages` JSON, written straight into one buffer: an array of
 /// objects with hex fields, then a newline (as `json_value` would produce).
-fn render_messages(records: &[crate::RecentMessage]) -> axum::body::Bytes {
+fn render_messages(records: &[crate::RecentMessage]) -> Vec<u8> {
     let size: usize = records
         .iter()
         .map(|r| {
@@ -345,11 +345,16 @@ fn render_messages(records: &[crate::RecentMessage]) -> axum::body::Bytes {
         out.extend_from_slice(b"\"}");
     }
     out.extend_from_slice(b"]\n");
-    out.into()
+    out
 }
 
-/// The `/messages` body for `limit` at `now`, reusing the ring's cached one.
-fn messages_body(ring: &crate::RecentMessageRing, limit: usize, now: Instant) -> axum::body::Bytes {
+/// The `/messages` body for `limit` at `now`, reusing the ring's cached one;
+/// `None` while the bodies alive use up their budget.
+fn messages_body(
+    ring: &crate::RecentMessageRing,
+    limit: usize,
+    now: Instant,
+) -> Option<axum::body::Bytes> {
     ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, render_messages)
 }
 
@@ -369,11 +374,13 @@ pub async fn handle_messages(
             }
         }
     }
-    build_response(
-        StatusCode::OK,
-        messages_body(&state.messages, limit, Instant::now()),
-        None,
-    )
+    match messages_body(&state.messages, limit, Instant::now()) {
+        Some(body) => build_response(StatusCode::OK, body, None),
+        None => busy(
+            "the explorer is holding its maximum of /messages bodies; retry shortly",
+            1,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3631,7 +3638,7 @@ mod tests {
         let ring = crate::RecentMessageRing::new(4);
         ring.record(recent(at, &[0x01, 0xAB], &[0x00, 0xFF]));
         ring.record(recent(at, &[0x02], &[]));
-        let body = messages_body(&ring, 50, Instant::now());
+        let body = messages_body(&ring, 50, Instant::now()).unwrap();
         // Newest first; hex lowercase; every field present; trailing newline.
         let expected = concat!(
             r#"[{"timestamp":"2023-11-14T22:13:20.000000005Z","from":"02","bitmask":"bb","seqno":"","signature":"5147","key":"","data":""},"#,
@@ -3644,7 +3651,10 @@ mod tests {
         assert_eq!(value[1]["data"], "00ff");
         // Empty ring: an empty array, as before.
         let empty = crate::RecentMessageRing::new(4);
-        assert_eq!(&messages_body(&empty, 50, Instant::now())[..], b"[]\n");
+        assert_eq!(
+            &messages_body(&empty, 50, Instant::now()).unwrap()[..],
+            b"[]\n"
+        );
     }
 
     #[test]
@@ -3652,21 +3662,72 @@ mod tests {
         let ring = crate::RecentMessageRing::new(8);
         ring.push_received(&[1], &[2], &[3]);
         let t0 = Instant::now();
-        let first = messages_body(&ring, 50, t0);
+        let first = messages_body(&ring, 50, t0).unwrap();
         assert_eq!(
             first.as_ptr(),
-            messages_body(&ring, 50, t0 + Duration::from_secs(30)).as_ptr()
+            messages_body(&ring, 50, t0 + Duration::from_secs(30))
+                .unwrap()
+                .as_ptr()
         );
         // A push within the window is not shown yet; beyond it, it is.
         ring.push_received(&[4], &[2], &[3]);
-        let soon = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2);
+        let soon = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2).unwrap();
         assert_eq!(first.as_ptr(), soon.as_ptr());
-        let later = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2);
+        let later = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_ne!(first, later);
         assert_eq!(later.iter().filter(|b| **b == b'{').count(), 2);
         // Another limit is not served the cached body.
-        let one = messages_body(&ring, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2);
+        let one = messages_body(&ring, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_eq!(one.iter().filter(|b| **b == b'{').count(), 1);
+    }
+
+    /// An HTTP client that never reads its responses: each `/messages`
+    /// request for another limit builds a new body, and a body stays in
+    /// memory while a response holds it, after the request has left the
+    /// in-flight limit. The bodies held must stay within the explorer's
+    /// body budget, the requests beyond it answered 503.
+    #[tokio::test]
+    async fn unread_messages_bodies_stay_within_the_body_budget() {
+        use axum::body::HttpBody as _;
+        // The body budget, written out so the base builds this test.
+        const BUDGET: u64 = 256 << 20;
+        let state = state_with_shards(&[], None);
+        let payload = vec![0x5A; 4 << 20];
+        for i in 0..8u8 {
+            state.messages.push_received(&[i], &[0xBB], &payload);
+        }
+        let get = |limit: &str| {
+            let params = HashMap::from([("limit".to_string(), limit.to_string())]);
+            handle_messages(Method::GET, State(state.clone()), Query(params))
+        };
+        let (mut held, mut held_bytes, mut refused) = (Vec::new(), 0u64, 0);
+        let requests = 6;
+        for i in 0..requests {
+            let resp = get(if i % 2 == 0 { "8" } else { "7" }).await;
+            if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+                refused += 1;
+                continue;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+            held_bytes += resp
+                .body()
+                .size_hint()
+                .exact()
+                .expect("a body of known length");
+            held.push(resp);
+        }
+        println!("REACH messages-bound bodies held={held_bytes} refused={refused}");
+        assert!(
+            held_bytes <= BUDGET,
+            "VULNERABLE: {requests} unread /messages responses hold {} MiB of bodies \
+             (budget {} MiB, {refused} refused)",
+            held_bytes >> 20,
+            BUDGET >> 20,
+        );
+        assert!(refused > 0, "no request was refused");
+        // Once the responses are gone, their share returns.
+        drop(held);
+        assert_eq!(get("8").await.status(), StatusCode::OK);
     }
 
     #[test]

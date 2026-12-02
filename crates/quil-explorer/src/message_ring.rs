@@ -11,17 +11,33 @@
 //! fields as shared [`Bytes`] (a snapshot clones reference counts, not
 //! the ~126 KB average payloads) and the observation time as a
 //! [`SystemTime`]; the RFC3339 text is formatted only when serialized.
+//!
+//! Every inbound message is recorded before it is validated, so any gossip
+//! peer chooses what the ring holds: besides its count, the ring caps the
+//! bytes it retains ([`MAX_RECORDED_BYTES`]), and the `/messages` bodies
+//! built from it share a byte budget ([`BODY_BUDGET`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use parking_lot::{Mutex, RwLock};
 use quil_types::p2p::PubSubMessage;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Default capacity, matching the Go explorer's `newMessageStore(256)`.
 pub const DEFAULT_CAPACITY: usize = 256;
+
+/// Bytes of recorded fields the ring retains: beyond it the oldest records
+/// go first (the newest is always kept). A gossip message may carry up to
+/// 16 MiB, so the count alone would let one peer pin 4 GiB.
+pub const MAX_RECORDED_BYTES: usize = 64 << 20;
+
+/// Bytes of `/messages` bodies alive at once: the cached one and those
+/// still held by responses being written. A new body beyond it is refused.
+pub const BODY_BUDGET: usize = 256 << 20;
 
 /// A single observed message plus the time we saw it.
 #[derive(Debug, Clone)]
@@ -42,6 +58,36 @@ impl RecentMessage {
         chrono::DateTime::<chrono::Utc>::from(self.time)
             .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
     }
+
+    /// Bytes of its recorded fields.
+    fn recorded_bytes(&self) -> usize {
+        self.from.len()
+            + self.bitmask.len()
+            + self.seqno.len()
+            + self.signature.len()
+            + self.key.len()
+            + self.data.len()
+    }
+}
+
+/// The records, newest first, and the bytes they hold.
+#[derive(Debug)]
+struct Records {
+    queue: VecDeque<RecentMessage>,
+    bytes: usize,
+}
+
+/// A body's buffer and its share of [`BODY_BUDGET`], returned when the
+/// last [`Bytes`] over it drops (a response still being written holds one).
+struct BudgetedBody {
+    body: Vec<u8>,
+    _held: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BudgetedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
 }
 
 /// The last serialized `/messages` body and what it was built from.
@@ -57,25 +103,32 @@ struct CachedBody {
 #[derive(Debug)]
 pub struct RecentMessageRing {
     capacity: usize,
-    inner: RwLock<VecDeque<RecentMessage>>,
+    inner: RwLock<Records>,
     /// Count of records ever recorded; bumped under the `inner` write lock.
     version: AtomicU64,
     /// One serialized body (see [`Self::cached_body`]).
     cache: Mutex<Option<CachedBody>>,
+    /// [`BODY_BUDGET`], one permit per byte.
+    bodies: Arc<Semaphore>,
 }
 
 impl RecentMessageRing {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            inner: RwLock::new(VecDeque::with_capacity(capacity.max(1))),
+            inner: RwLock::new(Records {
+                queue: VecDeque::with_capacity(capacity.max(1)),
+                bytes: 0,
+            }),
             version: AtomicU64::new(0),
             cache: Mutex::new(None),
+            bodies: Arc::new(Semaphore::new(BODY_BUDGET)),
         }
     }
 
     /// Record a message at the front (newest), dropping the oldest if full.
-    /// Mirrors Go `messageStore.Add`: insert at index 0, drop the tail.
+    /// Mirrors Go `messageStore.Add`: insert at index 0, drop the tail;
+    /// the tail also goes while the ring would exceed [`MAX_RECORDED_BYTES`].
     pub fn push(&self, msg: &PubSubMessage) {
         self.record(RecentMessage {
             time: SystemTime::now(),
@@ -106,10 +159,13 @@ impl RecentMessageRing {
 
     pub(crate) fn record(&self, record: RecentMessage) {
         let mut q = self.inner.write();
-        if q.len() == self.capacity {
-            q.pop_back();
+        let bytes = record.recorded_bytes();
+        while q.queue.len() == self.capacity || q.bytes + bytes > MAX_RECORDED_BYTES {
+            let Some(old) = q.queue.pop_back() else { break };
+            q.bytes -= old.recorded_bytes();
         }
-        q.push_front(record);
+        q.bytes += bytes;
+        q.queue.push_front(record);
         self.version.fetch_add(1, Ordering::Release);
     }
 
@@ -124,12 +180,12 @@ impl RecentMessageRing {
     fn snapshot_versioned(&self, limit: usize) -> (u64, Vec<RecentMessage>) {
         let q = self.inner.read();
         let version = self.version.load(Ordering::Acquire);
-        let n = if limit == 0 || limit > q.len() {
-            q.len()
+        let n = if limit == 0 || limit > q.queue.len() {
+            q.queue.len()
         } else {
             limit
         };
-        (version, q.iter().take(n).cloned().collect())
+        (version, q.queue.iter().take(n).cloned().collect())
     }
 
     /// The serialized body for `limit`, from `render` over the newest
@@ -140,29 +196,39 @@ impl RecentMessageRing {
     /// `max_age` (bounded staleness). One body is held; a request for
     /// another limit replaces it. Concurrent requests wait on the one
     /// build instead of repeating it.
+    ///
+    /// A built body holds its length of [`BODY_BUDGET`] until its last
+    /// copy drops, so clients that never read their responses cannot make
+    /// the explorer hold more: `None` when the budget cannot cover it.
     pub fn cached_body(
         &self,
         limit: usize,
         now: Instant,
         max_age: Duration,
-        render: impl FnOnce(&[RecentMessage]) -> Bytes,
-    ) -> Bytes {
+        render: impl FnOnce(&[RecentMessage]) -> Vec<u8>,
+    ) -> Option<Bytes> {
         let mut cache = self.cache.lock();
         if let Some(c) = cache.as_ref() {
             let fresh = now.saturating_duration_since(c.built) < max_age;
             if c.limit == limit && (fresh || c.version == self.version.load(Ordering::Acquire)) {
-                return c.body.clone();
+                return Some(c.body.clone());
             }
         }
+        // The replaced body returns its share unless a response holds it.
+        *cache = None;
         let (version, records) = self.snapshot_versioned(limit);
         let body = render(&records);
+        let held = u32::try_from(body.len())
+            .ok()
+            .and_then(|len| self.bodies.clone().try_acquire_many_owned(len).ok())?;
+        let body = Bytes::from_owner(BudgetedBody { body, _held: held });
         *cache = Some(CachedBody {
             version,
             limit,
             built: now,
             body: body.clone(),
         });
-        body
+        Some(body)
     }
 }
 
@@ -244,8 +310,9 @@ mod tests {
         let get = |limit: usize, at: Instant| {
             ring.cached_body(limit, at, age, |recs| {
                 builds.set(builds.get() + 1);
-                Bytes::from(recs.len().to_string())
+                recs.len().to_string().into_bytes()
             })
+            .unwrap()
         };
         let first = get(5, t0);
         // Unchanged ring: reused even long after the window.
@@ -262,5 +329,43 @@ mod tests {
         assert_eq!(builds.get(), 3);
         assert_eq!(get(5, t0 + Duration::from_millis(1500)).as_ref(), b"2");
         assert_eq!(builds.get(), 4);
+    }
+
+    /// Every inbound gossip message is recorded before it is validated, so
+    /// any gossip peer can send the ring messages of the largest size the
+    /// transport accepts. The ring must keep within its byte ceiling; by
+    /// its count alone, 256 such messages hold 4 GiB on an archive.
+    #[test]
+    fn max_size_gossip_stays_within_the_ring_byte_ceiling() {
+        // The ring's ceiling, written out so the base builds this test.
+        const CEILING: usize = 64 << 20;
+        let max = quil_p2p::protocol::MAX_MESSAGE_SIZE;
+        let ring = RecentMessageRing::new(DEFAULT_CAPACITY);
+        let payload = vec![0xA5; max];
+        let sent = 8u8;
+        for i in 0..sent {
+            ring.push_received(&[i], &[0xBB], &payload);
+        }
+        let held = ring.snapshot(0);
+        let bytes: usize = held
+            .iter()
+            .map(|r| r.from.len() + r.bitmask.len() + r.data.len())
+            .sum();
+        println!(
+            "REACH messages-bound ring held={bytes} records={}",
+            held.len()
+        );
+        assert!(
+            bytes <= CEILING,
+            "VULNERABLE: {sent} max-size gossip messages left the ring holding {} MiB \
+             in {} records (ceiling {} MiB); {DEFAULT_CAPACITY} of them would hold {} MiB",
+            bytes >> 20,
+            held.len(),
+            CEILING >> 20,
+            (DEFAULT_CAPACITY * max) >> 20,
+        );
+        // The newest message is kept whole.
+        assert_eq!(held[0].from.as_ref(), &[sent - 1]);
+        assert_eq!(held[0].data.len(), max);
     }
 }
