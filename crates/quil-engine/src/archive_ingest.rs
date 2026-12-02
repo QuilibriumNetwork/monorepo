@@ -2850,6 +2850,7 @@ impl ArchiveAppShardIngest {
                 "archive materialized shard frame"
             );
             let took = started.elapsed();
+            record_materialize_steps(requests, took, &materialized.steps);
             if took >= self.slow_materialization {
                 let steps = &materialized.steps;
                 // `global_frame` 0: materialized as gossip arrived, not
@@ -4528,6 +4529,50 @@ fn log_address(address: &[u8]) -> String {
             address.len()
         )
     }
+}
+
+/// What the application frames one thread materialized spent, step by step,
+/// since the sum was last taken ([`take_materialize_steps`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaterializeStepSum {
+    pub frames: u32,
+    /// Frames that carried no request.
+    pub empty: u32,
+    /// Each materialization whole, from its world-size read to its log line.
+    pub total: Duration,
+    pub preverify: Duration,
+    pub pricing: Duration,
+    pub process: Duration,
+    /// The commit step: placed-coin fold, accumulator report, CRDT commit.
+    pub commit: Duration,
+}
+
+thread_local! {
+    static MATERIALIZE_STEPS: std::cell::RefCell<MaterializeStepSum> =
+        std::cell::RefCell::new(MaterializeStepSum::default());
+}
+
+fn record_materialize_steps(
+    requests: usize,
+    took: Duration,
+    steps: &crate::app_engine::MaterializeSteps,
+) {
+    MATERIALIZE_STEPS.with(|sum| {
+        let mut sum = sum.borrow_mut();
+        sum.frames += 1;
+        sum.empty += u32::from(requests == 0);
+        sum.total += took;
+        sum.preverify += steps.preverify;
+        sum.pricing += steps.pricing;
+        sum.process += steps.process;
+        sum.commit += steps.commit;
+    });
+}
+
+/// This thread's application-frame materializations since the sum was last
+/// taken, and start it again.
+pub fn take_materialize_steps() -> MaterializeStepSum {
+    MATERIALIZE_STEPS.with(|sum| std::mem::take(&mut *sum.borrow_mut()))
 }
 
 /// Lock `ingest`, marking the wait on this thread's probe when another

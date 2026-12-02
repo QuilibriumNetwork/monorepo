@@ -212,13 +212,14 @@ pub(crate) fn configured_peers_in_family<'a>(
 }
 
 /// An accepted direct message's answer channel, resolved with the
-/// application's answer.
+/// application's answer and the connection that holds it.
 type DirectHold = std::pin::Pin<
     Box<
         dyn std::future::Future<
                 Output = (
                     libp2p::request_response::ResponseChannel<crate::direct::DirectAnswer>,
                     crate::direct::DirectAnswer,
+                    libp2p::swarm::ConnectionId,
                 ),
             > + Send,
     >,
@@ -805,7 +806,7 @@ impl P2PNode {
                     ],
                     libp2p::request_response::Config::default()
                         .with_request_timeout(crate::direct::DIRECT_REQUEST_TIMEOUT)
-                        .with_max_concurrent_streams(256),
+                        .with_max_concurrent_streams(crate::direct::MAX_CONCURRENT_STREAMS),
                 );
 
                 Ok(NodeBehaviour {
@@ -982,11 +983,14 @@ impl P2PNode {
 
         let direct_stats: std::sync::Arc<crate::direct::DirectStats> = Default::default();
         let loop_direct_stats = direct_stats.clone();
+        let direct_answers: SharedDirectAnswers = Default::default();
+        let loop_direct_answers = direct_answers.clone();
         let gossip_traffic = swarm.behaviour().blossomsub.traffic();
         let loop_gossip_traffic = gossip_traffic.clone();
         sup.spawn("p2p-swarm", move |cancel_token| async move {
             debug!("P2P swarm event loop started");
             let direct_stats = loop_direct_stats;
+            let direct_answers = loop_direct_answers;
             // One `gossip traffic by class` line per interval.
             let mut traffic_timer = tokio::time::interval_at(
                 tokio::time::Instant::now() + crate::gossip_traffic::LOG_INTERVAL,
@@ -994,15 +998,15 @@ impl P2PNode {
             );
             traffic_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut traffic_logged = loop_gossip_traffic.snapshot();
-            // Direct delivery state: sends awaiting their outcome, by bitmask;
+            // Direct delivery state: sends awaiting their outcome, by bitmask,
+            // with when each was sent;
             // peers that lack the protocol or answer only "queued" on a bitmask
             // (until `UNSUPPORTED_RETRY_AFTER`); and the bitmasks this node takes
             // direct messages on.
             let mut direct_pending: std::collections::HashMap<
                 libp2p::request_response::OutboundRequestId,
-                (Vec<u8>, oneshot::Sender<crate::direct::DirectOutcome>),
+                (Vec<u8>, bool, std::time::Instant, oneshot::Sender<crate::direct::DirectOutcome>),
             > = std::collections::HashMap::new();
-            let mut direct_answers = crate::direct::DirectAnswers::default();
             let mut direct_allowed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
             // Per-peer budgets of inbound direct messages, and the receive
             // queue's share kept for gossip ([`crate::direct::DirectAdmission`]).
@@ -1011,6 +1015,15 @@ impl P2PNode {
             // with the channel its answer goes back on.
             let mut direct_holds: futures::stream::FuturesUnordered<DirectHold> =
                 futures::stream::FuturesUnordered::new();
+            // Of them, those each connection holds, and one summary line per
+            // interval of what was refused or dropped at a stream cap.
+            let mut direct_held = crate::direct::DirectHeld::default();
+            let mut held_timer = tokio::time::interval_at(
+                tokio::time::Instant::now() + DIRECT_HELD_SUMMARY_EVERY,
+                DIRECT_HELD_SUMMARY_EVERY,
+            );
+            held_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut streams_dropped = crate::direct::inbound_streams_dropped();
             let mut bootstrapped = false;
             let mut discovery_timer = tokio::time::interval(DISCOVERY_INTERVAL);
             discovery_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1043,11 +1056,20 @@ impl P2PNode {
                         debug!("P2P swarm shutting down — supervisor cancelled");
                         break;
                     }
-                    Some((channel, answer)) = direct_holds.next(), if !direct_holds.is_empty() => {
+                    Some((channel, answer, connection)) = direct_holds.next(), if !direct_holds.is_empty() => {
+                        direct_held.release(connection);
                         if answer == crate::direct::DirectAnswer::Refused {
                             direct_stats.received_untaken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         let _ = swarm.behaviour_mut().direct.send_response(channel, answer);
+                    }
+                    _ = held_timer.tick() => {
+                        let dropped_total = crate::direct::inbound_streams_dropped();
+                        let dropped = dropped_total.saturating_sub(streams_dropped);
+                        streams_dropped = dropped_total;
+                        if let Some(summary) = direct_held.take_summary(dropped) {
+                            summary.log(DIRECT_HELD_SUMMARY_EVERY);
+                        }
                     }
                     _ = traffic_timer.tick() => {
                         let now = loop_gossip_traffic.snapshot();
@@ -1538,12 +1560,15 @@ impl P2PNode {
                                     use crate::direct::DirectOutcome;
                                     use libp2p::request_response::{Event, Message, OutboundFailure};
                                     match event {
-                                        Event::Message { peer, message: Message::Request { request, channel, .. }, .. } => {
+                                        Event::Message { peer, connection_id, message: Message::Request { request, channel, .. } } => {
                                             // Delivered as a gossip message on its bitmask would
                                             // be, from the authenticated connection's peer, and
-                                            // answered once the application takes it.
+                                            // answered once the application takes it; refused
+                                            // at once while its connection holds its share of
+                                            // the stream cap untaken.
                                             let (ack, answered) = crate::direct::DirectAck::new();
                                             let accepted = direct_allowed.contains(&request.bitmask)
+                                                && direct_held.admit(peer, connection_id)
                                                 && direct_admission.admit(peer, msg_tx.capacity(), std::time::Instant::now())
                                                 && msg_tx.try_send(ReceivedMessage {
                                                     bitmask: request.bitmask,
@@ -1556,9 +1581,10 @@ impl P2PNode {
                                             let counter = if accepted { &direct_stats.received } else { &direct_stats.received_refused };
                                             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                             if accepted {
+                                                direct_held.hold(connection_id);
                                                 direct_holds.push(Box::pin(async move {
                                                     let answer = tokio::time::timeout(crate::direct::DIRECT_TAKE_WAIT, answered).await;
-                                                    (channel, answer.ok().and_then(Result::ok).unwrap_or(crate::direct::DirectAnswer::Refused))
+                                                    (channel, answer.ok().and_then(Result::ok).unwrap_or(crate::direct::DirectAnswer::Refused), connection_id)
                                                 }));
                                             } else {
                                                 let _ = swarm.behaviour_mut().direct.send_response(
@@ -1568,9 +1594,9 @@ impl P2PNode {
                                             }
                                         }
                                         Event::Message { peer, message: Message::Response { request_id, response }, .. } => {
-                                            if let Some((bitmask, ack)) = direct_pending.remove(&request_id) {
+                                            if let Some((bitmask, needs_taken, sent, ack)) = direct_pending.remove(&request_id) {
                                                 let outcome = DirectOutcome::answered(response);
-                                                direct_answers.note(peer, &bitmask, outcome, std::time::Instant::now());
+                                                lock_answers(&direct_answers).note(peer, &bitmask, outcome, needs_taken, sent, std::time::Instant::now());
                                                 direct_stats.note(outcome);
                                                 let _ = ack.send(outcome);
                                             }
@@ -1579,7 +1605,8 @@ impl P2PNode {
                                             let outcome = match error {
                                                 OutboundFailure::UnsupportedProtocols => {
                                                     // Kept per peer: the bitmask does not matter.
-                                                    direct_answers.note(peer, &[], DirectOutcome::Unsupported, std::time::Instant::now());
+                                                    let now = std::time::Instant::now();
+                                                    lock_answers(&direct_answers).note(peer, &[], DirectOutcome::Unsupported, false, now, now);
                                                     DirectOutcome::Unsupported
                                                 }
                                                 OutboundFailure::DialFailure => DirectOutcome::NotConnected,
@@ -1588,7 +1615,7 @@ impl P2PNode {
                                                     DirectOutcome::Failed
                                                 }
                                             };
-                                            if let Some((_, ack)) = direct_pending.remove(&request_id) {
+                                            if let Some((_, _, _, ack)) = direct_pending.remove(&request_id) {
                                                 direct_stats.note(outcome);
                                                 let _ = ack.send(outcome);
                                             }
@@ -1712,7 +1739,8 @@ impl P2PNode {
                                 use crate::direct::DirectOutcome;
                                 // Only an existing connection: no dial, so a send
                                 // never waits on reaching a peer behind NAT.
-                                let refused = if let Some(skipped) = direct_answers.skip(&peer, &bitmask, needs_taken, std::time::Instant::now()) {
+                                let skipped = lock_answers(&direct_answers).skip(&peer, &bitmask, needs_taken, std::time::Instant::now());
+                                let refused = if let Some(skipped) = skipped {
                                     Some(skipped)
                                 } else if !swarm.is_connected(&peer) {
                                     Some(DirectOutcome::NotConnected)
@@ -1729,7 +1757,7 @@ impl P2PNode {
                                             &peer,
                                             crate::direct::DirectRequest { bitmask: bitmask.clone(), data },
                                         );
-                                        direct_pending.insert(id, (bitmask, ack));
+                                        direct_pending.insert(id, (bitmask, needs_taken, std::time::Instant::now(), ack));
                                     }
                                 }
                             }
@@ -1809,6 +1837,7 @@ impl P2PNode {
                 peer_count,
                 metrics_registry,
                 direct_stats,
+                direct_answers,
                 gossip_traffic,
                 global_frame_gate: Default::default(),
             },
@@ -1849,6 +1878,10 @@ pub const BEFORE_A_TICK: Duration = Duration::from_secs(DISCOVERY_INTERVAL.as_se
 /// How often the node runs peer discovery and re-dials a bootstrap peer it
 /// is not connected to; the first round runs at the start.
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often the swarm logs inbound direct messages refused or dropped at a
+/// stream cap ([`crate::direct::HeldSummary`]), when there were any.
+const DIRECT_HELD_SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
 /// Discovery ticks between repeats of the no-listener warning: about an
 /// hour.
@@ -1944,6 +1977,19 @@ async fn wait_for_bound_port(
     }
 }
 
+/// [`crate::direct::DirectAnswers`], shared by the swarm event loop, which
+/// keeps it, and [`P2PHandle::direct_skip`], which reads it.
+type SharedDirectAnswers = std::sync::Arc<std::sync::Mutex<crate::direct::DirectAnswers>>;
+
+/// The shared record, even if a holder panicked: it holds only timestamps.
+fn lock_answers(
+    answers: &SharedDirectAnswers,
+) -> std::sync::MutexGuard<'_, crate::direct::DirectAnswers> {
+    answers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[derive(Clone)]
 pub struct P2PHandle {
     pub peer_id: PeerId,
@@ -1961,6 +2007,8 @@ pub struct P2PHandle {
     /// rendered on demand via [`render_metrics`](Self::render_metrics).
     metrics_registry: crate::metrics::SharedRegistry,
     direct_stats: std::sync::Arc<crate::direct::DirectStats>,
+    /// The peers direct sends skip, kept by the swarm event loop.
+    direct_answers: SharedDirectAnswers,
     /// This process's gossip traffic by class, counted by the swarm.
     gossip_traffic: std::sync::Arc<crate::gossip_traffic::GossipTraffic>,
     /// GLOBAL_FRAME admission state, shared by the gossip validator and the
@@ -2361,6 +2409,24 @@ impl P2PHandle {
             .unwrap_or(crate::direct::DirectOutcome::Failed)
     }
 
+    /// What a direct send to `peer` on `bitmask` would get now without being
+    /// sent, if anything ([`crate::direct::DirectAnswers::skip`]): the
+    /// record the send itself would consult, for a caller deciding before it
+    /// sends whether only gossip can serve that peer.
+    pub fn direct_skip(
+        &self,
+        peer: &PeerId,
+        bitmask: &[u8],
+        needs_taken: bool,
+    ) -> Option<crate::direct::DirectOutcome> {
+        lock_answers(&self.direct_answers).skip(
+            peer,
+            bitmask,
+            needs_taken,
+            std::time::Instant::now(),
+        )
+    }
+
     /// Accept direct messages on `bitmask` (delivered like its gossip).
     pub async fn allow_direct(&self, bitmask: Vec<u8>) {
         let _ = self.cmd_tx.send(P2PCommand::AllowDirect(bitmask)).await;
@@ -2477,6 +2543,7 @@ impl P2PHandle {
                 prometheus_client::registry::Registry::default(),
             )),
             direct_stats: Default::default(),
+            direct_answers: Default::default(),
             gossip_traffic: Default::default(),
             global_frame_gate: Default::default(),
         }

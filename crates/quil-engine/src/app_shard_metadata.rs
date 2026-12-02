@@ -564,6 +564,12 @@ pub fn compute_storage_confirm(
 /// needs none.
 pub use quil_types::consensus::{storage_snapshot_grace, RENEWAL_INCLUSION_FRAMES};
 
+/// The GLOBAL frame from which `epoch`'s renewal counts its grace as passed
+/// (`frame >= renewal_grace_frame`): every reader of the grace takes it here.
+pub(crate) fn renewal_grace_frame(epoch: u64) -> u64 {
+    quil_types::consensus::storage_snapshot_frame(epoch).saturating_add(storage_snapshot_grace())
+}
+
 /// Ask for the snapshot of each of a seat's `filters` (its shard, then the
 /// shards a change creates from it) that `member` has not encoded for
 /// `epoch` and whose `snapshots` sources are known, to encode in the
@@ -679,8 +685,7 @@ fn snapshot_storage_confirm(
         ConfirmLeafRoots, LeafRootEntry,
     };
     let unavailable = |what: String| quil_types::error::QuilError::ExecutionUnavailable(what);
-    let grace_frame =
-        quil_types::consensus::storage_snapshot_frame(epoch) + storage_snapshot_grace();
+    let grace_frame = renewal_grace_frame(epoch);
     crate::storage_snapshot::note_global_frame(frame_number);
     if frame_number >= grace_frame {
         // Encodes still running are stopped, their memory free for others.
@@ -987,8 +992,7 @@ mod tests {
             &filter,
             std::time::Duration::from_secs(30)
         ));
-        let grace_frame =
-            quil_types::consensus::storage_snapshot_frame(epoch) + storage_snapshot_grace();
+        let grace_frame = renewal_grace_frame(epoch);
         let replicas = quil_store::replica_store::ReplicaStore::new(Arc::new(
             quil_store::RocksDb::open_in_memory().unwrap(),
         ));

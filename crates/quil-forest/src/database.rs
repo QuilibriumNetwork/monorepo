@@ -85,11 +85,90 @@ pub(crate) struct DatabaseInner {
     /// later database, even one reopened at the same path.
     instance: u64,
     watched: Option<Vec<Vec<u8>>>,
+    /// [`WriteLedger::watched`], readable without the write barrier. Set
+    /// under the barrier once a watched write has landed, so a reader can
+    /// see the database hold a write this does not count yet, never a count
+    /// whose write it cannot see.
+    watched_now: AtomicU64,
+    /// The last write under the watched prefixes no [`capture_watched_write`]
+    /// saw. Set under the write barrier; its lock is taken under no other.
+    uncaptured: Mutex<Option<UncapturedWatchedWrite>>,
     /// How long this store's writes took ([`CoordinatedDb::take_write_times`]).
     times: WriteTimes,
 }
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Whether an [`UncapturedWatchedWrite`] keeps its writer's stack.
+static TRACE_UNCAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep the stack of every write under the watched prefixes that no
+/// [`capture_watched_write`] sees, so a cache those writes drop can name
+/// the code that made them. Off by default: a stack costs microseconds.
+pub fn trace_uncaptured_watched_writes(on: bool) {
+    TRACE_UNCAPTURED.store(on, Ordering::Relaxed);
+}
+
+/// A write under a database's watched prefixes that no
+/// [`capture_watched_write`] saw: one a cache of watched rows cannot account
+/// for, so it drops them.
+#[derive(Clone, Debug)]
+pub struct UncapturedWatchedWrite {
+    /// The watched sequence after it.
+    pub sequence: u64,
+    /// Where it was made, as far as `#[track_caller]` reaches.
+    pub at: &'static Location<'static>,
+    /// The writing thread's name, when it has one.
+    pub thread: Option<String>,
+    /// The watched keys it wrote, when they were listed.
+    pub keys: Option<usize>,
+    /// The writer's stack, under [`trace_uncaptured_watched_writes`].
+    pub stack: Option<Arc<std::backtrace::Backtrace>>,
+}
+
+impl UncapturedWatchedWrite {
+    #[track_caller]
+    fn here(sequence: u64, keys: Option<usize>) -> Self {
+        Self {
+            sequence,
+            at: Location::caller(),
+            thread: std::thread::current().name().map(str::to_string),
+            keys,
+            stack: TRACE_UNCAPTURED
+                .load(Ordering::Relaxed)
+                .then(|| Arc::new(std::backtrace::Backtrace::force_capture())),
+        }
+    }
+
+    /// The writer in one line: its thread and where it wrote.
+    pub fn writer(&self) -> String {
+        format!(
+            "{} at {}",
+            self.thread.as_deref().unwrap_or("unnamed thread"),
+            self.at
+        )
+    }
+
+    /// The stack's frames in this workspace's crates, outermost last, at
+    /// most `max`; empty without a stack.
+    pub fn workspace_frames(&self, max: usize) -> Vec<String> {
+        let Some(stack) = self.stack.as_ref() else {
+            return Vec::new();
+        };
+        stack
+            .to_string()
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.contains("quil_")
+                    && !line.contains("quil_forest::database")
+                    && !line.starts_with("at ")
+            })
+            .take(max)
+            .map(str::to_string)
+            .collect()
+    }
+}
 
 impl DatabaseInner {
     /// The bytes of the store's SST files as RocksDB counts them (no
@@ -284,6 +363,70 @@ impl WriteTimes {
 thread_local! {
     /// How long this thread's store writes took.
     static THREAD_WRITE_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The watched write this thread made while [`capture_watched_write`]
+    /// runs; `None` outside one.
+    static THREAD_WATCHED_WRITE: std::cell::RefCell<Option<WatchedCapture>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What [`capture_watched_write`] saw this thread write under a database's
+/// watched prefixes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WatchedCapture {
+    /// No write of a watched key.
+    #[default]
+    None,
+    /// One batch wrote watched keys, as the write barrier recorded it.
+    Batch(WatchedBatch),
+    /// More than one batch, or a batch whose watched writes cannot be listed
+    /// key by key (a range deletion, a failed write, a batch that does not
+    /// parse): what changed is unknown.
+    Unknown,
+}
+
+/// One batch's watched writes, recorded under the write barrier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedBatch {
+    /// [`CoordinatedDb::instance`] of the database written.
+    pub database: u64,
+    /// The watched sequence before the batch: the sequence after the last
+    /// earlier write of a watched key.
+    pub before: u64,
+    /// The watched sequence after the batch.
+    pub after: u64,
+    /// Every watched key the batch put, merged or deleted.
+    pub keys: Vec<Vec<u8>>,
+}
+
+/// Run `f`, and report the watched write this thread made in it. A cache of
+/// watched rows can then tell its own write from any other: none came
+/// between the cache's last known sequence and `before`, and only `keys`
+/// changed up to `after`.
+pub fn capture_watched_write<R>(f: impl FnOnce() -> R) -> (R, WatchedCapture) {
+    let previous = THREAD_WATCHED_WRITE.with(|slot| slot.replace(Some(WatchedCapture::None)));
+    let result = f();
+    let captured = THREAD_WATCHED_WRITE
+        .with(|slot| slot.replace(previous))
+        .unwrap_or_default();
+    (result, captured)
+}
+
+fn capture_armed() -> bool {
+    THREAD_WATCHED_WRITE.with(|slot| slot.borrow().is_some())
+}
+
+/// Record a watched write on this thread, if [`capture_watched_write`] runs.
+fn note_watched_write(batch: Option<WatchedBatch>) {
+    THREAD_WATCHED_WRITE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(captured) = slot.as_mut() else {
+            return;
+        };
+        *captured = match (&*captured, batch) {
+            (WatchedCapture::None, Some(batch)) => WatchedCapture::Batch(batch),
+            _ => WatchedCapture::Unknown,
+        };
+    });
 }
 
 /// How long this thread's writes to any store took since it started: the
@@ -602,6 +745,8 @@ impl CoordinatedDb {
             state,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             watched,
+            watched_now: AtomicU64::new(general),
+            uncaptured: Mutex::new(None),
             times: WriteTimes::default(),
         });
         let mut open = OPEN_STORES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -617,6 +762,36 @@ impl CoordinatedDb {
 
     pub(crate) fn watched_prefixes(&self) -> Option<&[Vec<u8>]> {
         self.0.watched.as_deref()
+    }
+
+    /// The sequence after the last write that may have written a watched
+    /// key, read without the write barrier; `None` when no keys are watched.
+    /// It can lag a write that has just landed, never lead one.
+    pub fn watched_sequence(&self) -> Option<u64> {
+        self.0
+            .watched
+            .as_ref()
+            .map(|_| self.0.watched_now.load(Ordering::Acquire))
+    }
+
+    /// The last write under the watched prefixes that no
+    /// [`capture_watched_write`] saw; `None` before one.
+    pub fn last_uncaptured_watched_write(&self) -> Option<UncapturedWatchedWrite> {
+        self.0
+            .uncaptured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    #[track_caller]
+    fn note_uncaptured(&self, sequence: u64, keys: Option<usize>) {
+        let write = UncapturedWatchedWrite::here(sequence, keys);
+        *self
+            .0
+            .uncaptured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(write);
     }
 
     /// Whether every write under these prefixes advances the watched sequence.
@@ -932,6 +1107,11 @@ impl CoordinatedDb {
         let caught_up = self.0.db.try_catch_up_with_primary();
         let sequence = self.0.db.latest_sequence_number();
         guard.ledger.watched = sequence;
+        self.0.watched_now.store(sequence, Ordering::Release);
+        if !capture_armed() {
+            self.note_uncaptured(sequence, None);
+        }
+        note_watched_write(None);
         if let Some(journal) = guard.ledger.journal.as_mut() {
             *journal = WatchedJournal::starting_at(sequence);
         }
@@ -964,6 +1144,7 @@ impl Drop for DatabaseWriteGuard<'_> {
 }
 
 impl DatabaseWriteGuard<'_> {
+    #[track_caller]
     fn write_raw(
         &mut self,
         mut batch: WriteBatch,
@@ -991,8 +1172,10 @@ impl DatabaseWriteGuard<'_> {
                 batch.put(crate::local_projection_invalid_key(namespace), b"1");
             }
         }
-        // Keys are listed only for a journal someone reads.
-        let list = self.ledger.journal.is_some();
+        // Keys are listed only for a journal someone reads, or a capture.
+        let capturing = capture_armed();
+        let list = self.ledger.journal.is_some() || capturing;
+        let before = self.ledger.watched;
         let watched = self
             .database
             .0
@@ -1014,15 +1197,35 @@ impl DatabaseWriteGuard<'_> {
             // Recorded even for a failed write, whose durable effect is unknown.
             let sequence = self.database.0.db.latest_sequence_number();
             self.ledger.watched = sequence;
+            self.database
+                .0
+                .watched_now
+                .store(sequence, Ordering::Release);
+            let watched = if written.is_ok() {
+                watched
+            } else {
+                WatchedWrite::Unlisted
+            };
+            if !capturing {
+                let keys = match &watched {
+                    WatchedWrite::Keys(keys) if list => Some(keys.len()),
+                    _ => None,
+                };
+                self.database.note_uncaptured(sequence, keys);
+            }
+            if capturing {
+                note_watched_write(match &watched {
+                    WatchedWrite::Keys(keys) => Some(WatchedBatch {
+                        database: self.database.0.instance,
+                        before,
+                        after: sequence,
+                        keys: keys.clone(),
+                    }),
+                    WatchedWrite::None | WatchedWrite::Unlisted => None,
+                });
+            }
             if let Some(journal) = self.ledger.journal.as_mut() {
-                journal.record(
-                    sequence,
-                    if written.is_ok() {
-                        watched
-                    } else {
-                        WatchedWrite::Unlisted
-                    },
-                );
+                journal.record(sequence, watched);
             }
         }
         if let Err(error) = written {
@@ -1111,6 +1314,7 @@ impl DatabaseWriteGuard<'_> {
         Ok(())
     }
 
+    #[track_caller]
     pub(crate) fn commit_execution(
         &mut self,
         source: &CoordinatedDb,
@@ -1379,6 +1583,125 @@ mod watched_write_tests {
         assert_eq!(plain.lock_writes().unwrap().watched_write_sequence(), None);
         assert_eq!(plain.current_capture_point().unwrap(), None);
         assert_ne!(plain.instance(), db.instance());
+        assert_eq!(plain.watched_sequence(), None);
+    }
+
+    /// The barrier-free watched sequence follows the ledger, and a capture
+    /// reports its thread's one watched batch exactly: the sequence before
+    /// it, after it, and its watched keys, put or deleted.
+    #[test]
+    fn a_capture_reports_this_threads_watched_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            CoordinatedDb::with_watched_prefixes(DB::open_default(dir.path()).unwrap(), prefixes());
+        let watched =
+            |db: &CoordinatedDb| db.lock_writes().unwrap().watched_write_sequence().unwrap();
+        assert_eq!(db.watched_sequence(), Some(watched(&db)));
+        db.put([0x21, 0x01, 1], b"v").unwrap();
+        assert_eq!(db.watched_sequence(), Some(watched(&db)));
+        let before = watched(&db);
+
+        // An unwatched write alone captures nothing and moves nothing.
+        let ((), captured) = capture_watched_write(|| db.put([0x05], b"v").unwrap());
+        assert_eq!(captured, WatchedCapture::None);
+        assert_eq!(db.watched_sequence(), Some(before));
+
+        let ((), captured) = capture_watched_write(|| {
+            let mut batch = WriteBatch::default();
+            batch.put([0x21, 0x01, 2], b"two");
+            batch.put([0x06], b"unwatched");
+            batch.delete([0x20, 0x01, 0xff, 3]);
+            db.write(batch).unwrap();
+        });
+        let after = db.latest_sequence_number();
+        assert_eq!(
+            captured,
+            WatchedCapture::Batch(WatchedBatch {
+                database: db.instance(),
+                before,
+                after,
+                keys: vec![vec![0x21, 0x01, 2], vec![0x20, 0x01, 0xff, 3]],
+            })
+        );
+        assert_eq!(db.watched_sequence(), Some(after));
+
+        // Two watched batches, a range deletion over a watched key and an
+        // unparseable batch are all unknown.
+        let ((), captured) = capture_watched_write(|| {
+            db.put([0x21, 0x01, 4], b"v").unwrap();
+            db.put([0x21, 0x01, 5], b"v").unwrap();
+        });
+        assert_eq!(captured, WatchedCapture::Unknown);
+        let ((), captured) = capture_watched_write(|| {
+            let mut batch = WriteBatch::default();
+            batch.delete_range(&[0x21, 0x01][..], &[0x21, 0x02][..]);
+            db.write(batch).unwrap();
+        });
+        assert_eq!(captured, WatchedCapture::Unknown);
+        assert_eq!(db.watched_sequence(), Some(db.latest_sequence_number()));
+
+        // Another thread's write is not this thread's.
+        let ((), captured) = capture_watched_write(|| {
+            std::thread::scope(|s| {
+                s.spawn(|| db.put([0x21, 0x01, 6], b"v").unwrap());
+            });
+        });
+        assert_eq!(captured, WatchedCapture::None);
+        // Nested captures each see their own writes; the outer one resumes.
+        let (inner, outer) = capture_watched_write(|| {
+            capture_watched_write(|| db.put([0x21, 0x01, 7], b"v").unwrap()).1
+        });
+        assert!(matches!(inner, WatchedCapture::Batch(_)));
+        assert_eq!(outer, WatchedCapture::None);
+    }
+
+    /// A watched write no capture sees is recorded with its writer: its
+    /// sequence, the caller's location, its thread and, when traced, its
+    /// stack. A captured one, or an unwatched one, leaves the record as it is.
+    #[test]
+    fn an_uncaptured_watched_write_names_its_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            CoordinatedDb::with_watched_prefixes(DB::open_default(dir.path()).unwrap(), prefixes());
+        assert!(db.last_uncaptured_watched_write().is_none());
+        let line = line!() + 1;
+        db.put([0x21, 0x01, 1], b"v").unwrap();
+        let write = db.last_uncaptured_watched_write().unwrap();
+        assert_eq!(write.sequence, db.watched_sequence().unwrap());
+        assert_eq!((write.at.file(), write.at.line()), (file!(), line));
+        assert_eq!(
+            write.keys, None,
+            "keys are listed for a journal or a capture"
+        );
+        assert!(write.stack.is_none(), "stacks are kept only when traced");
+
+        capture_watched_write(|| db.put([0x21, 0x01, 2], b"v").unwrap());
+        db.put([0x05], b"unwatched").unwrap();
+        assert_eq!(
+            db.last_uncaptured_watched_write().unwrap().sequence,
+            write.sequence
+        );
+
+        trace_uncaptured_watched_writes(true);
+        std::thread::Builder::new()
+            .name("watched-writer".into())
+            .spawn({
+                let db = db.clone();
+                move || {
+                    let mut batch = WriteBatch::default();
+                    batch.put([0x21, 0x01, 3], b"v");
+                    db.write(batch).unwrap();
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        trace_uncaptured_watched_writes(false);
+        let write = db.last_uncaptured_watched_write().unwrap();
+        assert_eq!(write.sequence, db.watched_sequence().unwrap());
+        assert_eq!(write.thread.as_deref(), Some("watched-writer"));
+        assert!(write.writer().starts_with("watched-writer at "));
+        assert!(write.stack.is_some());
     }
 
     /// A reader of the watched rows can list exactly the keys written since

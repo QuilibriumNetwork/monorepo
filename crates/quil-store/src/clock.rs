@@ -2001,6 +2001,54 @@ mod tests {
         );
     }
 
+    /// The highest certified candidate in a range, found from headers alone:
+    /// candidates without a certificate (proposals and votes) above it are
+    /// passed over, the range bounds it, and none in range answers `None`.
+    #[test]
+    fn the_highest_certified_candidate_passes_over_uncertified_ones() {
+        use store::ClockStore;
+        let s = test_db();
+        let candidate = |n: u64, certified: bool| {
+            let mut frame = cached_frame(n);
+            let header = frame.header.as_mut().unwrap();
+            header.output = vec![n as u8; 516];
+            header.public_key_signature_bls48581 =
+                certified.then(|| quil_types::proto::keys::Bls48581AggregateSignature {
+                    signature: vec![7; 74],
+                    ..Default::default()
+                });
+            frame.requests = vec![global::MessageBundle::default(); 2];
+            frame
+        };
+        assert_eq!(
+            s.highest_certified_global_clock_frame_candidate(0, u64::MAX)
+                .unwrap(),
+            None
+        );
+        for (n, certified) in [(10, true), (11, true), (12, false), (13, false)] {
+            let txn = s.new_transaction(false).unwrap();
+            s.put_global_clock_frame_candidate(&candidate(n, certified), txn.as_ref())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let highest = |min, max| {
+            s.highest_certified_global_clock_frame_candidate(min, max)
+                .unwrap()
+                .and_then(|frame| frame.header.map(|h| h.frame_number))
+        };
+        assert_eq!(highest(0, u64::MAX), Some(11));
+        assert_eq!(highest(10, 10), Some(10));
+        assert_eq!(highest(12, 13), None, "uncertified candidates only");
+        assert_eq!(highest(0, 9), None);
+        assert_eq!(highest(11, 10), None);
+        // The whole frame, its requests included.
+        assert_eq!(
+            s.highest_certified_global_clock_frame_candidate(0, 12)
+                .unwrap(),
+            Some(candidate(11, true))
+        );
+    }
+
     #[test]
     fn a_certificate_less_rewrite_keeps_the_stored_finalization_certificate() {
         use store::ClockStore;
@@ -2571,6 +2619,61 @@ impl store::ClockStore for RocksClockStore {
         }
         it.status().map_err(|e| QuilError::Store(e.to_string()))?;
         Ok(frames)
+    }
+    fn highest_certified_global_clock_frame_candidate(
+        &self,
+        min: u64,
+        max: u64,
+    ) -> Result<Option<proto::global::GlobalFrame>> {
+        use prost::Message as _;
+        // Proposals and votes kept as candidates above a certified frame are
+        // passed over one header each; past this many the answer is `None`.
+        const SCAN: usize = 256;
+        if min > max {
+            return Ok(None);
+        }
+        let prefix = [
+            encoding::CLOCK_FRAME,
+            encoding::CLOCK_GLOBAL_FRAME_CANDIDATE,
+        ];
+        let mut it = self.db.raw_iterator();
+        it.seek_for_prev(encoding::clock_global_frame_candidate_key(max, &[0xff; 32]));
+        for _ in 0..SCAN {
+            if !it.valid() {
+                break;
+            }
+            let (Some(key), Some(value)) = (it.key(), it.value()) else {
+                break;
+            };
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            if key.len() != 42 {
+                return Err(QuilError::Store("malformed global candidate key".into()));
+            }
+            let number = u64::from_be_bytes(key[2..10].try_into().unwrap());
+            if number < min {
+                break;
+            }
+            // The certificate rides in the header's signature field, as
+            // `put_global_clock_frame_candidate` keeps it.
+            let certified = proto::global::GlobalFrameHeader::decode(value).is_ok_and(|header| {
+                header.frame_number == number
+                    && header
+                        .public_key_signature_bls48581
+                        .as_ref()
+                        .is_some_and(|s| !s.signature.is_empty())
+            });
+            if certified {
+                let selector = key[10..].to_vec();
+                return self
+                    .get_global_clock_frame_candidate(number, &selector)
+                    .map(Some);
+            }
+            it.prev();
+        }
+        it.status().map_err(|e| QuilError::Store(e.to_string()))?;
+        Ok(None)
     }
     fn put_shard_frame_fee_total(
         &self,

@@ -67,7 +67,10 @@ jobs:
   # -----------------------------------------------------------------
   # version — the release version (VERSION, PATCH_NUMBER, subpatch) never
   # goes backwards: head against the pull request or merge-queue base, or
-  # the previous commit for a push. Read from the files; nothing builds.
+  # the previous commit for a push. VERSION_STRING matches the constants,
+  # and on a release branch vA.B.C.P (the PR or queue base, or the pushed
+  # branch) the head is release A.B.C.P. Read from the files; nothing
+  # builds.
   # -----------------------------------------------------------------
   version:
     name: version
@@ -83,11 +86,14 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           MQ_BASE: ${{ github.event.merge_group.base_sha }}
           PUSH_BEFORE: ${{ github.event.before }}
+          PR_BRANCH: ${{ github.base_ref }}
+          MQ_BRANCH: ${{ github.event.merge_group.base_ref }}
+          PUSH_BRANCH: ${{ github.ref_name }}
         run: |
           case $EVENT in
-            pull_request) base=$PR_BASE ;;
-            merge_group) base=$MQ_BASE ;;
-            *) base=$PUSH_BEFORE ;;
+            pull_request) base=$PR_BASE branch=$PR_BRANCH ;;
+            merge_group) base=$MQ_BASE branch=${MQ_BRANCH#refs/heads/} ;;
+            *) base=$PUSH_BEFORE branch=$PUSH_BRANCH ;;
           esac
           # A new branch has no previous push; compare with the parent.
           case $base in ''|0000000000000000000000000000000000000000) base=HEAD^ ;; esac
@@ -95,7 +101,7 @@ jobs:
             git fetch --no-tags --depth=1 origin "$base"
           fi
           scripts/tests/check-version-monotonic.test.sh
-          scripts/check-version-monotonic.sh "$base" HEAD
+          scripts/check-version-monotonic.sh --branch "$branch" "$base" HEAD
 
   # -----------------------------------------------------------------
   # build — compile every workspace target early, including test-only code.

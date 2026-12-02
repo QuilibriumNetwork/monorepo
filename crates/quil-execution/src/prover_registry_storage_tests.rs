@@ -996,3 +996,84 @@ fn a_canonical_registry_catches_up_with_rows_written_since_its_scan() {
         &branch_store, RegistryLimits::UNBOUNDED, None, overlay.capture_point()).unwrap();
     assert_eq!(branch.catch_up(&branch_store, journal).unwrap(), RegistryCatchUp::Skipped);
 }
+
+/// A canonical registry catching up after a CRDT commit takes the rows that
+/// commit wrote from the CRDT, as the store holds them, and reads the rest:
+/// it ends where a full refresh does, and only while no other write landed.
+#[test]
+fn a_catch_up_takes_the_rows_a_commit_wrote_from_its_crdt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = quil_store::RocksDb::open(dir.path()).unwrap();
+    let store = Arc::new(RocksHypergraphStore::new(db.inner()));
+    let crdt = quil_hypergraph::HypergraphCrdt::new(
+        store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
+        Arc::new(quil_types::crypto::NoopInclusionProver),
+    );
+    crdt.set_forest(quil_forest::Forest::with_namespace(db.inner(), quil_store::FOREST_NAMESPACE));
+    // As the materializer does: the journal lists what follows from here.
+    crdt.enable_watched_journal();
+    assert!(crdt.enable_committed_rows(
+        Arc::new(quil_store::encoding::prover_registry_row_of_key),
+        64 << 20,
+    ));
+    let put = |n: u8, status: u8| {
+        let key = make_vertex_key(n);
+        let location = quil_hypergraph::Location {
+            app_address: key[..32].try_into().unwrap(),
+            data_address: key[32..].try_into().unwrap(),
+        };
+        crdt.add_vertex(&location, &registry_prover_blob(status)).unwrap();
+    };
+    let journal = |database: u64, sequence: u64| {
+        (db.inner().instance() == database)
+            .then(|| db.inner().watched_writes_since(sequence).unwrap())
+            .flatten()
+    };
+    let view = |registry: &SharedProverRegistry| {
+        registry.read(|r| {
+            (r.distinct_provers(), r.resource_usage(),
+             [1u8, 2, 3].map(|n| r.get_prover_info(&[n; 32]).map(|p| p.status)))
+        })
+    };
+    let refreshed = || {
+        let full = SharedProverRegistry::new();
+        full.refresh_from_store(store.as_ref()).unwrap();
+        view(&full)
+    };
+    let answered = std::cell::Cell::new(0usize);
+    let known = |point: &quil_types::store::ScanPoint, phase: &str, address: &[u8; 32], max: usize| {
+        let row = crdt.committed_registry_row(point, phase, address, max);
+        answered.set(answered.get() + usize::from(row.is_some()));
+        row
+    };
+
+    put(1, 1);
+    crdt.commit(1).unwrap();
+    let registry = SharedProverRegistry::new();
+    registry.refresh_from_store(store.as_ref()).unwrap();
+
+    put(2, 1);
+    put(1, 0);
+    crdt.commit(2).unwrap();
+    assert_eq!(
+        registry.catch_up_knowing(store.as_ref(), journal, Some(&known)).unwrap(),
+        RegistryCatchUp::Updated { rows: 2 }
+    );
+    assert_eq!(answered.get(), 2, "both added rows came from the commit");
+    assert_eq!(view(&registry), refreshed());
+
+    // Another writer after the commit: every row is read from the store.
+    put(3, 1);
+    crdt.commit(3).unwrap();
+    store
+        .save_vertex_underlying("vertex", "adds", &quil_store::encoding::prover_registry_shard(),
+            &make_vertex_key(2), &registry_prover_blob(0))
+        .unwrap();
+    answered.set(0);
+    assert_eq!(
+        registry.catch_up_knowing(store.as_ref(), journal, Some(&known)).unwrap(),
+        RegistryCatchUp::Updated { rows: 2 }
+    );
+    assert_eq!(answered.get(), 0, "nothing answers after another write");
+    assert_eq!(view(&registry), refreshed());
+}

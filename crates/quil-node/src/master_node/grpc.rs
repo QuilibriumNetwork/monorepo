@@ -853,20 +853,49 @@ const SHARE_FULL_NOTE: &str = "share_full counts storage epoch proofs over their
                                the room within about 25 minutes: nothing to fix on this node for \
                                these";
 
-/// The open file limit of this process, as raised at startup.
-fn open_file_limit() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit only writes the limit into `lim`.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
-            return u64::from(lim.rlim_cur);
-        }
+/// The open files the peer listener derives its connection cap from: the
+/// process's limit less the table budget of its archive store
+/// ([`quil_store::open_files::archive_table_files`]).
+fn listener_fd_limit(fd_limit: u64, archive_table_files: u64) -> u64 {
+    fd_limit.saturating_sub(archive_table_files)
+}
+
+/// The peer listener's connection caps and the readings they came from.
+struct PeerListenerCaps {
+    limiter: Arc<quil_rpc::connection_limits::ConnectionLimiter>,
+    fd_limit: u64,
+    archive_table_files: u64,
+}
+
+/// The peer listener's connection caps (`quil_rpc::connection_limits`):
+/// per public source address and in all, each from `p2p` unless 0. The
+/// total is else derived from the soft open file limit under `limits` (1024
+/// when unreadable) less the archive store's table budget, so connections
+/// and tables never sum past the limit (`quil_store::open_files`).
+fn peer_listener_caps(
+    p2p: &quil_config::P2PConfig,
+    limits: &dyn quil_store::open_files::FileLimits,
+) -> PeerListenerCaps {
+    let fd_limit = limits.get().map_or(1024, |limit| limit.soft);
+    let archive_table_files = quil_store::open_files::archive_table_files();
+    let limiter = quil_rpc::connection_limits::ConnectionLimiter::new(
+        match p2p.stream_max_connections_per_source {
+            0 => quil_rpc::connection_limits::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            n => n,
+        },
+        match p2p.stream_max_connections {
+            0 => quil_rpc::connection_limits::default_max_connections(listener_fd_limit(
+                fd_limit,
+                archive_table_files,
+            )),
+            n => n,
+        },
+    );
+    PeerListenerCaps {
+        limiter,
+        fd_limit,
+        archive_table_files,
     }
-    1024
 }
 
 /// Requests one peer connection may carry at once. A compliant client queues
@@ -2672,9 +2701,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     // A standalone worker's shard consensus messages, delivered by this node
     // to the members they name (the worker's own connections cannot be
     // attributed to its committee key). Members not served directly get a
-    // topic copy sent from here, after the answer: the worker sends to the
-    // topic itself only when this node does not take the request (too many
-    // copies in flight, or an earlier build's "not delivered").
+    // topic copy sent from here: the worker sends to the topic itself only
+    // when this node does not take the request (too many copies in flight,
+    // or an earlier build's "not delivered").
     .with_shard_direct_relay({
         let p2p = p2p_handle.clone();
         let peers = super::direct_delivery::CommitteePeers::new(peer_info_cache.clone());
@@ -4776,24 +4805,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         let seed = mtls_seed.ok_or_else(|| anyhow::anyhow!(
             "peer gRPC requires an Ed448 identity — set `p2p.peerPrivKey` to a 57-byte hex seed (or 114-byte seed+pubkey). Without it no peer can authenticate against this node.",
         ))?;
-        // Connection caps (see `quil_rpc::connection_limits`): per public
-        // source address and in all, the total derived from the open file
-        // limit unless configured, with a reserve for privileged peers.
-        let fd_limit = open_file_limit();
-        let limiter = quil_rpc::connection_limits::ConnectionLimiter::new(
-            match config.p2p.stream_max_connections_per_source {
-                0 => quil_rpc::connection_limits::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
-                n => n,
-            },
-            match config.p2p.stream_max_connections {
-                0 => quil_rpc::connection_limits::default_max_connections(fd_limit),
-                n => n,
-            },
-        );
+        // Connection caps: per public source address and in all, with a
+        // reserve for privileged peers; the total from what the open file
+        // limit leaves after an archive's table budget unless configured.
+        let PeerListenerCaps {
+            limiter,
+            fd_limit,
+            archive_table_files,
+        } = peer_listener_caps(&config.p2p, &quil_store::open_files::ProcessLimit);
         info!(
             max_connections = limiter.total(),
             max_per_source = limiter.per_source(),
             open_file_limit = fd_limit,
+            archive_table_files,
             "peer gRPC listener connection caps"
         );
         // This node's identity, the configured GLOBAL committee (the
@@ -5391,6 +5415,111 @@ fn committed_global_app_heads(
             }))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod listener_fd_limit_tests {
+    use quil_rpc::connection_limits::{default_max_connections, FD_HEADROOM, MIN_MAX_CONNECTIONS};
+    use quil_store::open_files::{
+        table_file_budget, FileLimit, FileLimits, ARCHIVE_FD_RESERVE, NODE_MAX_OPEN_FILES,
+    };
+
+    /// An open file limit of its value, soft and hard.
+    struct Fixed(u64);
+
+    impl FileLimits for Fixed {
+        fn get(&self) -> std::io::Result<FileLimit> {
+            Ok(FileLimit {
+                soft: self.0,
+                hard: self.0,
+            })
+        }
+
+        fn set(&self, _: FileLimit) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The split of a raised limit: an archive's table budget, then the
+    /// listener's cap from what it leaves, never past the limit with the
+    /// listener's headroom, whatever the tables at open.
+    #[test]
+    fn an_archive_table_budget_and_the_listener_cap_never_sum_past_the_limit() {
+        assert!(ARCHIVE_FD_RESERVE >= FD_HEADROOM + MIN_MAX_CONNECTIONS as u64);
+        let floor = ARCHIVE_FD_RESERVE + NODE_MAX_OPEN_FILES as u64;
+        let limits = [
+            floor,
+            10_000,
+            16_384,
+            48_191,
+            48_192,
+            58_192,
+            65_535,
+            131_072,
+            524_288,
+            1 << 20,
+        ];
+        for limit in limits {
+            for tables in [0, 1, 737, 10_000, 40_000, 50_000, 60_000, 200_000] {
+                let budget = u64::try_from(table_file_budget(limit, tables))
+                    .expect("SPLIT-OVERCOMMITTED: an unbounded budget");
+                let cap = default_max_connections(super::listener_fd_limit(limit, budget)) as u64;
+                assert!(
+                    budget + cap + FD_HEADROOM <= limit,
+                    "SPLIT-OVERCOMMITTED: limit {limit}, {tables} tables: budget {budget}, \
+                     cap {cap}, headroom {FD_HEADROOM}"
+                );
+            }
+        }
+        // Mainnet's archives, 40,000 tables under 65,535: 10,000 tables to
+        // grow by and 11,439 connections.
+        assert_eq!(table_file_budget(65_535, 40_000), 50_000);
+        let cap = default_max_connections(super::listener_fd_limit(65_535, 50_000));
+        assert_eq!(cap, 11_439, "SPLIT-OVERCOMMITTED");
+        // Under the floor an archive keeps a regular node's 1000 tables.
+        for limit in [1024, 4096, floor - 1] {
+            assert_eq!(table_file_budget(limit, 40_000), NODE_MAX_OPEN_FILES);
+        }
+        // A regular node claims none: its cap is unchanged.
+        assert_eq!(
+            default_max_connections(super::listener_fd_limit(65_535, 0)),
+            default_max_connections(65_535)
+        );
+    }
+
+    /// `spawn_all`'s caps take the budget an archive's store claimed at its
+    /// open. Its claim only grows in a process, so these hold with other
+    /// tests' archives open too.
+    #[test]
+    fn the_peer_listener_caps_connections_within_what_the_archive_table_budget_leaves() {
+        let directory = tempfile::tempdir().unwrap();
+        let _store = quil_store::RocksDb::open_archive(directory.path()).unwrap();
+        let limits = Fixed(20_000);
+        let caps = super::peer_listener_caps(&quil_config::P2PConfig::default(), &limits);
+        assert_eq!(caps.fd_limit, 20_000);
+        assert!(
+            caps.archive_table_files >= NODE_MAX_OPEN_FILES as u64,
+            "CLAIM-UNREAD: claim {}",
+            caps.archive_table_files
+        );
+        assert_eq!(
+            caps.limiter.total(),
+            default_max_connections(20_000 - caps.archive_table_files.min(20_000)),
+            "CLAIM-UNREAD"
+        );
+        assert!(
+            caps.limiter.total() < default_max_connections(20_000),
+            "CLAIM-UNREAD"
+        );
+        // Configured caps stand as configured.
+        let p2p = quil_config::P2PConfig {
+            stream_max_connections: 77,
+            stream_max_connections_per_source: 5,
+            ..quil_config::P2PConfig::default()
+        };
+        let caps = super::peer_listener_caps(&p2p, &limits);
+        assert_eq!((caps.limiter.total(), caps.limiter.per_source()), (77, 5));
+    }
 }
 
 #[cfg(test)]

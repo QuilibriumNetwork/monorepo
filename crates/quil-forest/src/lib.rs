@@ -58,8 +58,10 @@ pub use sync::{
 // Re-export so sync callers can name the diff's key type + the reader bound
 // without depending on jmt directly.
 pub use database::{
-    take_all_stores_write_times, thread_store_write_time, CoordinatedDb, DatabaseCommitError,
-    DatabaseWriteGuard, DisjointBatch, ExitHold, KeyPrefixSet, WeakCoordinatedDb, WriteTimesSample,
+    capture_watched_write, take_all_stores_write_times, thread_store_write_time,
+    trace_uncaptured_watched_writes, CoordinatedDb, DatabaseCommitError, DatabaseWriteGuard,
+    DisjointBatch, ExitHold, KeyPrefixSet, UncapturedWatchedWrite, WatchedBatch, WatchedCapture,
+    WeakCoordinatedDb, WriteTimesSample,
 };
 mod local_projection;
 pub use jmt::storage::TreeReader;

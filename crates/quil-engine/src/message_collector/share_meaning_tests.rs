@@ -42,6 +42,8 @@ fn line_level(share: Share) -> String {
         rank: 1,
         share,
         unreserved: (0, 0),
+        handoff: (0, 0),
+        fill: Fill::default(),
         capacity: (0, 0),
         seals: Seals::default(),
         member: None,
@@ -236,4 +238,21 @@ fn the_collector_line_for_a_full_capacity_share_warns() {
 #[test]
 fn the_collector_line_for_a_full_member_share_warns() {
     assert_eq!(line_level(Share::Member), "WARN", "LINE-LEVEL-MEMBER");
+}
+
+/// The committee handoffs' part of the reserve holds no storage epoch
+/// proof to wait, and its filling is a duty failing: successor committees
+/// wait on the handoffs it refuses. The collector's line warns.
+#[test]
+fn a_full_handoff_share_keeps_no_proof_waiting_and_warns() {
+    assert!(
+        !Share::Handoff.waits(),
+        "SHARE-WAITS-HANDOFF: a refusal over the handoffs' part of the reserve waits"
+    );
+    assert_eq!(
+        oversize_reason(Share::Handoff),
+        "its rank's share is full",
+        "SHARE-OVERSIZE-HANDOFF"
+    );
+    assert_eq!(line_level(Share::Handoff), "WARN", "LINE-LEVEL-HANDOFF");
 }

@@ -506,6 +506,19 @@ impl Drop for PinnedSnapshot {
     }
 }
 
+/// The least key above every key that starts with `prefix`; `None` when
+/// `prefix` is empty or all 0xff.
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last < u8::MAX {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Default)]
 struct Delta {
     points: BTreeMap<Vec<u8>, Option<Arc<[u8]>>>,
@@ -693,6 +706,9 @@ struct Inner {
     // Every prefix this branch or its ancestors (before the fork) read,
     // scanned or wrote. Publication tolerates only disjoint writes outside it.
     touched: crate::KeyPrefixSet,
+    /// Applies that wrote a key under the database's watched prefixes, by
+    /// this branch and its ancestors before the fork.
+    watched_writes: u64,
 }
 
 struct ForkAdmission {
@@ -800,6 +816,7 @@ impl ExecutionOverlay {
                 reads: ReadBudget::default(),
                 cursors: 0,
                 touched: crate::KeyPrefixSet::default(),
+                watched_writes: 0,
             }),
             family: Arc::new(ForkAdmission {
                 active: AtomicUsize::new(0),
@@ -937,6 +954,7 @@ impl ExecutionOverlay {
                 reads,
                 cursors: 0,
                 touched: inner.touched.clone(),
+                watched_writes: inner.watched_writes,
             }),
             family: self.family.clone(),
             _fork_permit: Some(permit),
@@ -1031,6 +1049,40 @@ impl ExecutionOverlay {
             sequence: base.sequence,
             watched: base.watched?,
         })
+    }
+
+    /// How many applies to this branch, and to its ancestors before it was
+    /// forked, wrote a key under its database's watched prefixes. A writer
+    /// that reads it before and after its own apply learns whether any
+    /// other apply wrote one in between.
+    pub fn watched_write_count(&self) -> u64 {
+        self.lock_cleanup().watched_writes
+    }
+
+    /// Keep, for publication's conflict check, the dependency a read of
+    /// every key under the database's watched prefixes would leave, when
+    /// what was read came from a cache of that view instead.
+    pub fn depend_on_watched(&self) -> Result<()> {
+        self.observe((|| {
+            let mut inner = self.lock_inner()?;
+            let base = inner
+                .base
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("execution overlay closed"))?;
+            let ranges: Vec<_> = base
+                ._db
+                .watched_prefixes()
+                .unwrap_or_default()
+                .iter()
+                .map(|prefix| (prefix.clone(), prefix_successor(prefix)))
+                .collect();
+            for (lower, upper) in ranges {
+                // An all-0xff prefix has no successor: mark to the last span.
+                let upper = upper.unwrap_or_else(|| vec![u8::MAX; 2]);
+                inner.touched.mark_range(&lower, &upper);
+            }
+            Ok(())
+        })())
     }
 
     /// Every key this branch put or deleted under `prefixes`; `None` when a
@@ -1232,6 +1284,20 @@ impl ExecutionOverlay {
             inner.projection_reset = reset.or(inner.projection_reset);
             return Ok(());
         }
+        let watched = inner
+            .base
+            .as_ref()
+            .and_then(|base| base._db.watched_prefixes())
+            .is_some_and(|prefixes| {
+                mutations.iter().any(|mutation| match mutation {
+                    OverlayMutation::Put(k, _) | OverlayMutation::Delete(k) => {
+                        crate::database::key_under(prefixes, k)
+                    }
+                    OverlayMutation::DeleteRange(a, b) => {
+                        crate::database::range_meets(prefixes, a, b)
+                    }
+                })
+            });
         let mut candidate = (*inner.delta).clone();
         // Marking before a failed mutation is harmless: failure closes the
         // branch to publication, and extra marks only add conflicts.
@@ -1254,6 +1320,9 @@ impl ExecutionOverlay {
         inner.delta = Arc::new(candidate);
         inner.projection_reset = reset.or(inner.projection_reset);
         inner.generation += 1;
+        if watched {
+            inner.watched_writes += 1;
+        }
         Ok(())
     }
 
@@ -2855,6 +2924,57 @@ mod tests {
         let plain_dir = tempfile::tempdir().unwrap();
         let plain = ExecutionOverlay::capture(database(plain_dir.path()), limits()).unwrap();
         assert_eq!(plain.capture_point(), None);
+    }
+
+    /// Only applies writing a watched key count, forks start from their
+    /// parent's count, and a cache's answer leaves the dependency on the
+    /// watched keys a read would.
+    #[test]
+    fn watched_writes_are_counted_and_cached_reads_depend_on_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::CoordinatedDb::with_watched_prefixes(
+            rocksdb::DB::open_default(dir.path()).unwrap(),
+            vec![vec![0x40, 0x01, 0xff]],
+        );
+        let overlay = ExecutionOverlay::capture(db.clone(), limits()).unwrap();
+        assert_eq!(overlay.watched_write_count(), 0);
+        overlay
+            .apply(&[OverlayMutation::Put(vec![0x05], b"other".to_vec())])
+            .unwrap();
+        assert_eq!(overlay.watched_write_count(), 0);
+        overlay
+            .apply(&[
+                OverlayMutation::Put(vec![0x05], b"other".to_vec()),
+                OverlayMutation::Put(vec![0x40, 0x01, 0xff, 7], b"row".to_vec()),
+                OverlayMutation::Delete(vec![0x40, 0x01, 0xff, 8]),
+            ])
+            .unwrap();
+        assert_eq!(overlay.watched_write_count(), 1);
+        overlay
+            .apply(&[OverlayMutation::DeleteRange(vec![0x40], vec![0x41])])
+            .unwrap();
+        assert_eq!(overlay.watched_write_count(), 2);
+        let child = overlay.fork(limits()).unwrap();
+        assert_eq!(child.watched_write_count(), 2);
+        child
+            .apply(&[OverlayMutation::Put(
+                vec![0x40, 0x01, 0xff],
+                b"row".to_vec(),
+            )])
+            .unwrap();
+        assert_eq!(
+            (overlay.watched_write_count(), child.watched_write_count()),
+            (2, 3)
+        );
+
+        let reader = ExecutionOverlay::capture(db.clone(), limits()).unwrap();
+        assert!(!reader.lock_inner().unwrap().touched.contains([0x40, 0x01]));
+        reader.depend_on_watched().unwrap();
+        assert!(reader.lock_inner().unwrap().touched.contains([0x40, 0x01]));
+        reader.close();
+        assert!(reader.depend_on_watched().is_err());
+        assert_eq!(prefix_successor(&[1, 0xff, 0xff]), Some(vec![2]));
+        assert_eq!(prefix_successor(&[0xff]), None);
     }
 
     /// A floor-guarded cursor reads a few keys in reverse down to the

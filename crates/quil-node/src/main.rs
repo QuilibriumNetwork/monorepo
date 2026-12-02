@@ -69,6 +69,7 @@ mod verify_migration;
 mod clock_retention;
 mod master_node;
 
+mod jemalloc_purge;
 mod mem_stats;
 mod storage_watch;
 
@@ -189,7 +190,8 @@ async fn node_main() -> anyhow::Result<ExitCode> {
     // Raise RLIMIT_NOFILE soft → hard. The Go runtime did this
     // automatically (Go ≥1.19), so the Go node never saw EMFILE; Rust
     // does not, leaving the default soft limit (often 1024) in place.
-    // RocksDB alone is configured for up to 1000 open files, before
+    // A regular node's RocksDB keeps up to 1000 files open, an archive's
+    // a budget split from its limit (`quil_store::open_files`), before
     // counting p2p connections and gRPC — exhaustion kills the node
     // mid-dial with "too many open files".
     raise_fd_limit();
@@ -1424,59 +1426,34 @@ mod startup_tests {
     }
 }
 
-/// Raise the soft `RLIMIT_NOFILE` to the hard limit. No-op on
-/// non-unix. Failure is non-fatal — the node may still run fine under
-/// a low limit on small networks — but a low effective limit gets a
-/// loud warning so EMFILE deaths aren't a mystery.
+/// Raise the soft `RLIMIT_NOFILE` to the hard limit, walking down by
+/// halves where the host refuses it ([`quil_store::open_files::raise_soft_limit`]).
+/// Failure is non-fatal — the node may still run fine under a low limit on
+/// small networks — but a low effective limit gets a loud warning so EMFILE
+/// deaths aren't a mystery.
 fn raise_fd_limit() {
-    #[cfg(unix)]
-    unsafe {
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
-            return;
-        }
-        let original_soft = lim.rlim_cur;
-        let target = lim.rlim_max;
-        // macOS reports RLIM_INFINITY as the hard limit but rejects
-        // anything above `kern.maxfilesperproc`; OPEN_MAX (10240) is
-        // accepted everywhere. The walk-down below covers hosts where
-        // even that is too high.
-        #[cfg(target_os = "macos")]
-        let target = target.min(10_240);
-        let mut target = target;
-        while target > lim.rlim_cur {
-            let new = libc::rlimit {
-                rlim_cur: target,
-                rlim_max: lim.rlim_max,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &new) == 0 {
-                lim.rlim_cur = target;
-                break;
-            }
-            target /= 2;
-        }
-        if lim.rlim_cur > original_soft {
-            info!(
-                soft = lim.rlim_cur,
-                previous = original_soft,
-                "raised RLIMIT_NOFILE soft limit to hard limit"
-            );
-        }
-        // RocksDB is configured for up to 1000 open files and the p2p
-        // swarm allows 512 connections — anything under ~4096 is asking
-        // for an EMFILE death under load.
-        if lim.rlim_cur < 4096 {
-            warn!(
-                soft = lim.rlim_cur,
-                hard = lim.rlim_max,
-                "open-file limit is low; raise the hard limit \
-                 (systemd: LimitNOFILE=, docker: --ulimit nofile=, \
-                 shell: ulimit -n) or the node may die with \
-                 'too many open files'"
-            );
-        }
+    let limits = quil_store::open_files::ProcessLimit;
+    let Ok(raise) = quil_store::open_files::raise_soft_limit(&limits) else {
+        return;
+    };
+    if raise.soft > raise.before {
+        info!(
+            soft = raise.soft,
+            previous = raise.before,
+            "raised RLIMIT_NOFILE soft limit to hard limit"
+        );
+    }
+    // A regular node's RocksDB keeps up to 1000 open files and the p2p
+    // swarm allows 512 connections — anything under ~4096 is asking for an
+    // EMFILE death under load.
+    if raise.soft < 4096 {
+        warn!(
+            soft = raise.soft,
+            hard = raise.hard,
+            "open-file limit is low; raise the hard limit \
+             (systemd: LimitNOFILE=, docker: --ulimit nofile=, \
+             shell: ulimit -n) or the node may die with \
+             'too many open files'"
+        );
     }
 }

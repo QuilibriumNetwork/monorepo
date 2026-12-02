@@ -1178,6 +1178,9 @@ pub(crate) const UNCERTIFIED: &str = "sector certification must finish before da
 /// memory back for nothing (2026-11-18: on a 9-seat node, encodes held
 /// memory for up to 2928 s and then failed on a sibling's uncertified
 /// sector, while sector labelling stopped 25 times to give memory back).
+///
+/// A refusal is noted for the certificate poll, which reports where each
+/// sector of the seat stands ([`seat_waits_report`]).
 pub(super) fn sectors_certified(
     captured: &Captured,
     member: &[u8],
@@ -1185,6 +1188,13 @@ pub(super) fn sectors_certified(
 ) -> Result<()> {
     let store = store
         .ok_or_else(|| unavailable("persistent storage requires a sector directory".into()))?;
+    let certified = leaves_certified(captured, member, store);
+    note_seat_wait(captured, member, store, certified.as_ref().err());
+    certified
+}
+
+/// [`sectors_certified`], unnoted.
+fn leaves_certified(captured: &Captured, member: &[u8], store: &LabelStore) -> Result<()> {
     for prefix in &captured.prefixes {
         let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
         let exact = captured.node_count(prefix)?;
@@ -2121,6 +2131,259 @@ fn slot_waits_ended(root: &Path, frame: u64, current: u64) {
         });
 }
 
+/// Where a sector's certification stands after a poll
+/// ([`poll_sector_certificates`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CertStage {
+    Setup,
+    Certified,
+    CapFull,
+    SlotHeld,
+    Precommit,
+    Beacon,
+    Proving,
+    Relabel,
+    KeepLabels,
+    Sent,
+    Proof,
+    Failed,
+}
+
+impl CertStage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::Certified => "certified",
+            Self::CapFull => "cap_full",
+            Self::SlotHeld => "slot_held",
+            Self::Precommit => "precommit",
+            Self::Beacon => "beacon",
+            Self::Proving => "proving",
+            Self::Relabel => "relabel",
+            Self::KeepLabels => "keep_labels",
+            Self::Sent => "sent",
+            Self::Proof => "proof",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Setup => "its labels are made in a sector initialization turn",
+            Self::Certified => "it is certified",
+            Self::CapFull => "this member holds its sector cap in GLOBAL; a new seat opens room",
+            Self::SlotHeld => {
+                "its precommit waits for its GLOBAL slot, which another precommit of this \
+                 member holds"
+            }
+            Self::Precommit => "its precommit is sent; GLOBAL has not committed it",
+            Self::Beacon => "its precommit is committed; its proof waits for the beacon frame",
+            Self::Proving => "its certificate proof is queued or being made",
+            Self::Relabel => "it is labelled again before its proof",
+            Self::KeepLabels => "it is set up again, its labels kept, before its proof",
+            Self::Sent => {
+                "its certificate is sent; GLOBAL has not taken it, and it is resent at a \
+                 widening interval"
+            }
+            Self::Proof => "its certificate proof was started at this poll",
+            Self::Failed => "its poll fails; the hourly warn names why",
+        }
+    }
+}
+
+/// A seat whose encode the gate refused ([`sectors_certified`]): its
+/// leaves' sectors as the pool maps them (none for a leaf with none
+/// reserved), why, and the poll frames that first saw it and last logged it.
+struct SeatWait {
+    sectors: Vec<Option<[u8; 32]>>,
+    why: String,
+    since: Option<u64>,
+    logged: Option<u64>,
+    /// The grace warn was given: the wait is told once, and a later refusal
+    /// of the same seat and epoch neither re-arms nor repeats it.
+    warned: bool,
+}
+
+/// The seats waiting on their sectors, by pool, shard and epoch.
+type SeatWaits = std::collections::BTreeMap<(PathBuf, Vec<u8>, u64), SeatWait>;
+
+static SEAT_WAITS: Mutex<SeatWaits> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Each polled sector's stage and the poll frame it entered it, by
+/// directory.
+static SECTOR_STAGES: Mutex<std::collections::BTreeMap<PathBuf, (CertStage, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// How often a seat's continuing wait on its sectors is logged again: about
+/// ten minutes at 10 s frames.
+const SEAT_WAIT_LOG_FRAMES: u64 = 60;
+
+/// Note the gate's verdict on `captured`'s seat: a wait (`refused`) with its
+/// leaves' sectors, or its end.
+fn note_seat_wait(
+    captured: &Captured,
+    member: &[u8],
+    store: &LabelStore,
+    refused: Option<&QuilError>,
+) {
+    let root = home(store, member);
+    let key = (root.clone(), captured.filter.clone(), captured.epoch);
+    let mut waits = SEAT_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(QuilError::StorageWaiting(why)) = refused else {
+        if refused.is_none() {
+            waits.remove(&key);
+        }
+        return;
+    };
+    if waits.get(&key).is_some_and(|wait| wait.warned) {
+        return;
+    }
+    // Read only: the gate reserved what it reached, and a leaf past it
+    // keeps no sector until its turn.
+    let sectors = captured
+        .prefixes
+        .iter()
+        .map(|prefix| {
+            let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
+            fs::read(root.join(format!("leaf-{}", hex::encode(digest(&leaf)))))
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        })
+        .collect();
+    let wait = waits.entry(key).or_insert_with(|| SeatWait {
+        sectors: Vec::new(),
+        why: String::new(),
+        since: None,
+        logged: None,
+        warned: false,
+    });
+    wait.sectors = sectors;
+    wait.why.clone_from(why);
+}
+
+/// A seat's sectors by stage, for its wait line.
+#[derive(Debug, PartialEq, Eq)]
+struct SeatSectors {
+    /// Stage names with counts, as `precommit 2, unreserved 1`.
+    stages: String,
+    /// The sector longest in a stage short of certified: its id, stage and
+    /// the poll frame it entered it.
+    oldest: Option<([u8; 32], CertStage, u64)>,
+}
+
+fn seat_sectors(
+    root: &Path,
+    sectors: &[Option<[u8; 32]>],
+    known: &std::collections::BTreeMap<PathBuf, (CertStage, u64)>,
+) -> SeatSectors {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    let mut oldest: Option<([u8; 32], CertStage, u64)> = None;
+    for sector in sectors {
+        let name = match sector {
+            None => "unreserved",
+            Some(id) => match known.get(&root.join(hex::encode(id))) {
+                None => "unpolled",
+                Some(&(stage, since)) => {
+                    if stage != CertStage::Certified
+                        && oldest.is_none_or(|(_, _, first)| since < first)
+                    {
+                        oldest = Some((*id, stage, since));
+                    }
+                    stage.name()
+                }
+            },
+        };
+        *counts.entry(name).or_default() += 1;
+    }
+    let stages = counts
+        .iter()
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    SeatSectors { stages, oldest }
+}
+
+/// Record the stage of each sector of `root` the poll at `frame` reached,
+/// and report each seat waiting on them: once as the poll first sees it,
+/// then every [`SEAT_WAIT_LOG_FRAMES`] while it waits, and a warn, ending
+/// its report, once the wait reaches the renewal's grace frame, past which
+/// the seat registers no storage that epoch.
+fn seat_waits_report(root: &Path, frame: u64, stages: Vec<(PathBuf, CertStage)>) {
+    let mut known = SECTOR_STAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.retain(|dir, _| dir.parent() != Some(root) || stages.iter().any(|(d, _)| d == dir));
+    for (dir, stage) in stages {
+        let entry = known.entry(dir).or_insert((stage, frame));
+        if entry.0 != stage {
+            *entry = (stage, frame);
+        }
+    }
+    let mut waits = SEAT_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    waits.retain(|(pool, filter, epoch), wait| {
+        if pool != root {
+            return true;
+        }
+        // The registration's epoch is over: its wait goes with it.
+        if frame >= epoch.saturating_mul(quil_types::consensus::epoch_length_frames()) {
+            return false;
+        }
+        let since = *wait.since.get_or_insert(frame);
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(*epoch);
+        let seat = seat_sectors(root, &wait.sectors, &known);
+        let (oldest_sector, oldest_stage, oldest_frames, reason) = match seat.oldest {
+            Some((id, stage, entered)) => (
+                hex::encode(id),
+                stage.name(),
+                frame.saturating_sub(entered),
+                stage.reason(),
+            ),
+            None => (
+                String::new(),
+                "none",
+                0,
+                "no sector of its leaves is polled yet",
+            ),
+        };
+        if wait.warned {
+            return true;
+        }
+        if frame >= grace_frame {
+            warn!(frame, filter = %hex::encode(filter), epoch, grace_frame,
+                waited_frames = frame.saturating_sub(since), leaves = wait.sectors.len(),
+                stages = %seat.stages, oldest_sector = %oldest_sector, oldest_stage = %oldest_stage,
+                oldest_stage_frames = oldest_frames, reason, why = %wait.why, scope = "local",
+                action = "read the oldest sector's stage: a precommit or certificate GLOBAL \
+                          has not taken is GLOBAL's, a setup or proof this node's",
+                "a seat's storage encode waited for sector certification past the renewal's \
+                 grace frame: the seat renews without a storage registration this epoch, and \
+                 the next epoch's encode waits on the same sectors unless they certify");
+            wait.warned = true;
+            return true;
+        }
+        if wait
+            .logged
+            .is_some_and(|at| frame < at.saturating_add(SEAT_WAIT_LOG_FRAMES))
+        {
+            return true;
+        }
+        wait.logged = Some(frame);
+        info!(frame, filter = %hex::encode(filter), epoch,
+            waited_frames = frame.saturating_sub(since), leaves = wait.sectors.len(),
+            stages = %seat.stages, oldest_sector = %oldest_sector, oldest_stage = %oldest_stage,
+            oldest_stage_frames = oldest_frames, reason, why = %wait.why,
+            frames_left = grace_frame.saturating_sub(frame), scope = "local", action = "wait",
+            "a seat's storage encode waits for sector certification: its leaves' sectors by \
+             stage, and the one longest in its stage with why (logged as first seen, then \
+             every 60 frames while it waits; a warn if it outlasts the renewal's grace frame)");
+        true
+    });
+}
+
 /// Poll committed GLOBAL records, never execution's speculative overlay.
 /// Proof generation has a separate lane and durable retry files; a restart
 /// neither relabels certified capacity nor changes an accepted precommit.
@@ -2166,12 +2429,12 @@ pub(crate) fn poll_sector_certificates(
     let snapshot = global.capture_committed_snapshot()?;
     // One sector at a time: a sector that cannot be read, or that differs
     // from GLOBAL, is skipped and never holds back the others.
-    let poll_one = |entry: fs::DirEntry| -> Result<()> {
+    let poll_one = |entry: fs::DirEntry| -> Result<CertStage> {
         let Some(mut sector) = Sector::load(entry.path())? else {
             if let Some(turn) = setup_turn(store, &entry.path(), SetupFor::First, current)? {
                 resume_reserved_sector(store, member, entry.path(), turn)?;
             }
-            return Ok(());
+            return Ok(CertStage::Setup);
         };
         let initialized = fs::read(sector.dir.join("reservation")).map_err(io)?;
         let cache_epoch = u64::from_be_bytes(
@@ -2206,7 +2469,7 @@ pub(crate) fn poll_sector_certificates(
             store
                 .for_profile(sector.cert.profile)
                 .release_certified_sector(cache_epoch, member, &sector.cert.sector);
-            return Ok(());
+            return Ok(CertStage::Certified);
         }
         // A disk flag is only a hint. Authority always comes from GLOBAL.
         if sector.certified {
@@ -2225,7 +2488,7 @@ pub(crate) fn poll_sector_certificates(
                     "sector certification waits: this member holds its sector cap; a new \
                      seat opens room, and certified sectors keep serving leaves they fit");
             }
-            return Ok(());
+            return Ok(CertStage::CapFull);
         }
         let target_path = sector.dir.join("capacity-target");
         let previous = stored_target(&sector.dir);
@@ -2277,21 +2540,21 @@ pub(crate) fn poll_sector_certificates(
             )?;
             if certified.is_none() {
                 slot_wait(&sector, frame, current, target, &holder);
-                return Ok(());
+                return Ok(CertStage::SlotHeld);
             }
         }
         let Some(pending) = pending else {
             if let Some(precommit) = precommit_due(&sector, member, target, frame, signer)? {
                 publish(precommit);
             }
-            return Ok(());
+            return Ok(CertStage::Precommit);
         };
         let beacon_frame = pending.committed_at.saturating_add(1);
         if frame <= beacon_frame {
-            return Ok(());
+            return Ok(CertStage::Beacon);
         }
         let Some(header) = anchors.get_global_clock_frame(beacon_frame)?.header else {
-            return Ok(());
+            return Ok(CertStage::Beacon);
         };
         let beacon = quil_crypto::porep::derive_storage_beacon(beacon_frame, &header.output);
         let proving = OpenOptions::new()
@@ -2302,7 +2565,7 @@ pub(crate) fn poll_sector_certificates(
             .open(sector.dir.join("proving"))
             .map_err(io)?;
         if proving.try_lock().is_err() {
-            return Ok(());
+            return Ok(CertStage::Proving);
         }
         let cache = sector.dir.join(format!("proof-{target}-{beacon_frame}"));
         // Refresh temporary layers while needed, but a durable proof can be
@@ -2342,7 +2605,7 @@ pub(crate) fn poll_sector_certificates(
                     if let Some(turn) = setup_turn(store, &sector.dir, again, current)? {
                         resume_reserved_sector(store, member, sector.dir.clone(), turn)?;
                     }
-                    return Ok(());
+                    return Ok(CertStage::Relabel);
                 }
                 // Set up again, paced, while refused room, and its labels
                 // kept once admitted, after which they prove it.
@@ -2351,13 +2614,13 @@ pub(crate) fn poll_sector_certificates(
                     if let Some(turn) = setup_turn(store, &sector.dir, keep, current)? {
                         resume_reserved_sector(store, member, sector.dir.clone(), turn)?;
                     }
-                    return Ok(());
+                    return Ok(CertStage::KeepLabels);
                 }
             }
         }
         if !certificate_due(&sector.dir, target, beacon_frame, frame) {
             tally(&PACING.certificates_held);
-            return Ok(());
+            return Ok(CertStage::Sent);
         }
         let member = *member;
         let publish = publish.clone();
@@ -2546,14 +2809,18 @@ pub(crate) fn poll_sector_certificates(
                 Ok(())
             },
         );
-        Ok(())
+        Ok(CertStage::Proof)
     };
+    let mut stages = Vec::new();
     for entry in fs::read_dir(&root).map_err(io)?.flatten() {
         if !sector_directory(&entry.path()) {
             continue;
         }
         let (name, path) = (entry.file_name(), entry.path());
-        if let Err(error) = poll_one(entry) {
+        let polled = poll_one(entry);
+        let stage = *polled.as_ref().unwrap_or(&CertStage::Failed);
+        stages.push((path.clone(), stage));
+        if let Err(error) = polled {
             // Bounded to one line an hour at 10 s frames.
             if frame.is_multiple_of(360) {
                 let action = if Sector::load(path).is_err() {
@@ -2568,6 +2835,7 @@ pub(crate) fn poll_sector_certificates(
         }
     }
     slot_waits_ended(&root, frame, current);
+    seat_waits_report(&root, frame, stages);
     Ok(())
 }
 
@@ -4772,6 +5040,212 @@ mod tests {
             "WAIT-NOT-LOGGED: the seat's wait was not logged once at info by its job:\n{logs}"
         );
         assert!(!logs.contains("WARN"), "{logs}");
+    }
+    /// A seat of several leaves whose first leaf's sector is labelled, not
+    /// certified, its encode refused once, and the certificate poll over it.
+    struct SeatRig {
+        logs: Arc<std::sync::Mutex<Vec<u8>>>,
+        _dir: tempfile::TempDir,
+        store: &'static LabelStore,
+        member: [u8; 32],
+        global: Arc<HypergraphCrdt>,
+        snap: Captured,
+        replicas: ReplicaStore,
+        clock: Arc<quil_store::testing::InMemoryClockStore>,
+        publish: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        shown: String,
+        frame: u64,
+        id: [u8; 32],
+    }
+    impl SeatRig {
+        fn new() -> Self {
+            use quil_execution::global_intrinsic::materialize;
+            use quil_execution::{
+                global_schema::GLOBAL_INTRINSIC_ADDRESS,
+                hypergraph_state::{vertex_adds_discriminator, HypergraphState},
+            };
+            use quil_types::crypto::Signer;
+            let logs = super::super::tests::capture_logs();
+            gates(true);
+            let dir = tempfile::tempdir().unwrap();
+            crate::storage_labels::install_with_space(
+                dir.path().to_owned(),
+                crate::storage_labels::ample_space(),
+            );
+            let store = crate::storage_labels::installed().unwrap();
+            let member =
+                materialize::prover_address_from_pubkey(TestIdentity.public_key()).unwrap();
+            let global = super::super::tests::test_crdt();
+            let frame = 1499 * quil_types::consensus::epoch_length_frames() + 20;
+            let state = HypergraphState::new(global.clone());
+            let tree =
+                materialize::create_prover_vertex_tree(TestIdentity.public_key(), 1).unwrap();
+            state
+                .set(
+                    &GLOBAL_INTRINSIC_ADDRESS,
+                    &member,
+                    &vertex_adds_discriminator().unwrap(),
+                    frame,
+                    quil_execution::prover_registry::vertex_tree_to_blob(&tree),
+                )
+                .unwrap();
+            state.commit().unwrap();
+            global.commit(frame).unwrap();
+            let app = [0x3A; 32];
+            let crdt = super::super::tests::shard_of_leaves(app);
+            let snap = super::super::tests::split(
+                capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap(),
+            );
+            assert!(snap.prefixes.len() >= 2, "a seat of several leaves");
+            // Its first leaf's sector is labelled, not certified; no other
+            // leaf has one yet.
+            let first = quil_execution::global_intrinsic::leaf_id_bytes(&app, &snap.prefixes[0]);
+            let exact = snap.node_count(&snap.prefixes[0]).unwrap();
+            let (path, id, n) = reserve(store, &member, &first, 1500, exact).unwrap();
+            initialize(store, &member, 1500, path, id, n, &|| false).unwrap();
+            let rig = Self {
+                logs,
+                _dir: dir,
+                store,
+                member,
+                global,
+                snap,
+                replicas: ReplicaStore::new(Arc::new(
+                    quil_store::RocksDb::open_in_memory().unwrap(),
+                )),
+                clock: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+                publish: Arc::new(|_| {}),
+                shown: format!("filter={}", hex::encode(app)),
+                frame,
+                id,
+            };
+            rig.refuse();
+            rig
+        }
+        /// The gate's refusal of the seat's encode, noted as the encode does.
+        fn refuse(&self) {
+            let error = super::super::encode_member_until(
+                &self.snap,
+                &self.member,
+                &self.replicas,
+                Some(self.store),
+                &|| false,
+            )
+            .expect_err("its first leaf's sector is not certified");
+            assert!(
+                matches!(&error, QuilError::StorageWaiting(what) if what == UNCERTIFIED),
+                "{error:?}"
+            );
+        }
+        /// The seat's lines from the certificate poll at `at`.
+        fn poll(&self, at: u64) -> Vec<String> {
+            let before = self.logs.lock().unwrap().len();
+            println!("REACH seat-wait-poll");
+            poll_sector_certificates(
+                at,
+                &self.member,
+                &self.global,
+                self.clock.clone(),
+                &TestIdentity,
+                self.publish.clone(),
+            )
+            .unwrap();
+            let bytes = self.logs.lock().unwrap()[before..].to_vec();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("sector certification") && line.contains(&self.shown))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+    /// A seat whose encode waits on its sectors' certification is reported by
+    /// the certificate poll: its leaves' sectors by stage and the one longest
+    /// in its stage with why, as the poll first sees it and then every 60
+    /// polls, and warned once when the wait reaches the renewal's grace
+    /// frame (2026-11-29: on a regular node three of four seats waited 1.8 to
+    /// 5.5 ks an epoch on certification, and no line said at which stage).
+    #[test]
+    fn a_seat_waiting_on_its_sectors_is_reported_by_stage_on_a_bound() {
+        let rig = SeatRig::new();
+        let (frame, id, leaves) = (rig.frame, rig.id, rig.snap.prefixes.len());
+        let poll = |at: u64| rig.poll(at);
+        let seen = poll(frame + 1);
+        assert!(
+            seen.len() == 1 && seen[0].contains(" INFO "),
+            "SEAT-WAIT-UNREPORTED: the poll did not report the waiting seat once: {seen:?}"
+        );
+        let stages = format!("stages=precommit 1, unreserved {}", leaves - 1);
+        assert!(
+            seen[0].contains(&stages)
+                && seen[0].contains(&format!("oldest_sector={}", hex::encode(id)))
+                && seen[0].contains("oldest_stage=precommit")
+                && seen[0].contains("GLOBAL has not committed it"),
+            "SEAT-STAGE-UNNAMED: the line does not give the seat's sectors by stage and its \
+             oldest's reason ({stages}): {}",
+            seen[0]
+        );
+        let repeated: Vec<String> = (frame + 2..frame + 61).flat_map(poll).collect();
+        assert!(
+            repeated.is_empty(),
+            "SEAT-WAIT-REPEATED: reported again inside the 60 polls: {repeated:?}"
+        );
+        let again = poll(frame + 61);
+        assert!(
+            again.len() == 1
+                && again[0].contains("waited_frames=60")
+                && again[0].contains("oldest_stage_frames=60"),
+            "SEAT-WAIT-NOT-REPEATED: no report with its wait after 60 polls: {again:?}"
+        );
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(1500);
+        assert!(grace_frame > frame + 61);
+        let late = poll(grace_frame);
+        assert!(
+            late.len() == 1 && late[0].contains(" WARN ") && late[0].contains("grace frame"),
+            "SEAT-GRACE-UNWARNED: a wait at the renewal's grace frame was not warned once: \
+             {late:?}"
+        );
+        let after = poll(grace_frame + 1);
+        assert!(
+            after.is_empty(),
+            "SEAT-GRACE-REPEATED: reported after the warn: {after:?}"
+        );
+        // The gate refuses the seat again: the warn was given for the epoch.
+        rig.refuse();
+        let refused = poll(grace_frame + 2);
+        assert!(
+            refused.is_empty(),
+            "SEAT-WARN-REARMED: a refusal after the warn reported again: {refused:?}"
+        );
+        gates(false);
+    }
+    /// A seat whose encode the gate then passes is no longer waiting: its
+    /// wait is cleared, so the poll neither reports it again nor warns at
+    /// the grace.
+    #[test]
+    fn a_seat_whose_gate_passed_is_not_reported_as_waiting() {
+        let rig = SeatRig::new();
+        let first = rig.poll(rig.frame + 1);
+        assert!(
+            first.len() == 1,
+            "SEAT-WAIT-UNREPORTED: the wait is reported first: {first:?}"
+        );
+        certify_all(rig.store, &rig.member, &rig.snap);
+        super::super::encode_member_until(
+            &rig.snap,
+            &rig.member,
+            &rig.replicas,
+            Some(rig.store),
+            &|| false,
+        )
+        .expect("every leaf's sector is certified");
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(1500);
+        let late = rig.poll(grace_frame + 1);
+        assert!(
+            late.is_empty(),
+            "SEAT-WAIT-NOT-CLEARED: a seat the gate passed was reported waiting: {late:?}"
+        );
+        gates(false);
     }
     /// Each leaf of `captured` gets a certified sector of `member`'s.
     fn certify_all(store: &LabelStore, member: &[u8], captured: &Captured) {

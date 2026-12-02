@@ -110,6 +110,9 @@ tikv-jemallocator = { version = "0.6", features = ["profiling", "unprefixed_mall
 # tick distinguish a true live-heap leak from allocator fragmentation, and
 # SIGUSR1 capture a per-call-site profile without restarting.
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+# `arena.<all>.purge` (no value in or out, which tikv-jemalloc-ctl
+# cannot pass): the status tick returns freed pages to the OS.
+tikv-jemalloc-sys = { version = "0.6", default-features = false }
 
 [dev-dependencies]
 quil-hypergraph = { path = "../quil-hypergraph", features = ["test-utils"] }
