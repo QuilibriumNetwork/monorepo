@@ -903,6 +903,118 @@ fn a_child_is_checked_against_the_private_parent_state() {
     );
 }
 
+/// GLOBAL frames 0 through `through`, each with a distinct size and output.
+fn hold_global_frames(rig: &Rig, through: u64) {
+    for number in 0..=through {
+        let txn = rig.clock.new_transaction(false).unwrap();
+        rig.clock
+            .put_global_clock_frame(
+                &GlobalFrame {
+                    header: Some(GlobalFrameHeader {
+                        frame_number: number,
+                        world_state_size: 1000 + number,
+                        output: vec![number as u8; 516],
+                        ..Default::default()
+                    }),
+                    requests: vec![],
+                },
+                txn.as_ref(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+    }
+}
+
+/// `frame`, shard frame 1, committed to the canonical shard clock.
+fn commit_canonical_parent(rig: &Rig, frame: &AppShardFrame) {
+    let selector = quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+        .unwrap()
+        .to_vec();
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .stage_shard_clock_frame(&selector, frame, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .commit_shard_clock_frame(&rig.filter, 1, &selector, txn.as_ref(), false)
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Execution judges a shard frame's rules by its GLOBAL anchor, which the
+/// shard's leader picks among the GLOBAL frames its voters hold. A leader
+/// anchoring below its parent's anchor reaches back to rules the chain has
+/// left: from the config replay frame on, an owner's update signed before
+/// it applies again. Voters refuse such a child, and one anchored at its
+/// parent's anchor, on a private branch and on the canonical state alike,
+/// and still vote for one anchored above the parent's anchor, as honest
+/// leaders anchor (the cadence gate).
+#[test]
+fn a_child_anchored_below_its_parent_is_refused() {
+    const PARENT_ANCHOR: u64 = 4;
+    const FLOOR: &str = "not anchored above the parent frame's anchor";
+    let rig = rig();
+    hold_global_frames(&rig, 6);
+    // The parent runs under the config replay rules; an anchor one below
+    // it would not.
+    quil_execution::config_replay::set_config_replay_frame_for_thread(Some(PARENT_ANCHOR));
+    assert!(
+        quil_execution::config_replay::config_replay_guarded_at(PARENT_ANCHOR)
+            && !quil_execution::config_replay::config_replay_guarded_at(PARENT_ANCHOR - 1),
+        "harness: the parent's anchor must be the first guarded frame"
+    );
+    let executor = executor(
+        &rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    );
+    let (frame, digest) = parent(&rig, PARENT_ANCHOR);
+    offer(&rig, &frame);
+    let prepared = executor.prepare(digest, RANK).unwrap();
+    let anchored = |anchor: u64| {
+        let mut child = child_of(&rig, &prepared, digest);
+        child.header.as_mut().unwrap().global_frame_number = anchor;
+        child
+    };
+    for anchor in [0, 1, PARENT_ANCHOR - 1, PARENT_ANCHOR] {
+        let verdict = (prepared.check)(&anchored(anchor)).map_err(|(reason, _)| reason);
+        eprintln!("REACH anchor-floor anchor {anchor}: {verdict:?}");
+        assert_eq!(
+            verdict,
+            Err(FLOOR),
+            "VULNERABLE: a voter passed a child anchored at {anchor}, not above its parent's \
+             anchor {PARENT_ANCHOR}"
+        );
+    }
+    for anchor in [PARENT_ANCHOR + 1, PARENT_ANCHOR + 2] {
+        assert_eq!(
+            (prepared.check)(&anchored(anchor)).map_err(|(reason, _)| reason),
+            Ok(()),
+            "a voter refused a child anchored at {anchor}, above its parent's anchor"
+        );
+    }
+    let below = anchored(PARENT_ANCHOR - 1);
+    let above = anchored(PARENT_ANCHOR + 1);
+    drop(prepared);
+
+    // The canonical state at the parent: the same floor.
+    commit_canonical_parent(&rig, &frame);
+    rig.materialized.store(1, Ordering::SeqCst);
+    let canonical = canonical_check(&rig);
+    assert_eq!(
+        canonical(&below).map_err(|(reason, _)| reason),
+        Err(FLOOR),
+        "VULNERABLE: a voter on the canonical state passed a child anchored below its parent"
+    );
+    assert_ne!(
+        canonical(&above).map_err(|(reason, _)| reason),
+        Err(FLOOR),
+        "a voter on the canonical state refused a child anchored above its parent"
+    );
+}
+
 #[test]
 fn a_thread_worker_parent_reads_global_frames_through_a_bounded_anchor() {
     let mut rig = rig();
