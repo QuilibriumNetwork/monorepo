@@ -2946,7 +2946,7 @@ pub(crate) mod successor_tests {
     use quil_execution::token_intrinsic::{settlement_record, spend_relay};
     use quil_types::crypto::Signer as _;
 
-    fn crdt() -> Arc<HypergraphCrdt> {
+    pub(crate) fn crdt() -> Arc<HypergraphCrdt> {
         let db = quil_store::RocksDb::open_in_memory().unwrap();
         let crdt = Arc::new(HypergraphCrdt::new(
             Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
@@ -2960,7 +2960,7 @@ pub(crate) mod successor_tests {
     }
 
     /// Frame `frame`'s outgoing records, as the materializer writes them.
-    fn outflow_records(filter: &[u8], frame: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn outflow_records(filter: &[u8], frame: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         use quil_store::encoding;
         vec![
             (
@@ -4589,14 +4589,14 @@ pub(crate) mod successor_tests {
     /// past the fence GLOBAL set at frame 3, as in
     /// `a_member_past_a_fence_rewinds_its_shard_to_the_fenced_frame`: shard
     /// state, cursor and frames 3 and 4 as the fenced session left them.
-    struct PastFence {
-        global: Arc<HypergraphCrdt>,
+    pub(crate) struct PastFence {
+        pub(crate) global: Arc<HypergraphCrdt>,
         state: HypergraphState,
-        shard: Arc<HypergraphCrdt>,
-        clock: quil_store::RocksClockStore,
-        _clock_db: quil_store::RocksDb,
+        pub(crate) shard: Arc<HypergraphCrdt>,
+        pub(crate) clock: quil_store::RocksClockStore,
+        pub(crate) _clock_db: quil_store::RocksDb,
         successor: Session,
-        filter: Vec<u8>,
+        pub(crate) filter: Vec<u8>,
         fenced_digest: [u8; 32],
         fenced_roots: [[u8; 32]; 4],
         due: u64,
@@ -4633,7 +4633,7 @@ pub(crate) mod successor_tests {
         }
     }
 
-    fn store_header(
+    pub(crate) fn store_header(
         clock: &quil_store::RocksClockStore,
         header: quil_types::proto::global::FrameHeader,
     ) {
@@ -4667,7 +4667,7 @@ pub(crate) mod successor_tests {
             if *generation == session.generation)
     }
 
-    fn past_fence() -> PastFence {
+    pub(crate) fn past_fence() -> PastFence {
         past_fence_due(
             3 + schedule::FENCE_AFTER_EPOCHS * quil_types::consensus::epoch_length_frames(),
         )
@@ -4761,7 +4761,7 @@ pub(crate) mod successor_tests {
 
     impl PastFence {
         /// GLOBAL executes the successor through frame 4, whose output is `output`.
-        fn execute_successor(&self, output: u8) {
+        pub(crate) fn execute_successor(&self, output: u8) {
             handoff::record_session_tip(
                 &self.state,
                 self.due + 1,
