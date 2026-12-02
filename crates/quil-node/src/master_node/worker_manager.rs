@@ -881,8 +881,8 @@ pub(crate) fn init(
         let coverage_transport_cell = prover_message_transport.clone();
         let coverage_halt = halt_state.clone();
         let coverage_clock = clock_store.clone();
-        let coverage_publish: Arc<dyn Fn(Vec<u8>) + Send + Sync> =
-            Arc::new(move |header_canonical_bytes: Vec<u8>| {
+        let coverage_publish: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(
+            move |header_canonical_bytes: Vec<u8>| {
                 // Belt-and-suspenders halt gate: the engine's
                 // `handle_consensus_event::Finalized` arm already
                 // skips the ShardFrameFinalized emission during
@@ -917,10 +917,18 @@ pub(crate) fn init(
                         .and_then(|frame| frame.header.map(|header| header.frame_number));
                     track_worker_request(&header_canonical_bytes, frame)
                 };
+                const TRANSPORT_FAILED: &str = "transport submission failed";
                 let request = header_canonical_bytes.clone();
                 let failed = move |reason: &str, error: &dyn std::fmt::Display| {
                     unpublished(&request, tracked);
                     let (kind, filter) = describe_request(&request);
+                    if kind == WorkerSubmission::FrameHeader.name() && reason == TRANSPORT_FAILED {
+                        // The transport counts what became of a reward
+                        // proof it was handed in the interval's summary, a
+                        // warn if it was dropped: a burst fails together.
+                        debug!(kind, filter = %filter, error = %error, "coverage publish: {reason}");
+                        return;
+                    }
                     warn!(kind, filter = %filter, error = %error, "coverage publish: {reason}");
                 };
                 let req = match quil_execution::message_envelope::CanonicalMessageRequest::wrap(
@@ -947,7 +955,7 @@ pub(crate) fn init(
                             match cell.get() {
                                 Some(transport) => {
                                     if let Err(e) = transport.publish_prover_bundle(bytes).await {
-                                        failed("transport submission failed", &e);
+                                        failed(TRANSPORT_FAILED, &e);
                                     }
                                 }
                                 None => {
@@ -959,7 +967,8 @@ pub(crate) fn init(
                     }
                     Err(e) => failed("bundle encode failed", &e),
                 }
-            });
+            },
+        );
         // A worker's storage seat part is proved here with the member's
         // other seats, and the proof goes out the same way
         // (`storage_epoch_batch`).

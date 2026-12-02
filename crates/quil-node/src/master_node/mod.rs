@@ -1177,6 +1177,13 @@ pub(crate) async fn start(
     // also publish on BlossomSub for maximum dissemination; non-archive
     // nodes skip the gossip publish (they don't subscribe to
     // GLOBAL_PROVER so publishing into it is wasteful and unreliable).
+    // GLOBAL refuses a proof whole once one of its seats' slots closed
+    // (settled, or its window ended) or its registration was sealed.
+    let retry_queue = Arc::new(
+        crate::prover_message_transport_prod::SubmitRetryQueue::reading_slots(
+            crate::prover_message_transport_prod::registry_slots(prover_registry.clone()),
+        ),
+    );
     let prover_message_transport: Arc<
         dyn quil_engine::prover_message_transport::ProverMessageTransport,
     > = Arc::new(
@@ -1188,14 +1195,7 @@ pub(crate) async fn start(
             // transport identity, gated by mtls_seed as before).
             falcon_signing_key: mtls_seed.map(|_| falcon_signing_key.clone()),
             publish_to_blossomsub: archive_mode,
-            // GLOBAL refuses a proof whole once one of its seats' slots
-            // closed (settled, or its window ended) or its registration
-            // was sealed.
-            retry_queue: Arc::new(
-                crate::prover_message_transport_prod::SubmitRetryQueue::reading_slots(
-                    crate::prover_message_transport_prod::registry_slots(prover_registry.clone()),
-                ),
-            ),
+            retry_queue: retry_queue.clone(),
             join_header_check,
         },
     );
@@ -2238,6 +2238,9 @@ pub(crate) async fn start(
         ),
         Err(error) => warn!(%error, "worker shutdown task failed"),
     }
+    // What the archives were never handed is lost with the process: count
+    // it, and the open interval's reward proof summary.
+    retry_queue.at_shutdown();
 
     // Release retained RocksDB snapshots before teardown so they don't
     // pin superseded versions past the DB's life. Drop would eventually
