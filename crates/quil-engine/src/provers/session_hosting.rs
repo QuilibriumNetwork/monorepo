@@ -43,6 +43,40 @@
 //! the node was down, rebound to another worker, or down longer waits as
 //! before.
 //!
+//! A worker recovering its shard is unable to host until its archive replay
+//! reaches the shard's head, which may take longer than the settle period or
+//! the epoch: withheld, its seat lapsed, the node joined elsewhere and the
+//! worker recovered again there (2026-11-13, a regular node after a restart:
+//! nine workers 1,400 to 2,500 shard frames behind, replaying at about 20
+//! to 70 a minute net of the chain's 4.3 over the next hour; six seats
+//! withheld, no seat credited in two epochs). A due withholding waits
+//! ([`Hold::Deferred`]) while the worker's start waits on its shard state
+//! ([`RECOVERING`]), its reported replay has not stalled
+//! ([`Replay::stalled`]), and, when the deferral begins, its pace between
+//! two gains seen at different frames reaches the head before the
+//! deferral's cap. A replay stalls once it has gained nothing within
+//! [`pace_window`] and, since its latest gain, its worker's recovery has
+//! counted a failure or its latest replay reached no further than the one
+//! before. A wait of this node's own, a GLOBAL state sync install or proof
+//! verification, is neither: on 2026-11-13, five of the nine replays went
+//! 1,576 to 2,223 s between gains while the node waited on both, and four
+//! of them resumed further behind than before, the head having moved on. The pace
+//! counts from the first gain seen, not the first report: a report may
+//! show progress made long before it was seen. The head is the
+//! highest archive or committed tip any of its replays named in the run, or
+//! this node's GLOBAL state committed for the shard when it observed one, so
+//! an archive or a worker's GLOBAL view that lags shows no gain. The
+//! deferral lasts at most until the
+//! epoch after the one it began in, so the committee carries at most one
+//! non-voting member for one more epoch instead of a leave, a join elsewhere
+//! and another recovery. A replay that stalls or would not reach the head
+//! by then, a start refused on anything else, or that epoch withholds
+//! the renewal as before. At their pace of 2026-11-13 those replays needed
+//! about 35 to 100 minutes, within the deferral's one epoch or more (two
+//! hours on mainnet). A deferred run keeps its cap while its seat reads
+//! outside its session or lapsed; another worker bound to the seat, or none,
+//! ends it, and the caller reports that end.
+//!
 //! Only this node's own observations count, and only against its own seats.
 //! A standalone worker that does not answer its report request, or that the
 //! node holds no connection to, hosts nothing (2026-10-21: provers silent in
@@ -146,6 +180,40 @@ pub(crate) fn epoch_ms(epoch_frames: u64) -> u64 {
 /// starting: a twelfth of an epoch, 60 frames on mainnet.
 pub(crate) fn settle_frames(epoch_frames: u64) -> u64 {
     (epoch_frames / 12).max(1)
+}
+
+/// The blockers of a worker whose start waits on its shard state: a start
+/// refused on the predecessor's state or outgoing history, its own outgoing
+/// history or the shard's state not yet recovered names its check this way
+/// (`app_engine::refused_check`), and a host whose shard data is not staged
+/// the last. Only these defer a withholding ([`Hold::Deferred`]); the
+/// replay's gain is what shows the recovery. The catch-all "consensus
+/// startup unavailable" names no recovery and does not defer.
+const RECOVERING: [&str; 5] = [
+    "predecessor state unrecovered",
+    "predecessor history unrecovered",
+    "outgoing history unrecovered",
+    "shard state not ready",
+    "staging shard data",
+];
+
+/// The GLOBAL frame from which a deferral begun at GLOBAL frame `from` no
+/// longer applies: the start of the epoch after `from`'s.
+fn deferral_cap(from: u64, epoch_frames: u64) -> u64 {
+    let epoch_frames = epoch_frames.max(1);
+    (from / epoch_frames + 1).saturating_mul(epoch_frames)
+}
+
+/// How long a recovering worker's replay may go without a gain on its
+/// shard's head before a counted failure or a replay reaching no further
+/// than the one before shows it stalled ([`Replay::stalled`]): two settle
+/// periods, 120 GLOBAL frames on mainnet, about 20 minutes. Time alone shows no stall: the
+/// replays of 2026-11-13 (13:20 to 14:19 UTC, nine workers) gained on the
+/// head until five of them went 1,576 to 2,223 s between gains, all
+/// within 13:40 to 14:19, while the node waited on its own GLOBAL state
+/// sync installs and proof verification.
+pub(crate) fn pace_window(epoch_frames: u64) -> u64 {
+    settle_frames(epoch_frames).saturating_mul(2)
 }
 
 /// What one report says about the worker hosting its session.
@@ -282,8 +350,188 @@ pub(crate) struct Unhosted {
     /// First seen within the settle period after this process started: the
     /// run may have begun before the start.
     pub from_start: bool,
+    /// The worker's archive replay, from its reports in this run.
+    pub replay: Option<Replay>,
+    /// The GLOBAL frame at which this run's due withholding was first
+    /// deferred ([`Hold::Deferred`]).
+    pub deferred: Option<u64>,
     /// Whether this run has withheld its seat's renewal.
     withheld: bool,
+}
+
+impl Unhosted {
+    /// Whether this run has withheld its seat's renewal.
+    pub(crate) fn was_withheld(&self) -> bool {
+        self.withheld
+    }
+
+    /// Whether this run has withheld its seat's renewal or deferred
+    /// withholding it: it then ends only through [`SessionHosting::withhold`]
+    /// or as an end returned for the caller to report.
+    pub(crate) fn decided(&self) -> bool {
+        self.withheld || self.deferred.is_some()
+    }
+
+    /// Whether this run's due withholding waits at GLOBAL `frame`, or why a
+    /// deferral it began, if any, ends.
+    fn deferral(&self, frame: u64, epoch_frames: u64) -> Result<(), DeferralEnd> {
+        let cap = deferral_cap(self.deferred.unwrap_or(frame), epoch_frames);
+        if frame >= cap {
+            return Err(DeferralEnd::Capped);
+        }
+        if !RECOVERING.contains(&self.blocker.as_str()) {
+            return Err(DeferralEnd::Blocked);
+        }
+        let replay = self.replay.as_ref();
+        if replay.is_none_or(|replay| replay.stalled(frame, epoch_frames)) {
+            return Err(DeferralEnd::Stalled);
+        }
+        let in_time = replay
+            .and_then(|replay| replay.reaches_head_at(frame))
+            .is_some_and(|at| at < cap);
+        if self.deferred.is_none() && !in_time {
+            return Err(DeferralEnd::Slow);
+        }
+        Ok(())
+    }
+}
+
+/// A worker's archive replay as its reports showed it in one run: the
+/// highest shard frame it reached, and the highest head any of them named
+/// (archive or committed tip) or this node's committed GLOBAL state held
+/// when it observed one, so an archive or a worker's view that lags shows
+/// no gain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Replay {
+    pub reached: u64,
+    pub head: u64,
+    /// The least distance from `reached` to `head` seen.
+    pub least_behind: u64,
+    /// The GLOBAL frame of the latest observation that lowered
+    /// `least_behind`.
+    pub gained_at: Option<u64>,
+    /// The GLOBAL frame of the first observation that lowered
+    /// `least_behind`, and how far behind the head the replay was after it
+    /// and any other gain seen at that frame: the pace counts from there,
+    /// as a report may show progress made at any time before it was seen.
+    pub paced_from: Option<(u64, u64)>,
+    /// When the worker's latest replay outcome seen ended, on its clock
+    /// (`last_outcome_unix_ms`): a later one is another attempt's.
+    pub outcome_ms: u64,
+    /// Whether the latest replay outcome seen reached no further than the
+    /// one before it, however far the head moved.
+    pub idle: bool,
+    /// Whether the latest report counted a failure of the worker's recovery
+    /// since its last outcome (`consecutive_failures`).
+    pub failing: bool,
+}
+
+impl Replay {
+    /// Shard frames between the reached frame and the head.
+    pub(crate) fn behind(&self) -> u64 {
+        self.head.saturating_sub(self.reached)
+    }
+
+    /// Whether the replay stalled at GLOBAL `frame`: it never gained, or it
+    /// gained nothing within [`pace_window`] and, since its latest gain, its
+    /// worker's recovery counted a failure or its latest replay reached no
+    /// further than the one before. A replay that advances is no stall
+    /// while it stays further behind a head that moved on, as one does
+    /// after a wait; the cap bounds its deferral. A wait of this node's own
+    /// counts as neither: an attempt waiting on a GLOBAL state sync install
+    /// or on proof verification fails without counting (`worker_execution`'s
+    /// expected waits), and a deferred one reports nothing, so such a wait
+    /// ends no deferral before its cap. An outcome other than a replay names no frame and is not
+    /// read; a build that reports no outcome time shows no idle replay.
+    pub(crate) fn stalled(&self, frame: u64, epoch_frames: u64) -> bool {
+        let Some(gained_at) = self.gained_at else {
+            return true;
+        };
+        frame.saturating_sub(gained_at) >= pace_window(epoch_frames) && (self.failing || self.idle)
+    }
+
+    /// The GLOBAL frame at which the replay reaches the head if, from
+    /// where it is at GLOBAL `frame`, it keeps the pace it gained at from
+    /// its first gain seen to its latest; `None` until it has gained again
+    /// at a later frame ([`Self::sample`] moves `paced_from` with a gain at
+    /// its frame). The span between those gains includes any wait of this
+    /// node's own, so the pace errs slow; the projection starts at `frame`,
+    /// as far behind as the replay is there, so the head's motion since the
+    /// latest gain counts and it errs late: toward withholding.
+    pub(crate) fn reaches_head_at(&self, frame: u64) -> Option<u64> {
+        let gained_at = self.gained_at?;
+        let (since, was_behind) = self.paced_from?;
+        let gained = u128::from(was_behind.checked_sub(self.least_behind)?);
+        if gained == 0 {
+            return None;
+        }
+        let span = u128::from(gained_at.saturating_sub(since));
+        let rest = (u128::from(self.behind()) * span).div_ceil(gained);
+        Some(
+            frame
+                .max(gained_at)
+                .saturating_add(u64::try_from(rest).unwrap_or(u64::MAX)),
+        )
+    }
+
+    /// A report at GLOBAL `frame` of a replay that `reached` a shard frame
+    /// and named `head`, or whose shard this node holds committed to `head`,
+    /// in an outcome the worker reported at `outcome_ms`. A new outcome is
+    /// idle when it reaches no further than the one before, not when it
+    /// misses a new least distance: the head moves on through a wait of
+    /// this node's own, so a replay resuming after one is further behind
+    /// while it still advances.
+    fn sample(&mut self, frame: u64, reached: u64, head: u64, outcome_ms: u64) {
+        let advanced = reached > self.reached;
+        self.reached = self.reached.max(reached);
+        self.head = self.head.max(head).max(self.reached);
+        let gained = self.behind() < self.least_behind;
+        if outcome_ms != self.outcome_ms {
+            self.outcome_ms = outcome_ms;
+            self.idle = !advanced;
+        }
+        if gained {
+            self.idle = false;
+            self.least_behind = self.behind();
+            self.gained_at = Some(frame);
+            // A gain seen at the frame the pace counts from moves its start:
+            // two observations of one frame (`evaluate` runs from two paths)
+            // span no time.
+            if self.paced_from.is_none_or(|(since, _)| since >= frame) {
+                self.paced_from = Some((frame, self.least_behind));
+            }
+        }
+    }
+}
+
+/// Why a deferred withholding ([`Hold::Deferred`]) ends with the renewal
+/// withheld.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferralEnd {
+    /// The epoch after the one the deferral began in.
+    Capped,
+    /// At its pace so far, the replay would not reach the head before the
+    /// cap; only a deferral about to begin checks.
+    Slow,
+    /// The replay stalled ([`Replay::stalled`]).
+    Stalled,
+    /// The worker's start is refused on something other than its shard
+    /// state ([`RECOVERING`]).
+    Blocked,
+}
+
+impl DeferralEnd {
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Capped => "the deferral reached its one-epoch cap",
+            Self::Slow => "its archive replay would not reach the shard's head before the cap",
+            Self::Stalled => {
+                "its archive replay gained nothing on the shard's head within the pace window, and \
+                 its recovery has since counted a failure or its latest replay reached no further"
+            }
+            Self::Blocked => "its start is now refused on something other than its shard state",
+        }
+    }
 }
 
 /// Since when a seat's worker has hosted the session that counts it without
@@ -401,9 +649,11 @@ impl SessionHosting {
     /// Record the observation at GLOBAL `frame` of the worker `core_id`
     /// bound to `filter`, whose seat stands at `seat`. A seat outside its
     /// session owes no hosting, unless the run already withheld its renewal
-    /// or began within the settle period; a worker able to host ends the
-    /// run; an unknown report leaves it as it is. Returns the run it ends
-    /// when that run had withheld the renewal.
+    /// or deferred withholding it ([`Unhosted::decided`]) or began within
+    /// the settle period; a worker able to host, or another worker bound to
+    /// the seat, ends the run; an unknown report leaves it as it is. Returns
+    /// the run it ends when that run had decided the renewal: its `core_id`
+    /// then names the worker before when another is bound.
     pub fn observe(
         &mut self,
         frame: u64,
@@ -415,27 +665,33 @@ impl SessionHosting {
     ) -> Option<Unhosted> {
         let started = *self.started.get_or_insert(frame);
         // Another worker took the seat: its run starts over.
-        if self
+        let rebound = if self
             .unhosted
             .get(filter)
             .is_some_and(|run| run.core_id != core_id)
         {
-            self.unhosted.remove(filter);
-        }
+            self.unhosted.remove(filter).filter(Unhosted::decided)
+        } else {
+            None
+        };
         if hosting.able(seat) {
             self.hosted_until_stop.remove(filter);
-            return self.unhosted.remove(filter).filter(|run| run.withheld);
+            return self
+                .unhosted
+                .remove(filter)
+                .filter(Unhosted::decided)
+                .or(rebound);
         }
         if seat != Seat::Member
             && self
                 .unhosted
                 .get(filter)
-                .is_some_and(|run| !run.withheld && !run.from_start)
+                .is_some_and(|run| !run.decided() && !run.from_start)
         {
             self.unhosted.remove(filter);
         }
         let Hosting::Absent { state, blocker } = hosting else {
-            return None;
+            return rebound;
         };
         let from_start = frame < started.saturating_add(settle_frames(epoch_frames));
         match self.unhosted.get_mut(filter) {
@@ -459,6 +715,8 @@ impl SessionHosting {
                     state,
                     blocker,
                     from_start: from_start && hosted_until.is_none(),
+                    replay: None,
+                    deferred: None,
                     withheld: false,
                 };
                 if hosted_until.is_some() {
@@ -468,7 +726,70 @@ impl SessionHosting {
             }
             None => {}
         }
-        None
+        rebound
+    }
+
+    /// Whether worker `core_id` bound to `filter` has a run without hosting
+    /// there, whose replay [`Self::observe_replay`] records.
+    pub fn counts_replay(&self, filter: &[u8], core_id: u32) -> bool {
+        self.unhosted
+            .get(filter)
+            .is_some_and(|run| run.core_id == core_id)
+    }
+
+    /// Record the archive replay that worker `core_id`'s `report` at GLOBAL
+    /// `frame` shows, for the run of `filter` it is bound to, if any
+    /// ([`crate::prover_tree_syncer::replayed_to`]), against the higher of
+    /// the head it names and `committed`, the frame this node's GLOBAL state
+    /// at `frame` committed the shard to: a worker reads its own committed
+    /// tip once a replay attempt, and a view of its that lags would show a
+    /// gain on a head that does not move. The report's outcome time and
+    /// failure count tell a stall from a wait ([`Replay::stalled`]). Call
+    /// after [`Self::observe`].
+    pub fn observe_replay(
+        &mut self,
+        frame: u64,
+        filter: &[u8],
+        core_id: u32,
+        report: Option<&WorkerExecution>,
+        committed: Option<u64>,
+    ) {
+        let Some(run) = self
+            .unhosted
+            .get_mut(filter)
+            .filter(|run| run.core_id == core_id)
+        else {
+            return;
+        };
+        let Some(recovery) = report.and_then(|report| report.recovery.as_ref()) else {
+            return;
+        };
+        let Some((reached, named)) = crate::prover_tree_syncer::replayed_to(&recovery.last_outcome)
+        else {
+            return;
+        };
+        let head = named.max(committed.unwrap_or(0));
+        let outcome_ms = recovery.last_outcome_unix_ms;
+        let failing = recovery.consecutive_failures > 0;
+        match run.replay.as_mut() {
+            Some(replay) => {
+                replay.sample(frame, reached, head, outcome_ms);
+                replay.failing = failing;
+            }
+            None => {
+                let head = head.max(reached);
+                run.replay = Some(Replay {
+                    reached,
+                    head,
+                    least_behind: head - reached,
+                    gained_at: None,
+                    paced_from: None,
+                    outcome_ms,
+                    idle: false,
+                    failing,
+                });
+            }
+        }
     }
 
     /// The hosting observations saved before this process started
@@ -731,9 +1052,23 @@ impl SessionHosting {
     /// Forget seats no worker is bound to any more, but for a run withheld for
     /// silence while its worker's hold lasts: a worker released from the seat
     /// may be bound to it again while it is being left. Restored observations
-    /// expire by age instead ([`Self::expire_restored`]).
-    pub fn retain_bound(&mut self, bound: &HashSet<Vec<u8>>) {
-        self.unhosted.retain(|filter, _| bound.contains(filter));
+    /// expire by age instead ([`Self::expire_restored`]). Returns, by seat,
+    /// the runs without hosting it ends that had decided their seat's renewal
+    /// ([`Unhosted::decided`]).
+    pub fn retain_bound(&mut self, bound: &HashSet<Vec<u8>>) -> Vec<(Vec<u8>, Unhosted)> {
+        let unbound: Vec<Vec<u8>> = self
+            .unhosted
+            .keys()
+            .filter(|filter| !bound.contains(*filter))
+            .cloned()
+            .collect();
+        let ended = unbound
+            .into_iter()
+            .filter_map(|filter| {
+                let run = self.unhosted.remove(&filter)?;
+                run.decided().then_some((filter, run))
+            })
+            .collect();
         self.hosted_until_stop
             .retain(|filter, _| bound.contains(filter));
         let held_back = &self.held_back;
@@ -745,17 +1080,20 @@ impl SessionHosting {
                         .is_some_and(|held| held.filter == *filter))
         });
         self.votes_seen.retain(|filter, _| bound.contains(filter));
+        ended
     }
 
     /// Whether `filter`'s renewal is held back at GLOBAL `frame`: withheld
     /// once its worker's run without hosting has lasted `epoch_frames`, or,
     /// for a run from this process's start, the settle period, which it
     /// waits out first; or once its worker's host was observed silent for
-    /// `epoch_frames` and [`epoch_ms`]. A withheld run stays withheld until
-    /// [`Self::observe`] or [`Self::observe_votes`] ends it; a run withheld
-    /// for silence holds its worker back from new seats. Under `shield`, a
-    /// seat silent that long is not withheld, and one that was renews and
-    /// its worker is released.
+    /// `epoch_frames` and [`epoch_ms`]. A run due while its worker catches
+    /// up with its shard defers instead, until the epoch after the one the
+    /// deferral began in (see the module docs). A withheld run stays
+    /// withheld until [`Self::observe`] or [`Self::observe_votes`] ends it;
+    /// a run withheld for silence holds its worker back from new seats.
+    /// Under `shield`, a seat silent that long is not withheld, and one that
+    /// was renews and its worker is released.
     pub fn withhold(
         &mut self,
         filter: &[u8],
@@ -773,12 +1111,28 @@ impl SessionHosting {
             } else {
                 frame.saturating_sub(run.since) >= epoch_frames
             };
+            let mut deferral = None;
+            if due && !run.withheld {
+                match run.deferral(frame, epoch_frames) {
+                    Ok(()) => {
+                        let first = run.deferred.is_none();
+                        let from = *run.deferred.get_or_insert(frame);
+                        return Some(Hold::Deferred(Deferred {
+                            run: run.clone(),
+                            first,
+                            until: deferral_cap(from, epoch_frames),
+                        }));
+                    }
+                    Err(end) => deferral = run.deferred.map(|_| end),
+                }
+            }
             if run.withheld || due {
                 let first = !run.withheld;
                 run.withheld = true;
                 return Some(Hold::Withheld(Withheld {
                     run: run.clone(),
                     first,
+                    deferral,
                 }));
             }
             if run.from_start {
@@ -836,6 +1190,9 @@ pub(crate) enum Hold {
         until: u64,
     },
     Withheld(Withheld),
+    /// Its worker cannot host the session for as long as would withhold the
+    /// renewal, but recovers its shard and gains on its head: it renews.
+    Deferred(Deferred),
     /// Its worker hosts the session but has been silent for an epoch; the
     /// worker is held back from new seats.
     Unvoted(UnvotedHold),
@@ -852,6 +1209,19 @@ pub(crate) struct Withheld {
     pub run: Unhosted,
     /// The first time this run withholds a renewal.
     pub first: bool,
+    /// Why the deferral this run began ended, if it began one.
+    pub deferral: Option<DeferralEnd>,
+}
+
+/// A renewal whose withholding waits while its seat's worker catches up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Deferred {
+    pub run: Unhosted,
+    /// The first time this run defers.
+    pub first: bool,
+    /// The GLOBAL frame from which the deferral no longer applies: the start
+    /// of the epoch after the one it began in.
+    pub until: u64,
 }
 
 /// A renewal withheld because its seat's worker hosts its session without
@@ -880,7 +1250,7 @@ impl RenewalWithheld {
         match hold {
             Hold::Withheld(_) => Some(Self::Unhosted),
             Hold::Unvoted(_) => Some(Self::Unvoted),
-            Hold::Settling { .. } | Hold::Shielded { .. } => None,
+            Hold::Settling { .. } | Hold::Deferred(_) | Hold::Shielded { .. } => None,
         }
     }
 
@@ -2339,5 +2709,698 @@ mod tests {
         let due = withheld(hosting.withhold(&fresh, start - 5 + EPOCH, EPOCH, None))
             .expect("withheld an epoch after the last hosted frame");
         assert!(due.first && !due.run.from_start && due.run.since == start - 5);
+    }
+
+    fn recovering(blocker: &str) -> Hosting {
+        Hosting::Absent {
+            state: "blocked".into(),
+            blocker: blocker.into(),
+        }
+    }
+
+    /// A worker report whose last recovery attempt replayed to `reached`
+    /// with the archive tip `head`, its outcome reported at `reached` ms:
+    /// another frame reached is another attempt's.
+    fn replayed(reached: u64, head: u64) -> WorkerExecution {
+        attempted(reached, head, reached, 0)
+    }
+
+    /// A worker report whose last recovery outcome, at `outcome_ms`,
+    /// replayed to `reached` with the archive tip `head`, followed by
+    /// `failures` counted failed attempts.
+    fn attempted(reached: u64, head: u64, outcome_ms: u64, failures: u32) -> WorkerExecution {
+        WorkerExecution {
+            recovery: Some(quil_types::proto::node::ShardRecovery {
+                last_outcome: format!(
+                    "replayed to frame {reached} (archive tip {head}, committed tip none)"
+                ),
+                last_outcome_unix_ms: outcome_ms,
+                consecutive_failures: failures,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The report of a worker whose replay reached `gaining(820)` and whose
+    /// attempts since waited on this node's GLOBAL state sync install:
+    /// failed, and not counted (`worker_execution`'s expected waits).
+    fn waiting_on_global_sync(frame: u64) -> WorkerExecution {
+        let (reached, head) = gaining(820);
+        let mut report = replayed(reached, head);
+        if let Some(recovery) = report.recovery.as_mut() {
+            recovery.last_error =
+                quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS.into();
+            recovery.last_error_unix_ms = 100_000 + frame;
+        }
+        report
+    }
+
+    /// [`waiting_on_global_sync`] observed at `frame` on worker 1's member
+    /// seat `filter` while the shard head moves on: this node's committed
+    /// tip shows it at `gaining`'s half a frame a GLOBAL frame.
+    fn wait_as_the_head_moves(hosting: &mut SessionHosting, filter: &[u8], frame: u64) {
+        hosting.observe(
+            frame,
+            EPOCH,
+            filter,
+            1,
+            Seat::Member,
+            recovering(UNRECOVERED),
+        );
+        let report = waiting_on_global_sync(frame);
+        hosting.observe_replay(frame, filter, 1, Some(&report), Some(10_500 + frame / 2));
+    }
+
+    /// After `gaining`'s frame 820 and a wait to 1,040 in which the head
+    /// moved on at half a frame a GLOBAL frame, a replay gaining three
+    /// quarters of a frame a GLOBAL frame: it advances with each outcome
+    /// but stays further behind than at 820 through 1,440.
+    fn resumed(frame: u64) -> (u64, u64) {
+        (10_820 + (frame - 1_040) * 3 / 4, 10_500 + frame / 2)
+    }
+
+    /// Observe worker 1 on member seat `filter` at `frame`, refused with
+    /// `blocker`, its replay at `reached` with the archive tip `head`.
+    fn replaying(
+        hosting: &mut SessionHosting,
+        filter: &[u8],
+        frame: u64,
+        blocker: &str,
+        (reached, head): (u64, u64),
+    ) {
+        hosting.observe(frame, EPOCH, filter, 1, Seat::Member, recovering(blocker));
+        hosting.observe_replay(frame, filter, 1, Some(&replayed(reached, head)), None);
+    }
+
+    const UNRECOVERED: &str = "predecessor state unrecovered";
+    const CATCH_ALL: &str = "consensus startup unavailable";
+    const STAGING: &str = "staging shard data";
+    const STOPPED: &str = crate::worker_execution::STORAGE_WRITE_FAILED;
+
+    /// One shard frame a GLOBAL frame against half a frame of chain growth,
+    /// 450 frames behind at frame 100 and 90 at 820: at that pace it
+    /// reaches the head at 1,000, before the cap at 1,440.
+    fn gaining(frame: u64) -> (u64, u64) {
+        (10_000 + frame, 10_500 + frame / 2)
+    }
+
+    /// After `gaining`'s frame 820, a tenth of a shard frame a GLOBAL frame
+    /// against a twentieth of chain growth: still behind at 1,440.
+    fn creeping(frame: u64) -> (u64, u64) {
+        let since = frame - 820;
+        (10_820 + since / 10, 10_910 + since / 20)
+    }
+
+    fn deferred(hold: Option<Hold>) -> Option<Deferred> {
+        match hold {
+            Some(Hold::Deferred(deferred)) => Some(deferred),
+            _ => None,
+        }
+    }
+
+    /// Defer `filter`'s withholding at frame 820 on worker 1's replay.
+    fn defer(hosting: &mut SessionHosting, filter: &[u8]) {
+        for frame in (100..=820).step_by(20) {
+            replaying(hosting, filter, frame, UNRECOVERED, gaining(frame));
+        }
+        assert!(deferred(hosting.withhold(filter, 820, EPOCH, None)).is_some());
+    }
+
+    /// A deferred run outlasts its seat reading outside its session
+    /// (committee sessions unreadable) or lapsed (a missed reconfirm): its
+    /// cap still withholds the renewal in the next epoch.
+    #[test]
+    fn a_deferral_outlasts_an_outside_or_lapsed_reading() {
+        for seat in [Seat::Outside, Seat::Lapsed] {
+            let filter = vec![1; 32];
+            let mut hosting = running();
+            defer(&mut hosting, &filter);
+            let ended = hosting.observe(840, EPOCH, &filter, 1, seat, recovering(UNRECOVERED));
+            assert!(ended.is_none(), "{seat:?}");
+            hosting.observe_replay(840, &filter, 1, Some(&replayed(10_840, 10_920)), None);
+            let end = withheld(hosting.withhold(&filter, 2 * EPOCH, EPOCH, None))
+                .unwrap_or_else(|| panic!("deferral_dropped: {seat:?}"));
+            assert!(
+                end.first
+                    && end.deferral == Some(DeferralEnd::Capped)
+                    && end.run.since == 100
+                    && end.run.deferred == Some(820),
+                "{end:?}"
+            );
+        }
+    }
+
+    /// Another worker bound to a seat, or none, ends a run that deferred or
+    /// withheld its renewal: the run is returned for its end line, naming
+    /// the worker before, and a new worker's run counts afresh.
+    #[test]
+    fn a_seat_its_worker_leaves_ends_its_deferral() {
+        let [rebound, held, unbound] = [1u8, 2, 3].map(|b| vec![b; 32]);
+        let mut hosting = running();
+        defer(&mut hosting, &rebound);
+        defer(&mut hosting, &unbound);
+        hosting.observe(100, EPOCH, &held, 1, Seat::Member, absent());
+        assert!(withheld(hosting.withhold(&held, 820, EPOCH, None)).is_some());
+
+        for filter in [&rebound, &held] {
+            let ended = hosting
+                .observe(840, EPOCH, filter, 2, Seat::Member, recovering(UNRECOVERED))
+                .unwrap_or_else(|| panic!("rebound_end_dropped: {}", filter[0]));
+            assert_eq!((ended.core_id, ended.since), (1, 100), "{}", filter[0]);
+            assert_eq!(ended.was_withheld(), *filter == held);
+            assert_eq!(ended.deferred.is_some(), *filter == rebound);
+        }
+        assert!(hosting.withhold(&rebound, 2 * EPOCH, EPOCH, None).is_none());
+        let fresh = withheld(hosting.withhold(&rebound, 840 + EPOCH, EPOCH, None))
+            .expect("the new worker's run comes due");
+        assert_eq!((fresh.run.core_id, fresh.run.since), (2, 840));
+        assert!(fresh.first && fresh.deferral.is_none());
+
+        let bound = HashSet::from([rebound.clone(), held.clone()]);
+        let ended = hosting.retain_bound(&bound);
+        assert_eq!(
+            ended
+                .iter()
+                .map(|(filter, run)| (filter.clone(), run.deferred))
+                .collect::<Vec<_>>(),
+            vec![(unbound.clone(), Some(820))],
+            "unbound_end_dropped"
+        );
+        assert!(hosting.retain_bound(&bound).is_empty(), "reported once");
+    }
+
+    /// Every blocker that defers is one engines report.
+    #[test]
+    fn the_recovering_blockers_are_reported_blockers() {
+        for blocker in RECOVERING {
+            assert!(
+                crate::worker_execution::BLOCKERS.contains(&blocker),
+                "{blocker}"
+            );
+        }
+    }
+
+    /// A member seat whose worker cannot host for an epoch while its replay
+    /// gains on the shard's head renews: its withholding is deferred until
+    /// the epoch after the one the deferral began in, then withheld; a
+    /// worker that hosts before that ends the deferral, and the run it ends
+    /// is returned.
+    #[test]
+    fn a_catching_up_replay_defers_the_withholding_for_one_epoch() {
+        let [capped, hosts] = [1u8, 2].map(|b| vec![b; 32]);
+        let mut hosting = running();
+        for filter in [&capped, &hosts] {
+            for frame in (100..=820).step_by(20) {
+                replaying(&mut hosting, filter, frame, UNRECOVERED, gaining(frame));
+            }
+            let first = deferred(hosting.withhold(filter, 820, EPOCH, None))
+                .expect("deferral_not_applied: a replay gaining on the head defers");
+            assert!(first.first && first.until == 2 * EPOCH, "{first:?}");
+            assert_eq!(first.run.deferred, Some(820));
+            let replay = first.run.replay.expect("replay recorded");
+            assert_eq!(
+                (replay.reached, replay.head, replay.gained_at),
+                (10_820, 10_910, Some(820))
+            );
+            assert_eq!(replay.reaches_head_at(820), Some(1_000));
+        }
+
+        let ended = hosting
+            .observe(830, EPOCH, &hosts, 1, Seat::Member, Hosting::Hosting)
+            .expect("deferral_end_not_returned: the deferred run ends as its worker hosts");
+        assert!(!ended.was_withheld() && ended.deferred == Some(820));
+        assert!(hosting.withhold(&hosts, 900, EPOCH, None).is_none());
+
+        for frame in (840..2 * EPOCH).step_by(20) {
+            replaying(&mut hosting, &capped, frame, UNRECOVERED, creeping(frame));
+            let more = deferred(hosting.withhold(&capped, frame, EPOCH, None))
+                .unwrap_or_else(|| panic!("deferral_not_applied at {frame}"));
+            assert!(!more.first);
+        }
+        replaying(
+            &mut hosting,
+            &capped,
+            2 * EPOCH,
+            UNRECOVERED,
+            creeping(2 * EPOCH),
+        );
+        let end = withheld(hosting.withhold(&capped, 2 * EPOCH, EPOCH, None))
+            .expect("cap_not_applied: the next epoch withholds");
+        assert!(
+            end.first && end.deferral == Some(DeferralEnd::Capped),
+            "{end:?}"
+        );
+        assert!(
+            withheld(hosting.withhold(&capped, 2 * EPOCH + 1, EPOCH, None)).is_some(),
+            "cap_not_applied: withheld stays withheld"
+        );
+    }
+
+    /// A replay that never gained, or fell behind, withholds when due as
+    /// before, as does a start refused on anything but the shard state; a
+    /// deferral ends withheld once its replay has gained nothing for the
+    /// pace window and then replays without gaining, or its start is
+    /// refused on something else.
+    #[test]
+    fn a_stalled_or_falling_replay_or_another_blocker_withholds() {
+        let [stalled, falling, stops, blocked, turns, unnamed] =
+            [1u8, 2, 3, 4, 5, 6].map(|b| vec![b; 32]);
+        let mut hosting = running();
+        for frame in (100..=820).step_by(20) {
+            let falls = (10_000 + frame, 11_000 + 2 * frame);
+            replaying(&mut hosting, &stalled, frame, UNRECOVERED, (10_000, 11_000));
+            replaying(&mut hosting, &falling, frame, UNRECOVERED, falls);
+            replaying(&mut hosting, &stops, frame, STAGING, gaining(frame));
+            replaying(&mut hosting, &blocked, frame, STOPPED, gaining(frame));
+            replaying(&mut hosting, &turns, frame, UNRECOVERED, gaining(frame));
+            replaying(&mut hosting, &unnamed, frame, CATCH_ALL, gaining(frame));
+        }
+        for filter in [&stalled, &falling, &blocked, &unnamed] {
+            let held = withheld(hosting.withhold(filter, 820, EPOCH, None))
+                .unwrap_or_else(|| panic!("deferred_when_not_catching_up: {}", filter[0]));
+            assert!(held.first && held.deferral.is_none(), "{held:?}");
+        }
+        for filter in [&stops, &turns] {
+            assert!(
+                deferred(hosting.withhold(filter, 820, EPOCH, None)).is_some(),
+                "deferral_not_applied: {}",
+                filter[0]
+            );
+        }
+        let window = pace_window(EPOCH);
+        for frame in (840..820 + window).step_by(20) {
+            replaying(&mut hosting, &stops, frame, STAGING, gaining(820));
+            assert!(
+                deferred(hosting.withhold(&stops, frame, EPOCH, None)).is_some(),
+                "deferral_not_applied: within the window at {frame}"
+            );
+        }
+        let again = attempted(10_820, 10_910, 1, 0);
+        hosting.observe(
+            820 + window,
+            EPOCH,
+            &stops,
+            1,
+            Seat::Member,
+            recovering(STAGING),
+        );
+        hosting.observe_replay(820 + window, &stops, 1, Some(&again), None);
+        let end = withheld(hosting.withhold(&stops, 820 + window, EPOCH, None))
+            .expect("stall_not_withheld: a replay without gain past the pace window withholds");
+        assert_eq!(end.deferral, Some(DeferralEnd::Stalled));
+
+        replaying(&mut hosting, &turns, 840, STOPPED, gaining(840));
+        let end = withheld(hosting.withhold(&turns, 840, EPOCH, None))
+            .expect("other_blocker_deferred: another refusal withholds");
+        assert_eq!(end.deferral, Some(DeferralEnd::Blocked));
+    }
+
+    /// A wait of this node's own (here a GLOBAL state sync install) that
+    /// outlasts the pace window is no stall: its attempts fail uncounted
+    /// and report no outcome, so a withholding falling due during it
+    /// defers, and the deferral lasts through it to its cap. A counted
+    /// failure or a replay without gain past the window is a stall: it
+    /// withholds when due, and ends a deferral.
+    #[test]
+    fn a_wait_of_this_node_outlasting_the_pace_window_is_no_stall() {
+        let [waits, fails, idles, ends] = [1u8, 2, 3, 4].map(|b| vec![b; 32]);
+        let mut hosting = running();
+        let all = [&waits, &fails, &idles, &ends];
+        for frame in (100..=820).step_by(20) {
+            for filter in all {
+                replaying(&mut hosting, filter, frame, UNRECOVERED, gaining(frame));
+            }
+        }
+        // The renewal falls due 220 frames into the wait, past the window.
+        let due = 1_040;
+        assert!(due - 820 > pace_window(EPOCH));
+        fn wait(hosting: &mut SessionHosting, filter: &[u8], frame: u64) {
+            hosting.observe(
+                frame,
+                EPOCH,
+                filter,
+                1,
+                Seat::Member,
+                recovering(UNRECOVERED),
+            );
+            let report = waiting_on_global_sync(frame);
+            hosting.observe_replay(frame, filter, 1, Some(&report), None);
+        }
+        for frame in (840..due).step_by(20) {
+            for filter in all {
+                wait(&mut hosting, filter, frame);
+            }
+        }
+        for filter in [&waits, &ends] {
+            wait(&mut hosting, filter, due);
+            let first = deferred(hosting.withhold(filter, due, EPOCH, None)).unwrap_or_else(|| {
+                panic!(
+                    "deferral_not_applied: a wait past the window is no stall: {}",
+                    filter[0]
+                )
+            });
+            assert!(first.first && first.until == 2 * EPOCH, "{first:?}");
+        }
+        let (reached, head) = gaining(820);
+        let failed = attempted(reached, head, reached, 1);
+        let idle = attempted(reached, head, 100_000 + due, 0);
+        for (filter, report) in [(&fails, &failed), (&idles, &idle)] {
+            hosting.observe(due, EPOCH, filter, 1, Seat::Member, recovering(UNRECOVERED));
+            hosting.observe_replay(due, filter, 1, Some(report), None);
+            let held = withheld(hosting.withhold(filter, due, EPOCH, None)).unwrap_or_else(|| {
+                panic!(
+                    "stall_not_withheld: a stall past the window withholds: {}",
+                    filter[0]
+                )
+            });
+            assert!(held.first && held.deferral.is_none(), "{held:?}");
+        }
+
+        for frame in (due + 20..2 * EPOCH).step_by(20) {
+            wait(&mut hosting, &waits, frame);
+            assert!(
+                deferred(hosting.withhold(&waits, frame, EPOCH, None)).is_some(),
+                "deferral_not_applied: still waiting at {frame}"
+            );
+        }
+        wait(&mut hosting, &waits, 2 * EPOCH);
+        let capped = withheld(hosting.withhold(&waits, 2 * EPOCH, EPOCH, None))
+            .expect("cap_not_applied: the wait's deferral ends at its cap");
+        assert_eq!(capped.deferral, Some(DeferralEnd::Capped));
+
+        wait(&mut hosting, &ends, due + 20);
+        assert!(deferred(hosting.withhold(&ends, due + 20, EPOCH, None)).is_some());
+        hosting.observe(
+            due + 40,
+            EPOCH,
+            &ends,
+            1,
+            Seat::Member,
+            recovering(UNRECOVERED),
+        );
+        hosting.observe_replay(due + 40, &ends, 1, Some(&failed), None);
+        let end = withheld(hosting.withhold(&ends, due + 40, EPOCH, None))
+            .expect("stall_not_withheld: a counted failure past the window ends the deferral");
+        assert_eq!(end.deferral, Some(DeferralEnd::Stalled));
+    }
+
+    /// A deferred replay that waits on this node's GLOBAL state sync
+    /// install past the pace window while the shard head moves on resumes
+    /// further behind than before the wait: each outcome that advances its
+    /// reached frame is no stall, so the deferral lasts to its cap; an
+    /// outcome that reaches no further than the one before ends it.
+    #[test]
+    fn a_replay_advancing_behind_a_head_that_moved_while_it_waited_stays_deferred() {
+        let [advances, stays] = [1u8, 2].map(|b| vec![b; 32]);
+        let mut hosting = running();
+        let resumes = 1_060;
+        assert!(resumes - 820 > pace_window(EPOCH));
+        for filter in [&advances, &stays] {
+            defer(&mut hosting, filter);
+            for frame in (840..resumes).step_by(20) {
+                wait_as_the_head_moves(&mut hosting, filter, frame);
+                assert!(
+                    deferred(hosting.withhold(filter, frame, EPOCH, None)).is_some(),
+                    "deferral_not_applied: waiting at {frame}: {}",
+                    filter[0]
+                );
+            }
+        }
+        for frame in (resumes..2 * EPOCH).step_by(20) {
+            replaying(&mut hosting, &advances, frame, UNRECOVERED, resumed(frame));
+            let replay = hosting.unhosted[&advances]
+                .replay
+                .clone()
+                .expect("replay recorded");
+            assert!(
+                replay.behind() > replay.least_behind && replay.gained_at == Some(820),
+                "{replay:?}"
+            );
+            assert!(
+                deferred(hosting.withhold(&advances, frame, EPOCH, None)).is_some(),
+                "deferral_not_applied: a replay advancing behind a moved head at {frame}"
+            );
+        }
+        replaying(
+            &mut hosting,
+            &advances,
+            2 * EPOCH,
+            UNRECOVERED,
+            resumed(2 * EPOCH),
+        );
+        let capped = withheld(hosting.withhold(&advances, 2 * EPOCH, EPOCH, None))
+            .expect("cap_not_applied: the deferral ends at its cap");
+        assert_eq!(capped.deferral, Some(DeferralEnd::Capped));
+
+        let (reached, _) = gaining(820);
+        let (_, head) = resumed(resumes);
+        let again = attempted(reached, head, 100_000 + resumes, 0);
+        hosting.observe(
+            resumes,
+            EPOCH,
+            &stays,
+            1,
+            Seat::Member,
+            recovering(UNRECOVERED),
+        );
+        hosting.observe_replay(resumes, &stays, 1, Some(&again), None);
+        let end = withheld(hosting.withhold(&stays, resumes, EPOCH, None))
+            .expect("stall_not_withheld: an outcome reaching no further ends the deferral");
+        assert_eq!(end.deferral, Some(DeferralEnd::Stalled));
+    }
+
+    /// The pace projects from where the replay is when read, not from its
+    /// latest gain: a renewal falling due after a wait of this node's own
+    /// in which the shard head moved on defers only if, at its pace, the
+    /// replay reaches the moved head from there before the cap. 230 frames
+    /// behind at 1,100 it reaches it at 1,560; with the head still, 90
+    /// behind, at 1,280.
+    #[test]
+    fn a_head_that_moved_since_the_latest_gain_delays_the_projection() {
+        let [moved, still] = [1u8, 2].map(|b| vec![b; 32]);
+        let mut hosting = running();
+        for frame in (100..=820).step_by(20) {
+            for filter in [&moved, &still] {
+                replaying(&mut hosting, filter, frame, UNRECOVERED, gaining(frame));
+            }
+        }
+        let due = 1_100;
+        for frame in (840..=due).step_by(20) {
+            wait_as_the_head_moves(&mut hosting, &moved, frame);
+            hosting.observe(
+                frame,
+                EPOCH,
+                &still,
+                1,
+                Seat::Member,
+                recovering(UNRECOVERED),
+            );
+            let report = waiting_on_global_sync(frame);
+            hosting.observe_replay(frame, &still, 1, Some(&report), None);
+        }
+        let held = withheld(hosting.withhold(&moved, due, EPOCH, None))
+            .expect("deferred_when_not_catching_up: too slow from where it is");
+        assert!(held.first && held.deferral.is_none(), "{held:?}");
+        let replay = held.run.replay.expect("replay recorded");
+        assert_eq!(
+            (
+                replay.behind(),
+                replay.least_behind,
+                replay.reaches_head_at(due)
+            ),
+            (230, 90, Some(1_560))
+        );
+        let first = deferred(hosting.withhold(&still, due, EPOCH, None))
+            .expect("deferral_not_applied: in time from where it is");
+        let replay = first.run.replay.expect("replay recorded");
+        assert_eq!(replay.reaches_head_at(due), Some(1_280));
+    }
+
+    /// A replay gaining on the head defers only when, at its pace since its
+    /// first gain seen, it reaches the head before the deferral's cap:
+    /// one that would reach it at the cap or later is withheld when due.
+    #[test]
+    fn a_replay_too_slow_to_reach_the_head_by_the_cap_withholds() {
+        let [in_time, at_cap, slow] = [1u8, 2, 3].map(|b| vec![b; 32]);
+        let mut hosting = running();
+        // Half a frame a GLOBAL frame gained from `behind` at frame 100.
+        let pace = |behind: u64, frame: u64| (10_000 + frame, 10_000 + behind + 50 + frame / 2);
+        for frame in (100..=820).step_by(20) {
+            replaying(&mut hosting, &in_time, frame, UNRECOVERED, pace(669, frame));
+            replaying(&mut hosting, &at_cap, frame, UNRECOVERED, pace(670, frame));
+            replaying(&mut hosting, &slow, frame, UNRECOVERED, pace(950, frame));
+        }
+        let early = deferred(hosting.withhold(&in_time, 820, EPOCH, None))
+            .expect("deferral_not_applied: a replay reaching the head before the cap defers");
+        let reaches = early.run.replay.and_then(|r| r.reaches_head_at(820));
+        assert_eq!((reaches, early.until), (Some(1_438), 2 * EPOCH));
+        for (filter, reaches) in [(&at_cap, 1_440), (&slow, 2_000)] {
+            let held = withheld(hosting.withhold(filter, 820, EPOCH, None)).unwrap_or_else(|| {
+                panic!("deferred_when_not_catching_up: too slow: {}", filter[0])
+            });
+            assert!(held.first && held.deferral.is_none(), "{held:?}");
+            let replay = held.run.replay.expect("replay recorded");
+            assert_eq!(replay.reaches_head_at(820), Some(reaches), "{}", filter[0]);
+        }
+    }
+
+    /// The head is the highest any replay named: a last attempt that read
+    /// an archive behind the others shows no gain of a replay falling
+    /// behind.
+    #[test]
+    fn an_archive_lagging_behind_shows_no_gain() {
+        let filter = vec![1; 32];
+        let mut hosting = running();
+        // The chain grows a frame a GLOBAL frame, the replay half a frame.
+        for frame in (100..=800).step_by(20) {
+            replaying(
+                &mut hosting,
+                &filter,
+                frame,
+                UNRECOVERED,
+                (10_000 + frame / 2, 11_000 + frame),
+            );
+        }
+        replaying(
+            &mut hosting,
+            &filter,
+            820,
+            UNRECOVERED,
+            (10_410, 11_820 - 500),
+        );
+        let held = withheld(hosting.withhold(&filter, 820, EPOCH, None))
+            .expect("lagging_archive_gain: a lagging archive deferred the withholding");
+        assert_eq!(
+            held.run.replay.map(|r| (r.head, r.gained_at)),
+            Some((11_800, None)),
+            "lagging_archive_gain: a lagging archive's tip lowered the head"
+        );
+    }
+
+    /// The pace counts from the first gain seen, not the first report,
+    /// which may show a batch finished long before: seen from this node's
+    /// start 1,400 frames behind, then a 32-frame batch gaining 3 on the
+    /// head a frame later, the replay shows no pace when the renewal falls
+    /// due, and it is withheld. Counted from the first report, that one
+    /// gain would put it at the head 467 frames later, before the cap, on a
+    /// pace no gain seen at a later frame showed.
+    #[test]
+    fn a_stale_first_report_shows_no_pace() {
+        let filter = vec![1; 32];
+        let mut hosting = SessionHosting::default();
+        let (start, due) = (100, 100 + settle_frames(EPOCH));
+        replaying(&mut hosting, &filter, start, UNRECOVERED, (10_000, 11_400));
+        for frame in start + 1..=due {
+            replaying(&mut hosting, &filter, frame, UNRECOVERED, (10_032, 11_429));
+        }
+        let held = withheld(hosting.withhold(&filter, due, EPOCH, None))
+            .expect("overstated_pace: one gain after a stale report deferred");
+        assert!(held.first && held.run.from_start, "{held:?}");
+        let replay = held.run.replay.clone().expect("replay recorded");
+        assert_eq!(
+            (
+                replay.behind(),
+                replay.gained_at,
+                replay.reaches_head_at(due)
+            ),
+            (1_397, Some(start + 1), None),
+            "overstated_pace"
+        );
+        assert_eq!(
+            held.run.deferral(due, EPOCH),
+            Err(DeferralEnd::Slow),
+            "overstated_pace"
+        );
+    }
+
+    /// `evaluate` runs from two paths a GLOBAL frame, so one frame may see
+    /// two reports: two gains seen at one frame span no time and show no
+    /// pace, and it is withheld; a gain at a later frame paces from the
+    /// last of them.
+    #[test]
+    fn two_gains_seen_at_one_frame_show_no_pace() {
+        let filter = vec![1; 32];
+        let mut hosting = SessionHosting::default();
+        let (start, due) = (100, 100 + settle_frames(EPOCH));
+        replaying(&mut hosting, &filter, start, UNRECOVERED, (10_000, 11_400));
+        for batch in [(10_032, 11_429), (10_064, 11_458)] {
+            replaying(&mut hosting, &filter, start + 1, UNRECOVERED, batch);
+        }
+        for frame in start + 2..=due {
+            replaying(&mut hosting, &filter, frame, UNRECOVERED, (10_064, 11_458));
+        }
+        let held = withheld(hosting.withhold(&filter, due, EPOCH, None))
+            .expect("overstated_pace: two gains at one frame deferred");
+        let replay = held.run.replay.clone().expect("replay recorded");
+        assert_eq!(
+            (
+                replay.paced_from,
+                replay.gained_at,
+                replay.reaches_head_at(due)
+            ),
+            (Some((start + 1, 1_394)), Some(start + 1), None),
+            "overstated_pace"
+        );
+        assert_eq!(
+            held.run.deferral(due, EPOCH),
+            Err(DeferralEnd::Slow),
+            "overstated_pace"
+        );
+        // Three frames gained in the 60 frames since: 1,391 more take
+        // 27,820.
+        replaying(
+            &mut hosting,
+            &filter,
+            due + 1,
+            UNRECOVERED,
+            (10_096, 11_487),
+        );
+        let replay = hosting.unhosted[&filter]
+            .replay
+            .clone()
+            .expect("replay recorded");
+        assert_eq!(replay.reaches_head_at(due + 1), Some(due + 1 + 27_820));
+    }
+
+    /// The head is also the frame this node's GLOBAL state committed the
+    /// shard to: a worker whose own view stopped at an old committed tip
+    /// shows its replay gaining a frame a GLOBAL frame on a head that does
+    /// not move, while the shard grows nine tenths of a frame a GLOBAL
+    /// frame, a pace that does not reach the head before the cap.
+    #[test]
+    fn a_worker_view_lagging_behind_this_nodes_shows_no_gain() {
+        let filter = vec![1; 32];
+        let mut hosting = running();
+        let committed = |frame: u64| 11_000 + 9 * frame / 10;
+        for frame in (100..=820).step_by(20) {
+            let report = WorkerExecution {
+                recovery: Some(quil_types::proto::node::ShardRecovery {
+                    last_outcome: format!(
+                        "replayed to frame {} (archive tip none, committed tip {})",
+                        10_000 + frame,
+                        committed(100)
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let unable = recovering(UNRECOVERED);
+            hosting.observe(frame, EPOCH, &filter, 1, Seat::Member, unable);
+            hosting.observe_replay(frame, &filter, 1, Some(&report), Some(committed(frame)));
+        }
+        let held = withheld(hosting.withhold(&filter, 820, EPOCH, None))
+            .expect("lagging_view_gain: a worker's lagging view deferred");
+        let replay = held.run.replay.clone().expect("replay recorded");
+        assert_eq!(
+            (replay.head, replay.behind(), replay.reaches_head_at(820)),
+            (committed(820), 918, Some(10_000)),
+            "lagging_view_gain"
+        );
+        assert_eq!(
+            held.run.deferral(820, EPOCH),
+            Err(DeferralEnd::Slow),
+            "lagging_view_gain"
+        );
     }
 }
