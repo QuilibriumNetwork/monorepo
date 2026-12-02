@@ -9488,11 +9488,16 @@ impl AppConsensusEngine {
     /// again every [`crate::app_stall::STALL_REPEAT`], and when a view
     /// finalizes. Each line names the members by their vote in the stalled
     /// view closest to a quorum and counts this member's own refusals and
-    /// declined turns since the last finalization, by reason. Runs on every
-    /// retry tick from the tallies the session's liveness already keeps.
+    /// declined turns since the last finalization, by reason. Each also
+    /// carries a diagnostic `context` ([`Self::stall_context`]). Runs on
+    /// every retry tick from the tallies the session's liveness already
+    /// keeps.
     fn watch_view_stall(&mut self) {
-        use crate::app_stall::{indices, stall_votes, Look, StallCause, StallLog};
+        use crate::app_stall::{
+            indices, listed_labels, stall_votes, Look, StallCause, StallLog, ViewVotes, VoteCounts,
+        };
         let now = std::time::Instant::now();
+        self.global_sync_installs.poll(now);
         let hosting = self.cw_handle.as_ref().is_some_and(|host| !host.is_dead())
             && self.sealed_session.is_none()
             && !self.halted.load(std::sync::atomic::Ordering::Relaxed);
@@ -9524,7 +9529,7 @@ impl AppConsensusEngine {
             StallLog::Ended { stalled, how } => {
                 info!(core_id = self.core_id, filter = %filter, generation, frame = head, materialized,
                     finalized_view = seen.map_or(0, |seen| seen.finalized), stalled_secs = stalled.as_secs(), how,
-                    "app shard consensus stall ended");
+                    context = %self.stall_context(now, None), "app shard consensus stall ended");
                 return;
             }
             StallLog::Stalled {
@@ -9563,6 +9568,26 @@ impl AppConsensusEngine {
             )
             .collect();
         let holding_back = list_missing(&session.members, &held, me);
+        let prev = seen
+            .view
+            .checked_sub(1)
+            .and_then(|prev| liveness.view_signers(prev));
+        let context = self.stall_context(
+            now,
+            Some(ViewVotes {
+                now: liveness
+                    .view_signers(seen.view)
+                    .as_ref()
+                    .map(VoteCounts::of),
+                prev: prev.as_ref().map(VoteCounts::of),
+                prev_nullifiers: prev.map_or_else(Vec::new, |prev| {
+                    listed_labels(
+                        prev.nullify.iter().map(|&member| member as usize),
+                        |member| member_label(&session.members, member),
+                    )
+                }),
+            }),
+        );
         let in_stall = |outcome: &Option<quil_cw_consensus::adapters::Outcome>| {
             outcome
                 .as_ref()
@@ -9611,7 +9636,31 @@ impl AppConsensusEngine {
             own_refused = %by_reason(&own.refused), own_proposed = own.proposed,
             own_declined = %by_reason(&own.declined), last_refused = %in_stall(&decided.last_refused),
             last_declined = %in_stall(&decided.last_declined), cause = cause.label(), scope, action,
-            "{message}");
+            context = %context, "{message}");
+    }
+
+    /// What tells a stall burst's causes apart at `now`
+    /// ([`crate::app_stall::StallContext`]): this worker's GLOBAL state
+    /// sync, the latest GLOBAL frame's place in its epoch, and `views`.
+    fn stall_context(
+        &self,
+        now: std::time::Instant,
+        views: Option<crate::app_stall::ViewVotes>,
+    ) -> crate::app_stall::StallContext {
+        crate::app_stall::StallContext {
+            global_sync_active: self.global_hypergraph.as_ref().and_then(|global| {
+                global
+                    .sync_incomplete(
+                        &quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS,
+                        &[],
+                    )
+                    .ok()
+            }),
+            since_global_withhold_end: self.global_sync_installs.since(now),
+            global_frame: self.latest_global_header_frame(),
+            epoch_frames: quil_types::consensus::epoch_length_frames(),
+            views,
+        }
     }
 
     /// Publish whether this worker is a lagging voter ([`LaggingVoter`]): a
@@ -17642,27 +17691,50 @@ impl StartPace {
 
 /// The completions of GLOBAL state sync installs into this engine's GLOBAL
 /// state ([`quil_hypergraph::HypergraphCrdt::sync_completions`]), which end
-/// a start's pace through one ([`StartPace::global_sync_installed`]).
-struct GlobalSyncInstalls(Option<tokio::sync::watch::Receiver<u64>>);
+/// a start's pace through one ([`StartPace::global_sync_installed`]) and
+/// date the stall line's last one ([`crate::app_stall::InstallClock`]).
+struct GlobalSyncInstalls {
+    installs: Option<tokio::sync::watch::Receiver<u64>>,
+    clock: crate::app_stall::InstallClock,
+}
 
 impl GlobalSyncInstalls {
     fn new(global: Option<&Arc<quil_hypergraph::HypergraphCrdt>>) -> Self {
-        Self(global.map(|global| {
+        let installs = global.map(|global| {
             global.sync_completions(&quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS)
-        }))
+        });
+        let seen = installs.as_ref().map_or(0, |count| *count.borrow());
+        Self {
+            installs,
+            clock: crate::app_stall::InstallClock::new(seen),
+        }
     }
 
     /// Completions so far are seen: [`Self::next`] waits for a later one.
     fn seen(&mut self) {
-        if let Some(installs) = &mut self.0 {
+        if let Some(installs) = &mut self.installs {
             installs.borrow_and_update();
         }
+    }
+
+    /// Stamp a completion since the last poll at `now`, for [`Self::since`];
+    /// leaves what [`Self::next`] waits for alone.
+    fn poll(&mut self, now: std::time::Instant) {
+        if let Some(installs) = &self.installs {
+            let count = *installs.borrow();
+            self.clock.poll(count, now);
+        }
+    }
+
+    /// Since the last completion a poll stamped, at `now`.
+    fn since(&self, now: std::time::Instant) -> Option<Duration> {
+        self.clock.since(now)
     }
 
     /// Resolves at the next completion not yet seen; never without GLOBAL
     /// state of its own.
     async fn next(&mut self) {
-        let Some(installs) = &mut self.0 else {
+        let Some(installs) = &mut self.installs else {
             return std::future::pending().await;
         };
         if installs.changed().await.is_err() {
@@ -17815,6 +17887,87 @@ mod start_pace_tests {
         assert!(
             !completed(&mut GlobalSyncInstalls::new(None)).await,
             "no GLOBAL state, no wake"
+        );
+    }
+
+    /// The stall line's context reads this engine's own GLOBAL state: a
+    /// held sync reads as active, and the retry tick after its checkpoint
+    /// dates the end of its withholding from the subscription the start
+    /// pace wakes on.
+    #[tokio::test]
+    async fn a_stall_context_follows_the_engines_global_sync_at_each_tick() {
+        use crate::app_handoff::successor_tests::{
+            closing_session, commit, global_state, sync_global_from,
+        };
+        use quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
+        let (archive, archive_state) = global_state();
+        let _ = closing_session(&archive, &archive_state, &[0x0f; 32]);
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        let (events, _received) = mpsc::unbounded_channel();
+        let private = [7; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let deps = AppEngineDeps {
+            delivery_frame_source: None,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            global_anchor_store: None,
+            global_hypergraph: Some(global.clone()),
+            prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            message_collector: Arc::new(MessageCollector::new()),
+            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+            local_prover_address: vec![1; 32],
+            local_bls_pubkey: vec![],
+            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
+            reward_greedy: false,
+            min_active_provers_for_propose: 1,
+            coverage_publish: None,
+            hypergraph: None,
+            storage_source_hypergraph: None,
+            topology: None,
+            execution_engine: None,
+            inclusion_prover: None,
+            kv_db: None,
+            db_config: Default::default(),
+            unified_cutover_hook: None,
+        };
+        let (mut engine, _handle) = AppConsensusEngine::new(
+            1,
+            quil_execution::domains::QUIL_TOKEN.to_vec(),
+            deps,
+            events,
+        );
+
+        sync_global_from(&archive, &global);
+        engine.watch_view_stall();
+        let context = engine.stall_context(std::time::Instant::now(), None);
+        assert_eq!(
+            (
+                context.global_sync_active,
+                context.since_global_withhold_end
+            ),
+            (Some(true), None),
+            "stall context missed the held GLOBAL sync"
+        );
+
+        global
+            .checkpoint_synced_view(
+                &GLOBAL_INTRINSIC_ADDRESS,
+                3,
+                &quil_store::encoding::global_materialized_cursor_key(),
+            )
+            .unwrap();
+        let before = std::time::Instant::now();
+        engine.watch_view_stall();
+        let after = std::time::Instant::now();
+        let context = engine.stall_context(after, None);
+        assert_eq!(context.global_sync_active, Some(false));
+        assert!(
+            context
+                .since_global_withhold_end
+                .is_some_and(|since| since <= after - before),
+            "the tick after the checkpoint stamped no withhold end: {:?}",
+            context.since_global_withhold_end
         );
     }
 
@@ -19381,8 +19534,10 @@ const SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How often unchanged non-voting members are named again.
 const SILENT_REPEAT: Duration = Duration::from_secs(30 * 60);
 
-/// Non-voting members named in one line; the rest are counted.
-const SILENT_LISTED: usize = 32;
+/// Members named in one line, the rest counted: non-voting members here, a
+/// stalled view's nullifiers in [`crate::app_stall`]. Above the largest
+/// committees (25 members, 2026-12), so a line names every member.
+pub(crate) const SILENT_LISTED: usize = 32;
 
 /// What the running session's consensus showed at one look
 /// ([`SilentMembers::report`]).
@@ -19565,20 +19720,13 @@ fn list_missing(
     missing: &[(usize, &'static str)],
     me: Option<usize>,
 ) -> String {
-    use quil_execution::global_intrinsic::materialize::prover_address_from_pubkey;
     missing
         .iter()
         .take(SILENT_LISTED)
         .map(|&(member, voted)| {
-            let address = members
-                .get(member)
-                .and_then(|key| prover_address_from_pubkey(key).ok())
-                .map_or_else(
-                    || "unknown".to_string(),
-                    |address| hex::encode(&address[..8]),
-                );
             format!(
-                "{member} {address} {voted}{}",
+                "{} {voted}{}",
+                member_label(members, member),
                 if Some(member) == me {
                     ", this node"
                 } else {
@@ -19588,6 +19736,20 @@ fn list_missing(
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// A session member as `index address` (the prover address's first 8
+/// bytes, as the below-quorum warnings name members).
+fn member_label(members: &[Vec<u8>], member: usize) -> String {
+    use quil_execution::global_intrinsic::materialize::prover_address_from_pubkey;
+    let address = members
+        .get(member)
+        .and_then(|key| prover_address_from_pubkey(key).ok())
+        .map_or_else(
+            || "unknown".to_string(),
+            |address| hex::encode(&address[..8]),
+        );
+    format!("{member} {address}")
 }
 
 #[cfg(test)]
