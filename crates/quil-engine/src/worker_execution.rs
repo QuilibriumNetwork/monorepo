@@ -596,6 +596,27 @@ impl SharedWorkerExecution {
         s.observed_unix_ms = now;
     }
 
+    /// This worker applied frames `from` to `to` by resuming finalized
+    /// frames that waited for their GLOBAL frame: when a failed recovery
+    /// attempt is its last word on its shard (most often one that met the
+    /// same missing GLOBAL frame), record the resume as the outcome that
+    /// ends it, as an archive recovery that caught it up would. Otherwise
+    /// the last archive outcome stays shown.
+    pub(crate) fn resumed_held_frames(&self, from: u64, to: u64) {
+        let mut s = self.record.lock().unwrap();
+        let now = now_ms();
+        let Some(r) = s
+            .recovery
+            .as_mut()
+            .filter(|r| r.last_error_unix_ms > r.last_outcome_unix_ms)
+        else {
+            return;
+        };
+        r.last_outcome = format!("resumed held finalized frames {from} to {to}");
+        r.last_outcome_unix_ms = now;
+        s.observed_unix_ms = now;
+    }
+
     /// Run one recovery attempt of `filter`, attributing the phases, source
     /// and leaf progress reported on this task to this worker, then record
     /// and log how it ended. A recovery that found nothing usable is an
@@ -890,14 +911,24 @@ const ANCHOR_FRAME_TEXTS: [&str; 2] = [
 ];
 
 /// Whether `error` names a GLOBAL frame a shard frame anchors to as
+/// unavailable ([`unavailable_anchor_frame`]).
+fn anchor_frame_unavailable(error: &str) -> bool {
+    unavailable_anchor_frame(error).is_some()
+}
+
+/// The GLOBAL frame a shard frame anchors to that `error` names as
 /// unavailable: one of [`ANCHOR_FRAME_TEXTS`], the frame's number, then
 /// "unavailable".
-fn anchor_frame_unavailable(error: &str) -> bool {
-    ANCHOR_FRAME_TEXTS.iter().any(|text| {
-        error.match_indices(text).any(|(at, _)| {
+pub(crate) fn unavailable_anchor_frame(error: &str) -> Option<u64> {
+    ANCHOR_FRAME_TEXTS.iter().find_map(|text| {
+        error.match_indices(text).find_map(|(at, _)| {
             let rest = &error[at + text.len()..];
             let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            digits > 0 && rest[digits..].starts_with(" unavailable")
+            if digits > 0 && rest[digits..].starts_with(" unavailable") {
+                rest[..digits].parse().ok()
+            } else {
+                None
+            }
         })
     })
 }
@@ -2453,6 +2484,7 @@ mod tests {
     /// port, and attempts are counted under the class.
     #[tokio::test]
     async fn a_missing_anchor_frame_is_its_own_class() {
+        println!("REACH anchor_wait");
         let anchor = "storage frame: anchored global frame 120 unavailable for ρ_N \
             (latest local global frame: 118)";
         for error in [
@@ -2475,6 +2507,11 @@ mod tests {
                 "anchor_frame_missing",
                 "anchor_unclassed: {error}"
             );
+            assert_eq!(
+                unavailable_anchor_frame(&error),
+                Some(120),
+                "anchor_unnumbered: {error}"
+            );
         }
         // Only the anchor frame's own unavailability: another word after
         // its number, or "unavailable" elsewhere, is not this class.
@@ -2484,6 +2521,7 @@ mod tests {
             "execution unavailable: anchored global frame of the parent is unknown",
         ] {
             assert_ne!(failure_class(error), "anchor_frame_missing", "{error}");
+            assert_eq!(unavailable_anchor_frame(error), None, "{error}");
         }
         let (scope, action) = failure_guidance("anchor_frame_missing");
         assert_eq!(scope, "this node");

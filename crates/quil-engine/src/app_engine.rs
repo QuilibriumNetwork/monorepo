@@ -3289,6 +3289,9 @@ pub struct AppConsensusEngine {
     /// naming it, or the root it finalized), and a held body is never
     /// replaced by one from a peer.
     received_full_frames: HashMap<u64, quil_types::proto::global::AppShardFrame>,
+    /// Finalized frames this worker had not verified, held while the GLOBAL
+    /// frame each anchors to is missing here ([`crate::anchor_waits`]).
+    anchor_waits: crate::anchor_waits::AnchorWaits,
     /// Bodies without a certificate of their own received from peers, held
     /// (bounded) until a committed certified child names them.
     uncertified_frames: crate::gossip_frames::UncertifiedFrames,
@@ -3663,6 +3666,7 @@ impl AppConsensusEngine {
             replicas_retired_below: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             finalized_requests_roots: HashMap::new(),
             received_full_frames: HashMap::new(),
+            anchor_waits: Default::default(),
             uncertified_frames: Default::default(),
             gossip_prep: Default::default(),
             gossip_refusals: Default::default(),
@@ -5456,6 +5460,13 @@ impl AppConsensusEngine {
                     info!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
                         fence, dropped_frames = dropped, dropped_records = records,
                         "dropped the fenced session's frames past the fence, which this worker never applied");
+                    self.drop_held_chain_state();
+                } else {
+                    // Every start attempt below the fence passes here, so
+                    // the frames buffered for catch-up stay; frames held
+                    // for their GLOBAL anchor came from a consensus host
+                    // now gone, perhaps the fenced session's, and go.
+                    self.anchor_waits.clear();
                 }
                 self.end_unrewindable_fence(
                     "nothing to rewind past the fence: none applied there",
@@ -5482,6 +5493,7 @@ impl AppConsensusEngine {
         self.end_unrewindable_fence("rewound to the fence", std::time::Instant::now());
         self.set_materialized_frame(fence);
         self.shard_frame_number = fence;
+        self.drop_held_chain_state();
         let _ = self.fee_manager.rewind_to_frame(&self.filter, fence);
         if let Some(directory) = self.finalized_records_directory() {
             if let Ok(records) = crate::cw_app_seams::FinalizedRecords::open(directory) {
@@ -6161,7 +6173,19 @@ impl AppConsensusEngine {
         let synced_to = anchor - 1;
         self.set_materialized_frame(synced_to);
         self.shard_frame_number = synced_to;
+        self.drop_held_chain_state();
+        Ok(owed)
+    }
+
+    /// Drop what this engine holds of frames above its cursor once its
+    /// chain was rebased, rewound or discarded: frames received, held for
+    /// their GLOBAL anchor ([`crate::anchor_waits`]) or uncertified, their
+    /// requests roots, a pending follower clock, materialize failures and
+    /// outflows (reloaded from the clock store below the cursor). A frame
+    /// kept here would resume above the moved cursor.
+    fn drop_held_chain_state(&mut self) {
         self.received_full_frames.clear();
+        self.anchor_waits.clear();
         self.uncertified_frames.clear();
         self.finalized_requests_roots.clear();
         self.pending_follower_clock = None;
@@ -6170,7 +6194,6 @@ impl AppConsensusEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        Ok(owed)
     }
 
     /// Name a shard head past its session fence that this node cannot rewind
@@ -8739,6 +8762,11 @@ impl AppConsensusEngine {
 
                 _ = cw_retry_timer.tick() => {
                     probe::step(probe::Section::EngineRetryTimer);
+                    // Finalized frames held for their GLOBAL anchor resume
+                    // here too, not only when another frame finalizes.
+                    let now = std::time::Instant::now();
+                    self.resume_anchor_waits(now).await;
+                    self.log_anchor_waits(now);
                     // A held finalized frame (transient materialization fault)
                     // is retried here, not only when another frame arrives.
                     if self.received_full_frames.contains_key(&(self.last_materialized_frame + 1)) {
@@ -10518,15 +10546,7 @@ impl AppConsensusEngine {
         self.set_materialized_frame(0);
         self.shard_frame_number = 0;
         let _ = self.fee_manager.rewind_to_frame(&self.filter, 0);
-        self.frame_outflows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.received_full_frames.clear();
-        self.uncertified_frames.clear();
-        self.pending_follower_clock = None;
-        self.finalized_requests_roots.clear();
-        self.materialize_failures.clear();
+        self.drop_held_chain_state();
         self.proposal_cache.clear();
         self.pending_certified_parents.clear();
         self.retry_parent_seals.clear();
@@ -12082,7 +12102,224 @@ impl AppConsensusEngine {
         }
     }
 
+    /// A frame this engine's consensus host finalized. Frames held for the
+    /// GLOBAL frame they anchor to go first, so one whose anchor arrived
+    /// resumes before this later frame ([`Self::resume_anchor_waits`]).
     async fn handle_cw_finalized_frame(
+        &mut self,
+        data: &[u8],
+        cert: &[u8],
+        locally_verified: bool,
+        implied: Vec<(Vec<u8>, bool)>,
+    ) {
+        self.resume_anchor_waits(std::time::Instant::now()).await;
+        self.finalize_frame(data, cert, locally_verified, implied)
+            .await;
+    }
+
+    /// Validate held finalized frames again whose GLOBAL anchor arrived,
+    /// lowest first; drop those the shard sync applied meanwhile or that
+    /// waited too long ([`crate::anchor_waits::AnchorWaits::take_due`]).
+    async fn resume_anchor_waits(&mut self, now: std::time::Instant) {
+        let store = self.global_anchor_store.clone();
+        let due = self
+            .anchor_waits
+            .take_due(self.last_materialized_frame, now, |anchor| {
+                store
+                    .get_global_clock_frame(anchor)
+                    .is_ok_and(|frame| frame.header.is_some())
+            });
+        let before = self.last_materialized_frame;
+        for (_, held) in due {
+            self.finalize_frame(&held.data, &held.cert, false, held.implied)
+                .await;
+        }
+        if self.last_materialized_frame > before {
+            // The health condition `recovery_failing` lasts while a failed
+            // recovery is this worker's last word, though the resume caught
+            // it up.
+            self.execution
+                .resumed_held_frames(before + 1, self.last_materialized_frame);
+        }
+    }
+
+    /// Hold finalized frame `number`, which this worker had not verified
+    /// and whose validation found GLOBAL frame `anchor` missing here, until
+    /// that frame arrives. The first frame waiting for an anchor asks this
+    /// node's master for it, off the loop: the master serves a GLOBAL frame
+    /// below this worker's head that its store lacks, and refuses one at or
+    /// above it unasked ([`crate::global_anchor::ensure_global_anchor`]).
+    fn hold_for_anchor(
+        &mut self,
+        number: u64,
+        anchor: u64,
+        data: &[u8],
+        cert: &[u8],
+        implied: Vec<(Vec<u8>, bool)>,
+    ) {
+        let first = !self.anchor_waits.waits_for(anchor);
+        let held = self.anchor_waits.hold(
+            number,
+            anchor,
+            data.to_vec(),
+            cert.to_vec(),
+            implied,
+            std::time::Instant::now(),
+        );
+        if held == crate::anchor_waits::Held::Began {
+            let (latest, cause) = self.anchor_lag(anchor);
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                frame = number,
+                anchor,
+                latest_global = latest.map(|(number, _)| number),
+                cursor = self.last_materialized_frame,
+                cause = %cause,
+                action = cause.action(),
+                "holding finalized shard frames this worker had not verified until the GLOBAL \
+                 frame they anchor to arrives here; summaries follow while they wait",
+            );
+        }
+        if first && held != crate::anchor_waits::Held::Refused {
+            if let (Some(source), Ok(runtime)) = (
+                self.global_anchor_source.clone(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                let store = self.global_anchor_store.clone();
+                let core_id = self.core_id;
+                runtime.spawn(probe::probed(
+                    probe::Section::GlobalAnchorRecovery,
+                    async move {
+                        if let Err(error) = crate::global_anchor::ensure_global_anchor(
+                            store.as_ref(),
+                            &source,
+                            anchor,
+                        )
+                        .await
+                        {
+                            debug!(core_id, anchor, %error, "GLOBAL anchor of a held shard frame not fetched");
+                        }
+                    },
+                ));
+            }
+        }
+    }
+
+    /// This node's newest GLOBAL frame: its number and timestamp in ms.
+    fn latest_global(&self) -> Option<(u64, i64)> {
+        self.global_anchor_store
+            .get_latest_global_clock_frame()
+            .ok()
+            .and_then(|frame| frame.header)
+            .map(|header| (header.frame_number, header.timestamp))
+    }
+
+    /// This node's newest GLOBAL frame ([`Self::latest_global`]) and why it
+    /// lacks GLOBAL frame `anchor`.
+    fn anchor_lag(&self, anchor: u64) -> (Option<(u64, i64)>, crate::anchor_waits::LagCause) {
+        let latest = self.latest_global();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        (
+            latest,
+            crate::anchor_waits::lag_cause(anchor, latest, now_ms),
+        )
+    }
+
+    /// Log the anchor wait's summary or end when due at `now`.
+    fn log_anchor_waits(&mut self, now: std::time::Instant) {
+        use crate::anchor_waits::WaitLog;
+        let Some(log) = self.anchor_waits.tick(now) else {
+            return;
+        };
+        match log {
+            WaitLog::Summary {
+                secs,
+                waiting,
+                longest_secs,
+                waiting_anchor,
+                interval,
+            } => {
+                let (latest, cause) = self.anchor_lag(waiting_anchor.unwrap_or_default());
+                let (core_id, filter) = (self.core_id, hex::encode(&self.filter));
+                let cursor = self.last_materialized_frame;
+                macro_rules! summary {
+                    ($level:ident) => {
+                        $level!(
+                            core_id,
+                            filter,
+                            secs,
+                            waiting,
+                            longest_secs,
+                            held = interval.held,
+                            first_frame = interval.frames.map(|(low, _)| low),
+                            last_frame = interval.frames.map(|(_, high)| high),
+                            first_anchor = interval.anchors.map(|(low, _)| low),
+                            last_anchor = interval.anchors.map(|(_, high)| high),
+                            waiting_anchor,
+                            latest_global = latest.map(|(number, _)| number),
+                            resumed = interval.resumed,
+                            synced = interval.synced,
+                            dropped = interval.dropped(),
+                            expired = interval.expired,
+                            refused = interval.refused,
+                            cursor,
+                            scope = "this node's GLOBAL view",
+                            cause = %cause,
+                            action = cause.action(),
+                            "finalized shard frames this worker had not verified still wait for \
+                             the GLOBAL frame they anchor to; this worker is behind its shard \
+                             until they resume or the shard sync fills them",
+                        )
+                    };
+                }
+                if crate::anchor_waits::summary_warns(longest_secs, &interval) {
+                    summary!(warn);
+                } else {
+                    summary!(info);
+                }
+            }
+            WaitLog::Ended { secs, total } => {
+                let (core_id, filter) = (self.core_id, hex::encode(&self.filter));
+                let cursor = self.last_materialized_frame;
+                let latest = self.latest_global().map(|(number, _)| number);
+                let dropped = total.dropped();
+                macro_rules! ended {
+                    ($level:ident) => {
+                        $level!(
+                            core_id,
+                            filter,
+                            secs,
+                            held = total.held,
+                            first_frame = total.frames.map(|(low, _)| low),
+                            last_frame = total.frames.map(|(_, high)| high),
+                            first_anchor = total.anchors.map(|(low, _)| low),
+                            last_anchor = total.anchors.map(|(_, high)| high),
+                            latest_global = latest,
+                            resumed = total.resumed,
+                            synced = total.synced,
+                            dropped,
+                            expired = total.expired,
+                            refused = total.refused,
+                            cleared = total.cleared,
+                            cursor,
+                            "no finalized shard frame waits for its GLOBAL frame any more; \
+                             the shard sync fills the dropped ones",
+                        )
+                    };
+                }
+                if dropped > 0 {
+                    ended!(warn);
+                } else {
+                    ended!(info);
+                }
+            }
+        }
+    }
+
+    async fn finalize_frame(
         &mut self,
         data: &[u8],
         cert: &[u8],
@@ -12138,15 +12375,24 @@ impl AppConsensusEngine {
         // touches the clock store or materializer. It RECOMPUTES `header.output`
         // from the declared fields and drops any frame whose fields don't
         // reproduce it — catching a substituted/internally-inconsistent header.
+        // One that fails only for a GLOBAL anchor frame missing here waits for
+        // it, bounded, and is validated again ([`crate::anchor_waits`]).
         if !locally_verified {
             if let Some(v) = self.app_frame_validator.as_ref() {
                 match validate_app_frame_panic_safe(v, &frame, /* proposal */ true) {
                     Ok(true) => {}
                     other => {
+                        let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                        if let Some(anchor) = other.as_ref().err().and_then(|error| {
+                            crate::worker_execution::unavailable_anchor_frame(&error.to_string())
+                        }) {
+                            self.hold_for_anchor(number, anchor, data, cert, implied);
+                            return;
+                        }
                         warn!(
                             core_id = self.core_id,
                             filter = hex::encode(&self.filter),
-                            frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
+                            frame = number,
                             cursor = self.last_materialized_frame,
                             result = ?other,
                             scope = "this node's worker or the frame's proposer",
@@ -33602,3 +33848,11 @@ mod cited_frame_fetch_tests;
 #[cfg(test)]
 #[path = "app_engine_retry_discard_tests.rs"]
 mod retry_discard_tests;
+
+#[cfg(test)]
+#[path = "app_engine_anchor_wait_repro_tests.rs"]
+mod anchor_wait_repro_tests;
+
+#[cfg(test)]
+#[path = "app_engine_anchor_wait_tests.rs"]
+mod anchor_wait_tests;
