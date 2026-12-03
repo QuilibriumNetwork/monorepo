@@ -2162,6 +2162,8 @@ pub(crate) async fn start(
         // Final production-history rows survive a restart: it then
         // backfills only the rows after the last saved one.
         let state = state.with_history_file(config_dir.join("explorer-history.json"), network);
+        // Token operations since 2.1 outlive the pruned request bodies.
+        let state = state.with_token_ops_file(config_dir.join("explorer-token-ops.json"), network);
         match tokio::net::TcpListener::bind(&listen_addr).await {
             Ok(listener) => {
                 let (supply_index, supply_runner) = quil_explorer::supply_index::SupplyIndex::start(
@@ -2199,6 +2201,13 @@ pub(crate) async fn start(
                         }
                     }
                     Ok(())
+                });
+                // Token-ops ledger for `/token/supply`; it saves on cancellation.
+                let ledger_state = state.clone();
+                sup.spawn("explorer-token-ops", move |token| {
+                    quil_explorer::token_ops::run(ledger_state, async move {
+                        token.cancelled().await;
+                    })
                 });
                 // App-shard production index for `/shards/production`; it
                 // saves the history rows on cancellation.

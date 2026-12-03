@@ -2365,7 +2365,83 @@ struct SupplyResponse {
     /// transparent coin set plus the earned/mined reward balances.
     #[serde(skip_serializing_if = "Option::is_none")]
     live_public: Option<SupplyLive>,
+    /// QUIL token operations since 2.1, from stored GLOBAL frames; `null`
+    /// until the ledger's first tick (see `token_ops::Ledger`).
+    token_ops: Option<TokenOpsBody>,
     note: &'static str,
+}
+
+/// Epoch rows `/token/supply` lists, newest first.
+pub const TOKEN_OPS_EPOCHS: usize = 360;
+
+#[derive(Serialize)]
+struct TokenOpsBody {
+    /// Every frame from the activation frame through `through_frame` was
+    /// counted exactly.
+    complete: bool,
+    activation_frame: u64,
+    since_frame: u64,
+    through_frame: Option<u64>,
+    epoch_frames: u64,
+    totals: crate::token_ops::Counts,
+    /// Legacy coins of the migration baseline not yet shielded; only when
+    /// `complete`.
+    unspent_legacy_coins: Option<u64>,
+    epochs: Vec<TokenOpsEpoch>,
+    epochs_omitted: usize,
+    note: &'static str,
+}
+
+#[derive(Serialize)]
+struct TokenOpsEpoch {
+    epoch: u64,
+    first_frame: u64,
+    #[serde(flatten)]
+    counts: crate::token_ops::Counts,
+}
+
+fn token_ops_body(
+    ledger: &crate::token_ops::Ledger,
+    baseline: Option<&SupplyBaseline>,
+) -> TokenOpsBody {
+    let complete = ledger.complete();
+    let unspent_legacy_coins = baseline
+        .filter(|_| complete)
+        .and_then(|b| b.coins.checked_sub(ledger.totals.shielded_legacy_coins));
+    let epochs: Vec<TokenOpsEpoch> = ledger
+        .epochs
+        .iter()
+        .rev()
+        .take(TOKEN_OPS_EPOCHS)
+        .map(|(epoch, counts)| TokenOpsEpoch {
+            epoch: *epoch,
+            first_frame: epoch * ledger.epoch_frames,
+            counts: *counts,
+        })
+        .collect();
+    TokenOpsBody {
+        complete,
+        activation_frame: ledger.activation_frame,
+        since_frame: ledger.since_frame,
+        through_frame: ledger.through_frame,
+        epoch_frames: ledger.epoch_frames,
+        totals: ledger.totals,
+        unspent_legacy_coins,
+        epochs_omitted: ledger.epochs.len() - epochs.len(),
+        epochs,
+        note: "Counted from stored GLOBAL frames since 2.1 (activation_frame); complete only \
+               when every frame since then was read. claims/claimed_subunits: reward claims \
+               of succeeded QUIL reward mints (debited from reward balances; they pay the \
+               minted outputs and the mint fee). fees_paid_subunits: those mint fees plus \
+               fees of QUIL operations the global commit committed (custom-token fees and \
+               settlement payments excluded). shielded_legacy_coins: legacy coins consumed \
+               by committed shields. unknown_frames: frames not readable exactly (missing, \
+               pruned, or a reward mint without outcomes). Not served, as no stored frame \
+               holds them: shielded or unspent legacy subunits (shield amounts live in app \
+               shard frames; GLOBAL sees only spent markers), issuance paid (its credit \
+               depends on state that frames do not record), issuance held (pending seat \
+               rewards are state, not frame, data).",
+    }
 }
 
 #[derive(Serialize)]
@@ -2427,11 +2503,14 @@ fn migration_supply_baseline(crdt: Arc<quil_hypergraph::HypergraphCrdt>) -> Opti
 fn token_supply_body(
     migration_baseline: Option<SupplyBaseline>,
     counts: Option<crate::supply_index::SupplyCounts>,
+    token_ops: Option<&crate::token_ops::Ledger>,
 ) -> Vec<u8> {
+    let token_ops = token_ops.map(|ledger| token_ops_body(ledger, migration_baseline.as_ref()));
     json_value(&SupplyResponse {
         units_per_quil: quil_execution::token_intrinsic::constants::QUIL_TOKEN_UNITS,
         migration_baseline,
         live_public: counts.map(Into::into),
+        token_ops,
         note: "migration_baseline is the audited transparent total at migration. ?scan=1 sums \
                the full PUBLIC supply: transparent coins (QUIL_TOKEN) + earned/mined \
                reward balances (public plaintext, GLOBAL intrinsic domain). Only SHIELDED \
@@ -2483,12 +2562,13 @@ pub async fn handle_token_supply(
     let body = if want_scan && indexed.is_none() {
         let crdt = state.crdt.clone();
         let cache_state = state.clone();
+        let ledger = state.token_ops.read().clone();
         // Keep the scan off the async executor; its owned permit survives cancellation.
         match tokio::task::spawn_blocking(move || {
             let _permit = _scanning;
             let baseline = migration_supply_baseline(crdt.clone());
             let counts = crate::supply_index::scan_supply(&crdt)?;
-            let body = token_supply_body(baseline, Some(counts));
+            let body = token_supply_body(baseline, Some(counts), ledger.as_deref());
             // Cache before releasing the permit, even if the request was cancelled.
             cache_put(&cache_state, "token_supply_scan".to_string(), body.clone());
             Ok::<_, QuilError>(body)
@@ -2507,7 +2587,12 @@ pub async fn handle_token_supply(
             }
         }
     } else {
-        token_supply_body(migration_supply_baseline(state.crdt.clone()), indexed)
+        let ledger = state.token_ops.read().clone();
+        token_supply_body(
+            migration_supply_baseline(state.crdt.clone()),
+            indexed,
+            ledger.as_deref(),
+        )
     };
     if want_scan {
         if indexed.is_some() {
@@ -3394,6 +3479,63 @@ mod tests {
             1,
             "a finished scan returns its permit"
         );
+    }
+
+    #[test]
+    fn token_supply_serves_token_ops() {
+        let counts = crate::token_ops::Counts {
+            claims: 2,
+            claimed_subunits: 1_000,
+            fees_paid_subunits: 46,
+            shielded_legacy_coins: 3,
+            unknown_frames: 0,
+        };
+        let mut ledger = crate::token_ops::Ledger::new(80, 80);
+        ledger.through_frame = Some(80 + 400 * ledger.epoch_frames);
+        ledger.totals = counts;
+        ledger.epochs.insert(1, counts);
+        for epoch in 2..=400 {
+            ledger.epochs.insert(epoch, Default::default());
+        }
+        let baseline = || {
+            Some(SupplyBaseline {
+                coins: 10,
+                total_subunits: "5".into(),
+                total_quil: "0".into(),
+            })
+        };
+        let body = |ledger: Option<&crate::token_ops::Ledger>| -> serde_json::Value {
+            serde_json::from_slice(&token_supply_body(baseline(), None, ledger)).unwrap()
+        };
+        let served = body(Some(&ledger));
+        println!("TOKEN-OPS-REACH token_supply_body");
+        let ops = &served["token_ops"];
+        assert_eq!(ops["complete"], true, "token_ops served from the ledger");
+        assert_eq!(
+            ops["unspent_legacy_coins"], 7,
+            "10 legacy coins, 3 shielded"
+        );
+        assert_eq!(ops["totals"]["claims"], 2);
+        assert_eq!(ops["totals"]["claimed_subunits"], "1000");
+        assert_eq!(ops["totals"]["fees_paid_subunits"], "46");
+        assert_eq!(ops["totals"]["shielded_legacy_coins"], 3);
+        assert_eq!(ops["totals"]["unknown_frames"], 0);
+        let epochs = ops["epochs"].as_array().unwrap();
+        assert_eq!(epochs.len(), TOKEN_OPS_EPOCHS);
+        assert_eq!(ops["epochs_omitted"], 400 - TOKEN_OPS_EPOCHS);
+        assert_eq!(epochs[0]["epoch"], 400, "newest first");
+        assert_eq!(epochs[0]["first_frame"], 400 * ledger.epoch_frames);
+        assert_eq!(epochs[0]["claims"], 0);
+
+        ledger.since_frame = 81;
+        let partial = body(Some(&ledger));
+        assert_eq!(partial["token_ops"]["complete"], false);
+        assert_eq!(
+            partial["token_ops"]["unspent_legacy_coins"],
+            serde_json::Value::Null,
+            "unspent only from a complete ledger"
+        );
+        assert_eq!(body(None)["token_ops"], serde_json::Value::Null);
     }
 
     #[tokio::test]

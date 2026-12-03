@@ -29,6 +29,7 @@ pub mod handlers;
 pub mod message_ring;
 pub mod production;
 pub mod supply_index;
+pub mod token_ops;
 
 pub use message_ring::{RecentMessage, RecentMessageRing};
 
@@ -130,6 +131,10 @@ pub struct ExplorerState {
     /// restores them at start, so a restart backfills only the rows after
     /// them. `None`: they are held in memory only.
     pub history_file: Option<production::history::persist::HistoryFile>,
+    /// Token operations since 2.1 (`/token/supply`'s `token_ops`); `None`
+    /// until the ledger task's first tick.
+    pub(crate) token_ops: Arc<RwLock<Option<Arc<token_ops::Ledger>>>>,
+    pub token_ops_file: Option<token_ops::LedgerFile>,
 }
 
 impl ExplorerState {
@@ -174,6 +179,8 @@ impl ExplorerState {
             requests_retained_from: None,
             archive_grid: None,
             history_file: None,
+            token_ops: Arc::new(RwLock::new(None)),
+            token_ops_file: None,
         }
     }
 
@@ -210,6 +217,11 @@ impl ExplorerState {
     }
 
     /// Serve the background supply summary once its first scan ends.
+    pub fn with_token_ops_file(mut self, path: std::path::PathBuf, network: u8) -> Self {
+        self.token_ops_file = Some(token_ops::LedgerFile::new(path, network));
+        self
+    }
+
     pub fn with_supply_index(mut self, index: Arc<supply_index::SupplyIndex>) -> Self {
         self.token_scan = index.scan_gate.clone();
         self.supply_index = Some(index);

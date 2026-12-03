@@ -6473,6 +6473,7 @@ dependencies = [
  "quil-forest",
  "quil-forest-migrate",
  "quil-hypergraph",
+ "quil-lattice-ct",
  "quil-p2p",
  "quil-rpc",
  "quil-store",
