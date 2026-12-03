@@ -1310,6 +1310,7 @@ impl AppLeaderProvider {
             }
         };
         let replicas = quil_store::replica_store::ReplicaStore::new(kv.clone());
+        let generation = replicas.generation();
         match crate::storage_snapshot::commitment(
             &replicas,
             &self.local_prover_address,
@@ -1319,6 +1320,12 @@ impl AppLeaderProvider {
             rho_n,
         ) {
             Ok(root) => {
+                crate::storage_snapshot::note_commitment_computed(
+                    &replicas,
+                    &self.filter,
+                    epoch,
+                    frame_number,
+                );
                 info!(
                     frame = frame_number,
                     epoch,
@@ -1328,8 +1335,20 @@ impl AppLeaderProvider {
                 Some(root)
             }
             Err(error) => {
-                warn!(frame = frame_number, epoch, %error,
-                    "app-shard proof: storage openings root not computed — frame commits none");
+                // A missing replica fails every frame of the epoch alike
+                // until the store changes: warned once per change.
+                if let Some(repeats) = crate::storage_snapshot::commitment_gap_warns(
+                    &replicas,
+                    generation,
+                    &self.filter,
+                    epoch,
+                    &error,
+                ) {
+                    warn!(frame = frame_number, epoch, %error, repeats,
+                        "app-shard proof: storage openings root not computed — frame commits none; a missing replica warns \
+                         once until the worker's store changes (repeats: frames failed since the last warning), and a line \
+                         logs when it is computed again");
+                }
                 None
             }
         }
@@ -4790,7 +4809,7 @@ impl StorageEpochCheck {
                     let generation = replicas.generation();
                     let result = prove(false, true);
                     crate::storage_snapshot::note_settlement_outcome(
-                        generation, &member, &filter, epoch, &result,
+                        &replicas, generation, &member, &filter, epoch, &result,
                     );
                     closed(result)
                 }

@@ -1269,6 +1269,60 @@ impl std::fmt::Display for HeldEpoch {
     }
 }
 
+/// The epochs a store holds ([`ReplicaStore::held_epochs`]): the oldest
+/// shown, and how many more up to which.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldEpochs {
+    pub shown: Vec<HeldEpoch>,
+    /// Epochs held past those shown.
+    pub more: usize,
+    /// The newest epoch held, shown or not.
+    pub newest: Option<u64>,
+}
+
+impl std::fmt::Display for HeldEpochs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.shown.is_empty() {
+            return f.write_str("none");
+        }
+        for (i, held) in self.shown.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{held}")?;
+        }
+        match self.newest.filter(|_| self.more > 0) {
+            Some(newest) => write!(f, ", +{} more up to epoch {newest}", self.more),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A store's identity in this process, held weakly: it names the store
+/// while any handle of it is open, never a later store at its address.
+#[derive(Clone, Debug)]
+pub struct StoreIdentity {
+    id: usize,
+    open: std::sync::Weak<dyn KvDb>,
+}
+
+impl StoreIdentity {
+    /// The key it is kept by, unique among open stores.
+    pub fn key(&self) -> usize {
+        self.id
+    }
+
+    /// Whether a handle of the store is still open.
+    pub fn is_open(&self) -> bool {
+        self.open.strong_count() > 0
+    }
+
+    /// Whether this names `store`.
+    pub fn is(&self, store: &ReplicaStore) -> bool {
+        self.id == store.identity() && self.is_open()
+    }
+}
+
 /// A leaf's records at one epoch ([`ReplicaStore::leaf_records`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeafRecords {
@@ -1333,9 +1387,12 @@ impl ReplicaStore {
     }
 
     /// Persist `replica` for `(epoch, leaf_id)`, replacing any prior value.
+    /// A leaf record is converted from it when first read, so it changes
+    /// what the store holds ([`Self::generation`]).
     pub fn put(&self, epoch: u64, leaf_id: &[u8], replica: &[u8]) -> Result<()> {
         self.db.set(&replica_key(epoch, leaf_id), replica)?;
         WRITTEN_BYTES.fetch_add(replica.len() as u64, Ordering::Relaxed);
+        self.changed();
         Ok(())
     }
 
@@ -1862,6 +1919,24 @@ impl ReplicaStore {
         Arc::as_ptr(&self.db) as *const () as usize
     }
 
+    /// Put a [`LEAF_RUNS`] record key of `leaf_id` at `epoch` with no
+    /// readable record or chunks: what [`Self::leaf_records`] reads of a
+    /// leaf in runs whose earlier chunks an earlier build evicted.
+    #[cfg(feature = "test-utils")]
+    pub fn put_unreadable_runs_record(&self, epoch: u64, leaf_id: &[u8]) -> Result<()> {
+        self.db.set(&runs_key(epoch, leaf_id), &[HASH_LEAF_RUNS])?;
+        self.changed();
+        Ok(())
+    }
+
+    /// This store's identity, shared by its handles.
+    pub fn store_identity(&self) -> StoreIdentity {
+        StoreIdentity {
+            id: self.identity(),
+            open: Arc::downgrade(&self.db),
+        }
+    }
+
     /// Note a change to this store's leaf records, partitions or
     /// evictions ([`Self::generation`]).
     fn changed(&self) {
@@ -1906,11 +1981,12 @@ impl ReplicaStore {
         })
     }
 
-    /// The epochs this store holds, oldest first, at most `most` of them:
-    /// each with the shards whose partitions it stores and whether it
-    /// stores any leaf record. Reads the partitions and one key per epoch
-    /// of each leaf record kind, never a leaf's value.
-    pub fn held_epochs(&self, most: usize) -> Result<Vec<HeldEpoch>> {
+    /// The epochs this store holds, oldest first, at most `most` of them
+    /// shown: each with the shards whose partitions it stores and whether
+    /// it stores any leaf record; and how many more, up to which. Reads the
+    /// partitions and one key per epoch of each leaf record kind (the
+    /// first `4 * most` epochs of each), never a leaf's value.
+    pub fn held_epochs(&self, most: usize) -> Result<HeldEpochs> {
         let mut held = std::collections::BTreeMap::<u64, HeldEpoch>::new();
         let mut iter = self.db.new_iter(
             &meta_key(PARTITION, 0, &[]),
@@ -1957,7 +2033,13 @@ impl ReplicaStore {
                 from = next;
             }
         }
-        Ok(held.into_values().take(most).collect())
+        let newest = held.keys().next_back().copied();
+        let more = held.len().saturating_sub(most);
+        Ok(HeldEpochs {
+            shown: held.into_values().take(most).collect(),
+            more,
+            newest,
+        })
     }
 
     fn hash_leaf(&self, epoch: u64, leaf_id: &[u8], wait: bool) -> Result<Option<Arc<HashLeaf>>> {
@@ -2560,11 +2642,13 @@ mod tests {
     /// A store lists the epochs it holds, oldest first and at most as many
     /// as asked: each with its partitions' shards and leaves and whether a
     /// leaf record is stored; its leaf records read by key; and every
-    /// write of a leaf record, partition or eviction moves its generation.
+    /// write of a leaf record, legacy replica, partition, deletion or
+    /// eviction moves its generation.
     #[test]
     fn a_store_lists_the_epochs_it_holds_and_counts_its_changes() {
         let s = store();
-        assert_eq!(s.held_epochs(8).unwrap(), vec![]);
+        assert_eq!(s.held_epochs(8).unwrap(), HeldEpochs::default());
+        assert_eq!(s.held_epochs(8).unwrap().to_string(), "none");
         let (nodes, cap) = hash_leaf(CHUNK_NODES as usize + 3, 7);
         let mut generation = s.generation();
         let mut moved = |s: &ReplicaStore, what: &str| {
@@ -2579,6 +2663,11 @@ mod tests {
         s.put_hash(4, b"leaf", &nodes, &cap, &[]).unwrap();
         moved(&s, "a leaf record");
         s.put_hash(5, b"leaf", &nodes, &cap, &[]).unwrap();
+        moved(&s, "a second epoch's leaf record");
+        // A legacy replica, converted to a leaf record when read, supplies
+        // a leaf a settlement reads.
+        s.put(9, b"legacy", b"replica").unwrap();
+        moved(&s, "a legacy replica");
         let held = |epoch, shards, leaves, leaf_records| HeldEpoch {
             epoch,
             shards,
@@ -2586,7 +2675,7 @@ mod tests {
             leaf_records,
         };
         assert_eq!(
-            s.held_epochs(8).unwrap(),
+            s.held_epochs(8).unwrap().shown,
             vec![
                 held(4, 2, 3, true),
                 held(5, 0, 0, true),
@@ -2594,9 +2683,14 @@ mod tests {
             ],
             "HELD-EPOCHS"
         );
-        assert_eq!(s.held_epochs(2).unwrap().len(), 2, "bounded");
+        assert_eq!(s.held_epochs(8).unwrap().more, 0);
         assert_eq!(
-            s.held_epochs(8).unwrap()[2].to_string(),
+            s.held_epochs(2).unwrap().to_string(),
+            "4 (2 shards, 3 leaves), 5 (0 shards, 0 leaves), +1 more up to epoch 6",
+            "HELD-MORE-UNCOUNTED: bounded, and the rest counted"
+        );
+        assert_eq!(
+            s.held_epochs(8).unwrap().shown[2].to_string(),
             "6 (1 shards, 1 leaves, no leaf record)"
         );
         assert!(s.leaf_records(4, b"leaf").unwrap() != LeafRecords::default());
@@ -2608,9 +2702,31 @@ mod tests {
         moved(&s, "an eviction");
         assert_eq!(s.evicted_floor(), Some(5));
         assert_eq!(
-            s.held_epochs(8).unwrap(),
+            s.held_epochs(8).unwrap().shown,
             vec![held(6, 1, 1, false)],
             "HELD-AFTER-EVICTION"
+        );
+    }
+
+    /// An alias supplies a leaf a settlement reads: it moves its store's
+    /// generation.
+    #[test]
+    fn an_alias_moves_its_stores_generation() {
+        let s = store();
+        let (nodes, cap) = hash_leaf(CHUNK_NODES as usize + 3, 19);
+        let data_cap = MerkleCap::from_bytes(&cap).unwrap();
+        let root = quil_crypto::storage_proof::registration_root(
+            &data_cap.commitment(quil_crypto::storage_proof::Tree::Data),
+            &[0; 32],
+            &data_cap.commitment(quil_crypto::storage_proof::Tree::Replica),
+        );
+        s.put_hash(3, b"leaf", &nodes, &cap, &root).unwrap();
+        s.put_data_cap(3, b"leaf", &data_cap).unwrap();
+        let before = s.generation();
+        assert!(s.alias_hash(4, b"leaf", 3).unwrap());
+        assert!(
+            s.generation() > before,
+            "ALIAS-STILL: an alias did not move the generation"
         );
     }
 
@@ -2919,6 +3035,36 @@ mod tests {
         );
         s.db.set(&first, &whole).unwrap();
         assert_eq!(from(), StoredFrom::Whole(n as u64));
+    }
+
+    /// A leaf in chunk runs whose earlier epoch's chunks an earlier build
+    /// evicted, its witness with them, reads as a runs record alone: no
+    /// leaf is stored, and the reason a settlement names says so.
+    #[test]
+    fn a_leaf_in_runs_missing_its_earlier_chunks_reads_as_a_runs_record_alone() {
+        let s = store();
+        let c = CHUNK_NODES as usize;
+        let (e3, cap3) = hash_leaf(4 * c + 7, 31);
+        s.put_hash(3, b"leaf", &e3, &cap3, &registered(&cap3))
+            .unwrap();
+        s.note_snapshot(3, b"leaf", &[3; 32]).unwrap();
+        let (e4, cap4) = changed(&e3, &[2 * c + 1]);
+        s.put_hash(4, b"leaf", &e4, &cap4, &registered(&cap4))
+            .unwrap();
+        assert!(
+            s.db.get(&leaf_key(4, b"leaf")).unwrap().is_none(),
+            "stored in runs"
+        );
+        s.db.delete(&chunk_key(3, b"leaf", RUNS_WITNESS)).unwrap();
+        assert!(s.get_hash(4, b"leaf").unwrap().is_none(), "no leaf stored");
+        assert_eq!(
+            s.leaf_records(4, b"leaf").unwrap(),
+            LeafRecords {
+                whole: false,
+                runs: true
+            },
+            "RUNS-ALONE"
+        );
     }
 
     /// A leaf of any size is whole while intact and damaged with a node

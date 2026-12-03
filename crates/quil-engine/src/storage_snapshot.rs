@@ -1996,17 +1996,44 @@ impl std::fmt::Display for ReplicaGap {
     }
 }
 
-/// The epochs `replicas` holds, as lines show them.
+/// The epochs each worker store holds, as lines show them, read once per
+/// store and generation ([`held_epochs_shown`]).
+type HeldListings =
+    std::collections::HashMap<usize, (quil_store::replica_store::StoreIdentity, u64, String)>;
+
+#[cfg(test)]
+static HELD_LISTINGS_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The epochs `replicas` holds, as lines show them: read from the store
+/// once per [`ReplicaStore::generation`], then from memory (every line
+/// naming a missing replica shows it, a frame's proposal among them).
 pub fn held_epochs_shown(replicas: &ReplicaStore) -> String {
-    match replicas.held_epochs(HELD_EPOCHS_SHOWN) {
-        Ok(held) if held.is_empty() => "none".into(),
-        Ok(held) => held
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", "),
-        Err(error) => format!("unread ({error})"),
+    static LISTINGS: std::sync::OnceLock<std::sync::Mutex<HeldListings>> =
+        std::sync::OnceLock::new();
+    let generation = replicas.generation();
+    let store = replicas.store_identity();
+    let listings = || {
+        LISTINGS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some((_, _, shown)) = listings()
+        .get(&store.key())
+        .filter(|(held, at, _)| held.is(replicas) && *at == generation)
+    {
+        return shown.clone();
     }
+    #[cfg(test)]
+    HELD_LISTINGS_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let shown = match replicas.held_epochs(HELD_EPOCHS_SHOWN) {
+        Ok(held) => held.to_string(),
+        Err(error) => return format!("unread ({error})"),
+    };
+    let mut listings = listings();
+    listings.retain(|_, (held, _, _)| held.is_open());
+    listings.insert(store.key(), (store, generation, shown.clone()));
+    shown
 }
 
 /// The error of work opening `leaf_id`, of shard `filter`, at `epoch`,
@@ -2038,6 +2065,8 @@ pub fn is_missing_replica(error: &QuilError) -> bool {
 /// A seat's settlement that failed on a replica its worker's store does not
 /// hold ([`note_settlement_outcome`]).
 struct SettlementGap {
+    /// The worker store it failed on.
+    store: quil_store::replica_store::StoreIdentity,
     /// The store's [`ReplicaStore::generation`] when the failed attempt
     /// began: no later attempt finds the replica until it moves.
     generation: u64,
@@ -2046,9 +2075,10 @@ struct SettlementGap {
     repeats: u64,
 }
 
-type SettlementGaps = std::collections::HashMap<(Vec<u8>, Vec<u8>, u64), SettlementGap>;
+type SettlementGaps = std::collections::HashMap<(usize, Vec<u8>, Vec<u8>, u64), SettlementGap>;
 
-/// The settlements held by [`settlement_held_for_replica`], by member,
+/// The settlements held by [`settlement_held_for_replica`], by worker
+/// store ([`quil_store::replica_store::StoreIdentity::key`]), member,
 /// shard and epoch.
 fn settlement_gaps() -> std::sync::MutexGuard<'static, SettlementGaps> {
     static GAPS: std::sync::OnceLock<std::sync::Mutex<SettlementGaps>> = std::sync::OnceLock::new();
@@ -2058,19 +2088,21 @@ fn settlement_gaps() -> std::sync::MutexGuard<'static, SettlementGaps> {
 }
 
 /// Note how a settlement part of `member`'s seat on `filter` for `epoch`,
-/// begun when its store was at `generation`, ended. One failing on a
+/// begun when its store `replicas` was at `generation`, ended. One failing on a
 /// missing replica ([`is_missing_replica`]) warns once and is held from
 /// then until the store changes ([`settlement_held_for_replica`]); one
 /// prepared after such a failure ends it. Whether it failed on a missing
 /// replica.
 pub fn note_settlement_outcome(
+    replicas: &ReplicaStore,
     generation: u64,
     member: &[u8],
     filter: &[u8],
     epoch: u64,
     result: &Result<()>,
 ) -> bool {
-    let key = (member.to_vec(), filter.to_vec(), epoch);
+    let store = replicas.store_identity();
+    let key = (store.key(), member.to_vec(), filter.to_vec(), epoch);
     let mut gaps = settlement_gaps();
     let error = match result {
         Ok(()) => {
@@ -2084,7 +2116,7 @@ pub fn note_settlement_outcome(
         Err(error) if is_missing_replica(error) => error,
         Err(_) => return false,
     };
-    match gaps.get_mut(&key) {
+    match gaps.get_mut(&key).filter(|gap| gap.store.is(replicas)) {
         Some(gap) => {
             gap.generation = generation;
             gap.repeats += 1;
@@ -2099,6 +2131,7 @@ pub fn note_settlement_outcome(
             gaps.insert(
                 key,
                 SettlementGap {
+                    store,
                     generation,
                     since: std::time::Instant::now(),
                     repeats: 0,
@@ -2113,7 +2146,7 @@ pub fn note_settlement_outcome(
 /// is held: it failed on a missing replica and `replicas` has not changed
 /// since ([`note_settlement_outcome`]), so it would fail again. Counted.
 /// A held settlement whose window closed, of any seat, is dropped and its
-/// end logged.
+/// end logged; one whose store closed is dropped.
 pub fn settlement_held_for_replica(
     replicas: &ReplicaStore,
     member: &[u8],
@@ -2121,7 +2154,10 @@ pub fn settlement_held_for_replica(
     epoch: u64,
 ) -> bool {
     let mut gaps = settlement_gaps();
-    gaps.retain(|(_, gap_filter, gap_epoch), gap| {
+    gaps.retain(|(_, _, gap_filter, gap_epoch), gap| {
+        if !gap.store.is_open() {
+            return false;
+        }
         if !crate::storage_epoch_batch::epoch_window_closed(*gap_epoch, 0) {
             return true;
         }
@@ -2130,12 +2166,90 @@ pub fn settlement_held_for_replica(
             "storage settlement held for a missing replica ended: its window closed with the replica still missing");
         false
     });
-    match gaps.get_mut(&(member.to_vec(), filter.to_vec(), epoch)) {
-        Some(gap) if gap.generation == replicas.generation() => {
+    let key = (
+        replicas.store_identity().key(),
+        member.to_vec(),
+        filter.to_vec(),
+        epoch,
+    );
+    match gaps.get_mut(&key) {
+        Some(gap) if gap.store.is(replicas) && gap.generation == replicas.generation() => {
             gap.repeats += 1;
             true
         }
         _ => false,
+    }
+}
+
+/// A frame's storage openings commitment that failed on a replica its
+/// worker's store does not hold ([`commitment_gap_warns`]).
+struct CommitmentGap {
+    store: quil_store::replica_store::StoreIdentity,
+    /// The store's [`ReplicaStore::generation`] when it last warned.
+    generation: u64,
+    /// Frames it failed on since it last warned.
+    repeats: u64,
+}
+
+type CommitmentGaps = std::collections::HashMap<(usize, Vec<u8>, u64), CommitmentGap>;
+
+/// The commitments failing on a missing replica, by worker store, shard
+/// and epoch.
+fn commitment_gaps() -> std::sync::MutexGuard<'static, CommitmentGaps> {
+    static GAPS: std::sync::OnceLock<std::sync::Mutex<CommitmentGaps>> = std::sync::OnceLock::new();
+    GAPS.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether a frame's storage openings commitment for `epoch` on `filter`,
+/// begun when its store `replicas` was at `generation` and failed with
+/// `error`, warns, and with how many failures counted since it last did.
+/// One failing on a missing replica ([`is_missing_replica`]) warns once
+/// per store, epoch and generation: every frame of the epoch fails alike
+/// until the store changes. Any other failure warns each time.
+pub fn commitment_gap_warns(
+    replicas: &ReplicaStore,
+    generation: u64,
+    filter: &[u8],
+    epoch: u64,
+    error: &QuilError,
+) -> Option<u64> {
+    if !is_missing_replica(error) {
+        return Some(0);
+    }
+    let store = replicas.store_identity();
+    let mut gaps = commitment_gaps();
+    gaps.retain(|(_, _, gap_epoch), gap| gap.store.is_open() && *gap_epoch >= epoch);
+    let key = (store.key(), filter.to_vec(), epoch);
+    match gaps.get_mut(&key).filter(|gap| gap.store.is(replicas)) {
+        Some(gap) if gap.generation == generation => {
+            gap.repeats += 1;
+            None
+        }
+        known => {
+            let repeats = known.map_or(0, |gap| gap.repeats);
+            gaps.insert(
+                key,
+                CommitmentGap {
+                    store,
+                    generation,
+                    repeats: 0,
+                },
+            );
+            Some(repeats)
+        }
+    }
+}
+
+/// A frame's storage openings commitment for `epoch` on `filter` was
+/// computed from `replicas`: one that failed on a missing replica since
+/// ([`commitment_gap_warns`]) ends with a line.
+pub fn note_commitment_computed(replicas: &ReplicaStore, filter: &[u8], epoch: u64, frame: u64) {
+    let key = (replicas.store_identity().key(), filter.to_vec(), epoch);
+    if let Some(gap) = commitment_gaps().remove(&key) {
+        info!(frame, epoch, filter = %hex::encode(filter), repeats = gap.repeats,
+            "app-shard proof: storage openings root computed again; the replica it missed is found");
     }
 }
 
@@ -3284,6 +3398,13 @@ pub(crate) mod tests {
             text.contains("leaf missing: the shard's partition"),
             "GAP-LEAF: {text}"
         );
+        replicas.put_unreadable_runs_record(epoch, &first).unwrap();
+        let text = missing_replica(&replicas, &app, epoch, &first).to_string();
+        assert!(
+            text.contains("its record reads an earlier epoch's chunks"),
+            "GAP-RUNS: {text}"
+        );
+        replicas.delete(epoch, &first).unwrap();
 
         assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
         let text = failed(epoch);
@@ -3292,6 +3413,69 @@ pub(crate) mod tests {
             "GAP-EVICTED: {text}"
         );
         assert!(text.contains("holds epochs none"), "{text}");
+    }
+
+    /// A frame's storage commitment failing on a missing replica warns once
+    /// per worker store, epoch and store change, counting the frames
+    /// between, and ends with a line once computed; the epochs a store holds
+    /// are read once per change (2026-12-02: every proposed frame warned,
+    /// and each warning would scan the store's partitions).
+    #[test]
+    fn a_commitment_missing_a_replica_warns_once_per_store_change() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let (filter, epoch) = (vec![0x6Eu8; 32], 3);
+        let read = || HELD_LISTINGS_READ.load(Relaxed);
+        let before = read();
+        let missing = missing_replica(&replicas, &filter, epoch, &[0; 32]);
+        missing_replica(&replicas, &filter, epoch, &[1; 32]);
+        assert_eq!(
+            read() - before,
+            1,
+            "LISTING-REREAD: read again, its store unchanged"
+        );
+        let generation = replicas.generation();
+        let warns =
+            |generation| commitment_gap_warns(&replicas, generation, &filter, epoch, &missing);
+        assert_eq!(warns(generation), Some(0), "the first failure warns");
+        assert_eq!(
+            warns(generation),
+            None,
+            "COMMIT-WARNS-EACH: a frame failing alike warned again"
+        );
+        assert_eq!(warns(generation), None);
+        let busy = QuilError::ExecutionUnavailable("busy".into());
+        assert_eq!(
+            commitment_gap_warns(&replicas, generation, &filter, epoch, &busy),
+            Some(0),
+            "another failure warns each time"
+        );
+        let other = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        assert_eq!(
+            commitment_gap_warns(&other, generation, &filter, epoch, &missing),
+            Some(0),
+            "another worker's store warns of its own"
+        );
+
+        replicas
+            .put_partition(epoch + 5, &filter, &[vec![0]])
+            .unwrap();
+        let changed = replicas.generation();
+        assert_eq!(
+            warns(changed),
+            Some(2),
+            "warns again once its store changed, counting the frames since"
+        );
+        missing_replica(&replicas, &filter, epoch, &[0; 32]);
+        assert_eq!(read() - before, 2, "read again once its store changed");
+
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        note_commitment_computed(&replicas, &filter, epoch, 7);
+        note_commitment_computed(&replicas, &filter, epoch, 8);
+        let found = logs.lines_with("storage openings root computed again");
+        assert_eq!(found.len(), 1, "COMMIT-END-UNLOGGED: {found:?}");
+        assert!(found[0].contains("repeats=0"), "{found:?}");
     }
 
     /// A settlement failing on a missing replica warns once and is held
@@ -3310,6 +3494,7 @@ pub(crate) mod tests {
         assert!(!held(epoch), "nothing held before a failure");
 
         assert!(note_settlement_outcome(
+            &replicas,
             replicas.generation(),
             &member,
             &filter,
@@ -3321,8 +3506,17 @@ pub(crate) mod tests {
             "HOLD-MISSING: a settlement failing on a missing replica is queued again unchanged"
         );
         assert!(held(epoch));
+        // The seat's shard moved to another worker, whose store is at the
+        // same generation: it holds the replica, or fails on its own.
+        let other = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        assert_eq!(other.generation(), replicas.generation());
+        assert!(
+            !settlement_held_for_replica(&other, &member, &filter, epoch),
+            "HOLD-OTHER-STORE: a hold from one worker's store held the seat on another"
+        );
         let other: Result<()> = Err(QuilError::ExecutionUnavailable("busy".into()));
         assert!(!note_settlement_outcome(
+            &replicas,
             replicas.generation(),
             &member,
             &filter,
@@ -3335,6 +3529,7 @@ pub(crate) mod tests {
         assert!(!held(epoch), "HOLD-STALE: held after its store changed");
         let generation = replicas.generation();
         assert!(note_settlement_outcome(
+            &replicas,
             generation,
             &member,
             &filter,
@@ -3343,6 +3538,7 @@ pub(crate) mod tests {
         ));
         assert!(held(epoch));
         assert!(!note_settlement_outcome(
+            &replicas,
             generation,
             &member,
             &filter,
@@ -3363,6 +3559,7 @@ pub(crate) mod tests {
 
         let later = epoch + 1;
         assert!(note_settlement_outcome(
+            &replicas,
             replicas.generation(),
             &member,
             &filter,
