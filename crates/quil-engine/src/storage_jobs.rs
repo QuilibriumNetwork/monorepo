@@ -422,14 +422,27 @@ pub fn spawn(lane: &[u8], label: &'static str, job: impl FnOnce() -> Result<()> 
 
 /// [`spawn`] a settlement part ([`SETTLEMENT_PART`]); `held` is whether its
 /// caller holds the part back after a failure on a replica the store does
-/// not hold (sent alone), else it asks again at its next check
-/// (announced); the failure's line says which.
+/// not hold (sent alone), else it was announced on its first attempt; the
+/// failure's line says which ([`missing_replica_next`]).
 pub fn spawn_settlement(
     lane: &[u8],
     held: bool,
     job: impl FnOnce() -> Result<()> + Send + 'static,
 ) {
     jobs().spawn(lane, SETTLEMENT_PART, None, held, job)
+}
+
+/// What follows a settlement part's failure on a replica its worker's store
+/// does not hold, as its lines say it: no attempt prepares it again until
+/// the store changes or its window closes. `held`: the part was sent alone,
+/// which its caller holds back; else it was announced, on its first attempt
+/// only, and every later attempt goes alone and is held.
+pub fn missing_replica_next(held: bool) -> &'static str {
+    if held {
+        "held until the store changes or its window closes"
+    } else {
+        "its next attempt goes alone and is held until the store changes or its window closes"
+    }
 }
 
 /// [`spawn`], for `epoch`: the job's waits end with it ([`take_wait`]).
@@ -559,18 +572,13 @@ impl Jobs {
                 _ => {}
             },
             // Warned once by its seat's line
-            // (`storage_snapshot::note_settlement_outcome`). A part sent
-            // alone is not tried again until the store changes or its
-            // window closes (`held`); an announced one at its next check.
+            // (`storage_snapshot::note_settlement_outcome`); what follows
+            // is [`missing_replica_next`]'s.
             Err(error)
                 if label == SETTLEMENT_PART
                     && crate::storage_snapshot::is_missing_replica(&error) =>
             {
-                let next = if held {
-                    "held until the store changes or its window closes"
-                } else {
-                    "tried again at the next check"
-                };
+                let next = missing_replica_next(held);
                 info!(label, lane = %shown, %error, held,
                     "storage settlement part failed on a replica this worker's store does not hold; {next}")
             }
@@ -3373,13 +3381,11 @@ mod tests {
             "MISSING-JOB-WARNED: a settlement part's missing replica warned as a failed job:\n{settled}"
         );
         assert_eq!(
-            settled
-                .matches("held until the store changes or its window closes")
-                .count(),
+            settled.matches(missing_replica_next(true)).count(),
             3,
             "{settled}"
         );
-        assert!(!settled.contains("next check"), "{settled}");
+        assert!(!settled.contains("next attempt"), "{settled}");
         let sealed = super::frame_verifier_tests::logged(|| {
             let label = "epoch proof part";
             let key = (b"seal".to_vec(), label);
@@ -3388,10 +3394,11 @@ mod tests {
         assert!(sealed.contains("WARN"), "{sealed}");
     }
 
-    /// An announced settlement part is not held (its caller asks again at
-    /// its next check): its line says so, never that it is held.
+    /// An announced settlement part is not held itself (its first
+    /// attempt); its later attempts go alone and are: its line says so,
+    /// never that the part was held.
     #[test]
-    fn an_announced_settlement_part_missing_a_replica_says_it_is_retried() {
+    fn an_announced_settlement_part_missing_a_replica_says_its_next_attempt_is_held() {
         let jobs = Jobs::default();
         let key = (b"announced".to_vec(), SETTLEMENT_PART);
         let missing = Err(QuilError::ExecutionUnavailable(format!(
@@ -3411,12 +3418,12 @@ mod tests {
         });
         assert!(!text.contains("WARN"), "{text}");
         assert_eq!(
-            text.matches("tried again at the next check").count(),
+            text.matches(missing_replica_next(false)).count(),
             1,
             "{text}"
         );
         assert!(
-            !text.contains("held until"),
+            !text.contains(&format!("; {}", missing_replica_next(true))),
             "ANNOUNCED-CLAIMS-HOLD: an announced part's line claims a hold:\n{text}"
         );
     }

@@ -2077,9 +2077,10 @@ struct SettlementGap {
 
 type SettlementGaps = std::collections::HashMap<(usize, Vec<u8>, Vec<u8>, u64), SettlementGap>;
 
-/// The settlements held by [`settlement_held_for_replica`], by worker
-/// store ([`quil_store::replica_store::StoreIdentity::key`]), member,
-/// shard and epoch.
+/// The settlements that failed on a missing replica
+/// ([`note_settlement_outcome`]), by worker store
+/// ([`quil_store::replica_store::StoreIdentity::key`]), member, shard and
+/// epoch: [`settlement_held_for_replica`] holds them.
 fn settlement_gaps() -> std::sync::MutexGuard<'static, SettlementGaps> {
     static GAPS: std::sync::OnceLock<std::sync::Mutex<SettlementGaps>> = std::sync::OnceLock::new();
     GAPS.get_or_init(Default::default)
@@ -2089,71 +2090,70 @@ fn settlement_gaps() -> std::sync::MutexGuard<'static, SettlementGaps> {
 
 /// Note how a settlement part of `member`'s seat on `filter` for `epoch`,
 /// begun when its store `replicas` was at `generation`, ended. One failing on a
-/// missing replica ([`is_missing_replica`]) warns once and is held from
-/// then until the store changes ([`settlement_held_for_replica`]); one
-/// prepared after such a failure ends it. Whether it failed on a missing
-/// replica.
+/// missing replica ([`is_missing_replica`]) warns once, saying what follows
+/// ([`crate::storage_jobs::missing_replica_next`]: `held`, sent alone, or
+/// announced); no attempt is prepared from then until the store changes
+/// ([`settlement_held_for_replica`]). One prepared after such a failure
+/// ends it, as does its window closing ([`prune_settlement_gaps`], of any
+/// seat, here too: an announced part's caller never asks whether it is
+/// held). Whether it failed on a missing replica.
 pub fn note_settlement_outcome(
     replicas: &ReplicaStore,
     generation: u64,
     member: &[u8],
     filter: &[u8],
     epoch: u64,
+    held: bool,
     result: &Result<()>,
 ) -> bool {
     let store = replicas.store_identity();
     let key = (store.key(), member.to_vec(), filter.to_vec(), epoch);
     let mut gaps = settlement_gaps();
-    let error = match result {
+    let missing = match result {
         Ok(()) => {
             if let Some(gap) = gaps.remove(&key) {
                 info!(epoch, filter = %hex::encode(filter), repeats = gap.repeats,
                     seconds = gap.since.elapsed().as_secs_f64(),
-                    "storage settlement replica found again: the part held for a missing replica was prepared");
+                    "storage settlement replica found again: the settlement that failed on a missing replica was prepared");
             }
-            return false;
+            false
         }
-        Err(error) if is_missing_replica(error) => error,
-        Err(_) => return false,
+        Err(error) if is_missing_replica(error) => {
+            match gaps.get_mut(&key).filter(|gap| gap.store.is(replicas)) {
+                Some(gap) => {
+                    gap.generation = generation;
+                    gap.repeats += 1;
+                }
+                None => {
+                    let next = crate::storage_jobs::missing_replica_next(held);
+                    warn!(epoch, filter = %hex::encode(filter), %error, held, scope = "this node",
+                        global_frame = global_frame().unwrap_or(0),
+                        "storage settlement cannot be prepared: a replica it opens is not in this worker's replica store, \
+                         for the reason in `error`; {next}, and a line logs when it is found or its window closes. Until \
+                         then GLOBAL withholds the member's storage share for the epoch: report the reason and the epochs \
+                         the store holds");
+                    gaps.insert(
+                        key,
+                        SettlementGap {
+                            store,
+                            generation,
+                            since: std::time::Instant::now(),
+                            repeats: 0,
+                        },
+                    );
+                }
+            }
+            true
+        }
+        Err(_) => false,
     };
-    match gaps.get_mut(&key).filter(|gap| gap.store.is(replicas)) {
-        Some(gap) => {
-            gap.generation = generation;
-            gap.repeats += 1;
-        }
-        None => {
-            warn!(epoch, filter = %hex::encode(filter), %error, scope = "this node",
-                global_frame = global_frame().unwrap_or(0),
-                "storage settlement cannot be prepared: a replica it opens is not in this worker's replica store, \
-                 for the reason in `error`; it is not tried again until the store changes, and a line logs when it \
-                 is found or its window closes. Until then GLOBAL withholds the member's storage share for the epoch: \
-                 report the reason and the epochs the store holds");
-            gaps.insert(
-                key,
-                SettlementGap {
-                    store,
-                    generation,
-                    since: std::time::Instant::now(),
-                    repeats: 0,
-                },
-            );
-        }
-    }
-    true
+    prune_settlement_gaps(&mut gaps);
+    missing
 }
 
-/// Whether a settlement part of `member`'s seat on `filter` for `epoch`
-/// is held: it failed on a missing replica and `replicas` has not changed
-/// since ([`note_settlement_outcome`]), so it would fail again. Counted.
-/// A held settlement whose window closed, of any seat, is dropped and its
-/// end logged; one whose store closed is dropped.
-pub fn settlement_held_for_replica(
-    replicas: &ReplicaStore,
-    member: &[u8],
-    filter: &[u8],
-    epoch: u64,
-) -> bool {
-    let mut gaps = settlement_gaps();
+/// Drop the settlement gaps ([`note_settlement_outcome`]) of any seat whose
+/// window closed, logging each one's end, and those whose store closed.
+fn prune_settlement_gaps(gaps: &mut SettlementGaps) {
     gaps.retain(|(_, _, gap_filter, gap_epoch), gap| {
         if !gap.store.is_open() {
             return false;
@@ -2163,9 +2163,23 @@ pub fn settlement_held_for_replica(
         }
         info!(epoch = *gap_epoch, filter = %hex::encode(gap_filter), repeats = gap.repeats,
             seconds = gap.since.elapsed().as_secs_f64(),
-            "storage settlement held for a missing replica ended: its window closed with the replica still missing");
+            "storage settlement missing a replica ended: its window closed with the replica still missing");
         false
     });
+}
+
+/// Whether a settlement part of `member`'s seat on `filter` for `epoch`
+/// is held: it failed on a missing replica and `replicas` has not changed
+/// since ([`note_settlement_outcome`]), so it would fail again. Counted.
+/// Gaps whose window or store closed end first ([`prune_settlement_gaps`]).
+pub fn settlement_held_for_replica(
+    replicas: &ReplicaStore,
+    member: &[u8],
+    filter: &[u8],
+    epoch: u64,
+) -> bool {
+    let mut gaps = settlement_gaps();
+    prune_settlement_gaps(&mut gaps);
     let key = (
         replicas.store_identity().key(),
         member.to_vec(),
@@ -3499,6 +3513,7 @@ pub(crate) mod tests {
             &member,
             &filter,
             epoch,
+            true,
             &missing()
         ));
         assert!(
@@ -3521,6 +3536,7 @@ pub(crate) mod tests {
             &member,
             &filter,
             epoch + 1,
+            true,
             &other
         ));
         assert!(!held(epoch + 1), "another failure is not held");
@@ -3534,6 +3550,7 @@ pub(crate) mod tests {
             &member,
             &filter,
             epoch,
+            true,
             &missing()
         ));
         assert!(held(epoch));
@@ -3543,6 +3560,7 @@ pub(crate) mod tests {
             &member,
             &filter,
             epoch,
+            true,
             &Ok(())
         ));
         assert!(!held(epoch), "a settlement prepared is not held");
@@ -3564,6 +3582,7 @@ pub(crate) mod tests {
             &member,
             &filter,
             later,
+            true,
             &missing()
         ));
         let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(later);
@@ -3575,6 +3594,68 @@ pub(crate) mod tests {
             1,
             "HOLD-CLOSE-UNLOGGED"
         );
+    }
+
+    /// A settlement part announced to its node's collection (its first
+    /// attempt) that fails on a missing replica warns once that its next
+    /// attempt goes alone and is held, never that it was held itself; once
+    /// its window closes it ends, logged, though nothing ever asks whether
+    /// its seat is held (an announced part's caller does not): its entry
+    /// does not stay for the node's uptime.
+    #[test]
+    fn an_announced_settlement_missing_a_replica_ends_when_its_window_closes() {
+        use crate::storage_jobs::missing_replica_next;
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let (member, filter, epoch) = ([0x5Au8; 32], vec![0x6Cu8; 32], 3);
+        let key = (
+            replicas.store_identity().key(),
+            member.to_vec(),
+            filter.to_vec(),
+            epoch,
+        );
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        let missing: Result<()> = Err(missing_replica(&replicas, &filter, epoch, &[0; 32]));
+        assert!(note_settlement_outcome(
+            &replicas,
+            replicas.generation(),
+            &member,
+            &filter,
+            epoch,
+            false,
+            &missing
+        ));
+        let warned = logs.lines_with("storage settlement cannot be prepared");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].contains(missing_replica_next(false)),
+            "{warned:?}"
+        );
+        assert!(
+            !warned[0].contains(&format!("; {}", missing_replica_next(true))),
+            "ANNOUNCED-WARN-CLAIMS-HOLD: {warned:?}"
+        );
+        assert!(settlement_gaps().contains_key(&key), "the gap is noted");
+
+        let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        note_global_frame(until);
+        // Another seat's settlement prepared: no hold is asked of anyone.
+        assert!(!note_settlement_outcome(
+            &replicas,
+            replicas.generation(),
+            &[0x5Bu8; 32],
+            &filter,
+            epoch + 1,
+            false,
+            &Ok(())
+        ));
+        assert!(
+            !settlement_gaps().contains_key(&key),
+            "ANNOUNCED-GAP-UNPRUNED: an announced part's gap outlived its window"
+        );
+        let ended = logs.lines_with("its window closed with the replica still missing");
+        assert_eq!(ended.len(), 1, "ANNOUNCED-GAP-UNPRUNED: {ended:?}");
+        assert!(ended[0].contains("epoch=3"), "{ended:?}");
     }
 
     /// A member commits roots from its snapshot replicas and proves a seat's

@@ -4638,7 +4638,10 @@ impl StorageEpochCheck {
                 });
         let lane = filter.clone();
         let settlement_lane = [b"settlement ".as_slice(), &filter].concat();
-        let job = move |seals_here: bool, settles_here: bool| -> quil_types::error::Result<()> {
+        let job = move |seals_here: bool,
+                        settles_here: bool,
+                        held: bool|
+              -> quil_types::error::Result<()> {
             let prove = |seals: bool, settles: bool| -> quil_types::error::Result<()> {
                 let retract = || {
                     use crate::storage_epoch_batch::{SeatKey, SeatMessage};
@@ -4805,13 +4808,14 @@ impl StorageEpochCheck {
             match (seals_here, settles_here) {
                 (false, true) => {
                     // A failure on a replica the store does not hold warns
-                    // once; a part sent alone is then held until the store
-                    // changes or its window closes, an announced one is
-                    // asked again at the next check.
+                    // once; no attempt is prepared again until the store
+                    // changes or its window closes: a part sent alone is
+                    // held (`held`), an announced one (its first attempt)
+                    // goes alone next and is held then.
                     let generation = replicas.generation();
                     let result = prove(false, true);
                     crate::storage_snapshot::note_settlement_outcome(
-                        &replicas, generation, &member, &filter, epoch, &result,
+                        &replicas, generation, &member, &filter, epoch, held, &result,
                     );
                     closed(result)
                 }
@@ -4822,8 +4826,10 @@ impl StorageEpochCheck {
             // A settlement sent alone that failed on a replica its store
             // does not hold, unchanged since, would fail again
             // (2026-12-02: one seat's warned every few frames for hours).
-            if !part.seals
-                && !part.announced
+            // The one place whether a part is held is decided: its lines
+            // say what `held` is.
+            let held = !part.seals && !part.announced;
+            if held
                 && crate::storage_snapshot::settlement_held_for_replica(
                     &replicas_for_hold,
                     &member,
@@ -4836,14 +4842,12 @@ impl StorageEpochCheck {
             let job = job.clone();
             if part.seals {
                 crate::storage_jobs::spawn(&lane, "epoch proof part", move || {
-                    job(part.seals, part.settles)
+                    job(part.seals, part.settles, held)
                 });
             } else {
-                crate::storage_jobs::spawn_settlement(
-                    &settlement_lane,
-                    !part.announced,
-                    move || job(part.seals, part.settles),
-                );
+                crate::storage_jobs::spawn_settlement(&settlement_lane, held, move || {
+                    job(part.seals, part.settles, held)
+                });
             }
         }
     }
@@ -25360,6 +25364,63 @@ mod tests {
         assert!(
             !logged.contains("storage snapshot job failed"),
             "MISSING-JOB-WARNED: {logged}"
+        );
+    }
+
+    /// A settlement announced to its node's collection (its first attempt,
+    /// beside its seal) that fails on replicas its worker's store does not
+    /// hold warns once that its next attempt goes alone and is held, never
+    /// that it was held; and it is: no later attempt prepares it while the
+    /// store is unchanged.
+    #[tokio::test]
+    async fn an_announced_settlement_missing_its_replicas_says_its_next_attempt_is_held() {
+        use crate::storage_epoch_batch::SeatMessage;
+        let warnings = capture_warnings();
+        let epoch = 5;
+        let (engine, published, (from, _)) = engine_owing_a_settlement(epoch, true, true);
+        let replicas = quil_store::replica_store::ReplicaStore::new(engine.kv_db.clone().unwrap());
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        let sent = |announced: bool| {
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|bytes| SeatMessage::from_bytes(bytes).ok())
+                .filter(|message| match message {
+                    SeatMessage::Announce(_, key) => announced && key.settles,
+                    SeatMessage::Withdraw(_, key) => !announced && key.settles,
+                    _ => false,
+                })
+                .count()
+        };
+        settle_at(&engine, &[from + 1]);
+        let (announced, failed) = (sent(true), sent(false));
+        let alone_at = from + 1 + crate::storage_snapshot::seal_retry_frames();
+        settle_at(&engine, &[alone_at, alone_at + 10, alone_at + 20]);
+        let held = sent(false);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(announced, 1, "the first attempt announces the settlement");
+        assert_eq!(failed, 1, "it fails on the evicted replicas");
+        assert_eq!(
+            held, 1,
+            "the next attempts, alone, are held while the store is unchanged"
+        );
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        let warned: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("storage settlement cannot be prepared"))
+            .collect();
+        assert_eq!(warned.len(), 1, "the seat warns once: {logged}");
+        assert!(
+            warned[0].contains(crate::storage_jobs::missing_replica_next(false)),
+            "CALLER-CLAIMS-HOLD: {logged}"
+        );
+        assert!(
+            !warned[0].contains(&format!(
+                "; {}",
+                crate::storage_jobs::missing_replica_next(true)
+            )),
+            "CALLER-CLAIMS-HOLD: an announced part's warning says it was held: {logged}"
         );
     }
 
