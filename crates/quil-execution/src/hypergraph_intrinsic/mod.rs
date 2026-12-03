@@ -21,12 +21,15 @@ pub mod vertex_ops;
 pub const RAW_HYPERGRAPH_PREFIX: &[u8] = b"q_hypergraph";
 
 /// `poseidon("q_hypergraph")` → HYPERGRAPH_BASE_DOMAIN (Go
-/// `hypergraph_intrinsic.go:31-36`). Computed lazily (Poseidon isn't
-/// const-evaluable). Used as the hypergraph intrinsic's type-domain and
-/// for engine routing.
+/// `hypergraph_intrinsic.go:31-36`). Computed once, on first use (Poseidon
+/// isn't const-evaluable). Used as the hypergraph intrinsic's type-domain and
+/// for engine routing, which reads it on every arrival.
 pub fn hypergraph_base_domain() -> [u8; 32] {
-    quil_crypto::poseidon::hash_bytes_to_32(RAW_HYPERGRAPH_PREFIX)
-        .expect("poseidon hash of q_hypergraph")
+    static DOMAIN: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+        quil_crypto::poseidon::hash_bytes_to_32(RAW_HYPERGRAPH_PREFIX)
+            .expect("poseidon hash of q_hypergraph")
+    });
+    *DOMAIN
 }
 
 /// Build the hypergraph configuration metadata tree — Go
