@@ -1085,56 +1085,74 @@ fn composite_page_with_coin_domain<T>(
         let expired = || {
             QuilError::NotFound("coin scan snapshot unavailable or expired; restart scan".into())
         };
-        let mut scans = composite_scans.lock();
-        expire_composite_scans(&mut scans);
-        let id = match snapshot_id {
-            Some(id) => *id,
-            None => {
-                if scans.len() >= MAX_COMPOSITE_SCANS {
-                    return Err(QuilError::ExecutionUnavailable(
-                        "too many coin scans in progress; retry shortly".into(),
-                    ));
+        let too_many = || {
+            QuilError::ExecutionUnavailable("too many coin scans in progress; retry shortly".into())
+        };
+        if snapshot_id.is_none() {
+            let mut scans = composite_scans.lock();
+            expire_composite_scans(&mut scans);
+            if scans.len() >= MAX_COMPOSITE_SCANS {
+                return Err(too_many());
+            }
+        }
+        // Worker captures may wait for forest maintenance. Keep the shared
+        // composite table available to continuations while they do.
+        let fresh = if snapshot_id.is_none() {
+            let now = std::time::Instant::now();
+            let mut stores = Vec::with_capacity(ranged.len());
+            let mut hash = sha2::Sha256::new();
+            hash.update(if coin_domain.is_some() {
+                b"quil/node/composite-coin-scan/v3"
+            } else {
+                b"quil/node/composite-coin-scan/v2"
+            });
+            let mut change_sources = coin_domain.map(|_| Vec::new());
+            for (_, _, filter, crdt) in &ranged {
+                let generation = match coin_domain {
+                    Some(domain) => crdt.acquire_or_capture_coin_scan_snapshot(None, domain)?,
+                    None => crdt.acquire_or_capture_scan_snapshot(None)?,
                 }
-                let now = std::time::Instant::now();
-                let mut stores = Vec::with_capacity(ranged.len());
-                let mut hash = sha2::Sha256::new();
-                hash.update(if coin_domain.is_some() {
-                    b"quil/node/composite-coin-scan/v3"
-                } else {
-                    b"quil/node/composite-coin-scan/v2"
-                });
-                let mut change_sources = coin_domain.map(|_| Vec::new());
-                for (_, _, filter, crdt) in &ranged {
-                    let generation = match coin_domain {
-                        Some(domain) => crdt.acquire_or_capture_coin_scan_snapshot(None, domain)?,
-                        None => crdt.acquire_or_capture_scan_snapshot(None)?,
+                .ok_or_else(expired)?;
+                if let (Some(domain), Some(cursors)) = (coin_domain, change_sources.as_mut()) {
+                    let snapshot = generation.db_snapshot.as_ref().ok_or_else(expired)?;
+                    let cursor =
+                        quil_store::coin_changes::snapshot_cursor(snapshot.as_ref(), domain)?;
+                    if ranged.len() <= quil_types::store::MAX_COIN_CHANGE_SOURCES {
+                        cursors.push((filter.to_vec(), cursor));
                     }
-                    .ok_or_else(expired)?;
-                    if let (Some(domain), Some(cursors)) = (coin_domain, change_sources.as_mut()) {
-                        let snapshot = generation.db_snapshot.as_ref().ok_or_else(expired)?;
-                        let cursor =
-                            quil_store::coin_changes::snapshot_cursor(snapshot.as_ref(), domain)?;
-                        if ranged.len() <= quil_types::store::MAX_COIN_CHANGE_SOURCES {
-                            cursors.push((filter.to_vec(), cursor));
-                        }
-                    }
-                    let scan_id = generation.scan_id.ok_or_else(expired)?;
-                    hash.update((filter.len() as u64).to_be_bytes());
-                    hash.update(filter);
-                    hash.update(scan_id);
-                    stores.push((filter.to_vec(), scan_id));
                 }
-                let id: [u8; 32] = hash.finalize().into();
-                // A scan started over the same store snapshots is the same
-                // scan, and keeps its start time.
-                scans.entry(id).or_insert(CompositeScan {
+                let scan_id = generation.scan_id.ok_or_else(expired)?;
+                hash.update((filter.len() as u64).to_be_bytes());
+                hash.update(filter);
+                hash.update(scan_id);
+                stores.push((filter.to_vec(), scan_id));
+            }
+            let id: [u8; 32] = hash.finalize().into();
+            Some((
+                id,
+                CompositeScan {
                     stores,
                     root_record: None,
                     change_sources,
                     created: now,
                     used: now,
                     pages: 0,
-                });
+                },
+            ))
+        } else {
+            None
+        };
+        let mut scans = composite_scans.lock();
+        expire_composite_scans(&mut scans);
+        let id = match snapshot_id {
+            Some(id) => *id,
+            None => {
+                let (id, scan) = fresh.expect("a new composite scan was captured");
+                if !scans.contains_key(&id) && scans.len() >= MAX_COMPOSITE_SCANS {
+                    return Err(too_many());
+                }
+                // Equal store snapshots share the original scan start time.
+                scans.entry(id).or_insert(scan);
                 id
             }
         };
@@ -6159,6 +6177,111 @@ mod coverage_tests {
 #[cfg(test)]
 mod composite_scan_tests {
     use super::*;
+
+    #[test]
+    fn a_full_composite_scan_table_rejects_before_worker_capture() {
+        use std::time::Duration;
+
+        let domain = [3; 32];
+        let source = store();
+        let sources = vec![(
+            quil_forest::encode_shard_bit_path(&domain, &[]),
+            source.clone(),
+        )];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let now = std::time::Instant::now();
+        {
+            let mut table = scans.lock();
+            for index in 0..MAX_COMPOSITE_SCANS {
+                let mut id = [0; 32];
+                id[0] = index as u8;
+                table.insert(
+                    id,
+                    CompositeScan {
+                        stores: Vec::new(),
+                        root_record: None,
+                        change_sources: None,
+                        created: now,
+                        used: now,
+                        pages: 0,
+                    },
+                );
+            }
+        }
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = source.lock_forest_writes();
+            scope.spawn(|| {
+                result_tx
+                    .send(composite_page_with_coin_domain(
+                        &scans,
+                        &sources,
+                        None,
+                        None,
+                        Some(&domain),
+                        |_, _, _| {
+                            Ok(StorePage::<u8> {
+                                entries: Vec::new(),
+                                cursor: None,
+                                has_more: false,
+                                root_record: None,
+                            })
+                        },
+                    ))
+                    .unwrap();
+            });
+            let early = result_rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            assert!(matches!(
+                early.expect("a full table must reject before worker capture"),
+                Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn a_worker_capture_does_not_hold_the_composite_scan_table() {
+        use std::time::Duration;
+
+        let domain = [3; 32];
+        let source = store();
+        let sources = vec![(
+            quil_forest::encode_shard_bit_path(&domain, &[]),
+            source.clone(),
+        )];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = source.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                composite_page_with_coin_domain(
+                    &scans,
+                    &sources,
+                    None,
+                    None,
+                    Some(&domain),
+                    |_, _, _| {
+                        Ok(StorePage::<u8> {
+                            entries: Vec::new(),
+                            cursor: None,
+                            has_more: false,
+                            root_record: None,
+                        })
+                    },
+                )
+                .unwrap();
+            });
+            asked_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let table_available = scans.try_lock().is_some();
+            drop(guard);
+            assert!(
+                table_available,
+                "worker capture must not hold the composite scan table"
+            );
+        });
+    }
 
     #[cfg(feature = "confidential-tokens")]
     fn wallet_worker() -> super::super::worker_manager::WorkerAppState {

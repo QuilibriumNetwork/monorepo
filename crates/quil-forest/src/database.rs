@@ -10,7 +10,7 @@ use std::mem::ManuallyDrop;
 use std::panic::Location;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::storage_health::{StoreRole, StoreState};
@@ -79,6 +79,8 @@ pub(crate) struct DatabaseInner {
     /// Closed when dropped, unless the process is exiting ([`ExitHold`]).
     db: ManuallyDrop<DB>,
     writes: Mutex<WriteLedger>,
+    /// Set once during projection registration; capability reads need no write barrier.
+    projection_namespace: OnceLock<&'static [u8]>,
     /// The failed-write latch and the store's role in the operator log.
     state: Arc<StoreState>,
     /// Process-unique, never reused: a scan of one instance never matches a
@@ -785,20 +787,28 @@ impl CoordinatedDb {
         projection: Arc<dyn crate::LocalBatchProjection>,
     ) -> Result<(), DatabaseCommitError> {
         let mut guard = self.lock_writes()?;
-        if projection.namespace().is_empty() || guard.ledger.projection.is_some() {
+        let namespace = projection.namespace();
+        if namespace.is_empty()
+            || guard.ledger.projection.is_some()
+            || self.0.projection_namespace.get().is_some()
+        {
             return Err(DatabaseCommitError::InvalidProjection);
         }
         guard.ledger.projection = Some(projection);
+        // Only registration sets this, and registrations hold the same barrier.
+        self.0
+            .projection_namespace
+            .set(namespace)
+            .expect("projection namespace is set once under the write barrier");
         Ok(())
     }
 
     pub fn has_local_projection(&self, namespace: &[u8]) -> Result<bool, DatabaseCommitError> {
         Ok(self
-            .lock_writes()?
-            .ledger
-            .projection
-            .as_ref()
-            .is_some_and(|projection| projection.namespace() == namespace))
+            .0
+            .projection_namespace
+            .get()
+            .is_some_and(|registered| *registered == namespace))
     }
 
     pub fn new(db: DB) -> Self {
@@ -827,6 +837,7 @@ impl CoordinatedDb {
                 watched: general,
                 journal: None,
             }),
+            projection_namespace: OnceLock::new(),
             state,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             watched,

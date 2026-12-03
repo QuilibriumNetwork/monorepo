@@ -46,6 +46,37 @@ impl LocalBatchProjection for Projector {
 }
 
 #[test]
+fn projection_registration_is_readable_while_a_writer_holds_the_barrier() {
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = CoordinatedDb::new(rocksdb::DB::open_default(directory.path()).unwrap());
+    db.register_local_projection(Arc::new(Projector::Commit))
+        .unwrap();
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let guard = db.lock_writes().unwrap();
+        scope.spawn(|| {
+            asked_tx.send(()).unwrap();
+            result_tx
+                .send((
+                    db.has_local_projection(b"local-test/"),
+                    db.has_local_projection(b"other/"),
+                ))
+                .unwrap();
+        });
+        asked_rx.recv().unwrap();
+        let early = result_rx.recv_timeout(Duration::from_secs(2));
+        drop(guard);
+        let (registered, other) =
+            early.expect("projection lookup must not wait for the write barrier");
+        assert!(registered.unwrap());
+        assert!(!other.unwrap());
+    });
+}
+
+#[test]
 fn projection_error_keeps_the_canonical_write_and_the_write_barrier_usable() {
     let directory = tempfile::tempdir().unwrap();
     let db = CoordinatedDb::new(rocksdb::DB::open_default(directory.path()).unwrap());

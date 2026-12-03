@@ -5474,8 +5474,6 @@ impl HypergraphCrdt {
             l1: crate::addressing::get_bloom_filter_indices(&app, 256, 3),
             l2: app,
         };
-        let _forest_guard = self.forest_write_lock.lock().unwrap();
-        let _guard = self.commit_lock.lock().unwrap();
         let coin_scope = [b"wipe/".as_slice(), shard_id, &[phase_idx as u8]].concat();
         let installing = || match self.store.is_coin_changes_installing(&coin_scope) {
             Ok(active) => active,
@@ -5489,6 +5487,12 @@ impl HypergraphCrdt {
                 false
             }
         };
+        if only_if_installing && !installing() {
+            return Ok(0);
+        }
+        let _forest_guard = self.forest_write_lock.lock().unwrap();
+        let _guard = self.commit_lock.lock().unwrap();
+        // A concurrent wipe can finish while we wait for the locks.
         let resuming = only_if_installing && installing();
         if only_if_installing && !resuming {
             return Ok(0);
@@ -8120,21 +8124,34 @@ impl HypergraphCrdt {
         })
     }
 
-    /// Capture a Coin scan snapshot under the forest maintenance lock.
+    /// Capture a new Coin scan snapshot under the forest maintenance lock.
+    /// A current shared scan is immutable and needs no maintenance lock.
     /// Reject snapshots with an incomplete sync for this domain.
     pub fn acquire_or_capture_coin_scan_snapshot(
         &self,
         id: Option<&[u8; 32]>,
         domain: &[u8; 32],
     ) -> Result<Option<GenerationHandle>> {
+        let check_sync = |view: &GenerationHandle| -> Result<()> {
+            if let Some(records) = view.db_snapshot.as_ref() {
+                if snapshot_sync_incomplete(records.as_ref(), domain)? {
+                    return Err(QuilError::ExecutionUnavailable(
+                        "Coin scan snapshot contains an incomplete sync".into(),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if id.is_none() {
+            if let Some(shared) = self.snapshot_mgr.current_scan(self.commit_lock.releases()) {
+                check_sync(&shared)?;
+                return Ok(Some(shared));
+            }
+        }
         let _forest_guard = self.lock_forest_writes();
         let snapshot = self.acquire_or_capture_scan_snapshot(id)?;
-        if let Some(records) = snapshot.as_ref().and_then(|view| view.db_snapshot.as_ref()) {
-            if snapshot_sync_incomplete(records.as_ref(), domain)? {
-                return Err(QuilError::ExecutionUnavailable(
-                    "Coin scan snapshot contains an incomplete sync".into(),
-                ));
-            }
+        if let Some(view) = snapshot.as_ref() {
+            check_sync(view)?;
         }
         Ok(snapshot)
     }
@@ -9362,6 +9379,52 @@ mod committed_view_tests {
     }
 
     #[test]
+    fn a_shared_coin_scan_does_not_wait_for_forest_maintenance() {
+        let (_store, hg) = crdt();
+        let domain = [5; 32];
+        let shared = hg
+            .acquire_or_capture_coin_scan_snapshot(None, &domain)
+            .unwrap()
+            .unwrap();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = hg.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                let snapshot = hg.acquire_or_capture_coin_scan_snapshot(None, &domain);
+                snapshot_tx.send(snapshot).unwrap();
+            });
+            asked_rx.recv().unwrap();
+            let early = snapshot_rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            let snapshot = early.expect("a shared scan must not wait for forest maintenance");
+            assert_eq!(snapshot.unwrap().unwrap().scan_id, shared.scan_id);
+        });
+    }
+
+    #[test]
+    fn an_unmarked_empty_phase_wipe_does_not_wait_for_forest_maintenance() {
+        let (_store, hg) = crdt();
+        let shard = [5; 32];
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = hg.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                result_tx
+                    .send(hg.resume_empty_shard_phase_wipe(&shard, 0, [0; 32]))
+                    .unwrap();
+            });
+            asked_rx.recv().unwrap();
+            let early = result_rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            assert_eq!(early.expect("an unmarked wipe must not wait").unwrap(), 0);
+        });
+    }
+
+    #[test]
     fn a_coin_scan_refuses_an_incomplete_sync_but_keeps_an_older_retained_view() {
         let (store, hg) = crdt();
         let app = [5; 32];
@@ -9378,6 +9441,11 @@ mod committed_view_tests {
         assert!(hg
             .acquire_or_capture_coin_scan_snapshot(None, &app)
             .is_err());
+        assert!(
+            hg.acquire_or_capture_coin_scan_snapshot(None, &app)
+                .is_err(),
+            "a shared current scan must still reject an incomplete sync"
+        );
         assert!(hg
             .acquire_or_capture_coin_scan_snapshot(before.scan_id.as_ref(), &app)
             .unwrap()
