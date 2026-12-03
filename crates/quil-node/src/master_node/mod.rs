@@ -831,8 +831,9 @@ pub(crate) async fn start(
             proof_worker: proof_worker.clone(),
         },
     );
-    // Only a regular master's copy of shard frames may go: an archive serves
-    // their history, and engines read their own worker's store.
+    // Only a regular master's copy of shard frames may go (an archive serves
+    // their history), never one an engine still holds: an engine whose
+    // worker store could not be built reads the master's.
     if !archive_mode {
         crate::clock_retention::spawn_unserved_frame_pruner(
             &storage.clock_store,
@@ -841,6 +842,7 @@ pub(crate) async fn start(
                 Arc::downgrade(&shard_engines),
             ),
             crate::clock_retention::committed_tips(Arc::downgrade(&crdt)),
+            network,
             "master".into(),
         );
     }
@@ -1788,23 +1790,17 @@ pub(crate) async fn start(
                     const LOCAL: &str = "this archive's store";
                     let local = |number: u64| ingest.as_ref()
                         .and_then(|(_, verifier)| verifier.stored_above_cursor(&filter, number));
-                    type Attempt = Result<Result<Option<quil_types::proto::global::AppShardFrame>, String>,
-                        tokio::time::error::Elapsed>;
-                    let stored = local(frame_number)
-                        .map(|frame| (LOCAL.to_string(), None::<quil_p2p::PeerId>, Attempt::Ok(Ok(Some(frame)))));
+                    let stored = local(frame_number).map(|frame| {
+                        let attempt: peer_info_file::GapAttempt = Ok(Ok(Some(frame)));
+                        (LOCAL.to_string(), None::<quil_p2p::PeerId>, attempt)
+                    });
                     let mut attempts = futures::stream::iter(stored).chain(futures::stream::iter(endpoints.iter().cloned().map(|(addr, peer)| {
                         let attempt = fetch_from(addr.clone(), peer, frame_number);
                         async move { (addr, peer, attempt.await) }
                     })).buffer_unordered(CONCURRENT));
-                    while let Some((source, source_peer, attempt)) = attempts.next().await {
-                        let frame = match attempt {
-                            Ok(Ok(Some(frame))) if frame.header.as_ref().is_some_and(|h|
-                                h.address == filter && h.frame_number == frame_number) => frame,
-                            Ok(Ok(Some(_))) => { failures.push(format!("{source}: served another frame")); continue; }
-                            Ok(Ok(None)) => { failures.push(format!("{source}: does not have the frame")); continue; }
-                            Ok(Err(error)) => { failures.push(format!("{source}: {error}")); continue; }
-                            Err(_) => { failures.push(format!("{source}: timed out")); continue; }
-                        };
+                    while let Some((source, source_peer, frame)) =
+                        peer_info_file::next_gap_frame(&mut attempts, &filter, frame_number, &mut failures).await
+                    {
                         // A frame anchored to a GLOBAL frame this archive has
                         // not stored cannot validate: it is parked below,
                         // unprepared, until that GLOBAL frame is stored.
