@@ -4805,7 +4805,9 @@ impl StorageEpochCheck {
             match (seals_here, settles_here) {
                 (false, true) => {
                     // A failure on a replica the store does not hold warns
-                    // once and is held until the store changes.
+                    // once; a part sent alone is then held until the store
+                    // changes or its window closes, an announced one is
+                    // asked again at the next check.
                     let generation = replicas.generation();
                     let result = prove(false, true);
                     crate::storage_snapshot::note_settlement_outcome(
@@ -4832,12 +4834,17 @@ impl StorageEpochCheck {
                 continue;
             }
             let job = job.clone();
-            let (lane, label) = if part.seals {
-                (&lane, "epoch proof part")
+            if part.seals {
+                crate::storage_jobs::spawn(&lane, "epoch proof part", move || {
+                    job(part.seals, part.settles)
+                });
             } else {
-                (&settlement_lane, crate::storage_jobs::SETTLEMENT_PART)
-            };
-            crate::storage_jobs::spawn(lane, label, move || job(part.seals, part.settles));
+                crate::storage_jobs::spawn_settlement(
+                    &settlement_lane,
+                    !part.announced,
+                    move || job(part.seals, part.settles),
+                );
+            }
         }
     }
 }

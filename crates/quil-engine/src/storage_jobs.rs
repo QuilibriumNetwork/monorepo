@@ -417,7 +417,19 @@ fn jobs() -> &'static Jobs {
 /// its caller asks again when it next needs it. Once the node is stopping
 /// ([`shut_down`]) the job is dropped.
 pub fn spawn(lane: &[u8], label: &'static str, job: impl FnOnce() -> Result<()> + Send + 'static) {
-    jobs().spawn(lane, label, None, job)
+    jobs().spawn(lane, label, None, true, job)
+}
+
+/// [`spawn`] a settlement part ([`SETTLEMENT_PART`]); `held` is whether its
+/// caller holds the part back after a failure on a replica the store does
+/// not hold (sent alone), else it asks again at its next check
+/// (announced); the failure's line says which.
+pub fn spawn_settlement(
+    lane: &[u8],
+    held: bool,
+    job: impl FnOnce() -> Result<()> + Send + 'static,
+) {
+    jobs().spawn(lane, SETTLEMENT_PART, None, held, job)
 }
 
 /// [`spawn`], for `epoch`: the job's waits end with it ([`take_wait`]).
@@ -427,7 +439,7 @@ pub fn spawn_in_epoch(
     epoch: Option<u64>,
     job: impl FnOnce() -> Result<()> + Send + 'static,
 ) {
-    jobs().spawn(lane, label, epoch, job)
+    jobs().spawn(lane, label, epoch, true, job)
 }
 
 /// Stop the jobs before the process exits: drop the queued ones and any
@@ -487,6 +499,7 @@ impl Jobs {
         key: WaitKey,
         epoch: Option<u64>,
         label: &'static str,
+        held: bool,
         shown: &str,
         started: Instant,
         result: Result<()>,
@@ -546,14 +559,20 @@ impl Jobs {
                 _ => {}
             },
             // Warned once by its seat's line
-            // (`storage_snapshot::note_settlement_outcome`), and not tried
-            // again until the store changes.
+            // (`storage_snapshot::note_settlement_outcome`). A part sent
+            // alone is not tried again until the store changes or its
+            // window closes (`held`); an announced one at its next check.
             Err(error)
                 if label == SETTLEMENT_PART
                     && crate::storage_snapshot::is_missing_replica(&error) =>
             {
-                info!(label, lane = %shown, %error,
-                    "storage settlement part failed on a replica this worker's store does not hold; held until the store changes")
+                let next = if held {
+                    "held until the store changes or its window closes"
+                } else {
+                    "tried again at the next check"
+                };
+                info!(label, lane = %shown, %error, held,
+                    "storage settlement part failed on a replica this worker's store does not hold; {next}")
             }
             Err(error) => {
                 warn!(label, lane = %shown, %error, "storage snapshot job failed; it is tried again when next needed")
@@ -566,6 +585,7 @@ impl Jobs {
         lane: &[u8],
         label: &'static str,
         epoch: Option<u64>,
+        held: bool,
         job: impl FnOnce() -> Result<()> + Send + 'static,
     ) {
         let shown = hex::encode(lane);
@@ -602,7 +622,7 @@ impl Jobs {
             let started = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
                 .unwrap_or_else(|_| Err(QuilError::Internal("the job panicked".into())));
-            self.job_ended(key, epoch, label, &shown, started, result);
+            self.job_ended(key, epoch, label, held, &shown, started, result);
         });
         {
             let mut lanes = self.lanes();
@@ -3341,6 +3361,7 @@ mod tests {
                     key,
                     Some(7),
                     SETTLEMENT_PART,
+                    true,
                     shown,
                     Instant::now(),
                     missing(),
@@ -3352,16 +3373,52 @@ mod tests {
             "MISSING-JOB-WARNED: a settlement part's missing replica warned as a failed job:\n{settled}"
         );
         assert_eq!(
-            settled.matches("held until the store changes").count(),
+            settled
+                .matches("held until the store changes or its window closes")
+                .count(),
             3,
             "{settled}"
         );
+        assert!(!settled.contains("next check"), "{settled}");
         let sealed = super::frame_verifier_tests::logged(|| {
             let label = "epoch proof part";
             let key = (b"seal".to_vec(), label);
-            jobs.job_ended(key, Some(7), label, shown, Instant::now(), missing());
+            jobs.job_ended(key, Some(7), label, true, shown, Instant::now(), missing());
         });
         assert!(sealed.contains("WARN"), "{sealed}");
+    }
+
+    /// An announced settlement part is not held (its caller asks again at
+    /// its next check): its line says so, never that it is held.
+    #[test]
+    fn an_announced_settlement_part_missing_a_replica_says_it_is_retried() {
+        let jobs = Jobs::default();
+        let key = (b"announced".to_vec(), SETTLEMENT_PART);
+        let missing = Err(QuilError::ExecutionUnavailable(format!(
+            "{} 00 for epoch 7 (never encoded)",
+            crate::storage_snapshot::MISSING_REPLICA
+        )));
+        let text = super::frame_verifier_tests::logged(|| {
+            jobs.job_ended(
+                key,
+                Some(7),
+                SETTLEMENT_PART,
+                false,
+                "616e6e6f756e636564",
+                Instant::now(),
+                missing,
+            );
+        });
+        assert!(!text.contains("WARN"), "{text}");
+        assert_eq!(
+            text.matches("tried again at the next check").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            !text.contains("held until"),
+            "ANNOUNCED-CLAIMS-HOLD: an announced part's line claims a hold:\n{text}"
+        );
     }
 
     /// A job that waits three times, then is done, logs at info its wait's
@@ -3375,9 +3432,9 @@ mod tests {
         let text = super::frame_verifier_tests::logged(|| {
             for _ in 0..3 {
                 let wait = QuilError::StorageWaiting("sector certification".into());
-                jobs.job_ended(key(), None, label, shown, Instant::now(), Err(wait));
+                jobs.job_ended(key(), None, label, true, shown, Instant::now(), Err(wait));
             }
-            jobs.job_ended(key(), None, label, shown, Instant::now(), Ok(()));
+            jobs.job_ended(key(), None, label, true, shown, Instant::now(), Ok(()));
         });
         assert!(
             !text.contains("WARN"),
@@ -3536,7 +3593,15 @@ mod tests {
         let end = |lane: &[u8], label: &'static str, epoch: u64, result: Result<()>| {
             let shown = hex::encode(lane);
             let key = (lane.to_vec(), label);
-            jobs.job_ended(key, Some(epoch), label, &shown, Instant::now(), result);
+            jobs.job_ended(
+                key,
+                Some(epoch),
+                label,
+                true,
+                &shown,
+                Instant::now(),
+                result,
+            );
         };
         let text = super::frame_verifier_tests::logged(|| {
             end(b"seat", "member", epoch, wait());
@@ -5736,13 +5801,13 @@ mod tests {
         let jobs = own_jobs();
         let (started_tx, started) = mpsc::channel();
         let (open, gate) = mpsc::channel::<()>();
-        jobs.spawn(b"test lane", "test", None, move || {
+        jobs.spawn(b"test lane", "test", None, true, move || {
             started_tx.send(()).unwrap();
             gate.recv().unwrap();
             Ok(())
         });
         let (ran_tx, ran) = mpsc::channel::<()>();
-        jobs.spawn(b"test lane", "test", None, move || {
+        jobs.spawn(b"test lane", "test", None, true, move || {
             ran_tx.send(()).unwrap();
             Ok(())
         });
@@ -5767,7 +5832,7 @@ mod tests {
         let jobs = own_jobs();
         assert!(jobs.shut_down(SOON).is_empty());
         let (ran_tx, ran) = mpsc::channel::<()>();
-        jobs.spawn(b"test lane", "test", None, move || {
+        jobs.spawn(b"test lane", "test", None, true, move || {
             ran_tx.send(()).unwrap();
             Ok(())
         });
@@ -5783,7 +5848,7 @@ mod tests {
     fn a_job_longer_than_the_grace_is_left_running() {
         let jobs = own_jobs();
         let (open, gate) = mpsc::channel::<()>();
-        jobs.spawn(b"test lane", "long", None, move || {
+        jobs.spawn(b"test lane", "long", None, true, move || {
             let _ = gate.recv();
             Ok(())
         });
@@ -5853,7 +5918,7 @@ mod tests {
         }
         let (lane, leaves) = on_a_pinned_thread(|| {
             let (tx, rx) = mpsc::channel();
-            own_jobs().spawn(b"test lane", "cpus", None, move || {
+            own_jobs().spawn(b"test lane", "cpus", None, true, move || {
                 tx.send(cpus()).unwrap();
                 Ok(())
             });
