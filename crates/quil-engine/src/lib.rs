@@ -1,4 +1,5 @@
 pub mod admission_verify;
+mod anchor_waits;
 pub mod app_body_delivery;
 pub mod app_engine;
 pub mod app_glue;
@@ -37,6 +38,7 @@ pub mod frame_maintenance;
 pub mod frame_materializer;
 pub mod frame_processor;
 pub mod frame_replay;
+pub mod frame_retention;
 pub mod frame_validator;
 pub mod genesis;
 pub mod global_anchor;

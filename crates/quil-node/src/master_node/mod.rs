@@ -833,8 +833,9 @@ pub(crate) async fn start(
             proof_worker: proof_worker.clone(),
         },
     );
-    // Only a regular master's copy of shard frames may go: an archive serves
-    // their history, and engines read their own worker's store.
+    // Only a regular master's copy of shard frames may go (an archive serves
+    // their history), never one an engine still holds: an engine whose
+    // worker store could not be built reads the master's.
     if !archive_mode {
         crate::clock_retention::spawn_unserved_frame_pruner(
             &storage.clock_store,
@@ -843,6 +844,7 @@ pub(crate) async fn start(
                 Arc::downgrade(&shard_engines),
             ),
             crate::clock_retention::committed_tips(Arc::downgrade(&crdt)),
+            network,
             "master".into(),
         );
     }
@@ -1179,6 +1181,13 @@ pub(crate) async fn start(
     // also publish on BlossomSub for maximum dissemination; non-archive
     // nodes skip the gossip publish (they don't subscribe to
     // GLOBAL_PROVER so publishing into it is wasteful and unreliable).
+    // GLOBAL refuses a proof whole once one of its seats' slots closed
+    // (settled, or its window ended) or its registration was sealed.
+    let retry_queue = Arc::new(
+        crate::prover_message_transport_prod::SubmitRetryQueue::reading_slots(
+            crate::prover_message_transport_prod::registry_slots(prover_registry.clone()),
+        ),
+    );
     let prover_message_transport: Arc<
         dyn quil_engine::prover_message_transport::ProverMessageTransport,
     > = Arc::new(
@@ -1190,14 +1199,7 @@ pub(crate) async fn start(
             // transport identity, gated by mtls_seed as before).
             falcon_signing_key: mtls_seed.map(|_| falcon_signing_key.clone()),
             publish_to_blossomsub: archive_mode,
-            // GLOBAL refuses a proof whole once one of its seats' slots
-            // closed (settled, or its window ended) or its registration
-            // was sealed.
-            retry_queue: Arc::new(
-                crate::prover_message_transport_prod::SubmitRetryQueue::reading_slots(
-                    crate::prover_message_transport_prod::registry_slots(prover_registry.clone()),
-                ),
-            ),
+            retry_queue: retry_queue.clone(),
             join_header_check,
         },
     );
@@ -1790,23 +1792,17 @@ pub(crate) async fn start(
                     const LOCAL: &str = "this archive's store";
                     let local = |number: u64| ingest.as_ref()
                         .and_then(|(_, verifier)| verifier.stored_above_cursor(&filter, number));
-                    type Attempt = Result<Result<Option<quil_types::proto::global::AppShardFrame>, String>,
-                        tokio::time::error::Elapsed>;
-                    let stored = local(frame_number)
-                        .map(|frame| (LOCAL.to_string(), None::<quil_p2p::PeerId>, Attempt::Ok(Ok(Some(frame)))));
+                    let stored = local(frame_number).map(|frame| {
+                        let attempt: peer_info_file::GapAttempt = Ok(Ok(Some(frame)));
+                        (LOCAL.to_string(), None::<quil_p2p::PeerId>, attempt)
+                    });
                     let mut attempts = futures::stream::iter(stored).chain(futures::stream::iter(endpoints.iter().cloned().map(|(addr, peer)| {
                         let attempt = fetch_from(addr.clone(), peer, frame_number);
                         async move { (addr, peer, attempt.await) }
                     })).buffer_unordered(CONCURRENT));
-                    while let Some((source, source_peer, attempt)) = attempts.next().await {
-                        let frame = match attempt {
-                            Ok(Ok(Some(frame))) if frame.header.as_ref().is_some_and(|h|
-                                h.address == filter && h.frame_number == frame_number) => frame,
-                            Ok(Ok(Some(_))) => { failures.push(format!("{source}: served another frame")); continue; }
-                            Ok(Ok(None)) => { failures.push(format!("{source}: does not have the frame")); continue; }
-                            Ok(Err(error)) => { failures.push(format!("{source}: {error}")); continue; }
-                            Err(_) => { failures.push(format!("{source}: timed out")); continue; }
-                        };
+                    while let Some((source, source_peer, frame)) =
+                        peer_info_file::next_gap_frame(&mut attempts, &filter, frame_number, &mut failures).await
+                    {
                         // A frame anchored to a GLOBAL frame this archive has
                         // not stored cannot validate: it is parked below,
                         // unprepared, until that GLOBAL frame is stored.
@@ -2168,6 +2164,8 @@ pub(crate) async fn start(
         // Final production-history rows survive a restart: it then
         // backfills only the rows after the last saved one.
         let state = state.with_history_file(config_dir.join("explorer-history.json"), network);
+        // Token operations since 2.1 outlive the pruned request bodies.
+        let state = state.with_token_ops_file(config_dir.join("explorer-token-ops.json"), network);
         match tokio::net::TcpListener::bind(&listen_addr).await {
             Ok(listener) => {
                 let (supply_index, supply_runner) = quil_explorer::supply_index::SupplyIndex::start(
@@ -2206,6 +2204,13 @@ pub(crate) async fn start(
                     }
                     Ok(())
                 });
+                // Token-ops ledger for `/token/supply`; it saves on cancellation.
+                let ledger_state = state.clone();
+                sup.spawn("explorer-token-ops", move |token| {
+                    quil_explorer::token_ops::run(ledger_state, async move {
+                        token.cancelled().await;
+                    })
+                });
                 // App-shard production index for `/shards/production`; it
                 // saves the history rows on cancellation.
                 sup.spawn("explorer-production", move |token| {
@@ -2240,6 +2245,9 @@ pub(crate) async fn start(
         ),
         Err(error) => warn!(%error, "worker shutdown task failed"),
     }
+    // What the archives were never handed is lost with the process: count
+    // it, and the open interval's reward proof summary.
+    retry_queue.at_shutdown();
 
     // Release retained RocksDB snapshots before teardown so they don't
     // pin superseded versions past the DB's life. Drop would eventually

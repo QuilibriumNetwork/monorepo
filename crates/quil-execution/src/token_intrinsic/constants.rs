@@ -212,9 +212,14 @@ mod uncovered_shard_tx_tests {
 pub const TOKEN_PREFIX: &[u8] = b"q_token";
 
 /// `poseidon("q_token")` → TOKEN_BASE_DOMAIN. Computed at init time
-/// in Go; we compute lazily and cache.
+/// in Go; we compute it once, on first use. Engine routing reads it on
+/// every arrival, and a Poseidon hash costs about half a millisecond in a
+/// debug build.
 pub fn token_base_domain() -> [u8; 32] {
-    hash_bytes_to_32(TOKEN_PREFIX).expect("poseidon hash of q_token")
+    static DOMAIN: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+        hash_bytes_to_32(TOKEN_PREFIX).expect("poseidon hash of q_token")
+    });
+    *DOMAIN
 }
 
 /// `poseidon("q_token_current_supply")` with byte 0 set to 0xFF

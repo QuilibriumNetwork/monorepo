@@ -1078,22 +1078,41 @@ async fn arrivals_no_turn_routes_leave_no_routing_stamp() {
 /// stamps, and only those an hour old. A peer refilling the rank's count cap
 /// with tiny junk shields of this shard leaves a stamp per shield, past
 /// anything the mempool holds, for as long as it keeps sending.
+///
+/// The clock starts full with earlier refills' stamps, written by the arrival
+/// path's own stamping: sent through the arrival path, each shield costs
+/// about 2 ms in a debug build (its commit outlook and arrival checks), and
+/// two refills of the count cap took 20 to 24 minutes in CI. Two refills
+/// through the arrival path follow.
 #[tokio::test]
 async fn reproduces_routing_stamps_outliving_the_mempool() {
     const COUNT_CAP: usize = 65_536;
+    const REFILL: usize = 1_024;
     let mut rig = rig(half(true), Proofs::Unconfigured);
+    let stamped = |rig: &Rig| rig.engine.routing_seen.lock().unwrap().len();
+    // Earlier refills' stamps, of bundles the mempool let go, under an hour
+    // old.
+    let now = std::time::Instant::now();
+    for n in 0..COUNT_CAP as u64 {
+        stamp_arrival(&rig.engine.routing_seen, &n.to_be_bytes(), now);
+    }
+    assert_eq!(
+        stamped(&rig),
+        COUNT_CAP,
+        "rig check: the earlier refills' stamps"
+    );
     let mine = [0xbf; 32];
     let mut n = 0u64;
     for fill in 1..=2u64 {
-        for _ in 0..COUNT_CAP {
+        for _ in 0..REFILL {
             n += 1;
             rig.engine
                 .handle_prover_message(&bundle(vec![junk_shield(n, mine, 0)]));
         }
         assert_eq!(
             rig.collector.total_pending(),
-            COUNT_CAP,
-            "rig check: fill {fill} did not reach the rank's count cap"
+            REFILL,
+            "rig check: fill {fill} was not collected"
         );
         // The mempool lets them go once their rank leaves the retention
         // window, as a later collection or a finalized frame's prune does.
@@ -1104,12 +1123,12 @@ async fn reproduces_routing_stamps_outliving_the_mempool() {
             "rig check: fill {fill} did not age out"
         );
     }
-    let stamps = rig.engine.routing_seen.lock().unwrap().len();
+    let stamps = stamped(&rig);
     assert!(
         stamps <= COUNT_CAP,
         "{stamps} arrival stamps kept while the mempool holds nothing, \
-         {} past the rank's count cap: each refill by a peer adds {COUNT_CAP} more, \
-         and no turn prunes a stamp under an hour old",
+         {} past the rank's count cap: each shield a peer refills it with adds \
+         one more, and no turn prunes a stamp under an hour old",
         stamps - COUNT_CAP
     );
 }

@@ -10,7 +10,10 @@ quil-types = { path = "../quil-types" }
 quil-forest = { path = "../quil-forest" }
 quil-hypergraph = { path = "../quil-hypergraph" }
 quil-store = { path = "../quil-store" }
-quil-execution = { path = "../quil-execution" }
+# The token-ops ledger reads relayed spends and decision records.
+quil-execution = { path = "../quil-execution", features = ["confidential-tokens"] }
+# It decodes QUIL reward mints.
+quil-lattice-ct = { path = "../quil-lattice-ct", features = ["confidential-tokens"] }
 # Reads the signer bitmap of an applied app frame's CW certificate.
 quil-cw-consensus = { path = "../quil-cw-consensus" }
 quil-tries = { path = "../quil-tries" }

@@ -2963,6 +2963,158 @@ pub(crate) fn cw_app_storage_base(
     }
 }
 
+/// The lowest own frame a consensus host started from journal genesis
+/// `genesis` may still read, which every store it reads keeps
+/// ([`crate::frame_retention`]): the lower of genesis and the running
+/// session's floor ([`crate::app_handoff::session_floor`]); genesis without
+/// a session (or GLOBAL state); 0, keeping every frame, when the session's
+/// floor cannot be read.
+pub(crate) fn host_frame_floor(session_floor: Option<Result<u64>>, genesis: u64) -> u64 {
+    match session_floor {
+        Some(Ok(floor)) => floor.min(genesis),
+        Some(Err(_)) => 0,
+        None => genesis,
+    }
+}
+
+/// `QUIL_PRUNE_ENDED_JOURNALS`, trimmed and in any case: unset, empty, `1`,
+/// `on` or `true` bounds ended journals, `0`, `off` or `false` keeps them.
+/// Any other value is refused (`Err` with it): every journal stays.
+fn ended_journal_switch(setting: Option<&str>) -> std::result::Result<bool, String> {
+    let Some(value) = setting.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(true);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Ok(true),
+        "0" | "off" | "false" => Ok(false),
+        _ => Err(value.to_string()),
+    }
+}
+
+/// Bound the ended consensus journals of shard journal dir `base`/
+/// `cw-app-consensus`/`partition`, where the starting host journals in
+/// `current` (a `session-<id>` dir under it, or on the legacy path the dir
+/// itself): see [`bound_ended_cw_journals`]. No storage base (tests,
+/// cluster workers): nothing on disk to bound.
+pub fn bound_shard_cw_journals(
+    base: Option<&std::path::Path>,
+    partition: &str,
+    current: Option<&std::path::Path>,
+    may_go: &dyn Fn(&[u8; 32]) -> bool,
+) {
+    if let (Some(base), Some(current)) = (base, current) {
+        let shard_dir = base.join("cw-app-consensus").join(partition);
+        bound_ended_cw_journals(&shard_dir, current, may_go);
+    }
+}
+
+/// Bound the ended consensus journals of one shard's journal dir
+/// `shard_dir` (`cw-app-consensus/app-<address>`), unless
+/// `QUIL_PRUNE_ENDED_JOURNALS` turns it off ([`ended_journal_switch`]).
+///
+/// Of the incompatible journals [`reset_stale_cw_journal`] preserved under
+/// `<shard_dir>.retired`, only the newest (the highest number: each is
+/// numbered past the highest kept) stays, for diagnosis. No code
+/// reads a preserved journal back: a host whose descriptor recurs starts a
+/// fresh one ([`reset_stale_cw_journal`] retires the current journal and
+/// never restores one), so removing older ones drops no vote any host
+/// replays.
+///
+/// Of the session journals under `shard_dir` (`session-<id>`), the running
+/// one (`current`) stays, and every other whose session `may_go` does not
+/// let go, judged by its id ([`crate::app_handoff::EndedJournals`]: the
+/// generation below the running one, the origins its handoff reads, and
+/// any GLOBAL's view does not show as an older one of this shard stay). A
+/// dir not named for a session id stays. Failures warn and remove nothing
+/// more; they never stop a start.
+pub fn bound_ended_cw_journals(
+    shard_dir: &std::path::Path,
+    current: &std::path::Path,
+    may_go: &dyn Fn(&[u8; 32]) -> bool,
+) {
+    match ended_journal_switch(std::env::var("QUIL_PRUNE_ENDED_JOURNALS").ok().as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(value) => {
+            warn!(dir = %shard_dir.display(), value = %value,
+                "QUIL_PRUNE_ENDED_JOURNALS refused: not one of 1, on, true, 0, off, false; \
+                 every ended consensus journal stays; set a listed value or unset it");
+            return;
+        }
+    }
+    let listed = |dir: &std::path::Path| -> Vec<(std::path::PathBuf, String)> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter_map(|entry| Some((entry.path(), entry.file_name().into_string().ok()?)))
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                warn!(dir = %dir.display(), error = %e,
+                    "ended consensus journals kept: their dir cannot be listed");
+                Vec::new()
+            }
+        }
+    };
+    let mut retired: Vec<(u64, std::path::PathBuf)> = listed(&shard_dir.with_extension("retired"))
+        .into_iter()
+        .filter_map(|(path, name)| Some((name.parse().ok()?, path)))
+        .collect();
+    retired.sort_unstable();
+    retired.pop();
+    let session_id = |name: &str| -> Option<[u8; 32]> {
+        hex::decode(name.strip_prefix("session-")?)
+            .ok()?
+            .try_into()
+            .ok()
+    };
+    let ended = listed(shard_dir)
+        .into_iter()
+        .filter(|(path, name)| path != current && session_id(name).is_some_and(|id| may_go(&id)))
+        .map(|(path, _)| path);
+    let gone = retired.into_iter().map(|(_, path)| path).chain(ended);
+    let (mut removed, mut bytes) = (0u64, 0u64);
+    for path in gone {
+        let size = dir_bytes(&path);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {
+                removed += 1;
+                bytes += size;
+            }
+            Err(e) => {
+                warn!(dir = %path.display(), error = %e,
+                    "an ended consensus journal could not be removed; the next start tries again");
+                break;
+            }
+        }
+    }
+    if removed > 0 {
+        info!(dir = %shard_dir.display(), removed, bytes,
+            "removed ended consensus journals; the running session's, its \
+             predecessor's and its origins' stay");
+    }
+}
+
+/// The bytes of the files under `dir`, as far as they can be read.
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                Ok(_) => total += entry.metadata().map_or(0, |meta| meta.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
 /// Preserve incompatible simplex journals for recovery and diagnosis before
 /// opening a new session. Call only after joining the previous host. I/O errors
 /// stop startup; a failed rename must never fall through to journal replay.
@@ -2983,7 +3135,23 @@ pub fn reset_stale_cw_journal(
     }
     let retired = journal_dir.with_extension("retired");
     std::fs::create_dir_all(&retired)?;
+    // Numbered past the highest kept one, never into a gap the bound left:
+    // the bound keeps the highest number as the newest
+    // ([`bound_ended_cw_journals`]).
     let mut generation = 0u64;
+    for entry in std::fs::read_dir(&retired)? {
+        let entry = entry?;
+        if let Some(kept) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u64>().ok())
+        {
+            generation = generation
+                .max(kept.checked_add(1).ok_or_else(|| {
+                    std::io::Error::other("journal archive generation exhausted")
+                })?);
+        }
+    }
     let archive = loop {
         let candidate = retired.join(generation.to_string());
         match std::fs::create_dir(&candidate) {
@@ -3289,6 +3457,9 @@ pub struct AppConsensusEngine {
     /// naming it, or the root it finalized), and a held body is never
     /// replaced by one from a peer.
     received_full_frames: HashMap<u64, quil_types::proto::global::AppShardFrame>,
+    /// Finalized frames this worker had not verified, held while the GLOBAL
+    /// frame each anchors to is missing here ([`crate::anchor_waits`]).
+    anchor_waits: crate::anchor_waits::AnchorWaits,
     /// Bodies without a certificate of their own received from peers, held
     /// (bounded) until a committed certified child names them.
     uncertified_frames: crate::gossip_frames::UncertifiedFrames,
@@ -3419,6 +3590,16 @@ pub struct AppConsensusEngine {
     /// The authorized committee session the running `cw_handle` was built for.
     /// `None` on the legacy registry-committee path.
     cw_session: Option<quil_cw_consensus::handoff::Session>,
+    /// This engine's hold on the own frames its running host may still read,
+    /// for every frame pruner, its worker store's and the master's
+    /// ([`crate::frame_retention`]):
+    /// every frame from a host start until its reads are done, or after a
+    /// refused start.
+    retention_pin: Option<crate::frame_retention::Pin>,
+    /// Whether `retention_pin` is the floor a host start of `cw_session`
+    /// ended with, which [`Self::raise_frame_hold`] may raise; not while a
+    /// start runs or after a refused one.
+    session_pinned: bool,
     /// Failed reads of `cw_session`'s state from committed GLOBAL state by
     /// [`Self::observe_consensus_phase`], other than this node's GLOBAL
     /// state sync withholding it: logged at the first, at most every ten
@@ -3663,6 +3844,7 @@ impl AppConsensusEngine {
             replicas_retired_below: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             finalized_requests_roots: HashMap::new(),
             received_full_frames: HashMap::new(),
+            anchor_waits: Default::default(),
             uncertified_frames: Default::default(),
             gossip_prep: Default::default(),
             gossip_refusals: Default::default(),
@@ -3711,6 +3893,8 @@ impl AppConsensusEngine {
             cw_discarded_through_epoch: None,
             cw_committee_fp: None,
             cw_session: None,
+            retention_pin: None,
+            session_pinned: false,
             session_state_reads: Default::default(),
             cw_members: Vec::new(),
             session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -5456,6 +5640,13 @@ impl AppConsensusEngine {
                     info!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
                         fence, dropped_frames = dropped, dropped_records = records,
                         "dropped the fenced session's frames past the fence, which this worker never applied");
+                    self.drop_held_chain_state();
+                } else {
+                    // Every start attempt below the fence passes here, so
+                    // the frames buffered for catch-up stay; frames held
+                    // for their GLOBAL anchor came from a consensus host
+                    // now gone, perhaps the fenced session's, and go.
+                    self.anchor_waits.clear();
                 }
                 self.end_unrewindable_fence(
                     "nothing to rewind past the fence: none applied there",
@@ -5482,6 +5673,7 @@ impl AppConsensusEngine {
         self.end_unrewindable_fence("rewound to the fence", std::time::Instant::now());
         self.set_materialized_frame(fence);
         self.shard_frame_number = fence;
+        self.drop_held_chain_state();
         let _ = self.fee_manager.rewind_to_frame(&self.filter, fence);
         if let Some(directory) = self.finalized_records_directory() {
             if let Ok(records) = crate::cw_app_seams::FinalizedRecords::open(directory) {
@@ -6161,7 +6353,19 @@ impl AppConsensusEngine {
         let synced_to = anchor - 1;
         self.set_materialized_frame(synced_to);
         self.shard_frame_number = synced_to;
+        self.drop_held_chain_state();
+        Ok(owed)
+    }
+
+    /// Drop what this engine holds of frames above its cursor once its
+    /// chain was rebased, rewound or discarded: frames received, held for
+    /// their GLOBAL anchor ([`crate::anchor_waits`]) or uncertified, their
+    /// requests roots, a pending follower clock, materialize failures and
+    /// outflows (reloaded from the clock store below the cursor). A frame
+    /// kept here would resume above the moved cursor.
+    fn drop_held_chain_state(&mut self) {
         self.received_full_frames.clear();
+        self.anchor_waits.clear();
         self.uncertified_frames.clear();
         self.finalized_requests_roots.clear();
         self.pending_follower_clock = None;
@@ -6170,7 +6374,6 @@ impl AppConsensusEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        Ok(owed)
     }
 
     /// Name a shard head past its session fence that this node cannot rewind
@@ -7643,8 +7846,10 @@ impl AppConsensusEngine {
     /// wait is named; the legacy passive retry stays at debug.
     fn note_start_refused(&mut self, error: &QuilError, now: std::time::Instant) {
         debug!(core_id = self.core_id, %error, "cw retry: app consensus not startable yet");
+        // A missing journal genesis ends only by the operator's resync.
         if quil_types::consensus::committee_handoff_policy().is_none()
             && !refused_while_joining(error, &self.start_context)
+            && !error.to_string().contains(GENESIS_FRAME_MISSING)
         {
             return;
         }
@@ -8739,6 +8944,11 @@ impl AppConsensusEngine {
 
                 _ = cw_retry_timer.tick() => {
                     probe::step(probe::Section::EngineRetryTimer);
+                    // Finalized frames held for their GLOBAL anchor resume
+                    // here too, not only when another frame finalizes.
+                    let now = std::time::Instant::now();
+                    self.resume_anchor_waits(now).await;
+                    self.log_anchor_waits(now);
                     // A held finalized frame (transient materialization fault)
                     // is retried here, not only when another frame arrives.
                     if self.received_full_frames.contains_key(&(self.last_materialized_frame + 1)) {
@@ -9460,11 +9670,16 @@ impl AppConsensusEngine {
     /// again every [`crate::app_stall::STALL_REPEAT`], and when a view
     /// finalizes. Each line names the members by their vote in the stalled
     /// view closest to a quorum and counts this member's own refusals and
-    /// declined turns since the last finalization, by reason. Runs on every
-    /// retry tick from the tallies the session's liveness already keeps.
+    /// declined turns since the last finalization, by reason. Each also
+    /// carries a diagnostic `context` ([`Self::stall_context`]). Runs on
+    /// every retry tick from the tallies the session's liveness already
+    /// keeps.
     fn watch_view_stall(&mut self) {
-        use crate::app_stall::{indices, stall_votes, Look, StallCause, StallLog};
+        use crate::app_stall::{
+            indices, listed_labels, stall_votes, Look, StallCause, StallLog, ViewVotes, VoteCounts,
+        };
         let now = std::time::Instant::now();
+        self.global_sync_installs.poll(now);
         let hosting = self.cw_handle.as_ref().is_some_and(|host| !host.is_dead())
             && self.sealed_session.is_none()
             && !self.halted.load(std::sync::atomic::Ordering::Relaxed);
@@ -9496,7 +9711,7 @@ impl AppConsensusEngine {
             StallLog::Ended { stalled, how } => {
                 info!(core_id = self.core_id, filter = %filter, generation, frame = head, materialized,
                     finalized_view = seen.map_or(0, |seen| seen.finalized), stalled_secs = stalled.as_secs(), how,
-                    "app shard consensus stall ended");
+                    context = %self.stall_context(now, None), "app shard consensus stall ended");
                 return;
             }
             StallLog::Stalled {
@@ -9535,6 +9750,26 @@ impl AppConsensusEngine {
             )
             .collect();
         let holding_back = list_missing(&session.members, &held, me);
+        let prev = seen
+            .view
+            .checked_sub(1)
+            .and_then(|prev| liveness.view_signers(prev));
+        let context = self.stall_context(
+            now,
+            Some(ViewVotes {
+                now: liveness
+                    .view_signers(seen.view)
+                    .as_ref()
+                    .map(VoteCounts::of),
+                prev: prev.as_ref().map(VoteCounts::of),
+                prev_nullifiers: prev.map_or_else(Vec::new, |prev| {
+                    listed_labels(
+                        prev.nullify.iter().map(|&member| member as usize),
+                        |member| member_label(&session.members, member),
+                    )
+                }),
+            }),
+        );
         let in_stall = |outcome: &Option<quil_cw_consensus::adapters::Outcome>| {
             outcome
                 .as_ref()
@@ -9583,7 +9818,31 @@ impl AppConsensusEngine {
             own_refused = %by_reason(&own.refused), own_proposed = own.proposed,
             own_declined = %by_reason(&own.declined), last_refused = %in_stall(&decided.last_refused),
             last_declined = %in_stall(&decided.last_declined), cause = cause.label(), scope, action,
-            "{message}");
+            context = %context, "{message}");
+    }
+
+    /// What tells a stall burst's causes apart at `now`
+    /// ([`crate::app_stall::StallContext`]): this worker's GLOBAL state
+    /// sync, the latest GLOBAL frame's place in its epoch, and `views`.
+    fn stall_context(
+        &self,
+        now: std::time::Instant,
+        views: Option<crate::app_stall::ViewVotes>,
+    ) -> crate::app_stall::StallContext {
+        crate::app_stall::StallContext {
+            global_sync_active: self.global_hypergraph.as_ref().and_then(|global| {
+                global
+                    .sync_incomplete(
+                        &quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS,
+                        &[],
+                    )
+                    .ok()
+            }),
+            since_global_withhold_end: self.global_sync_installs.since(now),
+            global_frame: self.latest_global_header_frame(),
+            epoch_frames: quil_types::consensus::epoch_length_frames(),
+            views,
+        }
     }
 
     /// Publish whether this worker is a lagging voter ([`LaggingVoter`]): a
@@ -10518,15 +10777,7 @@ impl AppConsensusEngine {
         self.set_materialized_frame(0);
         self.shard_frame_number = 0;
         let _ = self.fee_manager.rewind_to_frame(&self.filter, 0);
-        self.frame_outflows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.received_full_frames.clear();
-        self.uncertified_frames.clear();
-        self.pending_follower_clock = None;
-        self.finalized_requests_roots.clear();
-        self.materialize_failures.clear();
+        self.drop_held_chain_state();
         self.proposal_cache.clear();
         self.pending_certified_parents.clear();
         self.retry_parent_seals.clear();
@@ -10854,6 +11105,13 @@ impl AppConsensusEngine {
         &mut self,
         signer: Box<dyn quil_types::crypto::Signer>,
     ) -> Result<crate::cw_app_seams::AppConsensusCwHandle> {
+        // Every own frame stays while the start reads them (the rewind past
+        // a fence, the journal genesis, the frames a handoff reads), held
+        // before its first read: the last start's pin may hold from above
+        // them. The end of the start lowers the hold to its host's floor; a
+        // refused start keeps every frame.
+        self.retention_pin = Some(self.hold_own_frames(0));
+        self.session_pinned = false;
         let result = self.start_consensus_cw_observed(signer).await;
         match &result {
             Ok(_) => self.observe_consensus_phase(),
@@ -11442,12 +11700,41 @@ impl AppConsensusEngine {
             )
             .map_err(|e| QuilError::Internal(format!("prepare app consensus journal: {e}")))?;
         }
+        let ended_journals = match (session.as_ref(), self.global_hypergraph.as_ref()) {
+            (Some(session), Some(global)) if self.cw_storage_base.is_some() => {
+                crate::app_handoff::EndedJournals::read(global, session)
+                    .inspect_err(|error| {
+                        warn!(filter = %hex::encode(&filter), %error,
+                            "ended session journals all kept: GLOBAL's sessions cannot be read; \
+                             the next host start reads them again");
+                    })
+                    .ok()
+            }
+            _ => None,
+        };
+        bound_shard_cw_journals(
+            self.cw_storage_base.as_deref(),
+            &partition,
+            cw_app_storage_dir.as_deref(),
+            &|id| {
+                ended_journals
+                    .as_ref()
+                    .is_some_and(|ended| ended.may_go(id))
+            },
+        );
         if (genesis_id, genesis_frame_number) != candidate_anchor {
             let empty_genesis = quil_crypto::poseidon::hash_bytes_to_32(&[0u8; 32])?;
             if genesis_frame_number != 0 || genesis_id != empty_genesis {
-                let frame =
-                    self.clock_store
-                        .get_shard_clock_frame(&filter, genesis_frame_number, false)?;
+                let frame = match self.clock_store.get_shard_clock_frame(
+                    &filter,
+                    genesis_frame_number,
+                    false,
+                ) {
+                    Err(QuilError::NotFound(_)) => {
+                        return Err(genesis_frame_missing(genesis_frame_number))
+                    }
+                    read => read?,
+                };
                 let header = frame.header.ok_or_else(|| {
                     QuilError::Internal(
                         "persisted app consensus genesis frame has no header".into(),
@@ -11827,8 +12114,76 @@ impl AppConsensusEngine {
         let mut members = member_pubkeys;
         members.sort_unstable();
         self.cw_members = members;
+        // Every frame pruner (its worker store's and the master's) keeps
+        // what this host may still read: its journal genesis, the frames a handoff reads of its
+        // same-filter origins, and from the materialized cursor on.
+        let session_floor = match (session.as_ref(), self.global_hypergraph.as_ref()) {
+            (Some(session), Some(global)) => Some(
+                crate::app_handoff::session_floor(global, session).inspect_err(|error| {
+                    warn!(filter = %hex::encode(&self.filter), %error,
+                        "own shard frames all kept: the session's origins cannot be \
+                         read; the next host start reads them again");
+                }),
+            ),
+            _ => None,
+        };
+        let floor = host_frame_floor(session_floor, genesis_frame_number);
+        self.retention_pin = Some(self.hold_own_frames(floor));
+        self.session_pinned = true;
         self.cw_session = session;
         Ok(handle)
+    }
+
+    /// Pin this engine's own shard frames from `floor` (and from the
+    /// materialized cursor) on for every frame pruner, its worker store's
+    /// and the master's ([`crate::frame_retention`]), in place of its
+    /// previous pin.
+    fn hold_own_frames(&self, floor: u64) -> crate::frame_retention::Pin {
+        crate::frame_retention::pin(
+            self.core_id,
+            &self.filter,
+            floor,
+            &self.shard_mat_frame,
+            self.global_hypergraph.as_ref(),
+        )
+    }
+
+    /// Raise this engine's pin to what its running session still reads
+    /// once GLOBAL has executed it past its base
+    /// ([`crate::app_handoff::executed_session_floor`]). A start pins its
+    /// session floor, which would otherwise hold every frame of a session
+    /// for as long as it runs. A pin only rises here; the next start pins
+    /// all its frames again before it reads them.
+    fn raise_frame_hold(&mut self) {
+        if !self.session_pinned {
+            return;
+        }
+        let (Some(session), Some(global), Some(pin)) = (
+            self.cw_session.as_ref(),
+            self.global_hypergraph.as_ref(),
+            self.retention_pin.as_ref(),
+        ) else {
+            return;
+        };
+        let cursor = self
+            .shard_mat_frame
+            .load(std::sync::atomic::Ordering::Acquire);
+        let floor = match crate::app_handoff::executed_session_floor(
+            global,
+            self.clock_store.as_ref(),
+            session,
+            cursor,
+        ) {
+            Ok(Some(floor)) if floor > pin.floor() => floor,
+            Ok(_) => return,
+            Err(error) => {
+                debug!(core_id = self.core_id, filter = %hex::encode(&self.filter), %error,
+                    "own shard frames stay held from the session floor: GLOBAL's executed tip \
+                     cannot be read; the next cleanup reads it again");
+                return;
+            }
+        };
+        self.retention_pin = Some(self.hold_own_frames(floor));
     }
 
     /// Whether a consensus block from `from` may enter the block store: only
@@ -12082,7 +12437,224 @@ impl AppConsensusEngine {
         }
     }
 
+    /// A frame this engine's consensus host finalized. Frames held for the
+    /// GLOBAL frame they anchor to go first, so one whose anchor arrived
+    /// resumes before this later frame ([`Self::resume_anchor_waits`]).
     async fn handle_cw_finalized_frame(
+        &mut self,
+        data: &[u8],
+        cert: &[u8],
+        locally_verified: bool,
+        implied: Vec<(Vec<u8>, bool)>,
+    ) {
+        self.resume_anchor_waits(std::time::Instant::now()).await;
+        self.finalize_frame(data, cert, locally_verified, implied)
+            .await;
+    }
+
+    /// Validate held finalized frames again whose GLOBAL anchor arrived,
+    /// lowest first; drop those the shard sync applied meanwhile or that
+    /// waited too long ([`crate::anchor_waits::AnchorWaits::take_due`]).
+    async fn resume_anchor_waits(&mut self, now: std::time::Instant) {
+        let store = self.global_anchor_store.clone();
+        let due = self
+            .anchor_waits
+            .take_due(self.last_materialized_frame, now, |anchor| {
+                store
+                    .get_global_clock_frame(anchor)
+                    .is_ok_and(|frame| frame.header.is_some())
+            });
+        let before = self.last_materialized_frame;
+        for (_, held) in due {
+            self.finalize_frame(&held.data, &held.cert, false, held.implied)
+                .await;
+        }
+        if self.last_materialized_frame > before {
+            // The health condition `recovery_failing` lasts while a failed
+            // recovery is this worker's last word, though the resume caught
+            // it up.
+            self.execution
+                .resumed_held_frames(before + 1, self.last_materialized_frame);
+        }
+    }
+
+    /// Hold finalized frame `number`, which this worker had not verified
+    /// and whose validation found GLOBAL frame `anchor` missing here, until
+    /// that frame arrives. The first frame waiting for an anchor asks this
+    /// node's master for it, off the loop: the master serves a GLOBAL frame
+    /// below this worker's head that its store lacks, and refuses one at or
+    /// above it unasked ([`crate::global_anchor::ensure_global_anchor`]).
+    fn hold_for_anchor(
+        &mut self,
+        number: u64,
+        anchor: u64,
+        data: &[u8],
+        cert: &[u8],
+        implied: Vec<(Vec<u8>, bool)>,
+    ) {
+        let first = !self.anchor_waits.waits_for(anchor);
+        let held = self.anchor_waits.hold(
+            number,
+            anchor,
+            data.to_vec(),
+            cert.to_vec(),
+            implied,
+            std::time::Instant::now(),
+        );
+        if held == crate::anchor_waits::Held::Began {
+            let (latest, cause) = self.anchor_lag(anchor);
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                frame = number,
+                anchor,
+                latest_global = latest.map(|(number, _)| number),
+                cursor = self.last_materialized_frame,
+                cause = %cause,
+                action = cause.action(),
+                "holding finalized shard frames this worker had not verified until the GLOBAL \
+                 frame they anchor to arrives here; summaries follow while they wait",
+            );
+        }
+        if first && held != crate::anchor_waits::Held::Refused {
+            if let (Some(source), Ok(runtime)) = (
+                self.global_anchor_source.clone(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                let store = self.global_anchor_store.clone();
+                let core_id = self.core_id;
+                runtime.spawn(probe::probed(
+                    probe::Section::GlobalAnchorRecovery,
+                    async move {
+                        if let Err(error) = crate::global_anchor::ensure_global_anchor(
+                            store.as_ref(),
+                            &source,
+                            anchor,
+                        )
+                        .await
+                        {
+                            debug!(core_id, anchor, %error, "GLOBAL anchor of a held shard frame not fetched");
+                        }
+                    },
+                ));
+            }
+        }
+    }
+
+    /// This node's newest GLOBAL frame: its number and timestamp in ms.
+    fn latest_global(&self) -> Option<(u64, i64)> {
+        self.global_anchor_store
+            .get_latest_global_clock_frame()
+            .ok()
+            .and_then(|frame| frame.header)
+            .map(|header| (header.frame_number, header.timestamp))
+    }
+
+    /// This node's newest GLOBAL frame ([`Self::latest_global`]) and why it
+    /// lacks GLOBAL frame `anchor`.
+    fn anchor_lag(&self, anchor: u64) -> (Option<(u64, i64)>, crate::anchor_waits::LagCause) {
+        let latest = self.latest_global();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        (
+            latest,
+            crate::anchor_waits::lag_cause(anchor, latest, now_ms),
+        )
+    }
+
+    /// Log the anchor wait's summary or end when due at `now`.
+    fn log_anchor_waits(&mut self, now: std::time::Instant) {
+        use crate::anchor_waits::WaitLog;
+        let Some(log) = self.anchor_waits.tick(now) else {
+            return;
+        };
+        match log {
+            WaitLog::Summary {
+                secs,
+                waiting,
+                longest_secs,
+                waiting_anchor,
+                interval,
+            } => {
+                let (latest, cause) = self.anchor_lag(waiting_anchor.unwrap_or_default());
+                let (core_id, filter) = (self.core_id, hex::encode(&self.filter));
+                let cursor = self.last_materialized_frame;
+                macro_rules! summary {
+                    ($level:ident) => {
+                        $level!(
+                            core_id,
+                            filter,
+                            secs,
+                            waiting,
+                            longest_secs,
+                            held = interval.held,
+                            first_frame = interval.frames.map(|(low, _)| low),
+                            last_frame = interval.frames.map(|(_, high)| high),
+                            first_anchor = interval.anchors.map(|(low, _)| low),
+                            last_anchor = interval.anchors.map(|(_, high)| high),
+                            waiting_anchor,
+                            latest_global = latest.map(|(number, _)| number),
+                            resumed = interval.resumed,
+                            synced = interval.synced,
+                            dropped = interval.dropped(),
+                            expired = interval.expired,
+                            refused = interval.refused,
+                            cursor,
+                            scope = "this node's GLOBAL view",
+                            cause = %cause,
+                            action = cause.action(),
+                            "finalized shard frames this worker had not verified still wait for \
+                             the GLOBAL frame they anchor to; this worker is behind its shard \
+                             until they resume or the shard sync fills them",
+                        )
+                    };
+                }
+                if crate::anchor_waits::summary_warns(longest_secs, &interval) {
+                    summary!(warn);
+                } else {
+                    summary!(info);
+                }
+            }
+            WaitLog::Ended { secs, total } => {
+                let (core_id, filter) = (self.core_id, hex::encode(&self.filter));
+                let cursor = self.last_materialized_frame;
+                let latest = self.latest_global().map(|(number, _)| number);
+                let dropped = total.dropped();
+                macro_rules! ended {
+                    ($level:ident) => {
+                        $level!(
+                            core_id,
+                            filter,
+                            secs,
+                            held = total.held,
+                            first_frame = total.frames.map(|(low, _)| low),
+                            last_frame = total.frames.map(|(_, high)| high),
+                            first_anchor = total.anchors.map(|(low, _)| low),
+                            last_anchor = total.anchors.map(|(_, high)| high),
+                            latest_global = latest,
+                            resumed = total.resumed,
+                            synced = total.synced,
+                            dropped,
+                            expired = total.expired,
+                            refused = total.refused,
+                            cleared = total.cleared,
+                            cursor,
+                            "no finalized shard frame waits for its GLOBAL frame any more; \
+                             the shard sync fills the dropped ones",
+                        )
+                    };
+                }
+                if dropped > 0 {
+                    ended!(warn);
+                } else {
+                    ended!(info);
+                }
+            }
+        }
+    }
+
+    async fn finalize_frame(
         &mut self,
         data: &[u8],
         cert: &[u8],
@@ -12138,15 +12710,24 @@ impl AppConsensusEngine {
         // touches the clock store or materializer. It RECOMPUTES `header.output`
         // from the declared fields and drops any frame whose fields don't
         // reproduce it — catching a substituted/internally-inconsistent header.
+        // One that fails only for a GLOBAL anchor frame missing here waits for
+        // it, bounded, and is validated again ([`crate::anchor_waits`]).
         if !locally_verified {
             if let Some(v) = self.app_frame_validator.as_ref() {
                 match validate_app_frame_panic_safe(v, &frame, /* proposal */ true) {
                     Ok(true) => {}
                     other => {
+                        let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                        if let Some(anchor) = other.as_ref().err().and_then(|error| {
+                            crate::worker_execution::unavailable_anchor_frame(&error.to_string())
+                        }) {
+                            self.hold_for_anchor(number, anchor, data, cert, implied);
+                            return;
+                        }
                         warn!(
                             core_id = self.core_id,
                             filter = hex::encode(&self.filter),
-                            frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
+                            frame = number,
                             cursor = self.last_materialized_frame,
                             result = ?other,
                             scope = "this node's worker or the frame's proposer",
@@ -13684,6 +14265,7 @@ impl AppConsensusEngine {
             self.try_materialize_follower_frames().await;
         }
         self.cleanup_frame_store();
+        self.raise_frame_hold();
         prune_routing_clock(
             &mut self.routing_seen.lock().unwrap_or_else(|e| e.into_inner()),
             now,
@@ -13855,6 +14437,20 @@ fn bootstrap_frame_route(
 /// A consensus start refused while the shard owes a re-anchor at its
 /// session fence ([`crate::app_handoff::ReanchorMarker`]).
 const REANCHOR_IN_PROGRESS: &str = "shard re-anchor from an archive is in progress";
+
+/// A consensus start refused because this worker's store lacks the frame
+/// its journal starts from ([`genesis_frame_missing`]).
+const GENESIS_FRAME_MISSING: &str = "the frame its consensus journal starts from is missing";
+
+/// The refusal of a start whose legacy journal replays from genesis frame
+/// `frame`, which this worker's store lacks. No path fetches an own frame
+/// below the head again, so every start is refused alike until the worker
+/// resyncs; the start-refusal line names that ([`classify_start_refusal`]).
+fn genesis_frame_missing(frame: u64) -> QuilError {
+    QuilError::NotFound(format!(
+        "{GENESIS_FRAME_MISSING} from this worker's store (genesis frame {frame})"
+    ))
+}
 
 /// A re-anchor's anchor refused because GLOBAL, as this node holds it, did
 /// not commit it.
@@ -17396,27 +17992,50 @@ impl StartPace {
 
 /// The completions of GLOBAL state sync installs into this engine's GLOBAL
 /// state ([`quil_hypergraph::HypergraphCrdt::sync_completions`]), which end
-/// a start's pace through one ([`StartPace::global_sync_installed`]).
-struct GlobalSyncInstalls(Option<tokio::sync::watch::Receiver<u64>>);
+/// a start's pace through one ([`StartPace::global_sync_installed`]) and
+/// date the stall line's last one ([`crate::app_stall::InstallClock`]).
+struct GlobalSyncInstalls {
+    installs: Option<tokio::sync::watch::Receiver<u64>>,
+    clock: crate::app_stall::InstallClock,
+}
 
 impl GlobalSyncInstalls {
     fn new(global: Option<&Arc<quil_hypergraph::HypergraphCrdt>>) -> Self {
-        Self(global.map(|global| {
+        let installs = global.map(|global| {
             global.sync_completions(&quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS)
-        }))
+        });
+        let seen = installs.as_ref().map_or(0, |count| *count.borrow());
+        Self {
+            installs,
+            clock: crate::app_stall::InstallClock::new(seen),
+        }
     }
 
     /// Completions so far are seen: [`Self::next`] waits for a later one.
     fn seen(&mut self) {
-        if let Some(installs) = &mut self.0 {
+        if let Some(installs) = &mut self.installs {
             installs.borrow_and_update();
         }
+    }
+
+    /// Stamp a completion since the last poll at `now`, for [`Self::since`];
+    /// leaves what [`Self::next`] waits for alone.
+    fn poll(&mut self, now: std::time::Instant) {
+        if let Some(installs) = &self.installs {
+            let count = *installs.borrow();
+            self.clock.poll(count, now);
+        }
+    }
+
+    /// Since the last completion a poll stamped, at `now`.
+    fn since(&self, now: std::time::Instant) -> Option<Duration> {
+        self.clock.since(now)
     }
 
     /// Resolves at the next completion not yet seen; never without GLOBAL
     /// state of its own.
     async fn next(&mut self) {
-        let Some(installs) = &mut self.0 else {
+        let Some(installs) = &mut self.installs else {
             return std::future::pending().await;
         };
         if installs.changed().await.is_err() {
@@ -17569,6 +18188,87 @@ mod start_pace_tests {
         assert!(
             !completed(&mut GlobalSyncInstalls::new(None)).await,
             "no GLOBAL state, no wake"
+        );
+    }
+
+    /// The stall line's context reads this engine's own GLOBAL state: a
+    /// held sync reads as active, and the retry tick after its checkpoint
+    /// dates the end of its withholding from the subscription the start
+    /// pace wakes on.
+    #[tokio::test]
+    async fn a_stall_context_follows_the_engines_global_sync_at_each_tick() {
+        use crate::app_handoff::successor_tests::{
+            closing_session, commit, global_state, sync_global_from,
+        };
+        use quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
+        let (archive, archive_state) = global_state();
+        let _ = closing_session(&archive, &archive_state, &[0x0f; 32]);
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        let (events, _received) = mpsc::unbounded_channel();
+        let private = [7; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let deps = AppEngineDeps {
+            delivery_frame_source: None,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            global_anchor_store: None,
+            global_hypergraph: Some(global.clone()),
+            prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            message_collector: Arc::new(MessageCollector::new()),
+            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+            local_prover_address: vec![1; 32],
+            local_bls_pubkey: vec![],
+            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
+            reward_greedy: false,
+            min_active_provers_for_propose: 1,
+            coverage_publish: None,
+            hypergraph: None,
+            storage_source_hypergraph: None,
+            topology: None,
+            execution_engine: None,
+            inclusion_prover: None,
+            kv_db: None,
+            db_config: Default::default(),
+            unified_cutover_hook: None,
+        };
+        let (mut engine, _handle) = AppConsensusEngine::new(
+            1,
+            quil_execution::domains::QUIL_TOKEN.to_vec(),
+            deps,
+            events,
+        );
+
+        sync_global_from(&archive, &global);
+        engine.watch_view_stall();
+        let context = engine.stall_context(std::time::Instant::now(), None);
+        assert_eq!(
+            (
+                context.global_sync_active,
+                context.since_global_withhold_end
+            ),
+            (Some(true), None),
+            "stall context missed the held GLOBAL sync"
+        );
+
+        global
+            .checkpoint_synced_view(
+                &GLOBAL_INTRINSIC_ADDRESS,
+                3,
+                &quil_store::encoding::global_materialized_cursor_key(),
+            )
+            .unwrap();
+        let before = std::time::Instant::now();
+        engine.watch_view_stall();
+        let after = std::time::Instant::now();
+        let context = engine.stall_context(after, None);
+        assert_eq!(context.global_sync_active, Some(false));
+        assert!(
+            context
+                .since_global_withhold_end
+                .is_some_and(|since| since <= after - before),
+            "the tick after the checkpoint stamped no withhold end: {:?}",
+            context.since_global_withhold_end
         );
     }
 
@@ -18280,6 +18980,10 @@ fn classify_start_refusal(error: &QuilError, context: &StartContext) -> StartRef
     } else if text.contains("authenticated GLOBAL state") {
         (ThisNode, "this worker has no authenticated GLOBAL state yet; it waits for its master's GLOBAL sync; \
             check the master if it persists", true)
+    } else if text.contains(GENESIS_FRAME_MISSING) {
+        (ThisNode, "no path fetches that frame again, so every consensus start of this shard is refused; \
+            resync this worker: stop the node, move this worker's store directory aside (db.workerPaths or \
+            db.workerPathPrefix, default worker-store/<core>) and start the node", true)
     } else if matches!(error, QuilError::ExecutionUnavailable(_)) {
         (ThisNode, "this worker's shard state is not ready (sync or recovery in progress); it retries every 10 s; \
             report it with this line if it persists", true)
@@ -18666,6 +19370,26 @@ mod start_block_tests {
             paused.action.contains("resume") && !paused.action.contains("reconfirm"),
             "{}",
             paused.action
+        );
+    }
+
+    /// A journal genesis missing from the worker's store is one refusal on
+    /// this node whose one action is the resync that ends it.
+    #[test]
+    fn a_missing_journal_genesis_refusal_names_the_resync() {
+        let refusal = classify_start_refusal(&genesis_frame_missing(10), &StartContext::default());
+        assert_eq!(refusal.scope, StartScope::ThisNode);
+        assert!(
+            refusal.reason.contains("genesis frame 10"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            refusal.action.contains("resync this worker")
+                && !refusal.action.contains("retries")
+                && !refusal.action.contains("report"),
+            "{}",
+            refusal.action
         );
     }
 
@@ -19135,8 +19859,10 @@ const SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How often unchanged non-voting members are named again.
 const SILENT_REPEAT: Duration = Duration::from_secs(30 * 60);
 
-/// Non-voting members named in one line; the rest are counted.
-const SILENT_LISTED: usize = 32;
+/// Members named in one line, the rest counted: non-voting members here, a
+/// stalled view's nullifiers in [`crate::app_stall`]. Above the largest
+/// committees (25 members, 2026-12), so a line names every member.
+pub(crate) const SILENT_LISTED: usize = 32;
 
 /// What the running session's consensus showed at one look
 /// ([`SilentMembers::report`]).
@@ -19319,20 +20045,13 @@ fn list_missing(
     missing: &[(usize, &'static str)],
     me: Option<usize>,
 ) -> String {
-    use quil_execution::global_intrinsic::materialize::prover_address_from_pubkey;
     missing
         .iter()
         .take(SILENT_LISTED)
         .map(|&(member, voted)| {
-            let address = members
-                .get(member)
-                .and_then(|key| prover_address_from_pubkey(key).ok())
-                .map_or_else(
-                    || "unknown".to_string(),
-                    |address| hex::encode(&address[..8]),
-                );
             format!(
-                "{member} {address} {voted}{}",
+                "{} {voted}{}",
+                member_label(members, member),
                 if Some(member) == me {
                     ", this node"
                 } else {
@@ -19342,6 +20061,20 @@ fn list_missing(
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// A session member as `index address` (the prover address's first 8
+/// bytes, as the below-quorum warnings name members).
+fn member_label(members: &[Vec<u8>], member: usize) -> String {
+    use quil_execution::global_intrinsic::materialize::prover_address_from_pubkey;
+    let address = members
+        .get(member)
+        .and_then(|key| prover_address_from_pubkey(key).ok())
+        .map_or_else(
+            || "unknown".to_string(),
+            |address| hex::encode(&address[..8]),
+        );
+    format!("{member} {address}")
 }
 
 #[cfg(test)]
@@ -22887,7 +23620,18 @@ mod tests {
         AppEngineHandle,
         mpsc::UnboundedReceiver<AppEngineEvent>,
     ) {
-        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        test_engine_on(registry, quil_store::RocksDb::open_in_memory().unwrap())
+    }
+
+    /// [`test_engine`] over the store `db`.
+    fn test_engine_on(
+        registry: Arc<crate::test_support::TestProverRegistry>,
+        db: quil_store::RocksDb,
+    ) -> (
+        AppConsensusEngine,
+        AppEngineHandle,
+        mpsc::UnboundedReceiver<AppEngineEvent>,
+    ) {
         let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
         let (events, received) = mpsc::unbounded_channel();
         let private = [7; 57];
@@ -29305,6 +30049,484 @@ mod tests {
         assert_eq!(cw_app_storage_base(&empty, 0), None);
     }
 
+    /// A shard journal dir laid out as a host start finds it: preserved
+    /// journals of generations 0, 2 and 10, the running session's journal
+    /// and the ended sessions `a0..`, `b0..` and `c0..`, a dir not named for
+    /// a session, and another shard's journals.
+    fn journal_dirs() -> (tempfile::TempDir, std::path::PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("cw-app-consensus");
+        let make = |dir: std::path::PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("journal"), [7u8; 100]).unwrap();
+        };
+        for generation in [0, 2, 10] {
+            make(root.join("app-aa.retired").join(generation.to_string()));
+        }
+        make(root.join("app-bb.retired").join("0"));
+        for id in [[0xa0; 32], [0xb0; 32], [0xc0; 32], [0xd0; 32]] {
+            make(
+                root.join("app-aa")
+                    .join(format!("session-{}", hex::encode(id))),
+            );
+        }
+        make(root.join("app-aa").join("session-zz"));
+        make(
+            root.join("app-bb")
+                .join(format!("session-{}", hex::encode([0xa0; 32]))),
+        );
+        (base, root)
+    }
+
+    fn names(dir: std::path::PathBuf) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|name| name.chars().take(10).collect())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Of a shard's ended journals only the newest preserved one stays, and
+    /// of its ended sessions those GLOBAL does not let go, by id; the
+    /// running session, a dir not named for a session and other shards'
+    /// journals are untouched.
+    #[test]
+    fn only_the_newest_ended_journals_stay() {
+        let (_base, root) = journal_dirs();
+        let shard = root.join("app-aa");
+        let current = shard.join(format!("session-{}", hex::encode([0xd0; 32])));
+        // `a0..` is an older session of the shard; `b0..` its predecessor,
+        // `c0..` one GLOBAL does not show; the running `d0..` would go too.
+        let may_go = |id: &[u8; 32]| id[0] == 0xa0 || id[0] == 0xd0;
+
+        bound_ended_cw_journals(&shard, &current, &may_go);
+
+        assert_eq!(
+            names(root.join("app-aa.retired")),
+            vec!["10"],
+            "the newest retired"
+        );
+        assert_eq!(
+            names(shard.clone()),
+            vec!["session-b0", "session-c0", "session-d0", "session-zz"],
+            "the running session's and the ended journals GLOBAL keeps stay"
+        );
+        assert_eq!(names(root.join("app-bb.retired")), vec!["0"]);
+        assert_eq!(names(root.join("app-bb")), vec!["session-a0"]);
+
+        bound_ended_cw_journals(&shard, &current, &may_go);
+        assert_eq!(
+            names(shard),
+            vec!["session-b0", "session-c0", "session-d0", "session-zz"],
+            "a second start keeps them"
+        );
+    }
+
+    /// A host start bounds the journal dir of its own shard, whether it
+    /// journals in a session dir under it or, on the legacy path, in the
+    /// dir itself; without a storage base nothing is touched.
+    #[test]
+    fn a_host_start_bounds_its_own_shards_journals() {
+        let may_go = |id: &[u8; 32]| id[0] == 0xa0;
+        let (base, root) = journal_dirs();
+        let current = root
+            .join("app-aa")
+            .join(format!("session-{}", hex::encode([0xd0; 32])));
+        bound_shard_cw_journals(Some(base.path()), "app-aa", Some(&current), &may_go);
+        assert_eq!(
+            names(root.join("app-aa")),
+            vec!["session-b0", "session-c0", "session-d0", "session-zz"],
+            "a session host's shard: the ended journals GLOBAL keeps stay"
+        );
+        assert_eq!(names(root.join("app-aa.retired")), vec!["10"]);
+
+        let (base, root) = journal_dirs();
+        let legacy = root.join("app-aa");
+        bound_shard_cw_journals(Some(base.path()), "app-aa", Some(&legacy), &may_go);
+        assert_eq!(
+            names(root.join("app-aa")),
+            vec!["session-b0", "session-c0", "session-d0", "session-zz"],
+            "a legacy host's dir: the ended journals GLOBAL keeps stay"
+        );
+
+        let (_base, root) = journal_dirs();
+        bound_shard_cw_journals(None, "app-aa", Some(&legacy), &may_go);
+        assert_eq!(
+            names(root.join("app-aa.retired")).len(),
+            3,
+            "no base: untouched"
+        );
+    }
+
+    /// A journal retired after a bound is numbered past the one the bound
+    /// kept, so the next bound keeps it, the newest, and not the older one.
+    #[test]
+    fn a_journal_retired_after_a_bound_is_the_one_the_next_bound_keeps() {
+        let base = tempfile::tempdir().unwrap();
+        let shard = base.path().join("cw-app-consensus").join("app-aa");
+        let retire = |votes: &[u8], fingerprint: u8| {
+            std::fs::create_dir_all(&shard).unwrap();
+            std::fs::write(shard.join("votes"), votes).unwrap();
+            reset_stale_cw_journal(&shard, &[fingerprint]).unwrap();
+        };
+        let kept = || {
+            let mut kept: Vec<(String, Vec<u8>)> =
+                std::fs::read_dir(shard.with_extension("retired"))
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        let votes = entry.path().join("journal").join("votes");
+                        (
+                            entry.file_name().into_string().unwrap(),
+                            std::fs::read(votes).unwrap(),
+                        )
+                    })
+                    .collect();
+            kept.sort();
+            kept
+        };
+        retire(b"first", 1);
+        retire(b"second", 2);
+        bound_ended_cw_journals(&shard, &shard, &|_| false);
+        assert_eq!(kept(), vec![("1".to_string(), b"second".to_vec())]);
+
+        retire(b"third", 3);
+        assert_eq!(
+            kept().last().map(|(name, _)| name.as_str()),
+            Some("2"),
+            "numbered past the kept one"
+        );
+        bound_ended_cw_journals(&shard, &shard, &|_| false);
+        assert_eq!(
+            kept(),
+            vec![("2".to_string(), b"third".to_vec())],
+            "the newest retired journal stays"
+        );
+    }
+
+    /// The ended-journal switch takes only listed values; anything else is
+    /// refused, so every journal stays.
+    #[test]
+    fn an_unlisted_ended_journal_switch_value_is_refused() {
+        assert_eq!(ended_journal_switch(None), Ok(true));
+        assert_eq!(ended_journal_switch(Some(" ")), Ok(true));
+        assert_eq!(ended_journal_switch(Some("ON")), Ok(true));
+        assert_eq!(ended_journal_switch(Some(" 0 ")), Ok(false));
+        assert_eq!(ended_journal_switch(Some("False")), Ok(false));
+        for value in ["no", "keep", "2", "of"] {
+            assert_eq!(
+                ended_journal_switch(Some(value)),
+                Err(value.to_string()),
+                "an unlisted value is refused: {value:?}"
+            );
+        }
+    }
+
+    /// A host's frame floor is the lower of its session floor and its
+    /// journal genesis; genesis without a session; 0 when the session's
+    /// floor cannot be read.
+    #[test]
+    fn a_host_frame_floor_keeps_what_its_host_may_read() {
+        assert_eq!(
+            host_frame_floor(Some(Ok(5)), 9),
+            5,
+            "an origin below genesis lowers the floor"
+        );
+        assert_eq!(
+            host_frame_floor(Some(Ok(12)), 9),
+            9,
+            "genesis below the session floor holds"
+        );
+        assert_eq!(
+            host_frame_floor(Some(Err(QuilError::Store("unreadable".into()))), 9),
+            0,
+            "unreadable origins keep every frame"
+        );
+        assert_eq!(host_frame_floor(None, 9), 9, "no session: genesis holds");
+    }
+
+    /// A host start reads its own frames (the rewind past a fence, the
+    /// journal genesis, the frames a handoff reads) under a hold on every
+    /// frame, never under the last start's pin, whose floor (50) may lie
+    /// above them (a genesis at 10); a start refused after its reads keeps
+    /// the hold.
+    #[tokio::test]
+    async fn a_host_start_reads_its_frames_under_a_hold_on_all() {
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut engine, _handle, _events) = test_engine(registry);
+        let held = |engine: &AppConsensusEngine| {
+            crate::frame_retention::pinned(engine.core_id)
+                .into_iter()
+                .find(|pinned| pinned.filter == engine.filter)
+                .map(|pinned| pinned.floor)
+        };
+        engine
+            .shard_mat_frame
+            .store(60, std::sync::atomic::Ordering::Release);
+        engine.retention_pin = Some(crate::frame_retention::pin(
+            engine.core_id,
+            &engine.filter,
+            50,
+            &engine.shard_mat_frame,
+            None,
+        ));
+        assert_eq!(held(&engine), Some(50), "the last start's pin");
+
+        let private = [8; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let signer = Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap());
+        let Err(refused) = engine.start_consensus_cw(signer).await else {
+            panic!("a start without a committee is refused");
+        };
+        assert!(
+            engine.start_context.members.is_some(),
+            "refused after its rewind and head reads: {refused}"
+        );
+        assert_eq!(
+            held(&engine),
+            Some(0),
+            "the start holds every own frame, genesis 10 among them"
+        );
+    }
+
+    /// The hold on every frame comes before a start's first read of its
+    /// own frames: a start refused at reading its head (an unreadable one)
+    /// already holds every frame, not the last start's pin.
+    #[tokio::test]
+    async fn a_start_refused_at_its_head_read_already_holds_every_frame() {
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let raw = db.inner();
+        let (mut engine, _handle, _events) = test_engine_on(registry, db);
+        raw.put(
+            quil_store::encoding::clock_shard_latest_index(&engine.filter),
+            10u64.to_be_bytes(),
+        )
+        .unwrap();
+        raw.put(
+            quil_store::encoding::clock_shard_frame_key(&engine.filter, 10),
+            [0xff; 7],
+        )
+        .unwrap();
+        engine
+            .shard_mat_frame
+            .store(60, std::sync::atomic::Ordering::Release);
+        engine.retention_pin = Some(crate::frame_retention::pin(
+            engine.core_id,
+            &engine.filter,
+            50,
+            &engine.shard_mat_frame,
+            None,
+        ));
+
+        let private = [8; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let signer = Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap());
+        let Err(refused) = engine.start_consensus_cw(signer).await else {
+            panic!("a start over an unreadable head is refused");
+        };
+        assert!(
+            matches!(refused, QuilError::Serialization(_))
+                && engine.start_context.members.is_none(),
+            "refused at its head read: {refused}"
+        );
+        let held = crate::frame_retention::pinned(engine.core_id)
+            .into_iter()
+            .find(|pinned| pinned.filter == engine.filter)
+            .map(|pinned| pinned.floor);
+        assert_eq!(held, Some(0), "held before the head read");
+    }
+
+    /// An engine running a generation-1 session based at frame 10 whose
+    /// start pinned its floor at 5 (an origin's base), with its own frames
+    /// 1..=40 stored and materialized through `cursor`, and GLOBAL's state
+    /// of the session.
+    fn session_pinned_engine(
+        cursor: u64,
+    ) -> (
+        AppConsensusEngine,
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        quil_cw_consensus::handoff::Session,
+    ) {
+        use quil_types::crypto::Signer as _;
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut engine, _handle, _events) = test_engine(registry);
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let global = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        global.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        let session = quil_cw_consensus::handoff::Session {
+            chain_id: [7; 32],
+            filter: engine.filter.clone(),
+            generation: 1,
+            genesis: [3; 32],
+            base_frame: 10,
+            authorization: [0; 32],
+            members: vec![quil_crypto::FalconSigner::generate().public_key().to_vec()],
+        };
+        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+        quil_execution::global_intrinsic::handoff::initialize(&state, 1, &session).unwrap();
+        state.commit().unwrap();
+        state.abort();
+        global
+            .commit_with_global_cursor(1, &quil_store::encoding::global_materialized_cursor_key())
+            .unwrap();
+        for number in 1..=40u64 {
+            let header = quil_types::proto::global::FrameHeader {
+                address: engine.filter.clone(),
+                frame_number: number,
+                rank: number,
+                output: vec![number as u8; 516],
+                ..Default::default()
+            };
+            let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap();
+            let frame = quil_types::proto::global::AppShardFrame {
+                header: Some(header),
+                ..Default::default()
+            };
+            // The store's commit reads the staged frame from the store, so
+            // each is its own transaction.
+            let clock = engine.clock_store.clone();
+            let txn = clock.new_transaction(false).unwrap();
+            clock
+                .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+                .unwrap();
+            txn.commit().unwrap();
+            let txn = clock.new_transaction(false).unwrap();
+            clock
+                .commit_shard_clock_frame(&engine.filter, number, &selector, txn.as_ref(), false)
+                .unwrap();
+            txn.commit().unwrap();
+            assert!(clock
+                .get_shard_clock_frame(&engine.filter, number, false)
+                .is_ok());
+        }
+        engine
+            .shard_mat_frame
+            .store(cursor, std::sync::atomic::Ordering::Release);
+        engine.global_hypergraph = Some(global.clone());
+        engine.cw_session = Some(session.clone());
+        engine.retention_pin = Some(engine.hold_own_frames(5));
+        engine.session_pinned = true;
+        (engine, global, session)
+    }
+
+    /// GLOBAL executes `session` through frame `frame`, whose digest it
+    /// records as `digest`, in GLOBAL frame `global_frame`.
+    fn execute_session_to(
+        global: &Arc<quil_hypergraph::HypergraphCrdt>,
+        session: &quil_cw_consensus::handoff::Session,
+        frame: u64,
+        digest: [u8; 32],
+        global_frame: u64,
+    ) {
+        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+        let tip = quil_cw_consensus::handoff::Checkpoint {
+            frame,
+            view: frame,
+            digest,
+            state_roots: [[0; 32]; 4],
+            history_root: [0; 32],
+        };
+        quil_execution::global_intrinsic::handoff::record_session_tip(
+            &state,
+            global_frame,
+            &session.id().unwrap(),
+            &tip,
+        )
+        .unwrap();
+        state.commit().unwrap();
+        state.abort();
+        global
+            .commit_with_global_cursor(
+                global_frame,
+                &quil_store::encoding::global_materialized_cursor_key(),
+            )
+            .unwrap();
+    }
+
+    /// The floor every frame pruner holds `engine`'s shard from.
+    fn held_from(engine: &AppConsensusEngine) -> Option<u64> {
+        crate::frame_retention::held_floor(&engine.filter)
+    }
+
+    /// The digest GLOBAL records for own frame `number` of
+    /// [`session_pinned_engine`].
+    fn own_frame_digest(number: u64) -> [u8; 32] {
+        quil_crypto::poseidon::hash_bytes_to_32(&[number as u8; 516]).unwrap()
+    }
+
+    /// A session that runs on past its start, which GLOBAL has executed
+    /// through frame 30 as this member holds it, holds its frames from 30,
+    /// not from the floor its start pinned (5) for as long as it runs, and
+    /// follows the tip as it moves.
+    #[test]
+    fn a_running_session_holds_its_frames_from_globals_executed_tip() {
+        let (mut engine, global, session) = session_pinned_engine(40);
+        assert_eq!(held_from(&engine), Some(5), "the start's floor");
+
+        execute_session_to(&global, &session, 30, own_frame_digest(30), 2);
+        engine.raise_frame_hold();
+        assert_eq!(
+            held_from(&engine),
+            Some(30),
+            "frames below GLOBAL's executed tip are no longer held"
+        );
+        execute_session_to(&global, &session, 36, own_frame_digest(36), 3);
+        engine.raise_frame_hold();
+        assert_eq!(held_from(&engine), Some(36), "the hold follows the tip");
+    }
+
+    /// Each frame a restart of the running session would still read stays
+    /// held from the start's floor: before GLOBAL executes it past its
+    /// base, while this member's frame at GLOBAL's tip is not the one GLOBAL
+    /// executed, and while its cursor is behind that tip; a pin is never
+    /// lowered; a refused start's hold on every frame stays.
+    #[test]
+    fn a_running_session_keeps_each_frame_a_restart_still_reads() {
+        let (mut engine, global, session) = session_pinned_engine(40);
+        engine.raise_frame_hold();
+        assert_eq!(held_from(&engine), Some(5), "GLOBAL executed nothing");
+        execute_session_to(&global, &session, 10, own_frame_digest(10), 2);
+        engine.raise_frame_hold();
+        assert_eq!(held_from(&engine), Some(5), "executed only to its base");
+        execute_session_to(&global, &session, 30, [0xee; 32], 3);
+        engine.raise_frame_hold();
+        assert_eq!(
+            held_from(&engine),
+            Some(5),
+            "this member's frame at the tip is not GLOBAL's: a restart reads below it"
+        );
+        drop(engine);
+
+        let (mut behind, global, session) = session_pinned_engine(20);
+        execute_session_to(&global, &session, 30, own_frame_digest(30), 2);
+        behind.raise_frame_hold();
+        assert_eq!(held_from(&behind), Some(5), "a cursor behind the tip");
+        drop(behind);
+
+        let (mut higher, global, session) = session_pinned_engine(40);
+        higher.retention_pin = Some(higher.hold_own_frames(35));
+        execute_session_to(&global, &session, 30, own_frame_digest(30), 2);
+        higher.raise_frame_hold();
+        assert_eq!(held_from(&higher), Some(35), "never lowered");
+        higher.retention_pin = Some(higher.hold_own_frames(0));
+        higher.session_pinned = false;
+        higher.raise_frame_hold();
+        assert_eq!(
+            held_from(&higher),
+            Some(0),
+            "a refused start holds every frame"
+        );
+    }
+
     #[test]
     fn app_cw_journal_preserves_history_on_change() {
         use quil_cw_consensus::falcon_base::FalconPublicKey;
@@ -33602,3 +34824,11 @@ mod cited_frame_fetch_tests;
 #[cfg(test)]
 #[path = "app_engine_retry_discard_tests.rs"]
 mod retry_discard_tests;
+
+#[cfg(test)]
+#[path = "app_engine_anchor_wait_repro_tests.rs"]
+mod anchor_wait_repro_tests;
+
+#[cfg(test)]
+#[path = "app_engine_anchor_wait_tests.rs"]
+mod anchor_wait_tests;

@@ -111,6 +111,13 @@ pub(crate) async fn start(
         format!("worker-{core_id}"),
         core_id,
     );
+    // Its own shard chain: only frames its engine can no longer read go.
+    crate::clock_retention::spawn_worker_frame_pruner(
+        &rocks_clock,
+        core_id,
+        config.p2p.network,
+        format!("worker-{core_id}"),
+    );
     // Same crypto setup as the master node — bulletproof is real;
     // Decaf / circuit compiler are still noop stubs pending production
     // impls. See the master block earlier in this file for rationale.

@@ -1852,6 +1852,134 @@ pub fn committed_tips(
         .collect())
 }
 
+/// The lowest of its own shard frames a member running `session` may still
+/// read: its base (the journal genesis), and of each same-filter origin it
+/// took over from, or was looked through to, the base and checkpoint. A
+/// handoff reads an origin's executed tip, its checkpoint and the frames past
+/// it ([`own_session_chain`], [`fence_rewind_held`],
+/// [`successor_state_matches_held`]); each lies at or above that origin's
+/// base.
+pub fn session_floor(global: &Arc<HypergraphCrdt>, session: &Session) -> Result<u64> {
+    let view = CommittedView::capture(global)?;
+    let effective = effective_origins(&view, session)?;
+    let origins = effective
+        .origins
+        .iter()
+        .filter(|(origin, _)| origin.filter == session.filter)
+        .flat_map(|(origin, checkpoint)| [origin.base_frame, checkpoint.frame]);
+    let looked_through = effective.looked_through.iter().map(|past| past.base_frame);
+    Ok(origins
+        .chain(looked_through)
+        .fold(session.base_frame, u64::min))
+}
+
+/// The lowest of its own shard frames a member running `session` still
+/// reads once GLOBAL has executed the session past its base: GLOBAL's
+/// executed tip of it, when the member holds GLOBAL's frame there and its
+/// materialized cursor `cursor` is at or past it. `None` otherwise, and for
+/// generation zero, whose restart reads its legacy journal's genesis frame:
+/// the [`session_floor`] its start pinned still holds.
+///
+/// Past its start a session reads its frames from its head down only to
+/// publish a seal ([`drained_seal`]: GLOBAL's executed tip to the
+/// checkpoint). A restart of it reads, through [`fence_rewind_held`] and
+/// [`successor_state_matches_held`], the frame at that tip and returns
+/// there ([`holds_executed_tip`]); a frame it reads below it, the one after
+/// the checkpoint, is optional (a member holding none there is not
+/// checked). Its genesis comes from GLOBAL, not this store. GLOBAL never
+/// discards the frames it executed, so a successor's checkpoint lies at or
+/// past the tip.
+pub fn executed_session_floor(
+    global: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    session: &Session,
+    cursor: u64,
+) -> Result<Option<u64>> {
+    if session.generation == 0 {
+        return Ok(None);
+    }
+    let view = CommittedView::capture(global)?;
+    let Some(tip) = handoff::session_tip(&view, &session.id()?)? else {
+        return Ok(None);
+    };
+    let held = clock
+        .get_shard_clock_frame(&session.filter, tip.frame, false)
+        .ok()
+        .and_then(|frame| frame.header)
+        .map(|header| quil_crypto::poseidon::hash_bytes_to_32(&header.output))
+        .transpose()?;
+    let past_base = tip.frame > session.base_frame && cursor >= tip.frame;
+    Ok((past_base && held == Some(tip.digest)).then_some(tip.frame))
+}
+
+/// Which ended session journals of a shard may go while `running` runs,
+/// judged by session identity (a journal dir is named for its session's id).
+///
+/// A host journals only under its running session, and replays a journal
+/// only when it runs that session again. GLOBAL's head record is written
+/// only when a new session is created, and creation refuses a generation or
+/// id already authorized (`create_session`), so executed GLOBAL frames never
+/// make an ended session the head again. Only a GLOBAL view that steps back
+/// (this node's GLOBAL state behind what it was) could run one again. Kept,
+/// so that such a step back finds its journal: the session one generation
+/// below the running one, every same-filter session the running one's
+/// handoff reads ([`effective_origins`]: origins and sessions looked
+/// through), every session of another filter and every one GLOBAL's view
+/// does not show. Only an older session of the same filter goes.
+pub struct EndedJournals {
+    filter: Vec<u8>,
+    generation: u64,
+    origins: std::collections::HashSet<[u8; 32]>,
+    view: Option<CommittedView>,
+}
+
+impl EndedJournals {
+    /// Read from GLOBAL's committed view for `running`.
+    pub fn read(global: &Arc<HypergraphCrdt>, running: &Session) -> Result<Self> {
+        let view = CommittedView::capture(global)?;
+        let effective = effective_origins(&view, running)?;
+        let origins = effective
+            .origins
+            .iter()
+            .map(|(origin, _)| origin)
+            .chain(effective.looked_through.iter())
+            .filter(|origin| origin.filter == running.filter)
+            .map(Session::id)
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            filter: running.filter.clone(),
+            generation: running.generation,
+            origins,
+            view: Some(view),
+        })
+    }
+
+    /// Whether the journal of session `id` may go.
+    pub fn may_go(&self, id: &[u8; 32]) -> bool {
+        let ended = self
+            .view
+            .as_ref()
+            .and_then(|view| handoff::session(view, id).ok().flatten());
+        self.judge(
+            id,
+            ended
+                .as_ref()
+                .map(|ended| (ended.filter.as_slice(), ended.generation)),
+        )
+    }
+
+    /// [`Self::may_go`] for session `id`, which GLOBAL's view shows as
+    /// `ended` (its filter and generation), or does not.
+    fn judge(&self, id: &[u8; 32], ended: Option<(&[u8], u64)>) -> bool {
+        let Some((filter, generation)) = ended else {
+            return false;
+        };
+        filter == self.filter.as_slice()
+            && generation.saturating_add(1) < self.generation
+            && !self.origins.contains(id)
+    }
+}
+
 /// Whether `ended`, a session of `filter`, is one the current session was
 /// looked through to ([`effective_origins`]: same filter, ended at its base,
 /// none of its frames executed) at the current session's base, while GLOBAL
@@ -2946,7 +3074,7 @@ pub(crate) mod successor_tests {
     use quil_execution::token_intrinsic::{settlement_record, spend_relay};
     use quil_types::crypto::Signer as _;
 
-    fn crdt() -> Arc<HypergraphCrdt> {
+    pub(crate) fn crdt() -> Arc<HypergraphCrdt> {
         let db = quil_store::RocksDb::open_in_memory().unwrap();
         let crdt = Arc::new(HypergraphCrdt::new(
             Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
@@ -2960,7 +3088,7 @@ pub(crate) mod successor_tests {
     }
 
     /// Frame `frame`'s outgoing records, as the materializer writes them.
-    fn outflow_records(filter: &[u8], frame: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn outflow_records(filter: &[u8], frame: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         use quil_store::encoding;
         vec![
             (
@@ -4648,14 +4776,14 @@ pub(crate) mod successor_tests {
     /// past the fence GLOBAL set at frame 3, as in
     /// `a_member_past_a_fence_rewinds_its_shard_to_the_fenced_frame`: shard
     /// state, cursor and frames 3 and 4 as the fenced session left them.
-    struct PastFence {
-        global: Arc<HypergraphCrdt>,
+    pub(crate) struct PastFence {
+        pub(crate) global: Arc<HypergraphCrdt>,
         state: HypergraphState,
-        shard: Arc<HypergraphCrdt>,
-        clock: quil_store::RocksClockStore,
-        _clock_db: quil_store::RocksDb,
+        pub(crate) shard: Arc<HypergraphCrdt>,
+        pub(crate) clock: quil_store::RocksClockStore,
+        pub(crate) _clock_db: quil_store::RocksDb,
         successor: Session,
-        filter: Vec<u8>,
+        pub(crate) filter: Vec<u8>,
         fenced_digest: [u8; 32],
         fenced_roots: [[u8; 32]; 4],
         due: u64,
@@ -4692,7 +4820,7 @@ pub(crate) mod successor_tests {
         }
     }
 
-    fn store_header(
+    pub(crate) fn store_header(
         clock: &quil_store::RocksClockStore,
         header: quil_types::proto::global::FrameHeader,
     ) {
@@ -4726,7 +4854,7 @@ pub(crate) mod successor_tests {
             if *generation == session.generation)
     }
 
-    fn past_fence() -> PastFence {
+    pub(crate) fn past_fence() -> PastFence {
         past_fence_due(
             3 + schedule::FENCE_AFTER_EPOCHS * quil_types::consensus::epoch_length_frames(),
         )
@@ -4820,7 +4948,7 @@ pub(crate) mod successor_tests {
 
     impl PastFence {
         /// GLOBAL executes the successor through frame 4, whose output is `output`.
-        fn execute_successor(&self, output: u8) {
+        pub(crate) fn execute_successor(&self, output: u8) {
             handoff::record_session_tip(
                 &self.state,
                 self.due + 1,
@@ -8011,5 +8139,88 @@ pub(crate) mod successor_tests {
             sealable.checkpoint.history_root,
             handoff::history::root(records.as_ref(), &zero, 7).unwrap()
         );
+    }
+
+    /// A member's session floor reaches down to what a handoff reads of the
+    /// same-filter sessions it took over from, also through a session it
+    /// looks through: here the fenced first session, based at 0, whose
+    /// checkpoint is frame 3.
+    #[test]
+    fn a_session_floor_covers_the_origins_a_handoff_reads() {
+        let past = past_fence();
+        assert_eq!(past.successor.base_frame, 3);
+        assert_eq!(
+            session_floor(&past.global, &past.successor).unwrap(),
+            0,
+            "the fenced origin's frames stay"
+        );
+        let next = past.fence_successor_at_its_base();
+        assert_eq!(
+            session_floor(&past.global, &next).unwrap(),
+            0,
+            "a session looked through leaves its origin's frames held"
+        );
+    }
+
+    /// The ended journals a running session lets go are only those of
+    /// older sessions of its filter: never one GLOBAL's view does not show,
+    /// one of another filter, the generation below the running one or an
+    /// origin its handoff reads.
+    #[test]
+    fn only_older_sessions_of_the_filter_lose_their_journals() {
+        let judge = EndedJournals {
+            filter: vec![7; 32],
+            generation: 5,
+            origins: [[2; 32]].into(),
+            view: None,
+        };
+        let filter = [7u8; 32];
+        assert!(
+            judge.judge(&[1; 32], Some((&filter, 3))),
+            "an older session of the filter goes"
+        );
+        assert!(
+            !judge.judge(&[1; 32], Some((&filter, 4))),
+            "the generation below the running one keeps its journal"
+        );
+        assert!(
+            !judge.judge(&[2; 32], Some((&filter, 1))),
+            "an origin the handoff reads stays"
+        );
+        assert!(
+            !judge.judge(&[1; 32], Some((&[8; 32], 1))),
+            "another filter's session stays"
+        );
+        assert!(
+            !judge.judge(&[1; 32], None),
+            "a session GLOBAL does not show stays"
+        );
+        assert!(!judge.may_go(&[1; 32]), "without a view nothing goes");
+    }
+
+    /// Read from GLOBAL, the sessions a handoff reads keep their journals
+    /// by identity: here the session looked through and the fenced origin
+    /// below it, two generations below the running one.
+    #[test]
+    fn the_origins_of_a_running_session_keep_their_journals() {
+        let past = past_fence();
+        let next = past.fence_successor_at_its_base();
+        let judge = EndedJournals::read(&past.global, &next).unwrap();
+        let sessions: Vec<Session> = (0..next.generation)
+            .filter_map(|generation| {
+                handoff::session_at_generation(&past.state, &past.filter, generation).unwrap()
+            })
+            .collect();
+        let oldest = sessions
+            .first()
+            .expect("an origin below the running session");
+        assert!(oldest.generation + 1 < next.generation);
+        for ended in &sessions {
+            assert!(
+                !judge.may_go(&ended.id().unwrap()),
+                "an origin the handoff reads keeps its journal (generation {})",
+                ended.generation
+            );
+        }
     }
 }
