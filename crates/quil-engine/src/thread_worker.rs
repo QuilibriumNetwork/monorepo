@@ -801,6 +801,9 @@ impl ThreadWorkerManager {
                     );
                     return;
                 }
+                if let Some(db) = worker_owned.as_ref().and_then(|owned| owned.kv_db.as_ref()) {
+                    crate::storage_snapshot::log_held_replicas(core_id, db);
+                }
 
                 // Create per-thread tokio runtime
                 let rt = crate::worker_stall::worker_runtime(core_id)

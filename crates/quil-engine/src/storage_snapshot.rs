@@ -1937,6 +1937,221 @@ pub fn note_epoch_proof_published(member: &[u8], filter: &[u8], epoch: u64) {
     }
 }
 
+/// Starts the error of work that opens a leaf this worker's replica store
+/// does not hold ([`missing_replica`]).
+pub const MISSING_REPLICA: &str = "no stored replica of leaf";
+
+/// The epochs a worker's replica store is shown holding, at most.
+const HELD_EPOCHS_SHOWN: usize = 8;
+
+/// Why a worker's replica store holds no replica of a leaf at an epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaGap {
+    /// This process evicted the store below `below`, past the epoch.
+    Evicted { below: u64 },
+    /// No partition of the shard is stored for the epoch: never encoded in
+    /// this store, or evicted by an earlier run (the epochs it holds show
+    /// which).
+    NotEncoded,
+    /// The shard's partition for the epoch is stored, the leaf is not: no
+    /// record of it, or (`runs`) a record reading an earlier epoch's chunks
+    /// no longer stored.
+    LeafMissing { runs: bool },
+}
+
+impl ReplicaGap {
+    /// Why `replicas` holds no replica of `leaf_id`, of shard `filter`, at
+    /// `epoch`, read from its partitions, records and evictions.
+    pub fn of(replicas: &ReplicaStore, filter: &[u8], epoch: u64, leaf_id: &[u8]) -> Result<Self> {
+        if let Some(below) = replicas.evicted_floor().filter(|&below| below > epoch) {
+            return Ok(Self::Evicted { below });
+        }
+        if replicas.get_partition(epoch, filter)?.is_none() {
+            return Ok(Self::NotEncoded);
+        }
+        let records = replicas.leaf_records(epoch, leaf_id)?;
+        Ok(Self::LeafMissing {
+            runs: records.runs && !records.whole,
+        })
+    }
+}
+
+impl std::fmt::Display for ReplicaGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Evicted { below } => write!(
+                f,
+                "evicted: this process evicted the worker's replica store below epoch {below}"
+            ),
+            Self::NotEncoded => f.write_str(
+                "never encoded: the store holds no partition of the shard for the epoch",
+            ),
+            Self::LeafMissing { runs: false } => f.write_str(
+                "leaf missing: the shard's partition for the epoch is stored, the leaf's record is not",
+            ),
+            Self::LeafMissing { runs: true } => f.write_str(
+                "leaf missing: its record reads an earlier epoch's chunks the store no longer holds",
+            ),
+        }
+    }
+}
+
+/// The epochs `replicas` holds, as lines show them.
+pub fn held_epochs_shown(replicas: &ReplicaStore) -> String {
+    match replicas.held_epochs(HELD_EPOCHS_SHOWN) {
+        Ok(held) if held.is_empty() => "none".into(),
+        Ok(held) => held
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(error) => format!("unread ({error})"),
+    }
+}
+
+/// The error of work opening `leaf_id`, of shard `filter`, at `epoch`,
+/// which `replicas` does not hold: [`MISSING_REPLICA`], why
+/// ([`ReplicaGap`]) and the epochs the store holds.
+pub fn missing_replica(
+    replicas: &ReplicaStore,
+    filter: &[u8],
+    epoch: u64,
+    leaf_id: &[u8],
+) -> QuilError {
+    let gap = match ReplicaGap::of(replicas, filter, epoch, leaf_id) {
+        Ok(gap) => gap.to_string(),
+        Err(error) => format!("reason unread ({error})"),
+    };
+    QuilError::ExecutionUnavailable(format!(
+        "{MISSING_REPLICA} {} for epoch {epoch} ({gap}); the store holds epochs {}",
+        hex::encode(leaf_id),
+        held_epochs_shown(replicas)
+    ))
+}
+
+/// Whether `error` is [`missing_replica`]'s.
+pub fn is_missing_replica(error: &QuilError) -> bool {
+    matches!(error, QuilError::ExecutionUnavailable(text)
+        if text.starts_with(MISSING_REPLICA))
+}
+
+/// A seat's settlement that failed on a replica its worker's store does not
+/// hold ([`note_settlement_outcome`]).
+struct SettlementGap {
+    /// The store's [`ReplicaStore::generation`] when the failed attempt
+    /// began: no later attempt finds the replica until it moves.
+    generation: u64,
+    since: std::time::Instant,
+    /// Attempts since the first: failed again, or held.
+    repeats: u64,
+}
+
+type SettlementGaps = std::collections::HashMap<(Vec<u8>, Vec<u8>, u64), SettlementGap>;
+
+/// The settlements held by [`settlement_held_for_replica`], by member,
+/// shard and epoch.
+fn settlement_gaps() -> std::sync::MutexGuard<'static, SettlementGaps> {
+    static GAPS: std::sync::OnceLock<std::sync::Mutex<SettlementGaps>> = std::sync::OnceLock::new();
+    GAPS.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Note how a settlement part of `member`'s seat on `filter` for `epoch`,
+/// begun when its store was at `generation`, ended. One failing on a
+/// missing replica ([`is_missing_replica`]) warns once and is held from
+/// then until the store changes ([`settlement_held_for_replica`]); one
+/// prepared after such a failure ends it. Whether it failed on a missing
+/// replica.
+pub fn note_settlement_outcome(
+    generation: u64,
+    member: &[u8],
+    filter: &[u8],
+    epoch: u64,
+    result: &Result<()>,
+) -> bool {
+    let key = (member.to_vec(), filter.to_vec(), epoch);
+    let mut gaps = settlement_gaps();
+    let error = match result {
+        Ok(()) => {
+            if let Some(gap) = gaps.remove(&key) {
+                info!(epoch, filter = %hex::encode(filter), repeats = gap.repeats,
+                    seconds = gap.since.elapsed().as_secs_f64(),
+                    "storage settlement replica found again: the part held for a missing replica was prepared");
+            }
+            return false;
+        }
+        Err(error) if is_missing_replica(error) => error,
+        Err(_) => return false,
+    };
+    match gaps.get_mut(&key) {
+        Some(gap) => {
+            gap.generation = generation;
+            gap.repeats += 1;
+        }
+        None => {
+            warn!(epoch, filter = %hex::encode(filter), %error, scope = "this node",
+                global_frame = global_frame().unwrap_or(0),
+                "storage settlement cannot be prepared: a replica it opens is not in this worker's replica store, \
+                 for the reason in `error`; it is not tried again until the store changes, and a line logs when it \
+                 is found or its window closes. Until then GLOBAL withholds the member's storage share for the epoch: \
+                 report the reason and the epochs the store holds");
+            gaps.insert(
+                key,
+                SettlementGap {
+                    generation,
+                    since: std::time::Instant::now(),
+                    repeats: 0,
+                },
+            );
+        }
+    }
+    true
+}
+
+/// Whether a settlement part of `member`'s seat on `filter` for `epoch`
+/// is held: it failed on a missing replica and `replicas` has not changed
+/// since ([`note_settlement_outcome`]), so it would fail again. Counted.
+/// A held settlement whose window closed, of any seat, is dropped and its
+/// end logged.
+pub fn settlement_held_for_replica(
+    replicas: &ReplicaStore,
+    member: &[u8],
+    filter: &[u8],
+    epoch: u64,
+) -> bool {
+    let mut gaps = settlement_gaps();
+    gaps.retain(|(_, gap_filter, gap_epoch), gap| {
+        if !crate::storage_epoch_batch::epoch_window_closed(*gap_epoch, 0) {
+            return true;
+        }
+        info!(epoch = *gap_epoch, filter = %hex::encode(gap_filter), repeats = gap.repeats,
+            seconds = gap.since.elapsed().as_secs_f64(),
+            "storage settlement held for a missing replica ended: its window closed with the replica still missing");
+        false
+    });
+    match gaps.get_mut(&(member.to_vec(), filter.to_vec(), epoch)) {
+        Some(gap) if gap.generation == replicas.generation() => {
+            gap.repeats += 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One line per worker replica store at its opening: the epochs it holds
+/// (at most [`HELD_EPOCHS_SHOWN`]), for a settlement that later finds a
+/// replica missing.
+pub fn log_held_replicas(core_id: u32, db: &Arc<dyn quil_types::store::KvDb>) {
+    let replicas = ReplicaStore::new(db.clone());
+    info!(
+        core_id,
+        held = %held_epochs_shown(&replicas),
+        "worker replica store opened: the epochs it holds, with the shards and leaves partitioned and whether leaf \
+         records are stored"
+    );
+}
+
 /// This member's replicas of a seat's registered leaves for `epoch`, as its
 /// commitments open them and its epoch proof proves them.
 pub struct HeldReplicas {
@@ -1961,12 +2176,9 @@ impl HeldReplicas {
         };
         for prefix in leaves {
             let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
-            let stored = replicas.get_hash(epoch, &leaf_id)?.ok_or_else(|| {
-                QuilError::ExecutionUnavailable(format!(
-                    "no stored replica of leaf {} for epoch {epoch}",
-                    hex::encode(&leaf_id)
-                ))
-            })?;
+            let stored = replicas
+                .get_hash(epoch, &leaf_id)?
+                .ok_or_else(|| missing_replica(replicas, filter, epoch, &leaf_id))?;
             let registered =
                 quil_crypto::storage_proof::parse_registration_root(&stored.registration_root)
                     .ok_or_else(|| {
@@ -2030,13 +2242,7 @@ pub fn commitment(
         let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
         let leaf = replicas
             .try_get_hash_leaf(slot.epoch, &leaf_id)?
-            .ok_or_else(|| {
-                QuilError::ExecutionUnavailable(format!(
-                    "no stored replica of leaf {} for epoch {}",
-                    hex::encode(&leaf_id),
-                    slot.epoch
-                ))
-            })?;
+            .ok_or_else(|| missing_replica(replicas, filter, slot.epoch, &leaf_id))?;
         let registered =
             quil_crypto::storage_proof::parse_registration_root(&leaf.registration_root)
                 .ok_or_else(|| {
@@ -2224,13 +2430,7 @@ pub fn prepare_member_seat(
             let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
             let stored = replicas
                 .get_hash_leaf(epoch + 2, &leaf_id)?
-                .ok_or_else(|| {
-                    QuilError::ExecutionUnavailable(format!(
-                        "no stored replica of leaf {} for epoch {}",
-                        hex::encode(&leaf_id),
-                        epoch + 2
-                    ))
-                })?;
+                .ok_or_else(|| missing_replica(replicas, filter, epoch + 2, &leaf_id))?;
             let find = || {
                 crate::storage_labels::installed()?
                     .find(epoch + 2, member, &leaf_id, |n| n == stored.n)
@@ -2930,6 +3130,253 @@ pub(crate) mod tests {
         assert!(
             captured.prove_binding(&short_claim).is_err(),
             "the member's own snapshot is not that data"
+        );
+    }
+
+    /// A seat's epoch replicas, encoded before a restart, settle after it
+    /// from the reopened store: encoded the epoch before, evicted below it,
+    /// the next epoch encoded from the same data, then the store dropped
+    /// and opened again as a restart does (2026-12-02: five seats logged
+    /// their leaves encoded and, after a restart, "no stored replica").
+    #[test]
+    fn a_seat_settles_from_replicas_encoded_before_a_restart() {
+        let crdt = test_crdt();
+        let app = [0x6Bu8; 32];
+        for d in 0u8..3 {
+            crdt.add_vertex(
+                &quil_hypergraph::Location {
+                    app_address: app,
+                    data_address: [d; 32],
+                },
+                &vec![d + 5; 500],
+            )
+            .unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let epoch = 3;
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch - 1));
+        let member = [0x5Cu8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ReplicaStore::new(Arc::new(quil_store::RocksDb::open(dir.path()).unwrap()));
+        let replicas = open();
+        let encode = |e: u64, replicas: &ReplicaStore| {
+            let captured = capture_at(&crdt, &app, e, &[current_source(&crdt, &app, e)]).unwrap();
+            encode_member(&captured, &member, replicas).unwrap();
+            let mut leaves = captured.prefixes.clone();
+            leaves.sort();
+            leaves
+        };
+        encode(epoch - 1, &replicas);
+        let leaves = encode(epoch, &replicas);
+        assert!(replicas.evict_below_epoch_once(epoch - 1, "test").unwrap());
+        encode(epoch + 1, &replicas);
+        let mut slot = quil_types::consensus::StorageSeatSlot {
+            epoch,
+            leaves: leaves.clone(),
+            registered_at: 300,
+            sealed_at: Some(301),
+            frames: 2,
+            accumulator: [0; 32],
+            chained: vec![(40, 331), (47, 336)],
+            open: true,
+        };
+        let beacons = [[0x31u8; 32], [0x33; 32]];
+        let roots: Vec<[u8; 32]> = [(40u64, beacons[0]), (47, beacons[1])]
+            .iter()
+            .map(|(frame, rho_n)| {
+                commitment(&replicas, &member, &app, &slot, *frame, rho_n).unwrap()
+            })
+            .collect();
+        slot.accumulator = quil_execution::global_intrinsic::storage_seat::chain(
+            [
+                (40u64, &beacons[0], &roots[0]),
+                (47, &beacons[1], &roots[1]),
+            ]
+            .into_iter()
+            .map(|(frame, rho_n, root)| (frame, &rho_n[..], root)),
+        );
+        // The input state the restart must keep: every leaf and the
+        // epoch's partition stored.
+        assert_eq!(
+            replicas.get_partition(epoch, &app).unwrap(),
+            Some(leaves.clone())
+        );
+        for prefix in &leaves {
+            let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(&app, prefix);
+            assert!(replicas.get_hash_leaf(epoch, &leaf_id).unwrap().is_some());
+        }
+
+        drop(replicas);
+        let reopened = open();
+        let seat = prepare_member_seat(
+            &reopened,
+            &member,
+            &app,
+            epoch,
+            None,
+            Some((&slot, &beacons)),
+        )
+        .unwrap_or_else(|error| panic!("RESTART-SETTLE: settling after a restart failed: {error}"));
+        assert_eq!(
+            seat.part.frames.iter().map(|f| f.root).collect::<Vec<_>>(),
+            roots,
+            "RESTART-ROOTS: the reopened replicas give the roots committed before the restart"
+        );
+    }
+
+    /// A settlement missing a replica names why the worker's store lacks
+    /// it (never encoded, leaf missing, evicted) and the epochs the store
+    /// holds; the store's opening logs those epochs (2026-12-02: twelve
+    /// seats failed 68 times each on "no stored replica" alone).
+    #[test]
+    fn a_missing_replica_names_why_the_store_lacks_it() {
+        let crdt = test_crdt();
+        let app = [0x6Cu8; 32];
+        for d in 0u8..2 {
+            crdt.add_vertex(
+                &quil_hypergraph::Location {
+                    app_address: app,
+                    data_address: [d; 32],
+                },
+                &vec![d + 3; 400],
+            )
+            .unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let epoch = 3;
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch - 1));
+        let member = [0x5Du8; 32];
+        let db: Arc<dyn quil_types::store::KvDb> =
+            Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let replicas = ReplicaStore::new(db.clone());
+        let captured =
+            capture_at(&crdt, &app, epoch, &[current_source(&crdt, &app, epoch)]).unwrap();
+        encode_member(&captured, &member, &replicas).unwrap();
+        let mut leaves = captured.prefixes.clone();
+        leaves.sort();
+        assert!(HeldReplicas::load(&replicas, &app, epoch, &leaves).is_ok());
+        let failed = |at: u64| match HeldReplicas::load(&replicas, &app, at, &leaves) {
+            Err(error) => {
+                assert!(is_missing_replica(&error), "{error}");
+                error.to_string()
+            }
+            Ok(_) => panic!("epoch {at}'s replicas loaded"),
+        };
+        let held = format!("holds epochs {epoch} (1 shards, {} leaves)", leaves.len());
+
+        let text = failed(epoch + 1);
+        assert!(text.contains("never encoded"), "GAP-NOT-ENCODED: {text}");
+        assert!(text.contains(&held), "GAP-HELD: {text}");
+
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        {
+            let _logs = logs.install();
+            log_held_replicas(7, &db);
+        }
+        let opened = logs.lines_with("worker replica store opened");
+        assert_eq!(opened.len(), 1, "STORE-OPENED-UNLOGGED");
+        assert!(opened[0].contains(&held[13..]), "{opened:?}");
+
+        let first = quil_execution::global_intrinsic::leaf_id_bytes(&app, &leaves[0]);
+        replicas.delete(epoch, &first).unwrap();
+        let text = failed(epoch);
+        assert!(
+            text.contains("leaf missing: the shard's partition"),
+            "GAP-LEAF: {text}"
+        );
+
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        let text = failed(epoch);
+        assert!(
+            text.contains(&format!("store below epoch {}", epoch + 1)),
+            "GAP-EVICTED: {text}"
+        );
+        assert!(text.contains("holds epochs none"), "{text}");
+    }
+
+    /// A settlement failing on a missing replica warns once and is held
+    /// until its store changes; tried again then, failing again is
+    /// counted; found, or its window closed, it ends with a line (2026-12-02:
+    /// each seat's failure warned every few frames for hours).
+    #[test]
+    fn a_settlement_failing_on_a_missing_replica_is_held_until_its_store_changes() {
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let (member, filter, epoch) = ([0x5Eu8; 32], vec![0x6Du8; 32], 3);
+        let missing =
+            || -> Result<()> { Err(missing_replica(&replicas, &filter, epoch, &[0; 32])) };
+        let held = |epoch| settlement_held_for_replica(&replicas, &member, &filter, epoch);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        assert!(!held(epoch), "nothing held before a failure");
+
+        assert!(note_settlement_outcome(
+            replicas.generation(),
+            &member,
+            &filter,
+            epoch,
+            &missing()
+        ));
+        assert!(
+            held(epoch),
+            "HOLD-MISSING: a settlement failing on a missing replica is queued again unchanged"
+        );
+        assert!(held(epoch));
+        let other: Result<()> = Err(QuilError::ExecutionUnavailable("busy".into()));
+        assert!(!note_settlement_outcome(
+            replicas.generation(),
+            &member,
+            &filter,
+            epoch + 1,
+            &other
+        ));
+        assert!(!held(epoch + 1), "another failure is not held");
+
+        replicas.put_partition(epoch, &filter, &[vec![1]]).unwrap();
+        assert!(!held(epoch), "HOLD-STALE: held after its store changed");
+        let generation = replicas.generation();
+        assert!(note_settlement_outcome(
+            generation,
+            &member,
+            &filter,
+            epoch,
+            &missing()
+        ));
+        assert!(held(epoch));
+        assert!(!note_settlement_outcome(
+            generation,
+            &member,
+            &filter,
+            epoch,
+            &Ok(())
+        ));
+        assert!(!held(epoch), "a settlement prepared is not held");
+
+        assert_eq!(
+            logs.lines_with("storage settlement cannot be prepared")
+                .len(),
+            1,
+            "HOLD-WARNS: a held settlement warns once"
+        );
+        let found = logs.lines_with("storage settlement replica found again");
+        assert_eq!(found.len(), 1, "HOLD-END-UNLOGGED");
+        assert!(found[0].contains("repeats=4"), "HOLD-REPEATS: {found:?}");
+
+        let later = epoch + 1;
+        assert!(note_settlement_outcome(
+            replicas.generation(),
+            &member,
+            &filter,
+            later,
+            &missing()
+        ));
+        let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(later);
+        note_global_frame(until);
+        assert!(!held(later), "a closed window holds nothing");
+        assert_eq!(
+            logs.lines_with("its window closed with the replica still missing")
+                .len(),
+            1,
+            "HOLD-CLOSE-UNLOGGED"
         );
     }
 

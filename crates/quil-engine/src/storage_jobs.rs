@@ -104,6 +104,9 @@ mod frame_verifier_tests;
 /// The lane of the node's epoch proofs (`storage_epoch_batch`).
 pub const EPOCH_PROOF_LANE: &[u8] = b"epoch proofs";
 
+/// The label of a seat's settlement part, prepared in a lane of its own.
+pub const SETTLEMENT_PART: &str = "settlement part";
+
 /// Memory one proof verifier child is given: the largest resident size
 /// recorded for a depth-32 child (2.73 GB) plus margin. A Mac reserves it
 /// per check from the job admission, and its worker count leaves room for
@@ -542,6 +545,16 @@ impl Jobs {
                 ),
                 _ => {}
             },
+            // Warned once by its seat's line
+            // (`storage_snapshot::note_settlement_outcome`), and not tried
+            // again until the store changes.
+            Err(error)
+                if label == SETTLEMENT_PART
+                    && crate::storage_snapshot::is_missing_replica(&error) =>
+            {
+                info!(label, lane = %shown, %error,
+                    "storage settlement part failed on a replica this worker's store does not hold; held until the store changes")
+            }
             Err(error) => {
                 warn!(label, lane = %shown, %error, "storage snapshot job failed; it is tried again when next needed")
             }
@@ -3306,6 +3319,50 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const SOON: Duration = Duration::from_secs(10);
     const NOT_YET: Duration = Duration::from_millis(300);
+
+    /// A settlement part failing on a replica its worker's store does not
+    /// hold is logged at info: its seat's line warns once
+    /// (`storage_snapshot::note_settlement_outcome`). Any other part
+    /// failing so still warns.
+    #[test]
+    fn a_settlement_part_missing_a_replica_warns_through_its_seat_alone() {
+        let jobs = Jobs::default();
+        let shown = "736574746c656d656e74";
+        let missing = || {
+            Err(QuilError::ExecutionUnavailable(format!(
+                "{} 00 for epoch 7 (never encoded)",
+                crate::storage_snapshot::MISSING_REPLICA
+            )))
+        };
+        let settled = super::frame_verifier_tests::logged(|| {
+            for _ in 0..3 {
+                let key = (b"settlement".to_vec(), SETTLEMENT_PART);
+                jobs.job_ended(
+                    key,
+                    Some(7),
+                    SETTLEMENT_PART,
+                    shown,
+                    Instant::now(),
+                    missing(),
+                );
+            }
+        });
+        assert!(
+            !settled.contains("WARN"),
+            "MISSING-JOB-WARNED: a settlement part's missing replica warned as a failed job:\n{settled}"
+        );
+        assert_eq!(
+            settled.matches("held until the store changes").count(),
+            3,
+            "{settled}"
+        );
+        let sealed = super::frame_verifier_tests::logged(|| {
+            let label = "epoch proof part";
+            let key = (b"seal".to_vec(), label);
+            jobs.job_ended(key, Some(7), label, shown, Instant::now(), missing());
+        });
+        assert!(sealed.contains("WARN"), "{sealed}");
+    }
 
     /// A job that waits three times, then is done, logs at info its wait's
     /// start and its end, once each, and warns of no failure (2026-11-19:

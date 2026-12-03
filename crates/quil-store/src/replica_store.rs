@@ -1227,6 +1227,57 @@ fn evicted_below() -> std::sync::MutexGuard<'static, EvictedBelow> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+type Generations = HashMap<usize, (std::sync::Weak<dyn KvDb>, u64)>;
+
+/// The changes to each open store's leaf records, partitions and
+/// evictions in this process ([`ReplicaStore::generation`]), by store, held
+/// weakly as [`LeafCache`] holds its stores.
+fn generations() -> std::sync::MutexGuard<'static, Generations> {
+    static GENERATIONS: OnceLock<Mutex<Generations>> = OnceLock::new();
+    GENERATIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a store holds of one epoch ([`ReplicaStore::held_epochs`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldEpoch {
+    pub epoch: u64,
+    /// Shards whose leaf partition it stores for the epoch.
+    pub shards: u64,
+    /// Leaves those partitions list.
+    pub leaves: u64,
+    /// Whether it stores any leaf record of the epoch.
+    pub leaf_records: bool,
+}
+
+impl std::fmt::Display for HeldEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({} shards, {} leaves{})",
+            self.epoch,
+            self.shards,
+            self.leaves,
+            if self.leaf_records {
+                ""
+            } else {
+                ", no leaf record"
+            }
+        )
+    }
+}
+
+/// A leaf's records at one epoch ([`ReplicaStore::leaf_records`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeafRecords {
+    /// A [`HASH_LEAF`] record: whole, or an alias.
+    pub whole: bool,
+    /// A [`LEAF_RUNS`] record.
+    pub runs: bool,
+}
+
 /// The last compaction of a store's evicted range in this process
 /// ([`compact_evicted`]), or, before one, its first eviction left
 /// uncompacted.
@@ -1478,7 +1529,9 @@ impl ReplicaStore {
         let record = HashLeaf::encode_runs(epoch, &runs, &body[1..]);
         let txn = self.db.new_batch(false)?;
         self.put_record(&*txn, epoch, leaf_id, &record, &runs)?;
-        txn.commit()
+        let committed = txn.commit();
+        self.changed();
+        committed
     }
 
     /// Put `record`, a leaf's at `epoch` whose chunks lie where `runs`
@@ -1658,6 +1711,7 @@ impl ReplicaStore {
         txn.delete(&meta_key(HASH_LEAF_SOURCE, epoch, leaf_id))?;
         txn.commit()?;
         forget_leaves(|e, id| e == epoch && id == leaf_id);
+        self.changed();
         Ok(true)
     }
 
@@ -1806,6 +1860,104 @@ impl ReplicaStore {
     /// This store, for the leaf cache: handles share the `Arc`.
     fn identity(&self) -> usize {
         Arc::as_ptr(&self.db) as *const () as usize
+    }
+
+    /// Note a change to this store's leaf records, partitions or
+    /// evictions ([`Self::generation`]).
+    fn changed(&self) {
+        let mut generations = generations();
+        generations.retain(|_, (open, _)| open.strong_count() > 0);
+        generations
+            .entry(self.identity())
+            .or_insert_with(|| (Arc::downgrade(&self.db), 0))
+            .1 += 1;
+    }
+
+    /// The changes to this store's leaf records, partitions and evictions
+    /// in this process: a lookup that found no leaf finds none again until
+    /// it moves. Every handle of the store shares it.
+    pub fn generation(&self) -> u64 {
+        match generations().get(&self.identity()) {
+            Some((open, generation)) if open.strong_count() > 0 => *generation,
+            _ => 0,
+        }
+    }
+
+    /// The epoch this store was last evicted below in this process
+    /// ([`Self::evict_below_epoch_once`]), if it was.
+    pub fn evicted_floor(&self) -> Option<u64> {
+        match evicted_below().get(&self.identity()) {
+            Some((open, below)) if open.strong_count() > 0 => Some(*below),
+            _ => None,
+        }
+    }
+
+    /// The records this store holds of `leaf_id` at `epoch`, read by key
+    /// alone: whether its chunks are all kept is [`Self::get_hash`]'s.
+    pub fn leaf_records(&self, epoch: u64, leaf_id: &[u8]) -> Result<LeafRecords> {
+        let held = |key: Vec<u8>| -> Result<bool> {
+            let mut end = key.clone();
+            end.push(0);
+            Ok(self.db.first_key_in(&key, &end)?.is_some())
+        };
+        Ok(LeafRecords {
+            whole: held(leaf_key(epoch, leaf_id))?,
+            runs: held(runs_key(epoch, leaf_id))?,
+        })
+    }
+
+    /// The epochs this store holds, oldest first, at most `most` of them:
+    /// each with the shards whose partitions it stores and whether it
+    /// stores any leaf record. Reads the partitions and one key per epoch
+    /// of each leaf record kind, never a leaf's value.
+    pub fn held_epochs(&self, most: usize) -> Result<Vec<HeldEpoch>> {
+        let mut held = std::collections::BTreeMap::<u64, HeldEpoch>::new();
+        let mut iter = self.db.new_iter(
+            &meta_key(PARTITION, 0, &[]),
+            &meta_key(PARTITION + 1, 0, &[]),
+        )?;
+        let mut ok = iter.first();
+        while ok {
+            if let Some(epoch) = iter.key().get(3..11) {
+                let epoch = u64::from_be_bytes(epoch.try_into().expect("8 bytes"));
+                let leaves = iter
+                    .value()
+                    .get(..4)
+                    .map_or(0, |n| u32::from_be_bytes(n.try_into().expect("4 bytes")));
+                let entry = held.entry(epoch).or_insert(HeldEpoch {
+                    epoch,
+                    ..Default::default()
+                });
+                entry.shards += 1;
+                entry.leaves += u64::from(leaves);
+            }
+            ok = iter.next();
+        }
+        iter.close()?;
+        for kind in [HASH_LEAF, LEAF_RUNS] {
+            let upper = meta_key(kind + 1, 0, &[]);
+            let mut from = 0u64;
+            for _ in 0..most.max(1) * 4 {
+                let Some(key) = self.db.first_key_in(&meta_key(kind, from, &[]), &upper)? else {
+                    break;
+                };
+                let Some(epoch) = key.get(3..11) else {
+                    break;
+                };
+                let epoch = u64::from_be_bytes(epoch.try_into().expect("8 bytes"));
+                held.entry(epoch)
+                    .or_insert(HeldEpoch {
+                        epoch,
+                        ..Default::default()
+                    })
+                    .leaf_records = true;
+                let Some(next) = epoch.checked_add(1) else {
+                    break;
+                };
+                from = next;
+            }
+        }
+        Ok(held.into_values().take(most).collect())
     }
 
     fn hash_leaf(&self, epoch: u64, leaf_id: &[u8], wait: bool) -> Result<Option<Arc<HashLeaf>>> {
@@ -2067,7 +2219,9 @@ impl ReplicaStore {
                 value.extend_from_slice(&nibble.to_be_bytes());
             }
         }
-        self.db.set(&meta_key(PARTITION, epoch, filter), &value)
+        self.db.set(&meta_key(PARTITION, epoch, filter), &value)?;
+        self.changed();
+        Ok(())
     }
 
     /// The leaf prefixes [`Self::put_partition`] recorded, or `None`.
@@ -2160,7 +2314,9 @@ impl ReplicaStore {
                 &chunk_key(epoch, leaf_id, u32::MAX),
             )?;
         }
-        self.db.delete(&replica_key(epoch, leaf_id))
+        let deleted = self.db.delete(&replica_key(epoch, leaf_id));
+        self.changed();
+        deleted
     }
 
     /// Drop every replica for an epoch strictly below `keep_from` — called
@@ -2262,6 +2418,7 @@ impl ReplicaStore {
         // counts as neither dead nor kept.
         let blobs = self.db.blob_file_bytes();
         self.compact_evicted_in_background(keep_from, kept, above, blobs, store);
+        self.changed();
         Ok(())
     }
 
@@ -2398,6 +2555,63 @@ mod tests {
     ) {
         s.put_hash(epoch, leaf_id, replica, cap, root).unwrap();
         s.put_hash_source(epoch, leaf_id, source).unwrap();
+    }
+
+    /// A store lists the epochs it holds, oldest first and at most as many
+    /// as asked: each with its partitions' shards and leaves and whether a
+    /// leaf record is stored; its leaf records read by key; and every
+    /// write of a leaf record, partition or eviction moves its generation.
+    #[test]
+    fn a_store_lists_the_epochs_it_holds_and_counts_its_changes() {
+        let s = store();
+        assert_eq!(s.held_epochs(8).unwrap(), vec![]);
+        let (nodes, cap) = hash_leaf(CHUNK_NODES as usize + 3, 7);
+        let mut generation = s.generation();
+        let mut moved = |s: &ReplicaStore, what: &str| {
+            let now = s.generation();
+            assert!(now > generation, "GENERATION-STILL: {what} did not move it");
+            generation = now;
+        };
+        s.put_partition(4, b"shard a", &[vec![0], vec![1]]).unwrap();
+        moved(&s, "a partition");
+        s.put_partition(4, b"shard b", &[vec![2]]).unwrap();
+        s.put_partition(6, b"shard a", &[vec![0]]).unwrap();
+        s.put_hash(4, b"leaf", &nodes, &cap, &[]).unwrap();
+        moved(&s, "a leaf record");
+        s.put_hash(5, b"leaf", &nodes, &cap, &[]).unwrap();
+        let held = |epoch, shards, leaves, leaf_records| HeldEpoch {
+            epoch,
+            shards,
+            leaves,
+            leaf_records,
+        };
+        assert_eq!(
+            s.held_epochs(8).unwrap(),
+            vec![
+                held(4, 2, 3, true),
+                held(5, 0, 0, true),
+                held(6, 1, 1, false)
+            ],
+            "HELD-EPOCHS"
+        );
+        assert_eq!(s.held_epochs(2).unwrap().len(), 2, "bounded");
+        assert_eq!(
+            s.held_epochs(8).unwrap()[2].to_string(),
+            "6 (1 shards, 1 leaves, no leaf record)"
+        );
+        assert!(s.leaf_records(4, b"leaf").unwrap() != LeafRecords::default());
+        assert_eq!(s.leaf_records(6, b"leaf").unwrap(), LeafRecords::default());
+        s.delete(5, b"leaf").unwrap();
+        moved(&s, "a deletion");
+        assert_eq!(s.evicted_floor(), None);
+        assert!(s.evict_below_epoch_once(5, "test").unwrap());
+        moved(&s, "an eviction");
+        assert_eq!(s.evicted_floor(), Some(5));
+        assert_eq!(
+            s.held_epochs(8).unwrap(),
+            vec![held(6, 1, 1, false)],
+            "HELD-AFTER-EVICTION"
+        );
     }
 
     #[test]
