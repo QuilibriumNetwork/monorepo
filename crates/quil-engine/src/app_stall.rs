@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use quil_cw_consensus::adapters::{Decisions, ViewSigners};
 
+use crate::app_engine::SILENT_LISTED;
+
 /// The shortest time without a finalization that is logged: shard frames
 /// finalize about every 10 s, and a gap past 40 s is rarer than one in a
 /// hundred.
@@ -308,6 +310,155 @@ pub(crate) fn indices(members: &[u32]) -> String {
     listed
 }
 
+/// The first [`SILENT_LISTED`] of `members`, each as `label` names it,
+/// built for the listed members alone; the rest are counted by the caller.
+pub(crate) fn listed_labels(
+    members: impl IntoIterator<Item = usize>,
+    label: impl FnMut(usize) -> String,
+) -> Vec<String> {
+    members.into_iter().take(SILENT_LISTED).map(label).collect()
+}
+
+/// When this engine last saw a GLOBAL state sync stop withholding its
+/// state, to within the period of its polls: the commit that unlists the
+/// sync's last partly installed scope or ends its hold
+/// ([`quil_hypergraph::HypergraphCrdt::sync_completions`]). A one-chunk
+/// sync without a hold withholds nothing and is not seen.
+pub(crate) struct InstallClock {
+    seen: u64,
+    last: Option<Instant>,
+}
+
+impl InstallClock {
+    /// A clock that has seen `count` completions: set only once the count
+    /// moves past it.
+    pub(crate) fn new(count: u64) -> Self {
+        Self {
+            seen: count,
+            last: None,
+        }
+    }
+
+    /// The completion count is `count` at `now`: a count that moved since
+    /// the last poll is stamped `now`.
+    pub(crate) fn poll(&mut self, count: u64, now: Instant) {
+        if count != self.seen {
+            self.seen = count;
+            self.last = Some(now);
+        }
+    }
+
+    /// Since the last completion seen, at `now`; `None` before any.
+    pub(crate) fn since(&self, now: Instant) -> Option<Duration> {
+        self.last.map(|last| now.saturating_duration_since(last))
+    }
+}
+
+/// How the members voted in one view, by count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VoteCounts {
+    pub notarize: usize,
+    pub nullify: usize,
+    pub finalize: usize,
+}
+
+impl VoteCounts {
+    pub(crate) fn of(signers: &ViewSigners) -> Self {
+        Self {
+            notarize: signers.notarize.len(),
+            nullify: signers.nullify.len(),
+            finalize: signers.finalize.len(),
+        }
+    }
+}
+
+/// The votes of the view a stall line names and of the view before it,
+/// whose timeout has passed, with that view's nullifying members.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewVotes {
+    pub now: Option<VoteCounts>,
+    pub prev: Option<VoteCounts>,
+    /// The first members that voted to nullify the view before
+    /// ([`listed_labels`]); `prev`'s nullify count counts them all.
+    pub prev_nullifiers: Vec<String>,
+}
+
+/// What tells the causes of a burst of stalls apart (diagnostic): this
+/// worker's own GLOBAL state sync, active now or installed during the
+/// stall; the distance from the GLOBAL epoch boundary; and the members'
+/// votes in the views at hand. Rendered as `key=value` pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StallContext {
+    /// A GLOBAL state sync has installed some of its chunks but not the
+    /// last; `None` without GLOBAL state of this engine's own, or unread.
+    pub global_sync_active: Option<bool>,
+    /// Since a GLOBAL state sync last stopped withholding its state
+    /// ([`InstallClock`]).
+    pub since_global_withhold_end: Option<Duration>,
+    /// The latest GLOBAL frame this node holds a header of.
+    pub global_frame: Option<u64>,
+    /// GLOBAL frames per epoch.
+    pub epoch_frames: u64,
+    /// `None` on a line that names no view.
+    pub views: Option<ViewVotes>,
+}
+
+impl StallContext {
+    pub(crate) fn frames_since_epoch_start(&self) -> Option<u64> {
+        self.global_frame
+            .and_then(|frame| frame.checked_rem(self.epoch_frames))
+    }
+}
+
+impl std::fmt::Display for StallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let or_none =
+            |value: Option<u64>| value.map_or_else(|| "none".to_string(), |v| v.to_string());
+        let active = match self.global_sync_active {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        write!(
+            f,
+            "global_sync_active={active} secs_since_global_withhold_end={} global_frame={} \
+             frames_since_epoch_start={}",
+            or_none(self.since_global_withhold_end.map(|since| since.as_secs())),
+            or_none(self.global_frame),
+            or_none(self.frames_since_epoch_start()),
+        )?;
+        let Some(views) = &self.views else {
+            return Ok(());
+        };
+        for (name, votes) in [("view", views.now), ("prev_view", views.prev)] {
+            match votes {
+                Some(votes) => write!(
+                    f,
+                    " {name}_notarize={} {name}_nullify={} {name}_finalize={}",
+                    votes.notarize, votes.nullify, votes.finalize
+                )?,
+                None => write!(f, " {name}_votes=none")?,
+            }
+        }
+        let listed = &views.prev_nullifiers;
+        let unlisted = views
+            .prev
+            .map_or(0, |prev| prev.nullify)
+            .saturating_sub(listed.len());
+        let mut listed = listed.join("; ");
+        if unlisted > 0 {
+            if !listed.is_empty() {
+                listed.push_str("; ");
+            }
+            listed.push_str(&format!("+{unlisted}"));
+        }
+        if listed.is_empty() {
+            listed.push_str("none");
+        }
+        write!(f, " prev_view_nullifiers={listed}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +720,101 @@ mod tests {
             None
         });
         assert_eq!(scanned.into_inner(), (996..=1_000).collect::<Vec<_>>());
+    }
+
+    /// A stall line's context renders each cause field, `none` or
+    /// `unknown` for what is not known, and lists the first
+    /// [`SILENT_LISTED`] nullifying members, labelling only those and
+    /// counting the rest: every member of a 25-member committee is named.
+    #[test]
+    fn a_stall_context_renders_its_cause_fields_and_bounds_its_nullifiers() {
+        let label = |member: usize| format!("{member} {member:016x}");
+        let context = |nullifiers: usize| {
+            let mut labelled = 0;
+            let prev_nullifiers = listed_labels(0..nullifiers, |member| {
+                labelled += 1;
+                label(member)
+            });
+            let nullify = (0..nullifiers as u32).collect::<Vec<_>>();
+            let context = StallContext {
+                global_sync_active: Some(true),
+                since_global_withhold_end: Some(Duration::from_millis(42_900)),
+                global_frame: Some(5 * 720 + 3),
+                epoch_frames: 720,
+                views: Some(ViewVotes {
+                    now: Some(VoteCounts::of(&view(&[], &[0, 1, 2], &[]))),
+                    prev: Some(VoteCounts::of(&view(&[4], &nullify, &[4]))),
+                    prev_nullifiers,
+                }),
+            };
+            (context.to_string(), labelled)
+        };
+        let line = |nullifiers: usize, listed: &str| {
+            format!(
+                "global_sync_active=true secs_since_global_withhold_end=42 global_frame=3603 \
+                 frames_since_epoch_start=3 view_notarize=0 view_nullify=3 view_finalize=0 \
+                 prev_view_notarize=1 prev_view_nullify={nullifiers} prev_view_finalize=1 \
+                 prev_view_nullifiers={listed}"
+            )
+        };
+        let names = |members: std::ops::Range<usize>| members.map(label).collect::<Vec<_>>();
+        assert_eq!(
+            context(25),
+            (line(25, &names(0..25).join("; ")), 25),
+            "stall context fields or nullifier bound wrong"
+        );
+        assert_eq!(
+            context(40),
+            (
+                line(40, &format!("{}; +8", names(0..SILENT_LISTED).join("; "))),
+                SILENT_LISTED
+            ),
+            "stall context fields or nullifier bound wrong"
+        );
+        let unknown = StallContext {
+            epoch_frames: 720,
+            views: Some(ViewVotes::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            unknown.to_string(),
+            "global_sync_active=unknown secs_since_global_withhold_end=none global_frame=none \
+             frames_since_epoch_start=none view_votes=none prev_view_votes=none \
+             prev_view_nullifiers=none"
+        );
+        let ended = StallContext {
+            global_sync_active: Some(false),
+            global_frame: Some(720),
+            epoch_frames: 720,
+            ..Default::default()
+        };
+        assert_eq!(
+            ended.to_string(),
+            "global_sync_active=false secs_since_global_withhold_end=none global_frame=720 \
+             frames_since_epoch_start=0"
+        );
+    }
+
+    /// A completion is stamped at the first poll after it, once;
+    /// completions before the clock was made are not counted.
+    #[test]
+    fn an_install_is_stamped_at_the_poll_after_it_completes() {
+        let mut clock = InstallClock::new(1);
+        let start = Instant::now();
+        clock.poll(1, start);
+        assert_eq!(
+            clock.since(start + 5 * SECOND),
+            None,
+            "install stamped without a completion"
+        );
+        clock.poll(2, start + 10 * SECOND);
+        clock.poll(2, start + 20 * SECOND);
+        assert_eq!(
+            clock.since(start + 25 * SECOND),
+            Some(15 * SECOND),
+            "install stamped without a completion"
+        );
+        clock.poll(3, start + 30 * SECOND);
+        assert_eq!(clock.since(start + 31 * SECOND), Some(SECOND));
     }
 }
