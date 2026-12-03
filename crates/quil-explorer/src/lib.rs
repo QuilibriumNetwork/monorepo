@@ -24,6 +24,7 @@ use axum::{
 };
 use parking_lot::{Mutex, RwLock};
 
+mod conn;
 pub mod discovery;
 pub mod handlers;
 pub mod message_ring;
@@ -233,6 +234,91 @@ impl ExplorerState {
 /// 503 at once instead of waiting behind slow store reads.
 pub const MAX_IN_FLIGHT: usize = 64;
 
+/// Connections the explorer keeps open at once; one beyond them is closed
+/// as soon as it is accepted. [`HEADER_READ_TIMEOUT`] closes idle ones and
+/// [`WRITE_DEADLINE`] unread ones, so a client keeps a slot only while it
+/// sends requests and reads their responses.
+pub const MAX_CONNECTIONS: usize = 256;
+
+/// A response not written out this long after its request arrived fails
+/// and its connection closes, freeing what the response held (a
+/// `/messages` body's share of its budget): a client that never reads
+/// cannot hold memory, or the body budget, for longer.
+pub const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A connection that sends no complete request head this long after it
+/// opens or its last response is closed (hyper's default, set explicitly).
+pub const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A spell of refusals is logged at most this often.
+pub(crate) const REFUSAL_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A spell of refusals (503s, closed connections), for a bounded operator
+/// log: the first refusal after service is logged at once, later ones as
+/// a count at most once per [`REFUSAL_LOG_INTERVAL`], and the first
+/// success after them ends the spell with its total.
+#[derive(Debug, Default)]
+pub(crate) struct RefusalLog {
+    spell: Option<RefusalSpell>,
+}
+
+#[derive(Debug)]
+struct RefusalSpell {
+    began: Instant,
+    logged: Instant,
+    unlogged: u64,
+    total: u64,
+}
+
+/// What a refusal asks the caller to log.
+pub(crate) enum Refused {
+    /// A spell began: log it.
+    Began,
+    /// `refused` since the last line, `total` in a spell of `secs`.
+    Continues { refused: u64, total: u64, secs: u64 },
+    /// Counted for a later line.
+    Counted,
+}
+
+/// An ended spell: `total` refusals over `secs`.
+pub(crate) struct SpellEnd {
+    pub(crate) total: u64,
+    pub(crate) secs: u64,
+}
+
+impl RefusalLog {
+    pub(crate) fn refused(&mut self, now: Instant) -> Refused {
+        let Some(spell) = self.spell.as_mut() else {
+            self.spell = Some(RefusalSpell {
+                began: now,
+                logged: now,
+                unlogged: 0,
+                total: 1,
+            });
+            return Refused::Began;
+        };
+        spell.total += 1;
+        spell.unlogged += 1;
+        if now.saturating_duration_since(spell.logged) < REFUSAL_LOG_INTERVAL {
+            return Refused::Counted;
+        }
+        spell.logged = now;
+        Refused::Continues {
+            refused: std::mem::take(&mut spell.unlogged),
+            total: spell.total,
+            secs: now.saturating_duration_since(spell.began).as_secs(),
+        }
+    }
+
+    /// Something was served: the spell, if one was on, ends.
+    pub(crate) fn served(&mut self, now: Instant) -> Option<SpellEnd> {
+        self.spell.take().map(|spell| SpellEnd {
+            total: spell.total,
+            secs: now.saturating_duration_since(spell.began).as_secs(),
+        })
+    }
+}
+
 /// Worker threads of the explorer's own runtime ([`serve`]). Its handlers
 /// read the stores synchronously: on these threads a slow or heavy request
 /// delays other explorer requests, not the node's consensus and sync.
@@ -284,33 +370,76 @@ pub fn router(state: ExplorerState) -> Router {
         .route("/keys/identity/:addr", any(handlers::handle_key_identity))
         .route("/keys/prover/:addr", any(handlers::handle_key_prover))
         .layer(axum::middleware::from_fn_with_state(
-            Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
+            Arc::new(InFlight::new(MAX_IN_FLIGHT)),
             limit_in_flight,
         ))
         .layer(axum::middleware::from_fn(cors_layer))
         .with_state(state)
 }
 
-/// Answer 503 while `permits` requests are already being served.
+/// The requests being served, and the log of those refused.
+struct InFlight {
+    permits: tokio::sync::Semaphore,
+    refusals: Mutex<RefusalLog>,
+}
+
+impl InFlight {
+    fn new(permits: usize) -> Self {
+        Self {
+            permits: tokio::sync::Semaphore::new(permits),
+            refusals: Mutex::new(RefusalLog::default()),
+        }
+    }
+}
+
+/// Answer 503 while its maximum of requests are already being served.
 async fn limit_in_flight(
-    axum::extract::State(permits): axum::extract::State<Arc<tokio::sync::Semaphore>>,
+    axum::extract::State(in_flight): axum::extract::State<Arc<InFlight>>,
     req: Request,
     next: Next,
 ) -> Response {
-    match permits.try_acquire() {
-        Ok(_serving) => next.run(req).await,
-        Err(_) => handlers::busy(
+    let now = Instant::now();
+    let Ok(_serving) = in_flight.permits.try_acquire() else {
+        match in_flight.refusals.lock().refused(now) {
+            Refused::Began => tracing::warn!(
+                max_in_flight = MAX_IN_FLIGHT,
+                "explorer answers 503: it is serving its maximum of requests at once \
+                 (slow store reads or a burst of clients; clients retry after 1 s)",
+            ),
+            Refused::Continues {
+                refused,
+                total,
+                secs,
+            } => tracing::warn!(
+                refused,
+                total,
+                over_secs = secs,
+                max_in_flight = MAX_IN_FLIGHT,
+                "explorer still answers 503: it is serving its maximum of requests at once",
+            ),
+            Refused::Counted => {}
+        }
+        return handlers::busy(
             "the explorer is serving its maximum of requests; retry shortly",
             1,
-        ),
+        );
+    };
+    if let Some(spell) = in_flight.refusals.lock().served(now) {
+        tracing::info!(
+            refused = spell.total,
+            over_secs = spell.secs,
+            "explorer serves requests again after refusing those beyond its maximum at once",
+        );
     }
+    next.run(req).await
 }
 
 /// Run the explorer HTTP server on `listener` until `shutdown` resolves.
 /// The caller wires `shutdown` to the lifecycle supervisor's cancellation
 /// token (graceful shutdown, like the gRPC servers). The server runs on its
 /// own runtime of [`HTTP_WORKERS`] threads, so requests never occupy the
-/// node's runtime workers.
+/// node's runtime workers. It serves HTTP/1 within [`MAX_CONNECTIONS`],
+/// [`HEADER_READ_TIMEOUT`] and [`WRITE_DEADLINE`].
 pub async fn serve(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -329,9 +458,8 @@ pub async fn serve(
                 .and_then(|runtime| {
                     runtime.block_on(async move {
                         let listener = tokio::net::TcpListener::from_std(listener)?;
-                        axum::serve(listener, router)
-                            .with_graceful_shutdown(shutdown)
-                            .await
+                        conn::serve_connections(listener, router, shutdown).await;
+                        Ok::<(), std::io::Error>(())
                     })
                 });
             let _ = done.send(result);
@@ -420,24 +548,24 @@ mod tests {
 
     #[tokio::test]
     async fn requests_beyond_the_limit_are_answered_busy() {
-        let limited = |permits: Arc<tokio::sync::Semaphore>| {
+        let limited = |in_flight: Arc<InFlight>| {
             Router::new().route("/x", any(|| async { "ok" })).layer(
-                axum::middleware::from_fn_with_state(permits, limit_in_flight),
+                axum::middleware::from_fn_with_state(in_flight, limit_in_flight),
             )
         };
         let get = || Request::builder().uri("/x").body(Body::empty()).unwrap();
         // Every permit taken: the request is answered at once, not queued.
-        let full = limited(Arc::new(tokio::sync::Semaphore::new(0)))
+        let full = limited(Arc::new(InFlight::new(0)))
             .oneshot(get())
             .await
             .unwrap();
         assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(full.headers()["Retry-After"], "1");
-        let permits = Arc::new(tokio::sync::Semaphore::new(1));
-        let served = limited(permits.clone()).oneshot(get()).await.unwrap();
+        let in_flight = Arc::new(InFlight::new(1));
+        let served = limited(in_flight.clone()).oneshot(get()).await.unwrap();
         assert_eq!(served.status(), StatusCode::OK);
         assert_eq!(
-            permits.available_permits(),
+            in_flight.permits.available_permits(),
             1,
             "a served request returns its permit"
         );

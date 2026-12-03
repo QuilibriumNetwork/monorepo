@@ -42,6 +42,10 @@ const PROVER_CACHE_TTL: Duration = Duration::from_secs(180);
 /// paths and queries, so it is bounded: once full of live entries, further
 /// bodies are served uncached until entries expire.
 pub(crate) const CACHE_MAX_ENTRIES: usize = 1024;
+
+/// Bytes of live bodies the response cache holds: by its entry count alone,
+/// 1024 large `/provers` bodies could stay in memory together.
+pub(crate) const CACHE_MAX_BYTES: usize = 64 << 20;
 /// How long a client is asked to wait while a full token scan runs.
 const TOKEN_SCAN_RETRY_SECS: u64 = 5;
 /// Longest a prover snapshot serves requests at its frame (one GLOBAL
@@ -309,19 +313,7 @@ fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
 /// The `/messages` JSON, written straight into one buffer: an array of
 /// objects with hex fields, then a newline (as `json_value` would produce).
 fn render_messages(records: &[crate::RecentMessage]) -> Vec<u8> {
-    let size: usize = records
-        .iter()
-        .map(|r| {
-            2 * (r.from.len()
-                + r.bitmask.len()
-                + r.seqno.len()
-                + r.signature.len()
-                + r.key.len()
-                + r.data.len())
-                + 140
-        })
-        .sum();
-    let mut out = Vec::with_capacity(size + 3);
+    let mut out = Vec::with_capacity(crate::message_ring::body_bound(records));
     out.push(b'[');
     for (i, r) in records.iter().enumerate() {
         if i > 0 {
@@ -897,7 +889,8 @@ fn cache_put(state: &ExplorerState, key: String, body: Vec<u8>) {
 /// only skips them, so every distinct key (each `/provers` filter and
 /// status combination, each shard detail) would otherwise keep its body
 /// for the node's lifetime. A new key finding [`CACHE_MAX_ENTRIES`] live
-/// entries is not cached.
+/// entries is not cached, nor a body the live ones leave no room for
+/// within [`CACHE_MAX_BYTES`].
 fn cache_insert(
     cache: &mut HashMap<String, (Instant, Vec<u8>)>,
     now: Instant,
@@ -906,6 +899,14 @@ fn cache_insert(
 ) {
     cache.retain(|_, (expiry, _)| *expiry > now);
     if cache.len() >= CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        return;
+    }
+    let others: usize = cache
+        .iter()
+        .filter(|(k, _)| **k != key)
+        .map(|(_, (_, b))| b.len())
+        .sum();
+    if others + body.len() > CACHE_MAX_BYTES {
         return;
     }
     cache.insert(key, (now + PROVER_CACHE_TTL, body));
@@ -3728,6 +3729,297 @@ mod tests {
         // Once the responses are gone, their share returns.
         drop(held);
         assert_eq!(get("8").await.status(), StatusCode::OK);
+    }
+
+    /// `cached_body` returns the body (before the budget) or `Some` body
+    /// (with it); the tests below take either.
+    trait Served {
+        fn served(self) -> Option<axum::body::Bytes>;
+    }
+
+    impl Served for axum::body::Bytes {
+        fn served(self) -> Option<axum::body::Bytes> {
+            Some(self)
+        }
+    }
+
+    impl Served for Option<axum::body::Bytes> {
+        fn served(self) -> Option<axum::body::Bytes> {
+            self
+        }
+    }
+
+    /// A ring holding as many 4 MiB messages as its byte ceiling allows.
+    fn ring_of_large_messages(ring: &crate::RecentMessageRing) -> usize {
+        let payload = vec![0x5A; 4 << 20];
+        for i in 0..16u8 {
+            ring.push_received(&[i], &[0xBB], &payload);
+        }
+        ring.snapshot(16).len()
+    }
+
+    /// Serve `state` on a loopback socket; the server stops when the
+    /// returned sender drops.
+    async fn serve_on_loopback(
+        state: ExplorerState,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(crate::serve(listener, crate::router(state), async move {
+            let _ = stopped.await;
+        }));
+        (addr, stop)
+    }
+
+    /// Open a connection and send one HTTP/1.1 request on it.
+    async fn send_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: explorer\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    }
+
+    /// Read a response's head: its status line, its Content-Length and the
+    /// body bytes read with it; `None` when the connection ends first or
+    /// nothing arrives within 30 s.
+    async fn read_head(stream: &mut tokio::net::TcpStream) -> Option<(String, u64, u64)> {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk));
+            let n = match read.await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return None,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let status = head.lines().next().unwrap_or_default().to_string();
+                let length = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                return Some((status, length, (buf.len() - end - 4) as u64));
+            }
+        }
+    }
+
+    /// Read until the connection ends, fails or stays silent for 5 s;
+    /// the bytes read.
+    async fn drain(stream: &mut tokio::net::TcpStream) -> u64 {
+        use tokio::io::AsyncReadExt as _;
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk));
+            match read.await {
+                Ok(Ok(n)) if n > 0 => total += n as u64,
+                _ => return total,
+            }
+        }
+    }
+
+    /// Two clients that never read hold the `/messages` body budget over
+    /// real sockets. A third is answered 503; once the write deadline
+    /// passes, both connections are cut short of their bodies and the
+    /// budget serves again.
+    #[tokio::test]
+    async fn a_client_that_never_reads_is_cut_off_and_its_body_budget_returns() {
+        // The write deadline, written out so the base builds this test.
+        const WRITE_DEADLINE: Duration = Duration::from_secs(60);
+        let state = state_with_shards(&[], None);
+        let held = ring_of_large_messages(&state.messages);
+        let (addr, _stop) = serve_on_loopback(state).await;
+        let mut clients = Vec::new();
+        for limit in [held, held - 1] {
+            let mut stream = send_request(addr, "GET", &format!("/messages?limit={limit}")).await;
+            let (status, length, read) = read_head(&mut stream).await.expect("a response");
+            assert!(status.contains(" 200 "), "limit {limit}: {status}");
+            clients.push((stream, length, read));
+        }
+        let held_mib = clients.iter().map(|c| c.1).sum::<u64>() >> 20;
+        let mut third = send_request(addr, "GET", &format!("/messages?limit={}", held - 2)).await;
+        let (status, _, _) = read_head(&mut third).await.expect("a response");
+        println!("REACH messages-bound unread clients held={held_mib} MiB third={status}");
+        assert!(
+            status.contains(" 503 "),
+            "VULNERABLE: a third /messages body was served ({status}) while two clients \
+             that never read held {held_mib} MiB",
+        );
+        drop(third);
+        tokio::time::sleep(WRITE_DEADLINE + Duration::from_secs(2)).await;
+        for (stream, length, read) in &mut clients {
+            let got = *read + drain(stream).await;
+            println!("REACH messages-bound unread client got={got} of {length}");
+            assert!(
+                got < *length,
+                "VULNERABLE: a client that never read was kept past the write deadline \
+                 (it then read all {length} bytes)",
+            );
+        }
+        drop(clients);
+        let mut served = false;
+        for _ in 0..30 {
+            let mut stream =
+                send_request(addr, "GET", &format!("/messages?limit={}", held - 2)).await;
+            let head = read_head(&mut stream).await;
+            if head.is_some_and(|(status, _, _)| status.contains(" 200 ")) {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            served,
+            "the body budget did not return after the clients were cut off"
+        );
+    }
+
+    /// Connections beyond the explorer's maximum are closed unserved, for
+    /// every endpoint, and served again once one closes.
+    #[tokio::test]
+    async fn connections_beyond_the_cap_are_closed() {
+        // The connection cap, written out so the base builds this test.
+        const MAX_CONNECTIONS: usize = 256;
+        let (addr, _stop) = serve_on_loopback(state_with_shards(&[], None)).await;
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONNECTIONS - 1 {
+            open.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let mut last = send_request(addr, "OPTIONS", "/messages").await;
+        let (status, _, _) = read_head(&mut last).await.expect("a response");
+        assert!(status.contains(" 204 "), "the last connection: {status}");
+        let mut extra = send_request(addr, "OPTIONS", "/messages").await;
+        let head = read_head(&mut extra).await;
+        println!(
+            "REACH messages-bound connection {} served={}",
+            MAX_CONNECTIONS + 1,
+            head.is_some()
+        );
+        assert!(
+            head.is_none(),
+            "VULNERABLE: connection {} beyond the cap of {MAX_CONNECTIONS} was served: {:?}",
+            MAX_CONNECTIONS + 1,
+            head.map(|h| h.0),
+        );
+        drop(open.pop());
+        let mut served = false;
+        for _ in 0..30 {
+            let mut stream = send_request(addr, "OPTIONS", "/messages").await;
+            if read_head(&mut stream)
+                .await
+                .is_some_and(|(status, _, _)| status.contains(" 204 "))
+            {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(served, "no connection was served after one closed");
+    }
+
+    /// A `/messages` body the budget cannot cover is refused before it is
+    /// rendered, so the bodies in memory at once stay within the budget.
+    #[test]
+    fn a_refused_messages_body_is_not_rendered() {
+        let ring = crate::RecentMessageRing::new(16);
+        let held = ring_of_large_messages(&ring);
+        let renders = std::cell::Cell::new(0);
+        let now = Instant::now();
+        let get = |limit: usize| {
+            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+                renders.set(renders.get() + 1);
+                render_messages(recs)
+            })
+            .served()
+        };
+        let first = get(held).expect("a body");
+        let second = get(held - 1).expect("a body");
+        let held_mib = (first.len() + second.len()) >> 20;
+        let before = renders.get();
+        let third = get(held - 2);
+        println!(
+            "REACH messages-bound third body renders={} served={}",
+            renders.get() - before,
+            third.is_some()
+        );
+        assert_eq!(
+            renders.get(),
+            before,
+            "VULNERABLE: a third /messages body ({} MiB) was rendered while two held \
+             {held_mib} MiB",
+            third.as_ref().map_or(0, |b| b.len() >> 20),
+        );
+        assert!(third.is_none(), "a body was served without rendering");
+    }
+
+    /// Every limit at or beyond the records held asks for the same body: it
+    /// is rendered once, so clients varying the limit cannot make it build
+    /// (and hold) one body per limit.
+    #[test]
+    fn limits_beyond_the_ring_share_one_body() {
+        let ring = crate::RecentMessageRing::new(8);
+        ring.push_received(&[1], &[2], &[3]);
+        ring.push_received(&[4], &[2], &[3]);
+        let renders = std::cell::Cell::new(0);
+        let now = Instant::now();
+        let get = |limit: usize| {
+            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+                renders.set(renders.get() + 1);
+                render_messages(recs)
+            })
+            .served()
+            .expect("a body")
+        };
+        let bodies: Vec<_> = [2, 50, 51, 1000].into_iter().map(get).collect();
+        println!("REACH messages-bound four limits renders={}", renders.get());
+        assert_eq!(
+            renders.get(),
+            1,
+            "VULNERABLE: limits beyond the ring's 2 records rendered {} bodies of them",
+            renders.get(),
+        );
+        assert!(bodies.iter().all(|b| b.as_ptr() == bodies[0].as_ptr()));
+    }
+
+    /// The response cache keeps its bodies within its byte cap, not only
+    /// its entry count.
+    #[test]
+    fn response_cache_stays_within_its_byte_cap() {
+        // The byte cap, written out so the base builds this test.
+        const CACHE_MAX_BYTES: usize = 64 << 20;
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        for n in 0..CACHE_MAX_ENTRIES {
+            cache_insert(
+                &mut cache,
+                now,
+                format!("/provers?page={n}"),
+                vec![0; 128 << 10],
+            );
+        }
+        let held: usize = cache.values().map(|(_, b)| b.len()).sum();
+        println!(
+            "REACH messages-bound cache bytes={held} entries={}",
+            cache.len()
+        );
+        assert!(
+            held <= CACHE_MAX_BYTES,
+            "VULNERABLE: the response cache holds {} MiB in {} bodies (cap {} MiB)",
+            held >> 20,
+            cache.len(),
+            CACHE_MAX_BYTES >> 20,
+        );
+        assert!(!cache.is_empty(), "nothing was cached");
     }
 
     #[test]

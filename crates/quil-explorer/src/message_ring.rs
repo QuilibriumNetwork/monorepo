@@ -35,9 +35,31 @@ pub const DEFAULT_CAPACITY: usize = 256;
 /// 16 MiB, so the count alone would let one peer pin 4 GiB.
 pub const MAX_RECORDED_BYTES: usize = 64 << 20;
 
-/// Bytes of `/messages` bodies alive at once: the cached one and those
-/// still held by responses being written. A new body beyond it is refused.
-pub const BODY_BUDGET: usize = 256 << 20;
+/// JSON bytes a `/messages` body adds per record beyond its hex fields:
+/// field names, quotes, the timestamp and the separator take 115 with a
+/// 30-byte RFC3339 timestamp; the rest is slack.
+pub const BODY_RECORD_OVERHEAD: usize = 140;
+
+/// Bytes of `/messages` bodies alive at once (the cached one and those
+/// still held by responses being written) for a ring of `capacity`: two
+/// bodies of a full ring, so a full-ring body fits beside one an unread
+/// response holds. A new body beyond it is refused.
+pub const fn body_budget(capacity: usize) -> usize {
+    let full = (2 * MAX_RECORDED_BYTES)
+        .saturating_add(capacity.saturating_mul(BODY_RECORD_OVERHEAD))
+        .saturating_add(3);
+    full.saturating_mul(2)
+}
+
+/// [`body_budget`] of a [`DEFAULT_CAPACITY`] ring.
+pub const BODY_BUDGET: usize = body_budget(DEFAULT_CAPACITY);
+
+// A record is one gossip message, so it never exceeds the ring's ceiling
+// alone: the ring's bytes, and a full-ring body, stay within the bounds
+// above.
+const _: () = assert!(quil_p2p::protocol::MAX_MESSAGE_SIZE <= MAX_RECORDED_BYTES);
+// A body is reserved in one acquire, which takes a u32.
+const _: () = assert!(BODY_BUDGET <= u32::MAX as usize);
 
 /// A single observed message plus the time we saw it.
 #[derive(Debug, Clone)]
@@ -77,7 +99,7 @@ struct Records {
     bytes: usize,
 }
 
-/// A body's buffer and its share of [`BODY_BUDGET`], returned when the
+/// A body's buffer and its share of the ring's body budget, returned when the
 /// last [`Bytes`] over it drops (a response still being written holds one).
 struct BudgetedBody {
     body: Vec<u8>,
@@ -94,9 +116,39 @@ impl AsRef<[u8]> for BudgetedBody {
 #[derive(Debug)]
 struct CachedBody {
     version: u64,
-    limit: usize,
+    /// Records in the body, and in the ring when it was built: a limit
+    /// `l` is served this body when `min(l, ring_len) == count`.
+    count: usize,
+    ring_len: usize,
     built: Instant,
     body: Bytes,
+}
+
+/// The cached body and the refusals not yet logged, under one lock.
+#[derive(Debug, Default)]
+struct BodyCache {
+    body: Option<CachedBody>,
+    refusals: crate::RefusalLog,
+}
+
+/// Records a body for `limit` holds out of `len`: all for `limit` 0.
+fn wanted(limit: usize, len: usize) -> usize {
+    if limit == 0 {
+        len
+    } else {
+        limit.min(len)
+    }
+}
+
+/// Bytes a `/messages` body over `records` takes at most: each recorded
+/// byte as two hex digits plus [`BODY_RECORD_OVERHEAD`] per record, and
+/// the brackets and newline.
+pub fn body_bound(records: &[RecentMessage]) -> usize {
+    records
+        .iter()
+        .map(|r| 2 * r.recorded_bytes() + BODY_RECORD_OVERHEAD)
+        .sum::<usize>()
+        + 3
 }
 
 /// Newest-first bounded ring of recent messages.
@@ -107,13 +159,15 @@ pub struct RecentMessageRing {
     /// Count of records ever recorded; bumped under the `inner` write lock.
     version: AtomicU64,
     /// One serialized body (see [`Self::cached_body`]).
-    cache: Mutex<Option<CachedBody>>,
-    /// [`BODY_BUDGET`], one permit per byte.
+    cache: Mutex<BodyCache>,
+    /// [`body_budget`] of `capacity`, one permit per byte.
     bodies: Arc<Semaphore>,
+    budget: usize,
 }
 
 impl RecentMessageRing {
     pub fn new(capacity: usize) -> Self {
+        let budget = body_budget(capacity.max(1)).min(Semaphore::MAX_PERMITS);
         Self {
             capacity: capacity.max(1),
             inner: RwLock::new(Records {
@@ -121,8 +175,9 @@ impl RecentMessageRing {
                 bytes: 0,
             }),
             version: AtomicU64::new(0),
-            cache: Mutex::new(None),
-            bodies: Arc::new(Semaphore::new(BODY_BUDGET)),
+            cache: Mutex::new(BodyCache::default()),
+            bodies: Arc::new(Semaphore::new(budget)),
+            budget,
         }
     }
 
@@ -173,33 +228,34 @@ impl RecentMessageRing {
     /// `limit <= 0` or `limit > len` returns all. Clones reference counts,
     /// not payloads.
     pub fn snapshot(&self, limit: usize) -> Vec<RecentMessage> {
-        self.snapshot_versioned(limit).1
+        self.snapshot_versioned(limit).2
     }
 
-    /// [`Self::snapshot`] with the version it was taken at.
-    fn snapshot_versioned(&self, limit: usize) -> (u64, Vec<RecentMessage>) {
+    /// [`Self::snapshot`] with the version it was taken at and the ring's
+    /// length then.
+    fn snapshot_versioned(&self, limit: usize) -> (u64, usize, Vec<RecentMessage>) {
         let q = self.inner.read();
         let version = self.version.load(Ordering::Acquire);
-        let n = if limit == 0 || limit > q.queue.len() {
-            q.queue.len()
-        } else {
-            limit
-        };
-        (version, q.queue.iter().take(n).cloned().collect())
+        let len = q.queue.len();
+        let n = wanted(limit, len);
+        (version, len, q.queue.iter().take(n).cloned().collect())
     }
 
     /// The serialized body for `limit`, from `render` over the newest
     /// records. The last body is reused while the ring has not changed
-    /// since it was built (same version) and `limit` matches. Under steady
-    /// gossip the version moves constantly, so a body younger than
-    /// `max_age` is reused as well: a response may trail the ring by up to
-    /// `max_age` (bounded staleness). One body is held; a request for
-    /// another limit replaces it. Concurrent requests wait on the one
+    /// since it was built (same version) and it holds the records `limit`
+    /// asks for (any limit beyond the ring's length then asks for all).
+    /// Under steady gossip the version moves constantly, so a body younger
+    /// than `max_age` is reused as well: a response may trail the ring by
+    /// up to `max_age` (bounded staleness). One body is held; a request
+    /// for other records replaces it. Concurrent requests wait on the one
     /// build instead of repeating it.
     ///
-    /// A built body holds its length of [`BODY_BUDGET`] until its last
-    /// copy drops, so clients that never read their responses cannot make
-    /// the explorer hold more: `None` when the budget cannot cover it.
+    /// A body holds its [`body_bound`] of the ring's [`body_budget`],
+    /// reserved before it is rendered, until its last copy drops, so
+    /// clients that never read their responses cannot make the explorer
+    /// hold more: `None`, without rendering, when the budget cannot cover
+    /// it.
     pub fn cached_body(
         &self,
         limit: usize,
@@ -208,27 +264,82 @@ impl RecentMessageRing {
         render: impl FnOnce(&[RecentMessage]) -> Vec<u8>,
     ) -> Option<Bytes> {
         let mut cache = self.cache.lock();
-        if let Some(c) = cache.as_ref() {
+        if let Some(c) = cache.body.as_ref() {
             let fresh = now.saturating_duration_since(c.built) < max_age;
-            if c.limit == limit && (fresh || c.version == self.version.load(Ordering::Acquire)) {
-                return Some(c.body.clone());
+            if c.count == wanted(limit, c.ring_len)
+                && (fresh || c.version == self.version.load(Ordering::Acquire))
+            {
+                let body = c.body.clone();
+                end_spell(&mut cache.refusals, now);
+                return Some(body);
             }
         }
         // The replaced body returns its share unless a response holds it.
-        *cache = None;
-        let (version, records) = self.snapshot_versioned(limit);
-        let body = render(&records);
-        let held = u32::try_from(body.len())
+        cache.body = None;
+        let (version, ring_len, records) = self.snapshot_versioned(limit);
+        let bound = body_bound(&records);
+        let Some(held) = u32::try_from(bound)
             .ok()
-            .and_then(|len| self.bodies.clone().try_acquire_many_owned(len).ok())?;
+            .and_then(|n| self.bodies.clone().try_acquire_many_owned(n).ok())
+        else {
+            self.log_refusal(&mut cache.refusals, now, bound);
+            return None;
+        };
+        end_spell(&mut cache.refusals, now);
+        let body = render(&records);
+        debug_assert!(body.len() <= bound, "a /messages body beyond its bound");
         let body = Bytes::from_owner(BudgetedBody { body, _held: held });
-        *cache = Some(CachedBody {
+        cache.body = Some(CachedBody {
             version,
-            limit,
+            count: records.len(),
+            ring_len,
             built: now,
             body: body.clone(),
         });
         Some(body)
+    }
+
+    /// Log a refused body: at once when a spell of refusals begins, then
+    /// as a count at most once per [`crate::REFUSAL_LOG_INTERVAL`].
+    fn log_refusal(&self, refusals: &mut crate::RefusalLog, now: Instant, wanted_bytes: usize) {
+        let held_bytes = self.budget - self.bodies.available_permits();
+        match refusals.refused(now) {
+            crate::Refused::Began => tracing::warn!(
+                wanted_bytes,
+                held_bytes,
+                budget_bytes = self.budget,
+                "explorer answers /messages 503: the bodies its responses still hold use up its \
+                 body budget; they free as clients read them or at the write deadline \
+                 (refusals that persist mean clients keeping responses unread)",
+            ),
+            crate::Refused::Continues {
+                refused,
+                total,
+                secs,
+            } => tracing::warn!(
+                refused,
+                total,
+                over_secs = secs,
+                wanted_bytes,
+                held_bytes,
+                budget_bytes = self.budget,
+                "explorer still answers /messages 503: the bodies its responses hold use up its \
+                 body budget",
+            ),
+            crate::Refused::Counted => {}
+        }
+    }
+}
+
+/// Log the end of a spell of refused bodies, if one was on.
+fn end_spell(refusals: &mut crate::RefusalLog, now: Instant) {
+    if let Some(spell) = refusals.served(now) {
+        tracing::info!(
+            refused = spell.total,
+            over_secs = spell.secs,
+            "explorer serves /messages bodies again after refusing those its body budget could \
+             not cover",
+        );
     }
 }
 
@@ -304,6 +415,7 @@ mod tests {
     fn cached_body_reused_until_version_and_age_allow_rebuild() {
         let ring = RecentMessageRing::new(8);
         ring.push(&msg(1));
+        ring.push(&msg(3));
         let t0 = Instant::now();
         let age = Duration::from_secs(1);
         let builds = std::cell::Cell::new(0);
@@ -319,15 +431,18 @@ mod tests {
         let again = get(5, t0 + Duration::from_secs(60));
         assert_eq!(first.as_ptr(), again.as_ptr());
         assert_eq!(builds.get(), 1);
-        // Another limit rebuilds.
+        // Another limit beyond the ring's length asks for the same records.
         get(6, t0);
+        assert_eq!(builds.get(), 1);
+        // One asking for other records rebuilds.
+        assert_eq!(get(1, t0).as_ref(), b"1");
         get(5, t0);
         assert_eq!(builds.get(), 3);
         // A push inside the window serves the stale body; after it, a new one.
         ring.push(&msg(2));
-        assert_eq!(get(5, t0 + Duration::from_millis(500)).as_ref(), b"1");
+        assert_eq!(get(5, t0 + Duration::from_millis(500)).as_ref(), b"2");
         assert_eq!(builds.get(), 3);
-        assert_eq!(get(5, t0 + Duration::from_millis(1500)).as_ref(), b"2");
+        assert_eq!(get(5, t0 + Duration::from_millis(1500)).as_ref(), b"3");
         assert_eq!(builds.get(), 4);
     }
 

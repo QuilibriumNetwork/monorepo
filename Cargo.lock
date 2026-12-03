@@ -6464,6 +6464,8 @@ dependencies = [
  "bs58",
  "chrono",
  "hex 0.4.3",
+ "hyper",
+ "hyper-util",
  "num-bigint 0.4.6",
  "parking_lot",
  "prost 0.13.5",
