@@ -83,7 +83,7 @@ fn five() -> Vec<SeatProof> {
 
 /// A collector of GLOBAL messages that saw a frame of epoch `EPOCH + 1`
 /// finalized, before the windows above end, and names member `id` the
-/// sender `peer(id)`.
+/// sender `peer(id)`, whose seats owe every part its proofs claim.
 pub(super) fn collector() -> MessageCollector {
     let mc = MessageCollector::new();
     mc.set_class_shares();
@@ -92,6 +92,7 @@ pub(super) fn collector() -> MessageCollector {
         let id: [u8; 4] = peer.strip_prefix(&b"peer"[..])?.try_into().ok()?;
         Some(member(u32::from_be_bytes(id)))
     });
+    mc.set_seat_claims(|_| true);
     mc
 }
 
@@ -246,12 +247,11 @@ fn a_sender_not_an_active_prover_rides_in_arrival_order() {
         mc.add_message_outcome_from(1, ahead.clone(), Provenance::Prover),
         SubmitOutcome::Accepted
     );
-    // Then proofs from senders no one names, each within its share
-    // ([`SEAL_BYTES_PER_SENDER`]), fill it but for 1,000 bytes.
+    // Then proofs each member not an active prover sends itself, so due
+    // with the one below, fill it but for 1,000 bytes.
     let bytes = SEAL_BYTES_PER_PROPOSAL - LEN - 1_000;
     let others = one_seat_proofs(1, bytes, |id, proof| {
-        let sender = [&b"other"[..], &id.to_be_bytes()].concat();
-        mc.add_message_outcome_by(1, proof, Provenance::Other, &sender)
+        mc.add_message_outcome_by(1, proof, Provenance::Other, &peer(id))
     }) - 1;
     let named = sized(101, five(), 300_000);
     assert_eq!(

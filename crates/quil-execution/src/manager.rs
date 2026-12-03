@@ -1789,6 +1789,14 @@ impl ExecutionEngineManager {
         crate::global_intrinsic::storage_epoch_proof::applied_seat_parts(&state, message)
     }
 
+    /// Whether this state shows every seat part a GLOBAL message's storage
+    /// epoch proofs claim still owed by its member
+    /// ([`crate::global_intrinsic::storage_epoch_proof::seat_claims_owed`]).
+    pub fn seat_claims_owed(&self, message: &[u8]) -> bool {
+        let state = crate::hypergraph_state::HypergraphState::new(self.crdt());
+        crate::global_intrinsic::storage_epoch_proof::seat_claims_owed(&state, message)
+    }
+
     /// Reads the engines until the returned guard drops, as a gossip
     /// validation or an RPC cost query does.
     #[cfg(any(test, feature = "testing-stubs"))]

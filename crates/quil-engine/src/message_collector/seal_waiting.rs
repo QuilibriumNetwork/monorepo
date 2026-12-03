@@ -186,9 +186,11 @@ pub(super) struct SealWaiting {
 impl SealWaiting {
     /// The bytes `message`, a submitted proof, must leave free in its share
     /// held with it: the waiting proof's if `message` is held in the
-    /// provers' share, unless it is that proof or due sooner. `frame` is the
-    /// next GLOBAL frame to finalize, 0 unknown; `found` tells where a proof
-    /// with a given hash stands.
+    /// provers' share, unless it is that proof or vouched for
+    /// ([`CollectedMessage::vouched`]) and due sooner: any active prover
+    /// could claim a window ending sooner. `frame` is the next GLOBAL frame
+    /// to finalize, 0 unknown; `found` tells where a proof with a given hash
+    /// stands.
     pub(super) fn keep(
         &mut self,
         message: &CollectedMessage,
@@ -204,7 +206,8 @@ impl SealWaiting {
             Some(waiting)
                 if waiting.active()
                     && waiting.hash != message.hash
-                    && message.window_end.is_none_or(|end| end >= waiting.end) =>
+                    && (!message.vouched
+                        || message.window_end.is_none_or(|end| end >= waiting.end)) =>
             {
                 waiting.len
             }
@@ -388,6 +391,7 @@ mod tests {
         message.seal = true;
         message.window_end = Some(end);
         message.data = vec![0; len];
+        message.vouched = true;
         message
     }
 
@@ -403,6 +407,33 @@ mod tests {
         } else {
             Found::Absent
         }
+    }
+
+    /// A proof not vouched for, due sooner than the waiting one, keeps the
+    /// room for it: its window end is a claim.
+    #[test]
+    fn a_claim_due_sooner_takes_no_waiting_room() {
+        let now = Instant::now();
+        let big = proof(1, 100, 4_000_000);
+        let sooner = proof(3, 90, 1_000_000);
+        let claim = CollectedMessage {
+            vouched: false,
+            ..proof(3, 90, 1_000_000)
+        };
+        let mut waiting = SealWaiting::default();
+        waiting.refused(&big, 10, now, absent);
+        waiting.refused(&big, 10, now, absent);
+        assert_eq!(
+            waiting.keep(&sooner, 10, now, absent),
+            0,
+            "premise: a proof vouched for due sooner rides first"
+        );
+        let kept = waiting.keep(&claim, 10, now, absent);
+        eprintln!("REACH seal-waiting claim kept={kept}");
+        assert_eq!(
+            kept, 4_000_000,
+            "SEAL-CLAIM-KEEP: a claim due sooner took the waiting proof's room"
+        );
     }
 
     /// A waiting proof keeps room only once sent again, for proofs due no

@@ -59,8 +59,8 @@ fn has(line: &str, name: &str, value: &str) -> bool {
         .any(|found| found.trim_matches('"') == value)
 }
 
-/// A proof no member delivered itself, passed over by a proposal while
-/// members' own first proofs filled its storage proof budget, rides this
+/// A member's proof not its first, passed over by a proposal while
+/// members' first proofs filled its storage proof budget, rides this
 /// node's next proposal ahead of first proofs that arrived since: each
 /// frame's room went to newer firsts, and it aged out though it was
 /// accepted.
@@ -68,14 +68,15 @@ fn has(line: &str, name: &str, value: &str) -> bool {
 fn a_proof_a_proposal_passed_over_rides_the_next_one() {
     let mc = collector();
     let start = settlement_window(EPOCH).0;
-    let relayed = settling(101, 1);
-    assert_eq!(send(&mc, 700, &relayed), SubmitOutcome::Accepted);
+    assert_eq!(send(&mc, 700, &settling(700, 1)), SubmitOutcome::Accepted);
+    let later = sized(700, vec![seat(1, true, false)], LEN);
+    assert_eq!(send(&mc, 700, &later), SubmitOutcome::Accepted);
     let mut next = 1;
     fill_with_firsts(&mc, &mut next);
     let first = propose(&mc, 1, start + 1);
     assert!(
-        !first.is_empty() && !first.contains(&relayed),
-        "members' first proofs ride ahead of a relayed one in the first proposal"
+        !first.is_empty() && !first.contains(&later),
+        "members' first proofs ride ahead of member 700's later one in the first proposal"
     );
     // The frame finalizes; members' new first proofs fill the room it freed.
     mc.mark_finalized(&first);
@@ -88,7 +89,7 @@ fn a_proof_a_proposal_passed_over_rides_the_next_one() {
         next - 1
     );
     assert!(
-        second.contains(&relayed),
+        second.contains(&later),
         "passed_over_rides: a proof the proposal of frame {} passed over waited behind {} newer first proofs in the next",
         start + 1,
         second.len()
@@ -141,15 +142,14 @@ fn a_held_proof_with_an_open_window_outlives_the_retention_window() {
 fn carried_proofs_keep_their_turn() {
     let mc = collector();
     let start = settlement_window(EPOCH).0;
-    // One fits a proposal's bytes, two do not; both fit one sender's
-    // share of held proofs (`SEAL_BYTES_PER_SENDER`).
+    // One fits a proposal's bytes, two do not. This node's own: only a
+    // proof vouched for is carried.
     let len = 1_000_000;
     let older = sized(101, vec![seat(0, true, false)], len);
     let newer = sized(102, vec![seat(0, true, false)], len);
-    let relay = peer(700);
     for (rank, proof) in [(1, &older), (2, &newer)] {
         assert_eq!(
-            mc.add_message_outcome_by(rank, proof.clone(), Provenance::Prover, &relay),
+            mc.add_message_outcome(rank, proof.clone()),
             SubmitOutcome::Accepted
         );
     }
@@ -286,8 +286,12 @@ fn a_dropped_proof_a_proposal_passed_over_is_named_in_the_summary() {
     let end = settlement_window(EPOCH).1;
     let relayed = settling(101, 1);
     assert_eq!(send(&mc, 700, &relayed), SubmitOutcome::Accepted);
-    let mut next = 1;
-    fill_with_firsts(&mc, &mut next);
+    // Members' own first proofs, as many as fit beside it: one more would
+    // drop it, not vouched for.
+    let firsts = (SEAL_BYTES_HELD / LEN - 1) as u32;
+    for id in 1..=firsts {
+        assert_eq!(send(&mc, id, &settling(id, 1)), SubmitOutcome::Accepted);
+    }
     let taken = propose(&mc, 1, end - 3);
     assert!(!taken.contains(&relayed));
     // No frame carries them; the window ends with the next to finalize.
@@ -299,7 +303,7 @@ fn a_dropped_proof_a_proposal_passed_over_is_named_in_the_summary() {
     eprintln!("REACH held-seal drop_line lines={}", lines.len());
     assert_eq!(lines.len(), 1, "drop_line: {lines:?}");
     let line = &lines[0];
-    let held = u64::from(next - 2) + 1;
+    let held = u64::from(firsts) + 1;
     let named = [
         has(line, "latest_drop", "closed"),
         has(line, "latest_skip", "seal_budget"),
@@ -307,7 +311,9 @@ fn a_dropped_proof_a_proposal_passed_over_is_named_in_the_summary() {
         field(line, "latest_first_passed") == end - 3,
         field(line, "latest_window_end") == end,
         field(line, "latest_rank") == 1,
-        field(line, "closed") == held,
+        // The relayed proof, not vouched for, is not carried past
+        // retention: it ages out with its rank.
+        field(line, "closed") == held - 1 && field(line, "aged_out") == 1,
         field(line, "passed_over") == held - taken.len() as u64,
     ];
     assert!(
@@ -382,6 +388,7 @@ fn a_restarted_collector_ages_held_proofs_out_as_before() {
         member[..4].copy_from_slice(&id);
         Some(member)
     });
+    mc.set_seat_claims(|_| true);
     let proof = settling(1, 1);
     assert_eq!(
         mc.add_message_outcome_by(1, proof.clone(), Provenance::Prover, &peer(1)),
@@ -412,10 +419,10 @@ fn the_carried_rank_holds_no_more_than_a_rank() {
             .or_insert_with(RankBuffer::new);
         for i in 0..per_rank {
             let proof = sized(rank * 1_000 + i, vec![seat(0, true, false)], len);
-            assert!(matches!(
-                buffer.add(CollectedMessage::new(proof)),
-                AddOutcome::Added
-            ));
+            // Vouched for: only those are carried.
+            let mut message = CollectedMessage::new(proof);
+            message.vouched = true;
+            assert!(matches!(buffer.add(message), AddOutcome::Added));
         }
     }
     let mut drops = SealDrops::default();
