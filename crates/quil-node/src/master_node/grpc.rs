@@ -2562,8 +2562,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     unpublished(&copy, tracked);
                     let (kind, filter) = describe_request(&copy);
                     if is_reward_proof {
-                        // Counted in the interval's summary, a warn.
-                        super::reward_proofs::reward_proof_failed();
+                        // The transport counts what became of it in the
+                        // interval's summary, a warn if it was dropped.
                         tracing::debug!(core_id, kind, filter = %filter, error = %error,
                             "standalone worker submission: transport submission failed");
                         return;
