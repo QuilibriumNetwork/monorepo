@@ -1713,12 +1713,14 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // parent frame's anchor. The decision reads the PARENT's committed anchor
         // (which every node agrees on), so rotating leaders cannot collectively
         // out-run the global cadence — after a frame anchored at G, none propose the
-        // next until their global head passes G. Only in storage-frame mode
+        // next until their global head passes G. Strict only in storage-frame mode
         // (`anchor_gfn > 0`) and past genesis; rewards are per-global-frame, so at
         // most one rewardable shard frame per global frame is the intended rate.
+        // Voters refuse what this declines (`under_anchor_floor`, one rule), so a
+        // leader never proposes a frame its committee refuses.
         // NoVote → the view nullifies without killing the loop (mirrors the guards
         // above); the leader resumes the instant the global head advances.
-        if anchor_gfn > 0 && prior_frame_number > 0 && anchor_gfn <= parent_anchor_gfn {
+        if under_anchor_floor(anchor_gfn, prior_frame_number, parent_anchor_gfn) {
             return Err(QuilError::NoVote(format!(
                 "app-shard cadence gate: global anchor {anchor_gfn} has not advanced \
                  past parent frame {prior_frame_number}'s anchor {parent_anchor_gfn} — \
@@ -15086,6 +15088,42 @@ pub(crate) fn build_requests_root_check(
                     );
                     return Err(("not at the parent frame", format!("frame {n}, materialized {mat}")));
                 }
+                // Anchor floor (`under_anchor_floor`): execution judges a
+                // frame's rules by its GLOBAL anchor, which its leader
+                // picks. An anchor below its parent's would run the frame
+                // under rules the chain already left (an update or deploy
+                // replayed from before the config replay frame, say). A
+                // parent this member does not hold is no floor; nor is
+                // one its store fails to read, which warns.
+                let floor_key = ("anchor-floor-parent", filter_for_fees.clone(), 0, 0);
+                match clock_for_verify.get_shard_clock_frame_header(&filter_for_fees, n - 1) {
+                    Ok(parent) => {
+                        if let Some(Report::Recovered { attempts, duration }) = bounded_warn::succeeded(&floor_key, n) {
+                            info!(
+                                frame = n, filter = %hex::encode(&filter_for_fees), attempts,
+                                duration_secs = duration.as_secs(),
+                                "cw app verify: parent frame header readable again; anchor floor checked",
+                            );
+                        }
+                        if under_anchor_floor(header.global_frame_number, n - 1, parent.global_frame_number) {
+                            return Err(("not anchored above the parent frame's anchor", format!(
+                                "frame {n}, anchor {}, parent anchor {}",
+                                header.global_frame_number, parent.global_frame_number,
+                            )));
+                        }
+                    }
+                    Err(QuilError::NotFound(_)) => {}
+                    Err(error) => {
+                        if let Some(Report::Failing { attempts, duration }) = bounded_warn::failed(&floor_key, n) {
+                            warn!(
+                                frame = n, filter = %hex::encode(&filter_for_fees), attempts,
+                                ongoing_secs = duration.as_secs(), %error,
+                                "cw app verify: parent frame header unreadable, proposal passes \
+                                 without the anchor floor; check this node's store",
+                            );
+                        }
+                    }
+                }
                 if header.state_roots.len() != 4 {
                     tracing::warn!(
                         frame = n, roots = header.state_roots.len(),
@@ -15216,6 +15254,18 @@ pub(crate) fn build_requests_root_check(
             Ok(())
         },
     )
+}
+
+/// Whether a shard frame anchored at GLOBAL frame `anchor` sits under the
+/// floor its parent, shard frame `parent_frame` anchored at `parent_anchor`,
+/// sets. Execution judges a frame's rules by its anchor, so no child anchors
+/// below its parent; an anchored child of a frame past genesis also anchors
+/// strictly above it, which paces a shard to one frame per GLOBAL frame. The
+/// leader declines to propose under it (the cadence gate) and voters refuse
+/// such a proposal, so the two never disagree; both move on once the GLOBAL
+/// head advances.
+pub(crate) fn under_anchor_floor(anchor: u64, parent_frame: u64, parent_anchor: u64) -> bool {
+    anchor < parent_anchor || (anchor == parent_anchor && anchor > 0 && parent_frame > 0)
 }
 
 /// Background proof warm-ups in flight, by bundle digest.
