@@ -372,6 +372,10 @@ struct CrdtCoinWitness {
     clock: Arc<dyn quil_types::store::ClockStore>,
     network: u8,
     #[cfg(feature = "confidential-tokens")]
+    coin_feed_issuer: [u8; 32],
+    #[cfg(feature = "confidential-tokens")]
+    archive_mode: bool,
+    #[cfg(feature = "confidential-tokens")]
     witness_index: Arc<crate::witness_index::NodeWitnessIndex>,
     /// QUIL's legacy coins by owner. Built only on an archive, which holds the
     /// whole application; other nodes ask an archive.
@@ -405,6 +409,8 @@ struct CompositeScan {
     /// `(filter, that store's scan identity)`, in address-range order.
     stores: Vec<(Vec<u8>, [u8; 32])>,
     root_record: Option<Vec<u8>>,
+    /// Bootstrap watermarks from these exact source snapshots (Coin scans only).
+    change_sources: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     /// When the scan started, against [`SCAN_MAX_AGE`].
     created: std::time::Instant,
     /// When a page of the scan was last read.
@@ -928,7 +934,7 @@ fn log_connection_refusals(
 }
 
 /// The shard path of a full filter, and the last address of its range.
-fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::ShardPath, [u8; 32])> {
+pub(super) fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::ShardPath, [u8; 32])> {
     let (_, bits) = quil_forest::decode_shard_filter_or_root(filter, 32)?;
     if bits.len() > 256 {
         return None;
@@ -948,6 +954,44 @@ struct StorePage<T> {
     cursor: Option<[u8; 32]>,
     has_more: bool,
     root_record: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "confidential-tokens")]
+fn coin_store_page(
+    snapshot: &dyn quil_types::store::SnapshotReadable,
+    network: &[u8; 32],
+    domain: &[u8; 32],
+    after: Option<&[u8; 32]>,
+) -> quil_types::error::Result<StorePage<quil_execution::token_intrinsic::state::StoredCoin>> {
+    use quil_execution::token_intrinsic::scan::{
+        scan_wallet_page, unrooted_coins_error, WalletPage,
+    };
+    use quil_types::{error::QuilError, store::VertexPageLimits};
+    let limits = VertexPageLimits {
+        max_entries: 8,
+        max_bytes: 240 * 1024,
+    };
+    let page = scan_wallet_page(snapshot, network, domain, after, limits)?;
+    match page {
+        WalletPage::NoRoot { cursor, has_more } => Ok(StorePage {
+            entries: Vec::new(),
+            cursor,
+            has_more,
+            root_record: None,
+        }),
+        WalletPage::UnrootedCoins => Err(unrooted_coins_error()),
+        WalletPage::Page(page) => Ok(StorePage {
+            entries: page.coins,
+            cursor: page.cursor,
+            has_more: page.has_more,
+            root_record: Some(
+                page.root
+                    .encode()
+                    .map_err(|e| QuilError::Internal(format!("coin scan root: {e:?}")))?
+                    .to_vec(),
+            ),
+        }),
+    }
 }
 
 /// Serve one page of a scan over an application held in several local worker
@@ -994,13 +1038,41 @@ fn composite_page<T>(
     Option<[u8; 32]>,
     bool,
 )> {
+    composite_page_with_coin_domain(
+        composite_scans,
+        &local,
+        snapshot_id,
+        after,
+        None,
+        scan_store,
+    )
+}
+
+fn composite_page_with_coin_domain<T>(
+    composite_scans: &parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
+    local: &[(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)],
+    snapshot_id: Option<&[u8; 32]>,
+    after: Option<&[u8; 32]>,
+    coin_domain: Option<&[u8; 32]>,
+    scan_store: impl Fn(
+        &[u8],
+        &dyn quil_types::store::SnapshotReadable,
+        Option<&[u8; 32]>,
+    ) -> quil_types::error::Result<StorePage<T>>,
+) -> quil_types::error::Result<(
+    [u8; 32],
+    Option<Vec<u8>>,
+    Vec<([u8; 32], T)>,
+    Option<[u8; 32]>,
+    bool,
+)> {
     {
         use quil_types::error::QuilError;
         use sha2::Digest as _;
         let mut ranged: Vec<_> = local
-            .into_iter()
+            .iter()
             .map(|(filter, crdt)| {
-                shard_range(&filter).map(|(path, last)| (last, path, filter, crdt))
+                shard_range(filter).map(|(path, last)| (last, path, filter.as_slice(), crdt))
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {
@@ -1013,42 +1085,81 @@ fn composite_page<T>(
         let expired = || {
             QuilError::NotFound("coin scan snapshot unavailable or expired; restart scan".into())
         };
+        let too_many = || {
+            QuilError::ExecutionUnavailable("too many coin scans in progress; retry shortly".into())
+        };
+        if snapshot_id.is_none() {
+            let mut scans = composite_scans.lock();
+            expire_composite_scans(&mut scans);
+            if scans.len() >= MAX_COMPOSITE_SCANS {
+                return Err(too_many());
+            }
+        }
+        // Worker captures may wait for forest maintenance. Keep the shared
+        // composite table available to continuations while they do.
+        let fresh = if snapshot_id.is_none() {
+            let now = std::time::Instant::now();
+            let mut stores = Vec::with_capacity(ranged.len());
+            let mut hash = sha2::Sha256::new();
+            hash.update(if coin_domain.is_some() {
+                b"quil/node/composite-coin-scan/v3"
+            } else {
+                b"quil/node/composite-coin-scan/v2"
+            });
+            let mut change_sources = coin_domain.map(|_| Vec::new());
+            for (_, _, filter, crdt) in &ranged {
+                let generation = match coin_domain {
+                    Some(domain) => crdt.acquire_or_capture_coin_scan_snapshot(None, domain)?,
+                    None => crdt.acquire_or_capture_scan_snapshot(None)?,
+                }
+                .ok_or_else(expired)?;
+                if let (Some(domain), Some(cursors)) = (coin_domain, change_sources.as_mut()) {
+                    let snapshot = generation.db_snapshot.as_ref().ok_or_else(expired)?;
+                    let cursor =
+                        quil_store::coin_changes::snapshot_cursor(snapshot.as_ref(), domain)?;
+                    if ranged.len() <= quil_types::store::MAX_COIN_CHANGE_SOURCES {
+                        cursors.push((filter.to_vec(), cursor));
+                    }
+                }
+                let scan_id = generation.scan_id.ok_or_else(expired)?;
+                hash.update((filter.len() as u64).to_be_bytes());
+                hash.update(filter);
+                hash.update(scan_id);
+                stores.push((filter.to_vec(), scan_id));
+            }
+            let id: [u8; 32] = hash.finalize().into();
+            Some((
+                id,
+                CompositeScan {
+                    stores,
+                    root_record: None,
+                    change_sources,
+                    created: now,
+                    used: now,
+                    pages: 0,
+                },
+            ))
+        } else {
+            None
+        };
         let mut scans = composite_scans.lock();
         expire_composite_scans(&mut scans);
         let id = match snapshot_id {
             Some(id) => *id,
             None => {
-                if scans.len() >= MAX_COMPOSITE_SCANS {
-                    return Err(QuilError::ExecutionUnavailable(
-                        "too many coin scans in progress; retry shortly".into(),
-                    ));
+                let (id, scan) = fresh.expect("a new composite scan was captured");
+                if !scans.contains_key(&id) && scans.len() >= MAX_COMPOSITE_SCANS {
+                    return Err(too_many());
                 }
-                let now = std::time::Instant::now();
-                let mut stores = Vec::with_capacity(ranged.len());
-                let mut hash = sha2::Sha256::new();
-                hash.update(b"quil/node/composite-coin-scan/v1");
-                for (_, _, filter, crdt) in &ranged {
-                    let generation = crdt
-                        .acquire_or_capture_scan_snapshot(None)?
-                        .ok_or_else(expired)?;
-                    let scan_id = generation.scan_id.ok_or_else(expired)?;
-                    hash.update(scan_id);
-                    stores.push((filter.clone(), scan_id));
-                }
-                let id: [u8; 32] = hash.finalize().into();
-                // A scan started over the same store snapshots is the same
-                // scan, and keeps its start time.
-                scans.entry(id).or_insert(CompositeScan {
-                    stores,
-                    root_record: None,
-                    created: now,
-                    used: now,
-                    pages: 0,
-                });
+                // Equal store snapshots share the original scan start time.
+                scans.entry(id).or_insert(scan);
                 id
             }
         };
         let scan = scans.get_mut(&id).ok_or_else(expired)?;
+        if coin_domain.is_some() && scan.change_sources.is_none() {
+            return Err(expired());
+        }
         scan.used = std::time::Instant::now();
         scan.pages += 1;
         // Page the snapshots of the stores still ahead too: each store drops
@@ -1061,7 +1172,7 @@ fn composite_page<T>(
             let store_scan = scan
                 .stores
                 .iter()
-                .find(|(f, _)| f == filter)
+                .find(|(f, _)| f.as_slice() == *filter)
                 .map(|(_, id)| *id)
                 .ok_or_else(expired)?;
             let generation = crdt.acquire_or_capture_scan_snapshot(Some(&store_scan))?;
@@ -1076,7 +1187,7 @@ fn composite_page<T>(
             let store_scan = scan
                 .stores
                 .iter()
-                .find(|(f, _)| f == filter)
+                .find(|(f, _)| f.as_slice() == *filter)
                 .map(|(_, id)| *id)
                 // The node's shards changed under the scan.
                 .ok_or_else(expired)?;
@@ -1096,7 +1207,11 @@ fn composite_page<T>(
                 .filter(|(address, _)| path.covers(address))
                 .collect();
             let is_last = index + 1 == ranged.len();
-            if page.has_more {
+            // Split stores may retain higher-range rows. Their cursor must
+            // never skip outputs in the next Coin source's snapshot.
+            let range_finished =
+                coin_domain.is_some() && page.cursor.is_some_and(|cursor| cursor >= *last);
+            if page.has_more && !range_finished {
                 return Ok((id, scan.root_record.clone(), entries, page.cursor, true));
             }
             if is_last {
@@ -1119,6 +1234,96 @@ fn composite_page<T>(
 }
 
 impl CrdtCoinWitness {
+    #[cfg(feature = "confidential-tokens")]
+    fn coin_sources(
+        &self,
+        domain: &[u8; 32],
+    ) -> Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)> {
+        let local = self.worker_states(domain);
+        if local.is_empty() {
+            vec![(domain.to_vec(), self.crdt.clone())]
+        } else {
+            Self::local_crdts(local)
+        }
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn coin_scan_sources(
+        &self,
+        domain: &[u8; 32],
+    ) -> quil_types::error::Result<Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)>> {
+        use quil_types::error::QuilError;
+        // Validate the same handles used for the scan, after RPC admission.
+        // Worker assignment may have changed while the request was queued.
+        let local = self.worker_states(domain);
+        let covered = if local.is_empty() {
+            if self.archive_mode || domain == &[0xff; 32] {
+                true
+            } else if domain == &quil_execution::domains::QUIL_TOKEN {
+                false
+            } else {
+                let disc = quil_execution::hypergraph_state::vertex_adds_discriminator()?;
+                quil_execution::hypergraph_state::HypergraphState::new(self.crdt.clone())
+                    .get(
+                        domain,
+                        &quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS,
+                        &disc,
+                    )?
+                    .is_some_and(|blob| !blob.is_empty())
+            }
+        } else {
+            local
+                .iter()
+                .map(|(filter, _)| {
+                    quil_forest::decode_shard_filter_or_root(filter, 32).map(|(_, bits)| bits)
+                })
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|paths| shard_paths_cover_application(&paths))
+        };
+        if !covered {
+            return Err(QuilError::ExecutionUnavailable(
+                "Coin domain coverage changed or is incomplete; retry the scan".into(),
+            ));
+        }
+        Ok(if local.is_empty() {
+            vec![(domain.to_vec(), self.crdt.clone())]
+        } else {
+            Self::local_crdts(local)
+        })
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn composite_coin_snapshot_cursor(
+        &self,
+        domain: &[u8; 32],
+        snapshot_id: &[u8; 32],
+        sources: &[(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)],
+    ) -> quil_types::error::Result<Vec<u8>> {
+        use quil_types::error::QuilError;
+        let expired = || QuilError::NotFound("coin change snapshot expired; restart scan".into());
+        let cursors = {
+            let scans = self.composite_scans.lock();
+            let scan = scans.get(snapshot_id).ok_or_else(expired)?;
+            if sources.len() != scan.stores.len()
+                || sources
+                    .iter()
+                    .any(|(filter, _)| !scan.stores.iter().any(|(held, _)| held == filter))
+            {
+                return Err(expired());
+            }
+            if sources.len() > quil_types::store::MAX_COIN_CHANGE_SOURCES {
+                return Ok(Vec::new());
+            }
+            scan.change_sources.clone().ok_or_else(expired)?
+        };
+        super::coin_changes::bootstrap(
+            &quil_execution::token_intrinsic::state::network_identifier(self.network),
+            &self.coin_feed_issuer,
+            domain,
+            cursors,
+        )
+    }
+
     fn local_crdts(
         local: Vec<(Vec<u8>, super::worker_manager::WorkerAppState)>,
     ) -> Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)> {
@@ -1273,6 +1478,23 @@ impl CrdtCoinWitness {
 }
 
 impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
+    #[cfg(feature = "confidential-tokens")]
+    fn coin_changes(
+        &self,
+        domain: &[u8; 32],
+        cursor: &[u8],
+        max_coins: usize,
+    ) -> quil_types::error::Result<Option<quil_types::store::CoinChangesPageData>> {
+        super::coin_changes::page(
+            quil_execution::token_intrinsic::state::network_identifier(self.network),
+            &self.coin_feed_issuer,
+            domain,
+            self.coin_sources(domain),
+            cursor,
+            max_coins,
+        )
+    }
+
     #[cfg(feature = "confidential-tokens")]
     fn legacy_coins(
         &self,
@@ -1447,76 +1669,87 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
         }
         // An application split across several local worker stores is scanned
         // store by store in address order (see `CompositeScan`).
-        let local = self.worker_states(domain);
-        if local.len() > 1 {
+        let sources = self.coin_scan_sources(domain)?;
+        if sources.len() > 1 {
             let network = network_identifier(self.network);
-            // Whether a store without a root held a coin: the scan then cannot
-            // answer that the application has none.
-            let unrooted_coins = std::cell::Cell::new(false);
-            let (id, root, coins, cursor, has_more) = composite_page(
+            let (id, mut root, coins, cursor, has_more) = composite_page_with_coin_domain(
                 &self.composite_scans,
-                Self::local_crdts(local),
+                &sources,
                 snapshot_id,
                 after,
-                |_, snapshot, after| {
-                    let page = match scan_wallet_page(
-                        snapshot,
+                Some(domain),
+                |_, snapshot, after| coin_store_page(snapshot, &network, domain, after),
+            )?;
+            // A bounded empty probe in the first worker can end before a
+            // later worker whose retained snapshot already has the root.
+            // Pin that root on the first response, before the wallet sees a
+            // rootless continuation that would change identity mid-scan.
+            if root.is_none() && has_more {
+                let store_ids = self
+                    .composite_scans
+                    .lock()
+                    .get(&id)
+                    .map(|scan| scan.stores.clone())
+                    .ok_or_else(|| {
+                        QuilError::NotFound(
+                            "coin scan snapshot unavailable or expired; restart scan".into(),
+                        )
+                    })?;
+                for (filter, crdt) in &sources {
+                    let store_id = store_ids
+                        .iter()
+                        .find(|(candidate, _)| candidate == filter)
+                        .map(|(_, store_id)| store_id)
+                        .ok_or_else(|| {
+                            QuilError::NotFound("coin scan source changed; restart scan".into())
+                        })?;
+                    let generation = crdt
+                        .acquire_or_capture_scan_snapshot(Some(store_id))?
+                        .ok_or_else(|| {
+                            QuilError::NotFound(
+                                "coin scan snapshot unavailable or expired; restart scan".into(),
+                            )
+                        })?;
+                    let snapshot = generation.db_snapshot.as_ref().ok_or_else(|| {
+                        QuilError::NotFound(
+                            "coin scan snapshot unavailable or expired; restart scan".into(),
+                        )
+                    })?;
+                    match quil_execution::token_intrinsic::scan::snapshot_root(
+                        snapshot.as_ref(),
                         &network,
                         domain,
-                        after,
-                        VertexPageLimits {
-                            max_entries: 8,
-                            max_bytes: 240 * 1024,
-                        },
                     ) {
-                        Ok(WalletPage::Page(page)) => page,
-                        // A store that has received no root (a sub-shard this node
-                        // only just joined) holds no coin the network recognizes:
-                        // it adds nothing to the scan rather than failing all of it.
-                        Ok(rootless) => {
-                            unrooted_coins.set(
-                                unrooted_coins.get()
-                                    || matches!(rootless, WalletPage::UnrootedCoins),
+                        Ok(record) => {
+                            root = Some(
+                                record
+                                    .encode()
+                                    .map_err(|e| {
+                                        QuilError::Internal(format!("coin scan root: {e:?}"))
+                                    })?
+                                    .to_vec(),
                             );
-                            return Ok(StorePage {
-                                entries: Vec::new(),
-                                cursor: None,
-                                has_more: false,
-                                root_record: None,
-                            });
+                            break;
                         }
-                        Err(QuilError::NotFound(_)) => {
-                            return Ok(StorePage {
-                                entries: Vec::new(),
-                                cursor: None,
-                                has_more: false,
-                                root_record: None,
-                            })
-                        }
+                        Err(QuilError::NotFound(_)) => {}
                         Err(error) => return Err(error),
-                    };
-                    let root_record = page
-                        .root
-                        .encode()
-                        .map_err(|e| QuilError::Internal(format!("coin scan root: {e:?}")))?
-                        .to_vec();
-                    Ok(StorePage {
-                        entries: page.coins,
-                        cursor: page.cursor,
-                        has_more: page.has_more,
-                        root_record: Some(root_record),
-                    })
-                },
-            )?;
+                    }
+                }
+                if let Some(record) = &root {
+                    if let Some(scan) = self.composite_scans.lock().get_mut(&id) {
+                        scan.root_record = Some(record.clone());
+                    }
+                }
+            }
             let root_record = match root {
                 Some(root) => root,
-                None if unrooted_coins.get() => return Err(unrooted_coins_error()),
                 // No store has a root or a coin: the answer a single store
                 // gives for an application without confidential coins.
-                None if after.is_none() && coins.is_empty() && !has_more => Vec::new(),
+                None if coins.is_empty() => Vec::new(),
                 None => return Err(QuilError::NotFound("coin scan: no root in snapshot".into())),
             };
             return Ok(Some(CoinPageData {
+                change_cursor: self.composite_coin_snapshot_cursor(domain, &id, &sources)?,
                 network,
                 snapshot_id: id,
                 root_record,
@@ -1535,17 +1768,27 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
                 has_more,
             }));
         }
-        let generation = self
-            .crdt_for(domain)
-            .acquire_or_capture_scan_snapshot(snapshot_id)?
-            .ok_or_else(|| {
-                QuilError::NotFound(
-                    "coin scan snapshot unavailable or expired; restart scan".into(),
-                )
-            })?;
+        let crdt = &sources[0].1;
+        let generation = match snapshot_id {
+            Some(id) => crdt.acquire_or_capture_scan_snapshot(Some(id))?,
+            None => crdt.acquire_or_capture_coin_scan_snapshot(None, domain)?,
+        }
+        .ok_or_else(|| {
+            QuilError::NotFound("coin scan snapshot unavailable or expired; restart scan".into())
+        })?;
         let network = network_identifier(self.network);
+        let snapshot = generation.db_snapshot.as_ref().unwrap().as_ref();
+        let change_cursor = super::coin_changes::bootstrap(
+            &network,
+            &self.coin_feed_issuer,
+            domain,
+            vec![(
+                sources[0].0.clone(),
+                quil_store::coin_changes::snapshot_cursor(snapshot, domain)?,
+            )],
+        )?;
         let result = match scan_wallet_page(
-            generation.db_snapshot.as_ref().unwrap().as_ref(),
+            snapshot,
             &network,
             domain,
             after,
@@ -1555,21 +1798,22 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
             },
         )? {
             WalletPage::Page(page) => page,
-            // No confidential coin exists in the application yet: one empty,
-            // final page without a root answers the scan.
-            WalletPage::NoRoot => {
+            // No confidential coin was found in this bounded rootless page.
+            WalletPage::NoRoot { cursor, has_more } => {
                 return Ok(Some(CoinPageData {
+                    change_cursor,
                     network,
                     snapshot_id: generation.scan_id.unwrap(),
                     root_record: Vec::new(),
                     coins: Vec::new(),
-                    cursor: None,
-                    has_more: false,
+                    cursor,
+                    has_more,
                 }))
             }
             WalletPage::UnrootedCoins => return Err(unrooted_coins_error()),
         };
         Ok(Some(CoinPageData {
+            change_cursor,
             network,
             snapshot_id: generation.scan_id.unwrap(),
             root_record: result
@@ -2692,6 +2936,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         clock: clock_store.clone() as Arc<dyn quil_types::store::ClockStore>,
         network,
         #[cfg(feature = "confidential-tokens")]
+        coin_feed_issuer: {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(peer_id.to_string().as_bytes()).into()
+        },
+        #[cfg(feature = "confidential-tokens")]
+        archive_mode,
+        #[cfg(feature = "confidential-tokens")]
         witness_index: crate::witness_index::NodeWitnessIndex::start(
             db_arc.clone(),
             crdt.clone(),
@@ -2835,12 +3086,20 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             falcon,
             network,
         )
-        .with_prover_registry(registry);
+        .with_prover_registry(registry)
+        .with_coin_feed_routes(db_arc.inner(), peer_id.to_string().into_bytes())?;
         let reader = Arc::new(reader);
         tracing::info!(
             "state reads for uncovered applications will be forwarded to covering nodes"
         );
         node_rpc_builder = node_rpc_builder
+            .with_remote_coin_changes({
+                let reader = reader.clone();
+                Arc::new(move |domain, cursor, max_coins| {
+                    let reader = reader.clone();
+                    Box::pin(async move { reader.coin_changes(domain, cursor, max_coins).await })
+                })
+            })
             .with_remote_coin_page({
                 let reader = reader.clone();
                 Arc::new(move |domain, snapshot, after, max_coins| {
@@ -5919,9 +6178,615 @@ mod coverage_tests {
 mod composite_scan_tests {
     use super::*;
 
+    #[test]
+    fn a_full_composite_scan_table_rejects_before_worker_capture() {
+        use std::time::Duration;
+
+        let domain = [3; 32];
+        let source = store();
+        let sources = vec![(
+            quil_forest::encode_shard_bit_path(&domain, &[]),
+            source.clone(),
+        )];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let now = std::time::Instant::now();
+        {
+            let mut table = scans.lock();
+            for index in 0..MAX_COMPOSITE_SCANS {
+                let mut id = [0; 32];
+                id[0] = index as u8;
+                table.insert(
+                    id,
+                    CompositeScan {
+                        stores: Vec::new(),
+                        root_record: None,
+                        change_sources: None,
+                        created: now,
+                        used: now,
+                        pages: 0,
+                    },
+                );
+            }
+        }
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = source.lock_forest_writes();
+            scope.spawn(|| {
+                result_tx
+                    .send(composite_page_with_coin_domain(
+                        &scans,
+                        &sources,
+                        None,
+                        None,
+                        Some(&domain),
+                        |_, _, _| {
+                            Ok(StorePage::<u8> {
+                                entries: Vec::new(),
+                                cursor: None,
+                                has_more: false,
+                                root_record: None,
+                            })
+                        },
+                    ))
+                    .unwrap();
+            });
+            let early = result_rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            assert!(matches!(
+                early.expect("a full table must reject before worker capture"),
+                Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn a_worker_capture_does_not_hold_the_composite_scan_table() {
+        use std::time::Duration;
+
+        let domain = [3; 32];
+        let source = store();
+        let sources = vec![(
+            quil_forest::encode_shard_bit_path(&domain, &[]),
+            source.clone(),
+        )];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = source.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                composite_page_with_coin_domain(
+                    &scans,
+                    &sources,
+                    None,
+                    None,
+                    Some(&domain),
+                    |_, _, _| {
+                        Ok(StorePage::<u8> {
+                            entries: Vec::new(),
+                            cursor: None,
+                            has_more: false,
+                            root_record: None,
+                        })
+                    },
+                )
+                .unwrap();
+            });
+            asked_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let table_available = scans.try_lock().is_some();
+            drop(guard);
+            assert!(
+                table_available,
+                "worker capture must not hold the composite scan table"
+            );
+        });
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn wallet_worker() -> super::super::worker_manager::WorkerAppState {
+        let db = Arc::new(quil_store::RocksDb::open_in_memory_with_coin_changes(true).unwrap());
+        let hg = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            hg.clone(),
+            Arc::new(quil_tries::ShaInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        super::super::worker_manager::WorkerAppState {
+            db,
+            hg_store: hg,
+            crdt,
+            witness_index: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn wallet_provider(
+        workers: Vec<(Vec<u8>, super::super::worker_manager::WorkerAppState)>,
+        archive_mode: bool,
+    ) -> (quil_lifecycle::Supervisor<anyhow::Error>, CrdtCoinWitness) {
+        let own = wallet_worker();
+        let supervisor = quil_lifecycle::Supervisor::<anyhow::Error>::new();
+        let spawner = supervisor.detached_spawner();
+        let provider = CrdtCoinWitness {
+            crdt: own.crdt.clone(),
+            clock: Arc::new(quil_store::RocksClockStore::new(own.db.inner())),
+            network: 0,
+            coin_feed_issuer: [2; 32],
+            archive_mode,
+            witness_index: Arc::new(crate::witness_index::NodeWitnessIndex::new(
+                own.db.clone(),
+                own.crdt.clone(),
+                0,
+                spawner.clone(),
+            )),
+            legacy_index: None,
+            shard_anchor: Arc::new(|| None),
+            spawner,
+            worker_app_states: Arc::new(parking_lot::RwLock::new(workers.into_iter().collect())),
+            composite_scans: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        };
+        (supervisor, provider)
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn wallet_coin(
+        worker: &super::super::worker_manager::WorkerAppState,
+        domain: &[u8; 32],
+    ) -> [u8; 32] {
+        use quil_lattice_ct::confidential::{
+            relation::membership::IDENTITY_BYTES,
+            transfer::{parameter_context, Output},
+            AmountOpening, CommitmentKey,
+        };
+        let network = quil_execution::token_intrinsic::state::network_identifier(0);
+        let context = parameter_context(&network, domain);
+        let output = Output {
+            owner: [3; IDENTITY_BYTES],
+            memo: [4; 1115],
+            commitment: CommitmentKey::derive(&context)
+                .commit(5, &AmountOpening::from_seed(&context, &[6; 32])),
+        };
+        let (address, tree) =
+            quil_execution::token_intrinsic::state::create_coin(&context, 7, &output, 0).unwrap();
+        let shard = quil_hypergraph::addressing::shard_key_for_location(
+            &quil_hypergraph::addressing::Location {
+                app_address: *domain,
+                data_address: address,
+            },
+        );
+        let txn = worker.hg_store.new_transaction(false).unwrap();
+        worker
+            .hg_store
+            .save_vertex_underlying_versioned(
+                txn.as_ref(),
+                "vertex",
+                "adds",
+                &shard,
+                &[domain.as_slice(), address.as_slice()].concat(),
+                &quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap(),
+                7,
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        address
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[tokio::test]
+    async fn a_coin_bootstrap_rejects_sources_lost_after_the_coverage_check() {
+        use quil_types::proto::node::{self, node_service_server::NodeService};
+        let domain = [3; 32];
+        let cases = [
+            (vec![vec![false], vec![true]], vec![0]),
+            (vec![vec![false], vec![true]], vec![0, 1]),
+            (
+                vec![
+                    vec![false, false],
+                    vec![false, true],
+                    vec![true, false],
+                    vec![true, true],
+                ],
+                vec![0, 2],
+            ),
+        ];
+        for (paths, removed) in cases {
+            let workers: Vec<_> = paths
+                .iter()
+                .map(|bits| {
+                    (
+                        quil_forest::encode_shard_bit_path(&domain, bits),
+                        wallet_worker(),
+                    )
+                })
+                .collect();
+            let missing_coin = wallet_coin(&workers[0].1, &domain);
+            assert!(shard_range(&workers[0].0).unwrap().0.covers(&missing_coin));
+            let (_supervisor, provider) = wallet_provider(workers.clone(), false);
+            let states = provider.worker_app_states.clone();
+            let filters: Vec<_> = removed.iter().map(|i| workers[*i].0.clone()).collect();
+            let server = quil_rpc::NodeRpcServer::new()
+                .with_coin_witness_provider(Arc::new(provider))
+                .with_application_coverage(Arc::new(move |_| {
+                    let paths = states
+                        .read()
+                        .keys()
+                        .map(|filter| {
+                            quil_forest::decode_shard_filter_or_root(filter, 32)
+                                .unwrap()
+                                .1
+                        })
+                        .collect::<Vec<_>>();
+                    let covered = shard_paths_cover_application(&paths);
+                    // A worker can exit after admission and before the queued read runs.
+                    for filter in &filters {
+                        states.write().remove(filter);
+                    }
+                    covered
+                }));
+            let result = NodeService::list_coins(
+                &server,
+                tonic::Request::new(node::ListCoinsRequest {
+                    domain: domain.to_vec(),
+                    snapshot_id: Vec::new(),
+                    after: Vec::new(),
+                    max_coins: 8,
+                }),
+            )
+            .await;
+            assert_eq!(
+                result
+                    .expect_err("a partial domain cannot issue a successful bootstrap")
+                    .code(),
+                tonic::Code::Unavailable
+            );
+        }
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[test]
+    fn a_coin_bootstrap_keeps_the_existing_master_store_fallbacks() {
+        use quil_types::store::CoinWitnessProvider;
+        for (domain, archive, metadata) in [
+            ([3; 32], true, false),
+            ([0xff; 32], false, false),
+            ([4; 32], false, true),
+        ] {
+            let (_supervisor, provider) = wallet_provider(Vec::new(), archive);
+            if metadata {
+                let state =
+                    quil_execution::hypergraph_state::HypergraphState::new(provider.crdt.clone());
+                let disc = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+                state
+                    .set(
+                        &domain,
+                        &quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS,
+                        &disc,
+                        0,
+                        vec![1],
+                    )
+                    .unwrap();
+                state.commit().unwrap();
+                state.abort();
+                provider.crdt.commit(1).unwrap();
+            }
+            let page = provider.coin_page(&domain, None, None).unwrap().unwrap();
+            assert!(page.coins.is_empty() && !page.has_more);
+            assert!(!page.change_cursor.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_coin_scan_never_passes_an_out_of_range_cursor_to_the_next_worker() {
+        let domain = [3; 32];
+        let paths = [
+            vec![false, false, false],
+            vec![false, false, true],
+            vec![false, true],
+            vec![true],
+        ];
+        let sources: Vec<_> = paths
+            .iter()
+            .map(|bits| (quil_forest::encode_shard_bit_path(&domain, bits), store()))
+            .collect();
+        let low = sources[0].0.clone();
+        let high = sources[1].0.clone();
+        let read = |filter: &[u8],
+                    _: &dyn quil_types::store::SnapshotReadable,
+                    after: Option<&[u8; 32]>| {
+            // The first worker retains copies of nine rows from before a split.
+            // Eight-row paging can therefore stop beyond its owned range.
+            let rows = if filter == low.as_slice() {
+                std::iter::once(address(1, 1))
+                    .chain((1..=9).map(|i| address(0x20, i)))
+                    .collect()
+            } else if filter == high.as_slice() {
+                vec![address(0x20, 2)]
+            } else {
+                Vec::new()
+            };
+            let remaining: Vec<_> = rows
+                .into_iter()
+                .filter(|a| after.is_none_or(|after| a > after))
+                .collect();
+            let entries: Vec<_> = remaining.iter().take(8).map(|a| (*a, ())).collect();
+            Ok(StorePage {
+                cursor: entries.last().map(|(a, _)| *a),
+                entries,
+                has_more: remaining.len() > 8,
+                root_record: Some(vec![1]),
+            })
+        };
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let (id, _, entries, cursor, more) =
+            composite_page_with_coin_domain(&scans, &sources, None, None, Some(&domain), &read)
+                .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(more);
+        assert_eq!(
+            cursor,
+            Some(shard_range(&low).unwrap().1),
+            "a source cursor cannot skip another source's rows"
+        );
+        let (_, _, entries, _, _) = composite_page_with_coin_domain(
+            &scans,
+            &sources,
+            Some(&id),
+            cursor.as_ref(),
+            Some(&domain),
+            &read,
+        )
+        .unwrap();
+        assert_eq!(entries, vec![(address(0x20, 2), ())]);
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[tokio::test]
+    async fn a_composite_bootstrap_keeps_late_coins_after_a_finished_sources_snapshot_expires() {
+        use quil_types::store::CoinWitnessProvider;
+        let domain = [3; 32];
+        let (low, high) = (wallet_worker(), wallet_worker());
+        let (_supervisor, provider) = wallet_provider(
+            vec![
+                (
+                    quil_forest::encode_shard_bit_path(&domain, &[false]),
+                    low.clone(),
+                ),
+                (quil_forest::encode_shard_bit_path(&domain, &[true]), high),
+            ],
+            false,
+        );
+        let first = provider.coin_page(&domain, None, None).unwrap().unwrap();
+        assert!(first.coins.is_empty() && !first.has_more);
+        assert!(!first.change_cursor.is_empty());
+
+        let address = wallet_coin(&low, &domain);
+        low.crdt.close_snapshots();
+        let cursor = provider
+            .composite_coin_snapshot_cursor(
+                &domain,
+                &first.snapshot_id,
+                &provider.coin_scan_sources(&domain).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            cursor, first.change_cursor,
+            "bootstrap must not advance to the live tail"
+        );
+        let changes = provider.coin_changes(&domain, &cursor, 8).unwrap().unwrap();
+        assert!(!changes.reset);
+        assert_eq!(changes.coins.len(), 1);
+        assert_eq!(
+            (changes.coins[0].address, changes.coins[0].frame_number),
+            (address, 7)
+        );
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[test]
+    fn a_composite_rootless_prefix_uses_a_later_workers_retained_root() {
+        use quil_execution::{
+            hypergraph_state::{vertex_adds_discriminator, HypergraphState},
+            token_intrinsic::{
+                escrow::StoredEscrow,
+                roots,
+                state::{network_identifier, SnapshotLimits},
+            },
+        };
+        use quil_lattice_ct::confidential::{
+            memo::EscrowRecoveryMemo,
+            pending_claim::EscrowPolicy,
+            relation::membership::IDENTITY_BYTES,
+            transfer::{parameter_context, Output},
+            AmountOpening, CommitmentKey,
+        };
+        use quil_types::store::CoinWitnessProvider;
+
+        let domain = [3; 32];
+        let network = network_identifier(0);
+        let low_filter = quil_forest::encode_shard_bit_path(&domain, &[false]);
+        let high_filter = quil_forest::encode_shard_bit_path(&domain, &[true]);
+        let (low, high) = (wallet_worker(), wallet_worker());
+        let low_state = HypergraphState::new(low.crdt.clone());
+        let context = parameter_context(&network, &domain);
+        let output = Output {
+            owner: [3; IDENTITY_BYTES],
+            commitment: CommitmentKey::derive(&context)
+                .commit(5, &AmountOpening::from_seed(&context, &[4; 32])),
+            memo: [0; 1115],
+        };
+        let mut escrow = StoredEscrow {
+            frame_number: 73,
+            output,
+            policy: EscrowPolicy {
+                recipient: [6; 897],
+                refund: [7; 897],
+                refund_after_global_frame: 100,
+            },
+            refund_recovery: EscrowRecoveryMemo {
+                owner: [8; IDENTITY_BYTES],
+                ciphertext: [9; 1115],
+            },
+        };
+        let disc = vertex_adds_discriminator().unwrap();
+        let range = shard_range(&low_filter).unwrap().0;
+        let mut addresses = std::collections::BTreeSet::new();
+        for frame in 100..500 {
+            escrow.policy.refund_after_global_frame = frame;
+            let (address, blob) = escrow.encode(&context).unwrap();
+            if range.covers(&address) && addresses.insert(address) {
+                low_state.set(&domain, &address, &disc, 0, blob).unwrap();
+                if addresses.len() == 65 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(addresses.len(), 65);
+        low_state.commit().unwrap();
+        low_state.abort();
+        low.crdt.commit(1).unwrap();
+
+        let high_state = HypergraphState::new(high.crdt.clone());
+        let root = roots::refresh_root(
+            &high_state,
+            &network,
+            &domain,
+            SnapshotLimits {
+                max_coins: 8,
+                max_depth: 32,
+                max_nodes: 1 << 12,
+            },
+        )
+        .unwrap();
+        high_state.commit().unwrap();
+        high_state.abort();
+        high.crdt.commit(1).unwrap();
+        let expected = root.encode().unwrap().to_vec();
+
+        let (_supervisor, provider) =
+            wallet_provider(vec![(low_filter, low), (high_filter, high)], false);
+        let first = provider.coin_page(&domain, None, None).unwrap().unwrap();
+        assert!(first.coins.is_empty() && first.has_more);
+        assert_eq!(first.root_record, expected);
+        let mut cursor = first.cursor;
+        for _ in 0..20 {
+            let page = provider
+                .coin_page(&domain, Some(&first.snapshot_id), cursor.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.root_record, expected);
+            assert!(page.coins.is_empty());
+            if !page.has_more {
+                return;
+            }
+            cursor = page.cursor;
+        }
+        panic!("the rootless prefix did not finish");
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[test]
+    fn an_empty_rootless_worker_finishes_a_coin_continuation() {
+        let domain = [3; 32];
+        let network = quil_execution::token_intrinsic::state::network_identifier(0);
+        let low = quil_forest::encode_shard_bit_path(&domain, &[false]);
+        let high = quil_forest::encode_shard_bit_path(&domain, &[true]);
+        let sources = vec![(low.clone(), store()), (high, store())];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let read = |filter: &[u8],
+                    snapshot: &dyn quil_types::store::SnapshotReadable,
+                    after: Option<&[u8; 32]>| {
+            if filter == low.as_slice() {
+                return Ok(StorePage {
+                    entries: vec![([1; 32], ())],
+                    cursor: Some([1; 32]),
+                    has_more: false,
+                    root_record: Some(vec![1]),
+                });
+            }
+            let page = coin_store_page(snapshot, &network, &domain, after)?;
+            Ok(StorePage {
+                entries: page.entries.into_iter().map(|(a, _)| (a, ())).collect(),
+                cursor: page.cursor,
+                has_more: page.has_more,
+                root_record: page.root_record,
+            })
+        };
+        let (id, _, entries, cursor, more) =
+            composite_page(&scans, sources.clone(), None, None, &read).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(more);
+        let (_, _, entries, _, more) =
+            composite_page(&scans, sources, Some(&id), cursor.as_ref(), &read).unwrap();
+        assert!(entries.is_empty() && !more);
+    }
+
+    #[test]
+    fn a_generic_composite_scan_does_not_apply_the_coin_sync_gate() {
+        let domain = [3; 32];
+        let left = store();
+        let right = store();
+        let mut key = b"quil/forest-sync/incomplete/v1/".to_vec();
+        key.extend_from_slice(&32u16.to_be_bytes());
+        key.extend_from_slice(&domain);
+        left.forest_store().unwrap().put(key, [0, 0, 0]).unwrap();
+        let local = vec![
+            (quil_forest::encode_shard_bit_path(&domain, &[false]), left),
+            (quil_forest::encode_shard_bit_path(&domain, &[true]), right),
+        ];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let result = composite_page(&scans, local, None, None, |_, _, _| {
+            Ok(StorePage::<u8> {
+                entries: Vec::new(),
+                cursor: None,
+                has_more: false,
+                root_record: None,
+            })
+        });
+        assert!(
+            result.is_ok(),
+            "the shared escrow path must not inherit a Coin-only gate"
+        );
+    }
+
+    #[test]
+    fn composite_snapshot_identity_binds_the_application_and_filter_layout() {
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let left = store();
+        let right = store();
+        let mut ids = Vec::new();
+        for domain in [[1; 32], [2; 32]] {
+            let local = vec![
+                (
+                    quil_forest::encode_shard_bit_path(&domain, &[false]),
+                    left.clone(),
+                ),
+                (
+                    quil_forest::encode_shard_bit_path(&domain, &[true]),
+                    right.clone(),
+                ),
+            ];
+            let (id, _, _, _, _) = composite_page(&scans, local, None, None, |_, _, _| {
+                Ok(StorePage::<u8> {
+                    entries: Vec::new(),
+                    cursor: None,
+                    has_more: false,
+                    root_record: None,
+                })
+            })
+            .expect("each application has an independent composite snapshot");
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
     fn store() -> Arc<quil_hypergraph::HypergraphCrdt> {
-        let db: &'static quil_store::RocksDb =
-            Box::leak(Box::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let db: &'static quil_store::RocksDb = Box::leak(Box::new(
+            quil_store::RocksDb::open_in_memory_with_coin_changes(true).unwrap(),
+        ));
         let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
             Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
             Arc::new(quil_tries::ShaInclusionProver),

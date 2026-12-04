@@ -10,7 +10,7 @@ use std::mem::ManuallyDrop;
 use std::panic::Location;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::storage_health::{StoreRole, StoreState};
@@ -23,6 +23,8 @@ use rocksdb::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseCommitError {
+    #[error("a local batch projection is already registered or has an empty namespace")]
+    InvalidProjection,
     #[error("database write barrier is poisoned")]
     Poisoned,
     #[error(
@@ -77,6 +79,8 @@ pub(crate) struct DatabaseInner {
     /// Closed when dropped, unless the process is exiting ([`ExitHold`]).
     db: ManuallyDrop<DB>,
     writes: Mutex<WriteLedger>,
+    /// Set once during projection registration; capability reads need no write barrier.
+    projection_namespace: OnceLock<&'static [u8]>,
     /// The failed-write latch and the store's role in the operator log.
     state: Arc<StoreState>,
     /// Process-unique, never reused: a scan of one instance never matches a
@@ -532,6 +536,7 @@ pub fn take_all_stores_write_times() -> WriteTimesSample {
 /// declared prefixes is recorded per prefix; every other write is
 /// general. Execution publication compares these against its own footprint.
 struct WriteLedger {
+    projection: Option<Arc<dyn crate::LocalBatchProjection>>,
     general: WriteStamp,
     disjoint: BTreeMap<&'static [u8], WriteStamp>,
     /// Sequence after the last write that may have written a watched key.
@@ -775,6 +780,37 @@ impl WeakCoordinatedDb {
 }
 
 impl CoordinatedDb {
+    /// Install before the store serves snapshots. The callback runs under the
+    /// final write barrier and must never acquire an owner lock or write again.
+    pub fn register_local_projection(
+        &self,
+        projection: Arc<dyn crate::LocalBatchProjection>,
+    ) -> Result<(), DatabaseCommitError> {
+        let mut guard = self.lock_writes()?;
+        let namespace = projection.namespace();
+        if namespace.is_empty()
+            || guard.ledger.projection.is_some()
+            || self.0.projection_namespace.get().is_some()
+        {
+            return Err(DatabaseCommitError::InvalidProjection);
+        }
+        guard.ledger.projection = Some(projection);
+        // Only registration sets this, and registrations hold the same barrier.
+        self.0
+            .projection_namespace
+            .set(namespace)
+            .expect("projection namespace is set once under the write barrier");
+        Ok(())
+    }
+
+    pub fn has_local_projection(&self, namespace: &[u8]) -> Result<bool, DatabaseCommitError> {
+        Ok(self
+            .0
+            .projection_namespace
+            .get()
+            .is_some_and(|registered| *registered == namespace))
+    }
+
     pub fn new(db: DB) -> Self {
         Self::open(db, None)
     }
@@ -794,12 +830,14 @@ impl CoordinatedDb {
         let inner = Arc::new(DatabaseInner {
             db: ManuallyDrop::new(db),
             writes: Mutex::new(WriteLedger {
+                projection: None,
                 general: WriteStamp::at(general),
                 disjoint: BTreeMap::new(),
                 // Nothing written before the watch is known to be unwatched.
                 watched: general,
                 journal: None,
             }),
+            projection_namespace: OnceLock::new(),
             state,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             watched,
@@ -1287,11 +1325,30 @@ impl DatabaseWriteGuard<'_> {
     #[track_caller]
     fn write_raw(
         &mut self,
-        batch: WriteBatch,
+        mut batch: WriteBatch,
         options: &WriteOptions,
     ) -> Result<(), DatabaseCommitError> {
         if self.database.0.state.is_latched() {
             return Err(self.database.refuse_write());
+        }
+        if let Some(projection) = self.ledger.projection.clone() {
+            let namespace = projection.namespace();
+            let mut output = crate::LocalProjectionBatch::new(namespace);
+            let projected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if batch.data().len() > crate::local_projection::MAX_INPUT_BYTES {
+                    return Err("local projection input byte limit".into());
+                }
+                projection.project(
+                    &crate::LocalProjectionRead(&self.database.0.db),
+                    batch.data(),
+                    &mut output,
+                )
+            }));
+            if !matches!(projected, Ok(Ok(()))) || !output.append(&mut batch) {
+                // Never commit a state change with an apparently usable feed
+                // cursor when projecting its event failed or panicked.
+                batch.put(crate::local_projection_invalid_key(namespace), b"1");
+            }
         }
         // Keys are listed only for a journal someone reads, or a capture.
         let capturing = capture_armed();

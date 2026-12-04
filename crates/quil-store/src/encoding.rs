@@ -121,6 +121,11 @@ pub const CLOCK_SHARD_ACCUMULATOR_REPORT: u8 = 0xF4;
 /// Per-shard-frame spend entries recorded at materialization; later headers
 /// relay them for the global commit.
 pub const CLOCK_SHARD_FRAME_SPENDS: u8 = 0xF3;
+/// Node-local Coin feed route table under the clock keyspace. The `q` tag is
+/// reserved so disjoint writes cannot overlap another clock record family.
+pub const CLOCK_COIN_FEED_ROUTE_CACHE: u8 = b'q';
+pub const COIN_FEED_ROUTE_TAGS: &[[u8; 2]] = &[[CLOCK_FRAME, CLOCK_COIN_FEED_ROUTE_CACHE]];
+pub const COIN_FEED_ROUTES_KEY: &[u8] = b"\x00quil/node/coin-feed-proxy/routes/v1";
 
 pub const INDEX_EARLIEST: u8 = 0x10;
 pub const INDEX_LATEST: u8 = 0x20;

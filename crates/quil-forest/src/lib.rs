@@ -63,8 +63,12 @@ pub use database::{
     DisjointBatch, ExitHold, FileBytes, KeyPrefixSet, UncapturedWatchedWrite, WatchedBatch,
     WatchedCapture, WeakCoordinatedDb, WriteTimesSample, REPLICA_CHUNKS_FAMILY,
 };
+mod local_projection;
 pub use jmt::storage::TreeReader;
 pub use jmt::KeyHash;
+pub use local_projection::{
+    local_projection_invalid_key, LocalBatchProjection, LocalProjectionBatch, LocalProjectionRead,
+};
 pub use membership_proof::{
     verify_vertex_membership, verify_vertex_membership_with, MembershipProof, ShardAggregation,
     VertexMembershipProof,

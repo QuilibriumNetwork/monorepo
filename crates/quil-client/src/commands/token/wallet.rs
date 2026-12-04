@@ -3403,40 +3403,42 @@ impl RecipientWallet {
             scan.snapshot_id.is_none_or(|old| old == id),
             "scan snapshot changed"
         );
-        // No root anywhere: the application holds no confidential coin yet.
-        // Only a fresh scan's single page, empty and final, may say so; a
-        // node that drops the root mid-scan or beside a coin is refused.
-        if response.root_record.is_empty() {
-            anyhow::ensure!(
-                scan.snapshot_id.is_none()
-                    && response.coins.is_empty()
-                    && response.cursor.is_empty()
-                    && !response.has_more,
-                "scan page without a root must be the empty, final page of a fresh scan"
-            );
-            scan.snapshot_id = Some(id);
-            scan.remaining_pages -= 1;
-            scan.finished = true;
-            scan.rootless = true;
-            scan.count_page(0);
-            return Ok(Vec::new());
-        }
-        let root = RootRecord::decode(&response.root_record, &self.context)
-            .map_err(|e| anyhow::anyhow!("scan root: {e:?}"))?;
-        anyhow::ensure!(
-            scan.root.as_ref().is_none_or(|old| old == &root),
-            "scan root changed"
-        );
         let cursor: Option<[u8; 32]> = if response.cursor.is_empty() {
             None
         } else {
             Some(
                 response
                     .cursor
+                    .as_slice()
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("invalid scan cursor"))?,
             )
         };
+        // No root yet: continue through non-coin records on the same pinned
+        // snapshot. A rootless page may never contain a Coin.
+        if response.root_record.is_empty() {
+            anyhow::ensure!(
+                scan.root.is_none()
+                    && response.coins.is_empty()
+                    && cursor >= scan.after
+                    && (!response.has_more || (cursor.is_some() && cursor > scan.after)),
+                "invalid rootless scan progress"
+            );
+            scan.snapshot_id = Some(id);
+            scan.after = cursor;
+            scan.remaining_pages -= 1;
+            scan.finished = !response.has_more;
+            scan.rootless = true;
+            scan.count_page(0);
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(!scan.rootless, "scan root appeared after rootless page");
+        let root = RootRecord::decode(&response.root_record, &self.context)
+            .map_err(|e| anyhow::anyhow!("scan root: {e:?}"))?;
+        anyhow::ensure!(
+            scan.root.as_ref().is_none_or(|old| old == &root),
+            "scan root changed"
+        );
         anyhow::ensure!(
             response.coins.len() <= SCAN_PAGE_ENTRIES
                 && cursor >= scan.after
@@ -10304,6 +10306,7 @@ mod tests {
         .unwrap();
         let root = tree.root_at_depth(shape.depth()).unwrap();
         let first = ListCoinsResponse {
+            change_cursor: Vec::new(),
             network: wallet.network.to_vec(),
             snapshot_id: vec![7; 32],
             root_record: root.encode().unwrap().to_vec(),
@@ -10391,7 +10394,7 @@ mod tests {
     /// #698: an application without a coin root (QUIL before its first
     /// confidential coin) answers a fresh scan with one empty, final page
     /// that has no root. The wallet takes it as a complete scan holding no
-    /// coin, and refuses a rootless page that claims more.
+    /// coin; a nonfinal rootless page must carry a progressing cursor.
     /// The transient class is what a node answers when a page did not reach
     /// it; an expired snapshot or a lost pin needs a new scan, and a refusal
     /// of the request will not change.
@@ -10502,6 +10505,7 @@ mod tests {
         )
         .unwrap();
         let rootless = ListCoinsResponse {
+            change_cursor: Vec::new(),
             network: wallet.network.to_vec(),
             snapshot_id: vec![7; 32],
             root_record: Vec::new(),
@@ -10512,11 +10516,11 @@ mod tests {
         for bad in [
             ListCoinsResponse {
                 has_more: true,
-                cursor: vec![8; 32],
+                cursor: Vec::new(),
                 ..rootless.clone()
             },
             ListCoinsResponse {
-                cursor: vec![8; 32],
+                coins: vec![quil_types::proto::node::ConfidentialCoin::default()],
                 ..rootless.clone()
             },
         ] {
@@ -10531,6 +10535,45 @@ mod tests {
             .is_empty());
         assert!(scan.finished(), "nothing follows a rootless page");
         assert!(wallet.decode_scan_page(&mut scan, rootless).is_err());
+    }
+
+    #[test]
+    fn rootless_scan_progress_resumes_and_finishes_without_coins() {
+        use quil_types::proto::node::ListCoinsResponse;
+        let keys = sntrup761::Sntrup761KeyPair::generate();
+        let wallet = RecipientWallet::from_keys(
+            &[1; 32],
+            &[2; 32],
+            &keys.public,
+            Zeroizing::new(keys.secret),
+        )
+        .unwrap();
+        let first = ListCoinsResponse {
+            change_cursor: Vec::new(),
+            network: wallet.network.to_vec(),
+            snapshot_id: vec![7; 32],
+            root_record: Vec::new(),
+            coins: Vec::new(),
+            cursor: vec![8; 32],
+            has_more: true,
+        };
+        let final_page = ListCoinsResponse {
+            cursor: vec![9; 32],
+            has_more: false,
+            ..first.clone()
+        };
+        let mut scan = CoinScan::new(2).unwrap();
+        assert!(wallet
+            .decode_scan_page(&mut scan, first)
+            .unwrap()
+            .is_empty());
+        assert!(!scan.finished());
+        assert_eq!(scan.after, Some([8; 32]));
+        assert!(wallet
+            .decode_scan_page(&mut scan, final_page)
+            .unwrap()
+            .is_empty());
+        assert!(scan.finished() && scan.rootless);
     }
 
     #[test]
