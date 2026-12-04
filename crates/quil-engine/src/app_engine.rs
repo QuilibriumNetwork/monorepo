@@ -1310,6 +1310,7 @@ impl AppLeaderProvider {
             }
         };
         let replicas = quil_store::replica_store::ReplicaStore::new(kv.clone());
+        let generation = replicas.generation();
         match crate::storage_snapshot::commitment(
             &replicas,
             &self.local_prover_address,
@@ -1319,6 +1320,12 @@ impl AppLeaderProvider {
             rho_n,
         ) {
             Ok(root) => {
+                crate::storage_snapshot::note_commitment_computed(
+                    &replicas,
+                    &self.filter,
+                    epoch,
+                    frame_number,
+                );
                 info!(
                     frame = frame_number,
                     epoch,
@@ -1328,8 +1335,20 @@ impl AppLeaderProvider {
                 Some(root)
             }
             Err(error) => {
-                warn!(frame = frame_number, epoch, %error,
-                    "app-shard proof: storage openings root not computed — frame commits none");
+                // A missing replica fails every frame of the epoch alike
+                // until the store changes: warned once per change.
+                if let Some(repeats) = crate::storage_snapshot::commitment_gap_warns(
+                    &replicas,
+                    generation,
+                    &self.filter,
+                    epoch,
+                    &error,
+                ) {
+                    warn!(frame = frame_number, epoch, %error, repeats,
+                        "app-shard proof: storage openings root not computed — frame commits none; a missing replica warns \
+                         once until the worker's store changes (repeats: frames failed since the last warning), and a line \
+                         logs when it is computed again");
+                }
                 None
             }
         }
@@ -4555,6 +4574,7 @@ impl StorageEpochCheck {
             shard.to_vec(),
             quil_store::replica_store::ReplicaStore::new(kv),
         );
+        let replicas_for_hold = replicas.clone();
         let crdt = self.hypergraph.clone();
         // This seat's part of the member's epoch proof goes to the node, which
         // proves it with the member's other seats (`storage_epoch_batch`),
@@ -4620,7 +4640,10 @@ impl StorageEpochCheck {
                 });
         let lane = filter.clone();
         let settlement_lane = [b"settlement ".as_slice(), &filter].concat();
-        let job = move |seals_here: bool, settles_here: bool| -> quil_types::error::Result<()> {
+        let job = move |seals_here: bool,
+                        settles_here: bool,
+                        held: bool|
+              -> quil_types::error::Result<()> {
             let prove = |seals: bool, settles: bool| -> quil_types::error::Result<()> {
                 let retract = || {
                     use crate::storage_epoch_batch::{SeatKey, SeatMessage};
@@ -4785,18 +4808,49 @@ impl StorageEpochCheck {
                 result => result,
             };
             match (seals_here, settles_here) {
-                (false, true) => closed(prove(false, true)),
+                (false, true) => {
+                    // A failure on a replica the store does not hold warns
+                    // once; no attempt is prepared again until the store
+                    // changes or its window closes: a part sent alone is
+                    // held (`held`), an announced one (its first attempt)
+                    // goes alone next and is held then.
+                    let generation = replicas.generation();
+                    let result = prove(false, true);
+                    crate::storage_snapshot::note_settlement_outcome(
+                        &replicas, generation, &member, &filter, epoch, held, &result,
+                    );
+                    closed(result)
+                }
                 (seals, settles) => prove(seals, settles),
             }
         };
         for part in jobs {
+            // A settlement sent alone that failed on a replica its store
+            // does not hold, unchanged since, would fail again
+            // (2026-12-02: one seat's warned every few frames for hours).
+            // The one place whether a part is held is decided: its lines
+            // say what `held` is.
+            let held = !part.seals && !part.announced;
+            if held
+                && crate::storage_snapshot::settlement_held_for_replica(
+                    &replicas_for_hold,
+                    &member,
+                    shard,
+                    epoch,
+                )
+            {
+                continue;
+            }
             let job = job.clone();
-            let (lane, label) = if part.seals {
-                (&lane, "epoch proof part")
+            if part.seals {
+                crate::storage_jobs::spawn(&lane, "epoch proof part", move || {
+                    job(part.seals, part.settles, held)
+                });
             } else {
-                (&settlement_lane, "settlement part")
-            };
-            crate::storage_jobs::spawn(lane, label, move || job(part.seals, part.settles));
+                crate::storage_jobs::spawn_settlement(&settlement_lane, held, move || {
+                    job(part.seals, part.settles, held)
+                });
+            }
         }
     }
 }
@@ -25297,6 +25351,126 @@ mod tests {
             crate::storage_snapshot::epoch_proof_sent_at(&[1; 32], &engine.filter, epoch),
             None,
             "no attempt was claimed"
+        );
+    }
+
+    /// A settlement failing on replicas its worker's store does not hold is
+    /// not queued again, sent alone, while the store is unchanged: its seat
+    /// warns once, naming why, and the failed job warns of nothing; once
+    /// the store changes it goes again (2026-12-02: twelve seats warned of
+    /// a failed job 68 times each, with no reason).
+    #[tokio::test]
+    async fn a_settlement_missing_its_replicas_is_not_queued_again_until_its_store_changes() {
+        use crate::storage_epoch_batch::SeatMessage;
+        let warnings = capture_warnings();
+        let epoch = 5;
+        let (engine, published, (from, _)) = engine_owing_a_settlement(epoch, true, false);
+        // Its replicas evicted while its window is still open.
+        let replicas = quil_store::replica_store::ReplicaStore::new(engine.kv_db.clone().unwrap());
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        let withdrawn = || {
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|bytes| SeatMessage::from_bytes(bytes).ok())
+                .filter(|message| matches!(message, SeatMessage::Withdraw(_, key) if key.settles))
+                .count()
+        };
+        let alone_at = from + 1 + crate::storage_snapshot::seal_retry_frames();
+        // Without a seal to share, the settlement goes alone a retry
+        // interval into its window.
+        settle_at(&engine, &[alone_at]);
+        assert_eq!(
+            withdrawn(),
+            1,
+            "the first attempt fails on the evicted replicas"
+        );
+        settle_at(&engine, &[alone_at + 10, alone_at + 20]);
+        let held = withdrawn();
+        replicas
+            .put_partition(epoch + 4, &engine.filter, &[vec![0]])
+            .unwrap();
+        settle_at(&engine, &[alone_at + 30]);
+        let after_change = withdrawn();
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(
+            held, 1,
+            "HOLD-REQUEUED: a settlement missing its replicas was queued again, its store unchanged"
+        );
+        assert_eq!(after_change, 2, "tried again once its store changed");
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        assert_eq!(
+            logged
+                .matches("storage settlement cannot be prepared")
+                .count(),
+            1,
+            "the seat warns once: {logged}"
+        );
+        assert!(
+            logged.contains("evicted"),
+            "the warning names why: {logged}"
+        );
+        assert!(
+            !logged.contains("storage snapshot job failed"),
+            "MISSING-JOB-WARNED: {logged}"
+        );
+    }
+
+    /// A settlement announced to its node's collection (its first attempt,
+    /// beside its seal) that fails on replicas its worker's store does not
+    /// hold warns once that its next attempt goes alone and is held, never
+    /// that it was held; and it is: no later attempt prepares it while the
+    /// store is unchanged.
+    #[tokio::test]
+    async fn an_announced_settlement_missing_its_replicas_says_its_next_attempt_is_held() {
+        use crate::storage_epoch_batch::SeatMessage;
+        let warnings = capture_warnings();
+        let epoch = 5;
+        let (engine, published, (from, _)) = engine_owing_a_settlement(epoch, true, true);
+        let replicas = quil_store::replica_store::ReplicaStore::new(engine.kv_db.clone().unwrap());
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        let sent = |announced: bool| {
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|bytes| SeatMessage::from_bytes(bytes).ok())
+                .filter(|message| match message {
+                    SeatMessage::Announce(_, key) => announced && key.settles,
+                    SeatMessage::Withdraw(_, key) => !announced && key.settles,
+                    _ => false,
+                })
+                .count()
+        };
+        settle_at(&engine, &[from + 1]);
+        let (announced, failed) = (sent(true), sent(false));
+        let alone_at = from + 1 + crate::storage_snapshot::seal_retry_frames();
+        settle_at(&engine, &[alone_at, alone_at + 10, alone_at + 20]);
+        let held = sent(false);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(announced, 1, "the first attempt announces the settlement");
+        assert_eq!(failed, 1, "it fails on the evicted replicas");
+        assert_eq!(
+            held, 1,
+            "the next attempts, alone, are held while the store is unchanged"
+        );
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        let warned: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("storage settlement cannot be prepared"))
+            .collect();
+        assert_eq!(warned.len(), 1, "the seat warns once: {logged}");
+        assert!(
+            warned[0].contains(crate::storage_jobs::missing_replica_next(false)),
+            "CALLER-CLAIMS-HOLD: {logged}"
+        );
+        assert!(
+            !warned[0].contains(&format!(
+                "; {}",
+                crate::storage_jobs::missing_replica_next(true)
+            )),
+            "CALLER-CLAIMS-HOLD: an announced part's warning says it was held: {logged}"
         );
     }
 
