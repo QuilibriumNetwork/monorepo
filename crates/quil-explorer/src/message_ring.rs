@@ -15,7 +15,8 @@
 //! Every inbound message is recorded before it is validated, so any gossip
 //! peer chooses what the ring holds: besides its count, the ring caps the
 //! bytes it retains ([`MAX_RECORDED_BYTES`]), and the `/messages` bodies
-//! built from it share a byte budget ([`BODY_BUDGET`]).
+//! built from it hold their share of the explorer's response body budget
+//! ([`BODY_BUDGET`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +26,9 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::body::Bytes;
 use parking_lot::{Mutex, RwLock};
 use quil_types::p2p::PubSubMessage;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
+
+use crate::budget::ResponseBudget;
 
 /// Default capacity, matching the Go explorer's `newMessageStore(256)`.
 pub const DEFAULT_CAPACITY: usize = 256;
@@ -40,10 +43,11 @@ pub const MAX_RECORDED_BYTES: usize = 64 << 20;
 /// 30-byte RFC3339 timestamp; the rest is slack.
 pub const BODY_RECORD_OVERHEAD: usize = 140;
 
-/// Bytes of `/messages` bodies alive at once (the cached one and those
-/// still held by responses being written) for a ring of `capacity`: two
-/// bodies of a full ring, so a full-ring body fits beside one an unread
-/// response holds. A new body beyond it is refused.
+/// Bytes of response bodies alive at once, of every endpoint (the cached
+/// `/messages` body and those still held by responses being written), for
+/// a ring of `capacity`: two bodies of a full ring, so a full-ring body
+/// fits beside one an unread response holds. Other endpoints' bodies
+/// share it (`crate::budget`). A new body beyond it is refused.
 pub const fn body_budget(capacity: usize) -> usize {
     let full = (2 * MAX_RECORDED_BYTES)
         .saturating_add(capacity.saturating_mul(BODY_RECORD_OVERHEAD))
@@ -160,14 +164,14 @@ pub struct RecentMessageRing {
     version: AtomicU64,
     /// One serialized body (see [`Self::cached_body`]).
     cache: Mutex<BodyCache>,
-    /// [`body_budget`] of `capacity`, one permit per byte.
-    bodies: Arc<Semaphore>,
-    budget: usize,
+    /// [`body_budget`] of `capacity`: the explorer's one budget for the
+    /// response bodies of every endpoint (`crate::budget`).
+    budget: Arc<ResponseBudget>,
 }
 
 impl RecentMessageRing {
     pub fn new(capacity: usize) -> Self {
-        let budget = body_budget(capacity.max(1)).min(Semaphore::MAX_PERMITS);
+        let budget = Arc::new(ResponseBudget::new(body_budget(capacity.max(1))));
         Self {
             capacity: capacity.max(1),
             inner: RwLock::new(Records {
@@ -176,9 +180,14 @@ impl RecentMessageRing {
             }),
             version: AtomicU64::new(0),
             cache: Mutex::new(BodyCache::default()),
-            bodies: Arc::new(Semaphore::new(budget)),
             budget,
         }
+    }
+
+    /// The explorer's response body budget, which this ring's bodies
+    /// share with every other endpoint's.
+    pub(crate) fn response_budget(&self) -> Arc<ResponseBudget> {
+        self.budget.clone()
     }
 
     /// Record a message at the front (newest), dropping the oldest if full.
@@ -278,10 +287,7 @@ impl RecentMessageRing {
         cache.body = None;
         let (version, ring_len, records) = self.snapshot_versioned(limit);
         let bound = body_bound(&records);
-        let Some(held) = u32::try_from(bound)
-            .ok()
-            .and_then(|n| self.bodies.clone().try_acquire_many_owned(n).ok())
-        else {
+        let Some(held) = self.budget.reserve(bound) else {
             self.log_refusal(&mut cache.refusals, now, bound);
             return None;
         };
@@ -302,14 +308,14 @@ impl RecentMessageRing {
     /// Log a refused body: at once when a spell of refusals begins, then
     /// as a count at most once per [`crate::REFUSAL_LOG_INTERVAL`].
     fn log_refusal(&self, refusals: &mut crate::RefusalLog, now: Instant, wanted_bytes: usize) {
-        let held_bytes = self.budget - self.bodies.available_permits();
+        let held_bytes = self.budget.held();
         match refusals.refused(now) {
             crate::Refused::Began => tracing::warn!(
                 wanted_bytes,
                 held_bytes,
-                budget_bytes = self.budget,
-                "explorer answers /messages 503: the bodies its responses still hold use up its \
-                 body budget; they free as clients read them or at the write deadline \
+                budget_bytes = self.budget.bytes(),
+                "explorer answers /messages 503: the response bodies its clients still hold use \
+                 up its body budget; they free as clients read them or at the write deadline \
                  (refusals that persist mean clients keeping responses unread)",
             ),
             crate::Refused::Continues {
@@ -322,9 +328,9 @@ impl RecentMessageRing {
                 over_secs = secs,
                 wanted_bytes,
                 held_bytes,
-                budget_bytes = self.budget,
-                "explorer still answers /messages 503: the bodies its responses hold use up its \
-                 body budget",
+                budget_bytes = self.budget.bytes(),
+                "explorer still answers /messages 503: the response bodies its clients hold use \
+                 up its body budget",
             ),
             crate::Refused::Counted => {}
         }

@@ -24,6 +24,7 @@ use axum::{
 };
 use parking_lot::{Mutex, RwLock};
 
+mod budget;
 mod conn;
 pub mod discovery;
 pub mod handlers;
@@ -92,7 +93,7 @@ pub struct ExplorerState {
     /// per-request `proverCache`/`proverShardCache` maps. Keyed by an
     /// endpoint-specific string; stores the already-serialized body. Holds
     /// at most `handlers::CACHE_MAX_ENTRIES` bodies.
-    pub(crate) cache: Arc<RwLock<HashMap<String, (Instant, Vec<u8>)>>>,
+    pub(crate) cache: Arc<RwLock<HashMap<String, (Instant, axum::body::Bytes)>>>,
     /// One permit: full token scans (`/token/supply?scan=1`, each
     /// `/token/coins/:owner`) read every coin of the domain, so they run one
     /// at a time and a request arriving during one is answered 503.
@@ -250,6 +251,23 @@ pub const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6
 /// opens or its last response is closed (hyper's default, set explicitly).
 pub const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The bounds the explorer serves its connections within: [`serve`] uses
+/// [`MAX_CONNECTIONS`], [`HEADER_READ_TIMEOUT`] and [`WRITE_DEADLINE`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConnLimits {
+    pub(crate) max_connections: usize,
+    pub(crate) header_read_timeout: std::time::Duration,
+    pub(crate) write_deadline: std::time::Duration,
+}
+
+impl ConnLimits {
+    pub(crate) const SERVED: Self = Self {
+        max_connections: MAX_CONNECTIONS,
+        header_read_timeout: HEADER_READ_TIMEOUT,
+        write_deadline: WRITE_DEADLINE,
+    };
+}
+
 /// A spell of refusals is logged at most this often.
 pub(crate) const REFUSAL_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -329,6 +347,7 @@ pub const HTTP_WORKERS: usize = 2;
 /// per-handler `if r.Method != GET` check); CORS + OPTIONS short-circuit is
 /// applied as a layer (matching Go's `withCORS` wrapper).
 pub fn router(state: ExplorerState) -> Router {
+    let bodies = state.messages.response_budget();
     Router::new()
         .route("/frames/:id", any(handlers::handle_frames))
         .route("/certified/:id", any(handlers::handle_certified))
@@ -374,6 +393,10 @@ pub fn router(state: ExplorerState) -> Router {
             limit_in_flight,
         ))
         .layer(axum::middleware::from_fn(cors_layer))
+        .layer(axum::middleware::from_fn_with_state(
+            bodies,
+            budget::limit_response_bytes,
+        ))
         .with_state(state)
 }
 
@@ -445,6 +468,16 @@ pub async fn serve(
     router: Router,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_within(listener, router, ConnLimits::SERVED, shutdown).await
+}
+
+/// [`serve`] within `limits`.
+pub(crate) async fn serve_within(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    limits: ConnLimits,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let listener = listener.into_std()?;
     let (done, served) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -458,7 +491,7 @@ pub async fn serve(
                 .and_then(|runtime| {
                     runtime.block_on(async move {
                         let listener = tokio::net::TcpListener::from_std(listener)?;
-                        conn::serve_connections(listener, router, shutdown).await;
+                        conn::serve_connections(listener, router, limits, shutdown).await;
                         Ok::<(), std::io::Error>(())
                     })
                 });

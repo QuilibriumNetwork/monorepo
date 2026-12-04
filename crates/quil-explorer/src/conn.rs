@@ -1,7 +1,8 @@
-//! The explorer's HTTP/1 connections: at most [`MAX_CONNECTIONS`] open,
-//! idle ones closed after [`HEADER_READ_TIMEOUT`], and each response
-//! written out within [`WRITE_DEADLINE`] of its request or its connection
-//! closed, so a client that never reads holds nothing for longer.
+//! The explorer's HTTP/1 connections, within [`ConnLimits`]: at most
+//! `max_connections` open, idle ones closed after `header_read_timeout`,
+//! and each response written out within `write_deadline` of its request
+//! or its connection closed, so a client that never reads holds nothing
+//! for longer.
 //!
 //! HTTP/1 only: under HTTP/2 a client that grants no flow-control window
 //! keeps a response's body without any write pending, so no write
@@ -25,26 +26,30 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::{RefusalLog, Refused, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, WRITE_DEADLINE};
+use crate::{ConnLimits, RefusalLog, Refused};
 
 /// Accept and serve connections until `shutdown`, then let the open ones
 /// finish (each response within its deadline).
 pub(crate) async fn serve_connections(
     listener: TcpListener,
     router: Router,
+    limits: ConnLimits,
     shutdown: impl Future<Output = ()>,
 ) {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
     let (closing, closing_rx) = watch::channel(false);
     let mut connections = JoinSet::new();
     let mut refusals = RefusalLog::default();
+    let mut accept_failures = RefusalLog::default();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => stream,
                 Err(e) => {
-                    accept_failed(e).await;
+                    if accept_failed(&e, &mut accept_failures, Instant::now()).is_some() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                     continue;
                 }
             },
@@ -52,9 +57,16 @@ pub(crate) async fn serve_connections(
         };
         while connections.try_join_next().is_some() {}
         let now = Instant::now();
+        if let Some(spell) = accept_failures.served(now) {
+            tracing::info!(
+                failed = spell.total,
+                over_secs = spell.secs,
+                "explorer accepts connections again after failed accepts",
+            );
+        }
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             drop(stream);
-            log_refusal(&mut refusals, now);
+            log_refusal(&mut refusals, now, &limits);
             continue;
         };
         if let Some(spell) = refusals.served(now) {
@@ -67,7 +79,7 @@ pub(crate) async fn serve_connections(
         let router = router.clone();
         let closing = closing_rx.clone();
         connections.spawn(async move {
-            serve_connection(stream, router, closing).await;
+            serve_connection(stream, router, limits, closing).await;
             drop(slot);
         });
     }
@@ -76,32 +88,50 @@ pub(crate) async fn serve_connections(
     while connections.join_next().await.is_some() {}
 }
 
-/// An accept error: one about a single connection is skipped; any other
-/// (out of file descriptors) is logged and retried after a second.
-async fn accept_failed(e: io::Error) {
+/// An accept error: one about a single connection is skipped (`None`);
+/// any other (out of file descriptors) is retried after a second and
+/// logged through `failures` like refusals: at once when a spell begins,
+/// then as a count at most once per [`crate::REFUSAL_LOG_INTERVAL`]
+/// (`Some(true)` when this one was logged).
+fn accept_failed(e: &io::Error, failures: &mut RefusalLog, now: Instant) -> Option<bool> {
     if matches!(
         e.kind(),
         io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
     ) {
-        return;
+        return None;
     }
-    tracing::warn!(
-        error = %e,
-        "explorer cannot accept connections; retrying in 1 s (check the node's open file limit)",
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    match failures.refused(now) {
+        Refused::Began => tracing::warn!(
+            error = %e,
+            "explorer cannot accept connections; retrying each second (check the node's open \
+             file limit)",
+        ),
+        Refused::Continues {
+            refused,
+            total,
+            secs,
+        } => tracing::warn!(
+            error = %e,
+            failed = refused,
+            total,
+            over_secs = secs,
+            "explorer still cannot accept connections; retrying each second",
+        ),
+        Refused::Counted => return Some(false),
+    }
+    Some(true)
 }
 
 /// Log a connection closed at the cap: at once when a spell begins, then
 /// as a count at most once per [`crate::REFUSAL_LOG_INTERVAL`].
-fn log_refusal(refusals: &mut RefusalLog, now: Instant) {
+fn log_refusal(refusals: &mut RefusalLog, now: Instant, limits: &ConnLimits) {
     match refusals.refused(now) {
         Refused::Began => tracing::warn!(
-            max_connections = MAX_CONNECTIONS,
-            header_read_timeout_secs = HEADER_READ_TIMEOUT.as_secs(),
-            write_deadline_secs = WRITE_DEADLINE.as_secs(),
+            max_connections = limits.max_connections,
+            header_read_timeout_secs = limits.header_read_timeout.as_secs(),
+            write_deadline_secs = limits.write_deadline.as_secs(),
             "explorer closes new connections: it holds its maximum open (many clients at once, \
              or clients keeping connections idle or responses unread; those close at the \
              header read timeout and the write deadline)",
@@ -114,7 +144,7 @@ fn log_refusal(refusals: &mut RefusalLog, now: Instant) {
             refused,
             total,
             over_secs = secs,
-            max_connections = MAX_CONNECTIONS,
+            max_connections = limits.max_connections,
             "explorer still closes new connections: it holds its maximum open",
         ),
         Refused::Counted => {}
@@ -123,7 +153,12 @@ fn log_refusal(refusals: &mut RefusalLog, now: Instant) {
 
 /// Serve one connection until it ends or `closing` turns true, then let
 /// its response in progress finish.
-async fn serve_connection(stream: TcpStream, router: Router, mut closing: watch::Receiver<bool>) {
+async fn serve_connection(
+    stream: TcpStream,
+    router: Router,
+    limits: ConnLimits,
+    mut closing: watch::Receiver<bool>,
+) {
     let deadline = Arc::new(WriteDeadline::default());
     let io = TokioIo::new(DeadlineIo {
         io: stream,
@@ -132,12 +167,12 @@ async fn serve_connection(stream: TcpStream, router: Router, mut closing: watch:
     });
     let router = TowerToHyperService::new(router);
     let service = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
-        deadline.arm(tokio::time::Instant::now() + WRITE_DEADLINE);
+        deadline.arm(tokio::time::Instant::now() + limits.write_deadline);
         hyper::service::Service::call(&router, req.map(Body::new))
     });
     let conn = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .header_read_timeout(limits.header_read_timeout)
         .serve_connection(io, service);
     let mut conn = std::pin::pin!(conn);
     tokio::select! {
@@ -238,5 +273,34 @@ impl AsyncWrite for DeadlineIo {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Accepts failing for two minutes (out of file descriptors; retried
+    /// each second) log a bounded number of lines: the first at once, then
+    /// a count per interval. A failure about one connection logs nothing.
+    #[test]
+    fn accept_failures_are_logged_once_per_interval() {
+        let mut failures = RefusalLog::default();
+        let t0 = Instant::now();
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert_eq!(accept_failed(&reset, &mut failures, t0), None);
+        let out_of_fds = io::Error::from_raw_os_error(24);
+        let logged = (0..120u64)
+            .filter(|s| {
+                accept_failed(&out_of_fds, &mut failures, t0 + Duration::from_secs(*s))
+                    == Some(true)
+            })
+            .count();
+        println!("REACH messages-bound accept failures logged={logged} of 120");
+        assert_eq!(
+            logged, 2,
+            "VULNERABLE: 120 accept failures over 2 min logged {logged} lines (want the first \
+             and one count)",
+        );
     }
 }
