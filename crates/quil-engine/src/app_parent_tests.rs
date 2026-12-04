@@ -1399,6 +1399,94 @@ fn a_private_session_parent_reads_as_the_committed_checkpoint_it_will_become() {
     assert_eq!(canonical.closing_request, private.closing_request);
 }
 
+/// While a regular node's verified GLOBAL sync installs its chunks, a
+/// member still reads its committee's parent, as it does to vote: the
+/// session authorization comes from the committed GLOBAL view from before
+/// the sync, not a refusal that leaves the parent unavailable.
+#[test]
+fn a_member_reads_its_parent_while_a_global_sync_installs() {
+    use crate::app_handoff::successor_tests::{
+        commit, global_archive, global_state, global_sync_plan,
+    };
+    use quil_cw_consensus::adapters::ProposalContext;
+    use quil_cw_consensus::handoff::Session;
+    use quil_execution::global_intrinsic::handoff;
+    use quil_types::crypto::Signer as _;
+    let rig = rig();
+    let (global, state) = global_state();
+    let mut members: Vec<Vec<u8>> = (0..3)
+        .map(|_| quil_crypto::FalconSigner::generate().public_key().to_vec())
+        .collect();
+    members.sort();
+    let session = Session {
+        chain_id: [7; 32],
+        filter: rig.filter.clone(),
+        generation: 1,
+        genesis: genesis(),
+        base_frame: 0,
+        authorization: [0; 32],
+        members,
+    };
+    commit(&global, &state, 1);
+    handoff::initialize(&state, 2, &session).unwrap();
+    commit(&global, &state, 2);
+    let source = crate::app_handoff::ParentSource::new(
+        session,
+        global.clone(),
+        rig.manager.crdt(),
+        rig.clock.clone(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .unwrap();
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    let selector = quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+        .unwrap()
+        .to_vec();
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .commit_shard_clock_frame(&rig.filter, 1, &selector, txn.as_ref(), false)
+        .unwrap();
+    txn.commit().unwrap();
+    materialize_app_shard_requests(
+        rig.manager.as_ref(),
+        &frame.requests,
+        1,
+        0,
+        0,
+        0,
+        &rig.filter,
+        0,
+    )
+    .unwrap();
+    let context = ProposalContext {
+        epoch: 1,
+        view: RANK + 1,
+        parent_view: RANK,
+        parent: digest,
+        leader: None,
+    };
+    let committed = source.reader();
+    let before = committed(context).unwrap();
+    assert_eq!((before.checkpoint.frame, before.checkpoint.view), (1, RANK));
+
+    let archive = global_archive(1..=3);
+    let (mut plan, blobs, _) = global_sync_plan(&archive, &global);
+    plan.hold_view();
+    global.apply_sync_chunk(&mut plan, &blobs[..1]).unwrap();
+    assert!(!plan.remaining().is_empty());
+    let during = committed(context)
+        .unwrap_or_else(|error| panic!("the parent is unavailable mid-sync: {error}"));
+    assert_eq!(during.checkpoint, before.checkpoint);
+    assert_eq!(during.closing_request, before.closing_request);
+}
+
 #[test]
 fn seal_checkpoint_executes_its_data_view_privately_and_keeps_canonical_state() {
     let rig = rig();

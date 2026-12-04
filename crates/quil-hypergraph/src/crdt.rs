@@ -81,6 +81,75 @@ type CommittedSnapshot = Arc<dyn quil_types::store::SnapshotReadable>;
 struct CommittedViews {
     capture: std::sync::OnceLock<Box<dyn Fn() -> Option<CommittedSnapshot> + Send + Sync>>,
     latest: std::sync::Mutex<Option<CommittedSnapshot>>,
+    /// Per shard a reader asked a whole view of
+    /// ([`HypergraphCrdt::capture_whole_snapshot`]).
+    whole: std::sync::Mutex<Vec<WholeView>>,
+}
+
+/// The latest committed snapshot that showed a shard whole: no scope of it
+/// listed as partly installed or held by a sync
+/// ([`snapshot_sync_incomplete`]). Replaced only under the commit lock, by a
+/// later one, so its readers never step back to an older state.
+struct WholeView {
+    shard: Vec<u8>,
+    view: Option<CommittedSnapshot>,
+    /// When `view` was kept.
+    kept_at: Option<std::time::Instant>,
+    reads: WholeViewReads,
+}
+
+impl WholeView {
+    /// Keep `view` from now, returning the view it replaces.
+    fn keep(&mut self, view: CommittedSnapshot) -> Option<CommittedSnapshot> {
+        self.kept_at = Some(std::time::Instant::now());
+        self.view.replace(view)
+    }
+
+    /// Keep `view` if no view is kept.
+    fn seed(&mut self, view: &CommittedSnapshot) {
+        if self.view.is_none() {
+            self.keep(view.clone());
+        }
+    }
+}
+
+/// Reads of a shard's whole view ([`HypergraphCrdt::capture_whole_snapshot`])
+/// while a sync of it was installing or held, since the process started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WholeViewReads {
+    /// Served the last whole view from before the sync.
+    pub prior: u64,
+    /// Refused: no whole view of the shard was kept, as after a restart
+    /// during a sync.
+    pub refused: u64,
+}
+
+impl WholeViewReads {
+    /// The reads since `earlier`.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            prior: self.prior.saturating_sub(earlier.prior),
+            refused: self.refused.saturating_sub(earlier.refused),
+        }
+    }
+}
+
+/// What [`HypergraphCrdt::capture_whole_snapshot`] served.
+pub struct WholeSnapshot {
+    pub snapshot: Arc<dyn quil_types::store::SnapshotReadable>,
+    pub served: WholeServed,
+}
+
+/// Which committed view [`WholeSnapshot::snapshot`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeServed {
+    /// The latest, showing the shard whole.
+    Latest,
+    /// The last whole view from before a sync of the shard that is still
+    /// installing or held.
+    Prior,
+    /// The latest, showing part of a sync: no whole view was kept.
+    Incomplete,
 }
 
 impl CommittedViews {
@@ -91,7 +160,12 @@ impl CommittedViews {
         self.keep(capture());
     }
 
+    /// Called under the commit lock, so `view` is newer than every view kept
+    /// before it.
     fn keep(&self, view: Option<CommittedSnapshot>) {
+        if let Some(view) = &view {
+            self.keep_whole(view);
+        }
         let previous = std::mem::replace(
             &mut *self
                 .latest
@@ -101,6 +175,114 @@ impl CommittedViews {
         );
         // Released outside the lock: the last handle frees a store snapshot.
         drop(previous);
+    }
+
+    /// Keep `view` as the whole view of each watched shard it shows whole.
+    /// A shard it does not, or cannot be read for, keeps its last.
+    fn keep_whole(&self, view: &CommittedSnapshot) {
+        let mut released = Vec::new();
+        {
+            let mut whole = self
+                .whole
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in whole.iter_mut() {
+                if matches!(
+                    snapshot_sync_incomplete(view.as_ref(), &entry.shard),
+                    Ok(false)
+                ) {
+                    released.extend(entry.keep(view.clone()));
+                }
+            }
+        }
+        // Released outside the lock: the last handle frees a store snapshot.
+        drop(released);
+    }
+
+    /// Watch `shard`'s whole view from now on.
+    fn watch(&self, shard: &[u8]) {
+        let mut whole = self
+            .whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !whole.iter().any(|entry| entry.shard == shard) {
+            whole.push(WholeView {
+                shard: shard.to_vec(),
+                view: None,
+                kept_at: None,
+                reads: WholeViewReads::default(),
+            });
+        }
+    }
+
+    /// `latest`, taken after [`Self::watch`]ing `shard`, if it shows `shard`
+    /// whole; else the whole view kept, if any. `latest` seeds a watch that
+    /// has none: no commit since the watch began showed `shard` whole, so it
+    /// is the newest view that did.
+    fn whole_or_prior(
+        &self,
+        shard: &[u8],
+        latest: CommittedSnapshot,
+        incomplete: bool,
+    ) -> WholeSnapshot {
+        let mut whole = self
+            .whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = whole.iter_mut().find(|entry| entry.shard == shard);
+        let served = |snapshot, served| WholeSnapshot { snapshot, served };
+        match (entry, incomplete) {
+            (Some(entry), false) => {
+                entry.seed(&latest);
+                served(latest, WholeServed::Latest)
+            }
+            (None, false) => served(latest, WholeServed::Latest),
+            (Some(entry), true) => match entry.view.clone() {
+                Some(prior) => {
+                    entry.reads.prior += 1;
+                    served(prior, WholeServed::Prior)
+                }
+                None => {
+                    entry.reads.refused += 1;
+                    served(latest, WholeServed::Incomplete)
+                }
+            },
+            (None, true) => served(latest, WholeServed::Incomplete),
+        }
+    }
+
+    /// Keep `latest`, taken after [`Self::watch`]ing `shard` and showing it
+    /// whole, for a watch that has no whole view, as
+    /// [`Self::whole_or_prior`] does.
+    fn seed(&self, shard: &[u8], latest: CommittedSnapshot) {
+        let mut whole = self
+            .whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = whole.iter_mut().find(|entry| entry.shard == shard) {
+            entry.seed(&latest);
+        }
+    }
+
+    /// How long `shard`'s whole view has been kept, if one is.
+    fn whole_age(&self, shard: &[u8]) -> Option<std::time::Duration> {
+        self.whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.shard == shard)
+            .and_then(|entry| entry.kept_at)
+            .map(|kept_at| kept_at.elapsed())
+    }
+
+    fn whole_reads(&self, shard: &[u8]) -> WholeViewReads {
+        self.whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.shard == shard)
+            .map(|entry| entry.reads)
+            .unwrap_or_default()
     }
 
     fn latest(&self) -> Option<CommittedSnapshot> {
@@ -7936,6 +8118,74 @@ impl HypergraphCrdt {
         });
         views.keep(Some(view.clone()));
         Ok(view)
+    }
+
+    /// A committed snapshot showing `shard_id` whole
+    /// ([`snapshot_sync_incomplete`]): the latest, as
+    /// [`Self::capture_committed_snapshot`] takes it, or, while a sync of the
+    /// shard is installing or held ([`ForestSyncPlan::hold_view`]), the last
+    /// committed one that showed it whole before that sync, kept until a
+    /// commit shows the shard whole again. Readers switch from the one to
+    /// the other in one step and never see part of a sync. With no whole view
+    /// kept, the latest is served as [`WholeServed::Incomplete`]: one is kept
+    /// from the first call for the shard on, so a sync a restart left
+    /// incomplete has none.
+    pub fn capture_whole_snapshot(&self, shard_id: &[u8]) -> Result<WholeSnapshot> {
+        let views = &self.commit_lock.view;
+        views.watch(shard_id);
+        let latest = self.capture_committed_snapshot()?;
+        let incomplete = snapshot_sync_incomplete(latest.as_ref(), shard_id)?;
+        Ok(views.whole_or_prior(shard_id, latest, incomplete))
+    }
+
+    /// Watch `shard_id`'s whole view as [`Self::capture_whole_snapshot`]
+    /// does, without a read: called before a sync of the shard starts, it
+    /// keeps the view from before that sync for readers that come only
+    /// while it installs.
+    pub fn watch_whole_view(&self, shard_id: &[u8]) -> Result<()> {
+        let views = &self.commit_lock.view;
+        views.watch(shard_id);
+        let latest = self.capture_committed_snapshot()?;
+        if !snapshot_sync_incomplete(latest.as_ref(), shard_id)? {
+            views.seed(shard_id, latest);
+        }
+        Ok(())
+    }
+
+    /// The reads [`Self::capture_whole_snapshot`] served from a prior view
+    /// of `shard_id`, or refused, since the process started.
+    pub fn whole_view_reads(&self, shard_id: &[u8]) -> WholeViewReads {
+        self.commit_lock.view.whole_reads(shard_id)
+    }
+
+    /// How long the whole view of `shard_id` served in place of the latest
+    /// ([`Self::capture_whole_snapshot`]) has been kept, while the latest
+    /// committed view shows a sync of the shard installing or held: from the
+    /// commit, or the first read or watch, that kept it. None while the
+    /// latest shows the shard whole, or with no whole view kept. For that
+    /// long the kept view holds a store snapshot open.
+    pub fn prior_view_age(&self, shard_id: &[u8]) -> Result<Option<std::time::Duration>> {
+        let latest = self.capture_committed_snapshot()?;
+        if !snapshot_sync_incomplete(latest.as_ref(), shard_id)? {
+            return Ok(None);
+        }
+        Ok(self.commit_lock.view.whole_age(shard_id))
+    }
+
+    /// Forget every whole view kept and its watch, as a restart does: a
+    /// sync listed now is read as [`WholeServed::Incomplete`] until a
+    /// commit shows its shard whole.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn forget_whole_views_for_test(&self) {
+        let forgotten = std::mem::take(
+            &mut *self
+                .commit_lock
+                .view
+                .whole
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        drop(forgotten);
     }
 
     /// Capture a fresh view after the active commit releases its lock. Local

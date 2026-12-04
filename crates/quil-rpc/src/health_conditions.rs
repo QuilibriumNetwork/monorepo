@@ -1985,11 +1985,11 @@ pub fn notice_text(c: &HealthCondition) -> String {
             let expected = c.wait.as_ref().map_or(0, |w| w.expected_secs / 60);
             if c.severity == ConditionSeverity::Warning as i32 {
                 format!(
-                    "GLOBAL state sync installing >{expected}m: committed GLOBAL state stays \
-                     unreadable until its last chunk is in."
+                    "GLOBAL state sync installing >{expected}m: committed GLOBAL state stays as \
+                     before it until its last chunk is in."
                 )
             } else {
-                "GLOBAL state sync installing: committed shard heads show again once its last \
+                "GLOBAL state sync installing: committed GLOBAL state moves on once its last \
                  chunk is in."
                     .into()
             }
@@ -2178,7 +2178,7 @@ pub fn action_text(action: i32) -> &'static str {
              this node's GLOBAL view trails, else GLOBAL is not including them"
         }
         ConditionAction::WaitForGlobalSync => {
-            "nothing: committed GLOBAL state reads again once the sync's last chunk is in; past \
+            "nothing: committed GLOBAL state moves on once the sync's last chunk is in; past \
              10 min, check the node's `sync phase` and prover tree sync lines"
         }
         ConditionAction::WaitForNextEpoch => {
@@ -3284,7 +3284,7 @@ mod tests {
         assert_eq!(c.wait.map(|w| w.expected_secs), Some(600));
         assert_eq!(
             notice_text(&c),
-            "GLOBAL state sync installing >10m: committed GLOBAL state stays unreadable until \
+            "GLOBAL state sync installing >10m: committed GLOBAL state stays as before it until \
              its last chunk is in."
         );
         // A node before this change serves it as info from the start.
@@ -3294,7 +3294,7 @@ mod tests {
         };
         assert_eq!(
             notice_text(&info),
-            "GLOBAL state sync installing: committed shard heads show again once its last \
+            "GLOBAL state sync installing: committed GLOBAL state moves on once its last \
              chunk is in."
         );
         // The last chunk is in: gone from the report, ended after the hold.
