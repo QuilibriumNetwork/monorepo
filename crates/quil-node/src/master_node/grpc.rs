@@ -751,6 +751,26 @@ fn submit_refusal_reason(
     }
 }
 
+/// The reply to a peer submit `mc` refused for `refusal` at `now`, this
+/// node at rank `rank` and at `(executed, head)` frames: why
+/// ([`submit_refusal_reason`]), whether to send again, and when the share
+/// refusing a storage epoch proof for room next frees room
+/// ([`MessageCollector::seal_room_in`](quil_engine::message_collector::MessageCollector::seal_room_in)),
+/// which its sender rests until.
+fn submit_refusal_reply(
+    mc: &quil_engine::message_collector::MessageCollector,
+    refusal: quil_engine::message_collector::Refusal,
+    rank: u64,
+    (executed, head): (u64, u64),
+    now: std::time::Instant,
+) -> quil_rpc::SubmitRefusal {
+    quil_rpc::SubmitRefusal {
+        reason: submit_refusal_reason(refusal, rank, executed, head),
+        retry: refusal.retryable(),
+        retry_after: mc.seal_room_in(refusal, now),
+    }
+}
+
 /// Count a refused peer submit, and log the refusals at most once a minute.
 fn note_submit_refusal(
     refusal: quil_engine::message_collector::Refusal,
@@ -2438,13 +2458,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         // asks for a retry.
                         let (executed, head) = (submit_cf.materialized(), submit_cf.effective());
                         note_submit_refusal(refusal, auth.peer_id.to_string(), executed, head);
-                        Err(SubmitRefusal {
-                            reason: submit_refusal_reason(refusal, rank, executed, head),
-                            retry: refusal.retryable(),
-                            // When the share refusing a storage epoch proof
-                            // next frees room: its sender rests until then.
-                            retry_after: submit_mc.seal_room_in(refusal, std::time::Instant::now()),
-                        })
+                        Err(submit_refusal_reply(
+                            &submit_mc,
+                            refusal,
+                            rank,
+                            (executed, head),
+                            std::time::Instant::now(),
+                        ))
                     }
                 }
             })
@@ -8040,6 +8060,103 @@ mod submit_sender_tests {
         );
         let other = admit_peer_submit(&mc, RANK, precommit(9, 253), Provenance::Prover, &a);
         admitted_beside("NodeService", &[("a peer", other), ("this node", local(9))]);
+    }
+}
+
+#[cfg(test)]
+mod submit_reply_tests {
+    use super::submit_refusal_reply;
+    use quil_engine::message_collector::{MessageCollector, Refusal, Share, SubmitOutcome};
+    use quil_execution::global_intrinsic::storage_epoch_proof::{
+        SeatProof, StorageEpochProof, TYPE_STORAGE_EPOCH_PROOF,
+    };
+    use quil_execution::global_intrinsic::storage_seat::settlement_window;
+    use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+    use std::time::Instant;
+
+    /// The epoch the settlements below settle.
+    const EPOCH: u64 = 1478;
+
+    /// Member `id`'s settlement of one seat of [`EPOCH`], with 1 MB of proof.
+    fn settlement(id: u32) -> Vec<u8> {
+        let mut member = [0u8; 32];
+        member[..4].copy_from_slice(&id.to_be_bytes());
+        let mut bytes = vec![0u8; 1_000_000];
+        bytes[..4].copy_from_slice(&id.to_be_bytes());
+        let proof = StorageEpochProof {
+            member,
+            seats: vec![SeatProof {
+                shard_filter: member.to_vec(),
+                epoch: EPOCH,
+                settles: true,
+                ..Default::default()
+            }],
+            proof: bytes,
+        };
+        CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                inner_bytes: proof.to_canonical_bytes(),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// A peer refused for room in the active provers' full share, once
+    /// frames freed room in it twice, is told when it next frees room as
+    /// the collector reckons it, beside the reason and a retry; a refusal of
+    /// another kind tells no time.
+    #[test]
+    fn a_full_seal_share_reply_tells_when_room_frees() {
+        let mc = MessageCollector::new();
+        mc.set_class_shares();
+        mc.note_finalized_frame(settlement_window(EPOCH).0);
+        let mut held = Vec::new();
+        let refusal = loop {
+            assert!(held.len() < 100, "premise: 100 settlements filled no share");
+            let proof = settlement(held.len() as u32 + 1);
+            match mc.add_message_outcome(1, proof.clone()) {
+                SubmitOutcome::Accepted => held.push(proof),
+                SubmitOutcome::Filtered(refusal) => break refusal,
+                other => panic!("premise: settlement {}: {other:?}", held.len() + 1),
+            }
+        };
+        assert_eq!(
+            refusal,
+            Refusal::ShareFull(Share::Seals),
+            "premise: refused for the provers' share"
+        );
+        assert!(held.len() >= 2, "premise: {} held", held.len());
+        let before = Instant::now();
+        mc.mark_finalized(&held[..1]);
+        mc.mark_finalized(&held[1..2]);
+        let computed = mc.seal_room_in(refusal, before);
+        let reply = submit_refusal_reply(&mc, refusal, 7, (90, 100), before);
+        let other = submit_refusal_reply(&mc, Refusal::RankFull, 7, (90, 100), before);
+        eprintln!(
+            "REACH reply-hint retry_after={:?} computed={computed:?} other={:?} reason={:?}",
+            reply.retry_after, other.retry_after, reply.reason
+        );
+        assert!(
+            reply.retry_after.is_some() && reply.retry_after == computed,
+            "REPLY-HINT: the reply to a full share's refusal tells {:?}, the collector \
+             reckons {computed:?} from two drains",
+            reply.retry_after
+        );
+        assert!(
+            reply.retry
+                && reply.reason.contains(refusal.reason())
+                && reply.reason.contains("(rank 7, executed 90, head 100)"),
+            "REPLY-HINT-REASON: retry {}, reason {:?}",
+            reply.retry,
+            reply.reason
+        );
+        assert_eq!(
+            other.retry_after, None,
+            "REPLY-HINT-OTHER: a full rank's refusal tells a time"
+        );
     }
 }
 

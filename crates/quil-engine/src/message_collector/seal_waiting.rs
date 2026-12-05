@@ -5,11 +5,13 @@ use super::{share_label, CollectedMessage, Share};
 use std::time::{Duration, Instant};
 
 /// How long a waiting proof keeps its room after its last refusal: its
-/// sender resends it within about a minute while its window is open (a
-/// room refusal rests it 40-60 seconds, any other retry at most 60), and
-/// stops once another archive accepts it. Three times that minute, so one
-/// late resend keeps it waiting and a sender that stopped frees the room.
-pub(super) const SEAL_WAIT_STALE: Duration = Duration::from_secs(180);
+/// sender resends it while its window is open and stops once another
+/// archive accepts it, so a sender that stopped frees the room. A refusal
+/// for room rests it 12-15 s, or as long as the archive's hint asks: at
+/// most [`super::SEAL_ROOM_HINT_MOST`], and at the sender at most this
+/// less its 12 s floor, so the rest and its jitter end before the wait
+/// does. Any other retry rests it at most 60 s.
+pub const SEAL_WAIT_STALE: Duration = Duration::from_secs(180);
 
 /// Refusals of one proof before its share keeps room for it: the second
 /// shows its sender still resends it.

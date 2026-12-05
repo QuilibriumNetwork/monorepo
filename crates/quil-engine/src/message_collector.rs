@@ -41,6 +41,8 @@ mod seat_density_tests;
 mod share_meaning_tests;
 pub(crate) use cert_union::order_copies_by_signers;
 pub use cert_union::{session_committees, Committee, CommitteeSource};
+pub use seal_room::SEAL_ROOM_HINT_MOST;
+pub use seal_waiting::SEAL_WAIT_STALE;
 use window_seats::SeatEvent;
 
 // NOTE: global consensus has NO per-frame request cap. The original

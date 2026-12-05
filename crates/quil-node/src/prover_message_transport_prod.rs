@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tracing::{debug, error, info, warn};
 
+use quil_engine::message_collector::SEAL_WAIT_STALE;
 use quil_engine::prover_message_transport::ProverMessageTransport;
 use quil_engine::storage_epoch_batch::ArchiveAnswer;
 use quil_rpc::archive_client::{ArchiveClientError, SharedSubmitError};
@@ -215,7 +216,7 @@ const HANDOVERS_HELD: usize = 4096;
 /// room next rests the proof until then instead ([`hinted_rest`]).
 #[derive(Default)]
 struct ArchiveRests {
-    rests: std::sync::Mutex<std::collections::HashMap<(String, Share), Rest>>,
+    rests: std::sync::Mutex<std::collections::HashMap<(String, Share), Vec<Rest>>>,
 }
 
 /// The share of an archive's held proofs a storage epoch proof envelope
@@ -226,8 +227,11 @@ enum Share {
     Capacity,
 }
 
-/// An archive resting ([`ArchiveRests`]): until when, and the earliest
-/// window end of the proofs it refused for room meanwhile.
+/// An archive resting ([`ArchiveRests`]) after refusing for room a proof
+/// whose window ends at `window_end`: until when. Each window end keeps its
+/// own rest, as a rest is bound to its proof's window ([`hinted_rest`]): a
+/// proof due sooner, refused beside one due later, rests no longer than its
+/// own refusal asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rest {
     until: Instant,
@@ -236,7 +240,8 @@ struct Rest {
 
 impl ArchiveRests {
     /// How long `archive` still rests at `now` for a proof of `share` whose
-    /// window ends at `window_end`; `None` when it is sent.
+    /// window ends at `window_end`: the longest rest of a refused proof due
+    /// no later. `None` when it is sent.
     fn rests(
         &self,
         archive: &str,
@@ -246,14 +251,17 @@ impl ArchiveRests {
     ) -> Option<Duration> {
         let rests = self.rests.lock().unwrap();
         rests
-            .get(&(archive.to_string(), share))
+            .get(&(archive.to_string(), share))?
+            .iter()
             .filter(|rest| rest.until > now && window_end >= rest.window_end)
             .map(|rest| rest.until - now)
+            .max()
     }
 
     /// `archive` refused a proof of `share` whose window ends at
     /// `window_end` for room at `now`: it rests `rest` from now for that
-    /// share.
+    /// share's proofs due no sooner, the longer rest of two refusals of one
+    /// window end.
     fn refused_room(
         &self,
         archive: &str,
@@ -263,15 +271,16 @@ impl ArchiveRests {
         rest: Duration,
     ) {
         let mut rests = self.rests.lock().unwrap();
-        rests.retain(|_, rest| rest.until > now);
+        rests.retain(|_, kept| {
+            kept.retain(|rest| rest.until > now);
+            !kept.is_empty()
+        });
         let until = now + rest;
-        rests
-            .entry((archive.to_string(), share))
-            .and_modify(|rest| {
-                rest.until = rest.until.max(until);
-                rest.window_end = rest.window_end.min(window_end);
-            })
-            .or_insert(Rest { until, window_end });
+        let kept = rests.entry((archive.to_string(), share)).or_default();
+        match kept.iter_mut().find(|rest| rest.window_end == window_end) {
+            Some(rest) => rest.until = rest.until.max(until),
+            None => kept.push(Rest { until, window_end }),
+        }
     }
 
     /// How long until the soonest rest still running at `now` ends.
@@ -279,6 +288,7 @@ impl ArchiveRests {
         let rests = self.rests.lock().unwrap();
         rests
             .values()
+            .flatten()
             .filter(|rest| rest.until > now)
             .map(|rest| rest.until - now)
             .min()
@@ -295,7 +305,7 @@ struct Resting<'a> {
     /// The proof's window end ([`StorageProofSubmission::window_end`]).
     window_end: u64,
     /// How long an archive refusing it for room rests at least, before
-    /// jitter ([`jittered_up`]).
+    /// jitter ([`room_rest`]).
     rest: Duration,
     /// How long until the proof's window ends, less
     /// [`ROOM_HINT_MARGIN_FRAMES`]: no hint rests it past that
@@ -333,9 +343,14 @@ impl<'a> Resting<'a> {
 const ROOM_HINT_MARGIN_FRAMES: u64 = 10;
 
 /// The longest rest an archive's hint makes ([`hinted_rest`]), whatever it
-/// asks: twice the longest gap an archive's share drains at while a wave
-/// fills it (one GLOBAL frame it leads in four, 74-92 s, 2026-11-23).
-const ROOM_HINT_MOST: Duration = Duration::from_secs(180);
+/// asks: how long an archive keeps room for a proof it refused since its
+/// last refusal ([`SEAL_WAIT_STALE`]), less the floor
+/// ([`RetryTiming::room_rest`]). Jitter adds up to a quarter of the floor
+/// ([`room_rest`]) and the rest of it leaves the resend time to reach the
+/// archive, so a proof resting this long is sent again before the room
+/// kept for it frees. An archive asks at most
+/// [`SEAL_ROOM_HINT_MOST`](quil_engine::message_collector::SEAL_ROOM_HINT_MOST).
+const ROOM_HINT_MOST: Duration = SEAL_WAIT_STALE.saturating_sub(RETRY_TIMING.room_rest);
 
 /// How long an archive that refused a proof for room rests it, before
 /// jitter: until the archive's share is due to free room (`hint`, from
@@ -351,6 +366,19 @@ fn hinted_rest(floor: Duration, hint: Option<Duration>, time_left: Option<Durati
         (Some(hint), Some(left)) => hint.min(left).min(ROOM_HINT_MOST).max(floor),
         _ => floor,
     }
+}
+
+/// The rest an archive refusing a proof for room sets ([`ArchiveRests`]):
+/// [`hinted_rest`] plus `draw` of up to a quarter of `floor`, so nodes
+/// refused together do not all send again together. `draw` is
+/// [`random_part`] but in tests.
+fn room_rest(
+    floor: Duration,
+    hint: Option<Duration>,
+    time_left: Option<Duration>,
+    draw: impl FnOnce(Duration) -> Duration,
+) -> Duration {
+    hinted_rest(floor, hint, time_left) + draw(floor / 4)
 }
 
 /// What this node's view of GLOBAL shows of `member`'s seat slot on a
@@ -696,7 +724,7 @@ struct RetryTiming {
     proof_log_every: Duration,
     /// How long an archive refusing a storage epoch proof for room rests
     /// at least ([`ArchiveRests`]), before jitter adds up to a quarter
-    /// ([`jittered_up`]).
+    /// ([`room_rest`]).
     room_rest: Duration,
 }
 
@@ -1102,12 +1130,6 @@ impl SubmitRetryQueue {
 /// together do not all send again together.
 fn jittered(delay: Duration) -> Duration {
     delay - random_part(delay / 2)
-}
-
-/// `delay` plus a random part of up to a quarter of it: [`jittered`] for a
-/// wait that must last at least `delay` and not much longer.
-fn jittered_up(delay: Duration) -> Duration {
-    delay + random_part(delay / 4)
 }
 
 /// A random duration of up to `most`.
@@ -1837,13 +1859,12 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         // others.
         // A storage epoch proof skips the archives resting after refusing
         // one for room ([`ArchiveRests`]).
-        let frame = latest_frame(self.clock_store.as_ref());
         let resting = proof.as_ref().map(|proof| {
             Resting::new(
                 &self.retry_queue.rests,
                 proof.kind.share(),
                 proof.window_end,
-                frame,
+                latest_frame(self.clock_store.as_ref()),
             )
         });
         let grpc_future = submit_to_archives_with(
@@ -2031,11 +2052,12 @@ impl ProdProverMessageTransport {
             move |bytes| {
                 let (pool, seed, queue) = (pool.clone(), seed.clone(), queue.clone());
                 let resending_proof = carries_storage_proof(&bytes);
-                let due = StorageProofSubmission::of(&bytes)
-                    .map(|proof| (proof.kind.share(), proof.window_end));
-                let frame = latest_frame(frames.as_ref());
+                let due = StorageProofSubmission::of(&bytes).map(|proof| {
+                    let frame = latest_frame(frames.as_ref());
+                    (proof.kind.share(), proof.window_end, frame)
+                });
                 async move {
-                    let resting = due.map(|(share, window_end)| {
+                    let resting = due.map(|(share, window_end, frame)| {
                         Resting::new(&queue.rests, share, window_end, frame)
                     });
                     submit_to_archives_with(&pool, seed, bytes, resending_proof, resting)
@@ -2188,10 +2210,8 @@ where
                     if reason.contains("rank buffer full") {
                         delivery.room += 1;
                         if let Some(resting) = resting {
-                            let rest = match hinted_rest(resting.rest, hint, resting.time_left) {
-                                rest if rest > resting.rest => rest + random_part(resting.rest / 4),
-                                _ => jittered_up(resting.rest),
-                            };
+                            let rest =
+                                room_rest(resting.rest, hint, resting.time_left, random_part);
                             let now = Instant::now();
                             resting.rests.refused_room(
                                 &addr,
@@ -2669,7 +2689,7 @@ mod tests {
         submit_to_archives_with, ArchiveRefusals, ArchiveRests, Delivery, Resting, RetryTiming,
         Share, StorageProofSubmission, SubmitRetryQueue, ARCHIVE_REFUSAL_EVERY, RETRY_TIMING,
     };
-    use super::{hinted_rest, ROOM_HINT_MARGIN_FRAMES, ROOM_HINT_MOST};
+    use super::{hinted_rest, room_rest, ROOM_HINT_MARGIN_FRAMES, ROOM_HINT_MOST, SEAL_WAIT_STALE};
     use quil_types::error::QuilError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -4279,6 +4299,108 @@ mod tests {
         }
     }
 
+    /// Two proofs one archive refused for room, each told the archive's
+    /// hint: the one whose window ends sooner rests until its window less
+    /// the margin and is sent again then, while the one due later still
+    /// rests the hint, in either order of their refusals. One rest an
+    /// archive, the longer of the two for the sooner window, rested the
+    /// sooner proof past its window's margin.
+    #[tokio::test]
+    async fn a_proof_due_sooner_keeps_its_own_rest_beside_one_due_later() {
+        const FRAME: u64 = 1_000;
+        let floor = RETRY_TIMING.room_rest;
+        let hint = Duration::from_secs(120);
+        let frame_ms = quil_types::consensus::ideal_frame_time_ms();
+        // Three frames left past the margin for the sooner, many for the later.
+        let (sooner, later) = (FRAME + ROOM_HINT_MARGIN_FRAMES + 3, FRAME + 1_000);
+        let clamp = Duration::from_millis(3 * frame_ms).max(floor);
+        assert!(
+            clamp + floor / 4 < hint,
+            "premise: the sooner window ends before the hint"
+        );
+        let handler: quil_rpc::SubmitHandler = Arc::new(move |_request| {
+            Box::pin(async move {
+                let mut refusal = quil_rpc::SubmitRefusal::retry_later(
+                    "rank buffer full: active provers' storage epoch proof share",
+                );
+                refusal.retry_after = Some(hint);
+                Err(refusal)
+            })
+        });
+        let address = archive_answering(handler).await;
+        let pool = quil_rpc::ArchiveEndpointPool::new(Duration::ZERO);
+        pool.add(address.clone()).await;
+        let rests = ArchiveRests::default();
+        let before = Instant::now();
+        // The later proof first: resting it rests no proof due sooner.
+        for (seat, window_end) in [(8, later), (9, sooner)] {
+            let resting = Resting::new(&rests, Share::Seats, window_end, Some(FRAME));
+            let (_, delivery) = submit_to_archives_with(
+                &pool,
+                Some(quil_p2p::generate_falcon_signing_key()),
+                storage_proof_bundle(1, &[(seat, 1335, false, true)], 64),
+                true,
+                Some(resting),
+            )
+            .await;
+            assert_eq!(
+                delivery.room, 1,
+                "premise: the archive refused the proof due at {window_end} for room: {delivery:?}"
+            );
+        }
+        let took = before.elapsed();
+        // The sooner proof's rest has ended, its jitter and the sends' time
+        // included.
+        let ended = before + clamp + floor / 4 + took;
+        let rested = (
+            rests.rests(&address, Share::Seats, sooner, ended),
+            rests.rests(&address, Share::Seats, later, ended),
+        );
+        // Refused in the other order, as sends started together are.
+        let swapped = ArchiveRests::default();
+        let now = Instant::now();
+        swapped.refused_room("a", Share::Seats, sooner, now, clamp);
+        swapped.refused_room("a", Share::Seats, later, now, hint);
+        let swapped = swapped.rests("a", Share::Seats, sooner, now + clamp);
+        eprintln!(
+            "REACH room-hint two-windows clamp={clamp:?} took={took:?} rested={rested:?} swapped={swapped:?}"
+        );
+        assert!(
+            rested.1.is_some(),
+            "TWO-WINDOWS-LATER: the proof due later rests the archive's hint: {rested:?}"
+        );
+        assert_eq!(
+            (rested.0, swapped),
+            (None, None),
+            "TWO-WINDOWS-SOONER: the proof due sooner rested past its window less the margin"
+        );
+    }
+
+    /// The longest rest a hint makes, its jitter at its most, ends before
+    /// an archive stops keeping room for the proof it refused
+    /// ([`SEAL_WAIT_STALE`]), and an archive's longest hint is rested in
+    /// full. A rest as long as the wait, plus jitter, lost the room kept for
+    /// it.
+    #[test]
+    fn the_longest_hinted_rest_ends_before_kept_room_frees() {
+        let floor = RETRY_TIMING.room_rest;
+        let hour = Duration::from_secs(3600);
+        let longest = room_rest(floor, Some(hour), Some(2 * hour), |most| most);
+        let archive_most = quil_engine::message_collector::SEAL_ROOM_HINT_MOST;
+        let asked = room_rest(floor, Some(archive_most), Some(2 * hour), |most| most);
+        eprintln!(
+            "REACH room-hint stale longest={longest:?} asked={asked:?} stale={SEAL_WAIT_STALE:?}"
+        );
+        assert!(
+            longest < SEAL_WAIT_STALE,
+            "ROOM-REST-STALE: the longest rest {longest:?} outlives kept room ({SEAL_WAIT_STALE:?})"
+        );
+        assert!(
+            asked >= archive_most && ROOM_HINT_MOST >= archive_most,
+            "ROOM-REST-ARCHIVE-CAP: an archive's longest hint {archive_most:?} rested {asked:?}"
+        );
+    }
+
     /// An archive refusing a proof for room rests: proofs whose window ends
     /// no sooner skip it until the rest ends, a proof due sooner does not,
     /// and the skipped send counts as a refusal for room, not a send.
@@ -4355,12 +4477,17 @@ mod tests {
             "a proof due sooner goes to the resting archive"
         );
         assert_eq!(calls.lock().unwrap().len(), 5);
-        // The rest ends at its time, and keeps the earliest refused window.
+        // The rest ends at its time; each refused window rests its own, and
+        // a proof due later the longest of those due no later.
         let now = Instant::now();
         rests.refused_room("a", Share::Seats, 200, now, Duration::from_secs(10));
         rests.refused_room("a", Share::Seats, 150, now, Duration::from_secs(5));
         assert_eq!(
             rests.rests("a", Share::Seats, 150, now),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            rests.rests("a", Share::Seats, 200, now),
             Some(Duration::from_secs(10))
         );
         assert_eq!(rests.rests("a", Share::Seats, 149, now), None);

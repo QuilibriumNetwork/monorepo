@@ -11,8 +11,10 @@ const SEAL_DRAINS_KEPT: usize = 8;
 /// ([`SealDrains::room_in`]). A gap between drains longer than this is a
 /// lull between epoch waves, not the share's pace: an archive leading one
 /// GLOBAL frame in four at mainnet's pace (18.5-23 s each, 2026-11-23)
-/// frees its share every 74-92 s while a wave fills it.
-pub(super) const SEAL_ROOM_HINT_MOST: Duration = Duration::from_secs(120);
+/// frees its share every 74-92 s while a wave fills it. A sender resting
+/// this long sends again before room kept for its proof frees
+/// ([`super::SEAL_WAIT_STALE`]).
+pub const SEAL_ROOM_HINT_MOST: Duration = Duration::from_secs(120);
 
 /// When finalized frames freed room in the active provers' share: a frame
 /// carrying the proofs it held frees their room, where evictions free room
