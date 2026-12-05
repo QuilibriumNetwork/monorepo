@@ -23,6 +23,9 @@ mod held_carry_tests;
 mod held_seal_tests;
 #[cfg(test)]
 mod seal_deadline_tests;
+mod seal_room;
+#[cfg(test)]
+mod seal_room_tests;
 #[cfg(test)]
 mod seal_share_tests;
 #[cfg(test)]
@@ -38,6 +41,8 @@ mod seat_density_tests;
 mod share_meaning_tests;
 pub(crate) use cert_union::order_copies_by_signers;
 pub use cert_union::{session_committees, Committee, CommitteeSource};
+pub use seal_room::SEAL_ROOM_HINT_MOST;
+pub use seal_waiting::SEAL_WAIT_STALE;
 use window_seats::SeatEvent;
 
 // NOTE: global consensus has NO per-frame request cap. The original
@@ -1555,6 +1560,12 @@ pub enum Share {
     /// The storage epoch proofs from active provers held across all ranks
     /// ([`SEAL_BYTES_HELD`]).
     Seals,
+    /// The active provers' share has room for the proof, but that room is
+    /// kept for a refused proof due no later
+    /// ([`seal_waiting::SealWaiting::keep`]). Until 2026-12-05 this was
+    /// [`Self::Seals`], and senders and lines could not tell a full share
+    /// from room kept for another proof.
+    SealsKept,
     /// The storage epoch proofs from other senders held across all ranks
     /// ([`OTHER_SEAL_BYTES_HELD`]).
     OtherSeals,
@@ -1573,7 +1584,7 @@ impl Share {
     /// failing ([`Self::capacity`] names whose).
     pub fn expected(self) -> bool {
         match self {
-            Share::Seals | Share::OtherSeals | Share::Sender => true,
+            Share::Seals | Share::SealsKept | Share::OtherSeals | Share::Sender => true,
             Share::Unreserved | Share::Capacity | Share::Member | Share::Handoff => false,
         }
     }
@@ -1586,6 +1597,7 @@ impl Share {
             Share::Capacity | Share::Member => true,
             Share::Unreserved
             | Share::Seals
+            | Share::SealsKept
             | Share::OtherSeals
             | Share::Sender
             | Share::Handoff => false,
@@ -1597,10 +1609,13 @@ impl Share {
     /// active provers' share, the one share that holds proofs that may wait
     /// ([`CollectedMessage::may_wait`]). Other senders' share holds
     /// none of them, a sender's share frees room only as that sender's own
-    /// proofs go, and the other shares hold no storage epoch proofs.
+    /// proofs go, and the other shares hold no storage epoch proofs. A proof
+    /// refused for room kept for another may wait in its place
+    /// ([`seal_waiting::SealWaiting::refused`]), as it did when its refusal
+    /// read as a full share.
     pub(crate) fn waits(self) -> bool {
         match self {
-            Share::Seals => true,
+            Share::Seals | Share::SealsKept => true,
             Share::OtherSeals
             | Share::Unreserved
             | Share::Capacity
@@ -1796,6 +1811,7 @@ impl SenderSeals {
             }
             Share::Sender => "its sender holds other proofs",
             Share::Seals => "the active provers' share is full",
+            Share::SealsKept => "the active provers' share keeps its room for a proof due no later",
             Share::OtherSeals => "other senders' share is full",
             Share::Unreserved | Share::Capacity | Share::Member | Share::Handoff => {
                 "its rank's share is full"
@@ -2365,6 +2381,9 @@ impl Refusal {
             }
             Self::ShareFull(Share::Seals) => {
                 "rank buffer full: active provers' storage epoch proof share"
+            }
+            Self::ShareFull(Share::SealsKept) => {
+                "rank buffer full: room kept for another active prover's storage epoch proof due no later"
             }
             Self::ShareFull(Share::OtherSeals) => {
                 "rank buffer full: other senders' storage epoch proof share"
@@ -2972,6 +2991,10 @@ pub struct MessageCollector {
     /// The refused storage epoch proof each share keeps the next room freed
     /// for ([`seal_waiting::SealWaiting`]). Taken under the buffers' lock.
     seal_waiting: std::sync::Mutex<seal_waiting::SealWaiting>,
+    /// When finalized frames freed room in the active provers' share
+    /// ([`seal_room::SealDrains`]), for [`Self::seal_room_in`]. Never locked
+    /// with another lock held.
+    seal_drains: std::sync::Mutex<seal_room::SealDrains>,
     /// The newest GLOBAL frame this node saw finalized
     /// ([`Self::note_finalized_frame`]), 0 until one
     /// ([`Self::next_seal_frame`]). A proposal's frame does not count: one
@@ -3291,6 +3314,7 @@ fn share_label(share: Share) -> &'static str {
         Share::Capacity => "capacity",
         Share::Member => "member",
         Share::Seals => "seals",
+        Share::SealsKept => "seals_kept",
         Share::OtherSeals => "other_seals",
         Share::Sender => "sender",
         Share::Handoff => "handoff",
@@ -3312,6 +3336,9 @@ struct ShareFullLog {
     capacity: u64,
     member: u64,
     seals: u64,
+    /// Refused for room in the active provers' share kept for another
+    /// proof ([`Share::SealsKept`]), apart from `seals`.
+    seals_kept: u64,
     other_seals: u64,
     sender: u64,
     handoff: u64,
@@ -3336,13 +3363,14 @@ struct ShareFullLog {
 
 impl ShareFullLog {
     /// The refusals since the last line, cleared.
-    fn take_counts(&mut self) -> (u64, u64, u64, u64, u64, u64, u64) {
+    fn take_counts(&mut self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
         self.first = None;
         (
             std::mem::take(&mut self.unreserved),
             std::mem::take(&mut self.capacity),
             std::mem::take(&mut self.member),
             std::mem::take(&mut self.seals),
+            std::mem::take(&mut self.seals_kept),
             std::mem::take(&mut self.other_seals),
             std::mem::take(&mut self.sender),
             std::mem::take(&mut self.handoff),
@@ -3370,7 +3398,7 @@ impl ShareFullLog {
             .map_or(0, |(since, last)| {
                 last.saturating_duration_since(since).as_secs()
             });
-        let (unreserved, capacity, member, seals, other_seals, sender, handoff) =
+        let (unreserved, capacity, member, seals, seals_kept, other_seals, sender, handoff) =
             self.take_counts();
         self.not_only_seals = false;
         self.refusing = false;
@@ -3379,6 +3407,7 @@ impl ShareFullLog {
             capacity,
             member,
             seals,
+            seals_kept,
             other_seals,
             sender,
             handoff,
@@ -3396,6 +3425,7 @@ struct ShareFullEnd {
     capacity: u64,
     member: u64,
     seals: u64,
+    seals_kept: u64,
     other_seals: u64,
     sender: u64,
     handoff: u64,
@@ -3646,6 +3676,7 @@ impl MessageCollector {
             Share::Capacity => log.capacity += 1,
             Share::Member => log.member += 1,
             Share::Seals => log.seals += 1,
+            Share::SealsKept => log.seals_kept += 1,
             Share::OtherSeals => log.other_seals += 1,
             Share::Sender => log.sender += 1,
             Share::Handoff => log.handoff += 1,
@@ -3667,7 +3698,8 @@ impl MessageCollector {
         let secs = now.saturating_duration_since(since).as_secs();
         let (first_rank, first_share, first_fill) =
             log.first.unwrap_or((state.rank, state.share, state.fill));
-        let (unreserved, capacity, member, seals, other_seals, sender, handoff) = log.take_counts();
+        let (unreserved, capacity, member, seals, seals_kept, other_seals, sender, handoff) =
+            log.take_counts();
         let reopened = std::mem::take(&mut log.reopened);
         let total = log.total;
         let not_only_seals = std::mem::take(&mut log.not_only_seals);
@@ -3687,6 +3719,7 @@ impl MessageCollector {
                     member_refused = member,
                     unreserved_refused = unreserved,
                     seal_refused = seals,
+                    seal_kept_refused = seals_kept,
                     seal_pending = state.seals.prover.0,
                     seal_bytes = state.seals.prover.1,
                     seal_max_bytes = SEAL_BYTES_HELD,
@@ -3722,7 +3755,7 @@ impl MessageCollector {
                     first_share = share_label(first_share),
                     first_rank_fill = %first_fill,
                     latest_member = %state.member.map(hex::encode).unwrap_or_default(),
-                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused and member_refused are persistent-sector capacity messages over the rank's share or one member's from one sender (latest_member names the last), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal already refused, sent again since; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_member's release. Ends once a whole interval passes without a refusal"
+                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused and member_refused are persistent-sector capacity messages over the rank's share or one member's from one sender (latest_member names the last), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), seal_kept_refused those that would fit but the room is kept for a refused proof due no later, other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal already refused, sent again since; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_member's release. Ends once a whole interval passes without a refusal"
                 )
             };
         }
@@ -3770,6 +3803,7 @@ impl MessageCollector {
                 + end.capacity
                 + end.member
                 + end.seals
+                + end.seals_kept
                 + end.other_seals
                 + end.sender
                 + end.handoff,
@@ -3777,6 +3811,7 @@ impl MessageCollector {
             member_refused = end.member,
             unreserved_refused = end.unreserved,
             seal_refused = end.seals,
+            seal_kept_refused = end.seals_kept,
             other_seal_refused = end.other_seals,
             sender_seal_refused = end.sender,
             handoff_refused = end.handoff,
@@ -3839,6 +3874,7 @@ impl MessageCollector {
             windows_ended: Default::default(),
             seal_drops: Default::default(),
             seal_waiting: Default::default(),
+            seal_drains: Default::default(),
             finalized_frame: std::sync::atomic::AtomicU64::new(0),
             applied: std::sync::Mutex::new(AppliedParts::new(APPLIED_PARTS_MAX)),
             rejects_active: std::sync::atomic::AtomicBool::new(false),
@@ -4675,6 +4711,12 @@ impl MessageCollector {
                     self.note_dropped_seats(&dropped, frame);
                     over = seals.over(&message, keep);
                 }
+            }
+            // The share has room for it, kept for a refused proof due no
+            // later: its own refusal, so senders and the lines tell it from
+            // a full share.
+            if over == Some(Share::Seals) && keep > 0 && seals.over(&message, 0).is_none() {
+                over = Some(Share::SealsKept);
             }
         }
         let buffer = buffers.entry(rank).or_insert_with(RankBuffer::new);
@@ -5822,6 +5864,31 @@ impl MessageCollector {
     /// the finalized frame. This is the "consume" half of the lifecycle
     /// that [`collect_for_rank`] (now non-destructive) no longer performs.
     pub fn mark_finalized(&self, raw_msgs: &[Vec<u8>]) {
+        self.mark_finalized_at(raw_msgs, Instant::now());
+    }
+
+    /// How long from `now` until the share that refused a storage epoch
+    /// proof for `refusal` can next take it: for the active provers' share,
+    /// full or keeping its room for another proof ([`Share::Seals`],
+    /// [`Share::SealsKept`]), when a finalized frame next frees room in it
+    /// ([`seal_room::SealDrains::room_in`]); room kept for a waiting proof
+    /// goes to that proof when it is sent again, so a proof refused for it
+    /// fits no sooner either. `None` for any other refusal, or before frames
+    /// freed room twice. A submit handler tells the sender, which rests
+    /// until then rather than sending again into a share that has not
+    /// drained.
+    pub fn seal_room_in(&self, refusal: Refusal, now: Instant) -> Option<Duration> {
+        match refusal {
+            Refusal::ShareFull(Share::Seals | Share::SealsKept) => {
+                self.seal_drains.lock().unwrap().room_in(now)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::mark_finalized`] at `now`, the time any room it frees in the
+    /// active provers' share counts at ([`Self::seal_room_in`]).
+    fn mark_finalized_at(&self, raw_msgs: &[Vec<u8>], now: Instant) {
         if raw_msgs.is_empty() {
             return;
         }
@@ -5847,8 +5914,9 @@ impl MessageCollector {
             .filter(|(_, claims)| !claims.is_empty())
             .collect();
 
-        {
+        let seal_freed = {
             let mut buffers = self.buffers.write().unwrap();
+            let seals_before = Seals::held(&buffers).prover.1;
             let mut included = self.included_frames.lock().unwrap();
             for (address, frame) in frames {
                 let kept = included.entry(address).or_default();
@@ -5865,12 +5933,15 @@ impl MessageCollector {
             buffers.retain(|_, b| !b.is_empty());
             // The shields it carried keep their coins until the global commit
             // decides them ([`ShieldClaims`]).
-            let now = Instant::now();
             let mut shields = self.shield_claims.lock().unwrap();
             for (key, claims) in &carried_shields {
                 shields.carry(*key, claims, now);
             }
             shields.prune(now, |key| buffers.values().any(|b| b.contains(key)));
+            seals_before.saturating_sub(Seals::held(&buffers).prover.1)
+        };
+        if self.class_shares() {
+            self.seal_drains.lock().unwrap().note(now, seal_freed);
         }
         {
             let mut fin = self.finalized.write().unwrap();
