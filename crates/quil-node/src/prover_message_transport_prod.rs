@@ -211,7 +211,8 @@ const HANDOVERS_HELD: usize = 4096;
 /// rest ends within one GLOBAL frame: an archive frees room each frame,
 /// and a sender resting longer leaves it to those sending sooner. Nodes
 /// resting 40-60 s had 113 of 218 seats withheld, others 115 of 3,520
-/// (three epochs, 2026-11-23).
+/// (three epochs, 2026-11-23). An archive that tells when its share frees
+/// room next rests the proof until then instead ([`hinted_rest`]).
 #[derive(Default)]
 struct ArchiveRests {
     rests: std::sync::Mutex<std::collections::HashMap<(String, Share), Rest>>,
@@ -296,6 +297,60 @@ struct Resting<'a> {
     /// How long an archive refusing it for room rests at least, before
     /// jitter ([`jittered_up`]).
     rest: Duration,
+    /// How long until the proof's window ends, less
+    /// [`ROOM_HINT_MARGIN_FRAMES`]: no hint rests it past that
+    /// ([`hinted_rest`]). `None` with no frame known.
+    time_left: Option<Duration>,
+}
+
+impl<'a> Resting<'a> {
+    /// The send of a storage epoch proof of `share` whose window ends at
+    /// `window_end`, this node at GLOBAL frame `frame`.
+    fn new(rests: &'a ArchiveRests, share: Share, window_end: u64, frame: Option<u64>) -> Self {
+        let time_left = frame.map(|frame| {
+            let frames = window_end
+                .saturating_sub(frame)
+                .saturating_sub(ROOM_HINT_MARGIN_FRAMES);
+            Duration::from_millis(
+                frames.saturating_mul(quil_types::consensus::ideal_frame_time_ms()),
+            )
+        });
+        Self {
+            rests,
+            share,
+            window_end,
+            rest: RETRY_TIMING.room_rest,
+            time_left,
+        }
+    }
+}
+
+/// The GLOBAL frames before a proof's window ends that an archive's hint
+/// leaves for sending it ([`hinted_rest`]): rests ending then leave the
+/// proof time for a refusal or two more and the frame carrying it. Counted
+/// at the ideal frame time, shorter than mainnet's (18.5-23 s,
+/// 2026-11-23), so the margin is longer in time than it reads.
+const ROOM_HINT_MARGIN_FRAMES: u64 = 10;
+
+/// The longest rest an archive's hint makes ([`hinted_rest`]), whatever it
+/// asks: twice the longest gap an archive's share drains at while a wave
+/// fills it (one GLOBAL frame it leads in four, 74-92 s, 2026-11-23).
+const ROOM_HINT_MOST: Duration = Duration::from_secs(180);
+
+/// How long an archive that refused a proof for room rests it, before
+/// jitter: until the archive's share is due to free room (`hint`, from
+/// [`quil_rpc::retry_after`]), at most [`ROOM_HINT_MOST`] and `time_left`
+/// of the proof's window ([`Resting::time_left`]), and never under
+/// `floor`, the rest of an archive that tells nothing. An archive frees
+/// its share only as frames carry the proofs it holds, so a proof sent
+/// again before then is refused again: about 12,400 of 14,100 resends were
+/// (one node, 2026-12-01 to 2026-12-05). Without a hint or a known window
+/// it rests `floor`, as before archives told.
+fn hinted_rest(floor: Duration, hint: Option<Duration>, time_left: Option<Duration>) -> Duration {
+    match (hint, time_left) {
+        (Some(hint), Some(left)) => hint.min(left).min(ROOM_HINT_MOST).max(floor),
+        _ => floor,
+    }
 }
 
 /// What this node's view of GLOBAL shows of `member`'s seat slot on a
@@ -1559,16 +1614,28 @@ async fn submit_to_archives_with(
                 Err(SharedSubmitError::Submit(e)) => {
                     debug!(addr = %stream_addr, error = %e, "prover bundle submit rejected by archive");
                     let retry = asks_for_retry(&e, proof);
+                    let hint = match &e {
+                        quil_rpc::archive_client::ArchiveClientError::Rpc(status) => {
+                            quil_rpc::retry_after(status)
+                        }
+                        _ => None,
+                    };
                     Err((
                         stream_addr,
                         format!("submit rejected: {}", refusal_reason(&e)),
                         retry,
+                        hint,
                     ))
                 }
                 Err(SharedSubmitError::Dial(e)) => {
                     debug!(addr = %stream_addr, error = %e, "prover bundle submit: archive connect failed");
                     let retry = asks_for_retry(&e, proof);
-                    Err((stream_addr, connect_failure(dialing.elapsed(), &*e), retry))
+                    Err((
+                        stream_addr,
+                        connect_failure(dialing.elapsed(), &*e),
+                        retry,
+                        None,
+                    ))
                 }
             }
         }
@@ -1770,11 +1837,14 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         // others.
         // A storage epoch proof skips the archives resting after refusing
         // one for room ([`ArchiveRests`]).
-        let resting = proof.as_ref().map(|proof| Resting {
-            rests: &self.retry_queue.rests,
-            share: proof.kind.share(),
-            window_end: proof.window_end,
-            rest: RETRY_TIMING.room_rest,
+        let frame = latest_frame(self.clock_store.as_ref());
+        let resting = proof.as_ref().map(|proof| {
+            Resting::new(
+                &self.retry_queue.rests,
+                proof.kind.share(),
+                proof.window_end,
+                frame,
+            )
         });
         let grpc_future = submit_to_archives_with(
             &self.archive_pool,
@@ -1954,6 +2024,7 @@ impl ProdProverMessageTransport {
         let (pool, seed) = (self.archive_pool.clone(), self.falcon_signing_key.clone());
         let clock_store = self.clock_store.clone();
         let queue = self.retry_queue.clone();
+        let frames = self.clock_store.clone();
         tokio::spawn(run_retries(
             self.retry_queue.clone(),
             RETRY_TIMING,
@@ -1962,12 +2033,10 @@ impl ProdProverMessageTransport {
                 let resending_proof = carries_storage_proof(&bytes);
                 let due = StorageProofSubmission::of(&bytes)
                     .map(|proof| (proof.kind.share(), proof.window_end));
+                let frame = latest_frame(frames.as_ref());
                 async move {
-                    let resting = due.map(|(share, window_end)| Resting {
-                        rests: &queue.rests,
-                        share,
-                        window_end,
-                        rest: RETRY_TIMING.room_rest,
+                    let resting = due.map(|(share, window_end)| {
+                        Resting::new(&queue.rests, share, window_end, frame)
                     });
                     submit_to_archives_with(&pool, seed, bytes, resending_proof, resting)
                         .await
@@ -2032,10 +2101,31 @@ where
     fan_out_resting(archive_addrs, bundle_bytes, submit, resending_proof, None).await
 }
 
+/// One archive's refusal of a submission ([`fan_out_resting`]): the
+/// archive, the reason, whether to send again, and how long until it
+/// expects room ([`quil_rpc::retry_after`]).
+trait SubmitRefused: Send + 'static {
+    fn parts(self) -> (String, String, bool, Option<Duration>);
+}
+
+/// A refusal telling no wait.
+impl SubmitRefused for (String, String, bool) {
+    fn parts(self) -> (String, String, bool, Option<Duration>) {
+        (self.0, self.1, self.2, None)
+    }
+}
+
+impl SubmitRefused for (String, String, bool, Option<Duration>) {
+    fn parts(self) -> (String, String, bool, Option<Duration>) {
+        self
+    }
+}
+
 /// [`fan_out_to_archives`], a storage epoch proof skipping the archives
 /// `resting` names resting for it and resting each that refuses it for room
-/// ([`ArchiveRests`]). A skipped archive counts as a refusal for room.
-async fn fan_out_resting<F, Fut>(
+/// ([`ArchiveRests`]), for as long as its refusal asks ([`hinted_rest`]). A
+/// skipped archive counts as a refusal for room.
+async fn fan_out_resting<F, Fut, E>(
     archive_addrs: Vec<String>,
     bundle_bytes: Vec<u8>,
     submit: F,
@@ -2044,9 +2134,8 @@ async fn fan_out_resting<F, Fut>(
 ) -> Delivery
 where
     F: Fn(String, Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
-    Fut: std::future::Future<Output = std::result::Result<String, (String, String, bool)>>
-        + Send
-        + 'static,
+    Fut: std::future::Future<Output = std::result::Result<String, E>> + Send + 'static,
+    E: SubmitRefused,
 {
     let mut handles = Vec::with_capacity(archive_addrs.len());
     let mut results = Vec::with_capacity(archive_addrs.len());
@@ -2090,7 +2179,8 @@ where
                 debug!(%addr, "prover message submitted via gRPC");
                 delivery.accepted += 1;
             }
-            Ok(Err((addr, reason, retry))) => {
+            Ok(Err(refused_by)) => {
+                let (addr, reason, retry, hint) = refused_by.parts();
                 if retry {
                     delivery.retry += 1;
                     // The collector's refusals for room (`Refusal::RankFull` and
@@ -2098,7 +2188,10 @@ where
                     if reason.contains("rank buffer full") {
                         delivery.room += 1;
                         if let Some(resting) = resting {
-                            let rest = jittered_up(resting.rest);
+                            let rest = match hinted_rest(resting.rest, hint, resting.time_left) {
+                                rest if rest > resting.rest => rest + random_part(resting.rest / 4),
+                                _ => jittered_up(resting.rest),
+                            };
                             let now = Instant::now();
                             resting.rests.refused_room(
                                 &addr,
@@ -2576,6 +2669,7 @@ mod tests {
         submit_to_archives_with, ArchiveRefusals, ArchiveRests, Delivery, Resting, RetryTiming,
         Share, StorageProofSubmission, SubmitRetryQueue, ARCHIVE_REFUSAL_EVERY, RETRY_TIMING,
     };
+    use super::{hinted_rest, ROOM_HINT_MARGIN_FRAMES, ROOM_HINT_MOST};
     use quil_types::error::QuilError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -4065,6 +4159,126 @@ mod tests {
         );
     }
 
+    /// A hinted rest lasts until the archive's share frees room, never past
+    /// the proof's window less the margin nor [`ROOM_HINT_MOST`], and never
+    /// under the floor; with no hint or no window known it is the floor.
+    #[test]
+    fn a_room_hint_rests_within_the_window_and_floor() {
+        let floor = RETRY_TIMING.room_rest;
+        let secs = Duration::from_secs;
+        let cases = [
+            ("ROOM-HINT-HINT", Some(secs(60)), Some(secs(600)), secs(60)),
+            ("ROOM-HINT-CLAMP", Some(secs(60)), Some(secs(30)), secs(30)),
+            (
+                "ROOM-HINT-CLAMP-UNDER-FLOOR",
+                Some(secs(60)),
+                Some(secs(5)),
+                floor,
+            ),
+            (
+                "ROOM-HINT-HINT-UNDER-FLOOR",
+                Some(secs(3)),
+                Some(secs(600)),
+                floor,
+            ),
+            (
+                "ROOM-HINT-CAP",
+                Some(secs(3600)),
+                Some(secs(7200)),
+                ROOM_HINT_MOST,
+            ),
+            ("ROOM-HINT-ABSENT", None, Some(secs(600)), floor),
+            ("ROOM-HINT-NO-WINDOW", Some(secs(60)), None, floor),
+        ];
+        let rests: Vec<(&str, Duration)> = cases
+            .iter()
+            .map(|(name, hint, left, _)| (*name, hinted_rest(floor, *hint, *left)))
+            .collect();
+        eprintln!("REACH room-hint pure rests={rests:?}");
+        for ((name, hint, left, want), (_, rest)) in cases.iter().zip(&rests) {
+            assert_eq!(
+                rest, want,
+                "{name}: hint {hint:?}, {left:?} of the window left"
+            );
+        }
+    }
+
+    /// The rest an archive refusing a storage epoch proof for room over the
+    /// wire sets, the refusal telling `retry_after` and this node at
+    /// `frame`, the proof's window ending at frame 1,000. Returns the rest
+    /// as read before the send and the time the send took.
+    async fn wire_rest(
+        retry_after: Option<Duration>,
+        frame: Option<u64>,
+    ) -> (Option<Duration>, Duration) {
+        const WINDOW_END: u64 = 1_000;
+        let handler: quil_rpc::SubmitHandler = Arc::new(move |_request| {
+            Box::pin(async move {
+                let mut refusal = quil_rpc::SubmitRefusal::retry_later(
+                    "rank buffer full: active provers' storage epoch proof share",
+                );
+                refusal.retry_after = retry_after;
+                Err(refusal)
+            })
+        });
+        let address = archive_answering(handler).await;
+        let pool = quil_rpc::ArchiveEndpointPool::new(Duration::ZERO);
+        pool.add(address.clone()).await;
+        let rests = ArchiveRests::default();
+        let resting = Resting::new(&rests, Share::Seats, WINDOW_END, frame);
+        let before = Instant::now();
+        let (_, delivery) = submit_to_archives_with(
+            &pool,
+            Some(quil_p2p::generate_falcon_signing_key()),
+            storage_proof_bundle(1, &[(8, 1335, false, true)], 64),
+            true,
+            Some(resting),
+        )
+        .await;
+        let took = before.elapsed();
+        assert_eq!(
+            delivery.room, 1,
+            "premise: the archive refused for room: {delivery:?}"
+        );
+        (
+            rests.rests(&address, Share::Seats, WINDOW_END, before),
+            took,
+        )
+    }
+
+    /// An archive's hint, sent beside its refusal, rests the proof until
+    /// then, within the proof's window; an archive of a release sending no
+    /// hint rests it the 12-15 s it did before, as does a hint with no
+    /// frame known.
+    #[tokio::test]
+    async fn a_hint_over_the_wire_rests_the_proof_until_room() {
+        let floor = RETRY_TIMING.room_rest;
+        let hint = Duration::from_secs(60);
+        let frame_ms = quil_types::consensus::ideal_frame_time_ms();
+        // Three frames left past the margin: under the hint.
+        let near = 1_000 - ROOM_HINT_MARGIN_FRAMES - 3;
+        let clamp = Duration::from_millis(3 * frame_ms).max(floor);
+        assert!(clamp < hint, "premise: the window ends before the hint");
+        let cases = [
+            ("WIRE-HINT", Some(hint), Some(500), hint),
+            ("WIRE-CLAMP", Some(hint), Some(near), clamp),
+            ("WIRE-ABSENT", None, Some(500), floor),
+            ("WIRE-NO-WINDOW", Some(hint), None, floor),
+        ];
+        for (tag, retry_after, frame, want) in cases {
+            let (rest, took) = wire_rest(retry_after, frame).await;
+            eprintln!("REACH room-hint wire {tag} rest={rest:?} took={took:?}");
+            let rest = rest.unwrap_or_default();
+            // Jitter adds up to a quarter of the floor; the send's own time
+            // passes between the read's start and the rest's.
+            let most = want + floor / 4 + took;
+            assert!(
+                rest >= want && rest <= most,
+                "{tag}: rested {rest:?}, want {want:?} to {most:?}"
+            );
+        }
+    }
+
     /// An archive refusing a proof for room rests: proofs whose window ends
     /// no sooner skip it until the rest ends, a proof due sooner does not,
     /// and the skipped send counts as a refusal for room, not a send.
@@ -4094,6 +4308,7 @@ mod tests {
                 share: Share::Seats,
                 window_end,
                 rest: Duration::from_secs(60),
+                time_left: None,
             })
         };
         let first = fan_out_resting(
@@ -4192,6 +4407,7 @@ mod tests {
                         share: Share::Seats,
                         window_end,
                         rest: FAST.room_rest,
+                        time_left: None,
                     };
                     fan_out_resting(vec!["full".into()], bytes, submit, true, Some(resting)).await
                 }
@@ -4232,6 +4448,7 @@ mod tests {
             share: Share::Seats,
             window_end: 100,
             rest: RETRY_TIMING.room_rest,
+            time_left: None,
         };
         let before = Instant::now();
         let delivery =
@@ -4305,6 +4522,7 @@ mod tests {
                         share: Share::Seats,
                         window_end,
                         rest: timing.room_rest,
+                        time_left: None,
                     };
                     fan_out_resting(vec!["full".into()], bytes, submit, true, Some(resting)).await
                 }
@@ -4390,6 +4608,7 @@ mod tests {
             share: Share::Seats,
             window_end,
             rest: timing.room_rest,
+            time_left: None,
         };
         let first = fan_out_resting(
             vec!["full".into()],
@@ -4420,6 +4639,7 @@ mod tests {
                         share: Share::Seats,
                         window_end,
                         rest: timing.room_rest,
+                        time_left: None,
                     };
                     fan_out_resting(vec!["full".into()], bytes, archive, true, Some(resting)).await
                 }
@@ -4483,6 +4703,7 @@ mod tests {
                         share: Share::Seats,
                         window_end,
                         rest: timing.room_rest,
+                        time_left: None,
                     };
                     let archives = archives.iter().map(|addr| addr.to_string()).collect();
                     fan_out_resting(archives, bytes, submit, true, Some(resting)).await

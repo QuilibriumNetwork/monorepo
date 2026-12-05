@@ -624,7 +624,7 @@ fn node_service_bind(configured: String, allow_remote: bool) -> NodeServiceBind 
 const SUBMIT_REFUSAL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The message collector's refusal reasons, as the summary names them.
-const SUBMIT_REFUSAL_NAMES: [&str; 12] = [
+const SUBMIT_REFUSAL_NAMES: [&str; 13] = [
     "prover_only",
     "unknown_shard",
     "rank_full",
@@ -637,10 +637,11 @@ const SUBMIT_REFUSAL_NAMES: [&str; 12] = [
     "applied_seat_part",
     "share_full",
     "window_ended",
+    "seal_room_kept",
 ];
 
 fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usize {
-    use quil_engine::message_collector::Refusal;
+    use quil_engine::message_collector::{Refusal, Share};
     match refusal {
         Refusal::ProverOnly => 0,
         Refusal::UnknownShard => 1,
@@ -652,6 +653,10 @@ fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usiz
         Refusal::ShieldClaimed => 7,
         Refusal::UnsendableSeal => 8,
         Refusal::AppliedSeatPart => 9,
+        // Room in the active provers' share kept for a proof due no later:
+        // counted apart from a full share, which it reads as to senders of
+        // every release.
+        Refusal::ShareFull(Share::SealsKept) => 12,
         // Senders read every full share as a full rank. This node's line
         // counts apart the shares the collector expects to fill
         // (`Share::expected`): a full storage epoch proof share is no sign of
@@ -827,10 +832,12 @@ fn full_refusals_note(summary: &SubmitRefusalSummary) -> Option<(bool, String)> 
     let capacity = summary.capacity_full > 0;
     let mempool = rank_full > summary.capacity_full;
     let share_full = summary.counts[submit_refusal_slot(Refusal::ShareFull(Share::Seals))] > 0;
+    let kept = summary.counts[submit_refusal_slot(Refusal::ShareFull(Share::SealsKept))] > 0;
     let notes: Vec<&str> = [
         (mempool, RANK_FULL_NOTE),
         (capacity, CAPACITY_FULL_NOTE),
         (share_full, SHARE_FULL_NOTE),
+        (kept, SEAL_ROOM_KEPT_NOTE),
     ]
     .into_iter()
     .filter_map(|(counted, note)| counted.then_some(note))
@@ -852,6 +859,11 @@ const SHARE_FULL_NOTE: &str = "share_full counts storage epoch proofs over their
                                epoch boundary's proofs arrive, senders resend, and frames free \
                                the room within about 25 minutes: nothing to fix on this node for \
                                these";
+const SEAL_ROOM_KEPT_NOTE: &str = "seal_room_kept counts active provers' storage epoch proofs \
+                                   refused while their share had room, kept for another \
+                                   prover's proof due no later that it refused before; that \
+                                   proof takes the room when it is sent again: nothing to fix \
+                                   on this node for these";
 
 /// The open files the peer listener derives its connection cap from: the
 /// process's limit less the table budget of its archive store
@@ -2429,6 +2441,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         Err(SubmitRefusal {
                             reason: submit_refusal_reason(refusal, rank, executed, head),
                             retry: refusal.retryable(),
+                            // When the share refusing a storage epoch proof
+                            // next frees room: its sender rests until then.
+                            retry_after: submit_mc.seal_room_in(refusal, std::time::Instant::now()),
                         })
                     }
                 }
@@ -8095,7 +8110,7 @@ mod rpc_bound_tests {
         assert_eq!(
             refusals.record(Refusal::InvalidShardFrame, "a".into(), start),
             Some(SubmitRefusalSummary {
-                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 capacity_full: 0,
                 latest_peer: "a".into(),
                 latest_reason: Refusal::InvalidShardFrame.reason(),
@@ -8116,7 +8131,7 @@ mod rpc_bound_tests {
                 start + SUBMIT_REFUSAL_REPORT_INTERVAL
             ),
             Some(SubmitRefusalSummary {
-                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 capacity_full: 0,
                 latest_peer: "b".into(),
                 latest_reason: Refusal::RankFull.reason(),
@@ -8234,6 +8249,26 @@ mod rpc_bound_tests {
     #[test]
     fn a_full_seal_share_is_expected_at_info() {
         assert_expected(Share::Seals, "SHARE-LINE-SEALS", "active provers' proofs");
+    }
+
+    /// Room in the active provers' share kept for another proof: counted
+    /// apart from a full share, at info, explained as kept room.
+    #[test]
+    fn a_kept_seal_share_refusal_counts_apart_at_info() {
+        let (slot, level, line) = share_line(Share::SealsKept);
+        assert_eq!(
+            (slot, level),
+            ("seal_room_kept", "info"),
+            "SHARE-LINE-KEPT: counted as {slot} at {level}: {line}"
+        );
+        assert!(
+            line.contains("seal_room_kept counts active provers' storage epoch proofs")
+                && line.contains("nothing to fix on this node")
+                && line.contains(Refusal::ShareFull(Share::SealsKept).reason())
+                && !line.contains("share_full counts")
+                && !line.contains("trails"),
+            "SHARE-LINE-KEPT: explained as {line}"
+        );
     }
 
     #[test]
