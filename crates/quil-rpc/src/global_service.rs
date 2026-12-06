@@ -390,6 +390,26 @@ pub type SubmitHandler = Arc<
 pub struct SubmitRefusal {
     pub reason: String,
     pub retry: bool,
+    /// For a retryable refusal, how long until the receiver expects room
+    /// for the message, sent as [`RETRY_AFTER_KEY`] beside the status.
+    /// `None` when it has no estimate, as from every receiver before
+    /// 2026-12-05: its sender keeps its own pace.
+    pub retry_after: Option<std::time::Duration>,
+}
+
+/// The status metadata key carrying [`SubmitRefusal::retry_after`], in whole
+/// milliseconds. A sender that does not read it sees the same status code
+/// and message as before it was sent ([`retry_after`]).
+pub const RETRY_AFTER_KEY: &str = "quil-retry-after-ms";
+
+/// The wait a refused submit's `status` carries ([`RETRY_AFTER_KEY`]), or
+/// `None` from a receiver that sends none or an unreadable one.
+pub fn retry_after(status: &Status) -> Option<std::time::Duration> {
+    let value = status.metadata().get(RETRY_AFTER_KEY)?.to_str().ok()?;
+    value
+        .parse::<u64>()
+        .ok()
+        .map(std::time::Duration::from_millis)
 }
 
 impl SubmitRefusal {
@@ -397,6 +417,7 @@ impl SubmitRefusal {
         Self {
             reason: reason.into(),
             retry: false,
+            retry_after: None,
         }
     }
 
@@ -404,7 +425,25 @@ impl SubmitRefusal {
         Self {
             reason: reason.into(),
             retry: true,
+            retry_after: None,
         }
+    }
+
+    /// The status a submitter gets for this refusal: retryable ones are
+    /// `resource_exhausted`, carrying [`Self::retry_after`] when known.
+    pub fn status(&self) -> Status {
+        let message = format!("submit rejected: {}", self.reason);
+        if !self.retry {
+            return Status::invalid_argument(message);
+        }
+        let mut status = Status::resource_exhausted(message);
+        if let Some(after) = self.retry_after {
+            let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+            if let Ok(value) = ms.to_string().parse() {
+                status.metadata_mut().insert(RETRY_AFTER_KEY, value);
+            }
+        }
+        status
     }
 }
 
@@ -1687,12 +1726,7 @@ impl GlobalService for GlobalRpcServer {
                 Ok(()) => Ok(Response::new(global::SubmitGlobalMessageResponse {})),
                 Err(refusal) => {
                     tracing::debug!(error = %refusal.reason, retry = refusal.retry, "global message submit rejected by collector");
-                    let message = format!("submit rejected: {}", refusal.reason);
-                    Err(if refusal.retry {
-                        Status::resource_exhausted(message)
-                    } else {
-                        Status::invalid_argument(message)
-                    })
+                    Err(refusal.status())
                 }
             },
             None => {
@@ -4162,6 +4196,59 @@ mod frame_read_bound_tests {
         assert_eq!(
             proposal_served(server.get_global_proposal(proposal_from(5, peer)).await),
             Ok(true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A retryable refusal carries its wait beside the status a sender of
+    /// any release reads: the same code and message with or without it, so
+    /// a sender that does not read the wait sees the refusal it saw before.
+    /// A refusal without one, as from an archive before it was sent, or not
+    /// retryable, carries none, and an unreadable one reads as none.
+    #[test]
+    fn a_retry_wait_rides_beside_an_unchanged_status() {
+        let reason = "rank buffer full: active provers' storage epoch proof share";
+        let mut hinted = SubmitRefusal::retry_later(reason);
+        hinted.retry_after = Some(Duration::from_millis(37_250));
+        let (hinted, plain) = (hinted.status(), SubmitRefusal::retry_later(reason).status());
+        eprintln!(
+            "REACH retry-after status hinted={:?} plain={:?}",
+            hinted.metadata().get(RETRY_AFTER_KEY),
+            plain.metadata().get(RETRY_AFTER_KEY)
+        );
+        assert_eq!(
+            (hinted.code(), hinted.message()),
+            (plain.code(), plain.message()),
+            "RETRY-AFTER-COMPAT: the hint changed what an older sender reads"
+        );
+        assert_eq!(
+            (plain.code(), plain.message()),
+            (
+                tonic::Code::ResourceExhausted,
+                "submit rejected: rank buffer full: active provers' storage epoch proof share"
+            ),
+            "RETRY-AFTER-COMPAT: a retryable refusal's status"
+        );
+        assert_eq!(
+            (retry_after(&hinted), retry_after(&plain)),
+            (Some(Duration::from_millis(37_250)), None),
+            "RETRY-AFTER-WIRE: the wait read back"
+        );
+        let mut invalid = SubmitRefusal::invalid("bad");
+        invalid.retry_after = Some(Duration::from_secs(5));
+        let mut garbled = Status::resource_exhausted("submit rejected: full");
+        garbled
+            .metadata_mut()
+            .insert(RETRY_AFTER_KEY, "soon".parse().unwrap());
+        assert_eq!(
+            (retry_after(&invalid.status()), retry_after(&garbled)),
+            (None, None),
+            "RETRY-AFTER-WIRE: a wait for a refusal not to retry, or unreadable"
         );
     }
 }
