@@ -154,7 +154,15 @@ struct CollectedMessage {
     /// ([`CARRIED_MESSAGES_PER_RELAY`]), not the share that relay's
     /// arrivals take.
     carried: bool,
+    /// When the collector first took it, from [`ADMISSIONS`]; 0 until
+    /// then. A carry or rebase files a record anew in its rank, so its
+    /// place there is no age: the oldest carried records leave first by
+    /// this ([`RankBuffer::evict_carried_over`]).
+    admitted: u64,
 }
+
+/// The sequence [`CollectedMessage::admitted`] takes its numbers from.
+static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Why a proposal left a held storage epoch proof for a later frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +249,7 @@ impl CollectedMessage {
             deferred: false,
             rank_sender: None,
             carried: false,
+            admitted: 0,
         }
     }
 
@@ -260,6 +269,7 @@ impl CollectedMessage {
         copy.deferred = self.deferred;
         copy.passed = self.passed;
         copy.carried = self.carried;
+        copy.admitted = self.admitted;
         copy
     }
 
@@ -2321,8 +2331,10 @@ impl RankBuffer {
     /// Remove the oldest carried records past their relay's carried share
     /// ([`CARRIED_MESSAGES_PER_RELAY`]), each relay's own, then the oldest of
     /// any relay past the rank's carried total
-    /// ([`CARRIED_MESSAGES_PER_RANK`]): the messages and bytes that took,
-    /// the relays over their share and whether the total took any.
+    /// ([`CARRIED_MESSAGES_PER_RANK`]), oldest by when the collector first
+    /// took them ([`CollectedMessage::admitted`]): the messages and bytes
+    /// that took, the relays over their share and whether the total took
+    /// any.
     fn evict_carried_over(&mut self) -> CarriedEvicted {
         let over_share = |held: &(usize, usize)| {
             held.0 > CARRIED_MESSAGES_PER_RELAY || held.1 > CARRIED_BYTES_PER_RELAY
@@ -2344,8 +2356,11 @@ impl RankBuffer {
         let relays = over.len();
         let mut evict = Vec::new();
         let mut rest = Vec::new();
-        for message in self.messages.values() {
-            let Some(relay) = message.rank_sender.filter(|_| message.carried) else {
+        let mut carried: Vec<&CollectedMessage> =
+            self.messages.values().filter(|m| m.carried).collect();
+        carried.sort_unstable_by_key(|m| m.admitted);
+        for message in carried {
+            let Some(relay) = message.rank_sender else {
                 continue;
             };
             let len = message.data.len();
@@ -2397,6 +2412,9 @@ impl RankBuffer {
         }
         message.reserve =
             message.class == Class::Handoff && self.unreserved_full(message.data.len());
+        if message.admitted == 0 {
+            message.admitted = ADMISSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let arrival = self.arrivals;
         self.arrivals += 1;
         self.seen.insert(message.hash, arrival);
