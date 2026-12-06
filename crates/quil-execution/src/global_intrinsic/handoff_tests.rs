@@ -966,10 +966,12 @@ fn committed_view_requires_a_valid_cursor_and_supported_snapshot_store() {
 
 /// Archive state sync installs a GLOBAL tree in chunks, each its own
 /// commit; a view between them mixed the state before the sync with part of
-/// the archive's (a head whose session record was not in yet). The view is
-/// withheld from the first chunk until the last one is in.
+/// the archive's (a head whose session record was not in yet). From the
+/// first chunk until the last one is in, the view from before the sync is
+/// served instead.
 #[test]
-fn committed_view_is_withheld_while_a_global_sync_installs_its_chunks() {
+fn committed_view_from_before_a_global_sync_is_served_while_it_installs_its_chunks() {
+    use quil_hypergraph::crdt::WholeServed;
     use quil_types::store::KvDb as _;
     let db = quil_store::RocksDb::open_in_memory().unwrap();
     let (_, state) = make_state(&db);
@@ -1018,10 +1020,14 @@ fn committed_view_is_withheld_while_a_global_sync_installs_its_chunks() {
     while plan.remaining().len() > 1 {
         let byte = plan.remaining()[0].0[0];
         crdt.apply_sync_chunk(&mut plan, &[vec![byte; 48]]).unwrap();
-        let error = CommittedView::capture(crdt)
-            .err()
-            .expect("no committed view between a sync's chunks");
-        assert!(global_sync_in_progress(&error), "{error}");
+        let view = CommittedView::capture(crdt)
+            .expect("the view from before the sync is served between its chunks");
+        assert_eq!(view.frame(), 7);
+        let served = crdt
+            .capture_whole_snapshot(&GLOBAL_INTRINSIC_ADDRESS)
+            .unwrap()
+            .served;
+        assert_eq!(served, WholeServed::Prior);
     }
     let byte = plan.remaining()[0].0[0];
     crdt.apply_sync_chunk(&mut plan, &[vec![byte; 48]]).unwrap();
@@ -1029,8 +1035,13 @@ fn committed_view_is_withheld_while_a_global_sync_installs_its_chunks() {
     assert_eq!(
         CommittedView::capture(crdt).unwrap().frame(),
         7,
-        "the view returns once the last chunk is in"
+        "the latest view once the last chunk is in"
     );
+    let served = crdt
+        .capture_whole_snapshot(&GLOBAL_INTRINSIC_ADDRESS)
+        .unwrap()
+        .served;
+    assert_eq!(served, WholeServed::Latest);
 }
 
 #[test]
