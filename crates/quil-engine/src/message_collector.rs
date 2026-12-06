@@ -8362,6 +8362,147 @@ mod tests {
         );
     }
 
+    /// Confidential bundles one publisher sends through an honest peer,
+    /// routed to another shard and carried here until their fallback, are
+    /// not checked for proofs on the way. They must not hold that peer's
+    /// share of the rank they are carried to: its next bundle, the first it
+    /// delivers there, still goes in.
+    #[test]
+    fn carried_bundles_leave_their_relays_first_delivery() {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let junk = |i: u32| {
+            let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
+            let mut inner = tp.to_be_bytes().to_vec();
+            inner.extend_from_slice(b"QCT3TX\0\x02");
+            inner.extend_from_slice(&[1; 32]);
+            inner.extend_from_slice(&quil_execution::domains::QUIL_TOKEN);
+            inner.extend_from_slice(&i.to_be_bytes());
+            CanonicalMessageBundle {
+                requests: vec![Some(CanonicalMessageRequest {
+                    inner_type_prefix: tp,
+                    inner_bytes: inner,
+                })],
+                timestamp: 1,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let mc = MessageCollector::new();
+        let by = |rank: u64, data: Vec<u8>| {
+            mc.add_message_outcome_by(rank, data, Provenance::Prover, b"relay")
+        };
+        let held: Vec<Vec<u8>> = (0..=SENDER_MESSAGES_PER_RANK as u32)
+            .map(junk)
+            .filter(|data| by(1, data.clone()) == SubmitOutcome::Accepted)
+            .collect();
+        assert_eq!(
+            held.len(),
+            SENDER_MESSAGES_PER_RANK,
+            "CARRY SETUP: the relay's junk filled its share"
+        );
+        mc.carry_forward(2, &held);
+        assert!(mc.pending_count(2) > 0, "CARRY SETUP: nothing was carried");
+        let first = by(2, b"the relay's first delivery at rank 2".to_vec());
+        assert_eq!(
+            first,
+            SubmitOutcome::Accepted,
+            "RELAY SHARE HELD BY CARRIED: {} carried junk bundles refused the relay's first delivery",
+            mc.pending_count(2)
+        );
+    }
+
+    /// Bundles several relays delivered, each within its share of a rank,
+    /// carried on together must leave the rank they are carried to room for
+    /// what arrives there: carried until their fallback, they would refuse
+    /// every other peer's bundle for the whole hold. Here eight relays fill
+    /// rank 1 with 1 MiB bundles and all of them are carried to rank 2,
+    /// where another peer's bundle must still go in.
+    #[test]
+    fn carried_bundles_of_many_relays_leave_their_rank_room() {
+        let mc = MessageCollector::new();
+        let mib = 1usize << 20;
+        // A relay's share of a rank's arrivals: an eighth of its bytes.
+        let share = MAX_BYTES_PER_RANK / 8;
+        let relays = (MAX_BYTES_PER_RANK / share) as u8;
+        let mut held = Vec::new();
+        for relay in 0..relays {
+            for i in 0..(share / mib) as u8 {
+                let mut data = vec![0xc0, relay, i];
+                data.resize(mib, 0xc0);
+                let outcome =
+                    mc.add_message_outcome_by(1, data.clone(), Provenance::Prover, &[b'r', relay]);
+                assert_eq!(
+                    outcome,
+                    SubmitOutcome::Accepted,
+                    "CARRY SETUP: relay {relay}'s bundle {i} at rank 1"
+                );
+                held.push(data);
+            }
+        }
+        mc.carry_forward(2, &held);
+        let carried = mc.pending_count(2);
+        assert!(carried > 0, "CARRY SETUP: nothing was carried");
+        let other = mc.add_message_outcome_by(2, vec![0xc1; mib], Provenance::Prover, b"honest");
+        assert_eq!(
+            other,
+            SubmitOutcome::Accepted,
+            "RANK FILLED BY CARRIED: {carried} bundles of {relays} relays carried to rank 2 refused \
+             another peer's bundle"
+        );
+    }
+
+    /// A bundle's key ignores bytes past its timestamp, so the copy a
+    /// proposal carries can be shorter than the copy held under its key.
+    /// The held copy is what moves, so the room a carry checks is the held
+    /// copy's: one that does not fit stays where it is held, and nothing
+    /// that arrived at the rank it is carried to is lost to it.
+    #[test]
+    fn a_carry_checks_the_held_copys_length() {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let mib = 1usize << 20;
+        let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
+        let short = CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: tp,
+                inner_bytes: [tp.to_be_bytes().to_vec(), b"held".to_vec()].concat(),
+            })],
+            timestamp: 1,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let mut long = short.clone();
+        long.resize(2 * mib, 0);
+        assert!(
+            message_key(&long) == message_key(&short),
+            "CARRY SETUP: the two copies have different keys"
+        );
+        let mc = MessageCollector::new();
+        assert_eq!(mc.add_message_outcome(1, long), SubmitOutcome::Accepted);
+        let fillers = MAX_BYTES_PER_RANK / mib - 1;
+        for i in 0..fillers {
+            let mut data = vec![0xc2];
+            data.extend_from_slice(&(i as u32).to_be_bytes());
+            data.resize(mib, 0xc2);
+            assert_eq!(
+                mc.add_message_outcome(2, data),
+                SubmitOutcome::Accepted,
+                "CARRY SETUP: filler {i} at rank 2"
+            );
+        }
+        let before = mc.pending_totals();
+        let short_len = short.len();
+        mc.carry_forward(2, &[short]);
+        assert!(
+            mc.pending_totals() == before && mc.pending_count(1) == 1,
+            "HELD LENGTH UNCHECKED: a 2 MiB held copy carried as {} bytes into a rank {} MiB short of \
+             full: held (messages, bytes) {before:?} before, {:?} after, {} left at rank 1",
+            short_len,
+            MAX_BYTES_PER_RANK / mib - fillers,
+            mc.pending_totals(),
+            mc.pending_count(1)
+        );
+    }
+
     /// A held copy with signers added from another copy is the same sender's
     /// message: the union keeps its sender's share, its mark and how it came
     /// in, as it takes the held copy's place or is filed itself.
