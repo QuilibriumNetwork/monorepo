@@ -42,6 +42,10 @@ const PROVER_CACHE_TTL: Duration = Duration::from_secs(180);
 /// paths and queries, so it is bounded: once full of live entries, further
 /// bodies are served uncached until entries expire.
 pub(crate) const CACHE_MAX_ENTRIES: usize = 1024;
+
+/// Bytes of live bodies the response cache holds: by its entry count alone,
+/// 1024 large `/provers` bodies could stay in memory together.
+pub(crate) const CACHE_MAX_BYTES: usize = 64 << 20;
 /// How long a client is asked to wait while a full token scan runs.
 const TOKEN_SCAN_RETRY_SECS: u64 = 5;
 /// Longest a prover snapshot serves requests at its frame (one GLOBAL
@@ -308,20 +312,8 @@ fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// The `/messages` JSON, written straight into one buffer: an array of
 /// objects with hex fields, then a newline (as `json_value` would produce).
-fn render_messages(records: &[crate::RecentMessage]) -> axum::body::Bytes {
-    let size: usize = records
-        .iter()
-        .map(|r| {
-            2 * (r.from.len()
-                + r.bitmask.len()
-                + r.seqno.len()
-                + r.signature.len()
-                + r.key.len()
-                + r.data.len())
-                + 140
-        })
-        .sum();
-    let mut out = Vec::with_capacity(size + 3);
+fn render_messages(records: &[crate::RecentMessage]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(crate::message_ring::body_bound(records));
     out.push(b'[');
     for (i, r) in records.iter().enumerate() {
         if i > 0 {
@@ -345,11 +337,16 @@ fn render_messages(records: &[crate::RecentMessage]) -> axum::body::Bytes {
         out.extend_from_slice(b"\"}");
     }
     out.extend_from_slice(b"]\n");
-    out.into()
+    out
 }
 
-/// The `/messages` body for `limit` at `now`, reusing the ring's cached one.
-fn messages_body(ring: &crate::RecentMessageRing, limit: usize, now: Instant) -> axum::body::Bytes {
+/// The `/messages` body for `limit` at `now`, reusing the ring's cached one;
+/// `None` while the bodies alive use up their budget.
+fn messages_body(
+    ring: &crate::RecentMessageRing,
+    limit: usize,
+    now: Instant,
+) -> Option<axum::body::Bytes> {
     ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, render_messages)
 }
 
@@ -369,11 +366,18 @@ pub async fn handle_messages(
             }
         }
     }
-    build_response(
-        StatusCode::OK,
-        messages_body(&state.messages, limit, Instant::now()),
-        None,
-    )
+    match messages_body(&state.messages, limit, Instant::now()) {
+        // The body holds its share of the response budget already.
+        Some(body) => {
+            let mut resp = build_response(StatusCode::OK, body, None);
+            resp.extensions_mut().insert(crate::budget::WithinBudget);
+            resp
+        }
+        None => busy(
+            "the explorer is holding its maximum of /messages bodies; retry shortly",
+            1,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -871,7 +875,8 @@ fn parse_prover_status(input: &str) -> Option<StatusParam> {
     }
 }
 
-fn cache_get(state: &ExplorerState, key: &str) -> Option<Vec<u8>> {
+/// The cached body under `key`: shared with the cache, not copied.
+fn cache_get(state: &ExplorerState, key: &str) -> Option<axum::body::Bytes> {
     let cache = state.cache.read();
     cache.get(key).and_then(|(expiry, body)| {
         if *expiry > Instant::now() {
@@ -882,7 +887,7 @@ fn cache_get(state: &ExplorerState, key: &str) -> Option<Vec<u8>> {
     })
 }
 
-fn cache_put(state: &ExplorerState, key: String, body: Vec<u8>) {
+fn cache_put(state: &ExplorerState, key: String, body: axum::body::Bytes) {
     cache_insert(&mut state.cache.write(), Instant::now(), key, body);
 }
 
@@ -890,15 +895,24 @@ fn cache_put(state: &ExplorerState, key: String, body: Vec<u8>) {
 /// only skips them, so every distinct key (each `/provers` filter and
 /// status combination, each shard detail) would otherwise keep its body
 /// for the node's lifetime. A new key finding [`CACHE_MAX_ENTRIES`] live
-/// entries is not cached.
+/// entries is not cached, nor a body the live ones leave no room for
+/// within [`CACHE_MAX_BYTES`].
 fn cache_insert(
-    cache: &mut HashMap<String, (Instant, Vec<u8>)>,
+    cache: &mut HashMap<String, (Instant, axum::body::Bytes)>,
     now: Instant,
     key: String,
-    body: Vec<u8>,
+    body: axum::body::Bytes,
 ) {
     cache.retain(|_, (expiry, _)| *expiry > now);
     if cache.len() >= CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        return;
+    }
+    let others: usize = cache
+        .iter()
+        .filter(|(k, _)| **k != key)
+        .map(|(_, (_, b))| b.len())
+        .sum();
+    if others + body.len() > CACHE_MAX_BYTES {
         return;
     }
     cache.insert(key, (now + PROVER_CACHE_TTL, body));
@@ -963,7 +977,7 @@ pub async fn handle_provers(
 
     let response: Vec<RestProverInfo> =
         infos.iter().map(|i| convert_prover_info(i, None)).collect();
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     if !cache_key.is_empty() {
         cache_put(&state, cache_key, body.clone());
     }
@@ -1037,7 +1051,7 @@ pub async fn handle_prover_shards(method: Method, State(state): State<ExplorerSt
 
     response.sort_by(|a, b| a.filter.cmp(&b.filter));
 
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     cache_put(&state, cache_key.to_string(), body.clone());
     build_response(StatusCode::OK, body, Some(CACHE_180))
 }
@@ -1107,7 +1121,7 @@ pub async fn handle_prover_shard_detail(
         .iter()
         .map(|i| convert_prover_info(i, Some(&filter)))
         .collect();
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     cache_put(&state, cache_key, body.clone());
     build_response(StatusCode::OK, body, Some(CACHE_180))
 }
@@ -2568,7 +2582,11 @@ pub async fn handle_token_supply(
             let _permit = _scanning;
             let baseline = migration_supply_baseline(crdt.clone());
             let counts = crate::supply_index::scan_supply(&crdt)?;
-            let body = token_supply_body(baseline, Some(counts), ledger.as_deref());
+            let body = axum::body::Bytes::from(token_supply_body(
+                baseline,
+                Some(counts),
+                ledger.as_deref(),
+            ));
             // Cache before releasing the permit, even if the request was cancelled.
             cache_put(&cache_state, "token_supply_scan".to_string(), body.clone());
             Ok::<_, QuilError>(body)
@@ -2588,11 +2606,11 @@ pub async fn handle_token_supply(
         }
     } else {
         let ledger = state.token_ops.read().clone();
-        token_supply_body(
+        axum::body::Bytes::from(token_supply_body(
             migration_supply_baseline(state.crdt.clone()),
             indexed,
             ledger.as_deref(),
-        )
+        ))
     };
     if want_scan {
         if indexed.is_some() {
@@ -2748,7 +2766,7 @@ pub async fn handle_token_coins(
                `total_*` covers all matches; `coins` is capped by ?limit (default 1000). This \
                is a full single-shard scan (no owner index); cached 60s.",
     };
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     cache_put(&state, cache_key, body.clone());
     build_response(StatusCode::OK, body, Some(CACHE_60))
 }
@@ -3345,19 +3363,19 @@ mod tests {
     fn cache_insert_drops_expired_entries() {
         let mut cache = HashMap::new();
         let t0 = Instant::now();
-        cache_insert(&mut cache, t0, "old".into(), vec![1]);
+        cache_insert(&mut cache, t0, "old".into(), vec![1].into());
         cache_insert(
             &mut cache,
             t0 + PROVER_CACHE_TTL / 2,
             "live".into(),
-            vec![2],
+            vec![2].into(),
         );
         // Past the first entry's expiry, before the second's.
         let now = t0 + PROVER_CACHE_TTL + Duration::from_secs(1);
-        cache_insert(&mut cache, now, "new".into(), vec![3]);
+        cache_insert(&mut cache, now, "new".into(), vec![3].into());
         assert!(!cache.contains_key("old"));
         assert_eq!(
-            cache.get("live").map(|(_, body)| body.clone()),
+            cache.get("live").map(|(_, body)| body.to_vec()),
             Some(vec![2])
         );
         assert!(cache.contains_key("new"));
@@ -3368,21 +3386,21 @@ mod tests {
         let mut cache = HashMap::new();
         let t0 = Instant::now();
         for n in 0..CACHE_MAX_ENTRIES + 10 {
-            cache_insert(&mut cache, t0, format!("k{n}"), vec![1]);
+            cache_insert(&mut cache, t0, format!("k{n}"), vec![1].into());
         }
         assert_eq!(cache.len(), CACHE_MAX_ENTRIES);
         assert!(
             !cache.contains_key(&format!("k{}", CACHE_MAX_ENTRIES)),
             "a new key past the bound is not cached"
         );
-        cache_insert(&mut cache, t0, "k0".into(), vec![2]);
+        cache_insert(&mut cache, t0, "k0".into(), vec![2].into());
         assert_eq!(
-            cache.get("k0").map(|(_, body)| body.clone()),
+            cache.get("k0").map(|(_, body)| body.to_vec()),
             Some(vec![2]),
             "a held key is refreshed"
         );
         let later = t0 + PROVER_CACHE_TTL + Duration::from_secs(1);
-        cache_insert(&mut cache, later, "fresh".into(), vec![3]);
+        cache_insert(&mut cache, later, "fresh".into(), vec![3].into());
         assert_eq!(cache.len(), 1, "expired entries make room");
     }
 
@@ -3631,7 +3649,7 @@ mod tests {
         let ring = crate::RecentMessageRing::new(4);
         ring.record(recent(at, &[0x01, 0xAB], &[0x00, 0xFF]));
         ring.record(recent(at, &[0x02], &[]));
-        let body = messages_body(&ring, 50, Instant::now());
+        let body = messages_body(&ring, 50, Instant::now()).unwrap();
         // Newest first; hex lowercase; every field present; trailing newline.
         let expected = concat!(
             r#"[{"timestamp":"2023-11-14T22:13:20.000000005Z","from":"02","bitmask":"bb","seqno":"","signature":"5147","key":"","data":""},"#,
@@ -3644,7 +3662,10 @@ mod tests {
         assert_eq!(value[1]["data"], "00ff");
         // Empty ring: an empty array, as before.
         let empty = crate::RecentMessageRing::new(4);
-        assert_eq!(&messages_body(&empty, 50, Instant::now())[..], b"[]\n");
+        assert_eq!(
+            &messages_body(&empty, 50, Instant::now()).unwrap()[..],
+            b"[]\n"
+        );
     }
 
     #[test]
@@ -3652,21 +3673,546 @@ mod tests {
         let ring = crate::RecentMessageRing::new(8);
         ring.push_received(&[1], &[2], &[3]);
         let t0 = Instant::now();
-        let first = messages_body(&ring, 50, t0);
+        let first = messages_body(&ring, 50, t0).unwrap();
         assert_eq!(
             first.as_ptr(),
-            messages_body(&ring, 50, t0 + Duration::from_secs(30)).as_ptr()
+            messages_body(&ring, 50, t0 + Duration::from_secs(30))
+                .unwrap()
+                .as_ptr()
         );
         // A push within the window is not shown yet; beyond it, it is.
         ring.push_received(&[4], &[2], &[3]);
-        let soon = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2);
+        let soon = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2).unwrap();
         assert_eq!(first.as_ptr(), soon.as_ptr());
-        let later = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2);
+        let later = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_ne!(first, later);
         assert_eq!(later.iter().filter(|b| **b == b'{').count(), 2);
         // Another limit is not served the cached body.
-        let one = messages_body(&ring, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2);
+        let one = messages_body(&ring, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_eq!(one.iter().filter(|b| **b == b'{').count(), 1);
+    }
+
+    /// An HTTP client that never reads its responses: each `/messages`
+    /// request for another limit builds a new body, and a body stays in
+    /// memory while a response holds it, after the request has left the
+    /// in-flight limit. The bodies held must stay within the explorer's
+    /// body budget, the requests beyond it answered 503.
+    #[tokio::test]
+    async fn unread_messages_bodies_stay_within_the_body_budget() {
+        use axum::body::HttpBody as _;
+        // The body budget, written out so the base builds this test.
+        const BUDGET: u64 = 256 << 20;
+        let state = state_with_shards(&[], None);
+        let payload = vec![0x5A; 4 << 20];
+        for i in 0..8u8 {
+            state.messages.push_received(&[i], &[0xBB], &payload);
+        }
+        let get = |limit: &str| {
+            let params = HashMap::from([("limit".to_string(), limit.to_string())]);
+            handle_messages(Method::GET, State(state.clone()), Query(params))
+        };
+        let (mut held, mut held_bytes, mut refused) = (Vec::new(), 0u64, 0);
+        let requests = 6;
+        for i in 0..requests {
+            let resp = get(if i % 2 == 0 { "8" } else { "7" }).await;
+            if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+                refused += 1;
+                continue;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+            held_bytes += resp
+                .body()
+                .size_hint()
+                .exact()
+                .expect("a body of known length");
+            held.push(resp);
+        }
+        println!("REACH messages-bound bodies held={held_bytes} refused={refused}");
+        assert!(
+            held_bytes <= BUDGET,
+            "VULNERABLE: {requests} unread /messages responses hold {} MiB of bodies \
+             (budget {} MiB, {refused} refused)",
+            held_bytes >> 20,
+            BUDGET >> 20,
+        );
+        assert!(refused > 0, "no request was refused");
+        // Once the responses are gone, their share returns.
+        drop(held);
+        assert_eq!(get("8").await.status(), StatusCode::OK);
+    }
+
+    /// `cached_body` returns the body (before the budget) or `Some` body
+    /// (with it); the tests below take either.
+    trait Served {
+        fn served(self) -> Option<axum::body::Bytes>;
+    }
+
+    impl Served for axum::body::Bytes {
+        fn served(self) -> Option<axum::body::Bytes> {
+            Some(self)
+        }
+    }
+
+    impl Served for Option<axum::body::Bytes> {
+        fn served(self) -> Option<axum::body::Bytes> {
+            self
+        }
+    }
+
+    /// A ring holding as many 4 MiB messages as its byte ceiling allows.
+    fn ring_of_large_messages(ring: &crate::RecentMessageRing) -> usize {
+        let payload = vec![0x5A; 4 << 20];
+        for i in 0..16u8 {
+            ring.push_received(&[i], &[0xBB], &payload);
+        }
+        ring.snapshot(16).len()
+    }
+
+    /// Serve `state` on a loopback socket; the server stops when the
+    /// returned sender drops.
+    async fn serve_on_loopback(
+        state: ExplorerState,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        serve_on_loopback_within(state, crate::ConnLimits::SERVED).await
+    }
+
+    /// Limits short enough for a test to wait on: `max_connections`, idle
+    /// connections closed after 1 s, responses cut off after 15 s.
+    fn short_limits(max_connections: usize) -> crate::ConnLimits {
+        crate::ConnLimits {
+            max_connections,
+            header_read_timeout: Duration::from_secs(1),
+            write_deadline: Duration::from_secs(15),
+        }
+    }
+
+    /// [`serve_on_loopback`] within `limits`.
+    async fn serve_on_loopback_within(
+        state: ExplorerState,
+        limits: crate::ConnLimits,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = async move {
+            let _ = stopped.await;
+        };
+        tokio::spawn(crate::serve_within(
+            listener,
+            crate::router(state),
+            limits,
+            shutdown,
+        ));
+        (addr, stop)
+    }
+
+    /// Open a connection and send one HTTP/1.1 request on it.
+    async fn send_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: explorer\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    }
+
+    /// Read a response's head: its status line, its Content-Length and the
+    /// body bytes read with it; `None` when the connection ends first or
+    /// nothing arrives within 30 s.
+    async fn read_head(stream: &mut tokio::net::TcpStream) -> Option<(String, u64, u64)> {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk));
+            let n = match read.await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return None,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let status = head.lines().next().unwrap_or_default().to_string();
+                let length = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                return Some((status, length, (buf.len() - end - 4) as u64));
+            }
+        }
+    }
+
+    /// Read until the connection ends, fails or stays silent for 5 s;
+    /// the bytes read.
+    async fn drain(stream: &mut tokio::net::TcpStream) -> u64 {
+        use tokio::io::AsyncReadExt as _;
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk));
+            match read.await {
+                Ok(Ok(n)) if n > 0 => total += n as u64,
+                _ => return total,
+            }
+        }
+    }
+
+    /// Two clients that never read hold the `/messages` body budget over
+    /// real sockets. A third is answered 503; once the write deadline
+    /// passes, both connections are cut short of their bodies and the
+    /// budget serves again.
+    #[tokio::test]
+    async fn a_client_that_never_reads_is_cut_off_and_its_body_budget_returns() {
+        let state = state_with_shards(&[], None);
+        let held = ring_of_large_messages(&state.messages);
+        let (addr, _stop) = serve_on_loopback_within(state, short_limits(16)).await;
+        let mut clients = Vec::new();
+        for limit in [held, held - 1] {
+            let mut stream = send_request(addr, "GET", &format!("/messages?limit={limit}")).await;
+            let (status, length, read) = read_head(&mut stream).await.expect("a response");
+            assert!(status.contains(" 200 "), "limit {limit}: {status}");
+            clients.push((stream, length, read));
+        }
+        let held_mib = clients.iter().map(|c| c.1).sum::<u64>() >> 20;
+        let mut third = send_request(addr, "GET", &format!("/messages?limit={}", held - 2)).await;
+        let (status, _, _) = read_head(&mut third).await.expect("a response");
+        println!("REACH messages-bound unread clients held={held_mib} MiB third={status}");
+        assert!(
+            status.contains(" 503 "),
+            "VULNERABLE: a third /messages body was served ({status}) while two clients \
+             that never read held {held_mib} MiB",
+        );
+        drop(third);
+        // The budget returns once the write deadline cuts both clients off:
+        // only then does it hold two new bodies at once (one fits beside
+        // either client's).
+        let served = served_within(Duration::from_secs(60), || async {
+            let mut both = Vec::new();
+            for limit in [held - 2, held - 3] {
+                let mut stream =
+                    send_request(addr, "GET", &format!("/messages?limit={limit}")).await;
+                let head = read_head(&mut stream).await;
+                if !head.is_some_and(|(status, _, _)| status.contains(" 200 ")) {
+                    return false;
+                }
+                both.push(stream);
+            }
+            true
+        })
+        .await;
+        println!("REACH messages-bound unread clients budget returned={served}");
+        assert!(
+            served,
+            "VULNERABLE: the body budget did not return while two clients kept their \
+             responses unread",
+        );
+        for (stream, length, read) in &mut clients {
+            let got = *read + drain(stream).await;
+            println!("REACH messages-bound unread client got={got} of {length}");
+            assert!(
+                got < *length,
+                "VULNERABLE: a client that never read was kept past the write deadline \
+                 (it then read all {length} bytes)",
+            );
+        }
+    }
+
+    /// Whether `attempt` succeeds before `cap` runs out, tried every 100 ms.
+    async fn served_within<F, Fut>(cap: Duration, mut attempt: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let until = tokio::time::Instant::now() + cap;
+        while tokio::time::Instant::now() < until {
+            if attempt().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Whether the server closes `stream` (it reads end of stream or an
+    /// error) within `cap`, while the client sends nothing.
+    async fn closed_within(stream: &mut tokio::net::TcpStream, cap: Duration) -> bool {
+        use tokio::io::AsyncReadExt as _;
+        let mut chunk = [0u8; 4096];
+        let until = tokio::time::Instant::now() + cap;
+        loop {
+            match tokio::time::timeout_at(until, stream.read(&mut chunk)).await {
+                Err(_) => return false,
+                Ok(Ok(0) | Err(_)) => return true,
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Whether a new connection's request is served within `cap`.
+    async fn a_connection_is_served_within(addr: std::net::SocketAddr, cap: Duration) -> bool {
+        served_within(cap, || async {
+            let mut stream = send_request(addr, "OPTIONS", "/messages").await;
+            read_head(&mut stream)
+                .await
+                .is_some_and(|(status, _, _)| status.contains(" 204 "))
+        })
+        .await
+    }
+
+    /// A connection that never sends a request holds one of the
+    /// explorer's connection slots: it is closed at the header read
+    /// timeout and its slot serves another client.
+    #[tokio::test]
+    async fn a_silent_connection_is_closed_and_its_slot_returns() {
+        let (addr, _stop) =
+            serve_on_loopback_within(state_with_shards(&[], None), short_limits(1)).await;
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let closed = closed_within(&mut silent, Duration::from_secs(30)).await;
+        println!("REACH messages-bound silent connection closed={closed}");
+        assert!(
+            closed,
+            "VULNERABLE: a connection that sent nothing for 30 s was kept open (idle \
+             connections fill every slot)",
+        );
+        assert!(
+            a_connection_is_served_within(addr, Duration::from_secs(30)).await,
+            "the silent connection's slot did not return",
+        );
+    }
+
+    /// A keep-alive connection left idle after its response holds a slot:
+    /// it is closed at the header read timeout and its slot serves another
+    /// client.
+    #[tokio::test]
+    async fn an_idle_keep_alive_connection_is_closed_and_its_slot_returns() {
+        let (addr, _stop) =
+            serve_on_loopback_within(state_with_shards(&[], None), short_limits(1)).await;
+        let mut idle = send_request(addr, "OPTIONS", "/messages").await;
+        let (status, length, read) = read_head(&mut idle).await.expect("a response");
+        assert!(
+            status.contains(" 204 ") && length == read,
+            "the first response: {status}"
+        );
+        let closed = closed_within(&mut idle, Duration::from_secs(30)).await;
+        println!("REACH messages-bound idle keep-alive connection closed={closed}");
+        assert!(
+            closed,
+            "VULNERABLE: a keep-alive connection idle for 30 s after its response was kept \
+             open (idle connections fill every slot)",
+        );
+        assert!(
+            a_connection_is_served_within(addr, Duration::from_secs(30)).await,
+            "the idle connection's slot did not return",
+        );
+    }
+
+    /// Responses of every endpoint hold their bodies while unread, not only
+    /// `/messages`: a large cached `/provers/shards` body, asked for again
+    /// and again by a client that never reads, must stay within the
+    /// explorer's response budget, the requests beyond it answered 503.
+    #[tokio::test]
+    async fn unread_responses_of_every_endpoint_stay_within_the_response_budget() {
+        use axum::body::HttpBody as _;
+        // The response budget, written out so the base builds this test.
+        const BUDGET: u64 = 256 << 20;
+        let state = state_with_shards(&[], None);
+        cache_put(&state, "shard-summary".into(), vec![0x5A; 24 << 20].into());
+        let router = crate::router(state);
+        let get = || {
+            let req = axum::http::Request::builder()
+                .uri("/provers/shards")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tower::ServiceExt::oneshot(router.clone(), req)
+        };
+        let (mut held, mut held_bytes, mut refused) = (Vec::new(), 0u64, 0);
+        let requests = 12;
+        for _ in 0..requests {
+            let resp = get().await.unwrap();
+            if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+                refused += 1;
+                continue;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+            held_bytes += resp
+                .body()
+                .size_hint()
+                .exact()
+                .expect("a body of known length");
+            held.push(resp);
+        }
+        println!("REACH messages-bound unread responses held={held_bytes} refused={refused}");
+        assert!(
+            held_bytes <= BUDGET,
+            "VULNERABLE: {requests} unread /provers/shards responses hold {} MiB of bodies \
+             (budget {} MiB, {refused} refused)",
+            held_bytes >> 20,
+            BUDGET >> 20,
+        );
+        assert!(refused > 0, "no request was refused");
+        // Once the responses are gone, their share returns.
+        drop(held);
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+    }
+
+    /// A cache hit serves the cached body itself, not a copy: each hit
+    /// would otherwise make the explorer hold the body once more.
+    #[test]
+    fn a_cache_hit_shares_its_body() {
+        let state = state_with_shards(&[], None);
+        cache_put(&state, "shard-summary".into(), vec![0x5A; 1 << 20].into());
+        let first = cache_get(&state, "shard-summary").expect("a cached body");
+        let second = cache_get(&state, "shard-summary").expect("a cached body");
+        let shared = first.as_ptr() == second.as_ptr();
+        println!("REACH messages-bound cache hits shared={shared}");
+        assert!(
+            shared,
+            "VULNERABLE: each cache hit copied its {} KiB body",
+            first.len() >> 10,
+        );
+    }
+
+    /// Connections beyond the explorer's maximum are closed unserved, for
+    /// every endpoint, and served again once one closes.
+    #[tokio::test]
+    async fn connections_beyond_the_cap_are_closed() {
+        // The connection cap, written out so the base builds this test.
+        const MAX_CONNECTIONS: usize = 256;
+        let (addr, _stop) = serve_on_loopback(state_with_shards(&[], None)).await;
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONNECTIONS - 1 {
+            open.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let mut last = send_request(addr, "OPTIONS", "/messages").await;
+        let (status, _, _) = read_head(&mut last).await.expect("a response");
+        assert!(status.contains(" 204 "), "the last connection: {status}");
+        let mut extra = send_request(addr, "OPTIONS", "/messages").await;
+        let head = read_head(&mut extra).await;
+        println!(
+            "REACH messages-bound connection {} served={}",
+            MAX_CONNECTIONS + 1,
+            head.is_some()
+        );
+        assert!(
+            head.is_none(),
+            "VULNERABLE: connection {} beyond the cap of {MAX_CONNECTIONS} was served: {:?}",
+            MAX_CONNECTIONS + 1,
+            head.map(|h| h.0),
+        );
+        drop(open.pop());
+        let mut served = false;
+        for _ in 0..30 {
+            let mut stream = send_request(addr, "OPTIONS", "/messages").await;
+            if read_head(&mut stream)
+                .await
+                .is_some_and(|(status, _, _)| status.contains(" 204 "))
+            {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(served, "no connection was served after one closed");
+    }
+
+    /// A `/messages` body the budget cannot cover is refused before it is
+    /// rendered, so the bodies in memory at once stay within the budget.
+    #[test]
+    fn a_refused_messages_body_is_not_rendered() {
+        let ring = crate::RecentMessageRing::new(16);
+        let held = ring_of_large_messages(&ring);
+        let renders = std::cell::Cell::new(0);
+        let now = Instant::now();
+        let get = |limit: usize| {
+            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+                renders.set(renders.get() + 1);
+                render_messages(recs)
+            })
+            .served()
+        };
+        let first = get(held).expect("a body");
+        let second = get(held - 1).expect("a body");
+        let held_mib = (first.len() + second.len()) >> 20;
+        let before = renders.get();
+        let third = get(held - 2);
+        println!(
+            "REACH messages-bound third body renders={} served={}",
+            renders.get() - before,
+            third.is_some()
+        );
+        assert_eq!(
+            renders.get(),
+            before,
+            "VULNERABLE: a third /messages body ({} MiB) was rendered while two held \
+             {held_mib} MiB",
+            third.as_ref().map_or(0, |b| b.len() >> 20),
+        );
+        assert!(third.is_none(), "a body was served without rendering");
+    }
+
+    /// Every limit at or beyond the records held asks for the same body: it
+    /// is rendered once, so clients varying the limit cannot make it build
+    /// (and hold) one body per limit.
+    #[test]
+    fn limits_beyond_the_ring_share_one_body() {
+        let ring = crate::RecentMessageRing::new(8);
+        ring.push_received(&[1], &[2], &[3]);
+        ring.push_received(&[4], &[2], &[3]);
+        let renders = std::cell::Cell::new(0);
+        let now = Instant::now();
+        let get = |limit: usize| {
+            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+                renders.set(renders.get() + 1);
+                render_messages(recs)
+            })
+            .served()
+            .expect("a body")
+        };
+        let bodies: Vec<_> = [2, 50, 51, 1000].into_iter().map(get).collect();
+        println!("REACH messages-bound four limits renders={}", renders.get());
+        assert_eq!(
+            renders.get(),
+            1,
+            "VULNERABLE: limits beyond the ring's 2 records rendered {} bodies of them",
+            renders.get(),
+        );
+        assert!(bodies.iter().all(|b| b.as_ptr() == bodies[0].as_ptr()));
+    }
+
+    /// The response cache keeps its bodies within its byte cap, not only
+    /// its entry count.
+    #[test]
+    fn response_cache_stays_within_its_byte_cap() {
+        // The byte cap, written out so the base builds this test.
+        const CACHE_MAX_BYTES: usize = 64 << 20;
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        for n in 0..CACHE_MAX_ENTRIES {
+            cache_insert(
+                &mut cache,
+                now,
+                format!("/provers?page={n}"),
+                vec![0; 128 << 10].into(),
+            );
+        }
+        let held: usize = cache.values().map(|(_, b)| b.len()).sum();
+        println!(
+            "REACH messages-bound cache bytes={held} entries={}",
+            cache.len()
+        );
+        assert!(
+            held <= CACHE_MAX_BYTES,
+            "VULNERABLE: the response cache holds {} MiB in {} bodies (cap {} MiB)",
+            held >> 20,
+            cache.len(),
+            CACHE_MAX_BYTES >> 20,
+        );
+        assert!(!cache.is_empty(), "nothing was cached");
     }
 
     #[test]
