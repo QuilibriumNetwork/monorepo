@@ -8603,6 +8603,58 @@ mod tests {
         );
     }
 
+    /// A proposal carries the bundles it leaves to other shards, then, at
+    /// the same rank, those its proof-verification budget holds back. A
+    /// relay past its carried share loses its oldest, the first the
+    /// collector took, wherever a carry files them: here its routed-away
+    /// junk fills its carried share before its proof-held bundles arrive,
+    /// and the junk leaves first.
+    #[test]
+    fn a_carry_keeps_its_carried_bundles_age() {
+        let mc = MessageCollector::new();
+        let bundles = |tag: u8, n: usize| -> Vec<Vec<u8>> {
+            (0..n as u32)
+                .map(|i| [vec![tag], i.to_be_bytes().to_vec()].concat())
+                .collect()
+        };
+        let junk = bundles(0xa0, CARRIED_MESSAGES_PER_RELAY);
+        let held = bundles(0xa1, 8);
+        for data in junk.iter().chain(&held) {
+            assert_eq!(
+                mc.add_message_outcome_by(1, data.clone(), Provenance::Prover, b"relay"),
+                SubmitOutcome::Accepted,
+                "CARRY SETUP: a bundle at rank 1"
+            );
+        }
+        mc.carry_forward(2, &junk);
+        assert_eq!(
+            mc.pending_count(2),
+            CARRIED_MESSAGES_PER_RELAY,
+            "CARRY SETUP: the junk fills the relay's carried share at rank 2"
+        );
+        mc.carry_forward(2, &held);
+        let kept = |set: &[Vec<u8>]| {
+            let buffers = mc.buffers.read().unwrap();
+            set.iter()
+                .filter(|data| buffers[&2].seen.contains_key(&message_key(data)))
+                .count()
+        };
+        let (held_kept, junk_kept) = (kept(&held), kept(&junk));
+        assert!(
+            held_kept == held.len() && junk_kept == junk.len() - held.len(),
+            "CARRY RENUMBERED AGE: {held_kept} of the relay's {} proof-held bundles and {junk_kept} \
+             of its {} older routed-away ones kept at rank 2 (its carried share \
+             {CARRIED_MESSAGES_PER_RELAY})",
+            held.len(),
+            junk.len()
+        );
+        assert_eq!(
+            oldest_held(&mc, 2, &junk),
+            Some(held.len()),
+            "OLDEST CARRIED KEPT: the relay's oldest routed-away bundles stayed"
+        );
+    }
+
     /// One relay's carried records keep no more than its carried bytes,
     /// though each rank they came from held them within its share.
     #[test]
@@ -8788,7 +8840,8 @@ mod tests {
     /// what arrives there: carried until their fallback, they would refuse
     /// every other peer's bundle for the whole hold. Here eight relays fill
     /// rank 1 with 1 MiB bundles and all of them are carried to rank 2,
-    /// where another peer's bundle must still go in.
+    /// which keeps the newest of them up to its carried total and still
+    /// takes four other peers' full shares.
     #[test]
     fn carried_bundles_of_many_relays_leave_their_rank_room() {
         let mc = MessageCollector::new();
@@ -8813,13 +8866,45 @@ mod tests {
         }
         mc.carry_forward(2, &held);
         let carried = mc.pending_count(2);
+        let carried_bytes = mc.buffers.read().unwrap()[&2].bytes;
         assert!(carried > 0, "CARRY SETUP: nothing was carried");
-        let other = mc.add_message_outcome_by(2, vec![0xc1; mib], Provenance::Prover, b"honest");
+        let arrival = |peer: u8, i: u8| {
+            let mut data = vec![0xc1, peer, i];
+            data.resize(mib, 0xc1);
+            mc.add_message_outcome_by(2, data, Provenance::Prover, &[b'a', peer])
+        };
+        let other = arrival(0, 0);
         assert_eq!(
             other,
             SubmitOutcome::Accepted,
             "RANK FILLED BY CARRIED: {carried} bundles of {relays} relays carried to rank 2 refused \
              another peer's bundle"
+        );
+        assert_eq!(
+            carried_bytes,
+            CARRIED_BYTES_PER_RANK,
+            "RANK CARRIED BYTES OFF: {} MiB of the {} MiB carried kept at rank 2 (its carried total \
+             {} MiB)",
+            carried_bytes / mib,
+            held.len(),
+            CARRIED_BYTES_PER_RANK / mib
+        );
+        assert_eq!(
+            oldest_held(&mc, 2, &held),
+            Some(held.len() - CARRIED_BYTES_PER_RANK / mib),
+            "OLDEST CARRIED KEPT: the oldest of {} bundles {relays} relays carried kept",
+            held.len()
+        );
+        let refused: Vec<(u8, u8)> = (0..4u8)
+            .flat_map(|peer| (0..(share / mib) as u8).map(move |i| (peer, i)))
+            .skip(1)
+            .filter(|&(peer, i)| arrival(peer, i) != SubmitOutcome::Accepted)
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "RANK FILLED BY CARRIED: of four peers' full shares ({} MiB each) at rank 2 beside \
+             its carried total, (peer, bundle) {refused:?} refused",
+            share / mib
         );
     }
 
