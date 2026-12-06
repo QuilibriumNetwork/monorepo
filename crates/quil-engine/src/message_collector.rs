@@ -149,6 +149,11 @@ struct CollectedMessage {
     /// peer that relayed it ([`sender_share`]). `None` for this node's own
     /// messages and in a collector keeping class shares.
     rank_sender: Option<[u8; 32]>,
+    /// It was carried to a later rank ([`MessageCollector::carry_forward`]):
+    /// it counts toward its relay's carried share
+    /// ([`CARRIED_MESSAGES_PER_RELAY`]), not the share that relay's
+    /// arrivals take.
+    carried: bool,
 }
 
 /// Why a proposal left a held storage epoch proof for a later frame.
@@ -235,6 +240,7 @@ impl CollectedMessage {
             too_many_seats: kinds.too_many_seats,
             deferred: false,
             rank_sender: None,
+            carried: false,
         }
     }
 
@@ -253,6 +259,7 @@ impl CollectedMessage {
         copy.own = self.own;
         copy.deferred = self.deferred;
         copy.passed = self.passed;
+        copy.carried = self.carried;
         copy
     }
 
@@ -1238,6 +1245,34 @@ const MAX_BYTES_PER_RANK: usize = 64 * 1024 * 1024;
 const SENDER_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 8;
 const SENDER_BYTES_PER_RANK: usize = MAX_BYTES_PER_RANK / 8;
 
+/// The records carried to a rank ([`MessageCollector::carry_forward`]) one
+/// connected peer relayed may hold, apart from its share of arrivals: a
+/// confidential bundle routed to another shard is carried, unverified, until
+/// its fallback, and charged to the share of its relay's arrivals it held
+/// that relay's next bundles out for hours. Past either bound the relay's
+/// oldest carried record leaves. The bytes hold one bundle as large as gossip
+/// carries ([`MAX_SUBMISSION_BYTES`]); a regular node held at most 36
+/// bundles back at once (2026-11-15/16).
+const CARRIED_MESSAGES_PER_RELAY: usize = 512;
+const CARRIED_BYTES_PER_RELAY: usize = MAX_SUBMISSION_BYTES;
+
+/// What the carried records of all relays may hold of a rank together
+/// ([`CARRIED_MESSAGES_PER_RELAY`]). Past either bound the rank's oldest
+/// carried records leave, whichever relay they came through: relays each
+/// within their carried share otherwise filled the rank for a whole hold,
+/// and every bundle arriving there was refused. Half the rank's bytes is two
+/// relays' full carried shares, so no one relay's is all of it, and leaves
+/// arrivals the other half, four relays' full shares
+/// ([`SENDER_BYTES_PER_RANK`]). A quarter of its count is 32 relays' full
+/// carried shares.
+const CARRIED_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 4;
+const CARRIED_BYTES_PER_RANK: usize = MAX_BYTES_PER_RANK / 2;
+const _: () = assert!(
+    2 * CARRIED_BYTES_PER_RELAY <= CARRIED_BYTES_PER_RANK
+        && CARRIED_BYTES_PER_RANK + 4 * SENDER_BYTES_PER_RANK <= MAX_BYTES_PER_RANK
+        && CARRIED_MESSAGES_PER_RELAY < CARRIED_MESSAGES_PER_RANK
+);
+
 /// The largest submission a shard's topics carry: gossip's bound on a
 /// message. Legal bundles reach megabytes (a vertex add holds up to 5 MiB),
 /// so a share bounded below this would refuse some at every rank.
@@ -1770,6 +1805,10 @@ struct Shares {
     seal_oversize: usize,
     /// Messages by the sender they are charged to ([`sender_share`]).
     senders: HashMap<[u8; 32], (usize, usize)>,
+    /// Carried records by their relay ([`CARRIED_MESSAGES_PER_RELAY`]).
+    carried: HashMap<[u8; 32], (usize, usize)>,
+    /// All carried records ([`CARRIED_MESSAGES_PER_RANK`]).
+    carried_total: (usize, usize),
 }
 
 /// A rank's held storage epoch proofs ([`CollectedMessage::held_seal`]) by
@@ -2056,7 +2095,14 @@ impl Shares {
             }
         }
         if let Some(sender) = message.rank_sender {
-            let held = self.senders.entry(sender).or_default();
+            let shares = if message.carried {
+                self.carried_total.0 += 1;
+                self.carried_total.1 += len;
+                &mut self.carried
+            } else {
+                &mut self.senders
+            };
+            let held = shares.entry(sender).or_default();
             held.0 += 1;
             held.1 += len;
         }
@@ -2118,11 +2164,18 @@ impl Shares {
             }
         }
         if let Some(sender) = message.rank_sender {
-            if let Some(held) = self.senders.get_mut(&sender) {
+            let shares = if message.carried {
+                self.carried_total.0 -= 1;
+                self.carried_total.1 -= len;
+                &mut self.carried
+            } else {
+                &mut self.senders
+            };
+            if let Some(held) = shares.get_mut(&sender) {
                 held.0 -= 1;
                 held.1 -= len;
                 if held.0 == 0 {
-                    self.senders.remove(&sender);
+                    shares.remove(&sender);
                 }
             }
         }
@@ -2265,6 +2318,71 @@ impl RankBuffer {
         )
     }
 
+    /// Remove the oldest carried records past their relay's carried share
+    /// ([`CARRIED_MESSAGES_PER_RELAY`]), each relay's own, then the oldest of
+    /// any relay past the rank's carried total
+    /// ([`CARRIED_MESSAGES_PER_RANK`]): the messages and bytes that took,
+    /// the relays over their share and whether the total took any.
+    fn evict_carried_over(&mut self) -> CarriedEvicted {
+        let over_share = |held: &(usize, usize)| {
+            held.0 > CARRIED_MESSAGES_PER_RELAY || held.1 > CARRIED_BYTES_PER_RELAY
+        };
+        let over_total = |held: &(usize, usize)| {
+            held.0 > CARRIED_MESSAGES_PER_RANK || held.1 > CARRIED_BYTES_PER_RANK
+        };
+        let mut over: HashMap<[u8; 32], (usize, usize)> = self
+            .shares
+            .carried
+            .iter()
+            .filter(|(_, held)| over_share(held))
+            .map(|(relay, held)| (*relay, *held))
+            .collect();
+        let mut total = self.shares.carried_total;
+        if over.is_empty() && !over_total(&total) {
+            return CarriedEvicted::default();
+        }
+        let relays = over.len();
+        let mut evict = Vec::new();
+        let mut rest = Vec::new();
+        for message in self.messages.values() {
+            let Some(relay) = message.rank_sender.filter(|_| message.carried) else {
+                continue;
+            };
+            let len = message.data.len();
+            match over.get_mut(&relay) {
+                Some(held) if over_share(held) => {
+                    held.0 -= 1;
+                    held.1 -= len;
+                    total.0 -= 1;
+                    total.1 -= len;
+                    evict.push(message.hash);
+                }
+                _ => rest.push((message.hash, len)),
+            }
+        }
+        let shared = evict.len();
+        for (hash, len) in rest {
+            if !over_total(&total) {
+                break;
+            }
+            total.0 -= 1;
+            total.1 -= len;
+            evict.push(hash);
+        }
+        let over_total = evict.len() > shared;
+        let bytes = evict
+            .iter()
+            .filter_map(|hash| self.take(hash))
+            .map(|message| message.data.len())
+            .sum();
+        CarriedEvicted {
+            messages: evict.len(),
+            bytes,
+            relays,
+            over_total,
+        }
+    }
+
     /// Add a message if not already seen and the rank isn't over its cap. A
     /// committee handoff the room outside the reserve has none for is held
     /// in the reserve ([`CollectedMessage::reserve`]).
@@ -2314,6 +2432,12 @@ impl RankBuffer {
             }
             kept
         });
+    }
+
+    /// The length of the held message with `key`.
+    fn held_len(&self, key: &[u8; 32]) -> Option<usize> {
+        let arrival = self.seen.get(key)?;
+        self.messages.get(arrival).map(|m| m.data.len())
     }
 
     /// Remove the message with `key`.
@@ -3155,6 +3279,8 @@ pub struct MessageCollector {
     rank_full_active: std::sync::atomic::AtomicBool,
     /// The log of submits refused for a full rank buffer.
     rank_full: std::sync::Mutex<RankFullLog>,
+    /// Carried records evicted past their relay's carried share.
+    carried_evicted: std::sync::Mutex<CarriedEvictLog>,
     /// Ranks keep class shares ([`Self::set_class_shares`]).
     class_shares: std::sync::atomic::AtomicBool,
     /// Set while submits are refused over a class share of a rank.
@@ -3402,6 +3528,30 @@ impl MessageCollector {
             "message collector: shard-frame submits are no longer rejected"
         );
     }
+}
+
+/// Carried records evicted past their relays' carried shares or their
+/// rank's carried total ([`RankBuffer::evict_carried_over`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CarriedEvicted {
+    messages: usize,
+    bytes: usize,
+    /// Relays over their carried share.
+    relays: usize,
+    /// The rank was over its carried total.
+    over_total: bool,
+}
+
+/// Carried records evicted since the last line
+/// ([`MessageCollector::note_carried_evicted`]).
+#[derive(Default)]
+struct CarriedEvictLog {
+    messages: usize,
+    bytes: usize,
+    relays: usize,
+    /// Carries that left a rank over its carried total.
+    totals: usize,
+    logged: Option<Instant>,
 }
 
 /// A stretch of refusals for a full rank buffer, for [`RankFullLog::refuse`].
@@ -3791,6 +3941,47 @@ struct RankFullState {
 }
 
 impl MessageCollector {
+    /// Count carried records evicted past their relays' carried shares or
+    /// their rank's carried total ([`CARRIED_MESSAGES_PER_RELAY`],
+    /// [`CARRIED_MESSAGES_PER_RANK`]); one line per [`RANK_FULL_LOG_EVERY`]
+    /// with the counts since the last.
+    fn note_carried_evicted(&self, now: Instant, rank: u64, evicted: CarriedEvicted) {
+        if evicted.messages == 0 {
+            return;
+        }
+        let mut log = self.carried_evicted.lock().unwrap();
+        log.messages += evicted.messages;
+        log.bytes += evicted.bytes;
+        log.relays = log.relays.max(evicted.relays);
+        log.totals += usize::from(evicted.over_total);
+        if log
+            .logged
+            .is_some_and(|at| now.duration_since(at) < RANK_FULL_LOG_EVERY)
+        {
+            return;
+        }
+        tracing::warn!(
+            scope = "local",
+            action = "evict",
+            rank,
+            evicted = log.messages,
+            evicted_bytes = log.bytes,
+            relays = log.relays,
+            over_total = log.totals,
+            relay_max_messages = CARRIED_MESSAGES_PER_RELAY,
+            relay_max_bytes = CARRIED_BYTES_PER_RELAY,
+            rank_max_messages = CARRIED_MESSAGES_PER_RANK,
+            rank_max_bytes = CARRIED_BYTES_PER_RANK,
+            "message collector: carried bundles past their relay's carried share or their rank's carried \
+             total left the mempool, oldest first; peers relayed more routed or held bundles than this node \
+             carries: if it repeats, check which peers relay confidential bundles"
+        );
+        *log = CarriedEvictLog {
+            logged: Some(now),
+            ..CarriedEvictLog::default()
+        };
+    }
+
     /// Count a submit refused for a full rank buffer; log the first of a
     /// stretch and then one line per [`RANK_FULL_LOG_EVERY`] with the count.
     fn note_rank_full(&self, now: Instant, state: RankFullState) {
@@ -4145,6 +4336,7 @@ impl MessageCollector {
             included_frames: std::sync::Mutex::new(HashMap::new()),
             rank_full_active: std::sync::atomic::AtomicBool::new(false),
             rank_full: std::sync::Mutex::new(RankFullLog::new()),
+            carried_evicted: std::sync::Mutex::new(CarriedEvictLog::default()),
             class_shares: std::sync::atomic::AtomicBool::new(false),
             share_full_active: std::sync::atomic::AtomicBool::new(false),
             share_full: Default::default(),
@@ -4333,7 +4525,8 @@ impl MessageCollector {
     /// Re-file every held message at rank 0 and restart the newest rank: a new
     /// consensus instance numbers its views from the start again, and a
     /// collection only takes ranks at or below its own, so messages held at
-    /// the previous instance's ranks would stay out of reach.
+    /// the previous instance's ranks would stay out of reach. Carried records
+    /// past their shares there leave, oldest first, as on a carry.
     pub fn rebase_ranks(&self) {
         let mut buffers = self.buffers.write().unwrap();
         let mut merged = RankBuffer::new();
@@ -4346,11 +4539,15 @@ impl MessageCollector {
                 }
             }
         }
+        // One rank's carried records may not fill rank 0 with another's.
+        let evicted = merged.evict_carried_over();
         if merged.len() > 0 {
             buffers.insert(0, merged);
         }
         self.newest_rank
             .store(0, std::sync::atomic::Ordering::Release);
+        drop(buffers);
+        self.note_carried_evicted(Instant::now(), 0, evicted);
     }
 
     /// Add an arriving message at the newest rank the collector has seen, so
@@ -6657,7 +6854,10 @@ impl MessageCollector {
     /// just aged out; a message nobody holds back ages out as before.
     /// Messages already consumed by a finalized frame are not held again, and
     /// none displaces what arrived at `rank`. A carried message keeps its
-    /// record, so it stays charged to its sender's share at `rank`.
+    /// record; one a connected peer relayed counts toward that relay's
+    /// carried share at `rank` ([`CARRIED_MESSAGES_PER_RELAY`]) and the
+    /// rank's carried total ([`CARRIED_MESSAGES_PER_RANK`]), not the share
+    /// its relay's arrivals there take, and the oldest past either leave.
     pub fn carry_forward(&self, rank: u64, raw_msgs: &[Vec<u8>]) {
         self.note_rank(rank);
         if raw_msgs.is_empty() {
@@ -6678,7 +6878,16 @@ impl MessageCollector {
         let mut target = RankBuffer::new();
         for (hash, data) in carried {
             let already = arrived.contains(&hash);
-            let (count, bytes) = if already { (0, 0) } else { (1, data.len()) };
+            // The held copy is what moves, so its length is what is checked.
+            let held_len = buffers
+                .values()
+                .find_map(|buf| buf.held_len(&hash))
+                .or_else(|| aged.get(&hash).map(|m| m.data.len()));
+            let (count, bytes) = if already {
+                (0, 0)
+            } else {
+                (1, held_len.unwrap_or(data.len()))
+            };
             if target.len() + arrived.len() + count > MAX_MESSAGES_PER_RANK
                 || target.bytes + arrived.bytes + bytes > MAX_BYTES_PER_RANK
             {
@@ -6703,13 +6912,18 @@ impl MessageCollector {
                 .or(aged_copy)
                 .unwrap_or_else(|| CollectedMessage::new(data.clone()));
             m.deferred = deferred;
+            m.carried = m.rank_sender.is_some();
             target.add(m);
         }
         for m in arrived.into_messages() {
             target.add(m);
         }
+        let evicted = target.evict_carried_over();
         buffers.insert(rank, target);
         buffers.retain(|_, b| !b.is_empty());
+        drop(aged);
+        drop(buffers);
+        self.note_carried_evicted(Instant::now(), rank, evicted);
     }
 
     /// Number of pending messages for a given rank.
@@ -8260,10 +8474,11 @@ mod tests {
 
     /// Bundles a proposal holds back stay charged to the peer that sent
     /// them where they are carried, whether the collection left them in
-    /// their rank or just aged them out: a peer held at its share there
-    /// gets no new bundle in, and another peer still does.
+    /// their rank or just aged them out: to that peer's carried share,
+    /// which keeps its newest, and not to the share its own arrivals there
+    /// take, so its next bundle and another peer's still go in.
     #[test]
-    fn carried_bundles_keep_their_peers_share() {
+    fn carried_bundles_take_their_relays_carried_share() {
         let mc = MessageCollector::new();
         let by = |rank: u64, data: Vec<u8>, peer: &[u8]| {
             mc.add_message_outcome_by(rank, data, Provenance::Prover, peer)
@@ -8287,19 +8502,28 @@ mod tests {
             held.len()
         );
         mc.carry_forward(2, &held);
-        assert_eq!(mc.pending_count(2), held.len(), "CARRY SETUP: not carried");
+        let kept = mc.pending_count(2);
         let carried = next(2, 1);
         let other = by(2, b"another peer's bundle".to_vec(), b"honest");
         assert!(
-            carried != SubmitOutcome::Accepted && other == SubmitOutcome::Accepted,
-            "CARRIED SHARE LOST: the peer's bundle after its {} carried ones got {carried:?}, another peer's {other:?}",
+            kept == CARRIED_MESSAGES_PER_RELAY
+                && carried == SubmitOutcome::Accepted
+                && other == SubmitOutcome::Accepted,
+            "CARRIED SHARE LOST: {kept} of the peer's {} carried bundles kept (its carried share \
+             {CARRIED_MESSAGES_PER_RELAY}), its next bundle got {carried:?}, another peer's {other:?}",
+            held.len()
+        );
+        assert_eq!(
+            oldest_held(&mc, 2, &held),
+            Some(held.len() - CARRIED_MESSAGES_PER_RELAY),
+            "OLDEST CARRIED KEPT: the oldest of the peer's {} carried bundles kept",
             held.len()
         );
         let held = fill(20, 2);
         let aged_at = 20 + RETENTION_WINDOW + 1;
         assert_eq!(
             mc.collect_for_rank(aged_at).len(),
-            held.len() + SENDER_MESSAGES_PER_RANK + 1
+            held.len() + CARRIED_MESSAGES_PER_RELAY + 2
         );
         assert_eq!(
             mc.total_pending(),
@@ -8307,58 +8531,206 @@ mod tests {
             "CARRY SETUP: the collection aged nothing out"
         );
         mc.carry_forward(aged_at, &held);
+        let kept = mc.pending_count(aged_at);
         let carried = next(aged_at, 2);
         assert!(
-            mc.pending_count(aged_at) == held.len() && carried != SubmitOutcome::Accepted,
-            "AGED CARRIED SHARE LOST: the peer's bundle after its {} carried aged ones got {carried:?}",
+            kept == CARRIED_MESSAGES_PER_RELAY && carried == SubmitOutcome::Accepted,
+            "AGED CARRIED SHARE LOST: {kept} of the peer's {} carried aged bundles kept (its carried \
+             share {CARRIED_MESSAGES_PER_RELAY}), its next bundle got {carried:?}",
             held.len()
         );
     }
 
-    /// The share carried bundles keep ends with them: once they are
-    /// finalized, or left uncarried until they age out, the same peer gets
-    /// its next bundle in.
+    /// Hold `per` small bundles from each of `relays` relays at `rank`, each
+    /// relay's in turn, and return them oldest first.
+    fn hold_from_relays(mc: &MessageCollector, rank: u64, relays: u8, per: usize) -> Vec<Vec<u8>> {
+        let mut held = Vec::new();
+        for relay in 0..relays {
+            for i in 0..per as u32 {
+                let mut data = vec![0xca, relay];
+                data.extend_from_slice(&i.to_be_bytes());
+                assert_eq!(
+                    mc.add_message_outcome_by(
+                        rank,
+                        data.clone(),
+                        Provenance::Prover,
+                        &[b'r', relay]
+                    ),
+                    SubmitOutcome::Accepted,
+                    "CARRY SETUP: relay {relay}'s bundle {i} at rank {rank}"
+                );
+                held.push(data);
+            }
+        }
+        held
+    }
+
+    /// The index in `held` of the oldest bundle `rank` holds.
+    fn oldest_held(mc: &MessageCollector, rank: u64, held: &[Vec<u8>]) -> Option<usize> {
+        let keys: HashMap<[u8; 32], usize> = held
+            .iter()
+            .enumerate()
+            .map(|(i, data)| (message_key(data), i))
+            .collect();
+        mc.buffers.read().unwrap()[&rank]
+            .seen
+            .keys()
+            .filter_map(|key| keys.get(key).copied())
+            .min()
+    }
+
+    /// Relays each within their carried share together keep no more of a
+    /// rank than its carried total, its newest.
+    #[test]
+    fn carried_bundles_of_all_relays_keep_the_rank_total() {
+        let mc = MessageCollector::new();
+        let relays = (CARRIED_MESSAGES_PER_RANK / CARRIED_MESSAGES_PER_RELAY + 8) as u8;
+        let held = hold_from_relays(&mc, 1, relays, CARRIED_MESSAGES_PER_RELAY);
+        mc.carry_forward(2, &held);
+        let kept = mc.pending_count(2);
+        assert_eq!(
+            kept,
+            CARRIED_MESSAGES_PER_RANK,
+            "CARRIED TOTAL UNBOUND: {kept} of {} bundles {relays} relays carried kept (the rank's carried \
+             total {CARRIED_MESSAGES_PER_RANK})",
+            held.len()
+        );
+        assert_eq!(
+            oldest_held(&mc, 2, &held),
+            Some(held.len() - CARRIED_MESSAGES_PER_RANK),
+            "OLDEST CARRIED KEPT: the oldest of {} bundles {relays} relays carried kept",
+            held.len()
+        );
+    }
+
+    /// One relay's carried records keep no more than its carried bytes,
+    /// though each rank they came from held them within its share.
+    #[test]
+    fn a_relays_carried_bytes_keep_its_newest() {
+        let mib = 1usize << 20;
+        let per = SENDER_BYTES_PER_RANK / mib;
+        let mc = MessageCollector::new();
+        let mut held = Vec::new();
+        for rank in 1..=3u64 {
+            for i in 0..per as u32 {
+                let mut data = vec![0xcb, rank as u8];
+                data.extend_from_slice(&i.to_be_bytes());
+                data.resize(mib, 0xcb);
+                assert_eq!(
+                    mc.add_message_outcome_by(rank, data.clone(), Provenance::Prover, b"relay"),
+                    SubmitOutcome::Accepted,
+                    "CARRY SETUP: bundle {i} at rank {rank}"
+                );
+                held.push(data);
+            }
+        }
+        mc.carry_forward(4, &held);
+        let kept = mc.pending_count(4);
+        assert_eq!(
+            kept,
+            CARRIED_BYTES_PER_RELAY / mib,
+            "CARRIED BYTES UNBOUND: {kept} of the relay's {} carried 1 MiB bundles kept (its carried \
+             bytes {} MiB)",
+            held.len(),
+            CARRIED_BYTES_PER_RELAY / mib
+        );
+        assert_eq!(
+            oldest_held(&mc, 4, &held),
+            Some(held.len() - CARRIED_BYTES_PER_RELAY / mib),
+            "OLDEST CARRIED KEPT: the oldest of the relay's {} carried bundles kept",
+            held.len()
+        );
+    }
+
+    /// Ranks merged on a rebase keep no more carried records than one rank
+    /// may: each within its relay's carried share apart, together they are
+    /// over it.
+    #[test]
+    fn a_rebase_keeps_the_carried_shares() {
+        let mc = MessageCollector::new();
+        let first = hold_from_relays(&mc, 1, 1, CARRIED_MESSAGES_PER_RELAY);
+        mc.carry_forward(5, &first);
+        let mut second = Vec::new();
+        for i in 0..CARRIED_MESSAGES_PER_RELAY as u32 {
+            let mut data = vec![0xcc];
+            data.extend_from_slice(&i.to_be_bytes());
+            assert_eq!(
+                mc.add_message_outcome_by(2, data.clone(), Provenance::Prover, b"r\x00"),
+                SubmitOutcome::Accepted,
+                "CARRY SETUP: bundle {i} at rank 2"
+            );
+            second.push(data);
+        }
+        mc.carry_forward(6, &second);
+        assert_eq!(
+            (mc.pending_count(5), mc.pending_count(6)),
+            (CARRIED_MESSAGES_PER_RELAY, CARRIED_MESSAGES_PER_RELAY),
+            "CARRY SETUP: carried apart"
+        );
+        mc.rebase_ranks();
+        let kept = mc.pending_count(0);
+        assert_eq!(
+            kept,
+            CARRIED_MESSAGES_PER_RELAY,
+            "REBASE UNEVICTED: {kept} of the relay's {} carried bundles kept at rank 0 (its carried share \
+             {CARRIED_MESSAGES_PER_RELAY})",
+            2 * CARRIED_MESSAGES_PER_RELAY
+        );
+        assert_eq!(
+            oldest_held(&mc, 0, &second),
+            Some(0),
+            "OLDEST CARRIED KEPT: the relay's later carried bundles left on a rebase"
+        );
+    }
+
+    /// The carried share bundles keep ends with them: once they are
+    /// finalized, or left uncarried until they age out, as many of the same
+    /// peer's bundles carried to their rank all stay.
     #[test]
     fn a_carried_share_ends_with_its_bundles() {
         let mc = MessageCollector::new();
         let by = |rank: u64, data: Vec<u8>| {
             mc.add_message_outcome_by(rank, data, Provenance::Prover, b"held")
         };
-        let fill = |rank: u64, tag: u8| -> Vec<Vec<u8>> {
-            (0..=SENDER_MESSAGES_PER_RANK as u32)
+        let fill = |rank: u64, tag: u8, n: usize| -> Vec<Vec<u8>> {
+            (0..n as u32)
                 .map(|i| [vec![tag], i.to_be_bytes().to_vec()].concat())
                 .filter(|data| by(rank, data.clone()) == SubmitOutcome::Accepted)
                 .collect()
         };
-        let held = fill(1, 1);
+        let held = fill(1, 1, CARRIED_MESSAGES_PER_RELAY);
         mc.carry_forward(2, &held);
-        let refused = by(2, vec![1, 0xff]);
-        assert!(
-            held.len() == SENDER_MESSAGES_PER_RANK && refused != SubmitOutcome::Accepted,
-            "CARRY SETUP: the peer holds {} of its share at rank 2, its next got {refused:?}",
-            held.len()
+        assert_eq!(
+            mc.pending_count(2),
+            CARRIED_MESSAGES_PER_RELAY,
+            "CARRY SETUP: the peer's carried share at rank 2"
         );
         mc.mark_finalized(&held);
-        let after = by(2, vec![1, 0xfe]);
+        let fresh = fill(3, 3, CARRIED_MESSAGES_PER_RELAY);
+        let before = mc.pending_count(2);
+        mc.carry_forward(2, &fresh);
+        let after = mc.pending_count(2);
         assert_eq!(
             after,
-            SubmitOutcome::Accepted,
-            "FINALIZED SHARE KEPT: the peer's bundle after its carried ones were finalized"
+            before + fresh.len(),
+            "FINALIZED SHARE KEPT: {} of the peer's next {} bundles carried after its carried ones were finalized stayed",
+            after.saturating_sub(before),
+            fresh.len()
         );
-        let held = fill(20, 2);
+        let held = fill(20, 2, CARRIED_MESSAGES_PER_RELAY);
         mc.carry_forward(21, &held);
         let aged_at = 21 + RETENTION_WINDOW + 1;
         mc.collect_for_rank(aged_at);
-        assert_eq!(
-            mc.pending_count(21),
-            0,
-            "CARRY SETUP: the carried bundles did not age out"
-        );
-        let after = by(aged_at, vec![2, 0xfe]);
+        let fresh = fill(aged_at, 4, CARRIED_MESSAGES_PER_RELAY);
+        let before = mc.pending_count(21);
+        mc.carry_forward(21, &fresh);
+        let after = mc.pending_count(21);
         assert_eq!(
             after,
-            SubmitOutcome::Accepted,
-            "AGED SHARE KEPT: the peer's bundle after its carried ones aged out uncarried"
+            before + fresh.len(),
+            "AGED SHARE KEPT: {} of the peer's next {} bundles carried after its carried ones aged out uncarried stayed",
+            after.saturating_sub(before),
+            fresh.len()
         );
     }
 
