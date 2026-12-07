@@ -42,6 +42,10 @@ const PROVER_CACHE_TTL: Duration = Duration::from_secs(180);
 /// paths and queries, so it is bounded: once full of live entries, further
 /// bodies are served uncached until entries expire.
 pub(crate) const CACHE_MAX_ENTRIES: usize = 1024;
+
+/// Bytes of live bodies the response cache holds: by its entry count alone,
+/// 1024 large `/provers` bodies could stay in memory together.
+pub(crate) const CACHE_MAX_BYTES: usize = 64 << 20;
 /// How long a client is asked to wait while a full token scan runs.
 const TOKEN_SCAN_RETRY_SECS: u64 = 5;
 /// Longest a prover snapshot serves requests at its frame (one GLOBAL
@@ -151,11 +155,28 @@ pub async fn handle_frames(
     if !is_get(&method) {
         return method_not_allowed();
     }
-    let (frame, cacheable) = if id == "latest" {
-        (state.clock_store.get_latest_global_clock_frame(), false)
+    // A held frame (`canonical: false`) is never cached: it is published,
+    // with its outcomes, once this node's execution reaches it.
+    let (frame, cacheable, canonical) = if id == "latest" {
+        match state.clock_store.get_latest_global_clock_frame() {
+            Ok(latest) => {
+                let number = latest.header.as_ref().map_or(0, |h| h.frame_number);
+                match held_above(&state, number, u64::MAX) {
+                    Some(held) => (Ok(held), false, false),
+                    None => (Ok(latest), false, true),
+                }
+            }
+            Err(e) => (Err(e), false, true),
+        }
     } else {
         match id.parse::<u64>() {
-            Ok(n) => (state.clock_store.get_global_clock_frame(n), true),
+            Ok(n) => match state.clock_store.get_global_clock_frame(n) {
+                Err(QuilError::NotFound(missing)) => match held_at(&state, n) {
+                    Some(held) => (Ok(held), false, false),
+                    None => (Err(QuilError::NotFound(missing)), true, true),
+                },
+                found => (found, true, true),
+            },
             Err(_) => return error(StatusCode::BAD_REQUEST, "invalid frame number"),
         }
     };
@@ -171,7 +192,7 @@ pub async fn handle_frames(
     // Don't cache a frame immutably until its outcomes exist (materialization
     // runs a beat after finalization); an empty-request frame needs none.
     let cacheable = cacheable && (frame.requests.is_empty() || !outcomes.is_empty());
-    match frame_body(&frame, &outcomes) {
+    match frame_body(&frame, &outcomes, canonical) {
         Ok(body) => build_response(
             StatusCode::OK,
             body,
@@ -187,10 +208,13 @@ pub async fn handle_frames(
 /// some are rejected/failed at materialize). `requestOutcomes[i]` aligns to
 /// `requests[i]`. Built as one JSON value, whose objects sort their keys as
 /// the body always has, instead of writing the protojson, parsing it back
-/// and writing it again.
+/// and writing it again. A held frame (not `canonical`) says so with
+/// `"canonical": false`: the network finalized it, and this node publishes
+/// it, with its outcomes, once its execution reaches it.
 fn frame_body(
     frame: &quil_types::proto::global::GlobalFrame,
     outcomes: &[quil_types::store::RequestOutcome],
+    canonical: bool,
 ) -> Result<Vec<u8>, QuilError> {
     let mut body = protojson::to_protojson_value(protojson::GLOBAL_FRAME, frame)?;
     if let Some(object) = body.as_object_mut() {
@@ -202,8 +226,47 @@ fn frame_body(
             "requestOutcomes".to_string(),
             serde_json::Value::Array(outcomes),
         );
+        if !canonical {
+            object.insert("canonical".to_string(), serde_json::Value::Bool(false));
+        }
     }
     serde_json::to_vec(&body).map_err(|e| QuilError::Serialization(e.to_string()))
+}
+
+/// Heights above the canonical head at which the GLOBAL finalization
+/// pipeline holds finalized frames as durable candidates, published with
+/// their execution: `quil_engine`'s `GlobalFinalizationLimits::max_ahead`
+/// (a test keeps the two equal).
+const HELD_WINDOW: u64 = 64;
+
+/// The certified frame this node holds highest above its canonical head
+/// `canonical`, at most `upto` and within [`HELD_WINDOW`]. A finalized frame
+/// within that window waits as a durable candidate to publish with its
+/// execution, so an archive whose execution trails by more than the window
+/// holds the network's newest frames this way while its canonical head
+/// stands still between canonical writes.
+fn held_above(
+    state: &ExplorerState,
+    canonical: u64,
+    upto: u64,
+) -> Option<quil_types::proto::global::GlobalFrame> {
+    let max = canonical.saturating_add(HELD_WINDOW).min(upto);
+    state
+        .clock_store
+        .highest_certified_global_clock_frame_candidate(canonical.saturating_add(1), max)
+        .ok()
+        .flatten()
+}
+
+/// The certified frame this node holds at `number` without a canonical
+/// record there: one of the frames the canonical writes past the window
+/// skipped over, which publish once execution reaches them.
+fn held_at(state: &ExplorerState, number: u64) -> Option<quil_types::proto::global::GlobalFrame> {
+    state
+        .clock_store
+        .highest_certified_global_clock_frame_candidate(number, number)
+        .ok()
+        .flatten()
 }
 
 pub async fn handle_certified(
@@ -249,20 +312,8 @@ fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// The `/messages` JSON, written straight into one buffer: an array of
 /// objects with hex fields, then a newline (as `json_value` would produce).
-fn render_messages(records: &[crate::RecentMessage]) -> axum::body::Bytes {
-    let size: usize = records
-        .iter()
-        .map(|r| {
-            2 * (r.from.len()
-                + r.bitmask.len()
-                + r.seqno.len()
-                + r.signature.len()
-                + r.key.len()
-                + r.data.len())
-                + 140
-        })
-        .sum();
-    let mut out = Vec::with_capacity(size + 3);
+fn render_messages(records: &[crate::RecentMessage]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(crate::message_ring::body_bound(records));
     out.push(b'[');
     for (i, r) in records.iter().enumerate() {
         if i > 0 {
@@ -286,11 +337,16 @@ fn render_messages(records: &[crate::RecentMessage]) -> axum::body::Bytes {
         out.extend_from_slice(b"\"}");
     }
     out.extend_from_slice(b"]\n");
-    out.into()
+    out
 }
 
-/// The `/messages` body for `limit` at `now`, reusing the ring's cached one.
-fn messages_body(ring: &crate::RecentMessageRing, limit: usize, now: Instant) -> axum::body::Bytes {
+/// The `/messages` body for `limit` at `now`, reusing the ring's cached one;
+/// `None` while the bodies alive use up their budget.
+fn messages_body(
+    ring: &crate::RecentMessageRing,
+    limit: usize,
+    now: Instant,
+) -> Option<axum::body::Bytes> {
     ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, render_messages)
 }
 
@@ -310,11 +366,18 @@ pub async fn handle_messages(
             }
         }
     }
-    build_response(
-        StatusCode::OK,
-        messages_body(&state.messages, limit, Instant::now()),
-        None,
-    )
+    match messages_body(&state.messages, limit, Instant::now()) {
+        // The body holds its share of the response budget already.
+        Some(body) => {
+            let mut resp = build_response(StatusCode::OK, body, None);
+            resp.extensions_mut().insert(crate::budget::WithinBudget);
+            resp
+        }
+        None => busy(
+            "the explorer is holding its maximum of /messages bodies; retry shortly",
+            1,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -812,7 +875,8 @@ fn parse_prover_status(input: &str) -> Option<StatusParam> {
     }
 }
 
-fn cache_get(state: &ExplorerState, key: &str) -> Option<Vec<u8>> {
+/// The cached body under `key`: shared with the cache, not copied.
+fn cache_get(state: &ExplorerState, key: &str) -> Option<axum::body::Bytes> {
     let cache = state.cache.read();
     cache.get(key).and_then(|(expiry, body)| {
         if *expiry > Instant::now() {
@@ -823,7 +887,7 @@ fn cache_get(state: &ExplorerState, key: &str) -> Option<Vec<u8>> {
     })
 }
 
-fn cache_put(state: &ExplorerState, key: String, body: Vec<u8>) {
+fn cache_put(state: &ExplorerState, key: String, body: axum::body::Bytes) {
     cache_insert(&mut state.cache.write(), Instant::now(), key, body);
 }
 
@@ -831,15 +895,24 @@ fn cache_put(state: &ExplorerState, key: String, body: Vec<u8>) {
 /// only skips them, so every distinct key (each `/provers` filter and
 /// status combination, each shard detail) would otherwise keep its body
 /// for the node's lifetime. A new key finding [`CACHE_MAX_ENTRIES`] live
-/// entries is not cached.
+/// entries is not cached, nor a body the live ones leave no room for
+/// within [`CACHE_MAX_BYTES`].
 fn cache_insert(
-    cache: &mut HashMap<String, (Instant, Vec<u8>)>,
+    cache: &mut HashMap<String, (Instant, axum::body::Bytes)>,
     now: Instant,
     key: String,
-    body: Vec<u8>,
+    body: axum::body::Bytes,
 ) {
     cache.retain(|_, (expiry, _)| *expiry > now);
     if cache.len() >= CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        return;
+    }
+    let others: usize = cache
+        .iter()
+        .filter(|(k, _)| **k != key)
+        .map(|(_, (_, b))| b.len())
+        .sum();
+    if others + body.len() > CACHE_MAX_BYTES {
         return;
     }
     cache.insert(key, (now + PROVER_CACHE_TTL, body));
@@ -904,7 +977,7 @@ pub async fn handle_provers(
 
     let response: Vec<RestProverInfo> =
         infos.iter().map(|i| convert_prover_info(i, None)).collect();
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     if !cache_key.is_empty() {
         cache_put(&state, cache_key, body.clone());
     }
@@ -978,7 +1051,7 @@ pub async fn handle_prover_shards(method: Method, State(state): State<ExplorerSt
 
     response.sort_by(|a, b| a.filter.cmp(&b.filter));
 
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     cache_put(&state, cache_key.to_string(), body.clone());
     build_response(StatusCode::OK, body, Some(CACHE_180))
 }
@@ -1048,7 +1121,7 @@ pub async fn handle_prover_shard_detail(
         .iter()
         .map(|i| convert_prover_info(i, Some(&filter)))
         .collect();
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     cache_put(&state, cache_key, body.clone());
     build_response(StatusCode::OK, body, Some(CACHE_180))
 }
@@ -2001,16 +2074,21 @@ fn read_grid(state: &ExplorerState, head: u64) -> production::GridView {
 }
 
 /// The node's stored GLOBAL head and its header timestamp: the received
-/// head's header when stored (a header read), else the latest stored frame.
+/// head's header when stored canonically (a header read), else the highest
+/// frame it holds, counting a certified frame waiting above the canonical
+/// head to publish with its execution ([`held_above`]).
 fn stored_head(state: &ExplorerState, head: u64) -> Option<(u64, i64)> {
     if let Ok(header) = state.clock_store.get_global_clock_frame_header(head) {
         return Some((header.frame_number, header.timestamp));
     }
-    let header = state
+    let latest = state
         .clock_store
         .get_latest_global_clock_frame()
         .ok()?
         .header?;
+    let header = held_above(state, latest.frame_number, head)
+        .and_then(|frame| frame.header)
+        .unwrap_or(latest);
     Some((header.frame_number, header.timestamp))
 }
 
@@ -2186,7 +2264,7 @@ pub(crate) fn quil_str(sub: u128) -> String {
 
 /// Big-endian bytes → u128, saturating if the value exceeds 128 bits (reward
 /// balances are stored as 32-byte BE `FillBytes`; realistic values fit u128).
-fn be_bytes_to_u128(bytes: &[u8]) -> u128 {
+pub(crate) fn be_bytes_to_u128(bytes: &[u8]) -> u128 {
     let start = bytes.len().saturating_sub(16);
     if bytes[..start].iter().any(|&b| b != 0) {
         return u128::MAX;
@@ -2199,7 +2277,7 @@ fn be_bytes_to_u128(bytes: &[u8]) -> u128 {
 }
 
 /// The reserved (non-coin) vertex addresses under the token domain.
-fn is_reserved_token_addr(addr: &[u8]) -> bool {
+pub(crate) fn is_reserved_token_addr(addr: &[u8]) -> bool {
     use quil_execution::token_intrinsic::constants::LEGACY_ACCUMULATOR_ROOT_ADDRESS as ACC_ROOT_ADDRESS;
     use quil_execution::token_intrinsic::legacy_migration::MIGRATION_RECEIPT_ADDRESS;
     addr == MIGRATION_RECEIPT_ADDRESS.as_slice()
@@ -2301,7 +2379,83 @@ struct SupplyResponse {
     /// transparent coin set plus the earned/mined reward balances.
     #[serde(skip_serializing_if = "Option::is_none")]
     live_public: Option<SupplyLive>,
+    /// QUIL token operations since 2.1, from stored GLOBAL frames; `null`
+    /// until the ledger's first tick (see `token_ops::Ledger`).
+    token_ops: Option<TokenOpsBody>,
     note: &'static str,
+}
+
+/// Epoch rows `/token/supply` lists, newest first.
+pub const TOKEN_OPS_EPOCHS: usize = 360;
+
+#[derive(Serialize)]
+struct TokenOpsBody {
+    /// Every frame from the activation frame through `through_frame` was
+    /// counted exactly.
+    complete: bool,
+    activation_frame: u64,
+    since_frame: u64,
+    through_frame: Option<u64>,
+    epoch_frames: u64,
+    totals: crate::token_ops::Counts,
+    /// Legacy coins of the migration baseline not yet shielded; only when
+    /// `complete`.
+    unspent_legacy_coins: Option<u64>,
+    epochs: Vec<TokenOpsEpoch>,
+    epochs_omitted: usize,
+    note: &'static str,
+}
+
+#[derive(Serialize)]
+struct TokenOpsEpoch {
+    epoch: u64,
+    first_frame: u64,
+    #[serde(flatten)]
+    counts: crate::token_ops::Counts,
+}
+
+fn token_ops_body(
+    ledger: &crate::token_ops::Ledger,
+    baseline: Option<&SupplyBaseline>,
+) -> TokenOpsBody {
+    let complete = ledger.complete();
+    let unspent_legacy_coins = baseline
+        .filter(|_| complete)
+        .and_then(|b| b.coins.checked_sub(ledger.totals.shielded_legacy_coins));
+    let epochs: Vec<TokenOpsEpoch> = ledger
+        .epochs
+        .iter()
+        .rev()
+        .take(TOKEN_OPS_EPOCHS)
+        .map(|(epoch, counts)| TokenOpsEpoch {
+            epoch: *epoch,
+            first_frame: epoch * ledger.epoch_frames,
+            counts: *counts,
+        })
+        .collect();
+    TokenOpsBody {
+        complete,
+        activation_frame: ledger.activation_frame,
+        since_frame: ledger.since_frame,
+        through_frame: ledger.through_frame,
+        epoch_frames: ledger.epoch_frames,
+        totals: ledger.totals,
+        unspent_legacy_coins,
+        epochs_omitted: ledger.epochs.len() - epochs.len(),
+        epochs,
+        note: "Counted from stored GLOBAL frames since 2.1 (activation_frame); complete only \
+               when every frame since then was read. claims/claimed_subunits: reward claims \
+               of succeeded QUIL reward mints (debited from reward balances; they pay the \
+               minted outputs and the mint fee). fees_paid_subunits: those mint fees plus \
+               fees of QUIL operations the global commit committed (custom-token fees and \
+               settlement payments excluded). shielded_legacy_coins: legacy coins consumed \
+               by committed shields. unknown_frames: frames not readable exactly (missing, \
+               pruned, or a reward mint without outcomes). Not served, as no stored frame \
+               holds them: shielded or unspent legacy subunits (shield amounts live in app \
+               shard frames; GLOBAL sees only spent markers), issuance paid (its credit \
+               depends on state that frames do not record), issuance held (pending seat \
+               rewards are state, not frame, data).",
+    }
 }
 
 #[derive(Serialize)]
@@ -2327,6 +2481,58 @@ struct SupplyLive {
     scanned: usize,
 }
 
+impl From<crate::supply_index::SupplyCounts> for SupplyLive {
+    fn from(counts: crate::supply_index::SupplyCounts) -> Self {
+        let total = counts
+            .transparent_subunits
+            .saturating_add(counts.reward_subunits);
+        Self {
+            transparent_coins: counts.transparent_coins,
+            transparent_subunits: counts.transparent_subunits.to_string(),
+            reward_provers: counts.reward_provers,
+            reward_subunits: counts.reward_subunits.to_string(),
+            total_public_subunits: total.to_string(),
+            total_public_quil: quil_str(total),
+            value_hidden_coins: counts.value_hidden_coins,
+            scanned: counts.scanned,
+        }
+    }
+}
+
+fn migration_supply_baseline(crdt: Arc<quil_hypergraph::HypergraphCrdt>) -> Option<SupplyBaseline> {
+    let hstate = quil_execution::hypergraph_state::HypergraphState::new(crdt);
+    quil_execution::token_intrinsic::legacy_migration::read_migration_receipt(
+        &hstate,
+        &quil_execution::domains::QUIL_TOKEN,
+    )
+    .ok()
+    .flatten()
+    .map(|(coins, total)| SupplyBaseline {
+        coins,
+        total_subunits: total.to_string(),
+        total_quil: quil_str(total),
+    })
+}
+
+fn token_supply_body(
+    migration_baseline: Option<SupplyBaseline>,
+    counts: Option<crate::supply_index::SupplyCounts>,
+    token_ops: Option<&crate::token_ops::Ledger>,
+) -> Vec<u8> {
+    let token_ops = token_ops.map(|ledger| token_ops_body(ledger, migration_baseline.as_ref()));
+    json_value(&SupplyResponse {
+        units_per_quil: quil_execution::token_intrinsic::constants::QUIL_TOKEN_UNITS,
+        migration_baseline,
+        live_public: counts.map(Into::into),
+        token_ops,
+        note: "migration_baseline is the audited transparent total at migration. ?scan=1 sums \
+               the full PUBLIC supply: transparent coins (QUIL_TOKEN) + earned/mined \
+               reward balances (public plaintext, GLOBAL intrinsic domain). Only SHIELDED \
+               lattice coins are value-hidden and excluded — everything else is derivable. \
+               (?scan=1 uses the supply index when ready, otherwise scans; server result cached ~180s.)",
+    })
+}
+
 pub async fn handle_token_supply(
     method: Method,
     State(state): State<ExplorerState>,
@@ -2335,11 +2541,8 @@ pub async fn handle_token_supply(
     if !is_get(&method) {
         return method_not_allowed();
     }
-    let domain = quil_execution::domains::QUIL_TOKEN;
-    let units = quil_execution::token_intrinsic::constants::QUIL_TOKEN_UNITS;
 
-    // The `?scan=1` path is O(all coins) — serve a cached result (short TTL) so
-    // the full scan runs at most once per window, not per request.
+    // Serve cached scans first, then a ready index or a full-scan fallback.
     let want_scan = params
         .get("scan")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -2349,8 +2552,13 @@ pub async fn handle_token_supply(
             return build_response(StatusCode::OK, body, Some(CACHE_60));
         }
     }
-    let _scanning = if want_scan {
-        let Ok(permit) = state.token_scan.try_acquire() else {
+    let indexed = if want_scan {
+        state.supply_index.as_ref().and_then(|index| index.read())
+    } else {
+        None
+    };
+    let _scanning = if want_scan && indexed.is_none() {
+        let Ok(permit) = state.token_scan.clone().try_acquire_owned() else {
             return token_scan_busy();
         };
         // A scan that ended while this request waited for the cache read.
@@ -2362,103 +2570,52 @@ pub async fn handle_token_supply(
         None
     };
 
-    // Audited baseline: the migration receipt (count, Σ). Read via the canonical
-    // reader so it matches how the intrinsic wrote it.
-    let hstate = quil_execution::hypergraph_state::HypergraphState::new(state.crdt.clone());
-    let migration_baseline =
-        quil_execution::token_intrinsic::legacy_migration::read_migration_receipt(&hstate, &domain)
-            .ok()
-            .flatten()
-            .map(|(coins, total)| SupplyBaseline {
-                coins,
-                total_subunits: total.to_string(),
-                total_quil: quil_str(total),
-            });
-
     // Optional (expensive) live PUBLIC-supply scan: transparent coins (QUIL_TOKEN
     // domain) + earned reward balances (GLOBAL intrinsic domain). Only shielded
     // (lattice) coins are value-hidden and left uncounted.
-    let live_public = if want_scan {
-        let transparent =
-            quil_execution::token_intrinsic::legacy_migration::transparent_type_hash(&domain).ok();
-        let private = quil_execution::token_intrinsic::materialize::coin_type_hash(&domain).ok();
-        // 1. Transparent coins + value-hidden coin count (QUIL_TOKEN domain).
-        let (mut tcoins, mut tsum, mut hidden) = (0u64, 0u128, 0u64);
-        let mut coin_cb = |vk: Vec<u8>, blob: Vec<u8>| {
-            if vk.len() < 64 || is_reserved_token_addr(&vk[32..64]) {
-                return;
-            }
-            let root = quil_tries::deserialize_go_tree(&blob).ok().flatten();
-            let tree = quil_tries::VectorCommitmentTree { root };
-            let ty = match tree.get(&[0xFFu8; 32]) {
-                Some(t) => t.to_vec(),
-                None => return,
-            };
-            if Some(ty.as_slice()) == transparent.as_ref().map(|h| h.as_slice()) {
-                if let Some(a) = tree.get(&[1u8 << 2]) {
-                    let mut b = [0u8; 16];
-                    let n = a.len().min(16);
-                    b[..n].copy_from_slice(&a[..n]);
-                    tsum = tsum.saturating_add(u128::from_le_bytes(b));
-                    tcoins += 1;
-                }
-            } else if Some(ty.as_slice()) == private.as_ref().map(|h| h.as_slice()) {
-                hidden += 1;
-            }
-        };
-        let mut scanned = state
-            .crdt
-            .for_each_vertex_adds_blob(&domain, &mut coin_cb)
-            .unwrap_or(0);
-        // 2. Earned/mined reward balances (GLOBAL intrinsic domain, plaintext).
-        let (mut rprovers, mut rsum) = (0u64, 0u128);
-        let mut reward_cb = |_vk: Vec<u8>, blob: Vec<u8>| {
-            let tree = quil_execution::prover_registry::rebuild_vertex_tree_from_blob(&blob);
-            if quil_execution::global_schema::read_type(&tree) != Some("reward:ProverReward") {
-                return;
-            }
-            let bal = quil_execution::global_intrinsic::materialize::read_reward_balance(&tree);
-            if bal.is_empty() {
-                return;
-            }
-            let v = be_bytes_to_u128(&bal);
-            if v > 0 {
-                rsum = rsum.saturating_add(v);
-                rprovers += 1;
-            }
-        };
-        scanned += state
-            .crdt
-            .for_each_vertex_adds_blob(&quil_execution::domains::GLOBAL, &mut reward_cb)
-            .unwrap_or(0);
-        let total_public = tsum.saturating_add(rsum);
-        Some(SupplyLive {
-            transparent_coins: tcoins,
-            transparent_subunits: tsum.to_string(),
-            reward_provers: rprovers,
-            reward_subunits: rsum.to_string(),
-            total_public_subunits: total_public.to_string(),
-            total_public_quil: quil_str(total_public),
-            value_hidden_coins: hidden,
-            scanned,
+    let body = if want_scan && indexed.is_none() {
+        let crdt = state.crdt.clone();
+        let cache_state = state.clone();
+        let ledger = state.token_ops.read().clone();
+        // Keep the scan off the async executor; its owned permit survives cancellation.
+        match tokio::task::spawn_blocking(move || {
+            let _permit = _scanning;
+            let baseline = migration_supply_baseline(crdt.clone());
+            let counts = crate::supply_index::scan_supply(&crdt)?;
+            let body = axum::body::Bytes::from(token_supply_body(
+                baseline,
+                Some(counts),
+                ledger.as_deref(),
+            ));
+            // Cache before releasing the permit, even if the request was cancelled.
+            cache_put(&cache_state, "token_supply_scan".to_string(), body.clone());
+            Ok::<_, QuilError>(body)
         })
+        .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                return self::error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string())
+            }
+            Err(error) => {
+                return self::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("supply scan failed: {error}"),
+                )
+            }
+        }
     } else {
-        None
+        let ledger = state.token_ops.read().clone();
+        axum::body::Bytes::from(token_supply_body(
+            migration_supply_baseline(state.crdt.clone()),
+            indexed,
+            ledger.as_deref(),
+        ))
     };
-
-    let response = SupplyResponse {
-        units_per_quil: units,
-        migration_baseline,
-        live_public,
-        note: "migration_baseline is the audited transparent total at migration. ?scan=1 sums \
-               the full PUBLIC supply: transparent coins (QUIL_TOKEN) + earned/mined \
-               reward balances (public plaintext, GLOBAL intrinsic domain). Only SHIELDED \
-               lattice coins are value-hidden and excluded — everything else is derivable. \
-               (?scan=1 is a full scan; result cached ~60s.)",
-    };
-    let body = json_value(&response);
     if want_scan {
-        cache_put(&state, "token_supply_scan".to_string(), body.clone());
+        if indexed.is_some() {
+            cache_put(&state, "token_supply_scan".to_string(), body.clone());
+        }
         return build_response(StatusCode::OK, body, Some(CACHE_60));
     }
     build_response(StatusCode::OK, body, None)
@@ -2609,7 +2766,7 @@ pub async fn handle_token_coins(
                `total_*` covers all matches; `coins` is capped by ?limit (default 1000). This \
                is a full single-shard scan (no owner index); cached 60s.",
     };
-    let body = json_value(&response);
+    let body = axum::body::Bytes::from(json_value(&response));
     cache_put(&state, cache_key, body.clone());
     build_response(StatusCode::OK, body, Some(CACHE_60))
 }
@@ -3206,19 +3363,19 @@ mod tests {
     fn cache_insert_drops_expired_entries() {
         let mut cache = HashMap::new();
         let t0 = Instant::now();
-        cache_insert(&mut cache, t0, "old".into(), vec![1]);
+        cache_insert(&mut cache, t0, "old".into(), vec![1].into());
         cache_insert(
             &mut cache,
             t0 + PROVER_CACHE_TTL / 2,
             "live".into(),
-            vec![2],
+            vec![2].into(),
         );
         // Past the first entry's expiry, before the second's.
         let now = t0 + PROVER_CACHE_TTL + Duration::from_secs(1);
-        cache_insert(&mut cache, now, "new".into(), vec![3]);
+        cache_insert(&mut cache, now, "new".into(), vec![3].into());
         assert!(!cache.contains_key("old"));
         assert_eq!(
-            cache.get("live").map(|(_, body)| body.clone()),
+            cache.get("live").map(|(_, body)| body.to_vec()),
             Some(vec![2])
         );
         assert!(cache.contains_key("new"));
@@ -3229,22 +3386,72 @@ mod tests {
         let mut cache = HashMap::new();
         let t0 = Instant::now();
         for n in 0..CACHE_MAX_ENTRIES + 10 {
-            cache_insert(&mut cache, t0, format!("k{n}"), vec![1]);
+            cache_insert(&mut cache, t0, format!("k{n}"), vec![1].into());
         }
         assert_eq!(cache.len(), CACHE_MAX_ENTRIES);
         assert!(
             !cache.contains_key(&format!("k{}", CACHE_MAX_ENTRIES)),
             "a new key past the bound is not cached"
         );
-        cache_insert(&mut cache, t0, "k0".into(), vec![2]);
+        cache_insert(&mut cache, t0, "k0".into(), vec![2].into());
         assert_eq!(
-            cache.get("k0").map(|(_, body)| body.clone()),
+            cache.get("k0").map(|(_, body)| body.to_vec()),
             Some(vec![2]),
             "a held key is refreshed"
         );
         let later = t0 + PROVER_CACHE_TTL + Duration::from_secs(1);
-        cache_insert(&mut cache, later, "fresh".into(), vec![3]);
+        cache_insert(&mut cache, later, "fresh".into(), vec![3].into());
         assert_eq!(cache.len(), 1, "expired entries make room");
+    }
+
+    #[tokio::test]
+    async fn cancelled_supply_scan_yields_and_preserves_its_result() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let state = empty_state();
+        let crdt = state.crdt.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = crdt.lock_execution_capture().unwrap();
+            held_tx.send(()).unwrap();
+            // Watchdog only: the test releases the lock after the first poll.
+            release_rx.recv_timeout(Duration::from_secs(30)).is_ok()
+        });
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let mut request = Box::pin(handle_token_supply(
+            Method::GET,
+            State(state.clone()),
+            Query(HashMap::from([("scan".to_string(), "1".to_string())])),
+        ));
+        let pending = std::future::poll_fn(|cx| {
+            Poll::Ready(matches!(request.as_mut().poll(cx), Poll::Pending))
+        })
+        .await;
+        drop(request);
+        let permits_while_blocked = state.token_scan.available_permits();
+        let _ = release_tx.send(());
+        assert!(
+            holder.join().unwrap(),
+            "scan blocked the runtime until the lock watchdog expired"
+        );
+        assert!(pending, "full scan must yield to the Tokio executor");
+        assert_eq!(
+            permits_while_blocked, 0,
+            "cancelled request released its running scan's permit"
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while state.token_scan.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            cache_get(&state, "token_supply_scan").is_some(),
+            "cancelled request discarded its completed full-scan result"
+        );
     }
 
     #[tokio::test]
@@ -3290,6 +3497,98 @@ mod tests {
             1,
             "a finished scan returns its permit"
         );
+    }
+
+    #[test]
+    fn token_supply_serves_token_ops() {
+        let counts = crate::token_ops::Counts {
+            claims: 2,
+            claimed_subunits: 1_000,
+            fees_paid_subunits: 46,
+            shielded_legacy_coins: 3,
+            unknown_frames: 0,
+        };
+        let mut ledger = crate::token_ops::Ledger::new(80, 80);
+        ledger.through_frame = Some(80 + 400 * ledger.epoch_frames);
+        ledger.totals = counts;
+        ledger.epochs.insert(1, counts);
+        for epoch in 2..=400 {
+            ledger.epochs.insert(epoch, Default::default());
+        }
+        let baseline = || {
+            Some(SupplyBaseline {
+                coins: 10,
+                total_subunits: "5".into(),
+                total_quil: "0".into(),
+            })
+        };
+        let body = |ledger: Option<&crate::token_ops::Ledger>| -> serde_json::Value {
+            serde_json::from_slice(&token_supply_body(baseline(), None, ledger)).unwrap()
+        };
+        let served = body(Some(&ledger));
+        println!("TOKEN-OPS-REACH token_supply_body");
+        let ops = &served["token_ops"];
+        assert_eq!(ops["complete"], true, "token_ops served from the ledger");
+        assert_eq!(
+            ops["unspent_legacy_coins"], 7,
+            "10 legacy coins, 3 shielded"
+        );
+        assert_eq!(ops["totals"]["claims"], 2);
+        assert_eq!(ops["totals"]["claimed_subunits"], "1000");
+        assert_eq!(ops["totals"]["fees_paid_subunits"], "46");
+        assert_eq!(ops["totals"]["shielded_legacy_coins"], 3);
+        assert_eq!(ops["totals"]["unknown_frames"], 0);
+        let epochs = ops["epochs"].as_array().unwrap();
+        assert_eq!(epochs.len(), TOKEN_OPS_EPOCHS);
+        assert_eq!(ops["epochs_omitted"], 400 - TOKEN_OPS_EPOCHS);
+        assert_eq!(epochs[0]["epoch"], 400, "newest first");
+        assert_eq!(epochs[0]["first_frame"], 400 * ledger.epoch_frames);
+        assert_eq!(epochs[0]["claims"], 0);
+
+        ledger.since_frame = 81;
+        let partial = body(Some(&ledger));
+        assert_eq!(partial["token_ops"]["complete"], false);
+        assert_eq!(
+            partial["token_ops"]["unspent_legacy_coins"],
+            serde_json::Value::Null,
+            "unspent only from a complete ledger"
+        );
+        assert_eq!(body(None)["token_ops"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn indexed_supply_does_not_take_full_scan_permit() {
+        let mut state = empty_state();
+        state.supply_index = Some(crate::supply_index::SupplyIndex::ready_for_test(
+            crate::supply_index::SupplyCounts::default(),
+        ));
+        let _held = state.token_scan.clone().try_acquire_owned().unwrap();
+        let response = handle_token_supply(
+            Method::GET,
+            State(state),
+            Query(HashMap::from([("scan".to_string(), "1".to_string())])),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn indexed_supply_keeps_existing_response_shape() {
+        let scan = HashMap::from([("scan".to_string(), "1".to_string())]);
+        let old = handle_token_supply(Method::GET, State(empty_state()), Query(scan.clone())).await;
+        let mut indexed_state = empty_state();
+        indexed_state.supply_index = Some(crate::supply_index::SupplyIndex::ready_for_test(
+            crate::supply_index::SupplyCounts::default(),
+        ));
+        let indexed = handle_token_supply(Method::GET, State(indexed_state), Query(scan)).await;
+        assert_eq!(old.status(), indexed.status());
+        let old_body = axum::body::to_bytes(old.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let indexed_body = axum::body::to_bytes(indexed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(old_body, indexed_body);
     }
 
     /// An explorer over an empty in-memory store.
@@ -3350,7 +3649,7 @@ mod tests {
         let ring = crate::RecentMessageRing::new(4);
         ring.record(recent(at, &[0x01, 0xAB], &[0x00, 0xFF]));
         ring.record(recent(at, &[0x02], &[]));
-        let body = messages_body(&ring, 50, Instant::now());
+        let body = messages_body(&ring, 50, Instant::now()).unwrap();
         // Newest first; hex lowercase; every field present; trailing newline.
         let expected = concat!(
             r#"[{"timestamp":"2023-11-14T22:13:20.000000005Z","from":"02","bitmask":"bb","seqno":"","signature":"5147","key":"","data":""},"#,
@@ -3363,7 +3662,10 @@ mod tests {
         assert_eq!(value[1]["data"], "00ff");
         // Empty ring: an empty array, as before.
         let empty = crate::RecentMessageRing::new(4);
-        assert_eq!(&messages_body(&empty, 50, Instant::now())[..], b"[]\n");
+        assert_eq!(
+            &messages_body(&empty, 50, Instant::now()).unwrap()[..],
+            b"[]\n"
+        );
     }
 
     #[test]
@@ -3371,21 +3673,546 @@ mod tests {
         let ring = crate::RecentMessageRing::new(8);
         ring.push_received(&[1], &[2], &[3]);
         let t0 = Instant::now();
-        let first = messages_body(&ring, 50, t0);
+        let first = messages_body(&ring, 50, t0).unwrap();
         assert_eq!(
             first.as_ptr(),
-            messages_body(&ring, 50, t0 + Duration::from_secs(30)).as_ptr()
+            messages_body(&ring, 50, t0 + Duration::from_secs(30))
+                .unwrap()
+                .as_ptr()
         );
         // A push within the window is not shown yet; beyond it, it is.
         ring.push_received(&[4], &[2], &[3]);
-        let soon = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2);
+        let soon = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2).unwrap();
         assert_eq!(first.as_ptr(), soon.as_ptr());
-        let later = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2);
+        let later = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_ne!(first, later);
         assert_eq!(later.iter().filter(|b| **b == b'{').count(), 2);
         // Another limit is not served the cached body.
-        let one = messages_body(&ring, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2);
+        let one = messages_body(&ring, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_eq!(one.iter().filter(|b| **b == b'{').count(), 1);
+    }
+
+    /// An HTTP client that never reads its responses: each `/messages`
+    /// request for another limit builds a new body, and a body stays in
+    /// memory while a response holds it, after the request has left the
+    /// in-flight limit. The bodies held must stay within the explorer's
+    /// body budget, the requests beyond it answered 503.
+    #[tokio::test]
+    async fn unread_messages_bodies_stay_within_the_body_budget() {
+        use axum::body::HttpBody as _;
+        // The body budget, written out so the base builds this test.
+        const BUDGET: u64 = 256 << 20;
+        let state = state_with_shards(&[], None);
+        let payload = vec![0x5A; 4 << 20];
+        for i in 0..8u8 {
+            state.messages.push_received(&[i], &[0xBB], &payload);
+        }
+        let get = |limit: &str| {
+            let params = HashMap::from([("limit".to_string(), limit.to_string())]);
+            handle_messages(Method::GET, State(state.clone()), Query(params))
+        };
+        let (mut held, mut held_bytes, mut refused) = (Vec::new(), 0u64, 0);
+        let requests = 6;
+        for i in 0..requests {
+            let resp = get(if i % 2 == 0 { "8" } else { "7" }).await;
+            if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+                refused += 1;
+                continue;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+            held_bytes += resp
+                .body()
+                .size_hint()
+                .exact()
+                .expect("a body of known length");
+            held.push(resp);
+        }
+        println!("REACH messages-bound bodies held={held_bytes} refused={refused}");
+        assert!(
+            held_bytes <= BUDGET,
+            "VULNERABLE: {requests} unread /messages responses hold {} MiB of bodies \
+             (budget {} MiB, {refused} refused)",
+            held_bytes >> 20,
+            BUDGET >> 20,
+        );
+        assert!(refused > 0, "no request was refused");
+        // Once the responses are gone, their share returns.
+        drop(held);
+        assert_eq!(get("8").await.status(), StatusCode::OK);
+    }
+
+    /// `cached_body` returns the body (before the budget) or `Some` body
+    /// (with it); the tests below take either.
+    trait Served {
+        fn served(self) -> Option<axum::body::Bytes>;
+    }
+
+    impl Served for axum::body::Bytes {
+        fn served(self) -> Option<axum::body::Bytes> {
+            Some(self)
+        }
+    }
+
+    impl Served for Option<axum::body::Bytes> {
+        fn served(self) -> Option<axum::body::Bytes> {
+            self
+        }
+    }
+
+    /// A ring holding as many 4 MiB messages as its byte ceiling allows.
+    fn ring_of_large_messages(ring: &crate::RecentMessageRing) -> usize {
+        let payload = vec![0x5A; 4 << 20];
+        for i in 0..16u8 {
+            ring.push_received(&[i], &[0xBB], &payload);
+        }
+        ring.snapshot(16).len()
+    }
+
+    /// Serve `state` on a loopback socket; the server stops when the
+    /// returned sender drops.
+    async fn serve_on_loopback(
+        state: ExplorerState,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        serve_on_loopback_within(state, crate::ConnLimits::SERVED).await
+    }
+
+    /// Limits short enough for a test to wait on: `max_connections`, idle
+    /// connections closed after 1 s, responses cut off after 15 s.
+    fn short_limits(max_connections: usize) -> crate::ConnLimits {
+        crate::ConnLimits {
+            max_connections,
+            header_read_timeout: Duration::from_secs(1),
+            write_deadline: Duration::from_secs(15),
+        }
+    }
+
+    /// [`serve_on_loopback`] within `limits`.
+    async fn serve_on_loopback_within(
+        state: ExplorerState,
+        limits: crate::ConnLimits,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = async move {
+            let _ = stopped.await;
+        };
+        tokio::spawn(crate::serve_within(
+            listener,
+            crate::router(state),
+            limits,
+            shutdown,
+        ));
+        (addr, stop)
+    }
+
+    /// Open a connection and send one HTTP/1.1 request on it.
+    async fn send_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: explorer\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    }
+
+    /// Read a response's head: its status line, its Content-Length and the
+    /// body bytes read with it; `None` when the connection ends first or
+    /// nothing arrives within 30 s.
+    async fn read_head(stream: &mut tokio::net::TcpStream) -> Option<(String, u64, u64)> {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk));
+            let n = match read.await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return None,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let status = head.lines().next().unwrap_or_default().to_string();
+                let length = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                return Some((status, length, (buf.len() - end - 4) as u64));
+            }
+        }
+    }
+
+    /// Read until the connection ends, fails or stays silent for 5 s;
+    /// the bytes read.
+    async fn drain(stream: &mut tokio::net::TcpStream) -> u64 {
+        use tokio::io::AsyncReadExt as _;
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk));
+            match read.await {
+                Ok(Ok(n)) if n > 0 => total += n as u64,
+                _ => return total,
+            }
+        }
+    }
+
+    /// Two clients that never read hold the `/messages` body budget over
+    /// real sockets. A third is answered 503; once the write deadline
+    /// passes, both connections are cut short of their bodies and the
+    /// budget serves again.
+    #[tokio::test]
+    async fn a_client_that_never_reads_is_cut_off_and_its_body_budget_returns() {
+        let state = state_with_shards(&[], None);
+        let held = ring_of_large_messages(&state.messages);
+        let (addr, _stop) = serve_on_loopback_within(state, short_limits(16)).await;
+        let mut clients = Vec::new();
+        for limit in [held, held - 1] {
+            let mut stream = send_request(addr, "GET", &format!("/messages?limit={limit}")).await;
+            let (status, length, read) = read_head(&mut stream).await.expect("a response");
+            assert!(status.contains(" 200 "), "limit {limit}: {status}");
+            clients.push((stream, length, read));
+        }
+        let held_mib = clients.iter().map(|c| c.1).sum::<u64>() >> 20;
+        let mut third = send_request(addr, "GET", &format!("/messages?limit={}", held - 2)).await;
+        let (status, _, _) = read_head(&mut third).await.expect("a response");
+        println!("REACH messages-bound unread clients held={held_mib} MiB third={status}");
+        assert!(
+            status.contains(" 503 "),
+            "VULNERABLE: a third /messages body was served ({status}) while two clients \
+             that never read held {held_mib} MiB",
+        );
+        drop(third);
+        // The budget returns once the write deadline cuts both clients off:
+        // only then does it hold two new bodies at once (one fits beside
+        // either client's).
+        let served = served_within(Duration::from_secs(60), || async {
+            let mut both = Vec::new();
+            for limit in [held - 2, held - 3] {
+                let mut stream =
+                    send_request(addr, "GET", &format!("/messages?limit={limit}")).await;
+                let head = read_head(&mut stream).await;
+                if !head.is_some_and(|(status, _, _)| status.contains(" 200 ")) {
+                    return false;
+                }
+                both.push(stream);
+            }
+            true
+        })
+        .await;
+        println!("REACH messages-bound unread clients budget returned={served}");
+        assert!(
+            served,
+            "VULNERABLE: the body budget did not return while two clients kept their \
+             responses unread",
+        );
+        for (stream, length, read) in &mut clients {
+            let got = *read + drain(stream).await;
+            println!("REACH messages-bound unread client got={got} of {length}");
+            assert!(
+                got < *length,
+                "VULNERABLE: a client that never read was kept past the write deadline \
+                 (it then read all {length} bytes)",
+            );
+        }
+    }
+
+    /// Whether `attempt` succeeds before `cap` runs out, tried every 100 ms.
+    async fn served_within<F, Fut>(cap: Duration, mut attempt: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let until = tokio::time::Instant::now() + cap;
+        while tokio::time::Instant::now() < until {
+            if attempt().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Whether the server closes `stream` (it reads end of stream or an
+    /// error) within `cap`, while the client sends nothing.
+    async fn closed_within(stream: &mut tokio::net::TcpStream, cap: Duration) -> bool {
+        use tokio::io::AsyncReadExt as _;
+        let mut chunk = [0u8; 4096];
+        let until = tokio::time::Instant::now() + cap;
+        loop {
+            match tokio::time::timeout_at(until, stream.read(&mut chunk)).await {
+                Err(_) => return false,
+                Ok(Ok(0) | Err(_)) => return true,
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Whether a new connection's request is served within `cap`.
+    async fn a_connection_is_served_within(addr: std::net::SocketAddr, cap: Duration) -> bool {
+        served_within(cap, || async {
+            let mut stream = send_request(addr, "OPTIONS", "/messages").await;
+            read_head(&mut stream)
+                .await
+                .is_some_and(|(status, _, _)| status.contains(" 204 "))
+        })
+        .await
+    }
+
+    /// A connection that never sends a request holds one of the
+    /// explorer's connection slots: it is closed at the header read
+    /// timeout and its slot serves another client.
+    #[tokio::test]
+    async fn a_silent_connection_is_closed_and_its_slot_returns() {
+        let (addr, _stop) =
+            serve_on_loopback_within(state_with_shards(&[], None), short_limits(1)).await;
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let closed = closed_within(&mut silent, Duration::from_secs(30)).await;
+        println!("REACH messages-bound silent connection closed={closed}");
+        assert!(
+            closed,
+            "VULNERABLE: a connection that sent nothing for 30 s was kept open (idle \
+             connections fill every slot)",
+        );
+        assert!(
+            a_connection_is_served_within(addr, Duration::from_secs(30)).await,
+            "the silent connection's slot did not return",
+        );
+    }
+
+    /// A keep-alive connection left idle after its response holds a slot:
+    /// it is closed at the header read timeout and its slot serves another
+    /// client.
+    #[tokio::test]
+    async fn an_idle_keep_alive_connection_is_closed_and_its_slot_returns() {
+        let (addr, _stop) =
+            serve_on_loopback_within(state_with_shards(&[], None), short_limits(1)).await;
+        let mut idle = send_request(addr, "OPTIONS", "/messages").await;
+        let (status, length, read) = read_head(&mut idle).await.expect("a response");
+        assert!(
+            status.contains(" 204 ") && length == read,
+            "the first response: {status}"
+        );
+        let closed = closed_within(&mut idle, Duration::from_secs(30)).await;
+        println!("REACH messages-bound idle keep-alive connection closed={closed}");
+        assert!(
+            closed,
+            "VULNERABLE: a keep-alive connection idle for 30 s after its response was kept \
+             open (idle connections fill every slot)",
+        );
+        assert!(
+            a_connection_is_served_within(addr, Duration::from_secs(30)).await,
+            "the idle connection's slot did not return",
+        );
+    }
+
+    /// Responses of every endpoint hold their bodies while unread, not only
+    /// `/messages`: a large cached `/provers/shards` body, asked for again
+    /// and again by a client that never reads, must stay within the
+    /// explorer's response budget, the requests beyond it answered 503.
+    #[tokio::test]
+    async fn unread_responses_of_every_endpoint_stay_within_the_response_budget() {
+        use axum::body::HttpBody as _;
+        // The response budget, written out so the base builds this test.
+        const BUDGET: u64 = 256 << 20;
+        let state = state_with_shards(&[], None);
+        cache_put(&state, "shard-summary".into(), vec![0x5A; 24 << 20].into());
+        let router = crate::router(state);
+        let get = || {
+            let req = axum::http::Request::builder()
+                .uri("/provers/shards")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tower::ServiceExt::oneshot(router.clone(), req)
+        };
+        let (mut held, mut held_bytes, mut refused) = (Vec::new(), 0u64, 0);
+        let requests = 12;
+        for _ in 0..requests {
+            let resp = get().await.unwrap();
+            if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+                refused += 1;
+                continue;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+            held_bytes += resp
+                .body()
+                .size_hint()
+                .exact()
+                .expect("a body of known length");
+            held.push(resp);
+        }
+        println!("REACH messages-bound unread responses held={held_bytes} refused={refused}");
+        assert!(
+            held_bytes <= BUDGET,
+            "VULNERABLE: {requests} unread /provers/shards responses hold {} MiB of bodies \
+             (budget {} MiB, {refused} refused)",
+            held_bytes >> 20,
+            BUDGET >> 20,
+        );
+        assert!(refused > 0, "no request was refused");
+        // Once the responses are gone, their share returns.
+        drop(held);
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+    }
+
+    /// A cache hit serves the cached body itself, not a copy: each hit
+    /// would otherwise make the explorer hold the body once more.
+    #[test]
+    fn a_cache_hit_shares_its_body() {
+        let state = state_with_shards(&[], None);
+        cache_put(&state, "shard-summary".into(), vec![0x5A; 1 << 20].into());
+        let first = cache_get(&state, "shard-summary").expect("a cached body");
+        let second = cache_get(&state, "shard-summary").expect("a cached body");
+        let shared = first.as_ptr() == second.as_ptr();
+        println!("REACH messages-bound cache hits shared={shared}");
+        assert!(
+            shared,
+            "VULNERABLE: each cache hit copied its {} KiB body",
+            first.len() >> 10,
+        );
+    }
+
+    /// Connections beyond the explorer's maximum are closed unserved, for
+    /// every endpoint, and served again once one closes.
+    #[tokio::test]
+    async fn connections_beyond_the_cap_are_closed() {
+        // The connection cap, written out so the base builds this test.
+        const MAX_CONNECTIONS: usize = 256;
+        let (addr, _stop) = serve_on_loopback(state_with_shards(&[], None)).await;
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONNECTIONS - 1 {
+            open.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let mut last = send_request(addr, "OPTIONS", "/messages").await;
+        let (status, _, _) = read_head(&mut last).await.expect("a response");
+        assert!(status.contains(" 204 "), "the last connection: {status}");
+        let mut extra = send_request(addr, "OPTIONS", "/messages").await;
+        let head = read_head(&mut extra).await;
+        println!(
+            "REACH messages-bound connection {} served={}",
+            MAX_CONNECTIONS + 1,
+            head.is_some()
+        );
+        assert!(
+            head.is_none(),
+            "VULNERABLE: connection {} beyond the cap of {MAX_CONNECTIONS} was served: {:?}",
+            MAX_CONNECTIONS + 1,
+            head.map(|h| h.0),
+        );
+        drop(open.pop());
+        let mut served = false;
+        for _ in 0..30 {
+            let mut stream = send_request(addr, "OPTIONS", "/messages").await;
+            if read_head(&mut stream)
+                .await
+                .is_some_and(|(status, _, _)| status.contains(" 204 "))
+            {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(served, "no connection was served after one closed");
+    }
+
+    /// A `/messages` body the budget cannot cover is refused before it is
+    /// rendered, so the bodies in memory at once stay within the budget.
+    #[test]
+    fn a_refused_messages_body_is_not_rendered() {
+        let ring = crate::RecentMessageRing::new(16);
+        let held = ring_of_large_messages(&ring);
+        let renders = std::cell::Cell::new(0);
+        let now = Instant::now();
+        let get = |limit: usize| {
+            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+                renders.set(renders.get() + 1);
+                render_messages(recs)
+            })
+            .served()
+        };
+        let first = get(held).expect("a body");
+        let second = get(held - 1).expect("a body");
+        let held_mib = (first.len() + second.len()) >> 20;
+        let before = renders.get();
+        let third = get(held - 2);
+        println!(
+            "REACH messages-bound third body renders={} served={}",
+            renders.get() - before,
+            third.is_some()
+        );
+        assert_eq!(
+            renders.get(),
+            before,
+            "VULNERABLE: a third /messages body ({} MiB) was rendered while two held \
+             {held_mib} MiB",
+            third.as_ref().map_or(0, |b| b.len() >> 20),
+        );
+        assert!(third.is_none(), "a body was served without rendering");
+    }
+
+    /// Every limit at or beyond the records held asks for the same body: it
+    /// is rendered once, so clients varying the limit cannot make it build
+    /// (and hold) one body per limit.
+    #[test]
+    fn limits_beyond_the_ring_share_one_body() {
+        let ring = crate::RecentMessageRing::new(8);
+        ring.push_received(&[1], &[2], &[3]);
+        ring.push_received(&[4], &[2], &[3]);
+        let renders = std::cell::Cell::new(0);
+        let now = Instant::now();
+        let get = |limit: usize| {
+            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+                renders.set(renders.get() + 1);
+                render_messages(recs)
+            })
+            .served()
+            .expect("a body")
+        };
+        let bodies: Vec<_> = [2, 50, 51, 1000].into_iter().map(get).collect();
+        println!("REACH messages-bound four limits renders={}", renders.get());
+        assert_eq!(
+            renders.get(),
+            1,
+            "VULNERABLE: limits beyond the ring's 2 records rendered {} bodies of them",
+            renders.get(),
+        );
+        assert!(bodies.iter().all(|b| b.as_ptr() == bodies[0].as_ptr()));
+    }
+
+    /// The response cache keeps its bodies within its byte cap, not only
+    /// its entry count.
+    #[test]
+    fn response_cache_stays_within_its_byte_cap() {
+        // The byte cap, written out so the base builds this test.
+        const CACHE_MAX_BYTES: usize = 64 << 20;
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        for n in 0..CACHE_MAX_ENTRIES {
+            cache_insert(
+                &mut cache,
+                now,
+                format!("/provers?page={n}"),
+                vec![0; 128 << 10].into(),
+            );
+        }
+        let held: usize = cache.values().map(|(_, b)| b.len()).sum();
+        println!(
+            "REACH messages-bound cache bytes={held} entries={}",
+            cache.len()
+        );
+        assert!(
+            held <= CACHE_MAX_BYTES,
+            "VULNERABLE: the response cache holds {} MiB in {} bodies (cap {} MiB)",
+            held >> 20,
+            cache.len(),
+            CACHE_MAX_BYTES >> 20,
+        );
+        assert!(!cache.is_empty(), "nothing was cached");
     }
 
     #[test]
@@ -4015,11 +4842,123 @@ mod tests {
             ]),
         );
         assert_eq!(
-            frame_body(&frame, &outcomes).unwrap(),
+            frame_body(&frame, &outcomes, true).unwrap(),
             serde_json::to_vec(&v).unwrap()
         );
-        let without = frame_body(&frame, &[]).unwrap();
+        let without = frame_body(&frame, &[], true).unwrap();
         assert!(without.windows(20).any(|w| w == b"\"requestOutcomes\":[]"));
+    }
+
+    /// While an archive's execution trails by more than the finalization
+    /// window, the network's newest frames wait above its canonical head as
+    /// certified candidates, and the canonical head moves only when a frame
+    /// past the window is written. `/frames/latest` serves the highest held
+    /// frame within the window, marked `canonical: false` and uncached;
+    /// `/frames/{n}` serves one where no canonical record is; the stored head
+    /// counts it. A candidate without a certificate (a proposal) never is.
+    #[test]
+    fn the_held_window_is_the_finalization_pipelines() {
+        assert_eq!(
+            HELD_WINDOW,
+            quil_engine::global_finalization::GlobalFinalizationLimits::default().max_ahead
+        );
+    }
+
+    #[tokio::test]
+    async fn frames_held_above_a_still_canonical_head_are_served_as_held() {
+        use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
+        let state = empty_state();
+        let frame = |n: u64, certified: bool| GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: n,
+                timestamp: n as i64 * 1_000,
+                output: vec![n as u8; 516],
+                public_key_signature_bls48581: certified.then(|| {
+                    quil_types::proto::keys::Bls48581AggregateSignature {
+                        signature: vec![7; 74],
+                        ..Default::default()
+                    }
+                }),
+                ..Default::default()
+            }),
+            requests: Vec::new(),
+        };
+        let put = |frame: GlobalFrame, candidate: bool| {
+            let txn = state.clock_store.new_transaction(false).unwrap();
+            if candidate {
+                state
+                    .clock_store
+                    .put_global_clock_frame_candidate(&frame, txn.as_ref())
+                    .unwrap();
+            } else {
+                state
+                    .clock_store
+                    .put_global_clock_frame(&frame, txn.as_ref())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        };
+        // (frame number, "canonical" flag, Cache-Control), or the status.
+        let get = |id: &str| {
+            let state = state.clone();
+            let id = id.to_string();
+            async move {
+                let resp = handle_frames(Method::GET, State(state), Path(id)).await;
+                if resp.status() != StatusCode::OK {
+                    return Err(resp.status());
+                }
+                let cache = resp
+                    .headers()
+                    .get("Cache-Control")
+                    .map(|v| v.to_str().unwrap().to_string());
+                let body = body_json(resp).await;
+                let number = &body["header"]["frameNumber"];
+                let number = number
+                    .as_u64()
+                    .or_else(|| number.as_str().and_then(|n| n.parse().ok()))
+                    .unwrap();
+                Ok((number, body.get("canonical").cloned(), cache))
+            }
+        };
+        let held = Some(serde_json::Value::Bool(false));
+
+        put(frame(100, true), false);
+        put(frame(130, false), true);
+        assert_eq!(
+            get("latest").await,
+            Ok((100, None, None)),
+            "a proposal is not held"
+        );
+
+        put(frame(101, true), true);
+        put(frame(140, true), true);
+        put(frame(200, true), true);
+        assert_eq!(
+            get("latest").await,
+            Ok((140, held.clone(), None)),
+            "the highest held frame within the window above the canonical head"
+        );
+        assert_eq!(get("101").await, Ok((101, held.clone(), None)));
+        assert_eq!(
+            get("100").await,
+            Ok((100, None, Some(CACHE_LONG.to_string())))
+        );
+        assert_eq!(get("102").await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(get("130").await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(stored_head(&state, 205), Some((140, 140_000)));
+
+        // A frame past the window is written canonically: the canonical head
+        // jumps over the held frames, which stay served where no record is.
+        put(frame(165, true), false);
+        assert_eq!(get("latest").await, Ok((200, held.clone(), None)));
+        assert_eq!(get("140").await, Ok((140, held.clone(), None)));
+        assert_eq!(stored_head(&state, 205), Some((200, 200_000)));
+        assert_eq!(stored_head(&state, 165), Some((165, 165_000)));
+        assert_eq!(
+            stored_head(&state, 190),
+            Some((165, 165_000)),
+            "nothing held above the received head counts"
+        );
     }
 
     #[test]

@@ -586,12 +586,18 @@ fn sca_the_rank_byte_cap_refuses_a_union_retryably_and_it_recovers() {
     let held = shard.copy(&[0, 1, 2, 3, 4]);
     let held_len = held.len();
     assert_eq!(submit(&mc, held), SubmitOutcome::Accepted);
+    // This node's own filler: a peer's or an unnamed sender's would meet
+    // its share of the rank long before the rank's byte cap.
     let filler = vec![0u8; MAX_BYTES_PER_RANK - held_len - 16];
-    assert_eq!(submit(&mc, filler.clone()), SubmitOutcome::Accepted);
+    assert_eq!(
+        mc.add_message_outcome(RANK, filler.clone()),
+        SubmitOutcome::Accepted
+    );
     let copy = shard.copy(&[1, 2, 3, 4, 5]);
     assert_eq!(
         submit(&mc, copy.clone()),
-        SubmitOutcome::Filtered(Refusal::RankFull)
+        SubmitOutcome::Filtered(Refusal::RankFull),
+        "UNION PAST THE RANK BYTE CAP TAKEN"
     );
     assert!(Refusal::RankFull.retryable());
     assert_eq!(shard.held_pays(&mc), vec![0, 1, 2, 3, 4]);

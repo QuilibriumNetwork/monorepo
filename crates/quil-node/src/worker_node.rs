@@ -43,7 +43,7 @@ pub(crate) async fn start(
     );
     info!(core_id, db_path = %db_path.display(), "worker store path resolved");
     std::fs::create_dir_all(&db_path)?;
-    let db = quil_store::RocksDb::open(&db_path)?;
+    let db = quil_store::RocksDb::open_with_coin_changes(&db_path, config.db.coin_changes_enabled)?;
     db.inner()
         .register_store(quil_forest::StoreRole::Worker(core_id));
     quil_store::large_vertex_index::start(&db.inner(), format!("worker {core_id}"));
@@ -110,6 +110,13 @@ pub(crate) async fn start(
         &rocks_clock,
         format!("worker-{core_id}"),
         core_id,
+    );
+    // Its own shard chain: only frames its engine can no longer read go.
+    crate::clock_retention::spawn_worker_frame_pruner(
+        &rocks_clock,
+        core_id,
+        config.p2p.network,
+        format!("worker-{core_id}"),
     );
     // Same crypto setup as the master node — bulletproof is real;
     // Decaf / circuit compiler are still noop stubs pending production
@@ -602,7 +609,9 @@ pub(crate) async fn start(
                 match rx.recv().await {
                     // `msg.from` is the gossip sender's PeerId — needed to
                     // resolve the committee key for inbound app-shard CW.
-                    Some(msg) => route_worker.route_message(&msg.data, &msg.bitmask, &msg.from),
+                    Some(msg) => {
+                        route_worker.route_message(&msg.data, &msg.bitmask, &msg.from, &msg.via)
+                    }
                     None => break,
                 }
             }

@@ -71,6 +71,40 @@ async fn http_get_bytes_with(
     https_only: bool,
     url: &str,
 ) -> anyhow::Result<Vec<u8>> {
+    http_get_with(timeouts, https_only, url)
+        .await?
+        .map_err(|status| {
+            HttpStatus {
+                url: url.to_string(),
+                status,
+            }
+            .into()
+        })
+}
+
+/// An unsuccessful answer to a GET: `GET <url>: HTTP <status>`.
+#[derive(Debug)]
+struct HttpStatus {
+    url: String,
+    status: reqwest::StatusCode,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GET {}: HTTP {}", self.url, self.status)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// GET a URL within `timeouts`, HTTPS alone with `https_only`: its body,
+/// or the status of an unsuccessful answer; an error when no full answer
+/// came.
+async fn http_get_with(
+    timeouts: HttpTimeouts,
+    https_only: bool,
+    url: &str,
+) -> anyhow::Result<Result<Vec<u8>, reqwest::StatusCode>> {
     let failed = |what: &str, e: reqwest::Error| {
         if e.is_timeout() {
             anyhow::anyhow!(
@@ -90,23 +124,13 @@ async fn http_get_bytes_with(
         .await
         .map_err(|e| failed("GET", e))?;
     if !resp.status().is_success() {
-        anyhow::bail!("GET {url}: HTTP {}", resp.status());
+        return Ok(Err(resp.status()));
     }
-    Ok(resp.bytes().await.map_err(|e| failed("read", e))?.to_vec())
-}
-
-/// Whether `file` exists at `source` (HEAD-ish via GET status), within
-/// [`HTTP_TIMEOUTS`].
-async fn remote_exists(source: &ReleaseSource, file: &str) -> bool {
-    let Ok(client) = http_client(HTTP_TIMEOUTS, source.https_only()) else {
-        return false;
-    };
-    client
-        .get(source.url(file))
-        .send()
+    Ok(Ok(resp
+        .bytes()
         .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
+        .map_err(|e| failed("read", e))?
+        .to_vec()))
 }
 
 /// A/B reproducers of the release-install findings. They call only
@@ -302,24 +326,48 @@ pub async fn fetch_signatures(
     version: &str,
 ) -> anyhow::Result<(Vec<u8>, Vec<(usize, Vec<u8>)>)> {
     let base = release_filename(release_type, version)?;
-
-    // Digest file.
-    let digest = source_get(source, &format!("{base}.dgst")).await?;
+    let fetched = fetch_signature_files(source, &base).await?;
     println!("Downloaded {base}.dgst");
+    println!("Downloaded {} signature file(s)", fetched.sigs.len());
+    Ok((fetched.digest, fetched.sigs))
+}
 
-    // Signature files (1..=the source's signer count); some may be absent.
+/// The verification files of a release, as a source served them.
+struct SignatureFiles {
+    /// The `.dgst` file.
+    digest: Vec<u8>,
+    /// `(1-based signatory index, signature)` of each `.dgst.sig.N` served.
+    sigs: Vec<(usize, Vec<u8>)>,
+    /// Each `.dgst.sig.N` the source failed to serve: no full answer, or a
+    /// status other than success or a client error, with the reason.
+    unreachable: Vec<String>,
+}
+
+/// Fetch the `.dgst` file of the release file `base` and its
+/// `.dgst.sig.N` files (N from 1 to the source's signer count) from
+/// `source`. A signature file answered with a client error (4xx) is
+/// absent; one the source fails to serve is listed in `unreachable`.
+async fn fetch_signature_files(
+    source: &ReleaseSource,
+    base: &str,
+) -> anyhow::Result<SignatureFiles> {
+    let digest = source_get(source, &format!("{base}.dgst")).await?;
     let mut sigs = Vec::new();
+    let mut unreachable = Vec::new();
     for i in 1..=source.keys().len() {
         let file = format!("{base}.dgst.sig.{i}");
-        if !remote_exists(source, &file).await {
-            continue;
-        }
-        if let Ok(sig) = source_get(source, &file).await {
-            sigs.push((i, sig));
+        match http_get_with(HTTP_TIMEOUTS, source.https_only(), &source.url(&file)).await {
+            Ok(Ok(sig)) => sigs.push((i, sig)),
+            Ok(Err(status)) if status.is_client_error() => {}
+            Ok(Err(status)) => unreachable.push(format!("{file}: HTTP {status}")),
+            Err(e) => unreachable.push(format!("{e:#}")),
         }
     }
-    println!("Downloaded {} signature file(s)", sigs.len());
-    Ok((digest, sigs))
+    Ok(SignatureFiles {
+        digest,
+        sigs,
+        unreachable,
+    })
 }
 
 /// Verify a quorum of signatories signed the digest file. Returns the count
@@ -407,7 +455,7 @@ impl Release {
         }
         let count = verify_quorum_with(&self.digest, &self.sigs, signatories)?;
         if count < quorum {
-            anyhow::bail!("signature quorum not met ({count}/{quorum})");
+            return Err(QuorumShort { count, quorum }.into());
         }
         check_digest_label(&self.digest, &self.base)?;
         Ok(count)
@@ -425,7 +473,7 @@ impl Release {
         quorum: usize,
     ) -> anyhow::Result<(PathBuf, usize)> {
         let count = self.verify_with(signatories, quorum)?;
-        Ok((self.write(dest_dir)?, count))
+        Ok((self.write(dest_dir).map_err(root_required)?, count))
     }
 
     /// Write the release into `dest_dir`, as [`Self::install_with`] does
@@ -436,16 +484,40 @@ impl Release {
     }
 }
 
+/// A release whose signatures all verify but are fewer than its quorum:
+/// its signers may not all have signed yet.
+#[derive(Debug)]
+struct QuorumShort {
+    count: usize,
+    quorum: usize,
+}
+
+impl std::fmt::Display for QuorumShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { count, quorum } = self;
+        write!(f, "signature quorum not met ({count}/{quorum})")
+    }
+}
+
+impl std::error::Error for QuorumShort {}
+
+/// `error`, from a write into the install tree, with the hint that the
+/// install tree needs root.
+pub(crate) fn root_required(error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{error:#} (root required)")
+}
+
 /// What a refused custom release needs, for its error.
 const START_HINT: &str = "a release the official signatories do not sign starts only under the \
      release source stored in its install root: store its source with 'qclient node auto-update \
      enable --release-source <URL> --release-key <HEX>', which also turns the auto-update job on \
      ('qclient node auto-update disable' turns it off and keeps the source)";
 
-/// Fail unless the node's and qclient's startup check,
-/// [`verify_release`](quil_crypto::release_check::verify_release) itself,
-/// starts the release at `bin`, reading its install root's stored release
-/// source with `stat`.
+/// Fail unless [`verify_release`](quil_crypto::release_check::verify_release),
+/// the node's and qclient's startup check under the file name, starts the
+/// release at `bin`, reading its install root's stored release source with
+/// `stat`. A release it passes, they start; their check also passes a label
+/// naming their own compiled release.
 pub(crate) fn check_starts(bin: &Path, stat: Stat) -> anyhow::Result<()> {
     quil_crypto::release_check::verify_release(bin, &SIGNATORIES, stat)
         .map(|_| ())
@@ -458,11 +530,11 @@ pub(crate) fn check_starts(bin: &Path, stat: Stat) -> anyhow::Result<()> {
 }
 
 /// Install a verified `release` from a custom source into `dest_dir` only
-/// if the startup check ([`check_starts`]) starts it there: it is written
-/// into a staging directory beside `dest_dir`, in the same install root,
-/// checked, moved in and checked again before the caller links it. A
-/// release the check refuses is neither linked nor written over an
-/// installed one: linked, it would stop the node at its next start and
+/// if [`check_starts`] passes it there: it is written into a staging
+/// directory beside `dest_dir`, in the same install root, checked, moved
+/// in and checked again before the caller links it. A release the check
+/// refuses is neither linked nor written over an
+/// installed one: linked, it could stop the node at its next start and
 /// qclient at its next command; the directories made for it are removed
 /// again while empty. Returns the installed binary path.
 fn install_startable(release: &Release, dest_dir: &Path, stat: Stat) -> anyhow::Result<PathBuf> {
@@ -483,8 +555,8 @@ fn install_startable(release: &Release, dest_dir: &Path, stat: Stat) -> anyhow::
         rand::random::<u64>()
     ));
     let installed = (|| {
-        check_starts(&release.write(&stage)?, stat)?;
-        ensure_release_dir(dest_dir)?;
+        check_starts(&release.write(&stage).map_err(root_required)?, stat)?;
+        ensure_release_dir(dest_dir).map_err(root_required)?;
         for (i, _) in &release.sigs {
             move_into(&stage, dest_dir, &format!("{}.dgst.sig.{i}", release.base))?;
         }
@@ -534,8 +606,7 @@ pub fn write_signature_files(
 
 /// Create `dir` if absent; fail unless it is a directory, not a link.
 fn ensure_release_dir(dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| anyhow::anyhow!("create {}: {e} (root required)", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| anyhow::anyhow!("stat {}: {e}", dir.display()))?;
     if !meta.is_dir() {
@@ -597,7 +668,7 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> anyhow::Resu
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
-        anyhow::bail!("write {}: {e} (root required)", path.display());
+        anyhow::bail!("write {}: {e}", path.display());
     }
     Ok(path)
 }
@@ -755,7 +826,7 @@ pub async fn download_and_install_in(
     let bin_path = if source.is_custom() {
         install_startable(&release, &dest_dir, stat)?
     } else {
-        release.write(&dest_dir)?
+        release.write(&dest_dir).map_err(root_required)?
     };
 
     switch_symlink(&bin_path, symlink)?;
@@ -765,10 +836,259 @@ pub async fn download_and_install_in(
     })
 }
 
+/// What a failed release download asks of its caller: `qclient download`
+/// and `qclient node download` exit with [`Self::exit_code`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadFailure {
+    /// The release failed verification: its binary does not match its
+    /// digest, the digest is signed for another file or a signature is
+    /// invalid. Exit 1; another fetch fetches the same release.
+    Refused,
+    /// The command named an invalid version, directory or release source.
+    /// Exit 2.
+    Usage,
+    /// An error a retry cannot clear: this binary's own check, the
+    /// platform, the stored release source, the disk, or a client error
+    /// other than 404 (400, 401, 403, 410, ...) answering the release
+    /// list, binary or `.dgst`. Exit 3.
+    Failed,
+    /// An error a retry may clear: the network, a timeout, a server
+    /// error, a release list, binary or `.dgst` not found (404: not
+    /// published yet), or a quorum not met yet (each signature served
+    /// verifies, but too few are served). Exit 75 (`EX_TEMPFAIL`).
+    Temporary,
+}
+
+impl DownloadFailure {
+    /// The exit status of a download that failed so.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Refused => 1,
+            Self::Usage => 2,
+            Self::Failed => 3,
+            Self::Temporary => 75,
+        }
+    }
+}
+
+/// A failed release download, with its class.
+#[derive(Debug)]
+pub struct DownloadError {
+    /// What the caller should do about it.
+    pub failure: DownloadFailure,
+    error: anyhow::Error,
+}
+
+impl DownloadError {
+    /// `error`, classed as `failure`.
+    pub fn new(failure: DownloadFailure, error: anyhow::Error) -> Self {
+        Self { failure, error }
+    }
+
+    /// `error` as a download command's error: kept when it is a
+    /// [`DownloadError`], else classed [`DownloadFailure::Failed`].
+    pub fn classify(error: anyhow::Error) -> anyhow::Error {
+        if error.is::<DownloadError>() {
+            error
+        } else {
+            Self::new(DownloadFailure::Failed, error).into()
+        }
+    }
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+/// The exit status of a command that failed with `error`: its
+/// [`DownloadFailure`]'s for a [`DownloadError`], else 1.
+pub fn exit_code(error: &anyhow::Error) -> i32 {
+    error
+        .downcast_ref::<DownloadError>()
+        .map_or(1, |e| e.failure.exit_code())
+}
+
+/// A release binary [`download_verified`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Downloaded {
+    /// The binary in the download directory: an absolute path without
+    /// symlinks.
+    pub path: PathBuf,
+    /// The binary's SHA-256, lowercase hex.
+    pub sha256: String,
+}
+
+impl Downloaded {
+    /// The line a download prints for the binary:
+    /// `VERIFIED <path> <sha256>`.
+    pub fn line(&self) -> String {
+        format!("VERIFIED {} {}", self.path.display(), self.sha256)
+    }
+}
+
+/// Download the `release_type` release `version` (else the source's
+/// latest) from `source` into the existing directory `out`, verified as an
+/// install verifies it: the binary must match its `.dgst`, whose label
+/// names the binary, and the source's quorum must sign the `.dgst`. Each
+/// file stays in memory until then; then the `.dgst.sig.N` files, the
+/// `.dgst` and last the binary (0755) reach their names in `out` by atomic
+/// rename from temporary files beside them. Writes nothing outside `out`,
+/// takes no lock and needs no root; progress goes to stderr.
+///
+/// The release list, binary or `.dgst` answered with a client error is
+/// [`fetch_failure`]'s class. A signature file the source answers with a
+/// client error (4xx) is absent; a quorum short of it, or of one the
+/// source failed to serve, may be met later ([`unverified`]).
+pub async fn download_verified(
+    source: &ReleaseSource,
+    release_type: &str,
+    version: Option<&str>,
+    out: &Path,
+) -> Result<Downloaded, DownloadError> {
+    use DownloadFailure::{Failed, Usage};
+    let class = |failure| move |error| DownloadError::new(failure, error);
+    let version = version.filter(|v| !v.is_empty());
+    if let Some(version) = version {
+        validate_version(version).map_err(class(Usage))?;
+    }
+    let out = download_dir(out).map_err(class(Usage))?;
+    let version = match version {
+        Some(version) => version.to_string(),
+        None => get_latest_version(source, release_type)
+            .await
+            .map_err(fetch_failure)?,
+    };
+    let base = release_filename(release_type, &version).map_err(class(Failed))?;
+    if source.is_custom() {
+        eprintln!("Release source: {}", source.describe());
+    }
+    eprintln!("Downloading {base} into {}...", out.display());
+    let bin = source_get(source, &base).await.map_err(fetch_failure)?;
+    let files = fetch_signature_files(source, &base)
+        .await
+        .map_err(fetch_failure)?;
+    let release = Release {
+        base,
+        bin,
+        digest: files.digest,
+        sigs: files.sigs,
+    };
+    let count = release
+        .verify_with(&source.keys(), source.quorum())
+        .map_err(|e| unverified(&release, &files.unreachable, e))?;
+    eprintln!("Signature quorum met ({count} valid)");
+    let path = release.write(&out).map_err(class(Failed))?;
+    let sha256 = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&release.bin))
+    };
+    Ok(Downloaded { path, sha256 })
+}
+
+/// The class of a release file fetch that failed with `error`. A client
+/// error other than 404 (400, 401, 403, 410, ...) is
+/// [`DownloadFailure::Failed`]: the source refuses the request, and a
+/// retry asks it again. Any other failure is
+/// [`DownloadFailure::Temporary`]: no full answer, a server error, or a
+/// file not found (404) while its release is being published.
+fn fetch_failure(error: anyhow::Error) -> DownloadError {
+    let refused = error
+        .chain()
+        .filter_map(|e| e.downcast_ref::<HttpStatus>())
+        .any(|e| e.status.is_client_error() && e.status != reqwest::StatusCode::NOT_FOUND);
+    let failure = if refused {
+        DownloadFailure::Failed
+    } else {
+        DownloadFailure::Temporary
+    };
+    DownloadError::new(failure, error)
+}
+
+/// The class of a downloaded `release` that failed
+/// [`Release::verify_with`] with `error`. A quorum not met, under a label
+/// naming the release, is [`DownloadFailure::Temporary`]: each signature
+/// served verified, so more signers, or the signature files the source
+/// failed to serve (`unreachable`), may meet it. Any other failure is
+/// [`DownloadFailure::Refused`]: no signature file can clear it.
+fn unverified(release: &Release, unreachable: &[String], error: anyhow::Error) -> DownloadError {
+    if !error.is::<QuorumShort>() {
+        return DownloadError::new(DownloadFailure::Refused, error);
+    }
+    if let Err(label) = check_digest_label(&release.digest, &release.base) {
+        return DownloadError::new(DownloadFailure::Refused, label);
+    }
+    let unserved = if unreachable.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; {} signature file(s) could not be fetched: {}",
+            unreachable.len(),
+            unreachable.join("; ")
+        )
+    };
+    DownloadError::new(
+        DownloadFailure::Temporary,
+        anyhow::anyhow!(
+            "{error:#}: each signature served verifies, but too few are served yet{unserved}; \
+             nothing written"
+        ),
+    )
+}
+
+/// `out` as an absolute path without symlinks. It must name an existing
+/// directory, by a path a `VERIFIED` line carries: UTF-8, without
+/// whitespace or control characters.
+fn download_dir(out: &Path) -> anyhow::Result<PathBuf> {
+    let dir = std::fs::canonicalize(out)
+        .map_err(|e| anyhow::anyhow!("download directory {}: {e}", out.display()))?;
+    if !dir.is_dir() {
+        anyhow::bail!("download directory {}: not a directory", out.display());
+    }
+    let printable = dir
+        .to_str()
+        .is_some_and(|d| !d.chars().any(|c| c.is_whitespace() || c.is_control()));
+    if !printable {
+        anyhow::bail!(
+            "download directory {}: its path must be UTF-8 without whitespace or control \
+             characters, as the VERIFIED line names it",
+            dir.display()
+        );
+    }
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use quil_types::crypto::Signer;
+
+    /// A download command exits by its failure's class: 1 only for a
+    /// refusal, 75 only for an error a retry may clear, and 3 for an error
+    /// the download did not class (this binary's own self-check, the
+    /// runtime), which a retry cannot clear; any other command exits 1.
+    #[test]
+    fn a_download_command_exits_by_its_failure_class() {
+        let classed = |failure| {
+            let error = DownloadError::new(failure, anyhow::anyhow!("x")).into();
+            exit_code(&DownloadError::classify(error))
+        };
+        let codes = [
+            classed(DownloadFailure::Refused),
+            classed(DownloadFailure::Usage),
+            classed(DownloadFailure::Failed),
+            classed(DownloadFailure::Temporary),
+            exit_code(&DownloadError::classify(anyhow::anyhow!(
+                "self-check failed"
+            ))),
+            exit_code(&anyhow::anyhow!("another command failed")),
+        ];
+        println!("REACH download exit codes {codes:?}");
+        assert_eq!(codes, [1, 2, 3, 75, 3, 1], "exit_class_wrong");
+    }
 
     #[test]
     fn quorum_threshold_is_seven() {
@@ -804,6 +1124,18 @@ mod tests {
         let sum = digest_checksum(f).unwrap();
         assert_eq!(sum.len(), 32);
         assert_eq!(sum[0], 0xaa);
+    }
+
+    /// The node's self-check names its release as qclient names the file
+    /// it installs, so a release qclient installs passes it.
+    #[test]
+    fn the_node_self_check_names_the_release_qclient_installs() {
+        for kind in [system::RELEASE_TYPE_NODE, system::RELEASE_TYPE_QCLIENT] {
+            let named = quil_crypto::release_check::release_file_name(kind);
+            let installed = release_filename(kind, quil_config::VERSION_STRING).unwrap();
+            println!("REACH release label check: {named} beside {installed}");
+            assert_eq!(named, installed, "names_differ");
+        }
     }
 
     #[test]

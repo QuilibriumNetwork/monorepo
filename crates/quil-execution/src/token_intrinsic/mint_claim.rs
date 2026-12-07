@@ -34,7 +34,7 @@ pub fn verify_from_clock(
     // replica refuses alike instead of failing the frame on each retry.
     let bound = context
         .finalized_global_frame
-        .ok_or_else(|| invalid("requires the frame's global anchor"))?;
+        .ok_or_else(|| super::no_global_anchor("mint claim"))?;
     let claim = MintClaim::decode(bytes, network, application)
         .map_err(|_| invalid("invalid encoding or context"))?;
     if application != &domains::QUIL_TOKEN || claim.outputs.len() > max_outputs {

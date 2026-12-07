@@ -114,13 +114,9 @@ use tracing::{info, warn};
 
 use crate::storage_ledger::HostLedger;
 
-/// Percent of the labels' filesystem that labels leave free, unless
-/// [`DISK_FLOOR_MIN_BYTES`] is more. The stores sharing the filesystem stop
-/// writing far below it (`quil_forest::storage_health::FLOOR_FREE_BYTES`).
-pub const DISK_FLOOR_PERCENT: u64 = 10;
-
-/// The least free space labels leave on their filesystem, however small it is.
-pub const DISK_FLOOR_MIN_BYTES: u64 = 8 << 30;
+pub use quil_forest::storage_health::{
+    disk_floor, release_band, DISK_FLOOR_MIN_BYTES, DISK_FLOOR_PERCENT,
+};
 
 /// A leaf is labelled and kept only with this many times its labels' bytes
 /// free above the floor: room for whatever else writes to the filesystem
@@ -181,13 +177,6 @@ const SHORT_LOGGED_EVERY: Duration = Duration::from_secs(60 * 60);
 /// shared by every process keeping labels there.
 const SHORT_MARKER: &str = "short-of-space";
 
-/// Free space a release of labels restores above a `floor`
-/// ([`disk_floor`]): a quarter of it, so the stores beside them grow a while
-/// before the next.
-pub fn release_band(floor: u64) -> u64 {
-    floor / 4
-}
-
 /// Free space on a filesystem of `total_bytes` from which labelling ahead
 /// resumes after labels were released ([`LabelStore::keep_floor`]): the
 /// floor and twice [`release_band`], so labels just released are not
@@ -195,11 +184,6 @@ pub fn release_band(floor: u64) -> u64 {
 pub fn resume_free(total_bytes: u64) -> u64 {
     let floor = disk_floor(total_bytes);
     floor.saturating_add(release_band(floor).saturating_mul(2))
-}
-
-/// The free space labels leave on a filesystem of `total_bytes`.
-pub fn disk_floor(total_bytes: u64) -> u64 {
-    (total_bytes / 100 * DISK_FLOOR_PERCENT).max(DISK_FLOOR_MIN_BYTES)
 }
 
 /// Bytes of a leaf's labels written to disk at a time ([`ChunkedWriter`]),
@@ -527,6 +511,11 @@ fn claim(dir: &Path, n: u64) -> std::io::Result<Option<File>> {
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
         if is_at(&file, &path) {
+            // Stamped as claimed: one left by a process that exited
+            // without ending its claim dates that dead labelling instead
+            // ([`held_secs`]). Evidence only: a stamp that fails fails
+            // no labelling.
+            let _ = file.set_modified(std::time::SystemTime::now());
             return Ok(Some(file));
         }
     }
@@ -666,6 +655,9 @@ pub struct LabelStore {
     resumed: Arc<Mutex<Vec<(Vec<u8>, u64, usize)>>>,
     /// Leaves refused room, by epoch and stage, each logged once.
     refused: Arc<Mutex<HashSet<(u64, PathBuf, Stage)>>>,
+    /// Leaves found labelled by another worker process, by epoch, each
+    /// logged once ([`Self::admit_or_refusal`]).
+    busy_logged: Arc<Mutex<HashSet<(u64, PathBuf)>>>,
     /// The epoch before which labels were last removed ([`Self::sweep`]).
     swept: Arc<AtomicU64>,
     /// The release of labels for free space this process last saw
@@ -793,12 +785,81 @@ fn labelled_leaves_text(leaves: &[(String, u64, AheadReason)]) -> String {
 }
 
 /// Room a leaf's labels were refused: the free bytes they needed, beside
-/// the leaves being labelled and above the floor, and the free bytes there
-/// were, if known.
+/// the leaves being labelled and above the floor, and the floor and free
+/// bytes there were, if known.
 #[derive(Debug, Clone, Copy)]
 struct Shortfall {
     needed: u64,
     free: Option<u64>,
+    floor: Option<u64>,
+}
+
+/// The start of a [`Refusal::Busy`]'s text, which the seal report files
+/// as occupied slots ([`crate::seal_report::Reason::classify`]).
+pub(crate) const BUSY: &str = "busy: the count is being labelled already";
+
+/// Why [`LabelStore::admit_or_refusal`] admitted no labelling of a leaf's
+/// count: the disk floor, or a labelling of that count already running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// Too little free disk space: `needed` bytes free, above a `floor`,
+    /// where `free` were (each `None` when the filesystem could not be
+    /// read). The leaf is labelled where it is needed instead, as by a
+    /// process that keeps no labels.
+    Floor {
+        free: Option<u64>,
+        floor: Option<u64>,
+        needed: u64,
+    },
+    /// The count is being labelled already, in this process or in
+    /// another worker process (`elsewhere`), whose claim holds the writer
+    /// file `holder` ([`claim`]), made `held_secs` ago if it is there.
+    Busy {
+        elsewhere: bool,
+        holder: PathBuf,
+        held_secs: Option<u64>,
+    },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |bytes: &Option<u64>| bytes.map_or_else(|| "unknown".into(), |b| b.to_string());
+        match self {
+            Self::Floor {
+                free,
+                floor,
+                needed,
+            } => write!(
+                f,
+                "disk floor: {} bytes free on the labels' filesystem, {needed} needed with a \
+                 floor of {}",
+                shown(free),
+                shown(floor)
+            ),
+            Self::Busy {
+                elsewhere,
+                holder,
+                held_secs,
+            } => write!(
+                f,
+                "{BUSY} by {}, holding {} for {} s",
+                if *elsewhere {
+                    "another worker process of this node"
+                } else {
+                    "another task of this process"
+                },
+                holder.display(),
+                shown(held_secs)
+            ),
+        }
+    }
+}
+
+/// How long ago the writer file at `path` was claimed: how long its claim
+/// has been held ([`claim`] stamps it).
+fn held_secs(path: &Path) -> Option<u64> {
+    let made = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(made.elapsed().map_or(0, |held| held.as_secs()))
 }
 
 impl LabelStore {
@@ -845,6 +906,7 @@ impl LabelStore {
             #[cfg(test)]
             resumed: Arc::new(Mutex::new(Vec::new())),
             refused: Arc::new(Mutex::new(HashSet::new())),
+            busy_logged: Arc::new(Mutex::new(HashSet::new())),
             swept: Arc::new(AtomicU64::new(0)),
             seen: Arc::new(Mutex::new(None)),
             held: Arc::new(Mutex::new(HashMap::new())),
@@ -1122,6 +1184,16 @@ impl LabelStore {
         self.room_from(pending, bytes, false)
     }
 
+    /// Whether a sector's labels at `n` nodes would be admitted on free
+    /// space alone ([`Self::admit_or_refusal`] at [`Stage::Snapshot`]): a
+    /// free-space read that changes nothing, where an admission frees room
+    /// and checks the layers kept first.
+    pub(crate) fn sector_labels_fit(&self, n: u64) -> bool {
+        let pending = self.pending();
+        self.room(*pending, self.label_bytes(n).saturating_mul(DISK_MARGIN))
+            .is_ok()
+    }
+
     /// [`Self::room`] for a leaf labelled at `stage`: labelling ahead also
     /// waits, while labels are released for free space, until it is back at
     /// [`resume_free`] ([`Self::keep_floor`]).
@@ -1165,10 +1237,15 @@ impl LabelStore {
                     Err(Shortfall {
                         needed,
                         free: Some(usage.free_bytes),
+                        floor: Some((self.disk_floor)(usage.total_bytes)),
                     })
                 }
             }
-            None => Err(Shortfall { needed, free: None }),
+            None => Err(Shortfall {
+                needed,
+                free: None,
+                floor: None,
+            }),
         }
     }
 
@@ -1185,8 +1262,8 @@ impl LabelStore {
     /// `None` when refused, leaving none of its files, logged once a leaf,
     /// epoch and stage: the leaf is then labelled where it is needed, as by
     /// a process that keeps no labels. `None` too while that count is being
-    /// labelled: silently in this process, with a line when in another
-    /// ([`claim`]).
+    /// labelled: silently in this process, with a line once a leaf and
+    /// epoch when in another ([`claim`]).
     pub fn admit(
         &self,
         epoch: u64,
@@ -1195,9 +1272,27 @@ impl LabelStore {
         n: u64,
         stage: Stage,
     ) -> Option<Admitted<'_>> {
+        self.admit_or_refusal(epoch, member, leaf_id, n, stage).ok()
+    }
+
+    /// [`Self::admit`], with the cause of a refusal: the disk floor, or the
+    /// count being labelled already, and their evidence.
+    pub(crate) fn admit_or_refusal(
+        &self,
+        epoch: u64,
+        member: &[u8],
+        leaf_id: &[u8],
+        n: u64,
+        stage: Stage,
+    ) -> std::result::Result<Admitted<'_>, Refusal> {
         let dir = self.leaf_dir(epoch, member, leaf_id);
         if !self.busy().insert((dir.clone(), n)) {
-            return None;
+            let holder = writer_path(&dir, n);
+            return Err(Refusal::Busy {
+                elsewhere: false,
+                held_secs: held_secs(&holder),
+                holder,
+            });
         }
         // Held to the labelling's end. A directory that cannot hold the
         // writer file fails the labelling as a disk error
@@ -1207,13 +1302,28 @@ impl LabelStore {
             Ok(Some(writer)) => Some(writer),
             Ok(None) => {
                 self.busy().remove(&(dir.clone(), n));
-                info!(epoch, leaf = %hex::encode(leaf_id), nodes = n, stage = stage.name(),
-                    scope = "local",
-                    "storage labels not computed here: another worker process of this node is \
-                     labelling the leaf at that count; its labels serve this node once complete, \
-                     and meanwhile the leaf is labelled where it is needed, as without labels \
-                     kept");
-                return None;
+                let holder = writer_path(&dir, n);
+                let held = held_secs(&holder);
+                if self
+                    .busy_logged
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((epoch, dir.clone()))
+                {
+                    info!(epoch, leaf = %hex::encode(leaf_id), nodes = n, stage = stage.name(),
+                        scope = "local", cause = "busy", holder = %holder.display(),
+                        held_secs = ?held,
+                        "storage labels not computed here: another worker process of this node \
+                         is labelling the leaf at that count, holding its writer file; its \
+                         labels serve this node once complete, and meanwhile the leaf is \
+                         labelled where it is needed, as without labels kept; logged once a \
+                         leaf and epoch");
+                }
+                return Err(Refusal::Busy {
+                    elsewhere: true,
+                    holder,
+                    held_secs: held,
+                });
             }
             Err(_) => None,
         };
@@ -1237,6 +1347,7 @@ impl LabelStore {
             ready,
             staged(&dir, n),
             manifest_staged(&dir, n),
+            cap_staged(&dir, n),
             dir.join(format!("{n}.cap")),
         ] {
             let _ = fs::remove_file(path);
@@ -1283,7 +1394,7 @@ impl LabelStore {
                 drop(turn);
                 note_used(&dir, n, epoch);
                 drop(held);
-                Some(Admitted {
+                Ok(Admitted {
                     store: self,
                     dir,
                     epoch,
@@ -1313,7 +1424,11 @@ impl LabelStore {
                 }
                 self.busy().remove(&(dir.clone(), n));
                 self.refuse(epoch, &dir, leaf_id, n, stage, shortfall);
-                None
+                Err(Refusal::Floor {
+                    free: shortfall.free,
+                    floor: shortfall.floor,
+                    needed: shortfall.needed,
+                })
             }
         }
     }
@@ -1371,6 +1486,7 @@ impl LabelStore {
             staged(&dir, n),
             kept_path(&dir, n),
             manifest_staged(&dir, n),
+            cap_staged(&dir, n),
             dir.join(format!("{n}.cap")),
         ]) {
             let _ = fs::remove_file(path);
@@ -1434,6 +1550,7 @@ impl LabelStore {
         stage: Stage,
         shortfall: Shortfall,
     ) {
+        crate::seal_report::note_disk_short(epoch, shortfall.needed, shortfall.free);
         if stage == Stage::Snapshot {
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1451,20 +1568,25 @@ impl LabelStore {
             return;
         }
         let (leaf, bytes) = (hex::encode(leaf_id), self.label_bytes(n));
-        let free = shortfall
-            .free
-            .map_or_else(|| "unknown".to_string(), |free| free.to_string());
+        let shown =
+            |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_string(), |b| b.to_string());
+        let (free, floor) = (shown(shortfall.free), shown(shortfall.floor));
         match stage {
             Stage::Ahead => info!(epoch, leaf = %leaf, label_bytes = bytes,
-                needed_bytes = shortfall.needed, free_bytes = %free,
-                "storage labels not computed ahead: too little free disk space on this node; \
-                 the leaf's snapshot labels it instead (about an hour per GiB on a core), and a \
-                 snapshot not encoded within the renewal's grace renews without a registration, \
-                 so the seat's frames that epoch forgo their storage reward"),
+                needed_bytes = shortfall.needed, free_bytes = %free, floor_bytes = %floor,
+                cause = "disk floor",
+                "storage labels not computed ahead: free disk space on this node is short of \
+                 the labels' floor plus room for these labels; the leaf's snapshot labels it \
+                 instead (about an hour per GiB on a core), and a snapshot not encoded within \
+                 the renewal's grace renews without a registration, so the seat's frames that \
+                 epoch forgo their storage reward"),
             Stage::Snapshot => info!(epoch, leaf = %leaf, label_bytes = bytes,
-                needed_bytes = shortfall.needed, free_bytes = %free,
-                "storage labels not kept at the snapshot: too little free disk space on this \
-                 node; the leaf's seal labels it again, as without labels kept"),
+                needed_bytes = shortfall.needed, free_bytes = %free, floor_bytes = %floor,
+                cause = "disk floor",
+                "storage labels not kept at the snapshot: free disk space on this node is \
+                 short of the labels' floor plus room for these labels; the leaf or sector is \
+                 labelled where it is needed instead, as without labels kept (about an hour \
+                 per GiB on a core)"),
         }
     }
 
@@ -1790,6 +1912,7 @@ impl LabelStore {
         let Err(Shortfall {
             needed,
             free: Some(free),
+            ..
         }) = self.room(pending, bytes)
         else {
             return;
@@ -2005,6 +2128,10 @@ impl LabelStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(e, _, _)| *e >= epoch);
+        self.busy_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(e, _)| *e >= epoch);
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
@@ -2195,6 +2322,7 @@ impl Admitted<'_> {
             let _ = fs::remove_file(staged(&self.dir, self.n));
             let _ = fs::remove_file(kept_path(&self.dir, self.n));
             let _ = fs::remove_file(manifest_staged(&self.dir, self.n));
+            let _ = fs::remove_file(cap_staged(&self.dir, self.n));
             let _ = fs::remove_file(self.dir.join(format!("{}.cap", self.n)));
         }
         result
@@ -2416,11 +2544,16 @@ impl Admitted<'_> {
             quil_crypto::storage_proof::seal_cap_height(self.n),
         );
         let comm_c = cap.commitment(quil_crypto::storage_proof::Tree::Column);
+        // Each file whole or absent after a crash, and both on disk before
+        // `ready` is relied on.
         let cap_path = self.dir.join(format!("{}.cap", self.n));
-        fs::write(&cap_path, cap.to_bytes()).map_err(|e| io("write", &cap_path, e))?;
-        let staged = staged(&self.dir, self.n);
-        fs::write(&staged, comm_c).map_err(|e| io("write", &staged, e))?;
-        fs::rename(&staged, ready_path).map_err(|e| io("rename", ready_path, e))?;
+        write_renamed(&cap_staged(&self.dir, self.n), &cap_path, &cap.to_bytes())
+            .map_err(|e| io("write", &cap_path, e))?;
+        write_renamed(&staged(&self.dir, self.n), ready_path, &comm_c)
+            .map_err(|e| io("write", ready_path, e))?;
+        File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| io("sync", &self.dir, e))?;
         self.store
             .note_held(&self.dir, &self.member, &self.leaf_id, self.n);
         // Complete: `ready` stands for the layers from now on.
@@ -2476,6 +2609,21 @@ fn kept_path(dir: &Path, n: u64) -> PathBuf {
 /// Where a manifest is written before it is renamed `kept`.
 fn manifest_staged(dir: &Path, n: u64) -> PathBuf {
     dir.join(format!("{n}.kept.tmp"))
+}
+
+/// Where the column cap is written before it is renamed `cap`.
+fn cap_staged(dir: &Path, n: u64) -> PathBuf {
+    dir.join(format!("{n}.cap.tmp"))
+}
+
+/// Write `bytes` to `staged`, synced, and rename it over `path`: a reader
+/// of `path` finds the last file whole or this one whole. The caller syncs
+/// the directory.
+fn write_renamed(staged: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create(staged)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(staged, path)
 }
 
 /// Log a release of labels for free space that goes on ([`LabelStore::keep_floor`]):
@@ -2608,11 +2756,11 @@ fn params_text(params: &SdrParams) -> String {
 /// Write `manifest` as the one of the leaf's layers at `n` nodes in `dir`:
 /// to a file synced, then renamed over the last, the directory synced.
 fn write_manifest(dir: &Path, n: u64, manifest: &Manifest) -> std::io::Result<()> {
-    let staged = manifest_staged(dir, n);
-    let mut file = File::create(&staged)?;
-    file.write_all(manifest.text().as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&staged, kept_path(dir, n))?;
+    write_renamed(
+        &manifest_staged(dir, n),
+        &kept_path(dir, n),
+        manifest.text().as_bytes(),
+    )?;
     File::open(dir)?.sync_all()
 }
 
@@ -4515,6 +4663,73 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A busy refusal dates the claim holding the count, not the writer
+    /// file a labelling that exited without ending its claim left
+    /// (2026-11-20: the claim reopened that file unstamped, so a refusal
+    /// named the dead labelling's age).
+    #[test]
+    fn a_busy_refusal_dates_the_claim_not_a_writer_file_left_before_it() {
+        let dir = temp_dir("held-age");
+        let store = LabelStore::with_space(dir.clone(), ample_space());
+        let other = LabelStore::with_space(dir.clone(), ample_space());
+        let (member, leaf, n) = ([7u8; 32], b"leaf".as_slice(), 64u64);
+        let leaf_dir = store.leaf_dir(9, &member, leaf);
+        fs::create_dir_all(&leaf_dir).unwrap();
+        let left = File::create(writer_path(&leaf_dir, n)).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        left.set_modified(std::time::SystemTime::now() - day)
+            .unwrap();
+        drop(left);
+        let held = store
+            .admit(9, &member, leaf, n, Stage::Snapshot)
+            .expect("room");
+        let refusal = other
+            .admit_or_refusal(9, &member, leaf, n, Stage::Snapshot)
+            .err();
+        drop(held);
+        println!("REACH sector-floor");
+        let Some(Refusal::Busy {
+            elsewhere: true,
+            held_secs: Some(secs),
+            ..
+        }) = refusal
+        else {
+            panic!("HELD-AGE: no busy refusal naming its age: {refusal:?}");
+        };
+        assert!(
+            secs < 600,
+            "HELD-AGE: the claim is dated {secs} s ago, the left writer file's age"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Another process's hold, logged once a leaf and epoch, is forgotten
+    /// with its epoch's labels, as refusals are: the set stays bounded.
+    #[test]
+    fn a_hold_logged_once_is_forgotten_with_its_epoch() {
+        let dir = temp_dir("busy-logged");
+        let store = LabelStore::with_space(dir.clone(), ample_space());
+        let other = LabelStore::with_space(dir.clone(), ample_space());
+        let (member, leaf, n) = ([7u8; 32], b"leaf".as_slice(), 64u64);
+        let held = store
+            .admit(9, &member, leaf, n, Stage::Snapshot)
+            .expect("room");
+        assert!(other.admit(9, &member, leaf, n, Stage::Snapshot).is_none());
+        drop(held);
+        assert_eq!(
+            other.busy_logged.lock().unwrap().len(),
+            1,
+            "the hold is logged"
+        );
+        other.evict_before(10);
+        println!("REACH sector-floor");
+        assert!(
+            other.busy_logged.lock().unwrap().is_empty(),
+            "BUSY-PRUNED: a hold logged once outlived its epoch"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A leaf is labelled and kept only with [`DISK_MARGIN`] times its
     /// labels free above the floor, beside what the leaves being labelled
     /// have still to write; a refused leaf leaves no files, not even those an
@@ -6305,6 +6520,51 @@ mod tests {
         assert_eq!(kept.last_layer(), Some(last));
         drop(kept);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A leaf's column cap goes to disk through a file of its own, renamed
+    /// over the last, as its commitment and manifest do: never rewritten in
+    /// place, so a crash leaves the cap whole or absent, never torn. A link
+    /// at the cap's path when the labelling ends shows which: its other name
+    /// keeps its bytes unless the cap was written through it.
+    #[test]
+    fn a_column_cap_replaces_its_file_and_is_never_rewritten_in_place() {
+        let dir = temp_dir("cap-rename");
+        let outside = temp_dir("cap-rename-outside");
+        fs::create_dir_all(&outside).unwrap();
+        let store = LabelStore::with_space(dir.clone(), ample_space());
+        let (member, leaf, n) = ([8u8; 32], b"cap".as_slice(), 64u64);
+        let cap_path = store.leaf_dir(9, &member, leaf).join(format!("{n}.cap"));
+        let other = outside.join("other-name");
+        let admitted = store.admit(9, &member, leaf, n, Stage::Ahead).unwrap();
+        let linked = std::cell::Cell::new(false);
+        let labelled = admitted
+            .label_kept(&SdrParams::default(), &|| false, &|_| {
+                if !linked.replace(true) {
+                    fs::write(&other, b"untouched").unwrap();
+                    fs::hard_link(&other, &cap_path).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(linked.get(), "no layer ended");
+        assert!(matches!(
+            labelled,
+            Labelling::Labelled(Labelled { kept: true, .. })
+        ));
+        let through_link = fs::read(&other).unwrap();
+        eprintln!(
+            "REACH column cap write: other name holds {} bytes",
+            through_link.len()
+        );
+        assert_eq!(
+            through_link, b"untouched",
+            "CAP-REWRITTEN-IN-PLACE: the column cap was written into the file \
+             already at its path"
+        );
+        let cap = fs::read(&cap_path).unwrap();
+        assert!(quil_crypto::storage_proof::MerkleCap::from_bytes(&cap).is_some());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
 

@@ -1,4 +1,5 @@
 //! Local engine observations, with no allocation or reward inference.
+use quil_types::proto::diagnostics::WorkerBuild;
 use quil_types::proto::node::{SessionSeal, ShardRecovery, WorkerExecution};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -174,6 +175,36 @@ pub fn with_held_stores(
         }
     }
     executions
+}
+
+/// This process's source commit and whether tracked files differed from
+/// it, set once at start by the binary that read them ([`set_build_commit`]).
+static BUILD_COMMIT: std::sync::OnceLock<(Vec<u8>, bool)> = std::sync::OnceLock::new();
+
+/// Records this process's source commit for [`own_build`]: its object ID's
+/// bytes (empty when the build could not read one) and whether tracked
+/// files differed from it. The first call wins.
+pub fn set_build_commit(id: Vec<u8>, dirty: bool) {
+    let _ = BUILD_COMMIT.set((id, dirty));
+}
+
+/// [`set_build_commit`] recorded this process's commit.
+pub fn build_commit_recorded() -> bool {
+    BUILD_COMMIT.get().is_some()
+}
+
+/// The build this process runs, as its workers report it and the node's
+/// health report names it: the release, and the commit once
+/// [`set_build_commit`] recorded it.
+pub fn own_build() -> WorkerBuild {
+    let (commit, dirty) = BUILD_COMMIT.get().cloned().unwrap_or_default();
+    WorkerBuild {
+        version: quil_config::VERSION.to_vec(),
+        patch: quil_config::PATCH_NUMBER.into(),
+        subpatch: quil_config::SUBPATCH.parse().unwrap_or(0),
+        commit,
+        dirty,
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -414,8 +445,11 @@ impl SharedWorkerExecution {
         )
     }
 
+    /// The record, with the build this worker's process runs.
     pub fn snapshot(&self) -> WorkerExecution {
-        self.record.lock().unwrap().clone()
+        let mut execution = self.record.lock().unwrap().clone();
+        execution.build = Some(own_build());
+        execution
     }
 
     pub fn state(&self, state: &str, blocker: &str) {
@@ -559,6 +593,27 @@ impl SharedWorkerExecution {
         let mut s = self.record.lock().unwrap();
         let now = now_ms();
         update(s.recovery.get_or_insert_with(Default::default), now);
+        s.observed_unix_ms = now;
+    }
+
+    /// This worker applied frames `from` to `to` by resuming finalized
+    /// frames that waited for their GLOBAL frame: when a failed recovery
+    /// attempt is its last word on its shard (most often one that met the
+    /// same missing GLOBAL frame), record the resume as the outcome that
+    /// ends it, as an archive recovery that caught it up would. Otherwise
+    /// the last archive outcome stays shown.
+    pub(crate) fn resumed_held_frames(&self, from: u64, to: u64) {
+        let mut s = self.record.lock().unwrap();
+        let now = now_ms();
+        let Some(r) = s
+            .recovery
+            .as_mut()
+            .filter(|r| r.last_error_unix_ms > r.last_outcome_unix_ms)
+        else {
+            return;
+        };
+        r.last_outcome = format!("resumed held finalized frames {from} to {to}");
+        r.last_outcome_unix_ms = now;
         s.observed_unix_ms = now;
     }
 
@@ -856,14 +911,24 @@ const ANCHOR_FRAME_TEXTS: [&str; 2] = [
 ];
 
 /// Whether `error` names a GLOBAL frame a shard frame anchors to as
+/// unavailable ([`unavailable_anchor_frame`]).
+fn anchor_frame_unavailable(error: &str) -> bool {
+    unavailable_anchor_frame(error).is_some()
+}
+
+/// The GLOBAL frame a shard frame anchors to that `error` names as
 /// unavailable: one of [`ANCHOR_FRAME_TEXTS`], the frame's number, then
 /// "unavailable".
-fn anchor_frame_unavailable(error: &str) -> bool {
-    ANCHOR_FRAME_TEXTS.iter().any(|text| {
-        error.match_indices(text).any(|(at, _)| {
+pub(crate) fn unavailable_anchor_frame(error: &str) -> Option<u64> {
+    ANCHOR_FRAME_TEXTS.iter().find_map(|text| {
+        error.match_indices(text).find_map(|(at, _)| {
             let rest = &error[at + text.len()..];
             let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            digits > 0 && rest[digits..].starts_with(" unavailable")
+            if digits > 0 && rest[digits..].starts_with(" unavailable") {
+                rest[..digits].parse().ok()
+            } else {
+                None
+            }
         })
     })
 }
@@ -1676,6 +1741,30 @@ mod restart_readiness_tests {
 mod tests {
     use super::*;
 
+    /// Each report names the build the worker's process runs: the release
+    /// the node's health report gives, and its source commit once recorded.
+    #[test]
+    fn a_worker_reports_the_build_its_process_runs() {
+        let shared = SharedWorkerExecution::default();
+        let before = shared.snapshot().build.expect("worker_build_absent");
+        assert_eq!(
+            (before.version.as_slice(), before.patch, before.commit.len()),
+            (
+                &quil_config::VERSION[..],
+                u32::from(quil_config::PATCH_NUMBER),
+                0
+            ),
+            "worker_build_release"
+        );
+        set_build_commit(vec![0x12; 20], true);
+        let after = shared.snapshot().build.expect("worker_build_absent");
+        assert_eq!(
+            (after.commit, after.dirty),
+            (vec![0x12; 20], true),
+            "worker_build_commit"
+        );
+    }
+
     /// A worker whose store latched reads as blocked by it, with or without
     /// an engine; others keep their engine's report.
     #[test]
@@ -2395,6 +2484,7 @@ mod tests {
     /// port, and attempts are counted under the class.
     #[tokio::test]
     async fn a_missing_anchor_frame_is_its_own_class() {
+        println!("REACH anchor_wait");
         let anchor = "storage frame: anchored global frame 120 unavailable for ρ_N \
             (latest local global frame: 118)";
         for error in [
@@ -2417,6 +2507,11 @@ mod tests {
                 "anchor_frame_missing",
                 "anchor_unclassed: {error}"
             );
+            assert_eq!(
+                unavailable_anchor_frame(&error),
+                Some(120),
+                "anchor_unnumbered: {error}"
+            );
         }
         // Only the anchor frame's own unavailability: another word after
         // its number, or "unavailable" elsewhere, is not this class.
@@ -2426,6 +2521,7 @@ mod tests {
             "execution unavailable: anchored global frame of the parent is unknown",
         ] {
             assert_ne!(failure_class(error), "anchor_frame_missing", "{error}");
+            assert_eq!(unavailable_anchor_frame(error), None, "{error}");
         }
         let (scope, action) = failure_guidance("anchor_frame_missing");
         assert_eq!(scope, "this node");

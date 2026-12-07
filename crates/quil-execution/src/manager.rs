@@ -262,6 +262,9 @@ impl ProofFailures {
     }
 }
 
+/// [`CommitOutlook::Settled`]'s reason for a bundle the commit decided whole.
+pub const EVERY_REQUEST_DECIDED: &str = "every request already decided";
+
 /// What the global commit can make of a canonical bundle, read ahead of it
 /// from this node's GLOBAL view and shard store
 /// ([`ExecutionEngineManager::commit_outlook`]).
@@ -271,7 +274,11 @@ pub enum CommitOutlook {
     Open,
     /// Decided, or an operation can only be rejected (see
     /// [`ArrivalRefusal::Rejected`]): no shard needs to verify or propose it.
-    Settled,
+    /// Carries which: the reason the commit would record for the operation
+    /// it can only reject ([`Standing::reason`]), else [`EVERY_REQUEST_DECIDED`].
+    ///
+    /// [`Standing::reason`]: crate::token_intrinsic::global_commit::Standing::reason
+    Settled(&'static str),
     /// An operation names what this node does not hold yet (see
     /// [`ArrivalRefusal::Pending`]): verifying or proposing it waits until
     /// this node holds it; a later GLOBAL frame may settle it either way.
@@ -1380,13 +1387,15 @@ impl ExecutionEngineManager {
             let mut pending = false;
             for request in bundle.requests.iter().flatten() {
                 match Self::request_standing(&state, shard, &application, request) {
-                    Some(Standing::Lasting(_)) => return CommitOutlook::Settled,
+                    Some(lasting @ Standing::Lasting(_)) => {
+                        return CommitOutlook::Settled(lasting.reason())
+                    }
                     Some(Standing::Pending(_)) => pending = true,
                     None => {}
                 }
             }
             if Self::all_decided(&state, &application, &bundle) {
-                return CommitOutlook::Settled;
+                return CommitOutlook::Settled(EVERY_REQUEST_DECIDED);
             }
             if pending {
                 CommitOutlook::Pending
@@ -1772,6 +1781,14 @@ impl ExecutionEngineManager {
         self.crdt.clone()
     }
 
+    /// The seals and settlements among a GLOBAL message's storage epoch
+    /// proofs that this state holds applied
+    /// ([`crate::global_intrinsic::storage_epoch_proof::applied_seat_parts`]).
+    pub fn applied_seat_parts(&self, message: &[u8]) -> Vec<quil_types::execution::SeatPartChange> {
+        let state = crate::hypergraph_state::HypergraphState::new(self.crdt());
+        crate::global_intrinsic::storage_epoch_proof::applied_seat_parts(&state, message)
+    }
+
     /// Reads the engines until the returned guard drops, as a gossip
     /// validation or an RPC cost query does.
     #[cfg(any(test, feature = "testing-stubs"))]
@@ -1792,6 +1809,26 @@ impl ExecutionEngineManager {
             assert!(panicked.is_err());
         });
         assert!(self.engines.is_poisoned());
+    }
+
+    /// Wraps the engine `name` so it records the execution context of every
+    /// message it processes: how a caller's frame reaches the engines.
+    #[cfg(any(test, feature = "testing-stubs"))]
+    pub fn record_contexts_for_test(
+        &self,
+        name: &str,
+    ) -> Arc<std::sync::Mutex<Vec<quil_types::execution::FrameExecutionContext>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engines = self.engines.write().unwrap();
+        let inner = engines.remove(name).expect("a registered engine");
+        engines.insert(
+            name.into(),
+            Box::new(crate::testing::ContextRecorder {
+                inner,
+                seen: seen.clone(),
+            }),
+        );
+        seen
     }
 
     /// Shard metadata bound to this manager's execution state.
@@ -2191,6 +2228,7 @@ impl ExecutionEngineManager {
                 finalized_global_frame: None,
                 venue: None,
                 shard: quil_types::execution::ShardPath::WHOLE,
+                pomw_basis: None,
             },
             fee_multiplier,
             address,
@@ -4615,6 +4653,7 @@ mod tests {
             finalized_global_frame: Some(913),
             shard: ShardPath::WHOLE,
             venue: Some(Venue::Application),
+            pomw_basis: None,
         };
         // Refused by the check, by a frame's dispatch with the same error, and
         // on the QUIL token by the whole execution path.
@@ -5324,6 +5363,7 @@ mod tests {
             finalized_global_frame: Some(913),
             venue: None,
             shard: quil_types::execution::ShardPath::WHOLE,
+            pomw_basis: None,
         };
         m.process_message_with_context(context, &BigInt::from(0), &domains::QUIL_TOKEN, b"")
             .unwrap();
@@ -5337,7 +5377,8 @@ mod tests {
                     frame_number: 8,
                     finalized_global_frame: None,
                     venue: None,
-                    shard: quil_types::execution::ShardPath::WHOLE
+                    shard: quil_types::execution::ShardPath::WHOLE,
+                    pomw_basis: None,
                 }
             ]
         );

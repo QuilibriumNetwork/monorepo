@@ -758,6 +758,37 @@ async fn a_replayed_shield_a_proposal_dropped_takes_no_coin_again() {
     );
 }
 
+/// A frame carrying a shield bundle twice takes the first copy and refuses
+/// the repeat as already applied. Consuming the refused repeat must not free
+/// the coin the taken copy claims: until the global commit decides the taken
+/// shield, a shield of another statement of the coin is refused. Fails with
+/// "COIN FREED" while consuming the repeat forgets the taken copy's claim.
+#[tokio::test]
+async fn a_refused_repeat_of_a_taken_shield_keeps_its_coin() {
+    let mut rig = rig(half(false), Proofs::Refuting);
+    rig.engine
+        .handle_prover_message(&bundle(vec![formed_shield_with(&rig, 1, &[])]));
+    let held = rig
+        .collector
+        .snapshot_for_execution(u64::MAX, usize::MAX, usize::MAX)
+        .unwrap();
+    assert_eq!(held.len(), 1, "setup: the shield is collected");
+    super::consume_materialized(&rig.collector, &held, &held, &[]);
+    assert_eq!(
+        rig.collector.total_pending(),
+        0,
+        "setup: the frame consumed the shield and its repeat"
+    );
+    rig.engine
+        .handle_prover_message(&bundle(vec![formed_shield_with(&rig, 2, &[])]));
+    let pending = rig.collector.total_pending();
+    assert!(
+        pending == 0,
+        "COIN FREED: a shield of another statement of the coin was collected ({pending} \
+         held) after a frame took a shield of it and refused that shield's repeat"
+    );
+}
+
 /// A fresh copy of a replayed shield's statement submitted while a proposal
 /// drops the replayed shield (between the drop's steps, so not reachable
 /// from a test but by a hook) must not take the coin: the statement is
@@ -1078,22 +1109,41 @@ async fn arrivals_no_turn_routes_leave_no_routing_stamp() {
 /// stamps, and only those an hour old. A peer refilling the rank's count cap
 /// with tiny junk shields of this shard leaves a stamp per shield, past
 /// anything the mempool holds, for as long as it keeps sending.
+///
+/// The clock starts full with earlier refills' stamps, written by the arrival
+/// path's own stamping: sent through the arrival path, each shield costs
+/// about 2 ms in a debug build (its commit outlook and arrival checks), and
+/// two refills of the count cap took 20 to 24 minutes in CI. Two refills
+/// through the arrival path follow.
 #[tokio::test]
 async fn reproduces_routing_stamps_outliving_the_mempool() {
     const COUNT_CAP: usize = 65_536;
+    const REFILL: usize = 1_024;
     let mut rig = rig(half(true), Proofs::Unconfigured);
+    let stamped = |rig: &Rig| rig.engine.routing_seen.lock().unwrap().len();
+    // Earlier refills' stamps, of bundles the mempool let go, under an hour
+    // old.
+    let now = std::time::Instant::now();
+    for n in 0..COUNT_CAP as u64 {
+        stamp_arrival(&rig.engine.routing_seen, &n.to_be_bytes(), now);
+    }
+    assert_eq!(
+        stamped(&rig),
+        COUNT_CAP,
+        "rig check: the earlier refills' stamps"
+    );
     let mine = [0xbf; 32];
     let mut n = 0u64;
     for fill in 1..=2u64 {
-        for _ in 0..COUNT_CAP {
+        for _ in 0..REFILL {
             n += 1;
             rig.engine
                 .handle_prover_message(&bundle(vec![junk_shield(n, mine, 0)]));
         }
         assert_eq!(
             rig.collector.total_pending(),
-            COUNT_CAP,
-            "rig check: fill {fill} did not reach the rank's count cap"
+            REFILL,
+            "rig check: fill {fill} was not collected"
         );
         // The mempool lets them go once their rank leaves the retention
         // window, as a later collection or a finalized frame's prune does.
@@ -1104,12 +1154,12 @@ async fn reproduces_routing_stamps_outliving_the_mempool() {
             "rig check: fill {fill} did not age out"
         );
     }
-    let stamps = rig.engine.routing_seen.lock().unwrap().len();
+    let stamps = stamped(&rig);
     assert!(
         stamps <= COUNT_CAP,
         "{stamps} arrival stamps kept while the mempool holds nothing, \
-         {} past the rank's count cap: each refill by a peer adds {COUNT_CAP} more, \
-         and no turn prunes a stamp under an hour old",
+         {} past the rank's count cap: each shield a peer refills it with adds \
+         one more, and no turn prunes a stamp under an hour old",
         stamps - COUNT_CAP
     );
 }

@@ -2,7 +2,7 @@
 //! logical shard ownership. Leases prevent two concurrent leaves selecting the
 //! same physical sector; GLOBAL independently enforces that invariant.
 use super::*;
-use crate::storage_labels::{LabelStore, Labelling, Stage};
+use crate::storage_labels::{LabelStore, Labelling, Refusal, Stage};
 use quil_crypto::{
     persistent_storage as sector, storage_hash as hash,
     storage_proof::{self as proof, LabelSource, MerkleCap, Node, Tree},
@@ -11,8 +11,21 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
+
+/// An expected wait of a leaf's encode: on GLOBAL certifying its sector
+/// ([`UNCERTIFIED`]), or on a sector initialization slot; or of a sector's
+/// set-up or repair on the labelling holding its count
+/// ([`Refusal::Busy`]). Its storage job
+/// logs it as one, never as a failure at each retry (2026-11-19: on a
+/// 9-seat node the two were 55 failure warns in 12 hours).
+fn waiting(what: &str) -> QuilError {
+    QuilError::StorageWaiting(what.into())
+}
 
 fn io(error: std::io::Error) -> QuilError {
     unavailable(format!("persistent sector: {error}"))
@@ -33,9 +46,17 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .create_new(true)
         .open(&tmp)
         .map_err(io)?;
-    file.write_all(bytes).map_err(io)?;
-    file.sync_all().map_err(io)?;
-    fs::rename(&tmp, path).map_err(io)?;
+    // Failed, it removes its own file: a write retried at every poll left
+    // one more at each (2026-11-20).
+    if let Err(error) = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, path))
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(io(error));
+    }
     File::open(path.parent().unwrap())
         .and_then(|f| f.sync_all())
         .map_err(io)
@@ -66,6 +87,261 @@ fn sector_directory(path: &Path) -> bool {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The file a sector's [`Relabel`] is kept in, with the certificate it is
+/// for.
+const RELABEL: &str = "relabel";
+
+/// A sector's certificate proof made without labels kept failed, as a
+/// certificate whose columns differ from its labels fails it (2026-11-20:
+/// below the labels' disk floor such a sector labelled itself again at
+/// every poll to fail the same proof). It is labelled again once, as kept
+/// labels found damaged are, and takes the certificate its labels give;
+/// one whose labels give that same certificate is given up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relabel {
+    /// Labelled again ([`initialize`]) before any other proof.
+    Asked = 0,
+    /// Labelled again to this same certificate: one more failed proof
+    /// gives it up.
+    Done = 1,
+    /// No proof is made for it without labels kept: it is set up again at
+    /// each poll, so its labels are kept once there is room for them, and
+    /// it is proven from them.
+    GivenUp = 2,
+}
+
+/// What moves a sector's [`Relabel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelabelEvent {
+    /// Its certificate proof made without labels kept failed.
+    UnkeptProofFailed,
+    /// It was labelled again, to the same certificate or to another.
+    Relabelled { same: bool },
+    /// A certificate proof for it was made, with labels kept or not.
+    Proven,
+}
+
+/// What a poll does for a sector with no labels kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnkeptStep {
+    /// Prove it, labelled where the proof needs it.
+    Prove,
+    /// Label it again first ([`initialize`]).
+    Relabel,
+    /// Set it up again, so its labels are kept once there is room for
+    /// them; no proof is made before they are.
+    KeepLabels,
+}
+
+impl Relabel {
+    /// Where a sector stands after `event`, from `state`: the one owner of
+    /// every move, each state with its exit. A proof made ends every state.
+    fn after(state: Option<Relabel>, event: RelabelEvent) -> Option<Relabel> {
+        match (state, event) {
+            (_, RelabelEvent::Proven) => None,
+            (None, RelabelEvent::UnkeptProofFailed) => Some(Relabel::Asked),
+            (Some(Relabel::Done), RelabelEvent::UnkeptProofFailed) => Some(Relabel::GivenUp),
+            (Some(Relabel::Asked), RelabelEvent::Relabelled { same: true }) => Some(Relabel::Done),
+            (Some(Relabel::Asked), RelabelEvent::Relabelled { same: false }) => None,
+            // No proof without labels kept is made while asked or given up,
+            // and only an asked sector is labelled again for its state.
+            (state, _) => state,
+        }
+    }
+    /// What a poll does for a sector in `state` with no labels kept.
+    fn unkept_step(state: Option<Relabel>) -> UnkeptStep {
+        match state {
+            None | Some(Relabel::Done) => UnkeptStep::Prove,
+            Some(Relabel::Asked) => UnkeptStep::Relabel,
+            Some(Relabel::GivenUp) => UnkeptStep::KeepLabels,
+        }
+    }
+}
+
+/// Sectors whose [`Relabel`] could not be written, as a full disk refuses
+/// it, by directory: the certificate and the state they were to take. No
+/// proof is made for them without labels kept, nor are they labelled
+/// again, until that state is written (2026-11-20: unwritten, each poll
+/// labelled the sector in memory to fail the same proof).
+static UNMARKED: Mutex<std::collections::BTreeMap<PathBuf, (Vec<u8>, Relabel)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Why a sector is set up ([`setup_turn`]).
+#[derive(Clone, Copy)]
+enum SetupFor<'a> {
+    /// Its first setup: no certificate is on disk yet.
+    First,
+    /// Labelled again for its certificate on disk: its proof made without
+    /// labels kept failed ([`UnkeptStep::Relabel`]), or its last layer or
+    /// kept labels are damaged.
+    Again(&'a Sector),
+    /// To keep its labels, while refused room ([`UnkeptStep::KeepLabels`]).
+    KeepLabels(&'a Sector),
+    /// Its certificate proof: made without labels kept, it labels it in
+    /// full as a setup does ([`proof::prove_seal`]), or, its last layer
+    /// damaged or its proof failed, hands its turn to [`SetupFor::Again`];
+    /// made from labels kept, it reserves the labelling peak and reads and
+    /// hashes its whole last layer.
+    Prove(&'a Sector),
+}
+
+/// A sector's last setup ([`setup_due`]).
+struct SetupTried {
+    /// The certificate it was set up for; `None` for its first.
+    cert: Option<Vec<u8>>,
+    /// The epoch it began in.
+    began: u64,
+    /// Its [`Turn`] spent: `Some(None)` until a gate reads it, then the
+    /// epoch that gate ran in.
+    fruitless: Option<Option<u64>>,
+}
+
+/// Each sector's [`SetupTried`], by directory.
+static SETUP_TRIED: Mutex<std::collections::BTreeMap<PathBuf, SetupTried>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether the sector in `dir` is set up now, in `epoch`: the one gate of
+/// every way into a setup, and of its certificate proof ([`setup_turn`]).
+/// Each reserves its memory and labels the sector, or, refused room or
+/// damaged, reads and hashes its whole last layer (up to 2 GiB). One whose
+/// turn was spent ([`Turn`]) runs again, as does any other of the same
+/// certificate, only in an epoch after the one a gate first read that end
+/// in (2026-11-20: a first setup whose last layer could not be written, a
+/// relabel whose record could not, a run ending past its epoch, and a
+/// proof whose cache could not each labelled in full again at the next
+/// poll). One to keep its
+/// labels also runs once an epoch unless the free space read fits them,
+/// as room an admission makes ([`LabelStore::admit_or_refusal`]) is not
+/// read here.
+fn setup_due(store: &LabelStore, dir: &Path, setup: SetupFor, epoch: u64) -> bool {
+    let (cert, fits) = match setup {
+        SetupFor::First => (None, None),
+        SetupFor::Again(sector) | SetupFor::Prove(sector) => (Some(sector.cert.to_bytes()), None),
+        SetupFor::KeepLabels(sector) => (
+            Some(sector.cert.to_bytes()),
+            Some(
+                store
+                    .for_profile(sector.cert.profile)
+                    .sector_labels_fit(sector.cert.n),
+            ),
+        ),
+    };
+    let mut tried = SETUP_TRIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(last) = tried.get_mut(dir).filter(|last| last.cert == cert) {
+        if let Some(ended) = &mut last.fruitless {
+            if epoch <= *ended.get_or_insert(epoch) {
+                return false;
+            }
+        }
+        if fits == Some(false) && last.began == epoch {
+            return false;
+        }
+    }
+    let now = SetupTried {
+        cert,
+        began: epoch,
+        fruitless: None,
+    };
+    tried.insert(dir.to_owned(), now);
+    true
+}
+
+/// A sector's turn to be set up or proven, that [`setup_turn`] gave: it
+/// holds the sector's `resuming` lock. Dropped, it is spent: the next of
+/// the same certificate runs only in an epoch after the one a gate first
+/// reads that in ([`setup_due`]), unless [`Turn::end`] refunded it first.
+/// Each way out of its work, an error or one not named here, so costs at
+/// most an epoch, never a full labelling or a last layer read at every
+/// poll (2026-11-21: a turn stayed free unless its way out recorded its
+/// end, and each way out that did not repeated that work at every poll).
+struct Turn {
+    dir: PathBuf,
+    /// The certificate set up again or proven; `None` for a first setup.
+    cert: Option<sector::Certificate>,
+    refunded: std::sync::atomic::AtomicBool,
+    _lock: File,
+}
+
+impl Turn {
+    /// End the turn on `result`, the one classifier of how its work ended:
+    /// refunded, so the next is due at once, for a wait or a stop, which
+    /// goes on from the whole layers it kept, or its goal reached (`goal`
+    /// of what it made); spent otherwise.
+    fn end<T>(&self, result: &Result<T>, goal: impl FnOnce(&T) -> bool) {
+        let refunded = match result {
+            Ok(made) => goal(made),
+            Err(QuilError::StorageWaiting(_) | QuilError::StorageWorkStopped(_)) => true,
+            Err(_) => false,
+        };
+        self.refunded
+            .store(refunded, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// End a setup's turn. Its goal: the sector set up the first time, or,
+    /// set up again, another certificate or its labels kept (`kept`). One
+    /// refused room before it labelled (`labelled` false) waits for room,
+    /// as the gate paces it by its room probe ([`setup_due`]).
+    fn set_up(&self, result: &Result<Sector>, labelled: bool, kept: impl FnOnce(&Sector) -> bool) {
+        self.end(result, |sector| match &self.cert {
+            None => true,
+            Some(old) => sector.cert != *old || !labelled || kept(sector),
+        });
+    }
+
+    /// End a proof's turn: its goal is the proof made and cached.
+    fn proven(&self, result: &Result<Vec<u8>>) {
+        self.end(result, |_| true);
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.refunded.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(tried) = SETUP_TRIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&self.dir)
+        {
+            tried.fruitless = Some(None);
+        }
+    }
+}
+
+/// The turn of the sector in `dir` to be set up or proven, `None` while
+/// another holds it or none is due ([`setup_due`]).
+fn setup_turn(store: &LabelStore, dir: &Path, setup: SetupFor, epoch: u64) -> Result<Option<Turn>> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("resuming"))
+        .map_err(io)?;
+    if lock.try_lock().is_err() || !setup_due(store, dir, setup, epoch) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    if !matches!(setup, SetupFor::Prove(_)) {
+        tests::count_resume(dir);
+    }
+    let cert = match setup {
+        SetupFor::First => None,
+        SetupFor::Again(sector) | SetupFor::KeepLabels(sector) | SetupFor::Prove(sector) => {
+            Some(sector.cert)
+        }
+    };
+    Ok(Some(Turn {
+        dir: dir.to_owned(),
+        cert,
+        refunded: std::sync::atomic::AtomicBool::new(false),
+        _lock: lock,
+    }))
 }
 
 #[derive(Clone)]
@@ -133,10 +409,68 @@ impl Sector {
     fn last_matches(&self) -> bool {
         #[cfg(test)]
         tests::count_last_check(&self.dir);
-        self.last().is_ok_and(|last| {
-            let cap = MerkleCap::from_digests(&last, proof::seal_cap_height(self.cert.n));
-            cap.commitment(Tree::Replica) == self.cert.labels
-        })
+        self.last()
+            .is_ok_and(|last| last_commits(&last, &self.cert))
+    }
+    /// Where its proof made without labels kept stands, for its certificate
+    /// on disk ([`Relabel`]): `None` when its proof never failed so.
+    fn relabel(&self) -> Option<Relabel> {
+        let bytes = fs::read(self.dir.join(RELABEL)).ok()?;
+        let (state, cert) = bytes.split_last()?;
+        if *cert != self.cert.to_bytes()[..] {
+            return None;
+        }
+        [Relabel::Asked, Relabel::Done, Relabel::GivenUp]
+            .into_iter()
+            .find(|relabel| *relabel as u8 == *state)
+    }
+    /// Record where its proof made without labels kept stands, for its
+    /// certificate on disk.
+    fn mark_relabel(&self, relabel: Relabel) -> Result<()> {
+        let mut bytes = self.cert.to_bytes();
+        bytes.push(relabel as u8);
+        atomic(&self.dir.join(RELABEL), &bytes)
+    }
+    /// Record `relabel`, or with `None` remove its record.
+    fn set_relabel(&self, relabel: Option<Relabel>) -> Result<()> {
+        match relabel {
+            Some(relabel) => self.mark_relabel(relabel),
+            None => match fs::remove_file(self.dir.join(RELABEL)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(e)),
+                _ => Ok(()),
+            },
+        }
+    }
+    /// Move its [`Relabel`] on `event`, written, and an unwritten one
+    /// forgotten once a proof is made.
+    fn relabel_event(&self, event: RelabelEvent) -> Result<Option<Relabel>> {
+        let relabel = Relabel::after(self.relabel(), event);
+        self.set_relabel(relabel)?;
+        if event == RelabelEvent::Proven {
+            self.unmarked_written();
+        }
+        Ok(relabel)
+    }
+    /// The [`Relabel`] it was to take when that could not be written
+    /// ([`UNMARKED`]), for its certificate on disk.
+    fn unmarked(&self) -> Option<Relabel> {
+        let unmarked = UNMARKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (cert, relabel) = unmarked.get(&self.dir)?;
+        (*cert == self.cert.to_bytes()).then_some(*relabel)
+    }
+    fn hold_unmarked(&self, relabel: Relabel) {
+        UNMARKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.dir.clone(), (self.cert.to_bytes(), relabel));
+    }
+    fn unmarked_written(&self) {
+        UNMARKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.dir);
     }
     /// Whether a repair found the sector's labels, made again, to differ
     /// from its certificate: it is not labelled again, and no leaf is
@@ -153,9 +487,17 @@ fn reserve(
     epoch: u64,
     exact: u64,
 ) -> Result<(PathBuf, [u8; 32], u64)> {
-    try_reserve(store, member, leaf, epoch, exact)?
-        .ok_or_else(|| unavailable("sector initialization slots are occupied".into()))
+    try_reserve(store, member, leaf, epoch, exact)?.ok_or_else(|| waiting(SLOTS_OCCUPIED))
 }
+
+/// The refusal of a reservation while every sector initialization slot is
+/// held; the seal report classifies by it
+/// (`crate::seal_report::Reason::classify`).
+pub(crate) const SLOTS_OCCUPIED: &str = "sector initialization slots are occupied";
+
+/// The refusal of a sector's set-up while another task initializes it; the
+/// seal report classifies by it (`crate::seal_report::Reason::classify`).
+pub(crate) const INITIALIZING: &str = "sector initialization already runs";
 
 fn sector_lane(member: &[u8], id: &[u8; 32]) -> Vec<u8> {
     [b"persistent sector/".as_slice(), member, id].concat()
@@ -332,6 +674,7 @@ fn try_reserve(
     Ok(Some((dir, id, n)))
 }
 
+#[cfg(test)]
 fn initialize(
     store: &LabelStore,
     member: &[u8],
@@ -372,7 +715,7 @@ fn initialize_with_progress(
         .open(dir.join("initializing"))
         .map_err(io)?;
     if guard.try_lock().is_err() {
-        return Err(unavailable("sector initialization already runs".into()));
+        return Err(unavailable(INITIALIZING.into()));
     }
     let previous = Sector::load(dir.clone())?;
     if let Some(sector) = &previous {
@@ -401,31 +744,52 @@ fn initialize_with_progress(
     let (last, columns) = match kept {
         Some(pair) => pair,
         None => {
-            let Some(admitted) = store.admit(epoch, member, &id, n, Stage::Snapshot) else {
-                return Err(unavailable(
-                    "a new sector's labels not admitted to certify it: too little free disk \
-                     space, or the sector labelled already by another task or worker process"
-                        .into(),
-                ));
-            };
-            match admitted.label_kept(params, stop, layers)? {
-                Labelling::Labelled(labelled) if labelled.kept => (labelled.last, labelled.comm_c),
-                // Told to stop: it gave its memory back to more urgent work,
-                // or its caller stops. Not a failure: the next attempt goes
-                // on from the whole layers kept.
-                Labelling::Stopped { layers: kept } => {
-                    return Err(QuilError::StorageWorkStopped(format!(
-                        "initial labelling of sector {}, {kept} of {} whole layers kept to go \
-                         on from",
-                        hex::encode(id),
-                        params.layers
+            let labelled = match store.admit_or_refusal(epoch, member, &id, n, Stage::Snapshot) {
+                Ok(admitted) => match admitted.label_kept(params, stop, layers)? {
+                    // Kept, or labelled to its end past room that ran out
+                    // on the way and so not kept: the sector is set up
+                    // from them either way.
+                    Labelling::Labelled(labelled) => Some((labelled.last, labelled.comm_c)),
+                    // Told to stop: it gave its memory back to more urgent
+                    // work, or its caller stops. Not a failure: the next
+                    // attempt goes on from the whole layers kept.
+                    Labelling::Stopped { layers: kept } => {
+                        return Err(QuilError::StorageWorkStopped(format!(
+                            "initial labelling of sector {}, {kept} of {} whole layers kept \
+                             to go on from",
+                            hex::encode(id),
+                            params.layers
+                        )))
+                    }
+                    Labelling::Refused => None,
+                },
+                // The labelling that holds the count sets the sector up:
+                // an expected wait, logged as one by its job, not a failure.
+                Err(busy @ Refusal::Busy { .. }) => {
+                    return Err(waiting(&format!(
+                        "a new sector's labels not admitted to certify it: {busy}; it is set \
+                         up once that labelling ends"
                     )))
                 }
-                _ => {
-                    return Err(unavailable(
-                        "initial sector labelling could not be retained".into(),
-                    ))
+                // Below the disk floor, logged by the store once a sector
+                // and epoch: labelled where it is needed instead, as by a
+                // process that keeps no labels, its last layer kept as
+                // every sector's is. One set up so already is not labelled
+                // again: its proof labels it ([`poll_sector_certificates`]),
+                // unless that proof failed ([`Relabel::Asked`]).
+                Err(Refusal::Floor { .. }) => {
+                    if let Some(sector) = previous
+                        .as_ref()
+                        .filter(|s| s.relabel() != Some(Relabel::Asked) && s.last_matches())
+                    {
+                        return Ok(sector.clone());
+                    }
+                    None
                 }
+            };
+            match labelled {
+                Some(pair) => pair,
+                None => label_unkept(member, epoch, &id, n, params, stop, layers)?,
             }
         }
     };
@@ -476,7 +840,84 @@ fn initialize_with_progress(
         certified: false,
     };
     sector.save()?;
+    // Labelled again for a proof that failed: it is proven from the
+    // certificate its labels give, and given up should that same one fail.
+    if let Some(old) = previous.filter(|old| old.relabel() == Some(Relabel::Asked)) {
+        let same = old.cert == sector.cert;
+        sector.set_relabel(Relabel::after(
+            Some(Relabel::Asked),
+            RelabelEvent::Relabelled { same },
+        ))?;
+    }
     Ok(sector)
+}
+
+/// Label sector `id` at `n` nodes where it is needed, as by a process that
+/// keeps no labels: its last layer and column commitment, nothing on disk.
+/// Told to stop, it is a stop with nothing kept to go on from.
+fn label_unkept(
+    member: &[u8],
+    epoch: u64,
+    id: &[u8; 32],
+    n: u64,
+    params: &quil_crypto::sdr::SdrParams,
+    stop: &dyn Fn() -> bool,
+    layers: &dyn Fn(usize),
+) -> Result<(Vec<hash::Digest>, Node)> {
+    let key = quil_crypto::sdr::replica_key(member, id, epoch);
+    let labelled = proof::with_label_memory_budget(
+        crate::storage_jobs::label_scratch_bytes(n, params),
+        || proof::label_leaf_until(n, &key, params, &mut |index, _| layers(index + 1), stop),
+    );
+    let Some((last, columns)) = labelled else {
+        return Err(QuilError::StorageWorkStopped(format!(
+            "initial labelling of sector {} without labels kept, nothing kept to go on from",
+            hex::encode(id)
+        )));
+    };
+    let comm_c = MerkleCap::from_digests(&columns, proof::CAP_HEIGHT).commitment(Tree::Column);
+    Ok((last, comm_c))
+}
+
+/// A sector's certificate proof made without labels kept failed with
+/// `error`: the sector is labelled again once before another proof, and
+/// given up when its labels, made again, gave that same certificate
+/// ([`Relabel`]). Should that not be written, neither is done until it is
+/// ([`UNMARKED`]). The error, as the proof's caller reports it.
+fn unkept_proof_failed(sector: &Sector, target: u64, error: String) -> String {
+    let id = hex::encode(sector.cert.sector);
+    let relabel = match sector.relabel_event(RelabelEvent::UnkeptProofFailed) {
+        Ok(relabel) => relabel,
+        Err(marked) => {
+            let relabel = Relabel::after(sector.relabel(), RelabelEvent::UnkeptProofFailed);
+            if let Some(relabel) = relabel {
+                sector.hold_unmarked(relabel);
+            }
+            warn!(epoch = target, sector = %id, nodes = sector.cert.n, %error, %marked,
+                scope = "local",
+                action = "free disk space in this node's storage directory and check its disk; \
+                          the sector goes on once this is written or its labels are kept",
+                "an uncertified sector's certificate proof made without labels kept failed, \
+                 and that could not be written; until it is, the sector is neither proven nor \
+                 labelled again without labels kept");
+            return format!("{error}; not marked to be labelled again: {marked}");
+        }
+    };
+    if relabel == Some(Relabel::GivenUp) {
+        warn!(epoch = target, sector = %id, nodes = sector.cert.n, %error, scope = "local",
+            action = "free disk space above the labels' floor so its labels are kept, and \
+                      check this node's disk and memory if this recurs",
+            "an uncertified sector labelled again failed its certificate proof made without \
+             labels kept once more, with the same certificate; no proof is made for it until \
+             its labels are kept, which is tried at each poll");
+    } else {
+        warn!(epoch = target, sector = %id, nodes = sector.cert.n, %error, scope = "local",
+            action = "check this node's disk and its kernel log for I/O errors if this recurs",
+            "an uncertified sector's certificate proof made without labels kept failed, as a \
+             certificate written from damaged labels fails it; the sector is labelled again \
+             once and takes the certificate its labels give");
+    }
+    error
 }
 
 /// Write a sector's last layer whole, or leave the one there. Up to 2 GiB:
@@ -554,23 +995,34 @@ fn repair_last(store: &LabelStore, member: &[u8], epoch: u64, sector: &Sector) {
                 memory.wait_while_paused(&crate::storage_jobs::stopping);
                 crate::storage_jobs::stopping() || memory.yield_requested()
             };
-            let admitted = store
-                .admit(epoch, &member, &id, n, Stage::Snapshot)
-                .ok_or_else(|| {
-                    unavailable(
-                        "a sector's labels not admitted to repair it: too little free disk \
-                         space, or the sector labelled already by another task or worker process"
-                            .into(),
-                    )
-                })?;
-            let labelled = match admitted.label_kept(store.params(), &stop, &|_| {})? {
-                Labelling::Labelled(labelled) => labelled,
-                _ => return Err(unavailable("sector repair stopped".into())),
-            };
+            let (last, comm_c) =
+                match store.admit_or_refusal(epoch, &member, &id, n, Stage::Snapshot) {
+                    Ok(admitted) => match admitted.label_kept(store.params(), &stop, &|_| {})? {
+                        Labelling::Labelled(labelled) => (labelled.last, labelled.comm_c),
+                        _ => return Err(unavailable("sector repair stopped".into())),
+                    },
+                    // An expected wait, as at its set-up: repaired once
+                    // the labelling holding the count ends.
+                    Err(busy @ Refusal::Busy { .. }) => {
+                        return Err(waiting(&format!(
+                            "a sector's labels not admitted to repair it: {busy}"
+                        )))
+                    }
+                    // Below the disk floor, logged by the store: labelled
+                    // where it is needed instead, nothing kept; stopped as
+                    // the kept labelling stops.
+                    Err(Refusal::Floor { .. }) => {
+                        match label_unkept(&member, epoch, &id, n, store.params(), &stop, &|_| {}) {
+                            Err(QuilError::StorageWorkStopped(_)) => {
+                                return Err(unavailable("sector repair stopped".into()))
+                            }
+                            labelled => labelled?,
+                        }
+                    }
+                };
             store.release_certified_sector(epoch, &member, &id);
-            let cap = MerkleCap::from_digests(&labelled.last, proof::seal_cap_height(n));
-            if cap.commitment(Tree::Replica) != sector.cert.labels
-                || labelled.comm_c != sector.cert.columns
+            let cap = MerkleCap::from_digests(&last, proof::seal_cap_height(n));
+            if cap.commitment(Tree::Replica) != sector.cert.labels || comm_c != sector.cert.columns
             {
                 atomic(&sector.dir.join("repair-failed"), &sector.cert.to_bytes())?;
                 warn!(epoch, sector = %hex::encode(id), nodes = n, scope = "local",
@@ -583,7 +1035,7 @@ fn repair_last(store: &LabelStore, member: &[u8], epoch: u64, sector: &Sector) {
                     "relabelled sector differs from its certificate".into(),
                 ));
             }
-            write_last(&sector.dir, &labelled.last)?;
+            write_last(&sector.dir, &last)?;
             atomic(&sector.dir.join("cap"), &cap.to_bytes())?;
             info!(epoch, sector = %hex::encode(id), nodes = n,
                 "a certified sector was labelled again and its last layer rewritten");
@@ -675,16 +1127,21 @@ fn proof_inputs_whole(
     last: &[u8],
     cert: &sector::Certificate,
 ) -> bool {
-    let Some(last) = hash::digests_from_bytes(last) else {
-        return false;
-    };
-    if last.len() as u64 != cert.n {
-        return false;
-    }
-    let cap = MerkleCap::from_digests(&last, proof::seal_cap_height(cert.n));
-    cap.commitment(Tree::Replica) == cert.labels
-        && kept.comm_c == cert.columns
-        && kept.verified_last_layer() == Some(last)
+    whole_last(last, cert)
+        .is_some_and(|last| kept.comm_c == cert.columns && kept.verified_last_layer() == Some(last))
+}
+
+/// A sector's last layer, from its bytes on disk, when it commits to its
+/// certificate.
+fn whole_last(last: &[u8], cert: &sector::Certificate) -> Option<Vec<hash::Digest>> {
+    let last = hash::digests_from_bytes(last)?;
+    (last.len() as u64 == cert.n && last_commits(&last, cert)).then_some(last)
+}
+
+/// Whether a sector's last layer commits to its certificate's labels.
+fn last_commits(last: &[hash::Digest], cert: &sector::Certificate) -> bool {
+    MerkleCap::from_digests(last, proof::seal_cap_height(cert.n)).commitment(Tree::Replica)
+        == cert.labels
 }
 
 /// Whether a sector's cached certificate proof verifies as GLOBAL verifies
@@ -709,6 +1166,123 @@ fn proof_verifies(
     protocol::verify_certificate(member, &cert.sector, epoch, cert.n, &root, beacon, bytes).is_ok()
 }
 
+/// The refusal of a leaf's encode while its sector is not certified; the
+/// seal report classifies by it (`crate::seal_report::Reason::classify`).
+pub(crate) const UNCERTIFIED: &str = "sector certification must finish before data registration";
+
+/// Fail unless every leaf of `captured` has a certified sector to be
+/// encoded into ([`reserve`]), before any leaf asks for memory. The leaves
+/// of a seat encode side by side, and one without such a sector fails the
+/// seat's encode: a sibling waiting for memory meanwhile would make sector
+/// labelling ahead, that of the very sector it lacks perhaps, give its
+/// memory back for nothing (2026-11-18: on a 9-seat node, encodes held
+/// memory for up to 2928 s and then failed on a sibling's uncertified
+/// sector, while sector labelling stopped 25 times to give memory back).
+///
+/// A refusal is noted for the certificate poll, which reports where each
+/// sector of the seat stands ([`seat_waits_report`]).
+pub(super) fn sectors_certified(
+    captured: &Captured,
+    member: &[u8],
+    store: Option<&LabelStore>,
+) -> Result<()> {
+    let store = store
+        .ok_or_else(|| unavailable("persistent storage requires a sector directory".into()))?;
+    let certified = leaves_certified(captured, member, store);
+    note_seat_wait(captured, member, store, certified.as_ref().err());
+    certified
+}
+
+/// [`sectors_certified`], unnoted.
+fn leaves_certified(captured: &Captured, member: &[u8], store: &LabelStore) -> Result<()> {
+    for prefix in &captured.prefixes {
+        let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
+        let exact = captured.node_count(prefix)?;
+        let (dir, _, _) = reserve(store, member, &leaf, captured.epoch, exact)?;
+        if !Sector::load(dir)?.is_some_and(|sector| sector.certified) {
+            return Err(waiting(UNCERTIFIED));
+        }
+    }
+    Ok(())
+}
+
+/// How [`encode_leaf`] stored a leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeafStored {
+    /// Stored whole from the same source this epoch already: nothing
+    /// written.
+    Kept,
+    /// Aliased to an earlier epoch's replica of the same data and sector.
+    Aliased,
+    /// Encoded and written.
+    Written,
+}
+
+/// One persistent encode's leaves by how they were stored, and their
+/// replica bytes, for its summary line ([`Tally::log`]).
+#[derive(Default)]
+pub(super) struct Tally {
+    kept: AtomicU64,
+    kept_bytes: AtomicU64,
+    aliased: AtomicU64,
+    written: AtomicU64,
+    written_bytes: AtomicU64,
+}
+impl Tally {
+    pub(super) fn count(&self, n: u64, stored: LeafStored) {
+        let bytes = n.saturating_mul(proof::NODE_BYTES as u64);
+        let (leaves, total) = match stored {
+            LeafStored::Kept => (&self.kept, Some(&self.kept_bytes)),
+            LeafStored::Aliased => (&self.aliased, None),
+            LeafStored::Written => (&self.written, Some(&self.written_bytes)),
+        };
+        leaves.fetch_add(1, Ordering::Relaxed);
+        if let Some(total) = total {
+            total.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    /// One line per encode, completed or not: a retry after a failure
+    /// shows the leaves it kept rather than wrote again.
+    pub(super) fn log(&self, captured: &Captured, completed: bool, seconds: u64) {
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let (kept, aliased, written) = (get(&self.kept), get(&self.aliased), get(&self.written));
+        info!(epoch = captured.epoch, filter = %hex::encode(&captured.filter),
+            leaves = captured.prefixes.len(), completed,
+            leaves_not_reached = (captured.prefixes.len() as u64)
+                .saturating_sub(kept + aliased + written),
+            leaves_kept = kept, kept_bytes = get(&self.kept_bytes), leaves_aliased = aliased,
+            leaves_written = written, written_bytes = get(&self.written_bytes), seconds,
+            scope = "local",
+            "persistent storage encode: leaves this epoch already stored whole from the same \
+             data and sector are kept and not written again; `written_bytes` counts each \
+             written leaf's whole replica");
+    }
+}
+
+/// What `member`'s replica of a leaf encoded into the sector `cert`
+/// certifies is encoded from, recorded beside it
+/// ([`ReplicaStore::put_hash_source`]): the leaf's snapshot data and the
+/// sector, whose certificate commits to the labels it is encoded with.
+fn sector_leaf_source(
+    captured: &Captured,
+    member: &[u8],
+    prefix: &[u32],
+    cert: &sector::Certificate,
+) -> [u8; 32] {
+    use sha2::Digest as _;
+    let plan = quil_execution::global_intrinsic::storage_snapshot::encode_plan(&[(
+        captured.filter.clone(),
+        captured.plan.clone(),
+    )]);
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"quil/storage-snapshot/persistent-leaf-source/v1");
+    hash.update(captured.epoch.to_be_bytes());
+    hash.update(captured.fingerprint(member, prefix));
+    hash.update(cert.to_bytes());
+    hash.update(plan);
+    hash.finalize().into()
+}
+
 pub(super) fn encode_leaf(
     captured: &Captured,
     member: &[u8],
@@ -716,7 +1290,7 @@ pub(super) fn encode_leaf(
     replicas: &ReplicaStore,
     store: Option<&LabelStore>,
     stop: &(dyn Fn() -> bool + Sync),
-) -> Result<(u64, bool, usize)> {
+) -> Result<(u64, LeafStored)> {
     let store = store
         .ok_or_else(|| unavailable("persistent storage requires a sector directory".into()))?;
     if stop() {
@@ -727,18 +1301,34 @@ pub(super) fn encode_leaf(
     let (dir, id, n) = reserve(store, member, &leaf, captured.epoch, exact)?;
     let sector = Sector::load(dir)?
         .filter(|sector| sector.certified)
-        .ok_or_else(|| {
-            unavailable("sector certification must finish before data registration".into())
-        })?;
+        .ok_or_else(|| waiting(UNCERTIFIED))?;
     let fingerprint = captured.fingerprint(member, prefix);
+    // A leaf stored whole into this sector this epoch, before a failure
+    // later in the encode or a restart, would encode to the same replica:
+    // it is kept, unless a node of it no longer hashes up to its
+    // registration (2026-11-20: each retry of a seat's encode wrote every
+    // leaf stored before the failure again whole, 512 MB each, as an
+    // alias of the epoch's own leaf is refused).
+    let source = sector_leaf_source(captured, member, prefix, &sector.cert);
+    match replicas.stored_from(captured.epoch, &leaf, &source, stop) {
+        Ok(StoredFrom::Whole(_)) => {
+            replicas.note_snapshot(captured.epoch, &leaf, &fingerprint)?;
+            return Ok((n, LeafStored::Kept));
+        }
+        Ok(StoredFrom::Stopped) => return Err(unavailable("persistent snapshot stopped".into())),
+        Ok(StoredFrom::Damaged(why)) => damaged_leaf(captured, &leaf, &why),
+        Err(error) => damaged_leaf(captured, &leaf, &error.to_string()),
+        Ok(StoredFrom::Unrecorded | StoredFrom::Other) => {}
+    }
     if let Some(from) = replicas.snapshot_match(&leaf, &fingerprint)? {
         if let Some(old) = replicas.get_hash_leaf(from, &leaf)? {
             if sector::Registration::parse(&old.registration_root)
                 .is_some_and(|r| r.certificate(old.n) == sector.cert)
                 && replicas.alias_hash(captured.epoch, &leaf, from)?
             {
+                replicas.put_hash_source(captured.epoch, &leaf, &source)?;
                 replicas.note_snapshot(captured.epoch, &leaf, &fingerprint)?;
-                return Ok((n, true, 0));
+                return Ok((n, LeafStored::Aliased));
             }
         }
     }
@@ -797,8 +1387,16 @@ pub(super) fn encode_leaf(
         &root.to_bytes(),
     )?;
     replicas.put_data_cap(captured.epoch, &leaf, &encoded.data_cap)?;
+    replicas.put_hash_source(captured.epoch, &leaf, &source)?;
     replicas.note_snapshot(captured.epoch, &leaf, &fingerprint)?;
-    Ok((n, true, 0))
+    Ok((n, LeafStored::Written))
+}
+
+fn damaged_leaf(captured: &Captured, leaf: &[u8], why: &str) {
+    warn!(epoch = captured.epoch, filter = %hex::encode(&captured.filter),
+        leaf = %hex::encode(leaf), reason = %why, scope = "local",
+        action = "check this node's disk and store for errors; the leaf is encoded again",
+        "persistent storage encode found a leaf it stored this epoch damaged");
 }
 
 struct Source {
@@ -1071,6 +1669,10 @@ pub(crate) fn prewarm_sectors(
         crate::storage_jobs::ahead_place(),
         &sizes,
     );
+    // Each sector's setup in its turn ([`setup_turn`]), at the epoch of
+    // the newest GLOBAL frame seen, or else the epoch warmed.
+    let current = crate::storage_snapshot::global_frame()
+        .map_or(captured.epoch, quil_types::consensus::epoch_for_frame);
     let mut tasks = Vec::new();
     for (prefix, order) in captured.prefixes.iter().zip(orders) {
         let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
@@ -1087,9 +1689,12 @@ pub(crate) fn prewarm_sectors(
         if Sector::load(dir.clone())?.is_some() {
             continue;
         }
-        tasks.push((dir, id, n, order));
+        let Some(turn) = setup_turn(store, &dir, SetupFor::First, current)? else {
+            continue;
+        };
+        tasks.push((dir, id, n, order, turn));
     }
-    crate::storage_jobs::for_each_parallel(&tasks, |(dir, id, n, order)| {
+    crate::storage_jobs::for_each_parallel(&tasks, |(dir, id, n, order, turn)| {
         let gone = || crate::storage_jobs::stopping();
         let memory = crate::storage_jobs::reserve_ahead(
             crate::storage_labels::label_ahead_bytes(*n),
@@ -1098,11 +1703,24 @@ pub(crate) fn prewarm_sectors(
             &gone,
         )
         .ok_or_else(|| unavailable("sector warmup stopped".into()))?;
-        initialize(store, member, captured.epoch, dir.clone(), *id, *n, &|| {
-            memory.wait_while_paused(&gone);
-            gone() || memory.yield_requested()
-        })
-        .map_err(|error| memory.named_stop(error))?;
+        let labelled = std::sync::atomic::AtomicBool::new(false);
+        let ended = initialize_with_progress(
+            store,
+            member,
+            captured.epoch,
+            dir.clone(),
+            *id,
+            *n,
+            &|| {
+                memory.wait_while_paused(&gone);
+                gone() || memory.yield_requested()
+            },
+            &|_| labelled.store(true, std::sync::atomic::Ordering::Relaxed),
+        );
+        turn.set_up(&ended, labelled.into_inner(), |sector| {
+            store.holds(captured.epoch, member, &sector.cert.sector)
+        });
+        ended.map_err(|error| memory.named_stop(error))?;
         Ok(())
     })?;
     Ok(())
@@ -1263,9 +1881,25 @@ fn precommit_due(
 /// When a sector's certificate for `target` and `beacon_frame` was last
 /// sent, and how many times.
 fn certificate_sends(dir: &Path, target: u64, beacon_frame: u64) -> Option<(u64, u64)> {
+    let [sent_for, sent_beacon, at, sends] = certificate_sent_record(dir)?;
+    (sent_for == target && sent_beacon == beacon_frame).then_some((at, sends))
+}
+
+/// The epoch the sector in `dir` precommits for, as last written.
+fn stored_target(dir: &Path) -> Option<u64> {
+    fs::read(dir.join("capacity-target"))
+        .ok()
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_be_bytes)
+}
+
+/// The sector's last certificate send ([`certificate_sent`]): its target,
+/// beacon frame, frame and count of sends.
+fn certificate_sent_record(dir: &Path) -> Option<[u64; 4]> {
     let bytes = <[u8; 32]>::try_from(fs::read(dir.join("certificate-sent")).ok()?).ok()?;
-    let at = |i: usize| u64::from_be_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
-    (at(0) == target && at(1) == beacon_frame).then_some((at(2), at(3)))
+    Some(std::array::from_fn(|i| {
+        u64::from_be_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
+    }))
 }
 
 /// Whether a sector's certificate is sent at `frame`: at once the first
@@ -1293,12 +1927,31 @@ fn certificate_sent(dir: &Path, target: u64, beacon_frame: u64, frame: u64) -> R
     )
 }
 
+/// Label the sector in `dir` again in its proof's `turn`, which the
+/// relabel takes over ([`SetupFor::Again`]): it runs at once, not an epoch
+/// later at the gate's next turn, and its end, not the proof's, spends or
+/// refunds that turn. The one way a proof hands its turn to a relabel: a
+/// damaged last layer without labels kept, damaged kept labels, and a
+/// failed proof without labels kept asked to be labelled again.
+fn relabel_in_turn(
+    store: &'static LabelStore,
+    member: &[u8; 32],
+    dir: PathBuf,
+    turn: Turn,
+) -> Result<()> {
+    #[cfg(test)]
+    tests::count_resume(&dir);
+    resume_reserved_sector(store, member, dir, turn)
+}
+
 // A lost shard or a restart must not strand the pool behind an unfinished
-// reservation. Capacity is independent of that shard's data; finish it here.
+// reservation. Capacity is independent of that shard's data; finish it here,
+// in the `turn` given ([`setup_turn`]): any way out before its end spends it.
 fn resume_reserved_sector(
     store: &'static LabelStore,
     member: &[u8; 32],
     dir: PathBuf,
+    turn: Turn,
 ) -> Result<()> {
     let bytes = fs::read(dir.join("reservation")).map_err(io)?;
     if bytes.len() != 48 && bytes.len() != 52 {
@@ -1313,22 +1966,11 @@ fn resume_reserved_sector(
         .ok()
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| unavailable("sector directory identity".into()))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("resuming"))
-        .map_err(io)?;
-    if lock.try_lock().is_err() {
-        return Ok(());
-    }
     let member = *member;
     crate::storage_jobs::spawn(
         &sector_lane(&member, &id),
         "sector initialization",
         move || {
-            let _lock = lock;
             let order = crate::storage_jobs::AheadOrder {
                 deferrable: false,
                 seat_leaves: 1,
@@ -1342,11 +1984,24 @@ fn resume_reserved_sector(
                 &crate::storage_jobs::stopping,
             )
             .ok_or_else(|| unavailable("sector initialization stopped".into()))?;
-            initialize(store, &member, epoch, dir, id, n, &|| {
-                memory.wait_while_paused(&crate::storage_jobs::stopping);
-                crate::storage_jobs::stopping() || memory.yield_requested()
-            })
-            .map_err(|error| memory.named_stop(error))?;
+            let labelled = std::sync::atomic::AtomicBool::new(false);
+            let ended = initialize_with_progress(
+                store,
+                &member,
+                epoch,
+                dir.clone(),
+                id,
+                n,
+                &|| {
+                    memory.wait_while_paused(&crate::storage_jobs::stopping);
+                    crate::storage_jobs::stopping() || memory.yield_requested()
+                },
+                &|_| labelled.store(true, std::sync::atomic::Ordering::Relaxed),
+            );
+            turn.set_up(&ended, labelled.into_inner(), |sector| {
+                store.holds(epoch, &member, &sector.cert.sector)
+            });
+            ended.map_err(|error| memory.named_stop(error))?;
             Ok(())
         },
     );
@@ -1402,6 +2057,7 @@ fn slot_wait(
     target: u64,
     holder: &quil_execution::global_intrinsic::persistent_storage::PendingCertificate,
 ) {
+    use quil_execution::global_intrinsic::persistent_storage::CERTIFICATE_LATE_EPOCHS;
     let mut waits = SLOT_WAITS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1412,7 +2068,7 @@ fn slot_wait(
         SlotWait {
             sector: sector.cert.sector,
             since: current,
-            term: holder.epoch.saturating_add(2),
+            term: holder.epoch.saturating_add(CERTIFICATE_LATE_EPOCHS),
             holder: held,
             warned: None,
             seen: frame,
@@ -1442,7 +2098,9 @@ fn slot_wait(
     }
     if begun || wait.holder != held {
         wait.holder = held;
-        wait.term = wait.term.max(holder.epoch.saturating_add(2));
+        wait.term = wait
+            .term
+            .max(holder.epoch.saturating_add(CERTIFICATE_LATE_EPOCHS));
         info!(frame, sector = %id, target, held_by = %held_by, held_for = holder.epoch,
             ends_by = wait.term.saturating_add(1).min(target),
             "a sector's precommit waits: another precommit of this member holds its GLOBAL \
@@ -1471,6 +2129,259 @@ fn slot_waits_ended(root: &Path, frame: u64, current: u64) {
                  polled or removed");
             false
         });
+}
+
+/// Where a sector's certification stands after a poll
+/// ([`poll_sector_certificates`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CertStage {
+    Setup,
+    Certified,
+    CapFull,
+    SlotHeld,
+    Precommit,
+    Beacon,
+    Proving,
+    Relabel,
+    KeepLabels,
+    Sent,
+    Proof,
+    Failed,
+}
+
+impl CertStage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::Certified => "certified",
+            Self::CapFull => "cap_full",
+            Self::SlotHeld => "slot_held",
+            Self::Precommit => "precommit",
+            Self::Beacon => "beacon",
+            Self::Proving => "proving",
+            Self::Relabel => "relabel",
+            Self::KeepLabels => "keep_labels",
+            Self::Sent => "sent",
+            Self::Proof => "proof",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Setup => "its labels are made in a sector initialization turn",
+            Self::Certified => "it is certified",
+            Self::CapFull => "this member holds its sector cap in GLOBAL; a new seat opens room",
+            Self::SlotHeld => {
+                "its precommit waits for its GLOBAL slot, which another precommit of this \
+                 member holds"
+            }
+            Self::Precommit => "its precommit is sent; GLOBAL has not committed it",
+            Self::Beacon => "its precommit is committed; its proof waits for the beacon frame",
+            Self::Proving => "its certificate proof is queued or being made",
+            Self::Relabel => "it is labelled again before its proof",
+            Self::KeepLabels => "it is set up again, its labels kept, before its proof",
+            Self::Sent => {
+                "its certificate is sent; GLOBAL has not taken it, and it is resent at a \
+                 widening interval"
+            }
+            Self::Proof => "its certificate proof was started at this poll",
+            Self::Failed => "its poll fails; the hourly warn names why",
+        }
+    }
+}
+
+/// A seat whose encode the gate refused ([`sectors_certified`]): its
+/// leaves' sectors as the pool maps them (none for a leaf with none
+/// reserved), why, and the poll frames that first saw it and last logged it.
+struct SeatWait {
+    sectors: Vec<Option<[u8; 32]>>,
+    why: String,
+    since: Option<u64>,
+    logged: Option<u64>,
+    /// The grace warn was given: the wait is told once, and a later refusal
+    /// of the same seat and epoch neither re-arms nor repeats it.
+    warned: bool,
+}
+
+/// The seats waiting on their sectors, by pool, shard and epoch.
+type SeatWaits = std::collections::BTreeMap<(PathBuf, Vec<u8>, u64), SeatWait>;
+
+static SEAT_WAITS: Mutex<SeatWaits> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Each polled sector's stage and the poll frame it entered it, by
+/// directory.
+static SECTOR_STAGES: Mutex<std::collections::BTreeMap<PathBuf, (CertStage, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// How often a seat's continuing wait on its sectors is logged again: about
+/// ten minutes at 10 s frames.
+const SEAT_WAIT_LOG_FRAMES: u64 = 60;
+
+/// Note the gate's verdict on `captured`'s seat: a wait (`refused`) with its
+/// leaves' sectors, or its end.
+fn note_seat_wait(
+    captured: &Captured,
+    member: &[u8],
+    store: &LabelStore,
+    refused: Option<&QuilError>,
+) {
+    let root = home(store, member);
+    let key = (root.clone(), captured.filter.clone(), captured.epoch);
+    let mut waits = SEAT_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(QuilError::StorageWaiting(why)) = refused else {
+        if refused.is_none() {
+            waits.remove(&key);
+        }
+        return;
+    };
+    if waits.get(&key).is_some_and(|wait| wait.warned) {
+        return;
+    }
+    // Read only: the gate reserved what it reached, and a leaf past it
+    // keeps no sector until its turn.
+    let sectors = captured
+        .prefixes
+        .iter()
+        .map(|prefix| {
+            let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
+            fs::read(root.join(format!("leaf-{}", hex::encode(digest(&leaf)))))
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        })
+        .collect();
+    let wait = waits.entry(key).or_insert_with(|| SeatWait {
+        sectors: Vec::new(),
+        why: String::new(),
+        since: None,
+        logged: None,
+        warned: false,
+    });
+    wait.sectors = sectors;
+    wait.why.clone_from(why);
+}
+
+/// A seat's sectors by stage, for its wait line.
+#[derive(Debug, PartialEq, Eq)]
+struct SeatSectors {
+    /// Stage names with counts, as `precommit 2, unreserved 1`.
+    stages: String,
+    /// The sector longest in a stage short of certified: its id, stage and
+    /// the poll frame it entered it.
+    oldest: Option<([u8; 32], CertStage, u64)>,
+}
+
+fn seat_sectors(
+    root: &Path,
+    sectors: &[Option<[u8; 32]>],
+    known: &std::collections::BTreeMap<PathBuf, (CertStage, u64)>,
+) -> SeatSectors {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    let mut oldest: Option<([u8; 32], CertStage, u64)> = None;
+    for sector in sectors {
+        let name = match sector {
+            None => "unreserved",
+            Some(id) => match known.get(&root.join(hex::encode(id))) {
+                None => "unpolled",
+                Some(&(stage, since)) => {
+                    if stage != CertStage::Certified
+                        && oldest.is_none_or(|(_, _, first)| since < first)
+                    {
+                        oldest = Some((*id, stage, since));
+                    }
+                    stage.name()
+                }
+            },
+        };
+        *counts.entry(name).or_default() += 1;
+    }
+    let stages = counts
+        .iter()
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    SeatSectors { stages, oldest }
+}
+
+/// Record the stage of each sector of `root` the poll at `frame` reached,
+/// and report each seat waiting on them: once as the poll first sees it,
+/// then every [`SEAT_WAIT_LOG_FRAMES`] while it waits, and a warn, ending
+/// its report, once the wait reaches the renewal's grace frame, past which
+/// the seat registers no storage that epoch.
+fn seat_waits_report(root: &Path, frame: u64, stages: Vec<(PathBuf, CertStage)>) {
+    let mut known = SECTOR_STAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.retain(|dir, _| dir.parent() != Some(root) || stages.iter().any(|(d, _)| d == dir));
+    for (dir, stage) in stages {
+        let entry = known.entry(dir).or_insert((stage, frame));
+        if entry.0 != stage {
+            *entry = (stage, frame);
+        }
+    }
+    let mut waits = SEAT_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    waits.retain(|(pool, filter, epoch), wait| {
+        if pool != root {
+            return true;
+        }
+        // The registration's epoch is over: its wait goes with it.
+        if frame >= epoch.saturating_mul(quil_types::consensus::epoch_length_frames()) {
+            return false;
+        }
+        let since = *wait.since.get_or_insert(frame);
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(*epoch);
+        let seat = seat_sectors(root, &wait.sectors, &known);
+        let (oldest_sector, oldest_stage, oldest_frames, reason) = match seat.oldest {
+            Some((id, stage, entered)) => (
+                hex::encode(id),
+                stage.name(),
+                frame.saturating_sub(entered),
+                stage.reason(),
+            ),
+            None => (
+                String::new(),
+                "none",
+                0,
+                "no sector of its leaves is polled yet",
+            ),
+        };
+        if wait.warned {
+            return true;
+        }
+        if frame >= grace_frame {
+            warn!(frame, filter = %hex::encode(filter), epoch, grace_frame,
+                waited_frames = frame.saturating_sub(since), leaves = wait.sectors.len(),
+                stages = %seat.stages, oldest_sector = %oldest_sector, oldest_stage = %oldest_stage,
+                oldest_stage_frames = oldest_frames, reason, why = %wait.why, scope = "local",
+                action = "read the oldest sector's stage: a precommit or certificate GLOBAL \
+                          has not taken is GLOBAL's, a setup or proof this node's",
+                "a seat's storage encode waited for sector certification past the renewal's \
+                 grace frame: the seat renews without a storage registration this epoch, and \
+                 the next epoch's encode waits on the same sectors unless they certify");
+            wait.warned = true;
+            return true;
+        }
+        if wait
+            .logged
+            .is_some_and(|at| frame < at.saturating_add(SEAT_WAIT_LOG_FRAMES))
+        {
+            return true;
+        }
+        wait.logged = Some(frame);
+        info!(frame, filter = %hex::encode(filter), epoch,
+            waited_frames = frame.saturating_sub(since), leaves = wait.sectors.len(),
+            stages = %seat.stages, oldest_sector = %oldest_sector, oldest_stage = %oldest_stage,
+            oldest_stage_frames = oldest_frames, reason, why = %wait.why,
+            frames_left = grace_frame.saturating_sub(frame), scope = "local", action = "wait",
+            "a seat's storage encode waits for sector certification: its leaves' sectors by \
+             stage, and the one longest in its stage with why (logged as first seen, then \
+             every 60 frames while it waits; a warn if it outlasts the renewal's grace frame)");
+        true
+    });
 }
 
 /// Poll committed GLOBAL records, never execution's speculative overlay.
@@ -1518,10 +2429,12 @@ pub(crate) fn poll_sector_certificates(
     let snapshot = global.capture_committed_snapshot()?;
     // One sector at a time: a sector that cannot be read, or that differs
     // from GLOBAL, is skipped and never holds back the others.
-    let poll_one = |entry: fs::DirEntry| -> Result<()> {
+    let poll_one = |entry: fs::DirEntry| -> Result<CertStage> {
         let Some(mut sector) = Sector::load(entry.path())? else {
-            resume_reserved_sector(store, member, entry.path())?;
-            return Ok(());
+            if let Some(turn) = setup_turn(store, &entry.path(), SetupFor::First, current)? {
+                resume_reserved_sector(store, member, entry.path(), turn)?;
+            }
+            return Ok(CertStage::Setup);
         };
         let initialized = fs::read(sector.dir.join("reservation")).map_err(io)?;
         let cache_epoch = u64::from_be_bytes(
@@ -1542,11 +2455,21 @@ pub(crate) fn poll_sector_certificates(
             if !sector.certified {
                 sector.certified = true;
                 sector.save()?;
+                // Sends of the certificate for the target on disk, not of an
+                // earlier one.
+                let target = stored_target(&sector.dir);
+                let sends = certificate_sent_record(&sector.dir)
+                    .filter(|[sent_for, ..]| Some(*sent_for) == target)
+                    .map(|[.., sends]| sends);
+                info!(frame, sector = %hex::encode(sector.cert.sector), nodes = sector.cert.n,
+                    sends = %sends.map_or_else(|| "unknown".to_string(), |n| n.to_string()),
+                    "sector certificate committed: GLOBAL holds this sector's capacity \
+                     certificate; it is sent no more");
             }
             store
                 .for_profile(sector.cert.profile)
                 .release_certified_sector(cache_epoch, member, &sector.cert.sector);
-            return Ok(());
+            return Ok(CertStage::Certified);
         }
         // A disk flag is only a hint. Authority always comes from GLOBAL.
         if sector.certified {
@@ -1565,13 +2488,10 @@ pub(crate) fn poll_sector_certificates(
                     "sector certification waits: this member holds its sector cap; a new \
                      seat opens room, and certified sectors keep serving leaves they fit");
             }
-            return Ok(());
+            return Ok(CertStage::CapFull);
         }
         let target_path = sector.dir.join("capacity-target");
-        let previous = fs::read(&target_path)
-            .ok()
-            .and_then(|b| <[u8; 8]>::try_from(b).ok())
-            .map(u64::from_be_bytes);
+        let previous = stored_target(&sector.dir);
         // A target is written as the next epoch, or the first, and kept
         // two epochs past it at most: one past both is damage.
         let next = first.max(current.saturating_add(1));
@@ -1581,7 +2501,9 @@ pub(crate) fn poll_sector_certificates(
                 "a sector's precommit target on disk is past the next epoch, as a damaged \
                  file leaves it; it precommits for the next epoch instead");
         }
-        let kept = previous.filter(|e| current <= e.saturating_add(2) && *e <= next);
+        let kept = previous.filter(|e| {
+            current <= e.saturating_add(protocol::CERTIFICATE_LATE_EPOCHS) && *e <= next
+        });
         // A target the epoch has reached keeps its window only with a
         // committed precommit, whose certificate GLOBAL takes until two
         // epochs past it. GLOBAL refuses an uncommitted one as soon as it
@@ -1608,7 +2530,9 @@ pub(crate) fn poll_sector_certificates(
         // certified (`persistent_storage::check_capacity`): a sector given
         // a new certificate, or another sharing its slot, waits rather than
         // sending one GLOBAL refuses at every frame.
-        if let Some(holder) = holder.filter(|h| h.epoch >= current.saturating_sub(2)) {
+        if let Some(holder) =
+            holder.filter(|h| h.epoch >= current.saturating_sub(protocol::CERTIFICATE_LATE_EPOCHS))
+        {
             let certified = protocol::committed_certificate(
                 snapshot.as_ref(),
                 member,
@@ -1616,21 +2540,21 @@ pub(crate) fn poll_sector_certificates(
             )?;
             if certified.is_none() {
                 slot_wait(&sector, frame, current, target, &holder);
-                return Ok(());
+                return Ok(CertStage::SlotHeld);
             }
         }
         let Some(pending) = pending else {
             if let Some(precommit) = precommit_due(&sector, member, target, frame, signer)? {
                 publish(precommit);
             }
-            return Ok(());
+            return Ok(CertStage::Precommit);
         };
         let beacon_frame = pending.committed_at.saturating_add(1);
         if frame <= beacon_frame {
-            return Ok(());
+            return Ok(CertStage::Beacon);
         }
         let Some(header) = anchors.get_global_clock_frame(beacon_frame)?.header else {
-            return Ok(());
+            return Ok(CertStage::Beacon);
         };
         let beacon = quil_crypto::porep::derive_storage_beacon(beacon_frame, &header.output);
         let proving = OpenOptions::new()
@@ -1641,7 +2565,7 @@ pub(crate) fn poll_sector_certificates(
             .open(sector.dir.join("proving"))
             .map_err(io)?;
         if proving.try_lock().is_err() {
-            return Ok(());
+            return Ok(CertStage::Proving);
         }
         let cache = sector.dir.join(format!("proof-{target}-{beacon_frame}"));
         // Refresh temporary layers while needed, but a durable proof can be
@@ -1653,13 +2577,50 @@ pub(crate) fn poll_sector_certificates(
             &sector.cert.sector,
             |n| n == sector.cert.n,
         );
-        if kept.is_none() && !cache.is_file() {
-            resume_reserved_sector(store, member, sector.dir.clone())?;
-            return Ok(());
+        // Labels not kept (refused room, or released for free space): the
+        // proof labels the sector where it is needed instead, as by a
+        // process that keeps no labels, from its last layer on disk. One
+        // whose proof so failed is labelled again first, once ([`Relabel`]).
+        if kept.is_none() {
+            let step = match sector.unmarked() {
+                // Its state could not be written: neither proven nor
+                // labelled again until it is, or its labels are kept.
+                Some(relabel) => match sector.mark_relabel(relabel) {
+                    Err(_) => UnkeptStep::KeepLabels,
+                    Ok(()) => {
+                        sector.unmarked_written();
+                        info!(frame, sector = %hex::encode(sector.cert.sector), ?relabel,
+                            "a sector's state after its failed certificate proof made without \
+                             labels kept is now written; it goes on from it");
+                        Relabel::unkept_step(Some(relabel))
+                    }
+                },
+                None => Relabel::unkept_step(sector.relabel()),
+            };
+            match step {
+                UnkeptStep::Prove => {}
+                // Labelled again past the disk floor while asked.
+                UnkeptStep::Relabel => {
+                    let again = SetupFor::Again(&sector);
+                    if let Some(turn) = setup_turn(store, &sector.dir, again, current)? {
+                        resume_reserved_sector(store, member, sector.dir.clone(), turn)?;
+                    }
+                    return Ok(CertStage::Relabel);
+                }
+                // Set up again, paced, while refused room, and its labels
+                // kept once admitted, after which they prove it.
+                UnkeptStep::KeepLabels => {
+                    let keep = SetupFor::KeepLabels(&sector);
+                    if let Some(turn) = setup_turn(store, &sector.dir, keep, current)? {
+                        resume_reserved_sector(store, member, sector.dir.clone(), turn)?;
+                    }
+                    return Ok(CertStage::KeepLabels);
+                }
+            }
         }
         if !certificate_due(&sector.dir, target, beacon_frame, frame) {
             tally(&PACING.certificates_held);
-            return Ok(());
+            return Ok(CertStage::Sent);
         }
         let member = *member;
         let publish = publish.clone();
@@ -1683,9 +2644,14 @@ pub(crate) fn poll_sector_certificates(
                         ));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let kept = kept.ok_or_else(|| {
-                            unavailable("sector proof cache and temporary layers are absent".into())
-                        })?;
+                        // In the sector's turn, with labels kept or not: it
+                        // reserves the labelling peak and hashes the last
+                        // layer, or labels the sector in full, as a setup
+                        // does ([`setup_due`]).
+                        let prove = SetupFor::Prove(&sector);
+                        let Some(turn) = setup_turn(store, &sector.dir, prove, current)? else {
+                            return Ok(());
+                        };
                         let _memory = crate::storage_jobs::reserve(
                             proof::labelling_peak_bytes(sector.cert.n, &sector.cert.params())
                                 .saturating_add(400 << 20),
@@ -1699,11 +2665,35 @@ pub(crate) fn poll_sector_certificates(
                             proof: Vec::new(),
                         };
                         let root = message.root();
+                        #[cfg(test)]
+                        tests::proof_last_read(&sector.dir)?;
                         let last = fs::read(sector.dir.join("last")).map_err(io)?;
+                        let whole = match &kept {
+                            Some(kept) => proof_inputs_whole(kept, &last, &sector.cert),
+                            None => whole_last(&last, &sector.cert).is_some(),
+                        };
                         // Damaged labels or a damaged last layer fail the
                         // proof at every poll: they are removed instead, and
-                        // the sector is labelled again from the next poll.
-                        if !proof_inputs_whole(&kept, &last, &sector.cert) {
+                        // the sector is labelled again, the relabel taking
+                        // the turn over, before its proof.
+                        if !whole {
+                            let Some(kept) = kept else {
+                                warn!(epoch = target, sector = %hex::encode(sector.cert.sector),
+                                    scope = "local",
+                                    action = "check this node's disk and kernel log for I/O errors",
+                                    "an uncertified sector's last layer on disk does not match \
+                                     its certificate, as a damaged file leaves it, and no labels \
+                                     are kept for it; it is labelled again before its proof");
+                                // The relabel takes the turn over: its end
+                                // paces this check too.
+                                let dir = sector.dir.clone();
+                                relabel_in_turn(store, &member, dir, turn)?;
+                                return Err(unavailable(
+                                    "an uncertified sector's last layer differs from its \
+                                     certificate; it is labelled again before its proof"
+                                        .into(),
+                                ));
+                            };
                             warn!(epoch = target, sector = %hex::encode(sector.cert.sector),
                                 scope = "local",
                                 action = "check this node's disk and kernel log for I/O errors",
@@ -1718,6 +2708,8 @@ pub(crate) fn poll_sector_certificates(
                                 &sector.cert.sector,
                                 sector.cert.n,
                             );
+                            let dir = sector.dir.clone();
+                            relabel_in_turn(store, &member, dir, turn)?;
                             return Err(unavailable(
                                 "sector proof files differ from its certificate".into(),
                             ));
@@ -1738,15 +2730,41 @@ pub(crate) fn poll_sector_certificates(
                             registered: sector.cert.registered().unwrap(),
                             beacon: &challenge,
                         };
-                        let plain = proof::prove_seal_with_labels(
-                            &last,
-                            &statement,
-                            &sector.cert.params(),
-                            sector::CHALLENGES,
-                            &kept,
-                        )
-                        .map_err(QuilError::InvalidArgument)?;
-                        let bytes =
+                        let params = sector.cert.params();
+                        let plain = match &kept {
+                            Some(kept) => {
+                                #[cfg(test)]
+                                tests::count_kept_proof(&sector.dir);
+                                proof::prove_seal_with_labels(
+                                    &last,
+                                    &statement,
+                                    &params,
+                                    sector::CHALLENGES,
+                                    kept,
+                                )
+                            }
+                            None => {
+                                #[cfg(test)]
+                                tests::count_unkept_proof(&sector.dir);
+                                proof::prove_seal(&last, &statement, &params, sector::CHALLENGES)
+                                    .map_err(|error| unkept_proof_failed(&sector, target, error))
+                            }
+                        }
+                        .map_err(QuilError::InvalidArgument);
+                        // Failed without labels kept and asked to be
+                        // labelled again ([`Relabel::Asked`]): the relabel
+                        // takes the turn over.
+                        let plain = match plain {
+                            Err(error)
+                                if kept.is_none() && sector.relabel() == Some(Relabel::Asked) =>
+                            {
+                                let dir = sector.dir.clone();
+                                relabel_in_turn(store, &member, dir, turn)?;
+                                return Err(error);
+                            }
+                            plain => plain?,
+                        };
+                        let made =
                         quil_execution::global_intrinsic::persistent_storage::prove_certificate(
                             &member,
                             &sector.cert.sector,
@@ -1756,8 +2774,21 @@ pub(crate) fn poll_sector_certificates(
                             &beacon,
                             &plain,
                         )
-                        .map_err(QuilError::InvalidArgument)?;
-                        atomic(&cache, &bytes)?;
+                        .map_err(QuilError::InvalidArgument)
+                        .and_then(|bytes| {
+                            #[cfg(test)]
+                            tests::cache_write_fault(&sector.dir)?;
+                            atomic(&cache, &bytes).map(|()| bytes)
+                        });
+                        // Not kept, as a full disk refuses its cache, it
+                        // labelled the sector or hashed its last layer for
+                        // nothing: its turn is spent.
+                        turn.proven(&made);
+                        drop(turn);
+                        let bytes = made?;
+                        // A proof made ends where a failed one left it, so
+                        // a later failure is labelled again before given up.
+                        let _ = sector.relabel_event(RelabelEvent::Proven);
                         bytes
                     }
                     Err(e) => return Err(io(e)),
@@ -1778,14 +2809,18 @@ pub(crate) fn poll_sector_certificates(
                 Ok(())
             },
         );
-        Ok(())
+        Ok(CertStage::Proof)
     };
+    let mut stages = Vec::new();
     for entry in fs::read_dir(&root).map_err(io)?.flatten() {
         if !sector_directory(&entry.path()) {
             continue;
         }
         let (name, path) = (entry.file_name(), entry.path());
-        if let Err(error) = poll_one(entry) {
+        let polled = poll_one(entry);
+        let stage = *polled.as_ref().unwrap_or(&CertStage::Failed);
+        stages.push((path.clone(), stage));
+        if let Err(error) = polled {
             // Bounded to one line an hour at 10 s frames.
             if frame.is_multiple_of(360) {
                 let action = if Sector::load(path).is_err() {
@@ -1800,6 +2835,7 @@ pub(crate) fn poll_sector_certificates(
         }
     }
     slot_waits_ended(&root, frame, current);
+    seat_waits_report(&root, frame, stages);
     Ok(())
 }
 
@@ -1847,6 +2883,17 @@ mod tests {
         assert_eq!(sector.cert.n, n);
     }
 
+    /// A labels' filesystem with no free bytes: every leaf's labels are
+    /// refused room at the disk floor.
+    fn full_disk() -> crate::storage_labels::SpaceSource {
+        Box::new(|_| {
+            Some(quil_forest::storage_health::FsUsage {
+                total_bytes: 1 << 40,
+                ..Default::default()
+            })
+        })
+    }
+
     /// A new sector refused room for its labels at its certification is
     /// counted, per attempt, with the free bytes its labels needed, for the
     /// health report.
@@ -1864,13 +2911,8 @@ mod tests {
         let member = [0xC8; 32];
         let (path, id, n) = reserve(&store, &member, b"full disk leaf", 1500, 100).unwrap();
         for _ in 0..2 {
-            let error = initialize(&store, &member, 1500, path.clone(), id, n, &|| false)
-                .err()
-                .expect("no room for the sector's labels");
-            assert!(
-                error.to_string().contains("too little free disk"),
-                "{error}"
-            );
+            initialize(&store, &member, 1500, path.clone(), id, n, &|| false)
+                .unwrap_or_else(|error| panic!("set up without labels kept: {error}"));
         }
         let space = store.space();
         assert_eq!(
@@ -1913,6 +2955,1686 @@ mod tests {
             [("busy", 0, false), ("claimed", 0, false)],
             "BUSY-UNCOUNTED: a count labelled already is no disk refusal"
         );
+    }
+
+    /// A new sector refused room for its labels at the disk floor is set
+    /// up without labels kept, labelled as by a process that keeps none,
+    /// to the certificate labels kept give (2026-11-19: below the floor,
+    /// every attempt failed, so no sector was set up and none certified).
+    #[test]
+    fn a_sector_refused_room_at_the_floor_is_set_up_without_labels_kept() {
+        gates(true);
+        let member = [0xCA; 32];
+        let ample_dir = tempfile::tempdir().unwrap();
+        let ample = LabelStore::with_space(
+            ample_dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let (path, id, n) = reserve(&ample, &member, b"floor leaf", 1500, 100).unwrap();
+        let kept = initialize(&ample, &member, 1500, path, id, n, &|| false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(dir.path().to_owned(), full_disk());
+        let (path, id, n) = reserve(&store, &member, b"floor leaf", 1500, 100).unwrap();
+        let layers = std::sync::atomic::AtomicUsize::new(0);
+        let sector =
+            initialize_with_progress(&store, &member, 1500, path, id, n, &|| false, &|done| {
+                layers.store(done, std::sync::atomic::Ordering::Relaxed)
+            });
+        println!("REACH sector-floor");
+        let sector = sector.unwrap_or_else(|error| {
+            panic!("FLOOR-SETUP: a sector refused room at the floor was not set up: {error}")
+        });
+        assert_eq!(
+            sector.cert, kept.cert,
+            "FLOOR-CERT: labelled without labels kept, it differs from labels kept"
+        );
+        assert!(
+            sector.last_matches(),
+            "FLOOR-LAST: its last layer is not whole"
+        );
+        assert_eq!(
+            layers.load(std::sync::atomic::Ordering::Relaxed),
+            sector.cert.params().layers,
+            "FLOOR-PROGRESS: each layer's end is heard"
+        );
+        assert!(
+            store.find(1500, &member, &id, |count| count == n).is_none()
+                && !store.holds(1500, &member, &id),
+            "FLOOR-UNKEPT: labels were kept below the floor"
+        );
+    }
+
+    /// The line or error refusing a sector's labels names its cause and
+    /// its evidence: the disk floor with the free, floor and needed bytes,
+    /// or the labelling holding the count, with its writer file and how
+    /// long it has held it (2026-11-19: one text named both causes, so an
+    /// operator below the floor could not tell it from a busy holder).
+    #[test]
+    fn a_sector_refusal_names_the_floor_or_the_busy_holder() {
+        gates(true);
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        let member = [0xCB; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let full = LabelStore::with_space(dir.path().to_owned(), full_disk());
+        let (path, id, n) = reserve(&full, &member, b"refused leaf", 1500, 100).unwrap();
+        let _ = initialize(&full, &member, 1500, path, id, n, &|| false);
+        println!("REACH sector-floor");
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let floor: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("storage labels not kept"))
+            .collect();
+        assert!(
+            floor.len() == 1
+                && [
+                    "cause=\"disk floor\"",
+                    "free_bytes=0",
+                    "floor_bytes=",
+                    "needed_bytes="
+                ]
+                .iter()
+                .all(|field| floor[0].contains(field)),
+            "FLOOR-LINE: the floor refusal does not name its cause and bytes once: {floor:?}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ample = crate::storage_labels::ample_space;
+        let store = LabelStore::with_space(dir.path().to_owned(), ample());
+        let other = LabelStore::with_space(dir.path().to_owned(), ample());
+        let (path, id, n) = reserve(&store, &member, b"busy leaf", 1500, 100).unwrap();
+        for (holder, who) in [
+            (&store, "another task of this process"),
+            (&other, "another worker process of this node"),
+            (&other, "another worker process of this node"),
+        ] {
+            let held = holder
+                .admit(1500, &member, &id, n, Stage::Snapshot)
+                .expect("room for the sector's labels");
+            let error = initialize(&store, &member, 1500, path.clone(), id, n, &|| false)
+                .err()
+                .expect("the sector's count is labelled already")
+                .to_string();
+            drop(held);
+            assert!(
+                error.contains(&format!(
+                    "busy: the count is being labelled already by {who}"
+                )) && error.contains(&format!("{n}.writer"))
+                    && error.contains(" s;")
+                    && !error.contains("free disk"),
+                "BUSY-TEXT: a busy refusal does not name its holder alone: {error}"
+            );
+        }
+        // Each holder gone, the sector is set up.
+        initialize(&store, &member, 1500, path, id, n, &|| false)
+            .unwrap_or_else(|error| panic!("BUSY-END: not set up once the holders ended: {error}"));
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let busy: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("storage labels not computed here"))
+            .collect();
+        assert!(
+            busy.len() == 1
+                && ["cause=\"busy\"", "holder=", "held_secs="]
+                    .iter()
+                    .all(|field| busy[0].contains(field)),
+            "BUSY-LINE: the other process's hold is not named once: {busy:?}"
+        );
+    }
+
+    /// A new sector whose count another labelling holds, in this process
+    /// or another worker process, waits for it: an expected wait its job
+    /// logs as one, bounded, and the seal report files as occupied slots,
+    /// never a failure (2026-11-20: a failure warn at each retry).
+    #[test]
+    fn a_sector_set_up_behind_a_busy_count_waits_for_it() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let ample = crate::storage_labels::ample_space;
+        let store = LabelStore::with_space(dir.path().to_owned(), ample());
+        let other = LabelStore::with_space(dir.path().to_owned(), ample());
+        let member = [0xCE; 32];
+        let (path, id, n) = reserve(&store, &member, b"busy wait leaf", 1500, 100).unwrap();
+        for holder in [&store, &other] {
+            let held = holder
+                .admit(1500, &member, &id, n, Stage::Snapshot)
+                .expect("room for the sector's labels");
+            let error = initialize(&store, &member, 1500, path.clone(), id, n, &|| false)
+                .err()
+                .expect("the sector's count is labelled already");
+            drop(held);
+            println!("REACH sector-floor");
+            assert!(
+                matches!(&error, QuilError::StorageWaiting(what)
+                    if what.contains(crate::storage_labels::BUSY)),
+                "BUSY-WAIT: a busy refusal of a sector's set-up is no wait: {error:?}"
+            );
+            assert_eq!(
+                crate::seal_report::Reason::classify(&error.to_string()),
+                crate::seal_report::Reason::SlotsOccupied,
+                "BUSY-SLOTS: the seal report does not file a busy refusal as occupied \
+                 slots: {error}"
+            );
+        }
+        gates(false);
+    }
+
+    /// A certified sector's repair whose count another worker process's
+    /// labelling holds waits for it, logged as a wait and not a failure,
+    /// and is repaired once that labelling ends.
+    #[test]
+    fn a_sector_repair_behind_a_busy_count_waits_for_it() {
+        gates(true);
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(dir.path().to_owned(), full_disk());
+        let ample = crate::storage_labels::ample_space;
+        let other = LabelStore::with_space(dir.path().to_owned(), ample());
+        let (member, app) = ([66; 32], [67; 32]);
+        let (_crdt, _prefix, path, id, n) = certified_leaf(&store, &member, app);
+        let whole = tear_last(&path, n);
+        let lane = sector_lane(&member, &id);
+        let idle = std::time::Duration::from_secs(120);
+        let repair = || {
+            let sector = Sector::load(path.clone()).unwrap().unwrap();
+            repair_last(&store, &member, 1500, &sector);
+            assert!(
+                crate::storage_jobs::wait_lane_idle(&lane, idle),
+                "the repair ends"
+            );
+        };
+        let held = other
+            .admit(1500, &member, &id, n, Stage::Snapshot)
+            .expect("room for the sector's labels");
+        repair();
+        println!("REACH sector-floor");
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let lines = |what: &str| {
+            text.lines()
+                .filter(|line| line.contains(what) && line.contains("not admitted to repair it"))
+                .count()
+        };
+        assert!(
+            lines("storage job waits") == 1
+                && lines("storage snapshot job failed") == 0
+                && fs::read(path.join("last")).unwrap() != whole,
+            "BUSY-REPAIR-WAIT: a busy refusal of a sector's repair is not logged as one wait: \
+             {text}"
+        );
+        drop(held);
+        repair();
+        assert!(
+            fs::read(path.join("last")).unwrap() == whole,
+            "BUSY-REPAIR-END: not repaired once the labelling holding its count ended"
+        );
+        gates(false);
+    }
+
+    /// A sector set up without labels kept is proven where its proof is
+    /// needed, labelled again as by a process that keeps none, and GLOBAL
+    /// takes the proof.
+    #[test]
+    fn a_sector_set_up_without_labels_kept_is_proven_where_needed() {
+        use quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof;
+        use quil_execution::global_intrinsic::{materialize, persistent_storage as protocol};
+        use quil_execution::{
+            global_schema::GLOBAL_INTRINSIC_ADDRESS,
+            hypergraph_state::{vertex_adds_discriminator, HypergraphState},
+        };
+        use quil_types::crypto::Signer;
+        use std::time::Duration;
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let store = crate::storage_labels::installed().unwrap();
+        let member = materialize::prover_address_from_pubkey(TestIdentity.public_key()).unwrap();
+        let global = super::super::tests::test_crdt();
+        let frame = 1499 * quil_types::consensus::epoch_length_frames() + 20;
+        let state = HypergraphState::new(global.clone());
+        let tree = materialize::create_prover_vertex_tree(TestIdentity.public_key(), 1).unwrap();
+        state
+            .set(
+                &GLOBAL_INTRINSIC_ADDRESS,
+                &member,
+                &vertex_adds_discriminator().unwrap(),
+                frame,
+                quil_execution::prover_registry::vertex_tree_to_blob(&tree),
+            )
+            .unwrap();
+        state.commit().unwrap();
+        global.commit(frame).unwrap();
+        let (path, id, n) = reserve(store, &member, b"unkept proof", 1500, 100).unwrap();
+        let sector = initialize(store, &member, 1500, path.clone(), id, n, &|| false);
+        println!("REACH sector-floor");
+        sector.unwrap_or_else(|error| {
+            panic!("UNKEPT-SETUP: a sector refused room at the floor was not set up: {error}")
+        });
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (send, recv) = std::sync::mpsc::channel();
+        let publish: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |bytes| {
+            send.send(bytes).unwrap();
+        });
+        poll_sector_certificates(
+            frame + 1,
+            &member,
+            &global,
+            clock.clone(),
+            &TestIdentity,
+            publish.clone(),
+        )
+        .unwrap();
+        let precommit = StorageEpochProof::from_canonical_bytes(
+            &recv.recv_timeout(Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let state = HypergraphState::new(global.clone());
+        let records =
+            protocol::check_capacity(frame + 1, &precommit, &state, &TestIdentity, &|_| {
+                Err(unavailable("not known".into()))
+            })
+            .unwrap();
+        protocol::apply(&state, frame + 1, &records).unwrap();
+        state.commit().unwrap();
+        global.commit(frame + 1).unwrap();
+        let output = vec![9; 516];
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .put_global_clock_frame(
+                &quil_types::proto::global::GlobalFrame {
+                    header: Some(quil_types::proto::global::GlobalFrameHeader {
+                        frame_number: frame + 2,
+                        output: output.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                txn.as_ref(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        let mut at = frame + 3;
+        let mut sent = None;
+        while sent.is_none() && at < frame + 600 {
+            poll_sector_certificates(
+                at,
+                &member,
+                &global,
+                clock.clone(),
+                &TestIdentity,
+                publish.clone(),
+            )
+            .unwrap();
+            sent = recv.recv_timeout(Duration::from_millis(200)).ok();
+            at += 1;
+        }
+        let sent = sent.map(|bytes| StorageEpochProof::from_canonical_bytes(&bytes).unwrap());
+        let state = HypergraphState::new(global.clone());
+        let proven = sent.is_some_and(|certificate| {
+            protocol::check_capacity(frame + 4, &certificate, &state, &TestIdentity, &|at| {
+                assert_eq!(at, frame + 2);
+                Ok(output.clone())
+            })
+            .is_ok()
+        });
+        assert!(
+            proven,
+            "UNKEPT-PROOF: no certificate proof GLOBAL takes was made without labels kept"
+        );
+        assert!(
+            !store.holds(1500, &member, &id),
+            "UNKEPT-PROOF-KEPT: labels were kept below the floor"
+        );
+        gates(false);
+    }
+
+    /// A sector labelled without labels kept, told to stop, as when it
+    /// gives its memory back to more urgent work, is a stop with nothing
+    /// kept to go on from, not a failure, and leaves no sector set up: the
+    /// next attempt labels it from the start and sets it up.
+    #[test]
+    fn an_unkept_sector_labelling_told_to_stop_starts_again_after() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(dir.path().to_owned(), full_disk());
+        let member = [0xCC; 32];
+        let (path, id, n) = reserve(&store, &member, b"unkept stopped leaf", 1500, 100).unwrap();
+        let labelled = std::sync::atomic::AtomicBool::new(false);
+        let stopped = initialize_with_progress(
+            &store,
+            &member,
+            1500,
+            path.clone(),
+            id,
+            n,
+            &|| labelled.load(std::sync::atomic::Ordering::Relaxed),
+            &|_| labelled.store(true, std::sync::atomic::Ordering::Relaxed),
+        )
+        .err();
+        println!("REACH sector-floor");
+        let Some(QuilError::StorageWorkStopped(text)) = &stopped else {
+            panic!(
+                "UNKEPT-STOP: an unkept sector labelling told to stop failed instead: {stopped:?}"
+            );
+        };
+        assert!(
+            text.contains("nothing kept to go on from")
+                && Sector::load(path.clone()).unwrap().is_none(),
+            "UNKEPT-STOP: the stop claims work kept, or set a sector up: {text}"
+        );
+        let sector =
+            initialize(&store, &member, 1500, path, id, n, &|| false).unwrap_or_else(|error| {
+                panic!("UNKEPT-STOP-AFTER: the next attempt did not set it up: {error}")
+            });
+        assert_eq!(sector.cert.n, n);
+    }
+
+    /// A new sector whose labels run out of room midway, labelled to their
+    /// end but not kept, is set up from them, not labelled again.
+    #[test]
+    fn a_sector_whose_labels_run_out_of_room_midway_is_set_up_from_them() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        gates(true);
+        let full = Arc::new(AtomicBool::new(false));
+        let space: crate::storage_labels::SpaceSource = {
+            let full = full.clone();
+            Box::new(move |_| {
+                let free = if full.load(Ordering::SeqCst) {
+                    0
+                } else {
+                    1 << 40
+                };
+                Some(quil_forest::storage_health::FsUsage {
+                    total_bytes: 1 << 40,
+                    free_bytes: free,
+                    ..Default::default()
+                })
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(dir.path().to_owned(), space);
+        let member = [0xCD; 32];
+        let (path, id, n) = reserve(&store, &member, b"room ran out leaf", 1500, 100).unwrap();
+        // The room runs out once its first layer ends.
+        let heard = AtomicUsize::new(0);
+        let sector =
+            initialize_with_progress(&store, &member, 1500, path, id, n, &|| false, &|_| {
+                heard.fetch_add(1, Ordering::SeqCst);
+                full.store(true, Ordering::SeqCst);
+            });
+        println!("REACH sector-floor");
+        let sector = sector.unwrap_or_else(|error| {
+            panic!("ROOM-RAN-OUT: a sector whose labels ran out of room was not set up: {error}")
+        });
+        assert_eq!(
+            heard.load(Ordering::SeqCst),
+            sector.cert.params().layers,
+            "ROOM-RAN-OUT: a sector whose labels ran out of room was labelled again"
+        );
+        assert!(
+            sector.last_matches() && store.find(1500, &member, &id, |count| count == n).is_none(),
+            "ROOM-RAN-OUT-UNKEPT: its labels were kept, or its last layer is not whole"
+        );
+    }
+
+    /// A sector set up below the disk floor is not labelled again by a
+    /// later initialization, unless its proof made without labels kept
+    /// failed ([`Relabel::Asked`]): then it is labelled again once.
+    #[test]
+    fn a_sector_set_up_below_the_floor_is_labelled_again_only_for_a_failed_proof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(dir.path().to_owned(), full_disk());
+        let member = [0xCE; 32];
+        let (path, id, n) = reserve(&store, &member, b"set up leaf", 1500, 100).unwrap();
+        let first = initialize(&store, &member, 1500, path.clone(), id, n, &|| false).unwrap();
+        let heard = AtomicUsize::new(0);
+        let again = || {
+            heard.store(0, Ordering::SeqCst);
+            let sector = initialize_with_progress(
+                &store,
+                &member,
+                1500,
+                path.clone(),
+                id,
+                n,
+                &|| false,
+                &|_| {
+                    heard.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+            (sector, heard.load(Ordering::SeqCst))
+        };
+        let (sector, layers) = again();
+        println!("REACH sector-floor");
+        assert!(
+            layers == 0 && sector.cert == first.cert,
+            "FLOOR-AGAIN: a sector set up below the floor was labelled again ({layers} layers)"
+        );
+        first.mark_relabel(Relabel::Asked).unwrap();
+        let (sector, layers) = again();
+        assert!(
+            layers == first.cert.params().layers
+                && sector.cert == first.cert
+                && sector.relabel() == Some(Relabel::Done),
+            "FLOOR-ASKED: a sector whose proof failed was not labelled again once ({layers} \
+             layers, {:?})",
+            sector.relabel()
+        );
+    }
+
+    /// A certified sector's torn last layer is repaired below the disk
+    /// floor, labelled as by a process that keeps no labels.
+    #[test]
+    fn a_certified_sector_below_the_floor_is_repaired_without_labels_kept() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(dir.path().to_owned(), full_disk());
+        let (member, app) = ([63; 32], [65; 32]);
+        let (crdt, prefix, path, id, n) = certified_leaf(&store, &member, app);
+        let whole = tear_last(&path, n);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let snap = capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap();
+        let _ = encode_leaf(&snap, &member, &prefix, &replicas, Some(&store), &|| false);
+        println!("REACH sector-floor");
+        let idle = std::time::Duration::from_secs(120);
+        assert!(
+            crate::storage_jobs::wait_lane_idle(&sector_lane(&member, &id), idle),
+            "the repair ends"
+        );
+        assert!(
+            fs::read(path.join("last")).unwrap() == whole && !path.join("repair-failed").exists(),
+            "FLOOR-REPAIR: a certified sector's torn last layer was not repaired below the floor"
+        );
+        assert!(
+            !store.holds(1500, &member, &id),
+            "FLOOR-REPAIR-KEPT: labels were kept below the floor"
+        );
+        gates(false);
+    }
+
+    /// The sector a [`unkept_pending`] test proves: its directory, set
+    /// up below the floor, the GLOBAL and clock its poll reads, and the
+    /// frame its proof is first made at.
+    struct UnkeptPending {
+        sector: Sector,
+        member: [u8; 32],
+        global: Arc<HypergraphCrdt>,
+        clock: Arc<quil_store::testing::InMemoryClockStore>,
+        at: u64,
+        /// The frame its precommit was committed one after.
+        frame: u64,
+        publish: Publish,
+        sent: std::sync::mpsc::Receiver<Vec<u8>>,
+    }
+    impl UnkeptPending {
+        /// Poll from the next frame, `polls` times, each poll's jobs run
+        /// to their end.
+        fn poll(&mut self, polls: u64) {
+            let lane = sector_lane(&self.member, &self.sector.cert.sector);
+            for _ in 0..polls {
+                poll_sector_certificates(
+                    self.at,
+                    &self.member,
+                    &self.global,
+                    self.clock.clone(),
+                    &TestIdentity,
+                    self.publish.clone(),
+                )
+                .unwrap();
+                assert!(
+                    crate::storage_jobs::wait_lane_idle(&lane, std::time::Duration::from_secs(120)),
+                    "the sector's jobs end"
+                );
+                self.at += 1;
+            }
+        }
+        /// The sector as its directory holds it now.
+        fn now(&self) -> Sector {
+            Sector::load(self.sector.dir.clone()).unwrap().unwrap()
+        }
+        /// Poll until something is sent, at most `polls` times: whether
+        /// GLOBAL takes it as the sector's certificate proof.
+        fn proven_within(&mut self, polls: u64) -> bool {
+            use quil_execution::global_intrinsic::persistent_storage as protocol;
+            use quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof;
+            use quil_execution::hypergraph_state::HypergraphState;
+            for _ in 0..polls {
+                self.poll(1);
+                if let Ok(bytes) = self.sent.try_recv() {
+                    let sent = StorageEpochProof::from_canonical_bytes(&bytes).unwrap();
+                    let state = HypergraphState::new(self.global.clone());
+                    let beacon = self.frame + 2;
+                    return protocol::check_capacity(
+                        self.frame + 4,
+                        &sent,
+                        &state,
+                        &TestIdentity,
+                        &|at| {
+                            assert_eq!(at, beacon);
+                            Ok(vec![9; 516])
+                        },
+                    )
+                    .is_ok();
+                }
+            }
+            false
+        }
+    }
+    /// A sector of the installed store set up below the disk floor, turned
+    /// by `damage`, whose certificate's precommit then GLOBAL takes, with
+    /// the beacon frame its proof needs.
+    fn unkept_pending(label: &[u8], damage: impl FnOnce(&mut Sector)) -> UnkeptPending {
+        let (global, member, sector, frame) = unprecommitted_sector(label);
+        let mut damaged = sector.clone();
+        damage(&mut damaged);
+        damaged.save().unwrap();
+        commit_precommit(&global, &member, damaged.cert, 1500, frame + 1);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .put_global_clock_frame(
+                &quil_types::proto::global::GlobalFrame {
+                    header: Some(quil_types::proto::global::GlobalFrameHeader {
+                        frame_number: frame + 2,
+                        output: vec![9; 516],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                txn.as_ref(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        let (publish, sent) = published();
+        UnkeptPending {
+            sector,
+            member,
+            global,
+            clock,
+            at: frame + 3,
+            frame,
+            publish,
+            sent,
+        }
+    }
+
+    /// A sector set up below the disk floor whose certificate's columns
+    /// differ from its labels, as a certificate written from damaged labels
+    /// leaves it, fails its proof made without labels kept once, is
+    /// labelled again, and takes the certificate its labels give
+    /// (2026-11-20: it labelled itself again at every poll to fail the same
+    /// proof, about an hour a GiB each).
+    #[test]
+    fn a_sector_failing_its_proof_without_labels_kept_is_labelled_again_once() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"damaged columns", |s| s.cert.columns[0] ^= 1);
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let (now, whole) = (pending.now(), &pending.sector);
+        assert!(
+            now.cert == whole.cert && !whole.dir.join(RELABEL).exists(),
+            "UNKEPT-RELABEL: a sector failing its proof without labels kept did not take the \
+             certificate its labels give (RELABEL-IN-TURN)"
+        );
+        assert_eq!(
+            unkept_proofs(&whole.dir),
+            1,
+            "UNKEPT-RELABEL-ONCE: its proof was made other than once"
+        );
+        gates(false);
+    }
+
+    /// A sector whose proof made without labels kept fails again after it
+    /// was labelled again to the same certificate is given up: neither
+    /// labelled nor proven again while no labels are kept for it.
+    #[test]
+    fn a_sector_failing_its_proof_again_after_labelled_again_is_given_up() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"given up columns", |s| {
+            s.cert.columns[0] ^= 1;
+            s.mark_relabel(Relabel::Done).unwrap();
+        });
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let now = pending.now();
+        let proofs = unkept_proofs(&now.dir);
+        assert!(
+            now.cert != pending.sector.cert
+                && now.relabel() == Some(Relabel::GivenUp)
+                && proofs == 1,
+            "UNKEPT-GIVEN-UP: a sector failing its proof again was labelled or proven again \
+             ({proofs} proofs, {:?})",
+            now.relabel()
+        );
+        gates(false);
+    }
+
+    /// A filesystem of 1 PiB with `free` bytes of it free.
+    fn free_space(free: &Arc<std::sync::atomic::AtomicU64>) -> crate::storage_labels::SpaceSource {
+        let free = free.clone();
+        Box::new(move |_| {
+            Some(quil_forest::storage_health::FsUsage {
+                total_bytes: 1 << 50,
+                free_bytes: free.load(std::sync::atomic::Ordering::SeqCst),
+                ..Default::default()
+            })
+        })
+    }
+
+    /// A sector given up on its proof made without labels kept is set up
+    /// again at each poll: once there is room, its labels are kept, it is
+    /// proven from them, and GLOBAL takes the proof (2026-11-20: nothing
+    /// kept its labels once given up, so it waited on its certificate for
+    /// good).
+    #[test]
+    fn a_sector_given_up_without_labels_kept_is_proven_once_they_are() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(0));
+        crate::storage_labels::install_with_space(dir.path().to_owned(), free_space(&free));
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"given up then kept", |s| {
+            s.mark_relabel(Relabel::GivenUp).unwrap();
+        });
+        let (member, id) = (pending.member, pending.sector.cert.sector);
+        pending.poll(2);
+        assert!(
+            pending.sent.try_recv().is_err()
+                && unkept_proofs(&pending.sector.dir) == 0
+                && !store.holds(1500, &member, &id),
+            "below the floor a given-up sector is neither proven nor kept"
+        );
+        free.store(1 << 50, Ordering::SeqCst);
+        let proven = pending.proven_within(8);
+        println!("REACH sector-floor");
+        assert!(
+            proven && store.holds(1500, &member, &id) && unkept_proofs(&pending.sector.dir) == 0,
+            "GIVEN-UP-KEPT: a given-up sector was not proven from labels kept once there was room \
+             (proven: {proven})"
+        );
+        assert_eq!(
+            pending.now().relabel(),
+            None,
+            "its proof ends its given-up state"
+        );
+        gates(false);
+    }
+
+    /// A sector proven without labels kept after it was labelled again
+    /// leaves that state: a later failed proof labels it again before it
+    /// is given up (2026-11-20: the state outlived the proof, and a later
+    /// failure gave it up at once).
+    #[test]
+    fn a_sector_proven_after_labelled_again_leaves_that_state() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"labelled again then proven", |s| {
+            s.mark_relabel(Relabel::Done).unwrap();
+        });
+        let proven = pending.proven_within(8);
+        println!("REACH sector-floor");
+        let now = pending.now();
+        assert!(
+            proven && now.relabel().is_none() && !now.dir.join(RELABEL).exists(),
+            "DONE-CLEARED: a sector proven after labelled again kept that state (proven: \
+             {proven}, {:?})",
+            now.relabel()
+        );
+        gates(false);
+    }
+
+    /// A sector whose failed proof made without labels kept cannot be
+    /// recorded, as a full disk refuses it, is neither proven nor labelled
+    /// again, with a line naming what to do, until it is recorded; then it
+    /// goes on from the next epoch, as its failed proof was that epoch's
+    /// turn: labelled again, it takes the certificate its labels give.
+    #[test]
+    fn a_sector_whose_failed_proof_is_not_recorded_is_not_proven_again() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"unrecorded columns", |s| {
+            s.cert.columns[0] ^= 1;
+            // A directory where its record goes: it cannot be written.
+            fs::create_dir_all(s.dir.join(RELABEL).join("held")).unwrap();
+        });
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let proofs = unkept_proofs(&pending.sector.dir);
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let warned = text
+            .lines()
+            .any(|line| line.contains("that could not be written") && line.contains("action="));
+        assert!(
+            proofs == 1 && pending.now().cert != pending.sector.cert && warned,
+            "UNMARKED-ONCE: a sector whose failed proof was not recorded was proven or labelled \
+             again, or without a line ({proofs} proofs, warned: {warned})"
+        );
+        fs::remove_dir_all(pending.sector.dir.join(RELABEL)).unwrap();
+        pending.at = next_epoch(pending.at);
+        pending.poll(4);
+        let now = pending.now();
+        assert!(
+            now.cert == pending.sector.cert && unkept_proofs(&now.dir) == 1,
+            "UNMARKED-WRITTEN: recorded at last, in the next epoch it was not labelled again to \
+             the certificate its labels give"
+        );
+        gates(false);
+    }
+
+    /// A given-up sector below the floor is set up again once an epoch
+    /// however often it is polled: each setup reserves its memory and,
+    /// refused room, reads its whole last layer (2026-11-20: both at every
+    /// poll, up to 2 GiB each).
+    #[test]
+    fn a_given_up_sector_below_the_floor_is_set_up_again_once_an_epoch() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"given up below the floor", |s| {
+            s.mark_relabel(Relabel::GivenUp).unwrap();
+        });
+        let at = pending.sector.dir.clone();
+        let (resumed, read) = (resumes(&at), last_reads(&at).len());
+        pending.poll(6);
+        println!("REACH sector-floor");
+        let (resumed, read) = (resumes(&at) - resumed, last_reads(&at).len() - read);
+        assert!(
+            resumed == 1 && read <= 1,
+            "GATE-ONCE: a given-up sector below the floor was set up {resumed} times and its last \
+             layer read {read} times in six polls of one epoch"
+        );
+        assert!(pending.sent.try_recv().is_err() && unkept_proofs(&at) == 0);
+        gates(false);
+    }
+
+    /// A sector whose failed proof made without labels kept cannot be
+    /// recorded is set up again once an epoch while that record fails,
+    /// however often it is polled: from the next, as its proof, which
+    /// labelled it in full, was that epoch's turn.
+    #[test]
+    fn an_unrecorded_sector_below_the_floor_is_set_up_again_once_an_epoch() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"unrecorded below the floor", |s| {
+            s.cert.columns[0] ^= 1;
+            // A directory where its record goes: it cannot be written.
+            fs::create_dir_all(s.dir.join(RELABEL).join("held")).unwrap();
+        });
+        let at = pending.sector.dir.clone();
+        pending.poll(1);
+        assert!(
+            unkept_proofs(&at) == 1 && pending.now().unmarked() == Some(Relabel::Asked),
+            "premise: its proof failed and its state is held unwritten"
+        );
+        let (resumed, read) = (resumes(&at), last_reads(&at).len());
+        pending.poll(3);
+        let early = resumes(&at) - resumed;
+        assert!(
+            early == 0 && unkept_proofs(&at) == 1,
+            "GATE-UNMARKED-PROOF: an unrecorded sector below the floor was set up {early} times \
+             in the epoch its proof was made in"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(6);
+        println!("REACH sector-floor");
+        let (resumed, read) = (resumes(&at) - resumed, last_reads(&at).len() - read);
+        assert!(
+            resumed == 1 && read <= 1 && unkept_proofs(&at) == 1,
+            "GATE-UNMARKED: an unrecorded sector below the floor was set up {resumed} times and \
+             its last layer read {read} times in six polls of one epoch"
+        );
+        gates(false);
+    }
+
+    /// Whether a layer of any leaf's labels under `root` is on disk.
+    fn layer_written(root: &Path) -> bool {
+        let mut dirs = vec![root.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "layers")
+                    && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// A given-up sector whose labels, admitted, run out of room midway is
+    /// set up from them and not labelled again that epoch, however much
+    /// room the free space read shows after (2026-11-20: each poll
+    /// labelled it in full again, about an hour a GiB).
+    #[test]
+    fn a_given_up_sector_whose_labels_run_out_of_room_is_not_labelled_again_that_epoch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        // No room until `midway`; then room until a layer is on disk.
+        let midway = Arc::new(AtomicBool::new(false));
+        let space: crate::storage_labels::SpaceSource = {
+            let (root, midway) = (root.clone(), midway.clone());
+            Box::new(move |_| {
+                let room = midway.load(Ordering::SeqCst) && !layer_written(&root);
+                Some(quil_forest::storage_health::FsUsage {
+                    total_bytes: 1 << 40,
+                    free_bytes: if room { 1 << 40 } else { 0 },
+                    ..Default::default()
+                })
+            })
+        };
+        crate::storage_labels::install_with_space(root.clone(), space);
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"given up, room ran out", |s| {
+            s.mark_relabel(Relabel::GivenUp).unwrap();
+        });
+        let (member, id, at) = (
+            pending.member,
+            pending.sector.cert.sector,
+            pending.sector.dir.clone(),
+        );
+        let resumed = resumes(&at);
+        midway.store(true, Ordering::SeqCst);
+        pending.poll(1);
+        assert!(
+            resumes(&at) - resumed == 1
+                && !store.holds(1500, &member, &id)
+                && !layer_written(&root)
+                && pending.now().relabel() == Some(Relabel::GivenUp),
+            "premise: admitted, its labels ran out of room midway and it was set up from them"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let resumed = resumes(&at) - resumed;
+        assert_eq!(
+            resumed, 1,
+            "GATE-UNKEPT: a given-up sector labelled without its labels kept was set up again \
+             in the same epoch"
+        );
+        gates(false);
+    }
+
+    /// [`setup_due`] at its edges: a given-up sector is set up again
+    /// with free space exactly what its labels need, not one byte below,
+    /// and below that once in a new epoch.
+    #[test]
+    fn a_given_up_sector_is_set_up_again_at_room_for_its_labels_or_a_new_epoch() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(0));
+        crate::storage_labels::install_with_space(dir.path().to_owned(), free_space(&free));
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"given up at the edges", |s| {
+            s.mark_relabel(Relabel::GivenUp).unwrap();
+        });
+        let (member, id, at) = (
+            pending.member,
+            pending.sector.cert.sector,
+            pending.sector.dir.clone(),
+        );
+        let needed = crate::storage_labels::disk_floor(1 << 50)
+            + crate::storage_labels::DISK_MARGIN
+                * crate::storage_labels::label_bytes(pending.sector.cert.n);
+        let base = resumes(&at);
+        // The epoch's one setup, refused room.
+        pending.poll(1);
+        free.store(needed - 1, Ordering::SeqCst);
+        pending.poll(2);
+        assert_eq!(
+            resumes(&at) - base,
+            1,
+            "GATE-EDGE-BELOW: one byte short of the room its labels need, it was set up again \
+             within the epoch"
+        );
+        pending.at = 1500 * quil_types::consensus::epoch_length_frames() + 1;
+        pending.poll(3);
+        assert_eq!(
+            resumes(&at) - base,
+            2,
+            "GATE-EPOCH: short of room, it was not set up exactly once in a new epoch"
+        );
+        free.store(needed, Ordering::SeqCst);
+        pending.poll(1);
+        println!("REACH sector-floor");
+        assert!(
+            resumes(&at) - base == 3 && store.holds(1500, &member, &id),
+            "GATE-EDGE-AT: with exactly the room its labels need it was not set up again with \
+             them kept"
+        );
+        gates(false);
+    }
+
+    /// A directory where a sector's last layer is written: it cannot be
+    /// written, as a full disk or an I/O error refuses it.
+    fn hold_last(dir: &Path) {
+        fs::create_dir_all(dir.join("last.tmp").join("held")).unwrap();
+    }
+
+    /// The first frame of the epoch after the one `frame` lies in.
+    fn next_epoch(frame: u64) -> u64 {
+        let length = quil_types::consensus::epoch_length_frames();
+        (frame / length + 1) * length + 1
+    }
+
+    /// A first setup below the floor whose last layer cannot be written
+    /// runs once an epoch however often it is polled: each labels the
+    /// sector in full where the floor refused it cheaply before
+    /// (2026-11-20: at every poll).
+    #[test]
+    fn a_first_setup_whose_last_layer_is_not_written_runs_once_an_epoch() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"first setup, last layer held", |_| {});
+        let at = pending.sector.dir.clone();
+        fs::remove_file(at.join("certificate")).unwrap();
+        hold_last(&at);
+        let base = resumes(&at);
+        pending.poll(1);
+        assert!(
+            resumes(&at) - base == 1 && Sector::load(at.clone()).unwrap().is_none(),
+            "premise: its first setup ran and failed"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let resumed = resumes(&at) - base;
+        assert_eq!(
+            resumed, 1,
+            "SETUP-FIRST: a first setup that could not write its last layer ran {resumed} times \
+             in five polls of one epoch"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        assert_eq!(
+            resumes(&at) - base,
+            2,
+            "SETUP-FIRST-EPOCH: in the next epoch it did not run exactly once more"
+        );
+        gates(false);
+    }
+
+    /// A sector asked to be labelled again ([`Relabel::Asked`]) below the
+    /// floor whose last layer cannot be written is labelled again once an
+    /// epoch however often it is polled (2026-11-20: at every poll, as
+    /// that relabel was not paced).
+    #[test]
+    fn an_asked_relabel_whose_last_layer_is_not_written_runs_once_an_epoch() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"asked relabel, last layer held", |s| {
+            s.mark_relabel(Relabel::Asked).unwrap();
+            hold_last(&s.dir);
+        });
+        let at = pending.sector.dir.clone();
+        let base = resumes(&at);
+        pending.poll(1);
+        assert!(
+            resumes(&at) - base == 1
+                && pending.now().relabel() == Some(Relabel::Asked)
+                && unkept_proofs(&at) == 0,
+            "premise: it was labelled again, failed, and is still asked"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let resumed = resumes(&at) - base;
+        assert_eq!(
+            resumed, 1,
+            "SETUP-AGAIN: an asked relabel that could not write its last layer ran {resumed} \
+             times in five polls of one epoch"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        assert_eq!(
+            resumes(&at) - base,
+            2,
+            "SETUP-AGAIN-EPOCH: in the next epoch it did not run exactly once more"
+        );
+        gates(false);
+    }
+
+    /// A setup labelled without its labels kept whose next poll lies in a
+    /// later epoch, as a run longer than an epoch leaves it, does not run
+    /// again in that epoch: its pace counts from the epoch it ended in,
+    /// not the one it began in (2026-11-20: a 2 GiB sector, labelled about
+    /// two hours, an epoch, ran back to back).
+    #[test]
+    fn a_setup_ending_in_a_later_epoch_does_not_run_again_in_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        // No room until `midway`; then room until a layer is on disk.
+        let midway = Arc::new(AtomicBool::new(false));
+        let space: crate::storage_labels::SpaceSource = {
+            let (root, midway) = (root.clone(), midway.clone());
+            Box::new(move |_| {
+                let room = midway.load(Ordering::SeqCst) && !layer_written(&root);
+                Some(quil_forest::storage_health::FsUsage {
+                    total_bytes: 1 << 40,
+                    free_bytes: if room { 1 << 40 } else { 0 },
+                    ..Default::default()
+                })
+            })
+        };
+        crate::storage_labels::install_with_space(root.clone(), space);
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"given up, ends an epoch on", |s| {
+            s.mark_relabel(Relabel::GivenUp).unwrap();
+        });
+        let (member, id, at) = (
+            pending.member,
+            pending.sector.cert.sector,
+            pending.sector.dir.clone(),
+        );
+        let base = resumes(&at);
+        midway.store(true, Ordering::SeqCst);
+        pending.poll(1);
+        assert!(
+            resumes(&at) - base == 1
+                && !store.holds(1500, &member, &id)
+                && pending.now().relabel() == Some(Relabel::GivenUp),
+            "premise: admitted, its labels ran out of room midway and were not kept"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        println!("REACH sector-floor");
+        let resumed = resumes(&at) - base;
+        assert_eq!(
+            resumed, 1,
+            "SETUP-END-EPOCH: a setup labelled without its labels kept ran again in the epoch \
+             it was first found ended in ({resumed} setups)"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(1);
+        assert_eq!(
+            resumes(&at) - base,
+            2,
+            "SETUP-END-NEXT: in the epoch after that it did not run again"
+        );
+        gates(false);
+    }
+
+    /// A sector warmup below the floor whose last layer cannot be written
+    /// runs once an epoch however often GLOBAL frames warm it: each labels
+    /// the sector in full (2026-11-20: at every frame).
+    #[test]
+    fn a_warmup_whose_last_layer_is_not_written_runs_once_an_epoch() {
+        gates(true);
+        quil_types::consensus::set_min_sector_nodes_for_thread(Some(64));
+        crate::storage_jobs::set_available_for_test(Some(64 << 30));
+        let graph = super::super::tests::test_crdt();
+        let filter = [0xB5; 32];
+        graph
+            .add_vertex(
+                &quil_hypergraph::Location {
+                    app_address: filter,
+                    data_address: [1; 32],
+                },
+                &[7; 100],
+            )
+            .unwrap();
+        graph.commit(1).unwrap();
+        let captured = capture_at(
+            &graph,
+            &filter,
+            1500,
+            &[current_source(&graph, &filter, 1500)],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(dir.path().to_owned(), full_disk());
+        let member = [0xC5; 32];
+        prewarm_sectors(&captured, &store, &member).unwrap();
+        let sector = fs::read_dir(home(&store, &member))
+            .unwrap()
+            .flatten()
+            .filter(|entry| sector_directory(&entry.path()))
+            .find_map(|entry| Sector::load(entry.path()).unwrap())
+            .expect("premise: warmed below the floor, its sector is set up");
+        fs::remove_file(sector.dir.join("certificate")).unwrap();
+        hold_last(&sector.dir);
+        let failed = (0..5)
+            .filter(|_| prewarm_sectors(&captured, &store, &member).is_err())
+            .count();
+        println!("REACH sector-floor");
+        assert!(
+            failed == 1 && Sector::load(sector.dir.clone()).unwrap().is_none(),
+            "SETUP-WARMUP: a warmup that could not write its last layer failed {failed} times \
+             in five warmups of one epoch"
+        );
+        crate::storage_snapshot::note_global_frame(quil_types::consensus::epoch_start_frame(1501));
+        let failed = (0..3)
+            .filter(|_| prewarm_sectors(&captured, &store, &member).is_err())
+            .count();
+        assert_eq!(
+            failed, 1,
+            "SETUP-WARMUP-EPOCH: once GLOBAL reached the next epoch, it did not run exactly once \
+             more in three warmups"
+        );
+        quil_types::consensus::set_min_sector_nodes_for_thread(None);
+        crate::storage_jobs::set_available_for_test(None);
+        gates(false);
+    }
+
+    /// Sectors whose certificate proof cannot be cached, by directory: its
+    /// write fails as a full disk refuses it ([`cache_write_fault`]).
+    static CACHE_HELD: Mutex<std::collections::BTreeSet<PathBuf>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    pub(super) fn cache_write_fault(dir: &Path) -> Result<()> {
+        if CACHE_HELD.lock().unwrap().contains(dir) {
+            return Err(io(std::io::Error::other("no space left on device")));
+        }
+        Ok(())
+    }
+
+    /// A sector's proof made without labels kept whose cache cannot be
+    /// written, as a full disk refuses it, is made again once an epoch
+    /// however often it is polled: each labels the sector in full
+    /// (2026-11-21: at every poll, as nothing recorded that it ended
+    /// without effect).
+    #[test]
+    fn an_unkept_proof_whose_cache_is_not_written_runs_once_an_epoch() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"unkept proof, cache held", |_| {});
+        let at = pending.sector.dir.clone();
+        CACHE_HELD.lock().unwrap().insert(at.clone());
+        pending.poll(1);
+        assert!(
+            unkept_proofs(&at) == 1
+                && pending.sent.try_recv().is_err()
+                && pending.now().relabel().is_none(),
+            "premise: its proof was made once and not cached, and nothing was sent"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let proofs = unkept_proofs(&at);
+        assert_eq!(
+            proofs, 1,
+            "PROOF-CACHE: a proof without labels kept whose cache could not be written was made \
+             {proofs} times in five polls of one epoch"
+        );
+        CACHE_HELD.lock().unwrap().remove(&at);
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        assert!(
+            unkept_proofs(&at) == 2 && pending.sent.try_recv().is_ok(),
+            "PROOF-CACHE-EPOCH: in the next epoch, its cache written, it was not made exactly \
+             once more and sent"
+        );
+        gates(false);
+    }
+
+    /// A sector without labels kept whose last layer is damaged and whose
+    /// relabel cannot write it reads, hashes and reports that layer once an
+    /// epoch however often it is polled (2026-11-21: up to 2 GiB read and
+    /// hashed, and two warns, at every poll, though its relabel was paced).
+    #[test]
+    fn an_unkept_damaged_last_layer_whose_relabel_fails_is_checked_once_an_epoch() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"torn unkept, relabel held", |s| {
+            tear_last(&s.dir, s.cert.n);
+            hold_last(&s.dir);
+        });
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        let checked = || {
+            String::from_utf8(logs.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("no labels are kept for it") && line.contains(&id))
+                .count()
+        };
+        let base = resumes(&at);
+        pending.poll(1);
+        assert!(
+            checked() == 1 && resumes(&at) - base == 1 && unkept_proofs(&at) == 0,
+            "premise: its damage was reported once, and its relabel ran"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let (reported, resumed) = (checked(), resumes(&at) - base);
+        assert!(
+            reported == 1 && resumed == 1,
+            "UNKEPT-DAMAGED: a damaged last layer without labels kept was checked {reported} \
+             times and labelled again {resumed} times in five polls of one epoch"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        let (reported, resumed) = (checked(), resumes(&at) - base);
+        assert!(
+            reported == 2 && resumed == 2,
+            "UNKEPT-DAMAGED-EPOCH: in the next epoch it was checked {reported} and labelled \
+             again {resumed} times in all, not exactly once more"
+        );
+        gates(false);
+    }
+
+    /// Sectors whose last layer cannot be read for their certificate
+    /// proof, as an I/O error on a damaged disk refuses it, and each such
+    /// read tried, by directory ([`proof_last_read`]).
+    static PROOF_LAST: Mutex<std::collections::BTreeMap<PathBuf, (bool, usize)>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    pub(super) fn proof_last_read(dir: &Path) -> Result<()> {
+        let mut reads = PROOF_LAST.lock().unwrap();
+        let (held, tried) = reads.entry(dir.to_owned()).or_default();
+        *tried += 1;
+        if *held {
+            return Err(io(std::io::Error::from_raw_os_error(5)));
+        }
+        Ok(())
+    }
+    fn hold_proof_last(dir: &Path, held: bool) {
+        PROOF_LAST
+            .lock()
+            .unwrap()
+            .entry(dir.to_owned())
+            .or_default()
+            .0 = held;
+    }
+    fn proof_last_reads(dir: &Path) -> usize {
+        PROOF_LAST
+            .lock()
+            .unwrap()
+            .get(dir)
+            .map_or(0, |(_, tried)| *tried)
+    }
+
+    /// A sector's certificate proof whose last layer cannot be read, as an
+    /// I/O error on a damaged disk refuses it, is tried once an epoch
+    /// however often it is polled: each reserves the labelling peak and
+    /// reads up to 2 GiB (2026-11-21: at every poll, as that way out of
+    /// its turn recorded no end).
+    #[test]
+    fn a_proof_whose_last_layer_cannot_be_read_runs_once_an_epoch() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"unkept proof, last unread", |_| {});
+        let at = pending.sector.dir.clone();
+        hold_proof_last(&at, true);
+        pending.poll(1);
+        assert!(
+            proof_last_reads(&at) == 1
+                && unkept_proofs(&at) == 0
+                && pending.sent.try_recv().is_err(),
+            "premise: its last layer was read once, failing, and nothing was proven or sent"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let reads = proof_last_reads(&at);
+        assert_eq!(
+            reads, 1,
+            "PROOF-LAST-EIO: a proof whose last layer could not be read read it {reads} times in \
+             five polls of one epoch"
+        );
+        hold_proof_last(&at, false);
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        assert!(
+            proof_last_reads(&at) == 2 && pending.sent.try_recv().is_ok(),
+            "PROOF-LAST-EIO-EPOCH: in the next epoch, readable, it was not read exactly once more \
+             and sent"
+        );
+        gates(false);
+    }
+
+    /// A sector without labels kept whose last layer is damaged and whose
+    /// relabel cannot start, its reservation damaged too, reads, hashes
+    /// and reports that layer once an epoch however often it is polled
+    /// (2026-11-21: the relabel failed before it took the turn over, which
+    /// stayed free, so up to 2 GiB was read and hashed at every poll).
+    #[test]
+    fn an_unkept_damaged_last_layer_whose_relabel_cannot_start_is_checked_once_an_epoch() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"torn unkept, reservation torn", |s| {
+            tear_last(&s.dir, s.cert.n);
+            let reservation = fs::read(s.dir.join("reservation")).unwrap();
+            fs::write(s.dir.join("reservation"), &reservation[..16]).unwrap();
+        });
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        let checked = || {
+            String::from_utf8(logs.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("no labels are kept for it") && line.contains(&id))
+                .count()
+        };
+        pending.poll(1);
+        assert!(
+            checked() == 1
+                && fs::read(at.join("reservation")).unwrap().len() == 16
+                && unkept_proofs(&at) == 0,
+            "premise: its damage was reported once, its reservation is torn, nothing was proven"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let reported = checked();
+        assert_eq!(
+            reported, 1,
+            "UNKEPT-HANDOFF: a damaged last layer whose relabel could not start was checked \
+             {reported} times in five polls of one epoch"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        assert_eq!(
+            checked(),
+            2,
+            "UNKEPT-HANDOFF-EPOCH: in the next epoch it was not checked exactly once more"
+        );
+        gates(false);
+    }
+
+    /// Zero one node in the middle of the kept last layer of the sector
+    /// `pending` set up in the store at `store_dir`, as a damaged disk
+    /// leaves it.
+    fn damage_kept(store_dir: &Path, pending: &UnkeptPending) {
+        use std::os::unix::fs::FileExt;
+        let n = pending.sector.cert.n;
+        let layers = kept_layers(store_dir, n);
+        let at = fs::metadata(&layers).unwrap().len() - (n - n / 2 - 1) * 32;
+        let file = OpenOptions::new().write(true).open(&layers).unwrap();
+        file.write_all_at(&[0u8; 32], at).unwrap();
+    }
+
+    /// Lines of the captured `logs` reporting damaged kept labels of the
+    /// sector `id`.
+    fn kept_damage_reports(logs: &Mutex<Vec<u8>>, id: &str) -> usize {
+        String::from_utf8(logs.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("kept labels or last layer") && line.contains(id))
+            .count()
+    }
+
+    /// A sector whose kept labels are damaged is labelled again in its
+    /// proof's turn, which the relabel takes over: it keeps its labels
+    /// again and is proven from them in the same epoch, not an epoch later
+    /// at the gate's next turn (2026-11-21: this handover had no test).
+    #[test]
+    fn a_sector_with_damaged_kept_labels_is_labelled_again_in_its_proofs_turn() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"kept labels damaged", |_| {});
+        damage_kept(dir.path(), &pending);
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        let base = resumes(&at);
+        let proven = pending.proven_within(5);
+        println!("REACH sector-floor");
+        let held = store.holds(1500, &pending.member, &pending.sector.cert.sector);
+        let (reported, relabelled) = (kept_damage_reports(&logs, &id), resumes(&at) - base);
+        let (kept, unkept) = (kept_proofs(&at), unkept_proofs(&at));
+        assert!(
+            proven && held && reported == 1 && relabelled == 1 && kept == 1 && unkept == 0,
+            "KEPT-DAMAGED (RELABEL-IN-TURN): damaged kept labels were not labelled again and \
+             proven from the labels kept in five polls of one epoch (proven {proven}, held \
+             {held}, reported {reported}, relabelled {relabelled}, proofs kept {kept} unkept \
+             {unkept})"
+        );
+        gates(false);
+    }
+
+    /// A sector whose kept labels are damaged and whose relabel cannot
+    /// start, its reservation torn, reports that damage once, and its proof,
+    /// made then without labels kept, which labels the sector in full, runs
+    /// once an epoch however often it is polled: the relabel that failed
+    /// before it began still ended the proof's turn it took over
+    /// (2026-11-21: this handover had no test).
+    #[test]
+    fn damaged_kept_labels_whose_relabel_cannot_start_are_proven_once_an_epoch() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let mut pending = unkept_pending(b"kept labels damaged, reservation torn", |s| {
+            let reservation = fs::read(s.dir.join("reservation")).unwrap();
+            fs::write(s.dir.join("reservation"), &reservation[..16]).unwrap();
+        });
+        damage_kept(dir.path(), &pending);
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        pending.poll(5);
+        println!("REACH sector-floor");
+        let reported = kept_damage_reports(&logs, &id);
+        let proofs = kept_proofs(&at) + unkept_proofs(&at);
+        assert!(
+            reported == 1 && proofs == 0 && pending.sent.try_recv().is_err(),
+            "KEPT-HANDOFF: damaged kept labels whose relabel could not start were reported \
+             {reported} times and the sector proven {proofs} times in five polls of one epoch"
+        );
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        let (unkept, proofs) = (unkept_proofs(&at), kept_proofs(&at) + unkept_proofs(&at));
+        assert!(
+            unkept == 1 && proofs == 1 && pending.sent.try_recv().is_ok(),
+            "KEPT-HANDOFF-EPOCH: in the next epoch it was not proven exactly once, without \
+             labels kept, and sent ({proofs} proofs, {unkept} without labels kept)"
+        );
+        gates(false);
+    }
+
+    /// Each sector's certificate proofs made from labels kept, by
+    /// directory.
+    static KEPT_PROOFS: Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    pub(super) fn count_kept_proof(dir: &Path) {
+        *KEPT_PROOFS
+            .lock()
+            .unwrap()
+            .entry(dir.to_owned())
+            .or_default() += 1;
+    }
+    fn kept_proofs(dir: &Path) -> usize {
+        KEPT_PROOFS.lock().unwrap().get(dir).copied().unwrap_or(0)
+    }
+
+    /// A sector's proof made from labels kept whose cache cannot be
+    /// written, as a full disk refuses it, is made again once an epoch
+    /// however often it is polled: each reserves the labelling peak and
+    /// hashes the whole last layer (2026-11-21: at every poll).
+    #[test]
+    fn a_kept_proof_whose_cache_is_not_written_runs_once_an_epoch() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"kept proof, cache held", |_| {});
+        let at = pending.sector.dir.clone();
+        CACHE_HELD.lock().unwrap().insert(at.clone());
+        pending.poll(1);
+        assert!(
+            store.holds(1500, &pending.member, &pending.sector.cert.sector)
+                && kept_proofs(&at) == 1
+                && unkept_proofs(&at) == 0
+                && pending.sent.try_recv().is_err(),
+            "premise: its labels are kept, its proof was made from them once and not cached"
+        );
+        pending.poll(4);
+        println!("REACH sector-floor");
+        let proofs = kept_proofs(&at);
+        assert_eq!(
+            proofs, 1,
+            "PROOF-KEPT-CACHE: a proof from labels kept whose cache could not be written was \
+             made {proofs} times in five polls of one epoch"
+        );
+        CACHE_HELD.lock().unwrap().remove(&at);
+        pending.at = next_epoch(pending.at);
+        pending.poll(3);
+        let proofs = kept_proofs(&at) + unkept_proofs(&at);
+        assert!(
+            proofs == 2 && pending.sent.try_recv().is_ok(),
+            "PROOF-KEPT-CACHE-EPOCH: in the next epoch, its cache written, it was not made \
+             exactly once more and sent ({proofs} proofs)"
+        );
+        gates(false);
+    }
+
+    /// A sector's first setup refused while another labelling holds its
+    /// count waits for it: its turn is refunded, so it is tried again at
+    /// the next poll, not paced to the next epoch, and set up once that
+    /// labelling ends.
+    #[test]
+    fn a_busy_first_setup_is_tried_again_at_the_next_poll() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(0));
+        crate::storage_labels::install_with_space(dir.path().to_owned(), free_space(&free));
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"busy first setup", |_| {});
+        let at = pending.sector.dir.clone();
+        fs::remove_file(at.join("certificate")).unwrap();
+        free.store(1 << 50, Ordering::SeqCst);
+        let (member, cert) = (pending.member, pending.sector.cert);
+        let held = store
+            .admit(1500, &member, &cert.sector, cert.n, Stage::Snapshot)
+            .expect("room for the sector's labels");
+        let base = resumes(&at);
+        pending.poll(3);
+        println!("REACH sector-floor");
+        let resumed = resumes(&at) - base;
+        assert!(
+            resumed == 3 && Sector::load(at.clone()).unwrap().is_none(),
+            "BUSY-NEXT-POLL: a first setup refused while its count was busy ran {resumed} times \
+             in three polls of one epoch, not at each"
+        );
+        drop(held);
+        pending.poll(1);
+        assert!(
+            resumes(&at) - base == 4 && Sector::load(at.clone()).unwrap().is_some(),
+            "BUSY-ENDED: once that labelling ended, it was not set up at the next poll"
+        );
+        gates(false);
+    }
+
+    /// A write that fails, here renamed onto a directory, leaves no file
+    /// of its own (2026-11-20: a record retried at every poll left one
+    /// more at each).
+    #[test]
+    fn a_failed_write_leaves_no_file_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        fs::create_dir_all(path.join("held")).unwrap();
+        assert!(
+            atomic(&path, b"bytes").is_err(),
+            "premise: a write onto a directory fails"
+        );
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "record")
+            .collect();
+        assert!(left.is_empty(), "ATOMIC-TMP: a failed write left {left:?}");
+    }
+
+    /// Each [`Relabel`] state moves on each event as this table says, and
+    /// a poll without labels kept takes its step, so every state has an
+    /// exit: a proof made, or labels kept for one.
+    #[test]
+    fn a_relabel_state_moves_as_its_table_says() {
+        use Relabel::{Asked, Done, GivenUp};
+        use RelabelEvent::{Proven, Relabelled, UnkeptProofFailed};
+        let (same, other) = (Relabelled { same: true }, Relabelled { same: false });
+        let moves = [
+            (None, UnkeptProofFailed, Some(Asked)),
+            (None, same, None),
+            (None, other, None),
+            (None, Proven, None),
+            (Some(Asked), UnkeptProofFailed, Some(Asked)),
+            (Some(Asked), same, Some(Done)),
+            (Some(Asked), other, None),
+            (Some(Asked), Proven, None),
+            (Some(Done), UnkeptProofFailed, Some(GivenUp)),
+            (Some(Done), same, Some(Done)),
+            (Some(Done), other, Some(Done)),
+            (Some(Done), Proven, None),
+            (Some(GivenUp), UnkeptProofFailed, Some(GivenUp)),
+            (Some(GivenUp), same, Some(GivenUp)),
+            (Some(GivenUp), other, Some(GivenUp)),
+            (Some(GivenUp), Proven, None),
+        ];
+        for (state, event, after) in moves {
+            assert_eq!(
+                Relabel::after(state, event),
+                after,
+                "RELABEL-TABLE: {state:?} on {event:?}"
+            );
+        }
+        let steps = [
+            (None, UnkeptStep::Prove),
+            (Some(Asked), UnkeptStep::Relabel),
+            (Some(Done), UnkeptStep::Prove),
+            (Some(GivenUp), UnkeptStep::KeepLabels),
+        ];
+        for (state, step) in steps {
+            assert_eq!(
+                Relabel::unkept_step(state),
+                step,
+                "RELABEL-TABLE: {state:?}"
+            );
+        }
+    }
+
+    /// An uncertified sector set up below the disk floor whose last layer
+    /// is torn before its proof is labelled again, with a line naming what
+    /// to check, as its sibling with labels kept is.
+    #[test]
+    fn an_unkept_sector_with_a_torn_last_layer_is_labelled_again_before_its_proof() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut whole = Vec::new();
+        let mut pending = unkept_pending(b"torn unkept", |s| whole = tear_last(&s.dir, s.cert.n));
+        pending.poll(2);
+        println!("REACH sector-floor");
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let warned = text
+            .lines()
+            .any(|line| line.contains("no labels are kept for it") && line.contains("action="));
+        assert!(
+            fs::read(pending.sector.dir.join("last")).unwrap() == whole && warned,
+            "UNKEPT-TORN: a torn last layer without labels kept was not labelled again with a \
+             line naming what to check (warned: {warned}) (RELABEL-IN-TURN)"
+        );
+        gates(false);
     }
 
     #[test]
@@ -2146,6 +4868,761 @@ mod tests {
             "same-epoch leases cannot count one sector twice"
         );
         assert!(Sector::load(other).unwrap().is_none());
+        gates(false);
+    }
+    /// A seat's encode with one leaf in a sector still being labelled, the
+    /// others in certified sectors, asks for no memory: it would fail at that
+    /// leaf anyway, and its ask would make the labelling, holding what the
+    /// memory share has room for, give its memory back. It fails on that
+    /// leaf's certification. The labelling then completes, and once its
+    /// sector is certified too, the same encode succeeds: the check refuses
+    /// only until each leaf's sector is certified. Every leaf is checked
+    /// before any asks for memory, so the leaf not certified is not the
+    /// first.
+    #[test]
+    fn an_encode_with_a_leaf_not_certified_takes_no_labelling_memory() {
+        crate::storage_jobs::set_job_slots_for_test(1);
+        const GIB: u64 = 1 << 30;
+        crate::storage_jobs::set_available_for_test(Some(
+            GIB * 100 / crate::storage_jobs::MEMORY_SHARE_PERCENT,
+        ));
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LabelStore::with_space(dir.path().to_owned(), crate::storage_labels::ample_space());
+        let (member, app) = ([24; 32], [25; 32]);
+        let crdt = super::super::tests::shard_of_leaves(app);
+        let snap = super::super::tests::split(
+            capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap(),
+        );
+        assert!(snap.prefixes.len() >= 2, "a seat of several leaves");
+        let leaf =
+            |i: usize| quil_execution::global_intrinsic::leaf_id_bytes(&app, &snap.prefixes[i]);
+        let exact = |i: usize| snap.node_count(&snap.prefixes[i]).unwrap();
+        let certify = |dir: PathBuf, id: &[u8; 32]| {
+            let mut sector = Sector::load(dir).unwrap().unwrap();
+            sector.certified = true;
+            sector.save().unwrap();
+            store.release_certified_sector(1500, &member, id);
+        };
+        for i in (0..snap.prefixes.len()).filter(|&i| i != 1) {
+            let (dir, id, n) = reserve(&store, &member, &leaf(i), 1500, exact(i)).unwrap();
+            initialize(&store, &member, 1500, dir.clone(), id, n, &|| false).unwrap();
+            certify(dir, &id);
+        }
+        let (labelling, id, n) = reserve(&store, &member, &leaf(1), 1500, exact(1)).unwrap();
+        assert!(Sector::load(labelling.clone()).unwrap().is_none());
+        // The labelling holds all the share but a MiB; the encode needs more.
+        let held = GIB - (1 << 20);
+        assert!(proof::encoding_owned_with_labels_bytes(n) > GIB - held);
+        let memory = crate::storage_jobs::reserve_ahead(
+            held,
+            crate::storage_jobs::AheadOrder {
+                deferrable: false,
+                seat_leaves: 1,
+                seat: 0,
+                leaf: 0,
+            },
+            1500,
+            &|| false,
+        )
+        .expect("the labelling fits the share alone");
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        println!("REACH pending-slots");
+        let encoded =
+            super::super::encode_member_until(&snap, &member, &replicas, Some(&store), &|| {
+                memory.yield_requested()
+            });
+        let error = encoded.expect_err("a leaf without a certified sector fails the encode");
+        assert!(
+            !memory.yield_requested(),
+            "PENDING-ENCODE-ASK: an encode that fails for a leaf not certified asked the \
+             sector's labelling for its memory ({error})"
+        );
+        assert!(
+            matches!(&error, QuilError::StorageWaiting(what) if what == UNCERTIFIED),
+            "the encode fails on the leaf not certified: {error}"
+        );
+        initialize(&store, &member, 1500, labelling.clone(), id, n, &|| {
+            memory.yield_requested()
+        })
+        .expect("the labelling completes");
+        certify(labelling, &id);
+        drop(memory);
+        crate::storage_jobs::set_available_for_test(None);
+        if let Err(error) =
+            super::super::encode_member_until(&snap, &member, &replicas, Some(&store), &|| false)
+        {
+            panic!(
+                "SECOND-ENCODE-REFUSED: an encode with each leaf's sector certified \
+                 failed ({error})"
+            );
+        }
+        gates(false);
+    }
+    /// The encode gate's refusals, a leaf whose sector GLOBAL has not
+    /// certified and a leaf finding every sector initialization slot
+    /// occupied, are expected waits ([`QuilError::StorageWaiting`]): its
+    /// storage job logs them as such, not as a failure warn at each retry
+    /// (2026-11-19: 55 such warns in 12 hours on a 9-seat node).
+    #[test]
+    fn the_encode_gate_refuses_with_an_expected_wait() {
+        crate::storage_jobs::set_job_slots_for_test(1);
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LabelStore::with_space(dir.path().to_owned(), crate::storage_labels::ample_space());
+        let (member, app) = ([26; 32], [27; 32]);
+        let crdt = super::super::tests::shard_of_leaves(app);
+        let snap = capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap();
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let error =
+            super::super::encode_member_until(&snap, &member, &replicas, Some(&store), &|| false)
+                .expect_err("the leaf's sector is reserved, not labelled or certified");
+        assert!(
+            matches!(&error, QuilError::StorageWaiting(what) if what == UNCERTIFIED),
+            "GATE-NOT-A-WAIT: a leaf whose sector is not certified fails its encode \
+             otherwise than with an expected wait: {error:?}"
+        );
+        // The one slot holds that leaf's sector.
+        let error = reserve(&store, &member, b"another leaf", 1500, 100)
+            .expect_err("every sector initialization slot is occupied");
+        assert!(
+            matches!(&error, QuilError::StorageWaiting(_)),
+            "SLOTS-NOT-A-WAIT: a leaf finding every slot occupied fails otherwise than with \
+             an expected wait: {error:?}"
+        );
+        gates(false);
+    }
+    /// A seat's encode waiting on its sector's certification logs only
+    /// its wait, through its storage job, at info: neither an encode start
+    /// nor an encode end, at each retry (2026-11-19: up to 1,080 such lines
+    /// an hour on a 9-seat node).
+    #[test]
+    fn a_waiting_seat_encode_logs_only_its_wait() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let (member, app) = ([0x2E; 32], [0x2F; 32]);
+        let crdt = super::super::tests::shard_of_leaves(app);
+        let source = current_source(&crdt, &app, 1500);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        super::super::request_member(
+            crdt,
+            replicas,
+            member.to_vec(),
+            &app,
+            app.to_vec(),
+            1500,
+            vec![source],
+        );
+        assert!(crate::storage_jobs::wait_lane_idle(
+            &app,
+            std::time::Duration::from_secs(60)
+        ));
+        gates(false);
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let lane = format!("lane={}", hex::encode(app));
+        assert!(
+            !logs.contains("storage snapshot taken") && !logs.contains("encode ended"),
+            "ENCODE-START-LOGGED: a seat waiting on its sector logged an encode start or end:\n{logs}"
+        );
+        let waits: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("storage job waits for what") && line.contains(&lane))
+            .collect();
+        assert!(
+            waits.len() == 1 && waits[0].contains(UNCERTIFIED) && waits[0].contains(" INFO "),
+            "WAIT-NOT-LOGGED: the seat's wait was not logged once at info by its job:\n{logs}"
+        );
+        assert!(!logs.contains("WARN"), "{logs}");
+    }
+    /// A seat of several leaves whose first leaf's sector is labelled, not
+    /// certified, its encode refused once, and the certificate poll over it.
+    struct SeatRig {
+        logs: Arc<std::sync::Mutex<Vec<u8>>>,
+        _dir: tempfile::TempDir,
+        store: &'static LabelStore,
+        member: [u8; 32],
+        global: Arc<HypergraphCrdt>,
+        snap: Captured,
+        replicas: ReplicaStore,
+        clock: Arc<quil_store::testing::InMemoryClockStore>,
+        publish: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        shown: String,
+        frame: u64,
+        id: [u8; 32],
+    }
+    impl SeatRig {
+        fn new() -> Self {
+            use quil_execution::global_intrinsic::materialize;
+            use quil_execution::{
+                global_schema::GLOBAL_INTRINSIC_ADDRESS,
+                hypergraph_state::{vertex_adds_discriminator, HypergraphState},
+            };
+            use quil_types::crypto::Signer;
+            let logs = super::super::tests::capture_logs();
+            gates(true);
+            let dir = tempfile::tempdir().unwrap();
+            crate::storage_labels::install_with_space(
+                dir.path().to_owned(),
+                crate::storage_labels::ample_space(),
+            );
+            let store = crate::storage_labels::installed().unwrap();
+            let member =
+                materialize::prover_address_from_pubkey(TestIdentity.public_key()).unwrap();
+            let global = super::super::tests::test_crdt();
+            let frame = 1499 * quil_types::consensus::epoch_length_frames() + 20;
+            let state = HypergraphState::new(global.clone());
+            let tree =
+                materialize::create_prover_vertex_tree(TestIdentity.public_key(), 1).unwrap();
+            state
+                .set(
+                    &GLOBAL_INTRINSIC_ADDRESS,
+                    &member,
+                    &vertex_adds_discriminator().unwrap(),
+                    frame,
+                    quil_execution::prover_registry::vertex_tree_to_blob(&tree),
+                )
+                .unwrap();
+            state.commit().unwrap();
+            global.commit(frame).unwrap();
+            let app = [0x3A; 32];
+            let crdt = super::super::tests::shard_of_leaves(app);
+            let snap = super::super::tests::split(
+                capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap(),
+            );
+            assert!(snap.prefixes.len() >= 2, "a seat of several leaves");
+            // Its first leaf's sector is labelled, not certified; no other
+            // leaf has one yet.
+            let first = quil_execution::global_intrinsic::leaf_id_bytes(&app, &snap.prefixes[0]);
+            let exact = snap.node_count(&snap.prefixes[0]).unwrap();
+            let (path, id, n) = reserve(store, &member, &first, 1500, exact).unwrap();
+            initialize(store, &member, 1500, path, id, n, &|| false).unwrap();
+            let rig = Self {
+                logs,
+                _dir: dir,
+                store,
+                member,
+                global,
+                snap,
+                replicas: ReplicaStore::new(Arc::new(
+                    quil_store::RocksDb::open_in_memory().unwrap(),
+                )),
+                clock: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+                publish: Arc::new(|_| {}),
+                shown: format!("filter={}", hex::encode(app)),
+                frame,
+                id,
+            };
+            rig.refuse();
+            rig
+        }
+        /// The gate's refusal of the seat's encode, noted as the encode does.
+        fn refuse(&self) {
+            let error = super::super::encode_member_until(
+                &self.snap,
+                &self.member,
+                &self.replicas,
+                Some(self.store),
+                &|| false,
+            )
+            .expect_err("its first leaf's sector is not certified");
+            assert!(
+                matches!(&error, QuilError::StorageWaiting(what) if what == UNCERTIFIED),
+                "{error:?}"
+            );
+        }
+        /// The seat's lines from the certificate poll at `at`.
+        fn poll(&self, at: u64) -> Vec<String> {
+            let before = self.logs.lock().unwrap().len();
+            println!("REACH seat-wait-poll");
+            poll_sector_certificates(
+                at,
+                &self.member,
+                &self.global,
+                self.clock.clone(),
+                &TestIdentity,
+                self.publish.clone(),
+            )
+            .unwrap();
+            let bytes = self.logs.lock().unwrap()[before..].to_vec();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("sector certification") && line.contains(&self.shown))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+    /// A seat whose encode waits on its sectors' certification is reported by
+    /// the certificate poll: its leaves' sectors by stage and the one longest
+    /// in its stage with why, as the poll first sees it and then every 60
+    /// polls, and warned once when the wait reaches the renewal's grace
+    /// frame (2026-11-29: on a regular node three of four seats waited 1.8 to
+    /// 5.5 ks an epoch on certification, and no line said at which stage).
+    #[test]
+    fn a_seat_waiting_on_its_sectors_is_reported_by_stage_on_a_bound() {
+        let rig = SeatRig::new();
+        let (frame, id, leaves) = (rig.frame, rig.id, rig.snap.prefixes.len());
+        let poll = |at: u64| rig.poll(at);
+        let seen = poll(frame + 1);
+        assert!(
+            seen.len() == 1 && seen[0].contains(" INFO "),
+            "SEAT-WAIT-UNREPORTED: the poll did not report the waiting seat once: {seen:?}"
+        );
+        let stages = format!("stages=precommit 1, unreserved {}", leaves - 1);
+        assert!(
+            seen[0].contains(&stages)
+                && seen[0].contains(&format!("oldest_sector={}", hex::encode(id)))
+                && seen[0].contains("oldest_stage=precommit")
+                && seen[0].contains("GLOBAL has not committed it"),
+            "SEAT-STAGE-UNNAMED: the line does not give the seat's sectors by stage and its \
+             oldest's reason ({stages}): {}",
+            seen[0]
+        );
+        let repeated: Vec<String> = (frame + 2..frame + 61).flat_map(poll).collect();
+        assert!(
+            repeated.is_empty(),
+            "SEAT-WAIT-REPEATED: reported again inside the 60 polls: {repeated:?}"
+        );
+        let again = poll(frame + 61);
+        assert!(
+            again.len() == 1
+                && again[0].contains("waited_frames=60")
+                && again[0].contains("oldest_stage_frames=60"),
+            "SEAT-WAIT-NOT-REPEATED: no report with its wait after 60 polls: {again:?}"
+        );
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(1500);
+        assert!(grace_frame > frame + 61);
+        let late = poll(grace_frame);
+        assert!(
+            late.len() == 1 && late[0].contains(" WARN ") && late[0].contains("grace frame"),
+            "SEAT-GRACE-UNWARNED: a wait at the renewal's grace frame was not warned once: \
+             {late:?}"
+        );
+        let after = poll(grace_frame + 1);
+        assert!(
+            after.is_empty(),
+            "SEAT-GRACE-REPEATED: reported after the warn: {after:?}"
+        );
+        // The gate refuses the seat again: the warn was given for the epoch.
+        rig.refuse();
+        let refused = poll(grace_frame + 2);
+        assert!(
+            refused.is_empty(),
+            "SEAT-WARN-REARMED: a refusal after the warn reported again: {refused:?}"
+        );
+        gates(false);
+    }
+    /// A seat whose encode the gate then passes is no longer waiting: its
+    /// wait is cleared, so the poll neither reports it again nor warns at
+    /// the grace.
+    #[test]
+    fn a_seat_whose_gate_passed_is_not_reported_as_waiting() {
+        let rig = SeatRig::new();
+        let first = rig.poll(rig.frame + 1);
+        assert!(
+            first.len() == 1,
+            "SEAT-WAIT-UNREPORTED: the wait is reported first: {first:?}"
+        );
+        certify_all(rig.store, &rig.member, &rig.snap);
+        super::super::encode_member_until(
+            &rig.snap,
+            &rig.member,
+            &rig.replicas,
+            Some(rig.store),
+            &|| false,
+        )
+        .expect("every leaf's sector is certified");
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(1500);
+        let late = rig.poll(grace_frame + 1);
+        assert!(
+            late.is_empty(),
+            "SEAT-WAIT-NOT-CLEARED: a seat the gate passed was reported waiting: {late:?}"
+        );
+        gates(false);
+    }
+    /// Each leaf of `captured` gets a certified sector of `member`'s.
+    fn certify_all(store: &LabelStore, member: &[u8], captured: &Captured) {
+        for prefix in &captured.prefixes {
+            let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
+            let exact = captured.node_count(prefix).unwrap();
+            let (dir, id, n) = reserve(store, member, &leaf, captured.epoch, exact).unwrap();
+            initialize(store, member, captured.epoch, dir.clone(), id, n, &|| false).unwrap();
+            let mut sector = Sector::load(dir).unwrap().unwrap();
+            sector.certified = true;
+            sector.save().unwrap();
+            store.release_certified_sector(captured.epoch, member, &id);
+        }
+    }
+    /// A seat of several leaves, each with its certified sector, in a
+    /// store of its own: the snapshot, its sectors and each leaf's id.
+    fn certified_seat(
+        member: &[u8; 32],
+        app: [u8; 32],
+    ) -> (tempfile::TempDir, LabelStore, Captured, Vec<Vec<u8>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LabelStore::with_space(dir.path().to_owned(), crate::storage_labels::ample_space());
+        let crdt = super::super::tests::shard_of_leaves(app);
+        let snap = super::super::tests::split(
+            capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap(),
+        );
+        assert!(snap.prefixes.len() >= 2, "a seat of several leaves");
+        certify_all(&store, member, &snap);
+        let leaves = snap
+            .prefixes
+            .iter()
+            .map(|prefix| quil_execution::global_intrinsic::leaf_id_bytes(&app, prefix))
+            .collect();
+        (dir, store, snap, leaves)
+    }
+    /// A retry of a seat's encode after a later leaf failed it keeps each
+    /// leaf the failed try stored whole: it writes only the leaf that
+    /// failed (2026-11-20: each retry wrote every leaf stored before the
+    /// failure again whole, 512 MB each, up to 34 times a leaf).
+    #[test]
+    fn a_retry_after_a_later_leaf_fails_writes_no_leaf_stored_before() {
+        use quil_store::replica_store::replica_bytes_written;
+        use std::os::unix::fs::FileExt;
+        crate::storage_jobs::set_job_slots_for_test(1);
+        let logs = super::super::tests::capture_logs();
+        let text = || String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        gates(true);
+        let member = [0x5A; 32];
+        let (_dir, store, snap, leaves) = certified_seat(&member, [0x5B; 32]);
+        let torn = leaves.len() - 1;
+        let exact = snap.node_count(&snap.prefixes[torn]).unwrap();
+        let (path, _, n) = reserve(&store, &member, &leaves[torn], 1500, exact).unwrap();
+        // The last leaf's sector's last layer torn, its repair this epoch
+        // begun already: that leaf fails the encode, after the others.
+        atomic(&path.join("repair-1500"), &[]).unwrap();
+        let last = path.join("last");
+        let whole = fs::read(&last).unwrap();
+        let file = OpenOptions::new().write(true).open(&last).unwrap();
+        file.write_all_at(&vec![0u8; (n - n / 2) as usize * 32], n / 2 * 32)
+            .unwrap();
+        drop(file);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let encode = || {
+            super::super::encode_member_until(&snap, &member, &replicas, Some(&store), &|| false)
+        };
+        assert!(encode().is_err(), "the torn leaf fails the encode");
+        let stored: Vec<_> = leaves
+            .iter()
+            .map(|leaf| replicas.get_hash(1500, leaf).unwrap())
+            .collect();
+        assert!(
+            stored[..torn].iter().all(Option::is_some) && stored[torn].is_none(),
+            "the premise: the failed try stored each leaf but the torn one"
+        );
+        fs::write(&last, &whole).unwrap();
+        let before = replica_bytes_written();
+        encode().expect("the retry completes");
+        println!("REACH persistent-keep");
+        let written = replica_bytes_written() - before;
+        let failed = replicas.get_hash(1500, &leaves[torn]).unwrap().unwrap();
+        let rest: u64 = stored[..torn]
+            .iter()
+            .flatten()
+            .map(|leaf| leaf.replica.len() as u64)
+            .sum();
+        assert_eq!(
+            written,
+            failed.replica.len() as u64,
+            "RETRY-REWRITES-STORED: the retry wrote {written} replica bytes for the one leaf \
+             of {} the failed try did not store; the {rest} bytes of the {torn} it stored are \
+             to be kept",
+            failed.replica.len()
+        );
+        for (leaf, kept) in leaves.iter().zip(&stored).take(torn) {
+            assert_eq!(
+                &replicas.get_hash(1500, leaf).unwrap(),
+                kept,
+                "each kept as stored"
+            );
+        }
+        let all = text();
+        let summary = |completed: bool| {
+            all.lines()
+                .find(|line| {
+                    line.contains("persistent storage encode:")
+                        && line.contains(&format!("completed={completed}"))
+                })
+                .unwrap_or_else(|| panic!("an encode summary, completed={completed}:\n{all}"))
+                .to_owned()
+        };
+        let (first, retry) = (summary(false), summary(true));
+        assert!(
+            first.contains(&format!("leaves_written={torn} "))
+                && first.contains("leaves_not_reached=1 ")
+                && retry.contains(&format!("leaves_kept={torn} "))
+                && retry.contains(&format!("kept_bytes={rest} "))
+                && retry.contains("leaves_written=1 ")
+                && retry.contains(&format!("written_bytes={written} ")),
+            "SUMMARY-COUNTS: each encode's line counts its leaves kept and written:\n{first}\n{retry}"
+        );
+        gates(false);
+    }
+    /// A leaf stored this epoch whose nodes no longer hash up to its
+    /// registration is encoded again at the next try, not kept, and only
+    /// it: the others stored whole are kept.
+    #[test]
+    fn a_damaged_leaf_stored_this_epoch_is_encoded_again() {
+        use quil_store::replica_store::replica_bytes_written;
+        crate::storage_jobs::set_job_slots_for_test(1);
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let member = [0x5C; 32];
+        let (_dir, store, snap, leaves) = certified_seat(&member, [0x5D; 32]);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let encode = || {
+            super::super::encode_member_until(&snap, &member, &replicas, Some(&store), &|| false)
+        };
+        encode().expect("the first encode completes");
+        let stored = replicas.get_hash(1500, &leaves[0]).unwrap().unwrap();
+        let node = proof::NODE_BYTES;
+        let mut changed = stored.replica.to_vec();
+        changed[..2 * node].rotate_left(node);
+        assert_ne!(&changed[..], &stored.replica[..]);
+        replicas
+            .put_hash(
+                1500,
+                &leaves[0],
+                &changed,
+                &stored.cap,
+                &stored.registration_root,
+            )
+            .unwrap();
+        let exact = snap.node_count(&snap.prefixes[0]).unwrap();
+        let (dir, _, _) = reserve(&store, &member, &leaves[0], 1500, exact).unwrap();
+        let cert = Sector::load(dir).unwrap().unwrap().cert;
+        let source = sector_leaf_source(&snap, &member, &snap.prefixes[0], &cert);
+        replicas.put_hash_source(1500, &leaves[0], &source).unwrap();
+        assert!(
+            matches!(
+                replicas.stored_from(1500, &leaves[0], &source, &|| false),
+                Ok(StoredFrom::Damaged(_))
+            ),
+            "the premise: a damaged leaf recorded as stored from its source"
+        );
+        let before = replica_bytes_written();
+        encode().expect("the next encode completes");
+        println!("REACH persistent-keep");
+        let written = replica_bytes_written() - before;
+        assert_eq!(
+            written,
+            stored.replica.len() as u64,
+            "DAMAGED-KEPT: a damaged leaf of {} replica bytes is to be written again, and \
+             only it; {written} were",
+            stored.replica.len()
+        );
+        assert_eq!(
+            replicas.get_hash(1500, &leaves[0]).unwrap().unwrap(),
+            stored,
+            "encoded again to its replica"
+        );
+        let all = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            all.contains("found a leaf it stored this epoch damaged"),
+            "the damage is warned:\n{all}"
+        );
+        gates(false);
+    }
+    /// A leaf stored this epoch is kept only for the sector it was encoded
+    /// into: encoded again into another sector of the same member, as one
+    /// reserved and certified afresh, every leaf is written again, each
+    /// registering its new sector, none kept naming the old one.
+    #[test]
+    fn an_encode_into_another_sector_writes_every_leaf_again() {
+        use quil_store::replica_store::replica_bytes_written;
+        crate::storage_jobs::set_job_slots_for_test(1);
+        gates(true);
+        let member = [0x5E; 32];
+        let (_dir, first, snap, leaves) = certified_seat(&member, [0x5F; 32]);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let encode = |store: &LabelStore| {
+            super::super::encode_member_until(&snap, &member, &replicas, Some(store), &|| false)
+        };
+        encode(&first).expect("the first encode completes");
+        // The same member's sectors reserved afresh, at an earlier epoch:
+        // each leaf's sector and its certificate differ.
+        let other = tempfile::tempdir().unwrap();
+        let store = LabelStore::with_space(
+            other.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let mut sectors = Vec::new();
+        for (prefix, leaf) in snap.prefixes.iter().zip(&leaves) {
+            let exact = snap.node_count(prefix).unwrap();
+            let (dir, id, n) = reserve(&store, &member, leaf, 1499, exact).unwrap();
+            initialize(&store, &member, 1499, dir.clone(), id, n, &|| false).unwrap();
+            let mut sector = Sector::load(dir).unwrap().unwrap();
+            sector.certified = true;
+            sector.save().unwrap();
+            store.release_certified_sector(1499, &member, &id);
+            sectors.push(id);
+        }
+        let stored: Vec<_> = leaves
+            .iter()
+            .map(|leaf| replicas.get_hash(1500, leaf).unwrap().unwrap())
+            .collect();
+        let registered = |leaf: &quil_store::replica_store::HashReplica| {
+            sector::Registration::parse(&leaf.registration_root)
+                .unwrap()
+                .sector
+        };
+        assert!(
+            stored
+                .iter()
+                .zip(&sectors)
+                .all(|(leaf, id)| registered(leaf) != *id),
+            "the premise: each leaf stored into a sector other than its new one"
+        );
+        let before = replica_bytes_written();
+        encode(&store).expect("the encode into the other sectors completes");
+        println!("REACH persistent-keep");
+        let written = replica_bytes_written() - before;
+        let again: Vec<_> = leaves
+            .iter()
+            .map(|leaf| replicas.get_hash(1500, leaf).unwrap().unwrap())
+            .collect();
+        let all: u64 = again.iter().map(|leaf| leaf.replica.len() as u64).sum();
+        let named: Vec<_> = again.iter().map(registered).collect();
+        assert!(
+            written == all && named == sectors,
+            "SOURCE-CHANGE-KEPT: each of {} leaves is to be written again into its new \
+             sector, {all} replica bytes; {written} were, and {} of them register it",
+            leaves.len(),
+            named.iter().zip(&sectors).filter(|(a, b)| a == b).count()
+        );
+        gates(false);
+    }
+    /// A seat's wait ends once its encode's gate opens: its end is logged
+    /// before the encode starts, and its renewal reads no wait while the
+    /// encode still runs (2026-11-19: it ended only with its job, so a
+    /// seat still encoding at the grace was told it waited on GLOBAL, and
+    /// the wait's seconds counted the encode).
+    #[test]
+    fn a_seat_wait_ends_when_its_gate_opens() {
+        use std::time::{Duration, Instant};
+        let logs = super::super::tests::capture_logs();
+        let text = || String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let (member, app, epoch) = ([0x3C; 32], [0x3D; 32], 1500);
+        let crdt = super::super::tests::shard_of_leaves(app);
+        let source = current_source(&crdt, &app, epoch);
+        let captured = capture_at(&crdt, &app, epoch, std::slice::from_ref(&source)).unwrap();
+        certify_all(store, &member, &captured);
+        // The seat's last try waited, in its lane.
+        crate::storage_jobs::spawn_in_epoch(&app, "member", Some(epoch), || {
+            Err(waiting(UNCERTIFIED))
+        });
+        assert!(crate::storage_jobs::wait_lane_idle(
+            &app,
+            Duration::from_secs(60)
+        ));
+        let lane = format!("lane={}", hex::encode(app));
+        let lines = |what: &str| {
+            text()
+                .lines()
+                .filter(|line| line.contains(what) && line.contains(&lane))
+                .count()
+        };
+        assert_eq!(lines("storage job waits for what"), 1, "{}", text());
+        // Its next encode, past the gate, waits for memory held here.
+        let held = crate::storage_jobs::reserve(u64::MAX / 4);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        super::super::request_member(
+            crdt,
+            replicas,
+            member.to_vec(),
+            &app,
+            app.to_vec(),
+            epoch,
+            vec![source],
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while lines("storage snapshot taken") == 0 {
+            assert!(Instant::now() < deadline, "the encode starts:\n{}", text());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = lines("waits no more");
+        let renewal = crate::storage_jobs::take_wait(&app, epoch);
+        drop(held);
+        assert!(crate::storage_jobs::wait_lane_idle(
+            &app,
+            Duration::from_secs(300)
+        ));
+        let all = text();
+        assert!(
+            ended == 1 && renewal.is_none(),
+            "WAIT-END-AT-JOB-END: the seat's wait outlived its gate opening while its encode \
+             ran (ends logged: {ended}, the renewal read: {renewal:?}):\n{all}"
+        );
+        let at = |what: &str| all.find(what).unwrap_or(usize::MAX);
+        assert!(
+            at("waits no more") < at("storage snapshot taken"),
+            "the wait's end comes before the encode starts:\n{all}"
+        );
+        assert_eq!(lines("waits no more"), 1, "its end is logged once:\n{all}");
+        gates(false);
+    }
+    /// A seat still waiting when its renewal's grace frame passes keeps
+    /// its wait for that renewal to read, though a try of it queued before
+    /// the grace ends after it (2026-11-19: that try's end dropped the
+    /// wait, and the renewal named the node's load).
+    #[test]
+    fn a_wait_at_the_grace_is_left_for_its_renewal() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let (member, app, epoch) = ([0x3E; 32], [0x3F; 32], 1500);
+        let crdt = super::super::tests::shard_of_leaves(app);
+        let source = current_source(&crdt, &app, epoch);
+        crate::storage_jobs::spawn_in_epoch(&app, "member", Some(epoch), || {
+            Err(waiting(UNCERTIFIED))
+        });
+        assert!(crate::storage_jobs::wait_lane_idle(
+            &app,
+            std::time::Duration::from_secs(60)
+        ));
+        super::super::note_grace_passed(&member, epoch);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        super::super::request_member(
+            crdt,
+            replicas,
+            member.to_vec(),
+            &app,
+            app.to_vec(),
+            epoch,
+            vec![source],
+        );
+        assert!(crate::storage_jobs::wait_lane_idle(
+            &app,
+            std::time::Duration::from_secs(60)
+        ));
+        let all = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            all.contains("the renewal's grace frame passed"),
+            "the try ends at the grace:\n{all}"
+        );
+        let renewal = crate::storage_jobs::take_wait(&app, epoch);
+        assert!(
+            renewal.as_deref() == Some(UNCERTIFIED) && !all.contains("waits no more"),
+            "WAIT-LOST-AT-GRACE: a try ending at the grace ended the seat's wait before its \
+             renewal read it (read: {renewal:?}):\n{all}"
+        );
         gates(false);
     }
     /// A leaf reserving its certified sector again, as it does at every
@@ -3079,6 +6556,30 @@ mod tests {
     }
     fn last_checks(dir: &Path) -> usize {
         LAST_CHECKS.lock().unwrap().get(dir).copied().unwrap_or(0)
+    }
+    /// Each sector's certificate proofs made without labels kept, by
+    /// directory.
+    static UNKEPT_PROOFS: Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    pub(super) fn count_unkept_proof(dir: &Path) {
+        *UNKEPT_PROOFS
+            .lock()
+            .unwrap()
+            .entry(dir.to_owned())
+            .or_default() += 1;
+    }
+    fn unkept_proofs(dir: &Path) -> usize {
+        UNKEPT_PROOFS.lock().unwrap().get(dir).copied().unwrap_or(0)
+    }
+    /// Each reserved sector's setups begun ([`resume_reserved_sector`]), by
+    /// directory.
+    static RESUMES: Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    pub(super) fn count_resume(dir: &Path) {
+        *RESUMES.lock().unwrap().entry(dir.to_owned()).or_default() += 1;
+    }
+    fn resumes(dir: &Path) -> usize {
+        RESUMES.lock().unwrap().get(dir).copied().unwrap_or(0)
     }
     /// Each read of a sector's last layer (`Sector::last`), by directory:
     /// the bytes this process held reserved as it began.
@@ -4670,12 +8171,9 @@ mod tests {
         }
         gates(false);
     }
-    /// A sector whose precommit GLOBAL committed keeps its target as the
-    /// epoch reaches and passes it, through the two epochs GLOBAL takes its
-    /// certificate in, and sends that certificate there, never a precommit
-    /// for another epoch.
-    #[test]
-    fn a_sector_with_a_committed_precommit_keeps_its_target_for_the_certificate() {
+    /// A pool whose sector's precommit for 1500 GLOBAL committed, with the
+    /// GLOBAL frame its certificate's beacon comes from.
+    fn committed_precommit_pool() -> Pool {
         use quil_execution::global_intrinsic::persistent_storage as protocol;
         use quil_execution::hypergraph_state::HypergraphState;
         let pool = Pool::new();
@@ -4705,6 +8203,17 @@ mod tests {
             )
             .unwrap();
         txn.commit().unwrap();
+        pool
+    }
+
+    /// A sector whose precommit GLOBAL committed keeps its target as the
+    /// epoch reaches and passes it, through the two epochs GLOBAL takes its
+    /// certificate in, and sends that certificate there, never a precommit
+    /// for another epoch.
+    #[test]
+    fn a_sector_with_a_committed_precommit_keeps_its_target_for_the_certificate() {
+        let pool = committed_precommit_pool();
+        let f = pool.frame;
         let length = quil_types::consensus::epoch_length_frames();
         for at in [
             f + 3,
@@ -4726,6 +8235,41 @@ mod tests {
                  committed sent {magics:?}, targeting {target:?}, not its certificate for 1500"
             );
         }
+        gates(false);
+    }
+    /// A sector's committed target ends where GLOBAL refuses its
+    /// certificate (`CapacityMessage::refused_from`): from that frame's
+    /// epoch on it sends no certificate and targets a later epoch.
+    #[test]
+    fn a_committed_targets_certificate_stops_where_global_refuses_it() {
+        use quil_execution::global_intrinsic::persistent_storage as protocol;
+        let pool = committed_precommit_pool();
+        let certificate = pool.poll(1500 * quil_types::consensus::epoch_length_frames() + 2);
+        let certificate = decoded(certificate.first().expect("premise: a certificate"));
+        assert!(!certificate.proof.is_empty(), "premise: a certificate");
+        let refused_from = protocol::CapacityMessage::decode(&certificate)
+            .unwrap()
+            .refused_from();
+        let late = quil_types::consensus::epoch_for_frame(refused_from);
+        let at = quil_types::consensus::epoch_start_frame(late) + 2;
+        let sent: Vec<(u64, bool)> = pool
+            .poll(at)
+            .iter()
+            .map(|bytes| {
+                let message = protocol::CapacityMessage::decode(&decoded(bytes)).unwrap();
+                (message.epoch, !message.proof.is_empty())
+            })
+            .collect();
+        let certificates = sent.iter().filter(|sent| **sent == (1500, true)).count();
+        let target = fs::read(pool.path.join("capacity-target")).unwrap();
+        eprintln!("REACH late-target epoch={late} sent={sent:?} target={target:?}");
+        assert!(
+            certificates == 0 && target != 1500u64.to_be_bytes(),
+            "LATE_TARGET: in epoch {late}, from whose start GLOBAL refuses a certificate for \
+             1500 ({} late epochs), the sector sent {certificates} certificates, targeting \
+             {target:?}",
+            protocol::CERTIFICATE_LATE_EPOCHS
+        );
         gates(false);
     }
     /// GLOBAL's refusal of a precommit for an epoch already passed names

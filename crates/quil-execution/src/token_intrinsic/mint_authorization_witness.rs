@@ -88,38 +88,82 @@ fn cap_source(from_shard_anchor: bool) -> &'static str {
     }
 }
 
-/// The witness at the newest retained root at or below `cap`, with that root's
-/// frame.
-fn witness_at_cap(
-    state: &HypergraphState,
+/// Why [`witness_from`] returned no witness. Only the first is a wait.
+#[derive(Debug)]
+enum NoWitness {
+    /// This node retains no global root at or below the cap.
+    NoRoot(QuilError),
+    /// The receipt could not be read at the root of GLOBAL frame `frame`.
+    Unread { frame: u64, error: QuilError },
+    /// The receipt's record or proof is over the witness limit: no claim can
+    /// cite it, however long it waits.
+    OverLimit(QuilError),
+}
+
+impl From<NoWitness> for QuilError {
+    fn from(missing: NoWitness) -> Self {
+        match missing {
+            NoWitness::NoRoot(error)
+            | NoWitness::Unread { error, .. }
+            | NoWitness::OverLimit(error) => error,
+        }
+    }
+}
+
+/// A receipt `what` of `bytes` bytes at the root of GLOBAL frame `frame`, over
+/// the witness limit: not a wait, so not `ExecutionUnavailable`.
+fn over_witness_limit(what: &str, bytes: usize, frame: u64) -> QuilError {
+    QuilError::Execution(format!(
+        "mint authorization witness: the receipt {what} at the root of GLOBAL frame {frame} is \
+         {bytes} bytes, over the witness limit of {} bytes: no claim can cite it",
+        super::reward_witness::MAX_REWARD_PROOF_BYTES
+    ))
+}
+
+/// The witness at the newest root at or below `cap` that `reads` retains, with
+/// that root's frame. Root and proof come from one view, so a root committed
+/// after it was taken is never cited.
+fn witness_from(
+    reads: &quil_hypergraph::crdt::ServedGlobalReads<'_>,
     clock: &dyn ClockStore,
     receipt: &[u8; 32],
     cap: u64,
-) -> Result<(u64, MintAuthorizationWitnessData)> {
-    let unavailable = |message: &str| {
-        QuilError::ExecutionUnavailable(format!("mint authorization witness: {message}"))
-    };
+) -> std::result::Result<(u64, MintAuthorizationWitnessData), NoWitness> {
     // Same citation rule as the reward witness: the newest global frame whose
-    // root this node retains (a syncing node rarely holds the latest root).
-    let (root, header) =
-        super::reward_witness::newest_retained_global_root(state, clock, Some(cap))
-            .map_err(|e| unavailable(&e.to_string()))?;
-    let Some(proof) = state
-        .crdt()
-        .global_vertex_membership_at_root(&root, receipt)?
+    // root this node retains (a syncing node rarely holds the latest root),
+    // read through the view the proof is read from. The root and the receipt
+    // are read apart: only a missing root is a wait.
+    let (root, header) = super::reward_witness::newest_served_global_root(reads, clock, Some(cap))
+        .map_err(|e| {
+            NoWitness::NoRoot(QuilError::ExecutionUnavailable(format!(
+                "mint authorization witness: {e}"
+            )))
+        })?;
+    let frame = header.frame_number;
+    let Some(proof) = reads
+        .membership(&root, receipt)
+        .map_err(|error| NoWitness::Unread { frame, error })?
     else {
-        return Ok((header.frame_number, MintAuthorizationWitnessData::default()));
+        return Ok((frame, MintAuthorizationWitnessData::default()));
     };
     let limit = super::reward_witness::MAX_REWARD_PROOF_BYTES;
     if proof.vertex_blob.len() > limit {
-        return Err(unavailable("receipt record exceeds witness limit"));
+        return Err(NoWitness::OverLimit(over_witness_limit(
+            "record",
+            proof.vertex_blob.len(),
+            frame,
+        )));
     }
     let proof = quil_forest::MembershipProof {
         inputs: vec![proof],
     }
     .to_bytes();
     if proof.len() > limit {
-        return Err(unavailable("membership proof exceeds witness limit"));
+        return Err(NoWitness::OverLimit(over_witness_limit(
+            "membership proof",
+            proof.len(),
+            frame,
+        )));
     }
     Ok((
         header.frame_number,
@@ -152,34 +196,60 @@ fn witness_logged(
     log: &ClaimWaitLog,
 ) -> Result<MintAuthorizationWitnessData> {
     let (cap, from_anchor) = claim_cap(clock, shard_anchor)?;
-    let result = witness_at_cap(state, clock, receipt, cap);
-    let searched = match &result {
-        Ok((_, witness)) if witness.found => None,
-        Ok((frame, _)) => Some(Some(*frame)),
-        Err(error) if error.is_execution_unavailable() => Some(None),
-        Err(_) => None,
-    };
-    if let Some(searched) = searched {
+    // Served without the commit lock
+    // ([`quil_hypergraph::crdt::ServedGlobalReads`]), so a GLOBAL finalization
+    // holding it while it executes a frame does not hold up a claim.
+    let result = witness_from(&state.crdt().served_global_reads()?, clock, receipt, cap);
+    let found = matches!(&result, Ok((_, witness)) if witness.found);
+    if !found {
         if let Some(suppressed) = log.admit(seconds_since_start()) {
-            let reason = if searched.is_some() {
-                "receipt is not in the newest retained global root at or below the cap"
-            } else {
-                "this node retains no global root at or below the cap"
+            let wait = |searched: u64, reason: &str| {
+                tracing::info!(
+                    receipt = %hex::encode(receipt),
+                    searched_frame = searched,
+                    cap,
+                    cap_source = cap_source(from_anchor),
+                    suppressed,
+                    reason,
+                    ends_when = "the authorization is included and a retained root at or below \
+                                 the cap holds it; GetMintAuthorizationStatus tells which is \
+                                 missing",
+                    "mint claim: no citable authorization yet"
+                )
             };
-            tracing::info!(
-                receipt = %hex::encode(receipt),
-                searched_frame = searched.unwrap_or(0),
-                cap,
-                cap_source = cap_source(from_anchor),
-                suppressed,
-                reason,
-                ends_when = "the authorization is included and a retained root at or below \
-                             the cap holds it; GetMintAuthorizationStatus tells which is missing",
-                "mint claim: no citable authorization yet"
-            );
+            match &result {
+                Ok((frame, _)) => wait(
+                    *frame,
+                    "receipt is not in the newest retained global root at or below the cap",
+                ),
+                Err(NoWitness::NoRoot(_)) => {
+                    wait(0, "this node retains no global root at or below the cap")
+                }
+                Err(NoWitness::Unread { frame, error }) => tracing::warn!(
+                    receipt = %hex::encode(receipt),
+                    searched_frame = frame,
+                    cap,
+                    suppressed,
+                    %error,
+                    scope = "this node",
+                    action = "a pruning between two reads clears on retry; a blob that does not \
+                              verify against its indexed root is a store defect that breaks \
+                              reward-claim witnesses too: report this line",
+                    "mint claim: the receipt could not be read at the newest retained global \
+                     root at or below the cap"
+                ),
+                Err(NoWitness::OverLimit(error)) => tracing::warn!(
+                    receipt = %hex::encode(receipt),
+                    cap,
+                    suppressed,
+                    %error,
+                    scope = "this receipt",
+                    "mint claim: the receipt can never be cited through a witness"
+                ),
+            }
         }
     }
-    result.map(|(_, witness)| witness)
+    result.map(|(_, witness)| witness).map_err(QuilError::from)
 }
 
 /// A status read slower than this logs its duration: it answers in
@@ -190,10 +260,11 @@ const SLOW_STATUS: std::time::Duration = std::time::Duration::from_secs(10);
 /// Why a claim through this node can or cannot be made now, for the
 /// `GetMintAuthorizationStatus` RPC only. Bounded: one read per frame of the
 /// lookback (headers only) plus a binary search over the retained roots in it.
-/// The receipt reads go to one committed view
-/// ([`quil_hypergraph::HypergraphCrdt::committed_global_view`]), so a GLOBAL
-/// finalization holding the commit lock while it executes a frame does not
-/// hold this up. Writes nothing.
+/// Roots and receipt reads go to one committed view
+/// ([`quil_hypergraph::crdt::ServedGlobalReads`], as [`witness`] reads them),
+/// so a GLOBAL finalization holding the commit lock while it executes a frame
+/// does not hold this up and the status names the root a claim would cite.
+/// Writes nothing.
 pub fn status(
     state: &HypergraphState,
     clock: &dyn ClockStore,
@@ -227,7 +298,21 @@ fn status_now(
     receipt: &[u8; 32],
     shard_anchor: Option<u64>,
 ) -> Result<MintAuthorizationStatusData> {
-    let view = state.crdt().committed_global_view()?;
+    status_from(
+        &state.crdt().served_global_reads()?,
+        clock,
+        receipt,
+        shard_anchor,
+    )
+}
+
+/// [`status_now`] over the view of `reads`.
+fn status_from(
+    reads: &quil_hypergraph::crdt::ServedGlobalReads<'_>,
+    clock: &dyn ClockStore,
+    receipt: &[u8; 32],
+    shard_anchor: Option<u64>,
+) -> Result<MintAuthorizationStatusData> {
     let head = clock
         .get_latest_global_clock_frame()?
         .header
@@ -240,7 +325,7 @@ fn status_now(
         head_frame: head,
         ..Default::default()
     };
-    let at_cap = retained(present_at_cap(state, clock, &view, receipt, cap))?;
+    let at_cap = retained(present_at_cap(reads, clock, receipt, cap))?;
     if let Some((frame, _)) = &at_cap {
         out.cited_frame = *frame;
     }
@@ -251,8 +336,8 @@ fn status_now(
             Some(frame)
         }
         at_cap => {
-            match retained(super::reward_witness::newest_retained_global_root(
-                state, clock, None,
+            match retained(super::reward_witness::newest_served_global_root(
+                reads, clock, None,
             ))? {
                 None => {
                     out.state = MintAuthorizationState::NoRetainedRoot;
@@ -260,7 +345,7 @@ fn status_now(
                 }
                 Some((root, header)) => {
                     out.searched_frame = header.frame_number;
-                    if retained(view.vertex_blob_at_root(&root, receipt))?
+                    if retained(reads.vertex_blob_at_root(&root, receipt))?
                         .flatten()
                         .is_some()
                     {
@@ -283,7 +368,7 @@ fn status_now(
         if out.searched_frame == 0 {
             out.searched_frame = holding;
         }
-        let (first, earliest) = first_root_holding(state, clock, &view, receipt, holding);
+        let (first, earliest) = first_root_holding(reads, clock, receipt, holding);
         out.first_root_frame = first;
         // A header carries its parent's root: first in the root of frame F
         // means executed at frame F-1 or earlier.
@@ -294,28 +379,19 @@ fn status_now(
     Ok(out)
 }
 
-/// The frame of the newest retained root at or below `cap`, and whether it
-/// holds the receipt within the witness's record limit: whether
-/// [`witness_at_cap`] would find it, read from `view`.
+/// The frame of the newest retained root at or below `cap`, and whether a
+/// claim finds the receipt there: [`witness_from`] over the same `reads`, so
+/// the status fails where a claim fails (a record or membership proof over
+/// the witness limit, not a wait) and finds what a claim finds.
 fn present_at_cap(
-    state: &HypergraphState,
+    reads: &quil_hypergraph::crdt::ServedGlobalReads<'_>,
     clock: &dyn ClockStore,
-    view: &quil_hypergraph::crdt::CommittedGlobalView,
     receipt: &[u8; 32],
     cap: u64,
 ) -> Result<(u64, bool)> {
-    let unavailable = |message: &str| {
-        QuilError::ExecutionUnavailable(format!("mint authorization witness: {message}"))
-    };
-    let (root, header) =
-        super::reward_witness::newest_retained_global_root(state, clock, Some(cap))
-            .map_err(|e| unavailable(&e.to_string()))?;
-    match view.vertex_blob_at_root(&root, receipt)? {
-        Some(blob) if blob.len() > super::reward_witness::MAX_REWARD_PROOF_BYTES => {
-            Err(unavailable("receipt record exceeds witness limit"))
-        }
-        blob => Ok((header.frame_number, blob.is_some())),
-    }
+    witness_from(reads, clock, receipt, cap)
+        .map(|(frame, witness)| (frame, witness.found))
+        .map_err(QuilError::from)
 }
 
 /// `Ok(None)` when the history asked for is not retained here.
@@ -331,9 +407,8 @@ fn retained<T>(result: Result<T>) -> Result<Option<T>> {
 /// receipt, and the earliest frame its inclusion may be (the newest retained
 /// root lacking it; 0 when none does).
 fn first_root_holding(
-    state: &HypergraphState,
+    reads: &quil_hypergraph::crdt::ServedGlobalReads<'_>,
     clock: &dyn ClockStore,
-    view: &quil_hypergraph::crdt::CommittedGlobalView,
     receipt: &[u8; 32],
     holding: u64,
 ) -> (u64, u64) {
@@ -341,7 +416,7 @@ fn first_root_holding(
     let mut roots: Vec<(u64, [u8; 32])> = (start..holding)
         .filter_map(|frame| {
             let header = clock.get_global_clock_frame_header(frame).ok()?;
-            let root = super::reward_witness::retained_header_root(state, &header).ok()??;
+            let root = super::reward_witness::served_header_root(reads, &header).ok()??;
             Some((frame, root))
         })
         .collect();
@@ -350,7 +425,8 @@ fn first_root_holding(
     let frames: Vec<u64> = roots.iter().map(|(frame, _)| *frame).collect();
     first_holding(&frames, |frame| {
         let index = frames.binary_search(&frame).ok()?;
-        view.vertex_blob_at_root(&roots[index].1, receipt)
+        reads
+            .vertex_blob_at_root(&roots[index].1, receipt)
             .ok()
             .map(|blob| blob.is_some())
     })
@@ -451,6 +527,11 @@ mod tests {
     /// As on mainnet, frame F+1's header carries the root after frame F, so
     /// headers 11..=15 name retained roots and 15 is the head.
     fn chain() -> Chain {
+        chain_with(None)
+    }
+
+    /// [`chain`], the receipt's record holding `receipt_value` when given.
+    fn chain_with(receipt_value: Option<Vec<u8>>) -> Chain {
         let directory = tempfile::tempdir().unwrap();
         let db = quil_store::RocksDb::open(directory.path()).unwrap();
         let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
@@ -458,46 +539,147 @@ mod tests {
             Arc::new(NoopInclusionProver),
         ));
         crdt.set_forest(quil_forest::Forest::new(db.inner()));
-        let state = HypergraphState::new(crdt.clone());
-        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-        let disc = vertex_adds_discriminator().unwrap();
-        for frame in 10..=14u64 {
-            let address = if frame == INCLUDED_AT {
-                RECEIPT
-            } else {
-                [frame as u8; 32]
-            };
-            let mut tree = quil_tries::VectorCommitmentTree::new();
-            tree.insert(&[0], &[frame as u8], &[], &num_bigint::BigInt::from(1))
-                .unwrap();
-            let blob = quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap();
-            state
-                .set(&domains::GLOBAL, &address, &disc, frame, blob)
-                .unwrap();
-            state.commit().unwrap();
-            crdt.commit(frame).unwrap();
-            let root = crdt.compute_shard_root(
-                "vertex",
-                "adds",
-                &ShardKey {
-                    l1: [0; 3],
-                    l2: domains::GLOBAL,
-                },
-            );
-            clock.seed_frame(GlobalFrame {
-                header: Some(GlobalFrameHeader {
-                    frame_number: frame + 1,
-                    prover_tree_commitment: root,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        }
-        Chain {
+        let chain = Chain {
             _directory: directory,
-            state,
-            clock,
+            state: HypergraphState::new(crdt),
+            clock: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+        };
+        for frame in 10..=14u64 {
+            execute(&chain, frame, receipt_value.as_deref());
         }
+        chain
+    }
+
+    /// Execute `frame` (one vertex: the receipt at `INCLUDED_AT`, its record
+    /// holding `receipt_value` when given) and seed header `frame + 1` naming
+    /// the root after it.
+    fn execute(chain: &Chain, frame: u64, receipt_value: Option<&[u8]>) {
+        let address = if frame == INCLUDED_AT {
+            RECEIPT
+        } else {
+            [frame as u8; 32]
+        };
+        let value = match receipt_value {
+            Some(value) if frame == INCLUDED_AT => value.to_vec(),
+            _ => vec![frame as u8],
+        };
+        let blob = record(&value);
+        let disc = vertex_adds_discriminator().unwrap();
+        chain
+            .state
+            .set(&domains::GLOBAL, &address, &disc, frame, blob)
+            .unwrap();
+        chain.state.commit().unwrap();
+        let crdt = chain.state.crdt();
+        crdt.commit(frame).unwrap();
+        let root = crdt.compute_shard_root(
+            "vertex",
+            "adds",
+            &ShardKey {
+                l1: [0; 3],
+                l2: domains::GLOBAL,
+            },
+        );
+        chain.clock.seed_frame(GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: frame + 1,
+                prover_tree_commitment: root,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
+    /// The record of a receipt holding `value`, as [`execute`] writes it.
+    fn record(value: &[u8]) -> Vec<u8> {
+        let mut tree = quil_tries::VectorCommitmentTree::new();
+        tree.insert(&[0], value, &[], &num_bigint::BigInt::from(1))
+            .unwrap();
+        quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap()
+    }
+
+    /// A receipt value whose record is `len` bytes: the encoding's overhead
+    /// measured, not assumed.
+    fn value_for_record(len: usize) -> Vec<u8> {
+        let overhead = record(&vec![0x42; len]).len() - len;
+        let value = vec![0x42; len - overhead];
+        assert_eq!(
+            record(&value).len(),
+            len,
+            "premise: a record of {len} bytes"
+        );
+        value
+    }
+
+    /// The bytes of the membership proof a claim at cap 14 encodes for the
+    /// receipt, built as [`witness_from`] builds it, whatever its size.
+    fn proof_len(chain: &Chain) -> usize {
+        let reads = chain.state.crdt().served_global_reads().unwrap();
+        let (root, _) = crate::token_intrinsic::reward_witness::newest_served_global_root(
+            &reads,
+            chain.clock.as_ref(),
+            Some(14),
+        )
+        .unwrap();
+        let proof = reads
+            .membership(&root, &RECEIPT)
+            .unwrap()
+            .expect("premise: the root at the cap holds the receipt");
+        quil_forest::MembershipProof {
+            inputs: vec![proof],
+        }
+        .to_bytes()
+        .len()
+    }
+
+    /// A chain whose receipt encodes a membership proof of `len` bytes, and
+    /// its record's length: the proof's overhead over its record measured on
+    /// a chain near that size.
+    fn chain_with_proof(len: usize) -> (Chain, usize) {
+        let probe = len - 1024;
+        let overhead = proof_len(&chain_with(Some(value_for_record(probe)))) - probe;
+        let record_len = len - overhead;
+        let chain = chain_with(Some(value_for_record(record_len)));
+        assert_eq!(proof_len(&chain), len, "premise: a proof of {len} bytes");
+        (chain, record_len)
+    }
+
+    /// Found, or the error's class (wait or not) and text.
+    type Answer = std::result::Result<bool, (bool, String)>;
+
+    /// The status's answer at cap 14 (Claimable or its error) and a claim's
+    /// through [`witness_logged`] (found or its error).
+    fn status_and_claim(chain: &Chain) -> (Answer, Answer) {
+        let answer = |result: Result<bool>| {
+            result.map_err(|error| (error.is_execution_unavailable(), error.to_string()))
+        };
+        let read = status(&chain.state, chain.clock.as_ref(), &RECEIPT, Some(14))
+            .map(|status| status.state == MintAuthorizationState::Claimable);
+        let claim = witness_logged(
+            &chain.state,
+            chain.clock.as_ref(),
+            &RECEIPT,
+            Some(14),
+            &ClaimWaitLog::default(),
+        )
+        .map(|witness| witness.found);
+        (answer(read), answer(claim))
+    }
+
+    /// A serving view taken at head 15, then frame 15 executed: header 16's
+    /// root is in the live index (as between a commit and its view's
+    /// publish) but not in the view.
+    fn view_then_newer_root(chain: &Chain) -> quil_hypergraph::crdt::ServedGlobalReads<'_> {
+        let reads = chain.state.crdt().served_global_reads().unwrap();
+        execute(chain, 15, None);
+        let (_, live) = crate::token_intrinsic::reward_witness::newest_retained_global_root(
+            &chain.state,
+            chain.clock.as_ref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(live.frame_number, 16, "premise: the live index holds 16");
+        reads
     }
 
     fn status_of(
@@ -739,6 +921,89 @@ mod tests {
         assert!(lines[0].contains("retains no global root"), "{}", lines[0]);
     }
 
+    /// A receipt whose record exceeds the witness limit can never be cited:
+    /// the status and the claim path say so, never that the node waits for a
+    /// retained root (that wait would not end).
+    #[test]
+    fn a_receipt_over_the_witness_limit_is_named_not_reported_as_a_wait() {
+        let value = vec![0x42; super::super::reward_witness::MAX_REWARD_PROOF_BYTES + 1];
+        let chain = chain_with(Some(value));
+        let read = status(&chain.state, chain.clock.as_ref(), &RECEIPT, Some(14));
+        eprintln!(
+            "REACH oversize receipt status: {:?}",
+            read.as_ref().map(|status| status.state)
+        );
+        match &read {
+            Err(error) => {
+                assert!(!error.is_execution_unavailable(), "{error}");
+                assert!(error.to_string().contains("witness limit"), "{error}");
+            }
+            Ok(status) => panic!(
+                "MINT-OVERSIZE-AS-WAIT: a receipt over the witness limit reads as {:?}: {}",
+                status.state, status.reason
+            ),
+        }
+        let claim = witness(&chain.state, chain.clock.as_ref(), &RECEIPT, Some(14));
+        assert!(
+            claim
+                .as_ref()
+                .is_err_and(|error| !error.is_execution_unavailable()),
+            "MINT-OVERSIZE-AS-WAIT: the claim path reads it as a wait: {claim:?}"
+        );
+    }
+
+    /// A record at the witness limit encodes a membership proof over it, and
+    /// one byte more is over it itself: no claim can cite either. The status
+    /// fails with the claim's own error, never reads Claimable.
+    #[test]
+    fn the_status_and_a_claim_agree_at_the_record_limit() {
+        let limit = super::super::reward_witness::MAX_REWARD_PROOF_BYTES;
+        for (len, over) in [(limit, "membership proof"), (limit + 1, "record")] {
+            let chain = chain_with(Some(value_for_record(len)));
+            let (status, claim) = status_and_claim(&chain);
+            assert_eq!(
+                status, claim,
+                "MINT-STATUS-CLAIM-SPLIT: a record of {len} bytes: status, then claim"
+            );
+            let Err((wait, error)) = claim else {
+                panic!("a record of {len} bytes is cited: {claim:?}");
+            };
+            assert!(!wait, "{error}");
+            assert!(
+                error.contains(&format!("receipt {over} at")) && error.contains("witness limit"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A record under the witness limit whose membership proof encodes over
+    /// it can never be cited: the status fails as the claim does. A proof
+    /// at the limit is cited, and the status reads it Claimable.
+    #[test]
+    fn the_status_and_a_claim_agree_when_only_the_proof_is_over_the_limit() {
+        let limit = super::super::reward_witness::MAX_REWARD_PROOF_BYTES;
+        for (len, cited) in [(limit, true), (limit + 1, false)] {
+            let (chain, record_len) = chain_with_proof(len);
+            assert!(
+                record_len < limit,
+                "premise: a record of {record_len} bytes"
+            );
+            let (status, claim) = status_and_claim(&chain);
+            eprintln!("REACH a proof of {len} bytes, record {record_len}: status {status:?}");
+            assert_eq!(
+                status, claim,
+                "MINT-STATUS-CLAIM-SPLIT: a proof of {len} bytes: status, then claim"
+            );
+            match claim {
+                Ok(found) => assert!(cited && found, "a proof of {len} bytes: found {found}"),
+                Err((wait, error)) => assert!(
+                    !cited && !wait && error.contains("receipt membership proof at"),
+                    "a proof of {len} bytes: {error}"
+                ),
+            }
+        }
+    }
+
     #[test]
     fn the_wait_line_repeats_only_after_its_interval_and_counts_the_rest() {
         let log = ClaimWaitLog::default();
@@ -786,5 +1051,138 @@ mod tests {
                 (INCLUDED_AT, INCLUDED_AT)
             );
         });
+    }
+
+    fn witness_of(chain: &Chain, anchor: Option<u64>) -> MintAuthorizationWitnessData {
+        witness(&chain.state, chain.clock.as_ref(), &RECEIPT, anchor).unwrap()
+    }
+
+    /// A claim's witness read answers while a GLOBAL finalization holds the
+    /// commit lock, with the witness it gave before the holder took it.
+    #[test]
+    fn the_witness_answers_while_a_finalization_holds_the_commit_lock() {
+        let chain = chain();
+        let crdt = chain.state.crdt().clone();
+        // A running node's periodic health read has captured a view by now.
+        crdt.committed_global_view().unwrap();
+        let before = witness_of(&chain, Some(14));
+        assert!(before.found, "premise: the receipt is citable at the cap");
+        let held = crdt.hold_commit_lock();
+        let (sender, answers) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = sender.send(witness(
+                    &chain.state,
+                    chain.clock.as_ref(),
+                    &RECEIPT,
+                    Some(14),
+                ));
+            });
+            // It answers in milliseconds; a read waiting for the holder never
+            // does, so the generous bound only ends a failing run.
+            let answered = answers.recv_timeout(std::time::Duration::from_secs(30));
+            drop(held);
+            let now = answered
+                .expect("witness_blocked_by_commit_lock: no answer while the lock was held")
+                .unwrap();
+            assert_eq!(format!("{now:?}"), format!("{before:?}"));
+        });
+    }
+
+    /// The witness is byte for byte the proof the commit-locked read builds
+    /// for the root it cites, and verifies against that root.
+    #[test]
+    fn the_witness_is_the_locked_reads_proof_for_the_cited_root() {
+        let chain = chain();
+        let witness = witness_of(&chain, Some(14));
+        assert!(witness.found, "premise: the receipt is citable at the cap");
+        let root: [u8; 32] = witness.global_root.as_slice().try_into().unwrap();
+        let header = chain
+            .clock
+            .get_global_clock_frame(witness.cited_frame)
+            .unwrap()
+            .header
+            .unwrap();
+        assert_eq!(header.prover_tree_commitment, witness.global_root);
+        let locked = chain
+            .state
+            .crdt()
+            .global_vertex_membership_at_root(&root, &RECEIPT)
+            .unwrap()
+            .expect("premise: the locked read finds the receipt");
+        quil_forest::verify_vertex_membership(&root, &locked, &[]).unwrap();
+        let expected = quil_forest::MembershipProof {
+            inputs: vec![locked],
+        }
+        .to_bytes();
+        assert!(
+            witness.forest_proof == expected,
+            "witness_differs_from_locked_read: {} bytes against {}",
+            witness.forest_proof.len(),
+            expected.len()
+        );
+    }
+
+    /// A claim cites the newest root of the view its proof is read from, never
+    /// a root committed after the view was taken.
+    #[test]
+    fn the_witness_cites_the_newest_root_of_its_own_view() {
+        let chain = chain();
+        let reads = view_then_newer_root(&chain);
+        let (frame, witness) = witness_from(&reads, chain.clock.as_ref(), &RECEIPT, 99)
+            .expect("witness_root_outside_view: no witness from the view's roots");
+        assert_eq!(
+            (frame, witness.found, witness.cited_frame),
+            (15, true, 15),
+            "witness_root_outside_view"
+        );
+        let root = chain
+            .clock
+            .get_global_clock_frame(15)
+            .unwrap()
+            .header
+            .unwrap()
+            .prover_tree_commitment;
+        assert_eq!(witness.global_root, root);
+        let proof = quil_forest::MembershipProof::from_bytes(&witness.forest_proof).unwrap();
+        quil_forest::verify_vertex_membership(
+            &root.as_slice().try_into().unwrap(),
+            &proof.inputs[0],
+            &[],
+        )
+        .unwrap();
+    }
+
+    /// The status chooses its roots from the view it reads the receipt from,
+    /// so it names the root a claim over that view cites.
+    #[test]
+    fn the_status_chooses_roots_from_its_own_view() {
+        let chain = chain();
+        let reads = view_then_newer_root(&chain);
+        let clock = chain.clock.as_ref();
+        let claimable = status_from(&reads, clock, &RECEIPT, Some(99))
+            .expect("status_root_outside_view: no status from the view's roots");
+        assert_eq!(
+            (claimable.state, claimable.cited_frame),
+            (MintAuthorizationState::Claimable, 15),
+            "status_root_outside_view: at the cap"
+        );
+        // Below the first root holding it: the newest root of the view
+        // (15, not the live 16) is searched and holds it.
+        let awaiting = status_from(&reads, clock, &RECEIPT, Some(12))
+            .expect("status_root_outside_view: no status from the view's roots");
+        assert_eq!(
+            (
+                awaiting.state,
+                awaiting.cited_frame,
+                awaiting.searched_frame
+            ),
+            (MintAuthorizationState::AwaitingCitableRoot, 12, 15),
+            "status_root_outside_view: above the cap"
+        );
+        assert_eq!(
+            (awaiting.first_root_frame, awaiting.inclusion_frame),
+            (13, INCLUDED_AT)
+        );
     }
 }

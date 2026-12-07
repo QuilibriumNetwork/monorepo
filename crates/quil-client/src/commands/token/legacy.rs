@@ -577,7 +577,7 @@ async fn list_owner(
             Err(status) if status.code() == tonic::Code::Unimplemented => {
                 anyhow::bail!("the node asked cannot list legacy coins; upgrade it")
             }
-            Err(status) => anyhow::bail!("legacy coins: {}", status.message()),
+            Err(status) => anyhow::bail!("legacy coins: {}", crate::util::status_text(&status)),
         };
         *pages += 1;
         for coin in &page.coins {
@@ -735,10 +735,18 @@ pub(crate) const SUBMITTED_EXCLUSION_SECS: u64 = 7_200;
 /// within the last two hours ([`SUBMITTED_EXCLUSION_SECS`]): shield-all
 /// leaves them for their batch to commit.
 pub(crate) fn recently_shielded(dir: &Path) -> BTreeSet<[u8; 32]> {
+    recently_journaled(dir, SHIELD_JOURNAL)
+}
+
+/// Coins the journal `name` in the config directory `dir` lists as
+/// submitted within the last two hours ([`SUBMITTED_EXCLUSION_SECS`]): a
+/// batch command leaves them for their operation to commit. A missing
+/// journal or a malformed line lists none.
+pub(crate) fn recently_journaled(dir: &Path, name: &str) -> BTreeSet<[u8; 32]> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    std::fs::read_to_string(dir.join(SHIELD_JOURNAL))
+    std::fs::read_to_string(dir.join(name))
         .unwrap_or_default()
         .lines()
         .filter_map(|line| {
@@ -760,8 +768,21 @@ pub(crate) fn record_shielded(
     now: u64,
     addresses: impl IntoIterator<Item = [u8; 32]>,
 ) -> anyhow::Result<()> {
+    record_journaled(dir, SHIELD_JOURNAL, now, addresses)
+}
+
+/// Add the coins `addresses` of an operation submitted at `now` (Unix
+/// seconds) to the journal `name` in the config directory `dir`, as
+/// [`record_shielded`] does for shield-all's.
+#[cfg(feature = "native-proof")]
+pub(crate) fn record_journaled(
+    dir: &Path,
+    name: &str,
+    now: u64,
+    addresses: impl IntoIterator<Item = [u8; 32]>,
+) -> anyhow::Result<()> {
     use anyhow::Context as _;
-    let path = dir.join(SHIELD_JOURNAL);
+    let path = dir.join(name);
     let mut journal = match std::fs::read_to_string(&path) {
         Ok(journal) => journal,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1024,8 +1045,8 @@ const BATCH_SHIELDS: Option<(usize, u64)> = None;
 /// mainnet legacy coin came from the migration, which wrote its owner in
 /// migrated form, and admission matches that form only from
 /// `MAINNET_MIGRATED_OWNER_FRAME` (`shield::check_sources`): before it,
-/// every such shield fails with "source owner mismatch". Batches also need
-/// the batch shield frame.
+/// every such shield fails with "source owner in its migrated form before
+/// the migrated owner frame". Batches also need the batch shield frame.
 pub(crate) fn shield_rule(network: u8) -> Option<ShieldRule> {
     let (_, batch_frame) = BATCH_SHIELDS?;
     let migrated = quil_execution::token_intrinsic::legacy_migration::MAINNET_MIGRATED_OWNER_FRAME;
@@ -1046,7 +1067,7 @@ async fn global_head(client: &Client) -> Result<u64, String> {
             0 => Err("the node reports no GLOBAL head yet".into()),
             frame => Ok(frame),
         },
-        Err(status) => Err(format!("node info: {}", status.message())),
+        Err(status) => Err(format!("node info: {}", crate::util::status_text(&status))),
     }
 }
 
@@ -1087,8 +1108,9 @@ pub(crate) async fn ensure_shields_active(tc: &TokenCtx, batch: bool) -> anyhow:
     };
     anyhow::bail!(
         "shields of legacy coins are admitted from GLOBAL frame {}, and the node's GLOBAL head \
-         is {} ({} frames before it): admission would refuse them (\"source owner mismatch\"); \
-         run this again once the head reaches that frame (`qclient token legacy` shows it)",
+         is {} ({} frames before it): admission would refuse them \
+         (\"source owner in its migrated form\"); run this again once the head reaches that \
+         frame (`qclient token legacy` shows it)",
         grouped(from),
         grouped(head),
         grouped(from - head)
@@ -1105,7 +1127,7 @@ pub(crate) async fn app_shards(
         .clone()
         .get_shard_info(quil_types::proto::node::GetShardInfoRequest { include_all: true })
         .await
-        .map_err(|e| anyhow::anyhow!("shard list: {}", e.message()))?
+        .map_err(|e| anyhow::anyhow!("shard list: {}", crate::util::status_text(&e)))?
         .into_inner()
         .shards;
     Ok(shards

@@ -710,8 +710,15 @@ fn a_view_behind_global_holds_what_it_lacks_and_refuses_only_what_no_frame_lifts
         &transfer(9, 6, 7),
     );
     assert_eq!(fees, 2, "the transfer commits, spending image 6");
-    for lasting in [claim(32, 1, false, 300), transfer(3, 6, 8)] {
-        assert_eq!(outlook(lasting.clone()), CommitOutlook::Settled);
+    for (lasting, reason) in [
+        (claim(32, 1, false, 300), "claim does not match the escrow"),
+        (transfer(3, 6, 8), "already consumed"),
+    ] {
+        assert_eq!(
+            outlook(lasting.clone()),
+            CommitOutlook::Settled(reason),
+            "settled_reason: the outlook names another reason"
+        );
         assert_eq!(arrival(lasting), Err(ArrivalRefusal::Rejected));
     }
 }
@@ -739,7 +746,10 @@ fn a_shield_stands_as_execution_finds_it_before_its_proof() {
         ("another key's coin", shield(8, mine, 4, true)),
         ("another amount", shield(9, more, 5, true)),
     ] {
-        assert_eq!(outlook(refused.clone()), CommitOutlook::Settled, "{name}");
+        assert!(
+            matches!(outlook(refused.clone()), CommitOutlook::Settled(_)),
+            "{name}"
+        );
         assert_eq!(
             manager.arrival_operations(&global, &APPLICATION, &bundle(refused)),
             Err(ArrivalRefusal::Rejected),
@@ -776,6 +786,7 @@ fn the_global_venue_refuses_what_its_commit_refuses_before_any_proof_work() {
         finalized_global_frame: Some(101),
         shard: quil_types::execution::ShardPath::WHOLE,
         venue: Some(quil_types::execution::Venue::Global),
+        pomw_basis: None,
     };
     let refused: Vec<String> = [transfer(9, 0x64, 0x65), transfer(3, 0x61, 0x63)]
         .iter()
@@ -834,6 +845,7 @@ fn an_operation_of_another_network_never_reaches_proof_work() {
         finalized_global_frame: Some(101),
         shard: quil_types::execution::ShardPath::WHOLE,
         venue: Some(quil_types::execution::Venue::Global),
+        pomw_basis: None,
     };
     let inline = policy().dispatch_commit_inline(
         &state,
@@ -1028,6 +1040,7 @@ fn the_owner_read_ahead_refuses_only_where_every_executing_frame_does() {
                     finalized_global_frame: anchor,
                     shard: quil_types::execution::ShardPath::WHOLE,
                     venue: None,
+                    pomw_basis: None,
                 },
                 clock.as_ref(),
                 &APPLICATION,
@@ -1147,6 +1160,7 @@ fn every_owner_execution_refuses_before_its_proof_is_read_ahead() {
                         finalized_global_frame: anchor,
                         shard: quil_types::execution::ShardPath::WHOLE,
                         venue: None,
+                        pomw_basis: None,
                     };
                     let executed = policy.dispatch_for_commit(
                         &store,
@@ -1252,6 +1266,7 @@ fn a_spend_naming_a_key_image_twice_never_reaches_proof_work() {
             finalized_global_frame: Some(101),
             shard: quil_types::execution::ShardPath::WHOLE,
             venue: None,
+            pomw_basis: None,
         },
         clock.as_ref(),
         &APPLICATION,
@@ -1426,6 +1441,7 @@ fn a_frames_execution_tells_the_memory_admission_the_frame_waits() {
             finalized_global_frame: Some(101),
             shard: quil_types::execution::ShardPath::WHOLE,
             venue: Some(quil_types::execution::Venue::Application),
+            pomw_basis: None,
         },
         &BigInt::from(0),
         &APPLICATION,

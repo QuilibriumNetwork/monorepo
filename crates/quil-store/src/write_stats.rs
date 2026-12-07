@@ -67,9 +67,9 @@ impl StoreClass {
 pub struct StoreWrites {
     /// To the write-ahead log, as each write commits.
     pub wal: u64,
-    /// To table files, as memtables flush.
+    /// To table files and blob files, as memtables flush.
     pub flush: u64,
-    /// To table files, as compactions rewrite them.
+    /// To table files and blob files, as compactions rewrite them.
     pub compaction: u64,
 }
 

@@ -36,6 +36,24 @@ pub struct ReceivedMessage {
     pub via: Vec<u8>,
     /// Delivered point-to-point ([`crate::direct`]) rather than by gossip.
     pub direct: bool,
+    /// A direct message's answer to its sender, owed once it is taken
+    /// ([`ReceivedMessage::taken`]); dropped, it answers "not taken" and the
+    /// sender gossips it instead.
+    pub ack: Option<crate::direct::DirectAck>,
+}
+
+impl ReceivedMessage {
+    /// The application took this message: a direct sender is told so.
+    pub fn taken(&self) {
+        self.answer(crate::direct::DirectAnswer::Taken);
+    }
+
+    /// Answer a direct sender (the first answer counts; none for gossip).
+    pub fn answer(&self, answer: crate::direct::DirectAnswer) {
+        if let Some(ack) = &self.ack {
+            ack.answer(answer);
+        }
+    }
 }
 
 /// The P2P node.
@@ -86,7 +104,9 @@ pub struct P2PNode {
 /// What a node made of its configured peer lists, for the operator.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PeerListNotes {
-    /// Bootstrap peers `p2p.extraBootstrapPeers` added to the network's list.
+    /// Bootstrap peers `p2p.extraBootstrapPeers` added to the network's
+    /// list: peers it did not name, each once however many addresses it is
+    /// listed at ([`quil_config::distinct_peer_count`]).
     pub added_bootstrap_peers: usize,
     /// Each configured entry the node does not dial, with its config key.
     pub rejected: Vec<(&'static str, String)>,
@@ -130,6 +150,206 @@ fn parse_peer_multiaddrs(entries: &[String]) -> (Vec<(PeerId, Multiaddr)>, Vec<S
         }
     }
     (peers, rejected)
+}
+
+/// Configured `(peer, address)` entries as one entry per peer, in the order
+/// peers are first listed, each with its distinct addresses in listed order:
+/// an archive listed at its IPv4 and its IPv6 address is one peer.
+fn group_by_peer<'a>(
+    entries: impl IntoIterator<Item = &'a (PeerId, Multiaddr)>,
+) -> Vec<(PeerId, Vec<Multiaddr>)> {
+    let mut peers: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
+    for (peer, addr) in entries {
+        match peers.iter_mut().find(|(listed, _)| listed == peer) {
+            Some((_, addrs)) if addrs.contains(addr) => {}
+            Some((_, addrs)) => addrs.push(addr.clone()),
+            None => peers.push((*peer, vec![addr.clone()])),
+        }
+    }
+    peers
+}
+
+/// Whether `addr` is in the listened family (`listen_v6` names that of
+/// `listenMultiaddr`) or has no fixed family: an IP of that family, a
+/// `/dns4` or `/dns6` name of it, or a `/dns` name, whose family shows on
+/// connect.
+fn in_listened_family(addr: &Multiaddr, listen_v6: bool) -> bool {
+    match addr.iter().next() {
+        Some(Protocol::Ip4(_) | Protocol::Dns4(_)) => !listen_v6,
+        Some(Protocol::Ip6(_) | Protocol::Dns6(_)) => listen_v6,
+        _ => true,
+    }
+}
+
+/// `addrs` split for the two-stage dial: those in the listened family
+/// (see [`in_listened_family`]) first, the others after, each in listed
+/// order.
+fn split_by_family(addrs: &[Multiaddr], listen_v6: bool) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
+    addrs
+        .iter()
+        .cloned()
+        .partition(|addr| in_listened_family(addr, listen_v6))
+}
+
+/// Configured `(peer, address)` entries as one entry per peer (see
+/// [`group_by_peer`]), each with only its addresses in the listened family
+/// (see [`in_listened_family`]), or all of them when it has none there:
+/// the addresses Kademlia and AutoNAT get. A server dials back over the
+/// family a probe arrives on, so a probe sent over a family this node does
+/// not listen on fails and reads as private.
+pub(crate) fn configured_peers_in_family<'a>(
+    entries: impl IntoIterator<Item = &'a (PeerId, Multiaddr)>,
+    listen_v6: bool,
+) -> Vec<(PeerId, Vec<Multiaddr>)> {
+    let mut peers = group_by_peer(entries);
+    for (_, addrs) in &mut peers {
+        let (listened, _) = split_by_family(addrs, listen_v6);
+        if !listened.is_empty() {
+            *addrs = listened;
+        }
+    }
+    peers
+}
+
+/// An accepted direct message's answer channel, resolved with the
+/// application's answer and the connection that holds it.
+type DirectHold = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = (
+                    libp2p::request_response::ResponseChannel<crate::direct::DirectAnswer>,
+                    crate::direct::DirectAnswer,
+                    libp2p::swarm::ConnectionId,
+                ),
+            > + Send,
+    >,
+>;
+
+/// The second stage of configured peers' dials: the addresses outside the
+/// listened family, by the first stage's connection. Each entry ends with
+/// its dial: the connection opens or the dial fails, and each address's
+/// transport timeout bounds it.
+type FallbackDials =
+    std::collections::HashMap<libp2p::swarm::ConnectionId, (PeerId, Vec<Multiaddr>)>;
+
+/// Dials configured peer `peer` at `addrs`, unless it is connected or being
+/// dialed: one dial over its addresses in the listened family (see
+/// [`in_listened_family`]), then, if that dial fails, one over the others
+/// ([`dial_fallback`]); a peer with addresses in one group only is dialed
+/// over that group at once. libp2p tries a dial's addresses together and
+/// keeps the first connection that opens, so a peer listed at several
+/// addresses holds one connection, not one per address: two would fill
+/// the per-peer limit and leave no room for an AutoNAT dial-back. A dial
+/// starts every address's transport timeout at once, so the second group
+/// gets a dial of its own rather than a place behind the first.
+fn dial_configured_peer(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    fallback: &mut FallbackDials,
+    peer: PeerId,
+    addrs: &[Multiaddr],
+    listen_v6: bool,
+) -> Result<(), libp2p::swarm::DialError> {
+    if swarm.is_connected(&peer) {
+        return Ok(());
+    }
+    let (listened, other) = split_by_family(addrs, listen_v6);
+    let known = if listened.is_empty() {
+        &other
+    } else {
+        &listened
+    };
+    for addr in known {
+        swarm
+            .behaviour_mut()
+            .kademlia
+            .add_address(&peer, addr.clone());
+    }
+    if listened.is_empty() || other.is_empty() {
+        return ignore_dialing(swarm.dial(configured_dial(peer, addrs.to_vec())));
+    }
+    two_stage_dial(|opts| swarm.dial(opts), fallback, peer, listened, other)
+}
+
+/// The first stage of configured peer `peer`'s dial over `listened`, with
+/// `other` kept for the second ([`dial_fallback`]); `dial` starts a dial.
+/// A dial refused because the peer is being dialed keeps nothing: that
+/// dial's connection would never end the entry.
+fn two_stage_dial(
+    mut dial: impl FnMut(DialOpts) -> Result<(), libp2p::swarm::DialError>,
+    fallback: &mut FallbackDials,
+    peer: PeerId,
+    listened: Vec<Multiaddr>,
+    other: Vec<Multiaddr>,
+) -> Result<(), libp2p::swarm::DialError> {
+    let opts = configured_dial(peer, listened);
+    let connection = opts.connection_id();
+    match dial(opts) {
+        Ok(()) => {
+            fallback.insert(connection, (peer, other));
+            Ok(())
+        }
+        Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => Ok(()),
+        // Refused before any address was tried: try the others now.
+        Err(_) => ignore_dialing(dial(configured_dial(peer, other))),
+    }
+}
+
+/// The second stage of a configured peer's dial (see
+/// [`dial_configured_peer`]) once the first, `connection`, failed: one dial
+/// over the peer's addresses outside the listened family, unless the peer
+/// is connected meanwhile. It does not wait for another dial of the peer,
+/// such as Kademlia's over the same failing family.
+fn dial_fallback(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    fallback: &mut FallbackDials,
+    connection: libp2p::swarm::ConnectionId,
+) {
+    let Some((peer, other)) =
+        fallback_to_dial(fallback, connection, |peer| swarm.is_connected(peer))
+    else {
+        return;
+    };
+    debug!(%peer, addrs = ?other, "configured peer not reached over the listened family; dialing its other addresses");
+    let opts = DialOpts::peer_id(peer)
+        .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+        .addresses(other)
+        .allocate_new_port()
+        .build();
+    if let Err(e) = swarm.dial(opts) {
+        debug!(%e, %peer, "configured peer's other addresses not dialed");
+    }
+}
+
+/// The entry of failed first-stage dial `connection` (see
+/// [`dial_fallback`]), removed; `None` without one or once the peer is
+/// `connected` meanwhile.
+fn fallback_to_dial(
+    fallback: &mut FallbackDials,
+    connection: libp2p::swarm::ConnectionId,
+    connected: impl Fn(&PeerId) -> bool,
+) -> Option<(PeerId, Vec<Multiaddr>)> {
+    let (peer, other) = fallback.remove(&connection)?;
+    (!connected(&peer)).then_some((peer, other))
+}
+
+/// One dial of configured peer `peer` over `addrs` (see
+/// [`dial_configured_peer`]).
+fn configured_dial(peer: PeerId, addrs: Vec<Multiaddr>) -> DialOpts {
+    DialOpts::peer_id(peer)
+        .addresses(addrs)
+        .allocate_new_port()
+        .build()
+}
+
+/// A dial refused because the peer is connected or being dialed is no
+/// failure.
+fn ignore_dialing(
+    result: Result<(), libp2p::swarm::DialError>,
+) -> Result<(), libp2p::swarm::DialError> {
+    match result {
+        Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => Ok(()),
+        other => other,
+    }
 }
 
 /// One entry of [`parse_peer_multiaddrs`].
@@ -255,13 +475,16 @@ impl P2PNode {
         // the dial list is built, so a saved config keeps both as written.
         let (extra_bootstrap_peers, rejected_extra) =
             parse_peer_multiaddrs(&config.extra_bootstrap_peers);
-        let mut added_bootstrap_peers = 0;
+        let peers = |entries: &[(PeerId, Multiaddr)]| {
+            quil_config::distinct_peer_count(entries.iter().map(|(_, addr)| addr.to_string()))
+        };
+        let network_peers = peers(&bootstrap_peers);
         for peer in extra_bootstrap_peers {
             if !bootstrap_peers.contains(&peer) {
                 bootstrap_peers.push(peer);
-                added_bootstrap_peers += 1;
             }
         }
+        let added_bootstrap_peers = peers(&bootstrap_peers) - network_peers;
         // Operator-configured direct peers (e.g. the genesis global
         // archives). Parsed identically to bootstrap peers; entries must
         // carry a `/p2p/<peer-id>` segment so we can pin them by PeerId.
@@ -569,14 +792,21 @@ impl P2PNode {
                     .with_max_pending_outgoing(Some(64));
                 let connection_limits = libp2p::connection_limits::Behaviour::new(conn_limits);
 
+                // The newer protocol first: an earlier build answers on the other.
                 let direct = libp2p::request_response::Behaviour::new(
-                    [(
-                        crate::direct::direct_protocol(network),
-                        libp2p::request_response::ProtocolSupport::Full,
-                    )],
+                    [
+                        (
+                            crate::direct::direct_taken_protocol(network),
+                            libp2p::request_response::ProtocolSupport::Full,
+                        ),
+                        (
+                            crate::direct::direct_protocol(network),
+                            libp2p::request_response::ProtocolSupport::Full,
+                        ),
+                    ],
                     libp2p::request_response::Config::default()
                         .with_request_timeout(crate::direct::DIRECT_REQUEST_TIMEOUT)
-                        .with_max_concurrent_streams(256),
+                        .with_max_concurrent_streams(crate::direct::MAX_CONCURRENT_STREAMS),
                 );
 
                 Ok(NodeBehaviour {
@@ -706,8 +936,16 @@ impl P2PNode {
 
         let configured_listen = listen_multiaddr.clone();
         let peer_id = self.peer_id;
-        let bootstrap_peers = self.bootstrap_peers.clone();
-        let direct_peers = self.direct_peers.clone();
+        // One entry per configured peer with every address it is listed at,
+        // so each peer is dialed and pinned once, not once per address. The
+        // dials try the listened family first; AutoNAT pins only its
+        // addresses in that family when it has any.
+        let bootstrap_peers = group_by_peer(&self.bootstrap_peers);
+        let direct_peers = group_by_peer(&self.direct_peers);
+        let configured_peers = configured_peers_in_family(
+            self.bootstrap_peers.iter().chain(&self.direct_peers),
+            listen_v6,
+        );
         let (msg_tx, msg_rx) = mpsc::channel::<ReceivedMessage>(4096);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<P2PCommand>(256);
         let peer_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -745,11 +983,14 @@ impl P2PNode {
 
         let direct_stats: std::sync::Arc<crate::direct::DirectStats> = Default::default();
         let loop_direct_stats = direct_stats.clone();
+        let direct_answers: SharedDirectAnswers = Default::default();
+        let loop_direct_answers = direct_answers.clone();
         let gossip_traffic = swarm.behaviour().blossomsub.traffic();
         let loop_gossip_traffic = gossip_traffic.clone();
         sup.spawn("p2p-swarm", move |cancel_token| async move {
             debug!("P2P swarm event loop started");
             let direct_stats = loop_direct_stats;
+            let direct_answers = loop_direct_answers;
             // One `gossip traffic by class` line per interval.
             let mut traffic_timer = tokio::time::interval_at(
                 tokio::time::Instant::now() + crate::gossip_traffic::LOG_INTERVAL,
@@ -757,21 +998,34 @@ impl P2PNode {
             );
             traffic_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut traffic_logged = loop_gossip_traffic.snapshot();
-            // Direct delivery state: sends awaiting their outcome, peers that
-            // lack the protocol (until `UNSUPPORTED_RETRY_AFTER`), and the
-            // bitmasks this node takes direct messages on.
+            // Direct delivery state: sends awaiting their outcome, by bitmask,
+            // with when each was sent;
+            // peers that lack the protocol or answer only "queued" on a bitmask
+            // (until `UNSUPPORTED_RETRY_AFTER`); and the bitmasks this node takes
+            // direct messages on.
             let mut direct_pending: std::collections::HashMap<
                 libp2p::request_response::OutboundRequestId,
-                oneshot::Sender<crate::direct::DirectOutcome>,
+                (Vec<u8>, bool, std::time::Instant, oneshot::Sender<crate::direct::DirectOutcome>),
             > = std::collections::HashMap::new();
-            let mut direct_unsupported: std::collections::HashMap<PeerId, std::time::Instant> =
-                std::collections::HashMap::new();
             let mut direct_allowed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
             // Per-peer budgets of inbound direct messages, and the receive
             // queue's share kept for gossip ([`crate::direct::DirectAdmission`]).
             let mut direct_admission = crate::direct::DirectAdmission::default();
+            // Accepted direct messages awaiting the application's take, each
+            // with the channel its answer goes back on.
+            let mut direct_holds: futures::stream::FuturesUnordered<DirectHold> =
+                futures::stream::FuturesUnordered::new();
+            // Of them, those each connection holds, and one summary line per
+            // interval of what was refused or dropped at a stream cap.
+            let mut direct_held = crate::direct::DirectHeld::default();
+            let mut held_timer = tokio::time::interval_at(
+                tokio::time::Instant::now() + DIRECT_HELD_SUMMARY_EVERY,
+                DIRECT_HELD_SUMMARY_EVERY,
+            );
+            held_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut streams_dropped = crate::direct::inbound_streams_dropped();
             let mut bootstrapped = false;
-            let mut discovery_timer = tokio::time::interval(Duration::from_secs(30));
+            let mut discovery_timer = tokio::time::interval(DISCOVERY_INTERVAL);
             discovery_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut discovery_count = 0u32;
             let mut ticks_without_listener = 0u32;
@@ -783,21 +1037,39 @@ impl P2PNode {
             // rate-limit, opening DHT substreams to many peers. Burst
             // floods pushed per-connection stream counts past yamux's
             // 8192 cap, breaking connections with "maximum number of
-            // streams reached". The periodic `discovery_timer` below
-            // already runs the same query every 30 s, so this
-            // throttle suppresses redundant NeedPeers re-issues
-            // inside the window. 30 s matches the timer cadence —
-            // any tighter is wasteful, any looser delays recovery
-            // from a real partition.
-            let need_peers_throttle = Duration::from_secs(30);
+            // streams reached". The periodic `discovery_timer` above
+            // already runs the same query every [`DISCOVERY_INTERVAL`],
+            // so this throttle suppresses redundant NeedPeers re-issues
+            // inside that window. It is the timer's cadence — any
+            // tighter is wasteful, any looser delays recovery from a
+            // real partition.
+            let need_peers_throttle = DISCOVERY_INTERVAL;
             let mut last_need_peers_query: Option<std::time::Instant> = None;
             // Operator lines on QUIC connections that end on a transport error.
             let mut quic_closes = crate::quic_close::QuicCloses::default();
+            // Configured peers' dials over the listened family, with the
+            // addresses to dial if they fail.
+            let mut fallback_dials = FallbackDials::new();
             loop {
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
                         debug!("P2P swarm shutting down — supervisor cancelled");
                         break;
+                    }
+                    Some((channel, answer, connection)) = direct_holds.next(), if !direct_holds.is_empty() => {
+                        direct_held.release(connection);
+                        if answer == crate::direct::DirectAnswer::Refused {
+                            direct_stats.received_untaken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let _ = swarm.behaviour_mut().direct.send_response(channel, answer);
+                    }
+                    _ = held_timer.tick() => {
+                        let dropped_total = crate::direct::inbound_streams_dropped();
+                        let dropped = dropped_total.saturating_sub(streams_dropped);
+                        streams_dropped = dropped_total;
+                        if let Some(summary) = direct_held.take_summary(dropped) {
+                            summary.log(DIRECT_HELD_SUMMARY_EVERY);
+                        }
                     }
                     _ = traffic_timer.tick() => {
                         let now = loop_gossip_traffic.snapshot();
@@ -843,10 +1115,10 @@ impl P2PNode {
                         // IPv6 disabled does. The first tick fires at once.
                         if !bootstrapped {
                             ticks_without_listener = ticks_without_listener.saturating_add(1);
-                            if ticks_without_listener % 120 == 2 {
+                            if ticks_without_listener % NO_LISTENER_WARN_TICKS == 2 {
                                 warn!(
                                     listen = %configured_listen,
-                                    waited_secs = u64::from(ticks_without_listener - 1) * 30,
+                                    waited_secs = u64::from(ticks_without_listener - 1) * DISCOVERY_INTERVAL.as_secs(),
                                     "no p2p listener has an address, so this node dials no peer \
                                      and peers cannot dial it; check that the host has an address \
                                      in the family of p2p.listenMultiaddr, and that its port is free"
@@ -862,15 +1134,8 @@ impl P2PNode {
                         // links: no other peers relay that traffic, so a
                         // dropped direct peer must always be re-dialed.
                         if bootstrapped {
-                            for (dp_peer, dp_addr) in &direct_peers {
-                                if !swarm.is_connected(dp_peer) {
-                                    swarm.behaviour_mut().kademlia.add_address(dp_peer, dp_addr.clone());
-                                    let opts = DialOpts::unknown_peer_id()
-                                        .address(dp_addr.clone())
-                                        .allocate_new_port()
-                                        .build();
-                                    let _ = swarm.dial(opts);
-                                }
+                            for (dp_peer, dp_addrs) in &direct_peers {
+                                let _ = dial_configured_peer(&mut swarm, &mut fallback_dials, *dp_peer, dp_addrs, listen_v6);
                             }
                         }
                         if bootstrapped && discovery_count < 30 {
@@ -887,15 +1152,8 @@ impl P2PNode {
                             // Re-dial bootstraps if connectivity drops.
                             if connected < 3 {
                                 debug!(connected, "low connectivity, re-dialing bootstrap peers");
-                                for (bp_peer, bp_addr) in &bootstrap_peers {
-                                    if !swarm.is_connected(bp_peer) {
-                                        swarm.behaviour_mut().kademlia.add_address(bp_peer, bp_addr.clone());
-                                        let opts = DialOpts::unknown_peer_id()
-                                            .address(bp_addr.clone())
-                                            .allocate_new_port()
-                                            .build();
-                                        let _ = swarm.dial(opts);
-                                    }
+                                for (bp_peer, bp_addrs) in &bootstrap_peers {
+                                    let _ = dial_configured_peer(&mut swarm, &mut fallback_dials, *bp_peer, bp_addrs, listen_v6);
                                 }
                             }
 
@@ -935,14 +1193,9 @@ impl P2PNode {
                                 // Dial bootstrap peers and start DHT bootstrap
                                 if !bootstrapped {
                                     bootstrapped = true;
-                                    for (bp_peer, bp_addr) in &bootstrap_peers {
-                                        debug!(%bp_peer, %bp_addr, "dialing bootstrap peer");
-                                        swarm.behaviour_mut().kademlia.add_address(bp_peer, bp_addr.clone());
-                                        let opts = DialOpts::unknown_peer_id()
-                                            .address(bp_addr.clone())
-                                            .allocate_new_port()
-                                            .build();
-                                        if let Err(e) = swarm.dial(opts) {
+                                    for (bp_peer, bp_addrs) in &bootstrap_peers {
+                                        debug!(%bp_peer, addrs = ?bp_addrs, "dialing bootstrap peer");
+                                        if let Err(e) = dial_configured_peer(&mut swarm, &mut fallback_dials, *bp_peer, bp_addrs, listen_v6) {
                                             debug!(%e, %bp_peer, "dial failed");
                                         }
                                     }
@@ -954,25 +1207,22 @@ impl P2PNode {
                                     // forms and holds regardless of swarm
                                     // churn; the dial establishes the
                                     // connection that graft needs.
-                                    for (dp_peer, dp_addr) in &direct_peers {
-                                        debug!(%dp_peer, %dp_addr, "registering + dialing direct peer");
+                                    for (dp_peer, dp_addrs) in &direct_peers {
+                                        debug!(%dp_peer, addrs = ?dp_addrs, "registering + dialing direct peer");
                                         swarm.behaviour_mut().blossomsub.add_direct_peer(*dp_peer);
-                                        swarm.behaviour_mut().kademlia.add_address(dp_peer, dp_addr.clone());
-                                        let opts = DialOpts::unknown_peer_id()
-                                            .address(dp_addr.clone())
-                                            .allocate_new_port()
-                                            .build();
-                                        if let Err(e) = swarm.dial(opts) {
+                                        if let Err(e) = dial_configured_peer(&mut swarm, &mut fallback_dials, *dp_peer, dp_addrs, listen_v6) {
                                             debug!(%e, %dp_peer, "direct peer dial failed");
                                         }
                                     }
                                     // The configured peers are AutoNAT servers
                                     // from the start, so the first probe does not
                                     // wait for identify.
-                                    for (peer, addr) in bootstrap_peers.iter().chain(&direct_peers) {
+                                    for (peer, addrs) in &configured_peers {
                                         let autonat = &mut swarm.behaviour_mut().autonat;
-                                        autonat.add_server(*peer, Some(addr.clone()));
-                                        crate::autonat_servers::apply(autonat, probe_servers.pin(*peer, addr));
+                                        for addr in addrs {
+                                            autonat.add_server(*peer, Some(addr.clone()));
+                                        }
+                                        crate::autonat_servers::apply(autonat, probe_servers.pin(*peer, addrs));
                                     }
                                     // Start Kademlia bootstrap
                                     if let Err(e) = swarm.behaviour_mut().kademlia.bootstrap() {
@@ -1011,6 +1261,7 @@ impl P2PNode {
                                 listen_tx.send_if_modified(|addrs| remove_listen_addrs(addrs, &addresses));
                             }
                             libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                                fallback_dials.remove(&connection_id);
                                 quic_closes.on_established(connection_id, std::time::Instant::now());
                                 crate::autonat_servers::apply(
                                     &mut swarm.behaviour_mut().autonat,
@@ -1048,9 +1299,10 @@ impl P2PNode {
                                     line.log();
                                 }
                             }
-                            libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                            libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id, connection_id, error } => {
                                 swarm_metrics.dial_failures.inc();
                                 debug!(peer = ?peer_id, error = %error, "outgoing connection failed");
+                                dial_fallback(&mut swarm, &mut fallback_dials, connection_id);
                             }
                             libp2p::swarm::SwarmEvent::IncomingConnectionError { error, .. } => {
                                 swarm_metrics.incoming_failures.inc();
@@ -1308,10 +1560,15 @@ impl P2PNode {
                                     use crate::direct::DirectOutcome;
                                     use libp2p::request_response::{Event, Message, OutboundFailure};
                                     match event {
-                                        Event::Message { peer, message: Message::Request { request, channel, .. }, .. } => {
+                                        Event::Message { peer, connection_id, message: Message::Request { request, channel, .. } } => {
                                             // Delivered as a gossip message on its bitmask would
-                                            // be, from the authenticated connection's peer.
+                                            // be, from the authenticated connection's peer, and
+                                            // answered once the application takes it; refused
+                                            // at once while its connection holds its share of
+                                            // the stream cap untaken.
+                                            let (ack, answered) = crate::direct::DirectAck::new();
                                             let accepted = direct_allowed.contains(&request.bitmask)
+                                                && direct_held.admit(peer, connection_id)
                                                 && direct_admission.admit(peer, msg_tx.capacity(), std::time::Instant::now())
                                                 && msg_tx.try_send(ReceivedMessage {
                                                     bitmask: request.bitmask,
@@ -1319,14 +1576,27 @@ impl P2PNode {
                                                     from: peer.to_bytes(),
                                                     via: peer.to_bytes(),
                                                     direct: true,
+                                                    ack: Some(ack),
                                                 }).is_ok();
                                             let counter = if accepted { &direct_stats.received } else { &direct_stats.received_refused };
                                             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            let _ = swarm.behaviour_mut().direct.send_response(channel, accepted);
+                                            if accepted {
+                                                direct_held.hold(connection_id);
+                                                direct_holds.push(Box::pin(async move {
+                                                    let answer = tokio::time::timeout(crate::direct::DIRECT_TAKE_WAIT, answered).await;
+                                                    (channel, answer.ok().and_then(Result::ok).unwrap_or(crate::direct::DirectAnswer::Refused), connection_id)
+                                                }));
+                                            } else {
+                                                let _ = swarm.behaviour_mut().direct.send_response(
+                                                    channel,
+                                                    crate::direct::DirectAnswer::Refused,
+                                                );
+                                            }
                                         }
-                                        Event::Message { message: Message::Response { request_id, response }, .. } => {
-                                            if let Some(ack) = direct_pending.remove(&request_id) {
-                                                let outcome = if response { DirectOutcome::Delivered } else { DirectOutcome::Refused };
+                                        Event::Message { peer, message: Message::Response { request_id, response }, .. } => {
+                                            if let Some((bitmask, needs_taken, sent, ack)) = direct_pending.remove(&request_id) {
+                                                let outcome = DirectOutcome::answered(response);
+                                                lock_answers(&direct_answers).note(peer, &bitmask, outcome, needs_taken, sent, std::time::Instant::now());
                                                 direct_stats.note(outcome);
                                                 let _ = ack.send(outcome);
                                             }
@@ -1334,7 +1604,9 @@ impl P2PNode {
                                         Event::OutboundFailure { peer, request_id, error, .. } => {
                                             let outcome = match error {
                                                 OutboundFailure::UnsupportedProtocols => {
-                                                    direct_unsupported.insert(peer, std::time::Instant::now());
+                                                    // Kept per peer: the bitmask does not matter.
+                                                    let now = std::time::Instant::now();
+                                                    lock_answers(&direct_answers).note(peer, &[], DirectOutcome::Unsupported, false, now, now);
                                                     DirectOutcome::Unsupported
                                                 }
                                                 OutboundFailure::DialFailure => DirectOutcome::NotConnected,
@@ -1343,7 +1615,7 @@ impl P2PNode {
                                                     DirectOutcome::Failed
                                                 }
                                             };
-                                            if let Some(ack) = direct_pending.remove(&request_id) {
+                                            if let Some((_, _, _, ack)) = direct_pending.remove(&request_id) {
                                                 direct_stats.note(outcome);
                                                 let _ = ack.send(outcome);
                                             }
@@ -1365,6 +1637,7 @@ impl P2PNode {
                                             from: message.from,
                                             via: propagation_source.to_bytes(),
                                             direct: false,
+                                            ack: None,
                                         });
                                         direct_stats.note_gossip_receive(&result);
                                     }
@@ -1462,14 +1735,13 @@ impl P2PNode {
                                     let _ = ack.send(result);
                                 }
                             }
-                            Some(P2PCommand::SendDirect { peer, bitmask, data, ack }) => {
+                            Some(P2PCommand::SendDirect { peer, bitmask, data, needs_taken, ack }) => {
                                 use crate::direct::DirectOutcome;
-                                let now = std::time::Instant::now();
-                                direct_unsupported.retain(|_, since| now.duration_since(*since) < crate::direct::UNSUPPORTED_RETRY_AFTER);
                                 // Only an existing connection: no dial, so a send
                                 // never waits on reaching a peer behind NAT.
-                                let refused = if direct_unsupported.contains_key(&peer) {
-                                    Some(DirectOutcome::Unsupported)
+                                let skipped = lock_answers(&direct_answers).skip(&peer, &bitmask, needs_taken, std::time::Instant::now());
+                                let refused = if let Some(skipped) = skipped {
+                                    Some(skipped)
                                 } else if !swarm.is_connected(&peer) {
                                     Some(DirectOutcome::NotConnected)
                                 } else {
@@ -1483,9 +1755,9 @@ impl P2PNode {
                                     None => {
                                         let id = swarm.behaviour_mut().direct.send_request(
                                             &peer,
-                                            crate::direct::DirectRequest { bitmask, data },
+                                            crate::direct::DirectRequest { bitmask: bitmask.clone(), data },
                                         );
-                                        direct_pending.insert(id, ack);
+                                        direct_pending.insert(id, (bitmask, needs_taken, std::time::Instant::now(), ack));
                                     }
                                 }
                             }
@@ -1565,12 +1837,157 @@ impl P2PNode {
                 peer_count,
                 metrics_registry,
                 direct_stats,
+                direct_answers,
                 gossip_traffic,
                 global_frame_gate: Default::default(),
             },
             msg_rx,
         ))
     }
+
+    /// Start the node on port 0 of the loopback in `family`, over
+    /// `transport`, and return the port once its listener holds it; for
+    /// tests. A port probed free before the start can be taken by another
+    /// socket before the node binds it, which leaves the node with no
+    /// listener.
+    #[doc(hidden)]
+    pub async fn start_on_loopback(
+        self,
+        sup: &mut quil_lifecycle::Supervisor<anyhow::Error>,
+        transport: ListenTransport,
+        family: ListenFamily,
+    ) -> quil_types::error::Result<(P2PHandle, mpsc::Receiver<ReceivedMessage>, u16)> {
+        let (handle, inbound) = self
+            .start(sup, &family.loopback_port_zero(transport))
+            .await?;
+        let port = handle.bound_port(transport, family).await?;
+        Ok((handle, inbound, port))
+    }
+}
+
+/// How long a test waits for a node's bootstrap peer to connect: past the
+/// discovery tick, which re-dials a bootstrap peer whose first dial failed.
+#[doc(hidden)]
+pub const CONNECT_WAIT: Duration = Duration::from_secs(DISCOVERY_INTERVAL.as_secs() + 10);
+
+/// A wait that ends before the discovery tick's first re-dial: a test
+/// that sees a bootstrap peer connect sooner saw the node's first dial.
+#[doc(hidden)]
+pub const BEFORE_A_TICK: Duration = Duration::from_secs(DISCOVERY_INTERVAL.as_secs() - 5);
+
+/// How often the node runs peer discovery and re-dials a bootstrap peer it
+/// is not connected to; the first round runs at the start.
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often the swarm logs inbound direct messages refused or dropped at a
+/// stream cap ([`crate::direct::HeldSummary`]), when there were any.
+const DIRECT_HELD_SUMMARY_EVERY: Duration = Duration::from_secs(60);
+
+/// Discovery ticks between repeats of the no-listener warning: about an
+/// hour.
+const NO_LISTENER_WARN_TICKS: u32 = (3600 / DISCOVERY_INTERVAL.as_secs()) as u32;
+
+/// A listener's transport, for [`P2PNode::start_on_loopback`] and
+/// [`P2PHandle::bound_port`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenTransport {
+    Tcp,
+    /// QUIC v1, over UDP.
+    QuicV1,
+}
+
+/// A listener's address family, for [`P2PNode::start_on_loopback`] and
+/// [`P2PHandle::bound_port`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenFamily {
+    Ip4,
+    Ip6,
+}
+
+impl ListenFamily {
+    /// Port 0 of this family's loopback over `transport`.
+    fn loopback_port_zero(self, transport: ListenTransport) -> String {
+        let ip = match self {
+            ListenFamily::Ip4 => "/ip4/127.0.0.1",
+            ListenFamily::Ip6 => "/ip6/::1",
+        };
+        match transport {
+            ListenTransport::Tcp => format!("{ip}/tcp/0"),
+            ListenTransport::QuicV1 => format!("{ip}/udp/0/quic-v1"),
+        }
+    }
+}
+
+/// How long [`P2PHandle::bound_port`] waits for its listener's address; it
+/// comes on the swarm's first poll, so reaching this is a failure.
+const LISTEN_PORT_CAP: Duration = Duration::from_secs(60);
+
+/// The port of `addr` when it is a bound listener's whole address over
+/// `transport` in `family`: `/ip4/HOST/tcp/PORT` or
+/// `/ip6/HOST/udp/PORT/quic-v1`, nothing after it, and a port other than 0.
+fn bound_port_of(addr: &str, transport: ListenTransport, family: ListenFamily) -> Option<u16> {
+    let addr: Multiaddr = addr.parse().ok()?;
+    let mut parts = addr.iter();
+    match (parts.next()?, family) {
+        (Protocol::Ip4(_), ListenFamily::Ip4) | (Protocol::Ip6(_), ListenFamily::Ip6) => {}
+        _ => return None,
+    }
+    let port = match (parts.next()?, transport) {
+        (Protocol::Tcp(port), ListenTransport::Tcp) => port,
+        (Protocol::Udp(port), ListenTransport::QuicV1)
+            if matches!(parts.next(), Some(Protocol::QuicV1)) =>
+        {
+            port
+        }
+        _ => return None,
+    };
+    (port != 0 && parts.next().is_none()).then_some(port)
+}
+
+/// Why [`wait_for_bound_port`] returned no port.
+#[derive(Debug, PartialEq, Eq)]
+enum PortWait {
+    /// No such listener was listed within the cap.
+    Timeout,
+    /// The node stopped: its listen-address watch closed.
+    Closed,
+}
+
+/// The port of a bound listener over `transport` in `family`, once
+/// `addrs` lists one; waits at most `cap`.
+async fn wait_for_bound_port(
+    addrs: &mut tokio::sync::watch::Receiver<Vec<String>>,
+    transport: ListenTransport,
+    family: ListenFamily,
+    cap: Duration,
+) -> Result<u16, PortWait> {
+    let mut port = None;
+    let listed = addrs.wait_for(|addrs| {
+        port = addrs
+            .iter()
+            .find_map(|a| bound_port_of(a, transport, family));
+        port.is_some()
+    });
+    match tokio::time::timeout(cap, listed).await {
+        Ok(Ok(_)) => port.ok_or(PortWait::Closed),
+        Ok(Err(_)) => Err(PortWait::Closed),
+        Err(_) => Err(PortWait::Timeout),
+    }
+}
+
+/// [`crate::direct::DirectAnswers`], shared by the swarm event loop, which
+/// keeps it, and [`P2PHandle::direct_skip`], which reads it.
+type SharedDirectAnswers = std::sync::Arc<std::sync::Mutex<crate::direct::DirectAnswers>>;
+
+/// The shared record, even if a holder panicked: it holds only timestamps.
+fn lock_answers(
+    answers: &SharedDirectAnswers,
+) -> std::sync::MutexGuard<'_, crate::direct::DirectAnswers> {
+    answers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -1590,6 +2007,8 @@ pub struct P2PHandle {
     /// rendered on demand via [`render_metrics`](Self::render_metrics).
     metrics_registry: crate::metrics::SharedRegistry,
     direct_stats: std::sync::Arc<crate::direct::DirectStats>,
+    /// The peers direct sends skip, kept by the swarm event loop.
+    direct_answers: SharedDirectAnswers,
     /// This process's gossip traffic by class, counted by the swarm.
     gossip_traffic: std::sync::Arc<crate::gossip_traffic::GossipTraffic>,
     /// GLOBAL_FRAME admission state, shared by the gossip validator and the
@@ -1776,7 +2195,8 @@ impl P2PHandle {
 
     /// Register the mesh-level validator of every bitmask without a validator
     /// of its own (the shard topics, which come and go with the shards this
-    /// node serves). It gets the forwarding peer, the bitmask and the data;
+    /// node serves). It gets the forwarding peer, the message's signed
+    /// publisher, its sequence number, the bitmask and the data;
     /// see [`register_gossip_validator`](Self::register_gossip_validator).
     pub async fn register_fallback_validator(&self, validator: FallbackGossipValidator) {
         let _ = self
@@ -1939,13 +2359,36 @@ impl P2PHandle {
     }
 
     /// Deliver `data` on `bitmask` to `peer` over an existing connection
-    /// ([`crate::direct`]). Anything but `Delivered` means the caller should
-    /// use gossip.
+    /// ([`crate::direct`]). Only `Delivered` means the peer's application
+    /// took it; `Queued` (an earlier build) that its receive queue did.
+    /// Anything else means the caller should use gossip.
     pub async fn send_direct(
         &self,
         peer: PeerId,
         bitmask: Vec<u8>,
         data: Vec<u8>,
+    ) -> crate::direct::DirectOutcome {
+        self.send_direct_with(peer, bitmask, data, false).await
+    }
+
+    /// [`Self::send_direct`] for a message only a take serves: a peer that
+    /// recently answered "queued" is skipped (`Unsupported`, nothing sent;
+    /// [`crate::direct::DirectAnswers`]).
+    pub async fn send_direct_taken(
+        &self,
+        peer: PeerId,
+        bitmask: Vec<u8>,
+        data: Vec<u8>,
+    ) -> crate::direct::DirectOutcome {
+        self.send_direct_with(peer, bitmask, data, true).await
+    }
+
+    async fn send_direct_with(
+        &self,
+        peer: PeerId,
+        bitmask: Vec<u8>,
+        data: Vec<u8>,
+        needs_taken: bool,
     ) -> crate::direct::DirectOutcome {
         let (ack, outcome) = oneshot::channel();
         if self
@@ -1954,6 +2397,7 @@ impl P2PHandle {
                 peer,
                 bitmask,
                 data,
+                needs_taken,
                 ack,
             })
             .await
@@ -1964,6 +2408,24 @@ impl P2PHandle {
         outcome
             .await
             .unwrap_or(crate::direct::DirectOutcome::Failed)
+    }
+
+    /// What a direct send to `peer` on `bitmask` would get now without being
+    /// sent, if anything ([`crate::direct::DirectAnswers::skip`]): the
+    /// record the send itself would consult, for a caller deciding before it
+    /// sends whether only gossip can serve that peer.
+    pub fn direct_skip(
+        &self,
+        peer: &PeerId,
+        bitmask: &[u8],
+        needs_taken: bool,
+    ) -> Option<crate::direct::DirectOutcome> {
+        lock_answers(&self.direct_answers).skip(
+            peer,
+            bitmask,
+            needs_taken,
+            std::time::Instant::now(),
+        )
     }
 
     /// Accept direct messages on `bitmask` (delivered like its gossip).
@@ -2010,6 +2472,27 @@ impl P2PHandle {
     /// interface's address).
     pub fn listen_addresses(&self) -> Vec<String> {
         self.listen_addrs.borrow().clone()
+    }
+
+    /// The port of this node's bound listener over `transport` in
+    /// `family`, once the node lists one; for tests that start a node on
+    /// port 0 and dial the port the kernel gave it.
+    #[doc(hidden)]
+    pub async fn bound_port(
+        &self,
+        transport: ListenTransport,
+        family: ListenFamily,
+    ) -> quil_types::error::Result<u16> {
+        let mut addrs = self.listen_addrs.clone();
+        wait_for_bound_port(&mut addrs, transport, family, LISTEN_PORT_CAP)
+            .await
+            .map_err(|why| {
+                QuilError::P2p(format!(
+                    "no {transport:?} listener in {family:?} bound ({why:?}, cap \
+                     {LISTEN_PORT_CAP:?}); listening on {:?}",
+                    self.listen_addresses()
+                ))
+            })
     }
 
     /// Whether AutoNAT probes IPv6 rather than IPv4: its servers and the
@@ -2061,6 +2544,7 @@ impl P2PHandle {
                 prometheus_client::registry::Registry::default(),
             )),
             direct_stats: Default::default(),
+            direct_answers: Default::default(),
             gossip_traffic: Default::default(),
             global_frame_gate: Default::default(),
         }
@@ -2105,7 +2589,8 @@ enum P2PCommand {
             Box<dyn Fn(&PeerId, Option<&PeerId>, &[u8]) -> crate::ValidationResult + Send + Sync>,
     },
     /// Register the validator of every bitmask without one of its own; it
-    /// gets the forwarding peer, the bitmask and the data.
+    /// gets the forwarding peer, the signed publisher, its sequence number,
+    /// the bitmask and the data.
     RegisterFallbackValidator {
         validator: FallbackGossipValidator,
     },
@@ -2124,6 +2609,8 @@ enum P2PCommand {
         peer: PeerId,
         bitmask: Vec<u8>,
         data: Vec<u8>,
+        /// Skip a peer that answers only "queued".
+        needs_taken: bool,
         ack: oneshot::Sender<crate::direct::DirectOutcome>,
     },
     /// Accept direct messages on `bitmask`.
@@ -2165,9 +2652,13 @@ enum P2PCommand {
 pub type GossipValidator = Box<dyn Fn(&PeerId, &[u8]) -> crate::ValidationResult + Send + Sync>;
 
 /// The validator of every bitmask without one of its own: it gets the
-/// forwarding peer, the bitmask and the data.
-pub type FallbackGossipValidator =
-    Box<dyn Fn(&PeerId, &[u8], &[u8]) -> crate::ValidationResult + Send + Sync>;
+/// forwarding peer, the message's signed publisher, its sequence number, the
+/// bitmask and the data.
+pub type FallbackGossipValidator = Box<
+    dyn Fn(&PeerId, Option<&PeerId>, Option<u64>, &[u8], &[u8]) -> crate::ValidationResult
+        + Send
+        + Sync,
+>;
 
 type KademliaBehaviour = libp2p::kad::Behaviour<libp2p::kad::store::MemoryStore>;
 
@@ -2538,6 +3029,241 @@ mod tests {
         );
     }
 
+    /// `p2p.extraBootstrapPeers` counts peers, not entries: one extra peer
+    /// at both families adds one peer, another address of a listed peer
+    /// none, though both entries are dialed.
+    #[test]
+    fn extra_bootstrap_peers_are_counted_in_peers() {
+        let own = PeerId::random();
+        let extra = PeerId::random();
+        let entry = |addr: &str, peer: PeerId| format!("{addr}/udp/8336/quic-v1/p2p/{peer}");
+        let config = P2PConfig {
+            network: 99,
+            bootstrap_peers: vec![entry("/ip4/192.0.2.1", own)],
+            extra_bootstrap_peers: vec![
+                entry("/ip4/192.0.2.2", extra),
+                entry("/ip6/2001:db8::2", extra),
+                entry("/ip6/2001:db8::1", own),
+            ],
+            ..P2PConfig::default()
+        };
+        let node = P2PNode::new_with_options(&config, true, None).unwrap();
+        assert_eq!(node.bootstrap_peers.len(), 4, "premise: every entry kept");
+        assert_eq!(
+            node.peer_list_notes().added_bootstrap_peers,
+            1,
+            "extra bootstrap entries counted as peers"
+        );
+    }
+
+    /// One [`two_stage_dial`] run by [`first_stage`].
+    struct FirstStage {
+        peer: PeerId,
+        result: Result<(), libp2p::swarm::DialError>,
+        /// Each dial's connection and `Debug` text, the only view of its
+        /// addresses.
+        dials: Vec<(libp2p::swarm::ConnectionId, String)>,
+        fallback: FallbackDials,
+    }
+
+    /// Runs [`two_stage_dial`] of a peer at one listened and one other
+    /// address, its first dial returning `first`.
+    fn first_stage(first: fn() -> Result<(), libp2p::swarm::DialError>) -> FirstStage {
+        let peer = PeerId::random();
+        let listened = vec!["/ip4/192.0.2.1/udp/8336/quic-v1".parse().unwrap()];
+        let other = vec!["/ip6/2001:db8::1/udp/8336/quic-v1".parse().unwrap()];
+        let mut fallback = FallbackDials::new();
+        let mut dials = Vec::new();
+        let result = two_stage_dial(
+            |opts| {
+                dials.push((opts.connection_id(), format!("{opts:?}")));
+                if dials.len() == 1 {
+                    first()
+                } else {
+                    Ok(())
+                }
+            },
+            &mut fallback,
+            peer,
+            listened,
+            other,
+        );
+        FirstStage {
+            peer,
+            result,
+            dials,
+            fallback,
+        }
+    }
+
+    /// A first stage that started keeps the other addresses by its
+    /// connection; one refused because the peer is being dialed keeps
+    /// nothing, as no event of that connection would end the entry, and
+    /// dials nothing more.
+    #[test]
+    fn a_first_stage_refused_as_dialing_keeps_no_fallback() {
+        let FirstStage {
+            peer,
+            result,
+            dials,
+            fallback,
+        } = first_stage(|| Ok(()));
+        assert!(result.is_ok());
+        assert_eq!(dials.len(), 1, "premise: one dial");
+        let (connection, _) = fallback
+            .iter()
+            .next()
+            .expect("a started dial kept no fallback");
+        assert_eq!((*connection, fallback[connection].0), (dials[0].0, peer));
+
+        let FirstStage {
+            result,
+            dials,
+            fallback,
+            ..
+        } = first_stage(|| {
+            Err(libp2p::swarm::DialError::DialPeerConditionFalse(
+                libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+            ))
+        });
+        assert!(result.is_ok(), "a dial refused as dialing is a failure");
+        assert_eq!(dials.len(), 1, "a dial refused as dialing dialed again");
+        assert!(
+            fallback.is_empty(),
+            "a dial refused as dialing kept a fallback no event ends"
+        );
+    }
+
+    /// A first stage refused before any address was tried dials the other
+    /// addresses at once and keeps nothing.
+    #[test]
+    fn a_first_stage_refused_outright_dials_the_others_at_once() {
+        let FirstStage {
+            result,
+            dials,
+            fallback,
+            ..
+        } = first_stage(|| {
+            Err(libp2p::swarm::DialError::Denied {
+                cause: libp2p::swarm::ConnectionDenied::new("pending dial limit"),
+            })
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            dials.len(),
+            2,
+            "a refused first stage did not dial the other addresses at once"
+        );
+        assert!(dials[0].1.contains("/ip4/192.0.2.1/") && !dials[0].1.contains("2001:db8"));
+        assert!(dials[1].1.contains("/ip6/2001:db8::1/") && !dials[1].1.contains("192.0.2.1"));
+        assert!(fallback.is_empty(), "a refused first stage kept a fallback");
+    }
+
+    /// A failed first stage's entry is taken once; a peer connected
+    /// meanwhile is not dialed again.
+    #[test]
+    fn a_peer_connected_meanwhile_gets_no_second_stage() {
+        let peer = PeerId::random();
+        let other: Vec<Multiaddr> = vec!["/ip6/2001:db8::1/udp/8336/quic-v1".parse().unwrap()];
+        let connection = libp2p::swarm::ConnectionId::new_unchecked(7);
+        let mut fallback = FallbackDials::from([(connection, (peer, other.clone()))]);
+        assert_eq!(
+            fallback_to_dial(&mut fallback, connection, |_| true),
+            None,
+            "a peer connected meanwhile dialed again"
+        );
+        assert!(fallback.is_empty(), "a taken entry kept");
+        fallback.insert(connection, (peer, other.clone()));
+        assert_eq!(
+            fallback_to_dial(&mut fallback, connection, |_| false),
+            Some((peer, other))
+        );
+        assert_eq!(fallback_to_dial(&mut fallback, connection, |_| false), None);
+    }
+
+    /// An archive listed at its IPv4 and its IPv6 address, in the bootstrap
+    /// and the direct list, is one peer with both addresses, each once;
+    /// peers keep the order they are first listed in.
+    #[test]
+    fn configured_entries_of_one_peer_are_one_peer() {
+        let archive = PeerId::random();
+        let other = PeerId::random();
+        let at = |addr: &str, peer: PeerId| -> Multiaddr {
+            format!("{addr}/p2p/{peer}").parse().unwrap()
+        };
+        let v4 = at("/ip4/192.0.2.10/udp/8336/quic-v1", archive);
+        let v6 = at("/ip6/2001:db8:5::1/udp/8336/quic-v1", archive);
+        let o = at("/ip4/192.0.2.11/udp/8336/quic-v1", other);
+        let bootstrap = [
+            (archive, v4.clone()),
+            (other, o.clone()),
+            (archive, v6.clone()),
+        ];
+        let direct = [(archive, v6.clone()), (archive, v4.clone())];
+        assert_eq!(
+            group_by_peer(bootstrap.iter().chain(&direct)),
+            vec![(archive, vec![v4, v6]), (other, vec![o])]
+        );
+    }
+
+    /// A configured peer's dial tries its addresses in the listened family
+    /// first, with DNS names of no fixed family, and the others after,
+    /// whatever order they are listed in; Kademlia and AutoNAT get only the
+    /// listened family's when the peer has any there, else all.
+    #[test]
+    fn configured_peers_are_tried_over_the_listened_family_first() {
+        let archive = PeerId::random();
+        let v4_only = PeerId::random();
+        let v6_only = PeerId::random();
+        let named = PeerId::random();
+        let at = |addr: &str, peer: PeerId| -> Multiaddr {
+            format!("{addr}/p2p/{peer}").parse().unwrap()
+        };
+        let v4 = at("/ip4/192.0.2.10/udp/8336/quic-v1", archive);
+        let v6 = at("/ip6/2001:db8:5::1/udp/8336/quic-v1", archive);
+        let o4 = at("/ip4/192.0.2.11/udp/8336/quic-v1", v4_only);
+        let o6 = at("/ip6/2001:db8:6::1/udp/8336/quic-v1", v6_only);
+        let dns = at("/dns/archive.example/udp/8336/quic-v1", named);
+        let d4 = at("/dns4/archive.example/udp/8336/quic-v1", named);
+        let n6 = at("/ip6/2001:db8:7::1/udp/8336/quic-v1", named);
+        for listen_v6 in [false, true] {
+            let (own, other) = if listen_v6 { (&v6, &v4) } else { (&v4, &v6) };
+            for order in [[v4.clone(), v6.clone()], [v6.clone(), v4.clone()]] {
+                let case = format!("listen v6 {listen_v6}, archive listed {order:?}");
+                eprintln!("REACH v6-bootstrap checked: {case}");
+                assert_eq!(
+                    split_by_family(&order, listen_v6),
+                    (vec![own.clone()], vec![other.clone()]),
+                    "{case}"
+                );
+                let entries = [
+                    (archive, order[0].clone()),
+                    (v4_only, o4.clone()),
+                    (archive, order[1].clone()),
+                    (v6_only, o6.clone()),
+                    (named, dns.clone()),
+                    (named, d4.clone()),
+                    (named, n6.clone()),
+                ];
+                let peers = configured_peers_in_family(&entries, listen_v6);
+                assert_eq!(
+                    peers[0],
+                    (archive, vec![own.clone()]),
+                    "an archive listed at both families is pinned at the family this node does \
+                     not listen on: {other} ({case})"
+                );
+                assert_eq!(peers[1], (v4_only, vec![o4.clone()]), "{case}");
+                assert_eq!(peers[2], (v6_only, vec![o6.clone()]), "{case}");
+                let named_addrs = if listen_v6 {
+                    vec![dns.clone(), n6.clone()]
+                } else {
+                    vec![dns.clone(), d4.clone()]
+                };
+                assert_eq!(peers[3], (named, named_addrs), "{case}");
+            }
+        }
+    }
+
     fn routable(addr: &str) -> bool {
         is_routable(&addr.parse().unwrap())
     }
@@ -2754,5 +3480,131 @@ mod listen_addr_tests {
             ]
         ));
         assert!(addrs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::{
+        bound_port_of, wait_for_bound_port, ListenFamily, ListenTransport, P2PNode, PortWait,
+    };
+    use std::time::Duration;
+
+    /// The node holds the port it returns: no other socket can bind it, as
+    /// another test could bind a port only probed free.
+    #[tokio::test]
+    async fn a_node_started_on_loopback_holds_the_port_it_returns() {
+        let mut sup = quil_lifecycle::Supervisor::<anyhow::Error>::new();
+        let config = quil_config::P2PConfig {
+            network: 99,
+            bootstrap_peers: Vec::new(),
+            direct_peers: Vec::new(),
+            ..Default::default()
+        };
+        let node = P2PNode::new_with_options(&config, true, None).unwrap();
+        let (node, _inbound, port) = node
+            .start_on_loopback(&mut sup, ListenTransport::Tcp, ListenFamily::Ip4)
+            .await
+            .unwrap();
+        let listening = node.listen_addresses();
+        assert!(
+            listening
+                .iter()
+                .any(|a| bound_port_of(a, ListenTransport::Tcp, ListenFamily::Ip4) == Some(port)),
+            "port {port} is not among {listening:?}"
+        );
+        let other = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(
+            other.is_err(),
+            "another socket bound port {port}, which the node should hold"
+        );
+    }
+
+    #[test]
+    fn only_a_bound_tcp_port_is_read() {
+        let tcp = |addr| bound_port_of(addr, ListenTransport::Tcp, ListenFamily::Ip4);
+        assert_eq!(tcp("/ip4/127.0.0.1/tcp/4001"), Some(4001));
+        assert_eq!(
+            tcp("/ip4/127.0.0.1/tcp/0"),
+            None,
+            "tcp/0 asks for a port; it names none"
+        );
+        assert_eq!(tcp("not an address"), None);
+    }
+
+    /// A listener's address is read only when its whole address is the
+    /// transport and family asked for.
+    #[test]
+    fn a_listen_address_is_read_only_for_its_transport_and_family() {
+        use ListenFamily::{Ip4, Ip6};
+        use ListenTransport::{QuicV1, Tcp};
+        let quic4 = "/ip4/127.0.0.1/udp/4002/quic-v1";
+        let tcp6 = "/ip6/::1/tcp/4003";
+        assert_eq!(bound_port_of(quic4, QuicV1, Ip4), Some(4002));
+        assert_eq!(bound_port_of(tcp6, Tcp, Ip6), Some(4003));
+        assert_eq!(bound_port_of(tcp6, Tcp, Ip4), None, "another family");
+        assert_eq!(bound_port_of(quic4, QuicV1, Ip6), None, "another family");
+        assert_eq!(bound_port_of(quic4, Tcp, Ip4), None, "another transport");
+        assert_eq!(bound_port_of(tcp6, QuicV1, Ip6), None, "another transport");
+        assert_eq!(
+            bound_port_of("/ip4/127.0.0.1/udp/4004", QuicV1, Ip4),
+            None,
+            "UDP without QUIC"
+        );
+        assert_eq!(
+            bound_port_of("/ip4/127.0.0.1/tcp/4005/ws", Tcp, Ip4),
+            None,
+            "a protocol after the port"
+        );
+        assert_eq!(
+            bound_port_of("/dns4/localhost/tcp/4006", Tcp, Ip4),
+            None,
+            "a name, not an address"
+        );
+    }
+
+    /// A port listed after the wait starts ends it, and an address of
+    /// another transport listed before does not.
+    #[tokio::test]
+    async fn the_wait_returns_a_port_listed_after_it_starts() {
+        let (tx, mut rx) = tokio::sync::watch::channel(Vec::<String>::new());
+        let listing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send_replace(vec!["/ip4/127.0.0.1/udp/4007/quic-v1".to_string()]);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send_modify(|addrs| addrs.push("/ip4/127.0.0.1/tcp/4008".to_string()));
+            tx
+        });
+        let cap = Duration::from_secs(60);
+        let found =
+            wait_for_bound_port(&mut rx, ListenTransport::Tcp, ListenFamily::Ip4, cap).await;
+        assert_eq!(found, Ok(4008), "a listed tcp port ends the wait");
+        drop(listing.await.unwrap());
+    }
+
+    /// Without such a listener the wait ends at its cap, as a timeout.
+    #[tokio::test]
+    async fn the_wait_ends_at_its_cap_without_such_a_listener() {
+        let (tx, mut rx) =
+            tokio::sync::watch::channel(vec!["/ip4/127.0.0.1/udp/4009/quic-v1".to_string()]);
+        let cap = Duration::from_millis(200);
+        let started = tokio::time::Instant::now();
+        let found =
+            wait_for_bound_port(&mut rx, ListenTransport::Tcp, ListenFamily::Ip4, cap).await;
+        assert_eq!(found, Err(PortWait::Timeout), "no such listener: a timeout");
+        assert!(started.elapsed() >= cap, "ended before its cap");
+        drop(tx);
+    }
+
+    /// A node that stops before it lists the listener ends the wait at
+    /// once, as closed.
+    #[tokio::test]
+    async fn the_wait_ends_when_the_node_stops() {
+        let (tx, mut rx) = tokio::sync::watch::channel(Vec::<String>::new());
+        drop(tx);
+        let cap = Duration::from_secs(60);
+        let found =
+            wait_for_bound_port(&mut rx, ListenTransport::Tcp, ListenFamily::Ip4, cap).await;
+        assert_eq!(found, Err(PortWait::Closed), "a stopped node: closed");
     }
 }

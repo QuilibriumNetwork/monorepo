@@ -163,9 +163,12 @@ pub struct TokenCommonArgs {
 }
 
 /// Default limit on an automatic fee or bundle settlement: 0.1 QUIL. A QUIL
-/// operation's quoted fee is orders of magnitude lower; a settlement reaches it
-/// only for a bundle near the 1 MiB quote bound at several times the default
-/// application fee vote.
+/// operation's quoted fee is orders of magnitude lower; a settlement priced by
+/// its growth reaches it only for a bundle near the 1 MiB quote bound at
+/// several times the default application fee vote. A deploy from the
+/// application creation floor's frame pays at least a quarter of the PoMW
+/// basis per application it creates, tens of QUIL at mainnet's world size,
+/// so it needs a higher --max-fee; the quote prints the value.
 pub const DEFAULT_MAX_AUTOMATIC_FEE: u128 = 800_000_000;
 
 /// Environment variable behind `--max-fee`, also read by paid deploy and
@@ -567,9 +570,9 @@ pub enum TokenCommand {
     /// On mainnet, where every legacy coin came from the migration, shields
     /// are admitted from GLOBAL frame 943,920 (the first frame of epoch 1311),
     /// when admission starts matching owners in their migrated form; earlier
-    /// shields are refused ("source owner mismatch"), so this command refuses
-    /// to start before the node's GLOBAL head reaches it. Batches themselves
-    /// are admitted from frame 864,000. `token legacy` shows the plan.
+    /// shields are refused ("source owner in its migrated form"), so this
+    /// command refuses to start before the node's GLOBAL head reaches it.
+    /// Batches themselves are admitted from frame 864,000. `token legacy` shows the plan.
     ///
     /// Batches are paced so a run cannot load GLOBAL faster than archives
     /// verify the proofs (each batch costs an archive tens of seconds). One
@@ -680,11 +683,20 @@ pub enum TokenCommand {
     /// the value a paid-mint token's `payment_address` must hold.
     #[cfg(feature = "native-proof")]
     PaymentAddress,
-    /// Merge several coins into one: `merge [all | <Coin>...]` (at most four per transaction).
+    /// Merge several coins into one: `merge [all | <Coin>...]` (at most four per transaction),
+    /// or `merge --batch` for every coin, four at a time.
     Merge {
         /// `all` (default), or coin identifiers (address or one-time key).
         coins: Vec<String>,
-        /// Fee in base units (default: conservative node estimate).
+        /// Merge every unspent coin four at a time, largest first, each group
+        /// into one coin, every group's paths from one coin scan. When GLOBAL
+        /// publishes roots faster than the merges prove, the run rescans and
+        /// plans the coins left, the merged outputs among them. Coins a merge
+        /// submitted in the last two hours are left out, so a rerun resumes;
+        /// one run at a time.
+        #[arg(long, conflicts_with = "coins")]
+        batch: bool,
+        /// Fee in base units per merge (default: conservative node estimate).
         #[arg(long)]
         fee: Option<u128>,
         /// Seconds to wait for the global commit to decide it, then for the coins
@@ -1248,7 +1260,30 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                 .await;
                 return action_log::CliAction::close(action, result);
             }
-            TokenCommand::Merge { coins, fee, wait } => {
+            TokenCommand::Merge {
+                batch: true,
+                fee,
+                wait,
+                ..
+            } => {
+                let action = action_log::CliAction::start(&tc.config_dir, &args.command);
+                let result = async {
+                    wallet::run_merge_batch(
+                        tc,
+                        &application,
+                        merge_fee(tc, &application, *fee).await?,
+                        args.page_cap(),
+                        args.max_coins,
+                        secs(*wait),
+                    )
+                    .await
+                }
+                .await;
+                return action_log::CliAction::close(action, result);
+            }
+            TokenCommand::Merge {
+                coins, fee, wait, ..
+            } => {
                 let action = action_log::CliAction::start(&tc.config_dir, &args.command);
                 let result = async {
                     wallet::run_merge(
@@ -1873,12 +1908,11 @@ mod tests {
     /// what to do, not only as a transport error.
     #[tokio::test]
     async fn an_unreachable_node_is_named_with_its_source_and_the_fix() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead = format!(
-            "/ip4/127.0.0.1/tcp/{}",
-            listener.local_addr().unwrap().port()
-        );
-        drop(listener);
+        // A bound socket that never listens: a dial is refused, and no other
+        // socket can take the port while the test dials it.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead = format!("/ip4/127.0.0.1/tcp/{}", closed.local_addr().unwrap().port());
         let config_dir = PathBuf::from("old-node").join(".config");
         let node = ReadNode {
             opts: ConnectOpts {

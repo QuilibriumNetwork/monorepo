@@ -123,6 +123,30 @@ pub enum NodeCommand {
         #[command(flatten)]
         source: ReleaseSourceArgs,
     },
+    /// Download and verify a node release into a directory, installing
+    /// nothing.
+    ///
+    /// Fetches node-<version>-<os>-<arch>, its .dgst and .dgst.sig.N
+    /// files from the release source (--release-source, else the stored
+    /// one, else the official one) and writes them into the --out
+    /// directory, each by atomic rename, only once the binary matches the
+    /// digest, the digest names the binary and the source's quorum signed
+    /// it. Writes nothing outside --out, needs no root, takes no lock and
+    /// touches no link or service. Prints one line, `VERIFIED <path>
+    /// <sha256>`: the binary's absolute path and SHA-256. Progress goes to
+    /// stderr.
+    ///
+    /// Exit status: 0 verified; 1 verification refused (the binary does not
+    /// match its digest, the digest is signed for another file or a
+    /// signature is invalid); 2 usage (invalid arguments, version or
+    /// directory); 3 an error a retry cannot clear (this binary's own
+    /// check, the platform, the stored release source, the disk, or an
+    /// HTTP 4xx other than 404 on the release list, binary or .dgst); 75
+    /// an error a retry may clear (network, timeout, a server error, HTTP
+    /// 404 on the release list, binary or .dgst: not published yet, or a
+    /// quorum not met yet: each signature served verifies, but too few
+    /// are served).
+    Download(crate::commands::release_cmds::DownloadArgs),
     /// Install a newer node version (optionally restarting the service).
     Update {
         version: Option<String>,
@@ -176,6 +200,9 @@ pub async fn run(global: GlobalArgs, cmd: &NodeCommand) -> anyhow::Result<()> {
             allow_downgrade,
             source,
         } => lifecycle::update(version.as_deref(), *restart, *allow_downgrade, source).await,
+        NodeCommand::Download(args) => {
+            crate::commands::release_cmds::download(crate::system::RELEASE_TYPE_NODE, args).await
+        }
         NodeCommand::Link { version } => lifecycle::link(version.as_deref()),
         NodeCommand::Uninstall => lifecycle::uninstall(),
         NodeCommand::AutoUpdate { action, source } => lifecycle::auto_update(action, source),

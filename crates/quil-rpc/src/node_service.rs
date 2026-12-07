@@ -2,6 +2,8 @@ use std::sync::Arc;
 /// Canonical rank-1 identity encoding size (one packed polynomial) of the
 /// QCT token suite; mirrors `quil_lattice_ct::...::membership::IDENTITY_BYTES`.
 const IDENTITY_BYTES: usize = 3648;
+/// Bounds both local aggregate cursors and forwarded cursor envelopes.
+pub use quil_types::store::MAX_COIN_CHANGE_CURSOR_BYTES;
 /// Canonical root record size: 8 + 32 + 1 + 8 + NODE_BYTES (six 1,216-byte proof-ring polynomials).
 const NODE_BYTES: usize = 4 * 1216;
 const ROOT_RECORD_BYTES: usize = 8 + 32 + 1 + 8 + NODE_BYTES;
@@ -96,12 +98,16 @@ pub fn legacy_coins_response(
 
 // Rebuilding an entire domain accumulator is CPU/memory intensive. Acquire
 // before spawning, and retain the permit in the worker even if the RPC cancels.
-static COIN_WITNESS_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const COIN_WITNESS_SLOTS: usize = 2;
+static COIN_WITNESS_WORKERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(COIN_WITNESS_SLOTS);
 // A scan or escrow page is one bounded read of a retained snapshot. Every
 // wallet whose own node lacks the application pages through an archive, and
 // with two shared slots and no queue a few wallets refused everyone else
 // ("no node serving application ... answered this node").
-static COIN_SCAN_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+const COIN_SCAN_SLOTS: usize = 8;
+static COIN_SCAN_WORKERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(COIN_SCAN_SLOTS);
 static COIN_READ_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// How long a coin read waits for a worker before the node answers busy.
 const COIN_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -112,10 +118,59 @@ const MAX_COIN_READ_WAITERS: usize = 128;
 const MAX_RETRO_SENIORITY_KEYS: usize = 32;
 /// Each key scans the four retro tables, so lookups run one at a time.
 static RETRO_SENIORITY_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static RETRO_SENIORITY_WAITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// A status read walks up to a lookback of headers and several roots, each
 /// briefly under the commit lock, so they run one at a time.
 static MINT_STATUS_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static MINT_STATUS_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Requests waiting for a one-at-a-time worker (retro seniority, mint
+/// status) beyond which more are refused at once. Each pool counts its own
+/// waiters, so a burst on one never refuses another's callers.
+const MAX_SINGLE_WORKER_WAITERS: usize = 8;
+
+/// Coin reads since the last summary, by how they got a worker or why not.
+struct CoinReadCounts {
+    at_once: AtomicU64,
+    after_wait: AtomicU64,
+    refused_queue_full: AtomicU64,
+    refused_after_wait: AtomicU64,
+    /// Cancelled by their caller while waiting.
+    abandoned: AtomicU64,
+    peak_waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl CoinReadCounts {
+    const fn new() -> Self {
+        Self {
+            at_once: AtomicU64::new(0),
+            after_wait: AtomicU64::new(0),
+            refused_queue_full: AtomicU64::new(0),
+            refused_after_wait: AtomicU64::new(0),
+            abandoned: AtomicU64::new(0),
+            peak_waiting: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Reads served and refused since the last call; the rest restart.
+    fn take_served_refused(&self) -> (u64, u64) {
+        let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
+        take(&self.abandoned);
+        self.peak_waiting.store(0, Ordering::Relaxed);
+        (
+            take(&self.at_once) + take(&self.after_wait),
+            take(&self.refused_queue_full) + take(&self.refused_after_wait),
+        )
+    }
+}
+
+static COIN_READS: CoinReadCounts = CoinReadCounts::new();
+/// Mint status and retro seniority reads, each counted apart from the coin
+/// reads as they wait in their own queues.
+static MINT_STATUS_READS: CoinReadCounts = CoinReadCounts::new();
+static RETRO_SENIORITY_READS: CoinReadCounts = CoinReadCounts::new();
 
 /// A worker slot from `workers`, waiting briefly in a bounded queue when all
 /// are busy.
@@ -123,21 +178,199 @@ async fn coin_read_permit(
     workers: &'static tokio::sync::Semaphore,
     what: &str,
 ) -> Result<tokio::sync::SemaphorePermit<'static>, Status> {
-    use std::sync::atomic::Ordering;
+    queued_permit(
+        workers,
+        &COIN_READ_WAITERS,
+        MAX_COIN_READ_WAITERS,
+        &COIN_READS,
+        what,
+    )
+    .await
+}
+
+/// A slot from `workers`, waiting up to [`COIN_READ_WAIT`] when all are
+/// busy, as one of at most `max_waiters` callers counted in `waiters`; the
+/// rest are answered busy at once. A caller cancelled while it waits leaves
+/// the count. Each outcome counts into `counts`.
+async fn queued_permit(
+    workers: &'static tokio::sync::Semaphore,
+    waiters: &'static std::sync::atomic::AtomicUsize,
+    max_waiters: usize,
+    counts: &'static CoinReadCounts,
+    what: &str,
+) -> Result<tokio::sync::SemaphorePermit<'static>, Status> {
     if let Ok(permit) = workers.try_acquire() {
+        counts.at_once.fetch_add(1, Ordering::Relaxed);
         return Ok(permit);
     }
     let busy = || Status::resource_exhausted(format!("{what} workers busy; retry later"));
-    if COIN_READ_WAITERS.fetch_add(1, Ordering::Relaxed) >= MAX_COIN_READ_WAITERS {
-        COIN_READ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+    // A cancelled RPC drops this future mid-wait; the place still leaves.
+    let Some(place) = crate::queue_place::QueuePlace::take(waiters, max_waiters) else {
+        counts.refused_queue_full.fetch_add(1, Ordering::Relaxed);
         return Err(busy());
-    }
+    };
+    let place = place.abandoned_into(&counts.abandoned);
+    counts
+        .peak_waiting
+        .fetch_max(place.queued(), Ordering::Relaxed);
     let acquired = tokio::time::timeout(COIN_READ_WAIT, workers.acquire()).await;
-    COIN_READ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+    place.leave();
     match acquired {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(busy()),
+        Ok(Ok(permit)) => {
+            counts.after_wait.fetch_add(1, Ordering::Relaxed);
+            Ok(permit)
+        }
+        _ => {
+            counts.refused_after_wait.fetch_add(1, Ordering::Relaxed);
+            Err(busy())
+        }
     }
+}
+
+/// Coin reads (wallet scans, legacy pages, witnesses, mint status) and retro
+/// seniority lookups a node served to wallets since the last call, and its
+/// slots and queue now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CoinReadInterval {
+    /// Slots held now, of `COIN_SCAN_SLOTS` scan, `COIN_WITNESS_SLOTS`
+    /// witness and 1 mint status.
+    pub scan_held: usize,
+    pub witness_held: usize,
+    pub mint_status_held: usize,
+    /// Reads waiting for a slot now, and the most at once this interval.
+    pub waiting: usize,
+    pub peak_waiting: usize,
+    pub at_once: u64,
+    pub after_wait: u64,
+    /// Refused at once: `MAX_COIN_READ_WAITERS` already waited.
+    pub refused_queue_full: u64,
+    /// Refused after waiting `COIN_READ_WAIT` for a slot.
+    pub refused_after_wait: u64,
+    pub abandoned: u64,
+    /// Mint status and retro seniority reads, each in its own queue of
+    /// `MAX_SINGLE_WORKER_WAITERS`: served, and refused busy either way.
+    pub mint_status_served: u64,
+    pub mint_status_refused: u64,
+    pub retro_seniority_served: u64,
+    pub retro_seniority_refused: u64,
+}
+
+impl CoinReadInterval {
+    /// The counts since the last call; each call starts a new interval.
+    pub fn take() -> Self {
+        let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
+        let held = |workers: &tokio::sync::Semaphore, slots: usize| {
+            slots.saturating_sub(workers.available_permits())
+        };
+        let waiting = COIN_READ_WAITERS.load(Ordering::Relaxed);
+        let (mint_status_served, mint_status_refused) = MINT_STATUS_READS.take_served_refused();
+        let (retro_seniority_served, retro_seniority_refused) =
+            RETRO_SENIORITY_READS.take_served_refused();
+        Self {
+            scan_held: held(&COIN_SCAN_WORKERS, COIN_SCAN_SLOTS),
+            witness_held: held(&COIN_WITNESS_WORKERS, COIN_WITNESS_SLOTS),
+            mint_status_held: held(&MINT_STATUS_WORKER, 1),
+            waiting,
+            peak_waiting: COIN_READS
+                .peak_waiting
+                .swap(waiting, Ordering::Relaxed)
+                .max(waiting),
+            at_once: take(&COIN_READS.at_once),
+            after_wait: take(&COIN_READS.after_wait),
+            refused_queue_full: take(&COIN_READS.refused_queue_full),
+            refused_after_wait: take(&COIN_READS.refused_after_wait),
+            abandoned: take(&COIN_READS.abandoned),
+            mint_status_served,
+            mint_status_refused,
+            retro_seniority_served,
+            retro_seniority_refused,
+        }
+    }
+
+    fn refused(&self) -> u64 {
+        self.refused_queue_full
+            + self.refused_after_wait
+            + self.mint_status_refused
+            + self.retro_seniority_refused
+    }
+
+    /// The summary's level: none for an idle node, warn when it refused.
+    fn level(&self) -> Option<tracing::Level> {
+        if self.refused() > 0 {
+            Some(tracing::Level::WARN)
+        } else if *self == Self::default() {
+            None
+        } else {
+            Some(tracing::Level::INFO)
+        }
+    }
+
+    fn log(&self, seconds: u64) {
+        macro_rules! summary {
+            ($level:ident, $message:literal) => {
+                tracing::$level!(
+                    interval_s = seconds,
+                    scan_held = self.scan_held,
+                    witness_held = self.witness_held,
+                    mint_status_held = self.mint_status_held,
+                    waiting = self.waiting,
+                    peak_waiting = self.peak_waiting,
+                    at_once = self.at_once,
+                    after_wait = self.after_wait,
+                    refused_queue_full = self.refused_queue_full,
+                    refused_after_wait = self.refused_after_wait,
+                    abandoned = self.abandoned,
+                    mint_status_served = self.mint_status_served,
+                    mint_status_refused = self.mint_status_refused,
+                    retro_seniority_served = self.retro_seniority_served,
+                    retro_seniority_refused = self.retro_seniority_refused,
+                    $message
+                )
+            };
+        }
+        match self.level() {
+            Some(tracing::Level::WARN) => summary!(
+                warn,
+                "coin reads refused busy: wallets retry and scan slowly; if \
+                 refusals persist, check this host's CPU and store I/O (slow \
+                 pages hold the slots) and how many wallets scan through it"
+            ),
+            Some(_) => summary!(info, "coin reads served"),
+            None => {}
+        }
+    }
+}
+
+/// Coin reads are summarized at most this often.
+pub const COIN_READ_SUMMARY_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Log the coin reads since the last summary, once `COIN_READ_SUMMARY_EVERY`
+/// has passed; the first call only starts the interval, so the first summary
+/// also counts reads served before it. Call it from a periodic tick.
+pub fn log_coin_reads() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(elapsed) = coin_read_summary_due(&mut last, std::time::Instant::now()) {
+        CoinReadInterval::take().log(elapsed.as_secs());
+    }
+}
+
+/// The time since the summary before when one is due at `now`, which then
+/// starts the next interval; the first call only starts one.
+fn coin_read_summary_due(
+    last: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    let Some(since) = *last else {
+        *last = Some(now);
+        return None;
+    };
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed < COIN_READ_SUMMARY_EVERY {
+        return None;
+    }
+    *last = Some(now);
+    Some(elapsed)
 }
 
 /// One page of a wallet scan as a provider answers it.
@@ -167,6 +400,7 @@ impl ScanPage for quil_types::store::CoinPageData {
     fn append(&mut self, next: Self) -> bool {
         if next.network != self.network
             || next.snapshot_id != self.snapshot_id
+            || next.change_cursor != self.change_cursor
             || next.root_record != self.root_record
             || next.cursor < self.cursor
         {
@@ -310,7 +544,23 @@ pub type RemoteVertex = Arc<
         + Sync,
 >;
 
-/// Forwards one coin-scan page to a node holding the application, asking
+/// Forwarded feed statuses retain UNIMPLEMENTED for older peers.
+pub type RemoteCoinChanges = Arc<
+    dyn Fn(
+            [u8; 32],
+            Vec<u8>,
+            u32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<quil_types::store::CoinChangesPageData, Status>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// Forwards one coin-scan page to a node that holds the application, asking
 /// for pages of up to the given number of coins (`max_coins`). `Err`
 /// carries the asked peers' reasons for declining, for the wallet's status.
 pub type RemoteCoinPage = Arc<
@@ -409,6 +659,7 @@ pub struct NodeRpcServer {
     pub application_coverage: Option<Arc<dyn Fn(&[u8]) -> bool + Send + Sync>>,
     /// See [`NodeRpcServer::with_remote_coin_page`].
     pub remote_coin_page: Option<RemoteCoinPage>,
+    pub remote_coin_changes: Option<RemoteCoinChanges>,
     pub remote_escrow_page: Option<RemoteEscrowPage>,
     /// See [`NodeRpcServer::with_remote_legacy_coins`].
     pub remote_legacy_coins: Option<RemoteLegacyCoins>,
@@ -532,6 +783,7 @@ impl NodeRpcServer {
             app_hypergraph_stores: None,
             application_coverage: None,
             remote_coin_page: None,
+            remote_coin_changes: None,
             remote_escrow_page: None,
             remote_legacy_coins: None,
             remote_vertex: None,
@@ -639,6 +891,13 @@ impl NodeRpcServer {
             "this node does not serve application {}; read through a node covering it, or an archive",
             hex::encode(&application[..application.len().min(32)])
         ))
+    }
+
+    /// Continue durable reads on the backend selected by a snapshot.
+    /// Remote statuses, including UNIMPLEMENTED, reach the wallet unchanged.
+    pub fn with_remote_coin_changes(mut self, remote: RemoteCoinChanges) -> Self {
+        self.remote_coin_changes = Some(remote);
+        self
     }
 
     /// Forward a coin scan to a node that holds the application, when this one
@@ -1263,14 +1522,10 @@ impl NodeService for NodeRpcServer {
                     ))
                 })?
         };
-        // An empty root record answers a scan of an application without any
-        // coin root: no confidential coin exists in it yet. It is valid only
-        // as a fresh scan's single page, empty and final.
+        // A rootless page can advance past non-coin records. It never carries
+        // coins; only a final page proves this snapshot contains none.
         let root_valid = if page.root_record.is_empty() {
-            snapshot_id.is_none()
-                && page.coins.is_empty()
-                && !page.has_more
-                && page.cursor.is_none()
+            page.coins.is_empty()
         } else {
             page.root_record.len() == ROOT_RECORD_BYTES
                 && page.root_record.get(..8) == Some(b"QCT3RT\0\x02".as_slice())
@@ -1299,7 +1554,11 @@ impl NodeService for NodeRpcServer {
             }
             previous = Some(coin.address);
         }
+        if page.change_cursor.len() > MAX_COIN_CHANGE_CURSOR_BYTES {
+            return Err(Status::internal("coin change cursor exceeds size limit"));
+        }
         let response = node::ListCoinsResponse {
+            change_cursor: page.change_cursor,
             network: page.network.to_vec(),
             snapshot_id: page.snapshot_id.to_vec(),
             root_record: page.root_record,
@@ -1324,6 +1583,94 @@ impl NodeService for NodeRpcServer {
         if prost::Message::encoded_len(&response) > quil_types::store::scan_page_bytes(entries) {
             return Err(Status::resource_exhausted(
                 "coin scan response exceeds size limit",
+            ));
+        }
+        Ok(Response::new(response))
+    }
+
+    async fn list_coin_changes(
+        &self,
+        request: Request<node::ListCoinChangesRequest>,
+    ) -> Result<Response<node::ListCoinChangesResponse>, Status> {
+        let req = request.into_inner();
+        let domain: [u8; 32] = req
+            .domain
+            .try_into()
+            .map_err(|_| Status::invalid_argument("domain must be 32 bytes"))?;
+        if req.cursor.len() > MAX_COIN_CHANGE_CURSOR_BYTES {
+            return Err(Status::invalid_argument(
+                "coin change cursor exceeds size limit",
+            ));
+        }
+        let entries = quil_types::store::scan_page_entries(req.max_coins);
+        // A forwarded cursor stays on its original backend even if this
+        // node acquired local coverage after it issued the cursor.
+        let forwarded = req.cursor.first() == Some(&2);
+        let page = if !self.serves_application(&domain)
+            || (forwarded && self.remote_coin_changes.is_some())
+        {
+            self.remote_coin_changes
+                .as_ref()
+                .ok_or_else(|| self.coverage_error(&domain))?(
+                domain,
+                req.cursor.clone(),
+                entries as u32,
+            )
+            .await?
+        } else {
+            let provider = self
+                .coin_witness_provider
+                .as_ref()
+                .ok_or_else(|| Status::unimplemented("coin changes are not enabled"))?
+                .clone();
+            let cursor = req.cursor.clone();
+            let permit = coin_read_permit(&COIN_SCAN_WORKERS, "coin changes").await?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                provider.coin_changes(&domain, &cursor, entries)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("coin changes task: {e}")))?
+            .map_err(coin_witness_status)?
+            .ok_or_else(|| Status::unimplemented("coin changes are not enabled"))?
+        };
+        if page.coins.len() > entries
+            || page.cursor.len() > MAX_COIN_CHANGE_CURSOR_BYTES
+            || (page.reset && (!page.coins.is_empty() || page.has_more || !page.cursor.is_empty()))
+            || (!page.reset && page.cursor.is_empty())
+            || (page.has_more && page.cursor == req.cursor)
+        {
+            return Err(Status::internal("invalid coin changes page"));
+        }
+        for coin in &page.coins {
+            if coin.owner.len() != IDENTITY_BYTES
+                || coin.commitment.len() != 10368
+                || coin.memo.len() != 1115
+            {
+                return Err(Status::internal("invalid coin changes coin"));
+            }
+        }
+        let response = node::ListCoinChangesResponse {
+            network: page.network.to_vec(),
+            coins: page
+                .coins
+                .into_iter()
+                .map(|coin| node::ConfidentialCoin {
+                    address: coin.address.to_vec(),
+                    frame_number: coin.frame_number,
+                    owner: coin.owner,
+                    commitment: coin.commitment,
+                    memo: coin.memo,
+                    position: coin.position,
+                })
+                .collect(),
+            next_cursor: page.cursor,
+            has_more: page.has_more,
+            reset: page.reset,
+        };
+        if prost::Message::encoded_len(&response) > quil_types::store::scan_page_bytes(entries) {
+            return Err(Status::resource_exhausted(
+                "coin changes response exceeds size limit",
             ));
         }
         Ok(Response::new(response))
@@ -1374,7 +1721,8 @@ impl NodeService for NodeRpcServer {
                         Status::internal(format!("mint authorization witness: {e}"))
                     }
                 })?;
-        if witness.forest_proof.len() > 32 * 1024
+        if witness.forest_proof.len()
+            > quil_execution::token_intrinsic::reward_witness::MAX_REWARD_PROOF_BYTES
             || (witness.found && witness.global_root.len() != 32)
         {
             return Err(Status::internal(
@@ -1404,7 +1752,14 @@ impl NodeService for NodeRpcServer {
             .as_ref()
             .ok_or_else(|| Status::unavailable("coin witness provider not available"))?
             .clone();
-        let permit = coin_read_permit(&MINT_STATUS_WORKER, "mint authorization status").await?;
+        let permit = queued_permit(
+            &MINT_STATUS_WORKER,
+            &MINT_STATUS_WAITERS,
+            MAX_SINGLE_WORKER_WAITERS,
+            &MINT_STATUS_READS,
+            "mint authorization status",
+        )
+        .await?;
         let status = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             provider.mint_authorization_status(&receipt)
@@ -1443,11 +1798,18 @@ impl NodeService for NodeRpcServer {
                 "at most {MAX_RETRO_SENIORITY_KEYS} keys per request"
             )));
         }
-        let _permit = RETRO_SENIORITY_WORKER
-            .acquire()
-            .await
-            .map_err(|_| Status::unavailable("retro seniority worker closed"))?;
+        // The scan keeps its slot until it ends, even when the call is
+        // cancelled, so a dropped and resent request never runs beside it.
+        let permit = queued_permit(
+            &RETRO_SENIORITY_WORKER,
+            &RETRO_SENIORITY_WAITERS,
+            MAX_SINGLE_WORKER_WAITERS,
+            &RETRO_SENIORITY_READS,
+            "retro seniority",
+        )
+        .await?;
         let parts = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             keys.iter()
                 .map(|key| {
                     quil_execution::global_intrinsic::seniority_succession::retro_parts(
@@ -2112,6 +2474,158 @@ mod coin_witness_tests {
 }
 
 #[cfg(test)]
+mod coin_read_queue_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Semaphore;
+
+    /// Yields until `count` reads `want`; the paused clock never moves.
+    pub(super) async fn until_counted(count: &AtomicUsize, want: usize) {
+        for _ in 0..1_000_000 {
+            if count.load(Ordering::Relaxed) == want {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "the queue never counted {want} (counts {})",
+            count.load(Ordering::Relaxed)
+        );
+    }
+
+    /// The first call starts the interval; a summary is due once 300 s have
+    /// passed since, and that summary starts the next interval.
+    #[test]
+    fn a_coin_read_summary_is_due_once_its_interval_has_passed() {
+        let secs = std::time::Duration::from_secs;
+        let start = std::time::Instant::now();
+        let mut last = None;
+        assert_eq!(
+            coin_read_summary_due(&mut last, start),
+            None,
+            "the first call only starts the interval"
+        );
+        println!("REACH coin-read-queue summary gate");
+        assert_eq!(
+            coin_read_summary_due(&mut last, start + secs(299)),
+            None,
+            "no summary before 300 s"
+        );
+        assert_eq!(
+            coin_read_summary_due(&mut last, start + secs(300)),
+            Some(secs(300)),
+            "a summary is due at 300 s"
+        );
+        assert_eq!(
+            coin_read_summary_due(&mut last, start + secs(599)),
+            None,
+            "the summary starts the next interval"
+        );
+        assert_eq!(
+            coin_read_summary_due(&mut last, start + secs(600)),
+            Some(secs(300))
+        );
+    }
+
+    /// A wallet that resets its stream while its coin read waits for a slot
+    /// gives its queue place back. A place once stayed counted for the life
+    /// of the process; once 128 were, a read that found every slot busy was
+    /// refused at once instead of waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_waiting_coin_read_gives_its_queue_place_back() {
+        static NO_SLOT: Semaphore = Semaphore::const_new(0);
+        let waiting: Vec<_> = (0..MAX_COIN_READ_WAITERS)
+            .map(|_| tokio::spawn(coin_read_permit(&NO_SLOT, "coin scan")))
+            .collect();
+        until_counted(&COIN_READ_WAITERS, MAX_COIN_READ_WAITERS).await;
+        let full = coin_read_permit(&NO_SLOT, "coin scan").await.unwrap_err();
+        assert_eq!(full.code(), tonic::Code::ResourceExhausted);
+        for read in &waiting {
+            read.abort();
+        }
+        for read in waiting {
+            assert!(read.await.unwrap_err().is_cancelled());
+        }
+        println!("REACH coin-read-queue cancelled waiters");
+        assert_eq!(
+            COIN_READ_WAITERS.load(Ordering::Relaxed),
+            0,
+            "cancelled coin reads still hold their queue places"
+        );
+        let next = tokio::spawn(coin_read_permit(&NO_SLOT, "coin scan"));
+        until_counted(&COIN_READ_WAITERS, 1).await;
+        NO_SLOT.add_permits(1);
+        assert!(next.await.unwrap().is_ok(), "a later read waits for a slot");
+    }
+
+    /// One summary per interval: the reads by outcome, then a fresh count.
+    /// Refusals warn; an idle node logs nothing.
+    #[tokio::test(start_paused = true)]
+    async fn coin_reads_are_summarized_per_interval_and_refusals_warn() {
+        static NO_SLOT: Semaphore = Semaphore::const_new(0);
+        let busy = |result: Result<tokio::sync::SemaphorePermit<'static>, Status>| {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        };
+        CoinReadInterval::take();
+        let held = coin_read_permit(&COIN_SCAN_WORKERS, "coin scan")
+            .await
+            .unwrap();
+        // The paused clock runs through the wait once the runtime idles.
+        busy(coin_read_permit(&NO_SLOT, "coin scan").await);
+        let cancelled = tokio::spawn(coin_read_permit(&NO_SLOT, "coin scan"));
+        until_counted(&COIN_READ_WAITERS, 1).await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        let queue: Vec<_> = (0..MAX_COIN_READ_WAITERS)
+            .map(|_| {
+                crate::queue_place::QueuePlace::take(&COIN_READ_WAITERS, MAX_COIN_READ_WAITERS)
+                    .unwrap()
+            })
+            .collect();
+        busy(coin_read_permit(&NO_SLOT, "coin scan").await);
+        drop(queue);
+        let interval = CoinReadInterval::take();
+        println!("REACH coin-read-queue summary {interval:?}");
+        assert_eq!(
+            interval,
+            CoinReadInterval {
+                scan_held: 1,
+                peak_waiting: 1,
+                at_once: 1,
+                refused_queue_full: 1,
+                refused_after_wait: 1,
+                abandoned: 1,
+                ..Default::default()
+            },
+            "the interval counts each outcome"
+        );
+        assert_eq!(
+            interval.level(),
+            Some(tracing::Level::WARN),
+            "refusals warn"
+        );
+
+        let queued = tokio::spawn(coin_read_permit(&NO_SLOT, "coin scan"));
+        until_counted(&COIN_READ_WAITERS, 1).await;
+        NO_SLOT.add_permits(1);
+        drop(queued.await.unwrap().unwrap());
+        drop(held);
+        let next = CoinReadInterval::take();
+        assert_eq!(
+            next,
+            CoinReadInterval {
+                peak_waiting: 1,
+                after_wait: 1,
+                ..Default::default()
+            },
+            "each interval counts afresh"
+        );
+        assert_eq!(next.level(), Some(tracing::Level::INFO));
+        assert_eq!(CoinReadInterval::take().level(), None, "an idle node");
+    }
+}
+
+#[cfg(test)]
 mod mint_authorization_witness_tests {
     use super::*;
     use quil_types::store::*;
@@ -2160,7 +2674,8 @@ mod mint_authorization_witness_tests {
                 caller: std::thread::current().id(),
             }))
         };
-        let valid = server(32 * 1024, 32, false);
+        let limit = quil_execution::token_intrinsic::reward_witness::MAX_REWARD_PROOF_BYTES;
+        let valid = server(limit, 32, false);
         assert_eq!(
             valid
                 .get_mint_authorization_witness(request(31))
@@ -2177,8 +2692,8 @@ mod mint_authorization_witness_tests {
         assert!(response.found);
         assert_eq!(response.cited_frame, 19);
         assert_eq!(response.global_root, vec![2; 32]);
-        assert_eq!(response.forest_proof.len(), 32 * 1024);
-        for bad in [server(32 * 1024 + 1, 32, false), server(1, 31, false)] {
+        assert_eq!(response.forest_proof.len(), limit);
+        for bad in [server(limit + 1, 32, false), server(1, 31, false)] {
             assert_eq!(
                 bad.get_mint_authorization_witness(request(32))
                     .await
@@ -2208,6 +2723,7 @@ mod mint_authorization_witness_tests {
 
 #[cfg(test)]
 mod mint_authorization_status_tests {
+    use super::coin_read_queue_tests::until_counted;
     use super::*;
     use quil_types::store::*;
     struct Provider {
@@ -2246,6 +2762,136 @@ mod mint_authorization_status_tests {
     }
     fn server(fail: bool) -> NodeRpcServer {
         NodeRpcServer::new().with_coin_witness_provider(Arc::new(Provider { fail }))
+    }
+
+    /// A flood of status reads on a busy status worker leaves the coin
+    /// reads' own queue free: a scan waiting for a slot gets the next one.
+    #[tokio::test]
+    async fn a_status_flood_leaves_coin_reads_their_queue() {
+        let held_status = MINT_STATUS_WORKER.acquire().await.unwrap();
+        let mut held_scans = Vec::new();
+        while let Ok(permit) = COIN_SCAN_WORKERS.try_acquire() {
+            held_scans.push(permit);
+        }
+        let server = Arc::new(server(false));
+        let mut flood = tokio::task::JoinSet::new();
+        for _ in 0..MAX_COIN_READ_WAITERS + 16 {
+            let server = server.clone();
+            flood.spawn(async move {
+                server
+                    .get_mint_authorization_status(request(32))
+                    .await
+                    .map(|_| ())
+            });
+        }
+        // Calls refused for a full queue show it full.
+        let mut refused = 0;
+        while refused < 16 {
+            let answered =
+                tokio::time::timeout(std::time::Duration::from_secs(60), flood.join_next())
+                    .await
+                    .expect("status calls past a full queue are refused at once")
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(answered.unwrap_err().code(), tonic::Code::ResourceExhausted);
+            refused += 1;
+        }
+        let scan = tokio::spawn(coin_read_permit(&COIN_SCAN_WORKERS, "coin scan"));
+        for _ in 0..100 {
+            if scan.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        held_scans.pop();
+        let scanned = tokio::time::timeout(std::time::Duration::from_secs(60), scan)
+            .await
+            .expect("the scan is answered")
+            .unwrap();
+        eprintln!("REACH status-flood scan_ok={}", scanned.is_ok());
+        assert!(
+            scanned.is_ok(),
+            "STATUS-FLOOD-REFUSED-COIN-READ: {:?}",
+            scanned.err()
+        );
+        drop(held_status);
+    }
+
+    /// While the status worker is busy, a full queue of status reads waits
+    /// for it and the next is answered busy at once, counted as refused for
+    /// a full queue, rather than waiting behind them.
+    #[tokio::test(start_paused = true)]
+    async fn a_status_read_past_a_full_queue_is_refused_at_once() {
+        let held_status = MINT_STATUS_WORKER.acquire().await.unwrap();
+        let server = Arc::new(server(false));
+        let mut queue = tokio::task::JoinSet::new();
+        for _ in 0..MAX_SINGLE_WORKER_WAITERS {
+            let server = server.clone();
+            queue.spawn(async move {
+                server
+                    .get_mint_authorization_status(request(32))
+                    .await
+                    .map(|_| ())
+            });
+        }
+        until_counted(&MINT_STATUS_WAITERS, MAX_SINGLE_WORKER_WAITERS).await;
+        let started = tokio::time::Instant::now();
+        let answered = tokio::time::timeout(
+            COIN_READ_WAIT * 2,
+            server.get_mint_authorization_status(request(32)),
+        )
+        .await;
+        let waited = started.elapsed();
+        let code = answered.ok().and_then(|r| r.err()).map(|s| s.code());
+        let at_once = MINT_STATUS_READS.refused_queue_full.load(Ordering::Relaxed);
+        eprintln!("REACH status-queue-cap code={code:?} waited={waited:?} at_once={at_once}");
+        assert!(
+            code == Some(tonic::Code::ResourceExhausted)
+                && waited < std::time::Duration::from_secs(1)
+                && at_once == 1,
+            "STATUS-QUEUE-PAST-CAP: the read past {MAX_SINGLE_WORKER_WAITERS} waiting \
+             was answered {code:?} after {waited:?}, {at_once} refused at once"
+        );
+        queue.abort_all();
+        drop(held_status);
+    }
+
+    /// A status read refused for a full queue counts in the coin-read
+    /// summary as a mint status refusal, which warns.
+    #[tokio::test]
+    async fn a_refused_status_read_is_counted_and_warns() {
+        let held_status = MINT_STATUS_WORKER.acquire().await.unwrap();
+        CoinReadInterval::take();
+        let server = Arc::new(server(false));
+        let mut queue = tokio::task::JoinSet::new();
+        for _ in 0..MAX_SINGLE_WORKER_WAITERS + 1 {
+            let server = server.clone();
+            queue.spawn(async move {
+                server
+                    .get_mint_authorization_status(request(32))
+                    .await
+                    .map(|_| ())
+            });
+        }
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(60), queue.join_next())
+            .await
+            .expect("the call past a full queue is refused at once")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answered.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        let interval = CoinReadInterval::take();
+        eprintln!("REACH status-refusal {interval:?}");
+        assert!(
+            interval.mint_status_refused >= 1 && interval.level() == Some(tracing::Level::WARN),
+            "STATUS-REFUSAL-UNCOUNTED: {interval:?}"
+        );
+        assert_eq!(
+            interval.refused(),
+            interval.mint_status_refused,
+            "counted as a mint status refusal only"
+        );
+        queue.abort_all();
+        drop(held_status);
     }
 
     #[tokio::test]
@@ -2396,6 +3042,7 @@ mod witness_tests {
             root_record[..8].copy_from_slice(b"QCT3RT\0\x02");
             root_record[40] = 1;
             Ok(Some(CoinPageData {
+                change_cursor: Vec::new(),
                 network: [0; 32],
                 snapshot_id: if self.bad_root {
                     [99; 32]
@@ -2631,8 +3278,8 @@ mod witness_tests {
     }
 
     /// QUIL before its first confidential coin has no root anywhere (#698):
-    /// the scan's one page is empty, final and rootless, and that is an
-    /// answer rather than a malformed page. Only there is a page rootless.
+    /// an empty final rootless page answers the scan. Nonfinal rootless pages
+    /// can also advance past non-coin records.
     #[tokio::test]
     async fn a_rootless_page_ends_a_fresh_scan_empty() {
         struct Rootless {
@@ -2647,6 +3294,7 @@ mod witness_tests {
                 _: Option<&[u8; 32]>,
             ) -> quil_types::error::Result<Option<CoinPageData>> {
                 Ok(Some(CoinPageData {
+                    change_cursor: Vec::new(),
                     network: [0; 32],
                     snapshot_id: [7; 32],
                     root_record: Vec::new(),
@@ -2688,7 +3336,7 @@ mod witness_tests {
                 && !page.has_more
         );
         assert_eq!(page.snapshot_id, vec![7; 32]);
-        for (coins, has_more) in [(1, false), (0, true)] {
+        for (coins, has_more) in [(1, false), (1, true)] {
             assert_eq!(
                 server(coins, has_more)
                     .list_coins(request(vec![], vec![]))
@@ -2708,6 +3356,60 @@ mod witness_tests {
             tonic::Code::Internal,
             "a continuation cannot lose its root"
         );
+    }
+
+    #[tokio::test]
+    async fn rootless_empty_pages_can_resume_on_the_same_snapshot() {
+        struct RootlessProgress;
+        impl CoinWitnessProvider for RootlessProgress {
+            fn coin_page(
+                &self,
+                _: &[u8; 32],
+                snapshot_id: Option<&[u8; 32]>,
+                after: Option<&[u8; 32]>,
+            ) -> quil_types::error::Result<Option<CoinPageData>> {
+                assert!(snapshot_id.is_none() || snapshot_id == Some(&[7; 32]));
+                let (cursor, has_more) = match after {
+                    None => ([8; 32], true),
+                    Some(cursor) if *cursor == [8; 32] => ([9; 32], false),
+                    _ => panic!("unexpected rootless cursor"),
+                };
+                Ok(Some(CoinPageData {
+                    change_cursor: Vec::new(),
+                    network: [0; 32],
+                    snapshot_id: [7; 32],
+                    root_record: Vec::new(),
+                    coins: Vec::new(),
+                    cursor: Some(cursor),
+                    has_more,
+                }))
+            }
+        }
+        let server = NodeRpcServer::new().with_coin_witness_provider(Arc::new(RootlessProgress));
+        let request = |snapshot_id, after| {
+            Request::new(node::ListCoinsRequest {
+                domain: vec![1; 32],
+                snapshot_id,
+                after,
+                max_coins: 8,
+            })
+        };
+        let first = server
+            .list_coins(request(Vec::new(), Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(first.root_record.is_empty() && first.coins.is_empty());
+        assert!(first.has_more);
+        assert_eq!(first.cursor, vec![8; 32]);
+        let final_page = server
+            .list_coins(request(first.snapshot_id, first.cursor))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(final_page.root_record.is_empty() && final_page.coins.is_empty());
+        assert!(!final_page.has_more);
+        assert_eq!(final_page.cursor, vec![9; 32]);
     }
 
     /// A node that does not hold the application forwards the scan; when
@@ -2786,6 +3488,7 @@ mod witness_tests {
             root_record[..8].copy_from_slice(b"QCT3RT\0\x02");
             root_record[40] = 1;
             Ok(Some(CoinPageData {
+                change_cursor: Vec::new(),
                 network: [0; 32],
                 snapshot_id: [7; 32],
                 root_record,
@@ -3630,6 +4333,7 @@ mod frame_cadence_rpc_tests {
 
 #[cfg(test)]
 mod retro_seniority_tests {
+    use super::coin_read_queue_tests::until_counted;
     use super::*;
     use node::node_service_server::NodeService;
 
@@ -3666,5 +4370,120 @@ mod retro_seniority_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// While the lookup worker is busy, callers past a bounded queue are
+    /// answered busy at once rather than all waiting for it.
+    #[tokio::test]
+    async fn callers_past_the_queue_of_a_busy_lookup_are_refused() {
+        let held = RETRO_SENIORITY_WORKER.acquire().await.unwrap();
+        let server = Arc::new(NodeRpcServer::new());
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            let server = server.clone();
+            calls.spawn(async move {
+                server
+                    .get_retro_seniority(Request::new(node::GetRetroSeniorityRequest {
+                        public_keys: Vec::new(),
+                    }))
+                    .await
+                    .map(|_| ())
+            });
+        }
+        let first = tokio::time::timeout(std::time::Duration::from_secs(60), calls.join_next())
+            .await
+            .map(|joined| joined.unwrap().unwrap().err().map(|status| status.code()));
+        eprintln!("REACH retro-queue answered={}", first.is_ok());
+        let code = first
+            .expect("RETRO-QUEUE-UNBOUNDED: 64 callers waited 60 s on a busy lookup, none refused")
+            .expect("RETRO-QUEUE-UNBOUNDED: a call ran while the worker was held");
+        assert_eq!(
+            code,
+            tonic::Code::ResourceExhausted,
+            "RETRO-QUEUE-UNBOUNDED"
+        );
+        drop(held);
+    }
+
+    /// While the lookup worker is busy, a full queue of lookups waits for
+    /// it and the next is answered busy at once, counted as refused for a
+    /// full queue, rather than waiting behind them.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_past_a_full_queue_is_refused_at_once() {
+        let held = RETRO_SENIORITY_WORKER.acquire().await.unwrap();
+        let server = Arc::new(NodeRpcServer::new());
+        let lookup = || {
+            Request::new(node::GetRetroSeniorityRequest {
+                public_keys: Vec::new(),
+            })
+        };
+        let mut queue = tokio::task::JoinSet::new();
+        for _ in 0..MAX_SINGLE_WORKER_WAITERS {
+            let server = server.clone();
+            queue.spawn(async move { server.get_retro_seniority(lookup()).await.map(|_| ()) });
+        }
+        until_counted(&RETRO_SENIORITY_WAITERS, MAX_SINGLE_WORKER_WAITERS).await;
+        let started = tokio::time::Instant::now();
+        let answered =
+            tokio::time::timeout(COIN_READ_WAIT * 2, server.get_retro_seniority(lookup())).await;
+        let waited = started.elapsed();
+        let code = answered.ok().and_then(|r| r.err()).map(|s| s.code());
+        let at_once = RETRO_SENIORITY_READS
+            .refused_queue_full
+            .load(Ordering::Relaxed);
+        eprintln!("REACH retro-queue-cap code={code:?} waited={waited:?} at_once={at_once}");
+        assert!(
+            code == Some(tonic::Code::ResourceExhausted)
+                && waited < std::time::Duration::from_secs(1)
+                && at_once == 1,
+            "RETRO-QUEUE-PAST-CAP: the lookup past {MAX_SINGLE_WORKER_WAITERS} waiting \
+             was answered {code:?} after {waited:?}, {at_once} refused at once"
+        );
+        queue.abort_all();
+        drop(held);
+    }
+
+    /// A lookup whose call is cancelled keeps the worker until its scan
+    /// ends, so a dropped and resent request never runs beside it.
+    #[tokio::test]
+    async fn a_cancelled_lookup_keeps_the_worker_until_its_scan_ends() {
+        let server = Arc::new(NodeRpcServer::new());
+        // Distinct keys of the size a lookup reads: the first one parses
+        // the retro tables, which takes far longer than the steps below.
+        let keys: Vec<Vec<u8>> = (0..MAX_RETRO_SENIORITY_KEYS)
+            .map(|i| vec![i as u8; 57])
+            .collect();
+        let call = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                server
+                    .get_retro_seniority(Request::new(node::GetRetroSeniorityRequest {
+                        public_keys: keys,
+                    }))
+                    .await
+            })
+        };
+        while RETRO_SENIORITY_WORKER.available_permits() == 1 {
+            assert!(
+                !call.is_finished(),
+                "the lookup ended before it was seen holding the worker"
+            );
+            tokio::task::yield_now().await;
+        }
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        let free = RETRO_SENIORITY_WORKER.available_permits();
+        eprintln!("REACH retro-cancel free={free}");
+        assert_eq!(
+            free, 0,
+            "RETRO-SLOT-FREED-ON-CANCEL: the worker was free while the cancelled scan ran"
+        );
+        // Let the scan end before the runtime shuts down.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            RETRO_SENIORITY_WORKER.acquire(),
+        )
+        .await
+        .expect("the cancelled scan ends");
     }
 }

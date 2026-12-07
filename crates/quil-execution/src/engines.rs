@@ -448,71 +448,21 @@ impl ShardExecutionEngine for GlobalExecutionEngine {
             return Ok(ProcessMessageResult {
                 messages: Vec::new(),
                 state: Vec::new(),
+                seat_parts: Vec::new(),
             });
         }
-        let mut buf = [0u8; 4];
-        buf.copy_from_slice(&message[..4]);
-        let tp = u32::from_be_bytes(buf);
-
-        let checkpoint = self.state.as_ref().map_or(0, |state| state.changeset_len());
-        let invoke = |inner_bytes: &[u8], inner_tp: u32| -> Result<()> {
-            if (inner_tp == crate::global_intrinsic::handoff::TYPE_COMMITTEE_HANDOFF
-                || inner_tp == crate::global_intrinsic::handoff::TYPE_PRESENCE_REPORT
-                || inner_tp
-                    == crate::global_intrinsic::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF)
-                && (self.intrinsic.is_none() || self.state.is_none())
-            {
-                return Err(QuilError::ExecutionUnavailable(
-                    "handoff execution requires authenticated global state".into(),
-                ));
-            }
-            if !crate::global_engine::is_global_type_prefix_at(inner_tp, _frame_number) {
-                return Ok(());
-            }
-            if let (Some(intrinsic), Some(state)) = (&self.intrinsic, &self.state) {
-                let step_checkpoint = state.changeset_len();
-                if let Err(error) = intrinsic.invoke_step(_frame_number, inner_bytes, state) {
-                    return finish_global_step(
-                        state,
-                        step_checkpoint,
-                        _frame_number,
-                        inner_bytes,
-                        inner_tp,
-                        error,
-                    );
-                }
-            }
-            Ok(())
-        };
-        let result =
-            match tp {
-                TYPE_MESSAGE_BUNDLE => {
-                    let bundle = CanonicalMessageBundle::from_canonical_bytes(message)?;
-                    bundle.requests.iter().flatten().try_for_each(|request| {
-                        invoke(&request.inner_bytes, request.inner_type_prefix)
-                    })
-                }
-                TYPE_MESSAGE_REQUEST => {
-                    let request = CanonicalMessageRequest::from_canonical_bytes(message)?;
-                    invoke(&request.inner_bytes, request.inner_type_prefix)
-                }
-                _ => Err(QuilError::InvalidArgument(
-                    "global: unsupported message type".into(),
-                )),
-            };
-        if let Err(error) = result {
-            if let Some(state) = &self.state {
-                state.rollback_to(checkpoint);
-            }
-            return Err(error);
-        }
+        let state = self.state.as_deref();
+        let checkpoint = state.map_or(0, |state| state.changeset_len());
+        let seat_parts =
+            invoke_global_message(self.intrinsic.as_ref(), state, _frame_number, message)?;
         // Staging failure must abort frame processing. Successful publication
         // clears the changeset so later requests do not reapply prior writes.
         let _timing = crate::step_timing::section("stage changes");
-        publish_execution_changes(self.state.as_deref(), checkpoint)?;
+        publish_execution_changes(state, checkpoint)?;
         Ok(ProcessMessageResult {
             messages: Vec::new(),
             state: Vec::new(),
+            seat_parts,
         })
     }
 
@@ -1090,6 +1040,7 @@ impl ShardExecutionEngine for TokenExecutionEngine {
                 finalized_global_frame: None,
                 venue: None,
                 shard: quil_types::execution::ShardPath::WHOLE,
+                pomw_basis: None,
             },
             fee_multiplier,
             address,
@@ -1117,6 +1068,7 @@ impl ShardExecutionEngine for TokenExecutionEngine {
             return Ok(ProcessMessageResult {
                 messages: Vec::new(),
                 state: Vec::new(),
+                seat_parts: Vec::new(),
             });
         }
         let mut buf = [0u8; 4];
@@ -1169,6 +1121,7 @@ impl ShardExecutionEngine for TokenExecutionEngine {
                     ),
                     venue: context.venue,
                     shard: context.shard,
+                    pomw_basis: context.pomw_basis,
                 };
                 if inner_tp == crate::token_intrinsic::constants::TYPE_COIN_DELIVERY {
                     policy.check_venue(effective_mode(self.mode, context), _address, inner_tp)?;
@@ -1503,6 +1456,7 @@ impl ShardExecutionEngine for TokenExecutionEngine {
         match tp {
             TYPE_MESSAGE_BUNDLE => {
                 let bundle = CanonicalMessageBundle::from_canonical_bytes(message)?;
+                refuse_creation_off_base_domain(_address, bundle.requests.iter().flatten())?;
                 let claim_checkpoint = self.state.as_ref().map(|s| s.changeset_len());
                 // Operations on any application other than QUIL carry a QUIL
                 // fee. A custom-token bundle that grows state at a nonzero
@@ -1537,6 +1491,7 @@ impl ShardExecutionEngine for TokenExecutionEngine {
                             ),
                             frame_number: _frame_number,
                             multiplier: _fee_multiplier,
+                            basis: context.pomw_basis,
                             shard: context.shard,
                         },
                         _address,
@@ -1565,10 +1520,12 @@ impl ShardExecutionEngine for TokenExecutionEngine {
                 Ok(ProcessMessageResult {
                     messages: Vec::new(),
                     state: Vec::new(),
+                    seat_parts: Vec::new(),
                 })
             }
             TYPE_MESSAGE_REQUEST => {
                 let req = CanonicalMessageRequest::from_canonical_bytes(message)?;
+                refuse_creation_off_base_domain(_address, std::iter::once(&req))?;
                 // A claim funds the bundle it opens, so a lone custom-token
                 // request carrying one is refused by every replica alike. Any
                 // other is admitted only when it grows no state or the price
@@ -1599,6 +1556,7 @@ impl ShardExecutionEngine for TokenExecutionEngine {
                             global_bound: None,
                             frame_number: _frame_number,
                             multiplier: _fee_multiplier,
+                            basis: context.pomw_basis,
                             shard: context.shard,
                         },
                         _address,
@@ -1611,6 +1569,7 @@ impl ShardExecutionEngine for TokenExecutionEngine {
                 Ok(ProcessMessageResult {
                     messages: Vec::new(),
                     state: Vec::new(),
+                    seat_parts: Vec::new(),
                 })
             }
             _ => Err(QuilError::InvalidArgument(
@@ -1941,6 +1900,78 @@ fn rejection_line_due(
     }
 }
 
+/// Run a GLOBAL message's requests on `state`, without publishing: a
+/// refused request's writes roll back to its own savepoint, a failed
+/// message's to the message's. Returns the storage seat parts the
+/// message's standing steps applied.
+pub(crate) fn invoke_global_message(
+    intrinsic: Option<&crate::global_intrinsic::intrinsic::GlobalIntrinsic>,
+    state: Option<&crate::hypergraph_state::HypergraphState>,
+    frame_number: u64,
+    message: &[u8],
+) -> Result<Vec<quil_types::execution::SeatPartChange>> {
+    if message.len() < 4 {
+        return Ok(Vec::new());
+    }
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(&message[..4]);
+    let tp = u32::from_be_bytes(buf);
+
+    let checkpoint = state.map_or(0, |state| state.changeset_len());
+    let invoke = |inner_bytes: &[u8], inner_tp: u32| -> Result<()> {
+        if (inner_tp == crate::global_intrinsic::handoff::TYPE_COMMITTEE_HANDOFF
+            || inner_tp == crate::global_intrinsic::handoff::TYPE_PRESENCE_REPORT
+            || inner_tp == crate::global_intrinsic::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF)
+            && (intrinsic.is_none() || state.is_none())
+        {
+            return Err(QuilError::ExecutionUnavailable(
+                "handoff execution requires authenticated global state".into(),
+            ));
+        }
+        if !crate::global_engine::is_global_type_prefix_at(inner_tp, frame_number) {
+            return Ok(());
+        }
+        if let (Some(intrinsic), Some(state)) = (intrinsic, state) {
+            let step_checkpoint = state.changeset_len();
+            if let Err(error) = intrinsic.invoke_step(frame_number, inner_bytes, state) {
+                return finish_global_step(
+                    state,
+                    step_checkpoint,
+                    frame_number,
+                    inner_bytes,
+                    inner_tp,
+                    error,
+                );
+            }
+        }
+        Ok(())
+    };
+    let result = match tp {
+        TYPE_MESSAGE_BUNDLE => {
+            let bundle = CanonicalMessageBundle::from_canonical_bytes(message)?;
+            bundle
+                .requests
+                .iter()
+                .flatten()
+                .try_for_each(|request| invoke(&request.inner_bytes, request.inner_type_prefix))
+        }
+        TYPE_MESSAGE_REQUEST => {
+            let request = CanonicalMessageRequest::from_canonical_bytes(message)?;
+            invoke(&request.inner_bytes, request.inner_type_prefix)
+        }
+        _ => Err(QuilError::InvalidArgument(
+            "global: unsupported message type".into(),
+        )),
+    };
+    if let Err(error) = result {
+        if let Some(state) = state {
+            state.rollback_to(checkpoint);
+        }
+        return Err(error);
+    }
+    Ok(state.map_or_else(Vec::new, |state| state.seat_parts_since(checkpoint)))
+}
+
 /// Global lifecycle rejections remain per-operation skips. Infrastructure
 /// failures must reach the frame caller. Neither may retain partial step writes.
 /// A rejection also says so at info, bounded: the sender was told only that
@@ -2000,6 +2031,27 @@ fn publish_execution_changes(
         // Published data is now readable through the CRDT fallback. Do not
         // accumulate and replay successful changesets on subsequent messages.
         state.abort();
+    }
+    Ok(())
+}
+
+/// Refuse a token message creating an application unless it is addressed to
+/// the token base domain. Settlement admission prices a creation by the
+/// message's address, and the QUIL token's own messages skip it (they pay in
+/// QUIL), so a token deploy carried there created an application unpaid. The
+/// client and the global frame address every deploy to the base domain.
+fn refuse_creation_off_base_domain<'a>(
+    address: &[u8],
+    mut requests: impl Iterator<Item = &'a CanonicalMessageRequest>,
+) -> Result<()> {
+    let base = crate::token_intrinsic::constants::token_base_domain();
+    if address.get(..32) == Some(&base[..]) {
+        return Ok(());
+    }
+    if requests.any(|r| r.inner_type_prefix == crate::token_intrinsic::TYPE_TOKEN_DEPLOY) {
+        return Err(QuilError::InvalidArgument(
+            "token: a deploy creates an application only at the token base domain".into(),
+        ));
     }
     Ok(())
 }
@@ -2197,6 +2249,7 @@ impl ShardExecutionEngine for ComputeExecutionEngine {
                 finalized_global_frame: None,
                 venue: None,
                 shard: quil_types::execution::ShardPath::WHOLE,
+                pomw_basis: None,
             },
             fee_multiplier,
             address,
@@ -2226,6 +2279,7 @@ impl ShardExecutionEngine for ComputeExecutionEngine {
                     ),
                     frame_number: context.frame_number,
                     multiplier: fee_multiplier,
+                    basis: context.pomw_basis,
                     shard: context.shard,
                 },
                 address,
@@ -2321,6 +2375,7 @@ impl ComputeExecutionEngine {
             return Ok(ProcessMessageResult {
                 messages: Vec::new(),
                 state: Vec::new(),
+                seat_parts: Vec::new(),
             });
         }
         let mut buf = [0u8; 4];
@@ -2586,6 +2641,7 @@ impl ComputeExecutionEngine {
                 Ok(ProcessMessageResult {
                     messages: Vec::new(),
                     state: Vec::new(),
+                    seat_parts: Vec::new(),
                 })
             }
             TYPE_MESSAGE_REQUEST => {
@@ -2594,6 +2650,7 @@ impl ComputeExecutionEngine {
                 Ok(ProcessMessageResult {
                     messages: Vec::new(),
                     state: Vec::new(),
+                    seat_parts: Vec::new(),
                 })
             }
             _ => Err(QuilError::InvalidArgument(
@@ -2699,9 +2756,12 @@ impl HypergraphExecutionEngine {
 
 impl HypergraphExecutionEngine {
     /// Materialize a single hypergraph op (VertexAdd/Remove, HyperedgeAdd/Remove).
+    /// `strict`: the frame executes under the strict validation epoch
+    /// ([`quil_types::consensus::MAINNET_STRICT_VALIDATION_EPOCH`]).
     fn invoke_hypergraph_op(
         &self,
         frame_number: u64,
+        strict: bool,
         inner_bytes: &[u8],
         domain: &[u8],
     ) -> Result<()> {
@@ -2766,6 +2826,17 @@ impl HypergraphExecutionEngine {
             },
         ) = &msg
         {
+            // The metadata vertex holds the configuration and schema the
+            // owner deployed: only the owner's update changes it, as code
+            // execute already refuses that address.
+            if strict
+                && data_address.as_slice()
+                    == &crate::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS[..]
+            {
+                return Err(QuilError::InvalidArgument(
+                    "hypergraph: vertex address is the application's metadata vertex".into(),
+                ));
+            }
             #[cfg(feature = "confidential-tokens")]
             if state
                 .get(domain, data_address, &va_disc)?
@@ -2964,7 +3035,12 @@ impl HypergraphExecutionEngine {
             _ => {
                 // Vertex add/remove, hyperedge add/remove — existing
                 // materialization path.
-                self.invoke_hypergraph_op(frame_number, inner_bytes, address)
+                let strict = quil_types::consensus::strict_validation_active(
+                    context
+                        .finalized_global_frame
+                        .unwrap_or(context.frame_number),
+                );
+                self.invoke_hypergraph_op(frame_number, strict, inner_bytes, address)
             }
         }
     }
@@ -3185,6 +3261,7 @@ impl ShardExecutionEngine for HypergraphExecutionEngine {
                 finalized_global_frame: None,
                 venue: None,
                 shard: quil_types::execution::ShardPath::WHOLE,
+                pomw_basis: None,
             },
             fee_multiplier,
             address,
@@ -3219,6 +3296,7 @@ impl ShardExecutionEngine for HypergraphExecutionEngine {
                     ),
                     frame_number,
                     multiplier: fee_multiplier,
+                    basis: context.pomw_basis,
                     shard: context.shard,
                 },
                 address,
@@ -3274,6 +3352,7 @@ impl ShardExecutionEngine for HypergraphExecutionEngine {
         Ok(ProcessMessageResult {
             messages: Vec::new(),
             state: Vec::new(),
+            seat_parts: Vec::new(),
         })
     }
 
@@ -4239,6 +4318,7 @@ mod tests {
                 finalized_global_frame,
                 venue,
                 shard: quil_types::execution::ShardPath::WHOLE,
+                pomw_basis: None,
             }
         }
     }
@@ -4877,6 +4957,7 @@ mod tests {
             finalized_global_frame: Some(anchor),
             venue: None,
             shard: quil_types::execution::ShardPath::WHOLE,
+            pomw_basis: None,
         };
         let disc = crate::hypergraph_state::vertex_adds_discriminator().unwrap();
         let view = crate::hypergraph_state::HypergraphState::new(crdt.clone());
@@ -5249,3 +5330,7 @@ mod token_deploy_replay_tests;
 #[cfg(test)]
 #[path = "update_replay_tests.rs"]
 mod update_replay_tests;
+
+#[cfg(all(test, feature = "confidential-tokens"))]
+#[path = "creation_floor_engine_tests.rs"]
+mod creation_floor_engine_tests;

@@ -319,7 +319,7 @@ impl WindowSeats {
             if !self.windows.contains_key(&end) {
                 if frame == 0
                     || self.since == 0
-                    || end <= frame
+                    || super::window_ended(end, frame)
                     || end - frame > horizon()
                     || end <= self.since.saturating_add(horizon())
                 {
@@ -338,7 +338,7 @@ impl WindowSeats {
             let Some(tally) = self.windows.get_mut(&end) else {
                 continue;
             };
-            let event = if event == SeatEvent::Closed && end > frame {
+            let event = if event == SeatEvent::Closed && !super::window_ended(end, frame) {
                 SeatEvent::AgedOut
             } else {
                 event
@@ -366,8 +366,11 @@ impl WindowSeats {
 }
 
 /// Log what became of each window's seats ([`WindowCounts`]), one line
-/// each: a warning if any seat was lost, else at info.
-pub(super) fn log_ended(ended: &[WindowCounts]) {
+/// each: a warning if any seat was lost, else at info. `applied` is how
+/// many seat parts the collector remembers applied, and how many it did
+/// not remember for its bound ([`super::MessageCollector::mark_applied`]).
+pub(super) fn log_ended(ended: &[WindowCounts], applied: (usize, u64)) {
+    let (applied_parts, applied_unremembered) = applied;
     for counts in ended {
         // A window ending at the start of epoch E + 2 settles epoch E.
         let epoch = (counts.window_end / quil_types::consensus::epoch_length_frames().max(1))
@@ -385,6 +388,8 @@ pub(super) fn log_ended(ended: &[WindowCounts]) {
                     closed = counts.closed,
                     unregistered_seats = counts.unregistered_seats,
                     overflowed = counts.overflowed,
+                    applied_parts,
+                    applied_unremembered,
                     $text
                 )
             };
@@ -718,7 +723,7 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || log_ended(&[counts]));
+        tracing::subscriber::with_default(subscriber, || log_ended(&[counts], (0, 0)));
         let bytes = lines.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
     }
@@ -854,13 +859,13 @@ mod tests {
         first: u32,
         epoch: u64,
     ) -> (Vec<Vec<u8>>, Vec<u8>) {
-        use super::super::{Refusal, SubmitOutcome};
+        use super::super::{Refusal, Share, SubmitOutcome};
         let mut held = Vec::new();
         loop {
             let bytes = settlement(first + held.len() as u32, epoch);
             match mc.add_message_outcome(1, bytes.clone()) {
                 SubmitOutcome::Accepted => held.push(bytes),
-                SubmitOutcome::Filtered(Refusal::RankFull) => return (held, bytes),
+                SubmitOutcome::Filtered(Refusal::ShareFull(Share::Seals)) => return (held, bytes),
                 other => panic!("{other:?}"),
             }
             assert!(held.len() < 40, "40 proofs did not fill the share");
@@ -890,7 +895,7 @@ mod tests {
     /// window's end, and nothing counted the seats lost).
     #[test]
     fn the_global_collector_logs_each_windows_seats_once_it_ends() {
-        use super::super::{Provenance, Refusal, SubmitOutcome};
+        use super::super::{Provenance, Refusal, Share, SubmitOutcome};
         use quil_execution::global_intrinsic::storage_seat::settlement_window;
         let (from, end) = settlement_window(EPOCH);
         let mc = collector(from);
@@ -902,13 +907,13 @@ mod tests {
         // Sent again and refused again: one seat.
         assert_eq!(
             mc.add_message_outcome(1, refused),
-            SubmitOutcome::Filtered(Refusal::RankFull)
+            SubmitOutcome::Filtered(Refusal::ShareFull(Share::Seals))
         );
         // Refused here, and carried by a frame another archive proposed.
         let carried = settlement(held.len() as u32 + 2, EPOCH);
         assert_eq!(
             mc.add_message_outcome(1, carried.clone()),
-            SubmitOutcome::Filtered(Refusal::RankFull)
+            SubmitOutcome::Filtered(Refusal::ShareFull(Share::Seals))
         );
         mc.mark_finalized(&[held[0].clone(), carried]);
         end_window(&mc, end);
@@ -1088,7 +1093,8 @@ mod tests {
             assert!(
                 matches!(
                     outcome,
-                    SubmitOutcome::Accepted | SubmitOutcome::Filtered(Refusal::RankFull)
+                    SubmitOutcome::Accepted
+                        | SubmitOutcome::Filtered(Refusal::RankFull | Refusal::ShareFull(_))
                 ),
                 "{outcome:?}"
             );

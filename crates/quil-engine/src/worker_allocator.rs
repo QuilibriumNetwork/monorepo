@@ -1158,6 +1158,9 @@ pub struct WorkerAllocator {
 enum HoldReason {
     /// A committee session still counts the member's vote.
     Session,
+    /// The committee view is withheld (a GLOBAL state sync), so whether a
+    /// session needs the member is unknown and the worker is kept.
+    UnknownView,
     /// The seat owes the epoch's storage settlement, whose window ends at
     /// frame `until`.
     Settlement { epoch: u64, until: u64 },
@@ -1241,6 +1244,7 @@ fn hold_outcome(hold: &WorkerHold, same_shard: bool, frame: u64) -> &'static str
     match hold.reason {
         _ if !same_shard => "worker moved off the held shard",
         HoldReason::Session => "committee session ended",
+        HoldReason::UnknownView => "committee view known again",
         HoldReason::Settlement { until, .. } if frame >= until => "settlement window closed",
         HoldReason::Settlement { .. } => "settlement delivered",
     }
@@ -1711,22 +1715,24 @@ impl WorkerAllocator {
         &self,
         worker: &WorkerInfo,
         retained: bool,
+        unknown_view: bool,
         frame_number: u64,
         times: &mut ReconcileTimes,
     ) -> Result<()> {
         timed(&mut times.release, || {
             if retained {
-                self.begin_worker_hold(worker, frame_number);
+                self.begin_worker_hold(worker, unknown_view, frame_number);
                 return Ok(());
             }
             self.worker_manager.deallocate_worker(worker.core_id)
         })
     }
 
-    fn begin_worker_hold(&self, worker: &WorkerInfo, frame_number: u64) {
+    fn begin_worker_hold(&self, worker: &WorkerInfo, unknown_view: bool, frame_number: u64) {
         let owed = self.owed_storage_settlements(&worker.filter, frame_number);
         let reason = match owed.iter().min_by_key(|(_, until)| *until) {
             Some(&(epoch, until)) => HoldReason::Settlement { epoch, until },
+            None if unknown_view => HoldReason::UnknownView,
             None => HoldReason::Session,
         };
         let new = self
@@ -1747,6 +1753,13 @@ impl WorkerAllocator {
                      bound until the epoch proof is delivered or its window ends (~{} min); no \
                      free worker from it before then",
                     left.saturating_mul(quil_types::consensus::ideal_frame_time_ms()) / 60_000);
+            }
+            HoldReason::UnknownView => {
+                info!(core_id = worker.core_id, filter = %hex::encode(&worker.filter),
+                    frame = frame_number, reason = "committee_view_unknown",
+                    "worker release held: the committee view is withheld while GLOBAL state syncs, \
+                     so whether its session needs this member is unknown; the worker stays bound \
+                     until the view is known");
             }
             HoldReason::Session => {
                 info!(core_id = worker.core_id, filter = %hex::encode(&worker.filter),
@@ -2846,6 +2859,7 @@ impl WorkerAllocator {
             // once the allocation is Active) must still run for a retained
             // worker.
             let retained = retention.unwrap_or(true) || settling;
+            let unknown_view = retention.is_none();
             // A retained worker runs consensus. An unknown view neither starts
             // nor stops its engine: it keeps the worker's current state. Read
             // as retained, it started the engine of a worker whose allocation
@@ -2896,7 +2910,7 @@ impl WorkerAllocator {
                          active child allocation is unbound (likely split-parent) — \
                          deallocating so the child rebinds"
                     );
-                    self.release_worker(worker, retained, frame_number, times)?;
+                    self.release_worker(worker, retained, unknown_view, frame_number, times)?;
                     continue;
                 }
             }
@@ -2907,7 +2921,19 @@ impl WorkerAllocator {
                     // epoch is stale is effectively inactive until its
                     // re-confirmation lands, so it must not pin a scarce
                     // worker while a live allocation is unbound.
-                    match self.gives_up(alloc, frame_number).filter(|_| !retained) {
+                    match self.gives_up(alloc, frame_number) {
+                        // Held while its session or settlement retains it:
+                        // the hold logs its start and end, and the pass
+                        // below keeps its engine running.
+                        Some(GivenUp::Lapsed | GivenUp::LeftLapsed) if retained => {
+                            self.release_worker(
+                                worker,
+                                retained,
+                                unknown_view,
+                                frame_number,
+                                times,
+                            )?;
+                        }
                         Some(GivenUp::Lapsed) => {
                             info!(
                                 core_id = worker.core_id,
@@ -2916,7 +2942,13 @@ impl WorkerAllocator {
                                 current_epoch = quil_types::consensus::epoch_for_frame(frame_number),
                                 "epoch-expired allocation released so a live shard can use the worker"
                             );
-                            self.release_worker(worker, retained, frame_number, times)?;
+                            self.release_worker(
+                                worker,
+                                retained,
+                                unknown_view,
+                                frame_number,
+                                times,
+                            )?;
                             continue;
                         }
                         Some(GivenUp::LeftLapsed) => {
@@ -2930,7 +2962,13 @@ impl WorkerAllocator {
                                 "worker released from a seat left after its storage registration lapsed, which its \
                                  committee no longer seats: it owes no notice; the seat departs at its leave boundary"
                             );
-                            self.release_worker(worker, retained, frame_number, times)?;
+                            self.release_worker(
+                                worker,
+                                retained,
+                                unknown_view,
+                                frame_number,
+                                times,
+                            )?;
                             continue;
                         }
                         // `gives_up` never reports it: only the recovery gate does.
@@ -2995,7 +3033,13 @@ impl WorkerAllocator {
                                      never included before the activation frame; check the \
                                      join's confirm submission and inclusion"
                                 );
-                                self.release_worker(worker, retained, frame_number, times)?;
+                                self.release_worker(
+                                    worker,
+                                    retained,
+                                    unknown_view,
+                                    frame_number,
+                                    times,
+                                )?;
                             }
                         }
                         ProverStatus::Rejected | ProverStatus::Kicked | ProverStatus::Historic => {
@@ -3024,7 +3068,13 @@ impl WorkerAllocator {
                                 status = ?alloc.status,
                                 "allocation ended/reassigned, clearing worker"
                             );
-                            self.release_worker(worker, retained, frame_number, times)?;
+                            self.release_worker(
+                                worker,
+                                retained,
+                                unknown_view,
+                                frame_number,
+                                times,
+                            )?;
                         }
                         ProverStatus::Leaving => {
                             // Live Leave (within 720-frame grace) →
@@ -3043,15 +3093,31 @@ impl WorkerAllocator {
                                 && self.expiry_awaits_view(alloc, frame_number).is_none()
                             {
                                 desired_allocated = runs_consensus;
+                                // A retained worker's release is held, and
+                                // the hold logs its start and end; the seat
+                                // logs here once, when the worker is freed.
                                 if !retained {
+                                    let departed = alloc.departure_epoch().map_or(
+                                        frame_number,
+                                        quil_types::consensus::epoch_start_frame,
+                                    );
                                     info!(
                                         core_id = worker.core_id,
                                         filter = hex::encode(&worker.filter),
+                                        frame = frame_number,
+                                        reason = "leave_departed",
                                         leave_frame = alloc.leave_frame_number,
-                                        "leave expired after 720 frames, clearing worker"
+                                        departed_frame = departed,
+                                        "seat departed after its leave, clearing worker"
                                     );
-                                    self.release_worker(worker, retained, frame_number, times)?;
                                 }
+                                self.release_worker(
+                                    worker,
+                                    retained,
+                                    unknown_view,
+                                    frame_number,
+                                    times,
+                                )?;
                             }
                         }
                         _ => {}
@@ -3117,7 +3183,7 @@ impl WorkerAllocator {
                             pending_since = worker.pending_filter_frame,
                             "proposal timed out after 10 frames, clearing worker"
                         );
-                        self.release_worker(worker, retained, frame_number, times)?;
+                        self.release_worker(worker, retained, unknown_view, frame_number, times)?;
                     } else if worker.pending_filter_frame == 0
                         && frame_number > PENDING_FILTER_GRACE_FRAMES
                     {
@@ -3128,7 +3194,7 @@ impl WorkerAllocator {
                             filter = hex::encode(&worker.filter),
                             "orphaned filter with no pending frame, clearing worker"
                         );
-                        self.release_worker(worker, retained, frame_number, times)?;
+                        self.release_worker(worker, retained, unknown_view, frame_number, times)?;
                     }
                 }
             }
@@ -6165,6 +6231,62 @@ mod tests {
         }
     }
 
+    /// Leave `global` between the chunks of an archive state sync, which
+    /// withholds its committed view. Keep the result alive for the sync to
+    /// stay in progress.
+    fn withhold_view(
+        global: &Arc<quil_hypergraph::HypergraphCrdt>,
+    ) -> (quil_hypergraph::crdt::ForestSyncPlan, [u8; 32]) {
+        use quil_execution::global_intrinsic::handoff::{global_sync_in_progress, CommittedView};
+        // An archive state sync of GLOBAL has installed its first chunk only.
+        let address = [0xff; 32];
+        let archive = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_hypergraph::testing::MemStore::new()),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        for byte in 1..=3u8 {
+            let location = quil_hypergraph::Location {
+                app_address: address,
+                data_address: [byte; 32],
+            };
+            archive.add_vertex(&location, &[byte; 48]).unwrap();
+        }
+        archive.commit(1).unwrap();
+        let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
+        let reader = quil_hypergraph::testing::CrdtTreeReader {
+            source: archive,
+            shard_id: address.to_vec(),
+            phase: 0,
+        };
+        let mut plan = global
+            .prepare_phase_sync(
+                &reader,
+                version,
+                &address,
+                0,
+                &[],
+                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+            )
+            .unwrap();
+        let first = vec![blob(&plan.remaining()[0])];
+        global.apply_sync_chunk(&mut plan, &first).unwrap();
+        assert!(!plan.remaining().is_empty());
+        let error = CommittedView::capture(global)
+            .err()
+            .expect("no committed view between a sync's chunks");
+        assert!(global_sync_in_progress(&error), "{error}");
+        (plan, root)
+    }
+
+    /// A chunk's bytes for a sync entry of [`withhold_view`]'s plan.
+    fn blob((key, leaf): &([u8; 32], Option<Vec<u8>>)) -> Vec<u8> {
+        if leaf.is_some() {
+            vec![key[0]; 48]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// While an archive state sync of GLOBAL installs its chunks (every few
     /// minutes, for seconds), the committed view is withheld, and whether a
     /// committee session retains a worker is unknown. The reconcile read
@@ -6175,7 +6297,6 @@ mod tests {
     /// worker; once the view is back, seats nothing retains are released.
     #[test]
     fn reproduces_joining_worker_started_during_global_sync() {
-        use quil_execution::global_intrinsic::handoff::{global_sync_in_progress, CommittedView};
         use quil_execution::hypergraph_state::HypergraphState;
 
         let db = quil_store::RocksDb::open_in_memory().unwrap();
@@ -6243,50 +6364,7 @@ mod tests {
                 .collect()
         };
 
-        // An archive state sync of GLOBAL has installed its first chunk only.
-        let address = [0xff; 32];
-        let archive = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            Arc::new(quil_hypergraph::testing::MemStore::new()),
-            Arc::new(quil_hypergraph::testing::StubProver),
-        ));
-        for byte in 1..=3u8 {
-            let location = quil_hypergraph::Location {
-                app_address: address,
-                data_address: [byte; 32],
-            };
-            archive.add_vertex(&location, &[byte; 48]).unwrap();
-        }
-        archive.commit(1).unwrap();
-        let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
-        let reader = quil_hypergraph::testing::CrdtTreeReader {
-            source: archive,
-            shard_id: address.to_vec(),
-            phase: 0,
-        };
-        let mut plan = global
-            .prepare_phase_sync(
-                &reader,
-                version,
-                &address,
-                0,
-                &[],
-                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
-            )
-            .unwrap();
-        let blob = |(key, leaf): &([u8; 32], Option<Vec<u8>>)| {
-            if leaf.is_some() {
-                vec![key[0]; 48]
-            } else {
-                Vec::new()
-            }
-        };
-        let first = vec![blob(&plan.remaining()[0])];
-        global.apply_sync_chunk(&mut plan, &first).unwrap();
-        assert!(!plan.remaining().is_empty());
-        let error = CommittedView::capture(&global)
-            .err()
-            .expect("no committed view between a sync's chunks");
-        assert!(global_sync_in_progress(&error), "{error}");
+        let (mut plan, root) = withhold_view(&global);
 
         for at in [frame, frame + 1] {
             alloc.on_new_frame(at).unwrap();
@@ -8146,5 +8224,178 @@ mod tests {
                 held == 20 && outcome == "allocation recovered; worker kept"
             }));
         assert!(holds.end(6, &filter, true, 40).is_none());
+    }
+
+    /// A worker bound to `filter` for a prover with `public_key` holding
+    /// `seat`, its committee session counting this prover.
+    fn retained_fixture(
+        filter: &[u8],
+        public_key: &[u8],
+        seat: ProverAllocationInfo,
+    ) -> (Arc<MockWorkerManager>, WorkerAllocator, quil_store::RocksDb) {
+        let wm = Arc::new(MockWorkerManager::new());
+        wm.allocate_worker(1, filter).unwrap();
+        wm.set_allocated(1, true).unwrap();
+        let allocator = WorkerAllocator::new(
+            wm.clone(),
+            Arc::new(TestProverRegistry::with_prover(ProverInfo {
+                public_key: public_key.to_vec(),
+                ..prover_with(vec![seat])
+            })),
+            vec![0xAA; 32],
+        );
+        let (db, global) = global_with_session(filter.to_vec(), 0, vec![public_key.to_vec()]);
+        allocator.set_session_authority(global);
+        (wm, allocator, db)
+    }
+
+    /// Point `allocator` at a session on `filter` that no longer counts this
+    /// prover.
+    fn release_session(allocator: &WorkerAllocator, filter: &[u8]) -> quil_store::RocksDb {
+        use quil_types::crypto::Signer as _;
+        let other = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let (db, global) = global_with_session(filter.to_vec(), 0, vec![other]);
+        allocator.set_session_authority(global);
+        db
+    }
+
+    /// A seat whose leave departed while its committee session still counts
+    /// this prover: the worker stays bound and running, its held release
+    /// logged once, not silently; once the session lets it go the worker is
+    /// freed and the release says why and for how long it was held.
+    #[test]
+    fn a_departed_seat_held_by_its_session_logs_the_hold_and_the_release() {
+        use quil_types::crypto::Signer as _;
+        let e = EPOCH_LENGTH_FRAMES;
+        let filter = vec![0x05; 32];
+        let local = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let leaving = ProverAllocationInfo {
+            status: ProverStatus::Leaving,
+            leave_frame_number: e + 1,
+            ..make_alloc(filter.clone())
+        };
+        let departed = 3 * e;
+        assert_eq!(
+            leaving.effective_status(departed),
+            quil_types::consensus::EffectiveStatus::ExpiredLeaving
+        );
+        let (wm, allocator, _db) = retained_fixture(&filter, &local, leaving);
+        let state = || {
+            let worker = wm.range_workers().unwrap().remove(0);
+            (worker.filter == filter, worker.allocated)
+        };
+        const HELD: &str = "worker release held";
+        for frame in [departed, departed + 5] {
+            let logged = reconcile_logged(&allocator, frame);
+            println!("REACH retained-release departed seat judged at {frame}");
+            assert_eq!(state(), (true, true), "retained at {frame}: {logged}");
+            assert_eq!(
+                logged.matches(HELD).count(),
+                usize::from(frame == departed),
+                "the held release logs once, at {departed}: {logged}"
+            );
+            assert_eq!(
+                logged.contains("reason=\"committee_session\""),
+                frame == departed,
+                "{logged}"
+            );
+            assert!(!logged.contains("clearing worker"), "{logged}");
+        }
+
+        let _released = release_session(&allocator, &filter);
+        let logged = reconcile_logged(&allocator, departed + 9);
+        assert_eq!(state(), (false, false), "freed once released: {logged}");
+        for field in [
+            "held_frames=9",
+            "outcome=\"committee session ended\"",
+            "reason=\"leave_departed\"",
+            &format!("departed_frame={departed}"),
+        ] {
+            assert!(logged.contains(field), "missing {field}: {logged}");
+        }
+        assert_eq!(logged.matches("clearing worker").count(), 1, "{logged}");
+    }
+
+    /// A lapsed seat the node gives up, while its committee session still
+    /// counts this prover, logs its held release rather than keeping the
+    /// worker silently, and frees it once the session lets it go.
+    #[test]
+    fn a_lapsed_seat_held_by_its_session_logs_the_hold() {
+        use quil_types::crypto::Signer as _;
+        let frame = 10_000;
+        let filter = vec![0x06; 32];
+        let local = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let mut stale = make_alloc(filter.clone());
+        stale.epoch = 0;
+        let (wm, allocator, _db) = retained_fixture(&filter, &local, stale.clone());
+        allocator.note_renewals_offered();
+        assert_eq!(
+            allocator.gives_up(&stale, frame),
+            Some(GivenUp::Lapsed),
+            "the fixture's seat is given up"
+        );
+        let bound = || wm.range_workers().unwrap()[0].filter == filter;
+        let logged = reconcile_logged(&allocator, frame);
+        println!("REACH retained-release lapsed seat judged at {frame}");
+        assert!(bound(), "retained: {logged}");
+        assert_eq!(
+            logged.matches("worker release held").count(),
+            1,
+            "a lapsed seat's held release logs once: {logged}"
+        );
+
+        let _released = release_session(&allocator, &filter);
+        let logged = reconcile_logged(&allocator, frame + 3);
+        assert!(!bound(), "freed once released: {logged}");
+        assert!(logged.contains("held_frames=3"), "{logged}");
+        assert!(
+            logged.contains("epoch-expired allocation released"),
+            "{logged}"
+        );
+    }
+
+    /// While a GLOBAL state sync withholds the committed view, a departed
+    /// or lapsed seat's worker is kept because it is unknown whether a
+    /// session needs it, and the hold says so rather than blaming a
+    /// committee session.
+    #[test]
+    fn a_held_release_names_an_unknown_view_not_a_session() {
+        use quil_types::crypto::Signer as _;
+        let e = EPOCH_LENGTH_FRAMES;
+        let local = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let leaving = |filter: &[u8]| ProverAllocationInfo {
+            status: ProverStatus::Leaving,
+            leave_frame_number: e + 1,
+            ..make_alloc(filter.to_vec())
+        };
+        let mut stale = make_alloc(vec![0x08; 32]);
+        stale.epoch = 0;
+        for (seat, frame) in [(leaving(&[0x07; 32]), 3 * e), (stale, 10_000)] {
+            let filter = seat.confirmation_filter.clone();
+            let (wm, allocator, db) = retained_fixture(&filter, &local, seat);
+            allocator.note_renewals_offered();
+            // The fixture's own view is replaced by one mid-sync.
+            let (_db, global) = global_with_session(filter.clone(), 0, vec![local.clone()]);
+            let _sync = withhold_view(&global);
+            allocator.set_session_authority(global);
+            let logged = reconcile_logged(&allocator, frame);
+            println!("REACH retained-release unknown view judged at {frame}");
+            assert_eq!(
+                wm.range_workers().unwrap()[0].filter,
+                filter,
+                "kept: {logged}"
+            );
+            assert_eq!(
+                logged.matches("worker release held").count(),
+                1,
+                "an unknown view's held release logs once: {logged}"
+            );
+            assert!(
+                logged.contains("reason=\"committee_view_unknown\""),
+                "blames an unknown view: {logged}"
+            );
+            assert!(!logged.contains("committee_session"), "{logged}");
+            drop(db);
+        }
     }
 }

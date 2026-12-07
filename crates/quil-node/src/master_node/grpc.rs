@@ -278,10 +278,14 @@ pub(crate) struct GrpcArgs {
 pub(crate) struct CrdtForestServer(pub(crate) Arc<quil_hypergraph::HypergraphCrdt>);
 
 impl quil_rpc::global_service::ForestServer for CrdtForestServer {
+    /// Served without the commit lock
+    /// ([`quil_hypergraph::crdt::ServedGlobalReads`]), so a GLOBAL
+    /// finalization holding it holds no server task.
     fn global_vertex_proof(&self, root: [u8; 32], address: [u8; 32]) -> Option<Vec<u8>> {
         let proof = self
             .0
-            .global_vertex_membership_at_root(&root, &address)
+            .served_global_reads()
+            .and_then(|reads| reads.membership(&root, &address))
             .ok()??;
         let bytes = quil_forest::MembershipProof {
             inputs: vec![proof],
@@ -368,6 +372,10 @@ struct CrdtCoinWitness {
     clock: Arc<dyn quil_types::store::ClockStore>,
     network: u8,
     #[cfg(feature = "confidential-tokens")]
+    coin_feed_issuer: [u8; 32],
+    #[cfg(feature = "confidential-tokens")]
+    archive_mode: bool,
+    #[cfg(feature = "confidential-tokens")]
     witness_index: Arc<crate::witness_index::NodeWitnessIndex>,
     /// QUIL's legacy coins by owner. Built only on an archive, which holds the
     /// whole application; other nodes ask an archive.
@@ -401,6 +409,8 @@ struct CompositeScan {
     /// `(filter, that store's scan identity)`, in address-range order.
     stores: Vec<(Vec<u8>, [u8; 32])>,
     root_record: Option<Vec<u8>>,
+    /// Bootstrap watermarks from these exact source snapshots (Coin scans only).
+    change_sources: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     /// When the scan started, against [`SCAN_MAX_AGE`].
     created: std::time::Instant,
     /// When a page of the scan was last read.
@@ -614,7 +624,7 @@ fn node_service_bind(configured: String, allow_remote: bool) -> NodeServiceBind 
 const SUBMIT_REFUSAL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The message collector's refusal reasons, as the summary names them.
-const SUBMIT_REFUSAL_NAMES: [&str; 9] = [
+const SUBMIT_REFUSAL_NAMES: [&str; 13] = [
     "prover_only",
     "unknown_shard",
     "rank_full",
@@ -624,10 +634,14 @@ const SUBMIT_REFUSAL_NAMES: [&str; 9] = [
     "invalid_alt_shard_update",
     "shield_claimed",
     "unsendable_seal",
+    "applied_seat_part",
+    "share_full",
+    "window_ended",
+    "seal_room_kept",
 ];
 
 fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usize {
-    use quil_engine::message_collector::Refusal;
+    use quil_engine::message_collector::{Refusal, Share};
     match refusal {
         Refusal::ProverOnly => 0,
         Refusal::UnknownShard => 1,
@@ -638,6 +652,18 @@ fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usiz
         Refusal::InvalidAltShardUpdate => 6,
         Refusal::ShieldClaimed => 7,
         Refusal::UnsendableSeal => 8,
+        Refusal::AppliedSeatPart => 9,
+        // Room in the active provers' share kept for a proof due no later:
+        // counted apart from a full share, which it reads as to senders of
+        // every release.
+        Refusal::ShareFull(Share::SealsKept) => 12,
+        // Senders read every full share as a full rank. This node's line
+        // counts apart the shares the collector expects to fill
+        // (`Share::expected`): a full storage epoch proof share is no sign of
+        // a failing duty.
+        Refusal::ShareFull(share) if share.expected() => 10,
+        Refusal::ShareFull(_) => 2,
+        Refusal::WindowEnded => 11,
     }
 }
 
@@ -646,6 +672,9 @@ fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usiz
 /// [`SUBMIT_REFUSAL_REPORT_INTERVAL`], with the next refusal after it.
 struct SubmitRefusals {
     counts: [u64; SUBMIT_REFUSAL_NAMES.len()],
+    /// Of the `rank_full` count, the refusals over a capacity messages' share
+    /// ([`Share::capacity`](quil_engine::message_collector::Share::capacity)).
+    capacity_full: u64,
     latest_peer: String,
     latest_reason: &'static str,
     logged_at: Option<std::time::Instant>,
@@ -654,6 +683,7 @@ struct SubmitRefusals {
 #[derive(Debug, PartialEq, Eq)]
 struct SubmitRefusalSummary {
     counts: [u64; SUBMIT_REFUSAL_NAMES.len()],
+    capacity_full: u64,
     latest_peer: String,
     latest_reason: &'static str,
     since_previous: Option<std::time::Duration>,
@@ -663,6 +693,7 @@ impl SubmitRefusals {
     const fn new() -> Self {
         Self {
             counts: [0; SUBMIT_REFUSAL_NAMES.len()],
+            capacity_full: 0,
             latest_peer: String::new(),
             latest_reason: "",
             logged_at: None,
@@ -675,7 +706,14 @@ impl SubmitRefusals {
         peer: String,
         now: std::time::Instant,
     ) -> Option<SubmitRefusalSummary> {
-        self.counts[submit_refusal_slot(refusal)] += 1;
+        let slot = submit_refusal_slot(refusal);
+        self.counts[slot] += 1;
+        if let quil_engine::message_collector::Refusal::ShareFull(share) = refusal {
+            let rank_full = submit_refusal_slot(quil_engine::message_collector::Refusal::RankFull);
+            if slot == rank_full && share.capacity() {
+                self.capacity_full += 1;
+            }
+        }
         self.latest_peer = peer;
         self.latest_reason = refusal.reason();
         let since_previous = self.logged_at.map(|at| now.saturating_duration_since(at));
@@ -685,6 +723,7 @@ impl SubmitRefusals {
         self.logged_at = Some(now);
         Some(SubmitRefusalSummary {
             counts: std::mem::take(&mut self.counts),
+            capacity_full: std::mem::take(&mut self.capacity_full),
             latest_peer: std::mem::take(&mut self.latest_peer),
             latest_reason: self.latest_reason,
             since_previous,
@@ -709,6 +748,26 @@ fn submit_refusal_reason(
             "message collector rejected: {} (rank {rank}, executed {executed}, head {head})",
             refusal.reason(),
         ),
+    }
+}
+
+/// The reply to a peer submit `mc` refused for `refusal` at `now`, this
+/// node at rank `rank` and at `(executed, head)` frames: why
+/// ([`submit_refusal_reason`]), whether to send again, and when the share
+/// refusing a storage epoch proof for room next frees room
+/// ([`MessageCollector::seal_room_in`](quil_engine::message_collector::MessageCollector::seal_room_in)),
+/// which its sender rests until.
+fn submit_refusal_reply(
+    mc: &quil_engine::message_collector::MessageCollector,
+    refusal: quil_engine::message_collector::Refusal,
+    rank: u64,
+    (executed, head): (u64, u64),
+    now: std::time::Instant,
+) -> quil_rpc::SubmitRefusal {
+    quil_rpc::SubmitRefusal {
+        reason: submit_refusal_reason(refusal, rank, executed, head),
+        retry: refusal.retryable(),
+        retry_after: mc.seal_room_in(refusal, now),
     }
 }
 
@@ -753,18 +812,24 @@ fn log_submit_refusals(summary: &SubmitRefusalSummary, executed: u64, head: u64)
             "gRPC submits refused since {window}: {counts}; a peer sends GLOBAL messages to this \
              node as if it were an archive, and this node proposes no GLOBAL frames"
         );
-    } else if summary.counts[submit_refusal_slot(quil_engine::message_collector::Refusal::RankFull)]
-        > 0
-    {
-        warn!(
-            executed,
-            head,
-            %latest_peer,
-            latest_reason,
-            "gRPC submits refused by the message collector since {window}: {counts}; rank_full \
-             means this node's mempool is at its cap, which a node whose GLOBAL execution trails \
-             its head reaches first; submitters are told why and retry"
-        );
+    } else if let Some((duty_failing, full)) = full_refusals_note(summary) {
+        macro_rules! full_line {
+            ($level:ident) => {
+                $level!(
+                    executed,
+                    head,
+                    %latest_peer,
+                    latest_reason,
+                    "gRPC submits refused by the message collector since {window}: {counts}; \
+                     {full}; submitters are told why and retry"
+                )
+            };
+        }
+        if duty_failing {
+            full_line!(warn);
+        } else {
+            full_line!(info);
+        }
     } else {
         info!(
             executed,
@@ -778,20 +843,91 @@ fn log_submit_refusals(summary: &SubmitRefusalSummary, executed: u64, head: u64)
     }
 }
 
-/// The open file limit of this process, as raised at startup.
-fn open_file_limit() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit only writes the limit into `lim`.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
-            return u64::from(lim.rlim_cur);
-        }
+/// What the full-mempool refusals of `summary` mean, if any: whose problem
+/// each is and how long it lasts, and whether a duty fails (the line warns)
+/// or only storage epoch proofs filled their share (`share_full`, at info).
+fn full_refusals_note(summary: &SubmitRefusalSummary) -> Option<(bool, String)> {
+    use quil_engine::message_collector::{Refusal, Share};
+    let rank_full = summary.counts[submit_refusal_slot(Refusal::RankFull)];
+    let capacity = summary.capacity_full > 0;
+    let mempool = rank_full > summary.capacity_full;
+    let share_full = summary.counts[submit_refusal_slot(Refusal::ShareFull(Share::Seals))] > 0;
+    let kept = summary.counts[submit_refusal_slot(Refusal::ShareFull(Share::SealsKept))] > 0;
+    let notes: Vec<&str> = [
+        (mempool, RANK_FULL_NOTE),
+        (capacity, CAPACITY_FULL_NOTE),
+        (share_full, SHARE_FULL_NOTE),
+        (kept, SEAL_ROOM_KEPT_NOTE),
+    ]
+    .into_iter()
+    .filter_map(|(counted, note)| counted.then_some(note))
+    .collect();
+    (!notes.is_empty()).then(|| (mempool || capacity, notes.join("; ")))
+}
+
+const RANK_FULL_NOTE: &str = "rank_full means this node's mempool is at its cap, which a node \
+                              whose GLOBAL execution trails its head reaches first";
+const CAPACITY_FULL_NOTE: &str = "rank_full refusals of capacity messages over their share or \
+                                  one member's, if they last, mean members send capacity \
+                                  messages faster than GLOBAL carries them: check the release of \
+                                  latest_member in the message collector's line refusing submits \
+                                  over their class share";
+const SHARE_FULL_NOTE: &str = "share_full counts storage epoch proofs over their share of this \
+                               node's mempool: active provers' proofs, other senders' proofs or \
+                               one sender's proofs (latest_reason, the last refusal of any kind, \
+                               names its share when it is one of these); they fill it as each \
+                               epoch boundary's proofs arrive, senders resend, and frames free \
+                               the room within about 25 minutes: nothing to fix on this node for \
+                               these";
+const SEAL_ROOM_KEPT_NOTE: &str = "seal_room_kept counts active provers' storage epoch proofs \
+                                   refused while their share had room, kept for another \
+                                   prover's proof due no later that it refused before; that \
+                                   proof takes the room when it is sent again: nothing to fix \
+                                   on this node for these";
+
+/// The open files the peer listener derives its connection cap from: the
+/// process's limit less the table budget of its archive store
+/// ([`quil_store::open_files::archive_table_files`]).
+fn listener_fd_limit(fd_limit: u64, archive_table_files: u64) -> u64 {
+    fd_limit.saturating_sub(archive_table_files)
+}
+
+/// The peer listener's connection caps and the readings they came from.
+struct PeerListenerCaps {
+    limiter: Arc<quil_rpc::connection_limits::ConnectionLimiter>,
+    fd_limit: u64,
+    archive_table_files: u64,
+}
+
+/// The peer listener's connection caps (`quil_rpc::connection_limits`):
+/// per public source address and in all, each from `p2p` unless 0. The
+/// total is else derived from the soft open file limit under `limits` (1024
+/// when unreadable) less the archive store's table budget, so connections
+/// and tables never sum past the limit (`quil_store::open_files`).
+fn peer_listener_caps(
+    p2p: &quil_config::P2PConfig,
+    limits: &dyn quil_store::open_files::FileLimits,
+) -> PeerListenerCaps {
+    let fd_limit = limits.get().map_or(1024, |limit| limit.soft);
+    let archive_table_files = quil_store::open_files::archive_table_files();
+    let limiter = quil_rpc::connection_limits::ConnectionLimiter::new(
+        match p2p.stream_max_connections_per_source {
+            0 => quil_rpc::connection_limits::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            n => n,
+        },
+        match p2p.stream_max_connections {
+            0 => quil_rpc::connection_limits::default_max_connections(listener_fd_limit(
+                fd_limit,
+                archive_table_files,
+            )),
+            n => n,
+        },
+    );
+    PeerListenerCaps {
+        limiter,
+        fd_limit,
+        archive_table_files,
     }
-    1024
 }
 
 /// Requests one peer connection may carry at once. A compliant client queues
@@ -830,7 +966,7 @@ fn log_connection_refusals(
 }
 
 /// The shard path of a full filter, and the last address of its range.
-fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::ShardPath, [u8; 32])> {
+pub(super) fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::ShardPath, [u8; 32])> {
     let (_, bits) = quil_forest::decode_shard_filter_or_root(filter, 32)?;
     if bits.len() > 256 {
         return None;
@@ -850,6 +986,44 @@ struct StorePage<T> {
     cursor: Option<[u8; 32]>,
     has_more: bool,
     root_record: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "confidential-tokens")]
+fn coin_store_page(
+    snapshot: &dyn quil_types::store::SnapshotReadable,
+    network: &[u8; 32],
+    domain: &[u8; 32],
+    after: Option<&[u8; 32]>,
+) -> quil_types::error::Result<StorePage<quil_execution::token_intrinsic::state::StoredCoin>> {
+    use quil_execution::token_intrinsic::scan::{
+        scan_wallet_page, unrooted_coins_error, WalletPage,
+    };
+    use quil_types::{error::QuilError, store::VertexPageLimits};
+    let limits = VertexPageLimits {
+        max_entries: 8,
+        max_bytes: 240 * 1024,
+    };
+    let page = scan_wallet_page(snapshot, network, domain, after, limits)?;
+    match page {
+        WalletPage::NoRoot { cursor, has_more } => Ok(StorePage {
+            entries: Vec::new(),
+            cursor,
+            has_more,
+            root_record: None,
+        }),
+        WalletPage::UnrootedCoins => Err(unrooted_coins_error()),
+        WalletPage::Page(page) => Ok(StorePage {
+            entries: page.coins,
+            cursor: page.cursor,
+            has_more: page.has_more,
+            root_record: Some(
+                page.root
+                    .encode()
+                    .map_err(|e| QuilError::Internal(format!("coin scan root: {e:?}")))?
+                    .to_vec(),
+            ),
+        }),
+    }
 }
 
 /// Serve one page of a scan over an application held in several local worker
@@ -896,13 +1070,41 @@ fn composite_page<T>(
     Option<[u8; 32]>,
     bool,
 )> {
+    composite_page_with_coin_domain(
+        composite_scans,
+        &local,
+        snapshot_id,
+        after,
+        None,
+        scan_store,
+    )
+}
+
+fn composite_page_with_coin_domain<T>(
+    composite_scans: &parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
+    local: &[(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)],
+    snapshot_id: Option<&[u8; 32]>,
+    after: Option<&[u8; 32]>,
+    coin_domain: Option<&[u8; 32]>,
+    scan_store: impl Fn(
+        &[u8],
+        &dyn quil_types::store::SnapshotReadable,
+        Option<&[u8; 32]>,
+    ) -> quil_types::error::Result<StorePage<T>>,
+) -> quil_types::error::Result<(
+    [u8; 32],
+    Option<Vec<u8>>,
+    Vec<([u8; 32], T)>,
+    Option<[u8; 32]>,
+    bool,
+)> {
     {
         use quil_types::error::QuilError;
         use sha2::Digest as _;
         let mut ranged: Vec<_> = local
-            .into_iter()
+            .iter()
             .map(|(filter, crdt)| {
-                shard_range(&filter).map(|(path, last)| (last, path, filter, crdt))
+                shard_range(filter).map(|(path, last)| (last, path, filter.as_slice(), crdt))
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {
@@ -915,42 +1117,81 @@ fn composite_page<T>(
         let expired = || {
             QuilError::NotFound("coin scan snapshot unavailable or expired; restart scan".into())
         };
+        let too_many = || {
+            QuilError::ExecutionUnavailable("too many coin scans in progress; retry shortly".into())
+        };
+        if snapshot_id.is_none() {
+            let mut scans = composite_scans.lock();
+            expire_composite_scans(&mut scans);
+            if scans.len() >= MAX_COMPOSITE_SCANS {
+                return Err(too_many());
+            }
+        }
+        // Worker captures may wait for forest maintenance. Keep the shared
+        // composite table available to continuations while they do.
+        let fresh = if snapshot_id.is_none() {
+            let now = std::time::Instant::now();
+            let mut stores = Vec::with_capacity(ranged.len());
+            let mut hash = sha2::Sha256::new();
+            hash.update(if coin_domain.is_some() {
+                b"quil/node/composite-coin-scan/v3"
+            } else {
+                b"quil/node/composite-coin-scan/v2"
+            });
+            let mut change_sources = coin_domain.map(|_| Vec::new());
+            for (_, _, filter, crdt) in &ranged {
+                let generation = match coin_domain {
+                    Some(domain) => crdt.acquire_or_capture_coin_scan_snapshot(None, domain)?,
+                    None => crdt.acquire_or_capture_scan_snapshot(None)?,
+                }
+                .ok_or_else(expired)?;
+                if let (Some(domain), Some(cursors)) = (coin_domain, change_sources.as_mut()) {
+                    let snapshot = generation.db_snapshot.as_ref().ok_or_else(expired)?;
+                    let cursor =
+                        quil_store::coin_changes::snapshot_cursor(snapshot.as_ref(), domain)?;
+                    if ranged.len() <= quil_types::store::MAX_COIN_CHANGE_SOURCES {
+                        cursors.push((filter.to_vec(), cursor));
+                    }
+                }
+                let scan_id = generation.scan_id.ok_or_else(expired)?;
+                hash.update((filter.len() as u64).to_be_bytes());
+                hash.update(filter);
+                hash.update(scan_id);
+                stores.push((filter.to_vec(), scan_id));
+            }
+            let id: [u8; 32] = hash.finalize().into();
+            Some((
+                id,
+                CompositeScan {
+                    stores,
+                    root_record: None,
+                    change_sources,
+                    created: now,
+                    used: now,
+                    pages: 0,
+                },
+            ))
+        } else {
+            None
+        };
         let mut scans = composite_scans.lock();
         expire_composite_scans(&mut scans);
         let id = match snapshot_id {
             Some(id) => *id,
             None => {
-                if scans.len() >= MAX_COMPOSITE_SCANS {
-                    return Err(QuilError::ExecutionUnavailable(
-                        "too many coin scans in progress; retry shortly".into(),
-                    ));
+                let (id, scan) = fresh.expect("a new composite scan was captured");
+                if !scans.contains_key(&id) && scans.len() >= MAX_COMPOSITE_SCANS {
+                    return Err(too_many());
                 }
-                let now = std::time::Instant::now();
-                let mut stores = Vec::with_capacity(ranged.len());
-                let mut hash = sha2::Sha256::new();
-                hash.update(b"quil/node/composite-coin-scan/v1");
-                for (_, _, filter, crdt) in &ranged {
-                    let generation = crdt
-                        .acquire_or_capture_scan_snapshot(None)?
-                        .ok_or_else(expired)?;
-                    let scan_id = generation.scan_id.ok_or_else(expired)?;
-                    hash.update(scan_id);
-                    stores.push((filter.clone(), scan_id));
-                }
-                let id: [u8; 32] = hash.finalize().into();
-                // A scan started over the same store snapshots is the same
-                // scan, and keeps its start time.
-                scans.entry(id).or_insert(CompositeScan {
-                    stores,
-                    root_record: None,
-                    created: now,
-                    used: now,
-                    pages: 0,
-                });
+                // Equal store snapshots share the original scan start time.
+                scans.entry(id).or_insert(scan);
                 id
             }
         };
         let scan = scans.get_mut(&id).ok_or_else(expired)?;
+        if coin_domain.is_some() && scan.change_sources.is_none() {
+            return Err(expired());
+        }
         scan.used = std::time::Instant::now();
         scan.pages += 1;
         // Page the snapshots of the stores still ahead too: each store drops
@@ -963,7 +1204,7 @@ fn composite_page<T>(
             let store_scan = scan
                 .stores
                 .iter()
-                .find(|(f, _)| f == filter)
+                .find(|(f, _)| f.as_slice() == *filter)
                 .map(|(_, id)| *id)
                 .ok_or_else(expired)?;
             let generation = crdt.acquire_or_capture_scan_snapshot(Some(&store_scan))?;
@@ -978,7 +1219,7 @@ fn composite_page<T>(
             let store_scan = scan
                 .stores
                 .iter()
-                .find(|(f, _)| f == filter)
+                .find(|(f, _)| f.as_slice() == *filter)
                 .map(|(_, id)| *id)
                 // The node's shards changed under the scan.
                 .ok_or_else(expired)?;
@@ -998,7 +1239,11 @@ fn composite_page<T>(
                 .filter(|(address, _)| path.covers(address))
                 .collect();
             let is_last = index + 1 == ranged.len();
-            if page.has_more {
+            // Split stores may retain higher-range rows. Their cursor must
+            // never skip outputs in the next Coin source's snapshot.
+            let range_finished =
+                coin_domain.is_some() && page.cursor.is_some_and(|cursor| cursor >= *last);
+            if page.has_more && !range_finished {
                 return Ok((id, scan.root_record.clone(), entries, page.cursor, true));
             }
             if is_last {
@@ -1021,6 +1266,96 @@ fn composite_page<T>(
 }
 
 impl CrdtCoinWitness {
+    #[cfg(feature = "confidential-tokens")]
+    fn coin_sources(
+        &self,
+        domain: &[u8; 32],
+    ) -> Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)> {
+        let local = self.worker_states(domain);
+        if local.is_empty() {
+            vec![(domain.to_vec(), self.crdt.clone())]
+        } else {
+            Self::local_crdts(local)
+        }
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn coin_scan_sources(
+        &self,
+        domain: &[u8; 32],
+    ) -> quil_types::error::Result<Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)>> {
+        use quil_types::error::QuilError;
+        // Validate the same handles used for the scan, after RPC admission.
+        // Worker assignment may have changed while the request was queued.
+        let local = self.worker_states(domain);
+        let covered = if local.is_empty() {
+            if self.archive_mode || domain == &[0xff; 32] {
+                true
+            } else if domain == &quil_execution::domains::QUIL_TOKEN {
+                false
+            } else {
+                let disc = quil_execution::hypergraph_state::vertex_adds_discriminator()?;
+                quil_execution::hypergraph_state::HypergraphState::new(self.crdt.clone())
+                    .get(
+                        domain,
+                        &quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS,
+                        &disc,
+                    )?
+                    .is_some_and(|blob| !blob.is_empty())
+            }
+        } else {
+            local
+                .iter()
+                .map(|(filter, _)| {
+                    quil_forest::decode_shard_filter_or_root(filter, 32).map(|(_, bits)| bits)
+                })
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|paths| shard_paths_cover_application(&paths))
+        };
+        if !covered {
+            return Err(QuilError::ExecutionUnavailable(
+                "Coin domain coverage changed or is incomplete; retry the scan".into(),
+            ));
+        }
+        Ok(if local.is_empty() {
+            vec![(domain.to_vec(), self.crdt.clone())]
+        } else {
+            Self::local_crdts(local)
+        })
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn composite_coin_snapshot_cursor(
+        &self,
+        domain: &[u8; 32],
+        snapshot_id: &[u8; 32],
+        sources: &[(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)],
+    ) -> quil_types::error::Result<Vec<u8>> {
+        use quil_types::error::QuilError;
+        let expired = || QuilError::NotFound("coin change snapshot expired; restart scan".into());
+        let cursors = {
+            let scans = self.composite_scans.lock();
+            let scan = scans.get(snapshot_id).ok_or_else(expired)?;
+            if sources.len() != scan.stores.len()
+                || sources
+                    .iter()
+                    .any(|(filter, _)| !scan.stores.iter().any(|(held, _)| held == filter))
+            {
+                return Err(expired());
+            }
+            if sources.len() > quil_types::store::MAX_COIN_CHANGE_SOURCES {
+                return Ok(Vec::new());
+            }
+            scan.change_sources.clone().ok_or_else(expired)?
+        };
+        super::coin_changes::bootstrap(
+            &quil_execution::token_intrinsic::state::network_identifier(self.network),
+            &self.coin_feed_issuer,
+            domain,
+            cursors,
+        )
+    }
+
     fn local_crdts(
         local: Vec<(Vec<u8>, super::worker_manager::WorkerAppState)>,
     ) -> Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)> {
@@ -1175,6 +1510,23 @@ impl CrdtCoinWitness {
 }
 
 impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
+    #[cfg(feature = "confidential-tokens")]
+    fn coin_changes(
+        &self,
+        domain: &[u8; 32],
+        cursor: &[u8],
+        max_coins: usize,
+    ) -> quil_types::error::Result<Option<quil_types::store::CoinChangesPageData>> {
+        super::coin_changes::page(
+            quil_execution::token_intrinsic::state::network_identifier(self.network),
+            &self.coin_feed_issuer,
+            domain,
+            self.coin_sources(domain),
+            cursor,
+            max_coins,
+        )
+    }
+
     #[cfg(feature = "confidential-tokens")]
     fn legacy_coins(
         &self,
@@ -1349,76 +1701,87 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
         }
         // An application split across several local worker stores is scanned
         // store by store in address order (see `CompositeScan`).
-        let local = self.worker_states(domain);
-        if local.len() > 1 {
+        let sources = self.coin_scan_sources(domain)?;
+        if sources.len() > 1 {
             let network = network_identifier(self.network);
-            // Whether a store without a root held a coin: the scan then cannot
-            // answer that the application has none.
-            let unrooted_coins = std::cell::Cell::new(false);
-            let (id, root, coins, cursor, has_more) = composite_page(
+            let (id, mut root, coins, cursor, has_more) = composite_page_with_coin_domain(
                 &self.composite_scans,
-                Self::local_crdts(local),
+                &sources,
                 snapshot_id,
                 after,
-                |_, snapshot, after| {
-                    let page = match scan_wallet_page(
-                        snapshot,
+                Some(domain),
+                |_, snapshot, after| coin_store_page(snapshot, &network, domain, after),
+            )?;
+            // A bounded empty probe in the first worker can end before a
+            // later worker whose retained snapshot already has the root.
+            // Pin that root on the first response, before the wallet sees a
+            // rootless continuation that would change identity mid-scan.
+            if root.is_none() && has_more {
+                let store_ids = self
+                    .composite_scans
+                    .lock()
+                    .get(&id)
+                    .map(|scan| scan.stores.clone())
+                    .ok_or_else(|| {
+                        QuilError::NotFound(
+                            "coin scan snapshot unavailable or expired; restart scan".into(),
+                        )
+                    })?;
+                for (filter, crdt) in &sources {
+                    let store_id = store_ids
+                        .iter()
+                        .find(|(candidate, _)| candidate == filter)
+                        .map(|(_, store_id)| store_id)
+                        .ok_or_else(|| {
+                            QuilError::NotFound("coin scan source changed; restart scan".into())
+                        })?;
+                    let generation = crdt
+                        .acquire_or_capture_scan_snapshot(Some(store_id))?
+                        .ok_or_else(|| {
+                            QuilError::NotFound(
+                                "coin scan snapshot unavailable or expired; restart scan".into(),
+                            )
+                        })?;
+                    let snapshot = generation.db_snapshot.as_ref().ok_or_else(|| {
+                        QuilError::NotFound(
+                            "coin scan snapshot unavailable or expired; restart scan".into(),
+                        )
+                    })?;
+                    match quil_execution::token_intrinsic::scan::snapshot_root(
+                        snapshot.as_ref(),
                         &network,
                         domain,
-                        after,
-                        VertexPageLimits {
-                            max_entries: 8,
-                            max_bytes: 240 * 1024,
-                        },
                     ) {
-                        Ok(WalletPage::Page(page)) => page,
-                        // A store that has received no root (a sub-shard this node
-                        // only just joined) holds no coin the network recognizes:
-                        // it adds nothing to the scan rather than failing all of it.
-                        Ok(rootless) => {
-                            unrooted_coins.set(
-                                unrooted_coins.get()
-                                    || matches!(rootless, WalletPage::UnrootedCoins),
+                        Ok(record) => {
+                            root = Some(
+                                record
+                                    .encode()
+                                    .map_err(|e| {
+                                        QuilError::Internal(format!("coin scan root: {e:?}"))
+                                    })?
+                                    .to_vec(),
                             );
-                            return Ok(StorePage {
-                                entries: Vec::new(),
-                                cursor: None,
-                                has_more: false,
-                                root_record: None,
-                            });
+                            break;
                         }
-                        Err(QuilError::NotFound(_)) => {
-                            return Ok(StorePage {
-                                entries: Vec::new(),
-                                cursor: None,
-                                has_more: false,
-                                root_record: None,
-                            })
-                        }
+                        Err(QuilError::NotFound(_)) => {}
                         Err(error) => return Err(error),
-                    };
-                    let root_record = page
-                        .root
-                        .encode()
-                        .map_err(|e| QuilError::Internal(format!("coin scan root: {e:?}")))?
-                        .to_vec();
-                    Ok(StorePage {
-                        entries: page.coins,
-                        cursor: page.cursor,
-                        has_more: page.has_more,
-                        root_record: Some(root_record),
-                    })
-                },
-            )?;
+                    }
+                }
+                if let Some(record) = &root {
+                    if let Some(scan) = self.composite_scans.lock().get_mut(&id) {
+                        scan.root_record = Some(record.clone());
+                    }
+                }
+            }
             let root_record = match root {
                 Some(root) => root,
-                None if unrooted_coins.get() => return Err(unrooted_coins_error()),
                 // No store has a root or a coin: the answer a single store
                 // gives for an application without confidential coins.
-                None if after.is_none() && coins.is_empty() && !has_more => Vec::new(),
+                None if coins.is_empty() => Vec::new(),
                 None => return Err(QuilError::NotFound("coin scan: no root in snapshot".into())),
             };
             return Ok(Some(CoinPageData {
+                change_cursor: self.composite_coin_snapshot_cursor(domain, &id, &sources)?,
                 network,
                 snapshot_id: id,
                 root_record,
@@ -1437,17 +1800,27 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
                 has_more,
             }));
         }
-        let generation = self
-            .crdt_for(domain)
-            .acquire_or_capture_scan_snapshot(snapshot_id)?
-            .ok_or_else(|| {
-                QuilError::NotFound(
-                    "coin scan snapshot unavailable or expired; restart scan".into(),
-                )
-            })?;
+        let crdt = &sources[0].1;
+        let generation = match snapshot_id {
+            Some(id) => crdt.acquire_or_capture_scan_snapshot(Some(id))?,
+            None => crdt.acquire_or_capture_coin_scan_snapshot(None, domain)?,
+        }
+        .ok_or_else(|| {
+            QuilError::NotFound("coin scan snapshot unavailable or expired; restart scan".into())
+        })?;
         let network = network_identifier(self.network);
+        let snapshot = generation.db_snapshot.as_ref().unwrap().as_ref();
+        let change_cursor = super::coin_changes::bootstrap(
+            &network,
+            &self.coin_feed_issuer,
+            domain,
+            vec![(
+                sources[0].0.clone(),
+                quil_store::coin_changes::snapshot_cursor(snapshot, domain)?,
+            )],
+        )?;
         let result = match scan_wallet_page(
-            generation.db_snapshot.as_ref().unwrap().as_ref(),
+            snapshot,
             &network,
             domain,
             after,
@@ -1457,21 +1830,22 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
             },
         )? {
             WalletPage::Page(page) => page,
-            // No confidential coin exists in the application yet: one empty,
-            // final page without a root answers the scan.
-            WalletPage::NoRoot => {
+            // No confidential coin was found in this bounded rootless page.
+            WalletPage::NoRoot { cursor, has_more } => {
                 return Ok(Some(CoinPageData {
+                    change_cursor,
                     network,
                     snapshot_id: generation.scan_id.unwrap(),
                     root_record: Vec::new(),
                     coins: Vec::new(),
-                    cursor: None,
-                    has_more: false,
+                    cursor,
+                    has_more,
                 }))
             }
             WalletPage::UnrootedCoins => return Err(unrooted_coins_error()),
         };
         Ok(Some(CoinPageData {
+            change_cursor,
             network,
             snapshot_id: generation.scan_id.unwrap(),
             root_record: result
@@ -1753,7 +2127,30 @@ fn submission_undelivered(domain: &[u8], reason: String) -> quil_rpc::SubmitRefu
 /// only prover finds no peer: its own engines are then the only ones that can
 /// take the submission, and they do. With no engine of the application here
 /// either, the refusal says to retry.
+///
+/// Every node ignores one publisher's submissions to an application past its
+/// budget, so a submission past it is refused to retry here
+/// (`networking::own_submission_counted`); one this node did not send is
+/// uncounted.
 async fn deliver_shard_submission<H>(
+    p2p: &quil_p2p::node::P2PHandle,
+    loopback: &tokio::sync::mpsc::Sender<quil_p2p::node::ReceivedMessage>,
+    engines: &Arc<parking_lot::RwLock<std::collections::HashMap<Vec<u8>, H>>>,
+    domain: &[u8],
+    payload: Vec<u8>,
+) -> Result<(), quil_rpc::SubmitRefusal> {
+    let bitmask = quil_engine::bitmasks::app_prover_bitmask(domain);
+    let len = payload.len();
+    let counted = super::networking::own_submission_counted(&bitmask, len)?;
+    let delivered = publish_shard_submission(p2p, loopback, engines, domain, payload).await;
+    if delivered.is_err() {
+        super::networking::own_submission_unsent(counted, &bitmask, len);
+    }
+    delivered
+}
+
+/// [`deliver_shard_submission`] past the budget check.
+async fn publish_shard_submission<H>(
     p2p: &quil_p2p::node::P2PHandle,
     loopback: &tokio::sync::mpsc::Sender<quil_p2p::node::ReceivedMessage>,
     engines: &Arc<parking_lot::RwLock<std::collections::HashMap<Vec<u8>, H>>>,
@@ -1827,6 +2224,7 @@ async fn deliver_shard_submission<H>(
         from: Vec::new(),
         via: Vec::new(),
         direct: false,
+        ack: None,
     }) {
         Ok(()) if no_peer => {
             if let Some((attempts, ongoing_secs)) = submission_undelivered_report(domain) {
@@ -2083,10 +2481,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         // asks for a retry.
                         let (executed, head) = (submit_cf.materialized(), submit_cf.effective());
                         note_submit_refusal(refusal, auth.peer_id.to_string(), executed, head);
-                        Err(SubmitRefusal {
-                            reason: submit_refusal_reason(refusal, rank, executed, head),
-                            retry: refusal.retryable(),
-                        })
+                        Err(submit_refusal_reply(
+                            &submit_mc,
+                            refusal,
+                            rank,
+                            (executed, head),
+                            std::time::Instant::now(),
+                        ))
                     }
                 }
             })
@@ -2373,24 +2774,28 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     // node's Ed448 seed and thus authenticate as this same peer_id — may invoke
     // them. A remote machine handshakes as a different peer_id and is denied.
     .with_self_peer_id(peer_id.to_bytes())
-    // A standalone worker's resolver messages, delivered by this node to just
-    // the members they name (the worker's own connections cannot be
-    // attributed to its committee key).
+    // A standalone worker's shard consensus messages, delivered by this node
+    // to the members they name (the worker's own connections cannot be
+    // attributed to its committee key). Members not served directly get a
+    // topic copy sent from here: the worker sends to the topic itself only
+    // when this node does not take the request (too many copies in flight,
+    // or an earlier build's "not delivered").
     .with_shard_direct_relay({
         let p2p = p2p_handle.clone();
         let peers = super::direct_delivery::CommitteePeers::new(peer_info_cache.clone());
         Arc::new(move |filter: Vec<u8>, channel: u64, data: Vec<u8>, recipients: Vec<Vec<u8>>| {
             let (p2p, peers) = (p2p.clone(), peers.clone());
             Box::pin(async move {
-                let topic = quil_engine::bitmasks::shard_cw_bitmask(&filter);
-                let payload = quil_engine::bitmasks::shard_cw_frame_for(channel, &data, &recipients);
-                let delivered =
-                    super::direct_delivery::deliver_direct(&p2p, &peers, &recipients, &topic, &payload).await;
-                if !delivered {
-                    // The worker sends it to the topic itself.
-                    p2p.note_direct_fallback();
-                }
-                delivered
+                super::direct_delivery::relay_for_worker(
+                    &p2p,
+                    &peers,
+                    &super::direct_delivery::WORKER_TOPIC_COPIES,
+                    filter,
+                    channel,
+                    data,
+                    recipients,
+                )
+                .await
             }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         }) as quil_rpc::global_service::ShardDirectRelay
     })
@@ -2459,8 +2864,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     unpublished(&copy, tracked);
                     let (kind, filter) = describe_request(&copy);
                     if is_reward_proof {
-                        // Counted in the interval's summary, a warn.
-                        super::reward_proofs::reward_proof_failed();
+                        // The transport counts what became of it in the
+                        // interval's summary, a warn if it was dropped.
                         tracing::debug!(core_id, kind, filter = %filter, error = %error,
                             "standalone worker submission: transport submission failed");
                         return;
@@ -2588,6 +2993,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         crdt: crdt.clone(),
         clock: clock_store.clone() as Arc<dyn quil_types::store::ClockStore>,
         network,
+        #[cfg(feature = "confidential-tokens")]
+        coin_feed_issuer: {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(peer_id.to_string().as_bytes()).into()
+        },
+        #[cfg(feature = "confidential-tokens")]
+        archive_mode,
         #[cfg(feature = "confidential-tokens")]
         witness_index: crate::witness_index::NodeWitnessIndex::start(
             db_arc.clone(),
@@ -2732,12 +3144,20 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             falcon,
             network,
         )
-        .with_prover_registry(registry);
+        .with_prover_registry(registry)
+        .with_coin_feed_routes(db_arc.inner(), peer_id.to_string().into_bytes())?;
         let reader = Arc::new(reader);
         tracing::info!(
             "state reads for uncovered applications will be forwarded to covering nodes"
         );
         node_rpc_builder = node_rpc_builder
+            .with_remote_coin_changes({
+                let reader = reader.clone();
+                Arc::new(move |domain, cursor, max_coins| {
+                    let reader = reader.clone();
+                    Box::pin(async move { reader.coin_changes(domain, cursor, max_coins).await })
+                })
+            })
             .with_remote_coin_page({
                 let reader = reader.clone();
                 Arc::new(move |domain, snapshot, after, max_coins| {
@@ -4461,24 +4881,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         let seed = mtls_seed.ok_or_else(|| anyhow::anyhow!(
             "peer gRPC requires an Ed448 identity — set `p2p.peerPrivKey` to a 57-byte hex seed (or 114-byte seed+pubkey). Without it no peer can authenticate against this node.",
         ))?;
-        // Connection caps (see `quil_rpc::connection_limits`): per public
-        // source address and in all, the total derived from the open file
-        // limit unless configured, with a reserve for privileged peers.
-        let fd_limit = open_file_limit();
-        let limiter = quil_rpc::connection_limits::ConnectionLimiter::new(
-            match config.p2p.stream_max_connections_per_source {
-                0 => quil_rpc::connection_limits::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
-                n => n,
-            },
-            match config.p2p.stream_max_connections {
-                0 => quil_rpc::connection_limits::default_max_connections(fd_limit),
-                n => n,
-            },
-        );
+        // Connection caps: per public source address and in all, with a
+        // reserve for privileged peers; the total from what the open file
+        // limit leaves after an archive's table budget unless configured.
+        let PeerListenerCaps {
+            limiter,
+            fd_limit,
+            archive_table_files,
+        } = peer_listener_caps(&config.p2p, &quil_store::open_files::ProcessLimit);
         info!(
             max_connections = limiter.total(),
             max_per_source = limiter.per_source(),
             open_file_limit = fd_limit,
+            archive_table_files,
             "peer gRPC listener connection caps"
         );
         // This node's identity, the configured GLOBAL committee (the
@@ -5076,6 +5491,111 @@ fn committed_global_app_heads(
             }))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod listener_fd_limit_tests {
+    use quil_rpc::connection_limits::{default_max_connections, FD_HEADROOM, MIN_MAX_CONNECTIONS};
+    use quil_store::open_files::{
+        table_file_budget, FileLimit, FileLimits, ARCHIVE_FD_RESERVE, NODE_MAX_OPEN_FILES,
+    };
+
+    /// An open file limit of its value, soft and hard.
+    struct Fixed(u64);
+
+    impl FileLimits for Fixed {
+        fn get(&self) -> std::io::Result<FileLimit> {
+            Ok(FileLimit {
+                soft: self.0,
+                hard: self.0,
+            })
+        }
+
+        fn set(&self, _: FileLimit) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The split of a raised limit: an archive's table budget, then the
+    /// listener's cap from what it leaves, never past the limit with the
+    /// listener's headroom, whatever the tables at open.
+    #[test]
+    fn an_archive_table_budget_and_the_listener_cap_never_sum_past_the_limit() {
+        assert!(ARCHIVE_FD_RESERVE >= FD_HEADROOM + MIN_MAX_CONNECTIONS as u64);
+        let floor = ARCHIVE_FD_RESERVE + NODE_MAX_OPEN_FILES as u64;
+        let limits = [
+            floor,
+            10_000,
+            16_384,
+            48_191,
+            48_192,
+            58_192,
+            65_535,
+            131_072,
+            524_288,
+            1 << 20,
+        ];
+        for limit in limits {
+            for tables in [0, 1, 737, 10_000, 40_000, 50_000, 60_000, 200_000] {
+                let budget = u64::try_from(table_file_budget(limit, tables))
+                    .expect("SPLIT-OVERCOMMITTED: an unbounded budget");
+                let cap = default_max_connections(super::listener_fd_limit(limit, budget)) as u64;
+                assert!(
+                    budget + cap + FD_HEADROOM <= limit,
+                    "SPLIT-OVERCOMMITTED: limit {limit}, {tables} tables: budget {budget}, \
+                     cap {cap}, headroom {FD_HEADROOM}"
+                );
+            }
+        }
+        // Mainnet's archives, 40,000 tables under 65,535: 10,000 tables to
+        // grow by and 11,439 connections.
+        assert_eq!(table_file_budget(65_535, 40_000), 50_000);
+        let cap = default_max_connections(super::listener_fd_limit(65_535, 50_000));
+        assert_eq!(cap, 11_439, "SPLIT-OVERCOMMITTED");
+        // Under the floor an archive keeps a regular node's 1000 tables.
+        for limit in [1024, 4096, floor - 1] {
+            assert_eq!(table_file_budget(limit, 40_000), NODE_MAX_OPEN_FILES);
+        }
+        // A regular node claims none: its cap is unchanged.
+        assert_eq!(
+            default_max_connections(super::listener_fd_limit(65_535, 0)),
+            default_max_connections(65_535)
+        );
+    }
+
+    /// `spawn_all`'s caps take the budget an archive's store claimed at its
+    /// open. Its claim only grows in a process, so these hold with other
+    /// tests' archives open too.
+    #[test]
+    fn the_peer_listener_caps_connections_within_what_the_archive_table_budget_leaves() {
+        let directory = tempfile::tempdir().unwrap();
+        let _store = quil_store::RocksDb::open_archive(directory.path()).unwrap();
+        let limits = Fixed(20_000);
+        let caps = super::peer_listener_caps(&quil_config::P2PConfig::default(), &limits);
+        assert_eq!(caps.fd_limit, 20_000);
+        assert!(
+            caps.archive_table_files >= NODE_MAX_OPEN_FILES as u64,
+            "CLAIM-UNREAD: claim {}",
+            caps.archive_table_files
+        );
+        assert_eq!(
+            caps.limiter.total(),
+            default_max_connections(20_000 - caps.archive_table_files.min(20_000)),
+            "CLAIM-UNREAD"
+        );
+        assert!(
+            caps.limiter.total() < default_max_connections(20_000),
+            "CLAIM-UNREAD"
+        );
+        // Configured caps stand as configured.
+        let p2p = quil_config::P2PConfig {
+            stream_max_connections: 77,
+            stream_max_connections_per_source: 5,
+            ..quil_config::P2PConfig::default()
+        };
+        let caps = super::peer_listener_caps(&p2p, &limits);
+        assert_eq!((caps.limiter.total(), caps.limiter.per_source()), (77, 5));
+    }
 }
 
 #[cfg(test)]
@@ -5716,9 +6236,615 @@ mod coverage_tests {
 mod composite_scan_tests {
     use super::*;
 
+    #[test]
+    fn a_full_composite_scan_table_rejects_before_worker_capture() {
+        use std::time::Duration;
+
+        let domain = [3; 32];
+        let source = store();
+        let sources = vec![(
+            quil_forest::encode_shard_bit_path(&domain, &[]),
+            source.clone(),
+        )];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let now = std::time::Instant::now();
+        {
+            let mut table = scans.lock();
+            for index in 0..MAX_COMPOSITE_SCANS {
+                let mut id = [0; 32];
+                id[0] = index as u8;
+                table.insert(
+                    id,
+                    CompositeScan {
+                        stores: Vec::new(),
+                        root_record: None,
+                        change_sources: None,
+                        created: now,
+                        used: now,
+                        pages: 0,
+                    },
+                );
+            }
+        }
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = source.lock_forest_writes();
+            scope.spawn(|| {
+                result_tx
+                    .send(composite_page_with_coin_domain(
+                        &scans,
+                        &sources,
+                        None,
+                        None,
+                        Some(&domain),
+                        |_, _, _| {
+                            Ok(StorePage::<u8> {
+                                entries: Vec::new(),
+                                cursor: None,
+                                has_more: false,
+                                root_record: None,
+                            })
+                        },
+                    ))
+                    .unwrap();
+            });
+            let early = result_rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            assert!(matches!(
+                early.expect("a full table must reject before worker capture"),
+                Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn a_worker_capture_does_not_hold_the_composite_scan_table() {
+        use std::time::Duration;
+
+        let domain = [3; 32];
+        let source = store();
+        let sources = vec![(
+            quil_forest::encode_shard_bit_path(&domain, &[]),
+            source.clone(),
+        )];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = source.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                composite_page_with_coin_domain(
+                    &scans,
+                    &sources,
+                    None,
+                    None,
+                    Some(&domain),
+                    |_, _, _| {
+                        Ok(StorePage::<u8> {
+                            entries: Vec::new(),
+                            cursor: None,
+                            has_more: false,
+                            root_record: None,
+                        })
+                    },
+                )
+                .unwrap();
+            });
+            asked_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let table_available = scans.try_lock().is_some();
+            drop(guard);
+            assert!(
+                table_available,
+                "worker capture must not hold the composite scan table"
+            );
+        });
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn wallet_worker() -> super::super::worker_manager::WorkerAppState {
+        let db = Arc::new(quil_store::RocksDb::open_in_memory_with_coin_changes(true).unwrap());
+        let hg = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            hg.clone(),
+            Arc::new(quil_tries::ShaInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        super::super::worker_manager::WorkerAppState {
+            db,
+            hg_store: hg,
+            crdt,
+            witness_index: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn wallet_provider(
+        workers: Vec<(Vec<u8>, super::super::worker_manager::WorkerAppState)>,
+        archive_mode: bool,
+    ) -> (quil_lifecycle::Supervisor<anyhow::Error>, CrdtCoinWitness) {
+        let own = wallet_worker();
+        let supervisor = quil_lifecycle::Supervisor::<anyhow::Error>::new();
+        let spawner = supervisor.detached_spawner();
+        let provider = CrdtCoinWitness {
+            crdt: own.crdt.clone(),
+            clock: Arc::new(quil_store::RocksClockStore::new(own.db.inner())),
+            network: 0,
+            coin_feed_issuer: [2; 32],
+            archive_mode,
+            witness_index: Arc::new(crate::witness_index::NodeWitnessIndex::new(
+                own.db.clone(),
+                own.crdt.clone(),
+                0,
+                spawner.clone(),
+            )),
+            legacy_index: None,
+            shard_anchor: Arc::new(|| None),
+            spawner,
+            worker_app_states: Arc::new(parking_lot::RwLock::new(workers.into_iter().collect())),
+            composite_scans: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        };
+        (supervisor, provider)
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn wallet_coin(
+        worker: &super::super::worker_manager::WorkerAppState,
+        domain: &[u8; 32],
+    ) -> [u8; 32] {
+        use quil_lattice_ct::confidential::{
+            relation::membership::IDENTITY_BYTES,
+            transfer::{parameter_context, Output},
+            AmountOpening, CommitmentKey,
+        };
+        let network = quil_execution::token_intrinsic::state::network_identifier(0);
+        let context = parameter_context(&network, domain);
+        let output = Output {
+            owner: [3; IDENTITY_BYTES],
+            memo: [4; 1115],
+            commitment: CommitmentKey::derive(&context)
+                .commit(5, &AmountOpening::from_seed(&context, &[6; 32])),
+        };
+        let (address, tree) =
+            quil_execution::token_intrinsic::state::create_coin(&context, 7, &output, 0).unwrap();
+        let shard = quil_hypergraph::addressing::shard_key_for_location(
+            &quil_hypergraph::addressing::Location {
+                app_address: *domain,
+                data_address: address,
+            },
+        );
+        let txn = worker.hg_store.new_transaction(false).unwrap();
+        worker
+            .hg_store
+            .save_vertex_underlying_versioned(
+                txn.as_ref(),
+                "vertex",
+                "adds",
+                &shard,
+                &[domain.as_slice(), address.as_slice()].concat(),
+                &quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap(),
+                7,
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        address
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[tokio::test]
+    async fn a_coin_bootstrap_rejects_sources_lost_after_the_coverage_check() {
+        use quil_types::proto::node::{self, node_service_server::NodeService};
+        let domain = [3; 32];
+        let cases = [
+            (vec![vec![false], vec![true]], vec![0]),
+            (vec![vec![false], vec![true]], vec![0, 1]),
+            (
+                vec![
+                    vec![false, false],
+                    vec![false, true],
+                    vec![true, false],
+                    vec![true, true],
+                ],
+                vec![0, 2],
+            ),
+        ];
+        for (paths, removed) in cases {
+            let workers: Vec<_> = paths
+                .iter()
+                .map(|bits| {
+                    (
+                        quil_forest::encode_shard_bit_path(&domain, bits),
+                        wallet_worker(),
+                    )
+                })
+                .collect();
+            let missing_coin = wallet_coin(&workers[0].1, &domain);
+            assert!(shard_range(&workers[0].0).unwrap().0.covers(&missing_coin));
+            let (_supervisor, provider) = wallet_provider(workers.clone(), false);
+            let states = provider.worker_app_states.clone();
+            let filters: Vec<_> = removed.iter().map(|i| workers[*i].0.clone()).collect();
+            let server = quil_rpc::NodeRpcServer::new()
+                .with_coin_witness_provider(Arc::new(provider))
+                .with_application_coverage(Arc::new(move |_| {
+                    let paths = states
+                        .read()
+                        .keys()
+                        .map(|filter| {
+                            quil_forest::decode_shard_filter_or_root(filter, 32)
+                                .unwrap()
+                                .1
+                        })
+                        .collect::<Vec<_>>();
+                    let covered = shard_paths_cover_application(&paths);
+                    // A worker can exit after admission and before the queued read runs.
+                    for filter in &filters {
+                        states.write().remove(filter);
+                    }
+                    covered
+                }));
+            let result = NodeService::list_coins(
+                &server,
+                tonic::Request::new(node::ListCoinsRequest {
+                    domain: domain.to_vec(),
+                    snapshot_id: Vec::new(),
+                    after: Vec::new(),
+                    max_coins: 8,
+                }),
+            )
+            .await;
+            assert_eq!(
+                result
+                    .expect_err("a partial domain cannot issue a successful bootstrap")
+                    .code(),
+                tonic::Code::Unavailable
+            );
+        }
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[test]
+    fn a_coin_bootstrap_keeps_the_existing_master_store_fallbacks() {
+        use quil_types::store::CoinWitnessProvider;
+        for (domain, archive, metadata) in [
+            ([3; 32], true, false),
+            ([0xff; 32], false, false),
+            ([4; 32], false, true),
+        ] {
+            let (_supervisor, provider) = wallet_provider(Vec::new(), archive);
+            if metadata {
+                let state =
+                    quil_execution::hypergraph_state::HypergraphState::new(provider.crdt.clone());
+                let disc = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+                state
+                    .set(
+                        &domain,
+                        &quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS,
+                        &disc,
+                        0,
+                        vec![1],
+                    )
+                    .unwrap();
+                state.commit().unwrap();
+                state.abort();
+                provider.crdt.commit(1).unwrap();
+            }
+            let page = provider.coin_page(&domain, None, None).unwrap().unwrap();
+            assert!(page.coins.is_empty() && !page.has_more);
+            assert!(!page.change_cursor.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_coin_scan_never_passes_an_out_of_range_cursor_to_the_next_worker() {
+        let domain = [3; 32];
+        let paths = [
+            vec![false, false, false],
+            vec![false, false, true],
+            vec![false, true],
+            vec![true],
+        ];
+        let sources: Vec<_> = paths
+            .iter()
+            .map(|bits| (quil_forest::encode_shard_bit_path(&domain, bits), store()))
+            .collect();
+        let low = sources[0].0.clone();
+        let high = sources[1].0.clone();
+        let read = |filter: &[u8],
+                    _: &dyn quil_types::store::SnapshotReadable,
+                    after: Option<&[u8; 32]>| {
+            // The first worker retains copies of nine rows from before a split.
+            // Eight-row paging can therefore stop beyond its owned range.
+            let rows = if filter == low.as_slice() {
+                std::iter::once(address(1, 1))
+                    .chain((1..=9).map(|i| address(0x20, i)))
+                    .collect()
+            } else if filter == high.as_slice() {
+                vec![address(0x20, 2)]
+            } else {
+                Vec::new()
+            };
+            let remaining: Vec<_> = rows
+                .into_iter()
+                .filter(|a| after.is_none_or(|after| a > after))
+                .collect();
+            let entries: Vec<_> = remaining.iter().take(8).map(|a| (*a, ())).collect();
+            Ok(StorePage {
+                cursor: entries.last().map(|(a, _)| *a),
+                entries,
+                has_more: remaining.len() > 8,
+                root_record: Some(vec![1]),
+            })
+        };
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let (id, _, entries, cursor, more) =
+            composite_page_with_coin_domain(&scans, &sources, None, None, Some(&domain), &read)
+                .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(more);
+        assert_eq!(
+            cursor,
+            Some(shard_range(&low).unwrap().1),
+            "a source cursor cannot skip another source's rows"
+        );
+        let (_, _, entries, _, _) = composite_page_with_coin_domain(
+            &scans,
+            &sources,
+            Some(&id),
+            cursor.as_ref(),
+            Some(&domain),
+            &read,
+        )
+        .unwrap();
+        assert_eq!(entries, vec![(address(0x20, 2), ())]);
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[tokio::test]
+    async fn a_composite_bootstrap_keeps_late_coins_after_a_finished_sources_snapshot_expires() {
+        use quil_types::store::CoinWitnessProvider;
+        let domain = [3; 32];
+        let (low, high) = (wallet_worker(), wallet_worker());
+        let (_supervisor, provider) = wallet_provider(
+            vec![
+                (
+                    quil_forest::encode_shard_bit_path(&domain, &[false]),
+                    low.clone(),
+                ),
+                (quil_forest::encode_shard_bit_path(&domain, &[true]), high),
+            ],
+            false,
+        );
+        let first = provider.coin_page(&domain, None, None).unwrap().unwrap();
+        assert!(first.coins.is_empty() && !first.has_more);
+        assert!(!first.change_cursor.is_empty());
+
+        let address = wallet_coin(&low, &domain);
+        low.crdt.close_snapshots();
+        let cursor = provider
+            .composite_coin_snapshot_cursor(
+                &domain,
+                &first.snapshot_id,
+                &provider.coin_scan_sources(&domain).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            cursor, first.change_cursor,
+            "bootstrap must not advance to the live tail"
+        );
+        let changes = provider.coin_changes(&domain, &cursor, 8).unwrap().unwrap();
+        assert!(!changes.reset);
+        assert_eq!(changes.coins.len(), 1);
+        assert_eq!(
+            (changes.coins[0].address, changes.coins[0].frame_number),
+            (address, 7)
+        );
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[test]
+    fn a_composite_rootless_prefix_uses_a_later_workers_retained_root() {
+        use quil_execution::{
+            hypergraph_state::{vertex_adds_discriminator, HypergraphState},
+            token_intrinsic::{
+                escrow::StoredEscrow,
+                roots,
+                state::{network_identifier, SnapshotLimits},
+            },
+        };
+        use quil_lattice_ct::confidential::{
+            memo::EscrowRecoveryMemo,
+            pending_claim::EscrowPolicy,
+            relation::membership::IDENTITY_BYTES,
+            transfer::{parameter_context, Output},
+            AmountOpening, CommitmentKey,
+        };
+        use quil_types::store::CoinWitnessProvider;
+
+        let domain = [3; 32];
+        let network = network_identifier(0);
+        let low_filter = quil_forest::encode_shard_bit_path(&domain, &[false]);
+        let high_filter = quil_forest::encode_shard_bit_path(&domain, &[true]);
+        let (low, high) = (wallet_worker(), wallet_worker());
+        let low_state = HypergraphState::new(low.crdt.clone());
+        let context = parameter_context(&network, &domain);
+        let output = Output {
+            owner: [3; IDENTITY_BYTES],
+            commitment: CommitmentKey::derive(&context)
+                .commit(5, &AmountOpening::from_seed(&context, &[4; 32])),
+            memo: [0; 1115],
+        };
+        let mut escrow = StoredEscrow {
+            frame_number: 73,
+            output,
+            policy: EscrowPolicy {
+                recipient: [6; 897],
+                refund: [7; 897],
+                refund_after_global_frame: 100,
+            },
+            refund_recovery: EscrowRecoveryMemo {
+                owner: [8; IDENTITY_BYTES],
+                ciphertext: [9; 1115],
+            },
+        };
+        let disc = vertex_adds_discriminator().unwrap();
+        let range = shard_range(&low_filter).unwrap().0;
+        let mut addresses = std::collections::BTreeSet::new();
+        for frame in 100..500 {
+            escrow.policy.refund_after_global_frame = frame;
+            let (address, blob) = escrow.encode(&context).unwrap();
+            if range.covers(&address) && addresses.insert(address) {
+                low_state.set(&domain, &address, &disc, 0, blob).unwrap();
+                if addresses.len() == 65 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(addresses.len(), 65);
+        low_state.commit().unwrap();
+        low_state.abort();
+        low.crdt.commit(1).unwrap();
+
+        let high_state = HypergraphState::new(high.crdt.clone());
+        let root = roots::refresh_root(
+            &high_state,
+            &network,
+            &domain,
+            SnapshotLimits {
+                max_coins: 8,
+                max_depth: 32,
+                max_nodes: 1 << 12,
+            },
+        )
+        .unwrap();
+        high_state.commit().unwrap();
+        high_state.abort();
+        high.crdt.commit(1).unwrap();
+        let expected = root.encode().unwrap().to_vec();
+
+        let (_supervisor, provider) =
+            wallet_provider(vec![(low_filter, low), (high_filter, high)], false);
+        let first = provider.coin_page(&domain, None, None).unwrap().unwrap();
+        assert!(first.coins.is_empty() && first.has_more);
+        assert_eq!(first.root_record, expected);
+        let mut cursor = first.cursor;
+        for _ in 0..20 {
+            let page = provider
+                .coin_page(&domain, Some(&first.snapshot_id), cursor.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.root_record, expected);
+            assert!(page.coins.is_empty());
+            if !page.has_more {
+                return;
+            }
+            cursor = page.cursor;
+        }
+        panic!("the rootless prefix did not finish");
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    #[test]
+    fn an_empty_rootless_worker_finishes_a_coin_continuation() {
+        let domain = [3; 32];
+        let network = quil_execution::token_intrinsic::state::network_identifier(0);
+        let low = quil_forest::encode_shard_bit_path(&domain, &[false]);
+        let high = quil_forest::encode_shard_bit_path(&domain, &[true]);
+        let sources = vec![(low.clone(), store()), (high, store())];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let read = |filter: &[u8],
+                    snapshot: &dyn quil_types::store::SnapshotReadable,
+                    after: Option<&[u8; 32]>| {
+            if filter == low.as_slice() {
+                return Ok(StorePage {
+                    entries: vec![([1; 32], ())],
+                    cursor: Some([1; 32]),
+                    has_more: false,
+                    root_record: Some(vec![1]),
+                });
+            }
+            let page = coin_store_page(snapshot, &network, &domain, after)?;
+            Ok(StorePage {
+                entries: page.entries.into_iter().map(|(a, _)| (a, ())).collect(),
+                cursor: page.cursor,
+                has_more: page.has_more,
+                root_record: page.root_record,
+            })
+        };
+        let (id, _, entries, cursor, more) =
+            composite_page(&scans, sources.clone(), None, None, &read).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(more);
+        let (_, _, entries, _, more) =
+            composite_page(&scans, sources, Some(&id), cursor.as_ref(), &read).unwrap();
+        assert!(entries.is_empty() && !more);
+    }
+
+    #[test]
+    fn a_generic_composite_scan_does_not_apply_the_coin_sync_gate() {
+        let domain = [3; 32];
+        let left = store();
+        let right = store();
+        let mut key = b"quil/forest-sync/incomplete/v1/".to_vec();
+        key.extend_from_slice(&32u16.to_be_bytes());
+        key.extend_from_slice(&domain);
+        left.forest_store().unwrap().put(key, [0, 0, 0]).unwrap();
+        let local = vec![
+            (quil_forest::encode_shard_bit_path(&domain, &[false]), left),
+            (quil_forest::encode_shard_bit_path(&domain, &[true]), right),
+        ];
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let result = composite_page(&scans, local, None, None, |_, _, _| {
+            Ok(StorePage::<u8> {
+                entries: Vec::new(),
+                cursor: None,
+                has_more: false,
+                root_record: None,
+            })
+        });
+        assert!(
+            result.is_ok(),
+            "the shared escrow path must not inherit a Coin-only gate"
+        );
+    }
+
+    #[test]
+    fn composite_snapshot_identity_binds_the_application_and_filter_layout() {
+        let scans = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let left = store();
+        let right = store();
+        let mut ids = Vec::new();
+        for domain in [[1; 32], [2; 32]] {
+            let local = vec![
+                (
+                    quil_forest::encode_shard_bit_path(&domain, &[false]),
+                    left.clone(),
+                ),
+                (
+                    quil_forest::encode_shard_bit_path(&domain, &[true]),
+                    right.clone(),
+                ),
+            ];
+            let (id, _, _, _, _) = composite_page(&scans, local, None, None, |_, _, _| {
+                Ok(StorePage::<u8> {
+                    entries: Vec::new(),
+                    cursor: None,
+                    has_more: false,
+                    root_record: None,
+                })
+            })
+            .expect("each application has an independent composite snapshot");
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
     fn store() -> Arc<quil_hypergraph::HypergraphCrdt> {
-        let db: &'static quil_store::RocksDb =
-            Box::leak(Box::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let db: &'static quil_store::RocksDb = Box::leak(Box::new(
+            quil_store::RocksDb::open_in_memory_with_coin_changes(true).unwrap(),
+        ));
         let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
             Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
             Arc::new(quil_tries::ShaInclusionProver),
@@ -6506,6 +7632,59 @@ mod forest_sync_wire_tests {
         (dir, crdt)
     }
 
+    /// A peer's GLOBAL vertex proof request answers while a finalization
+    /// holds the commit lock, with the proof it gave before the holder took
+    /// it.
+    #[test]
+    fn a_peer_vertex_proof_answers_while_a_finalization_holds_the_commit_lock() {
+        use quil_rpc::global_service::ForestServer;
+        // A GLOBAL commit as the materializer makes one, which indexes its
+        // root for proofs at it.
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let crdt = super::super::worker_manager::build_thread_worker_hypergraph(
+            &db,
+            Arc::new(quil_tries::ShaInclusionProver),
+            false,
+        );
+        crdt.set_unified_tree(true);
+        let app = [0xffu8; 32];
+        let address = [5u8; 32];
+        let mut tree = quil_tries::VectorCommitmentTree::new();
+        tree.insert(&[0], &[9], &[], &num_bigint::BigInt::from(1))
+            .unwrap();
+        crdt.add_vertex(
+            &quil_hypergraph::Location {
+                app_address: app,
+                data_address: address,
+            },
+            &quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap(),
+        )
+        .unwrap();
+        crdt.commit_with_global_cursor(3, &quil_store::encoding::global_materialized_cursor_key())
+            .unwrap();
+        let root = crdt.current_forest_phase_root(&app, 0).unwrap();
+        // A running node's master loop captures a committed view every 5 s.
+        crdt.committed_global_view().unwrap();
+        let server = CrdtForestServer(crdt.clone());
+        let before = server
+            .global_vertex_proof(root, address)
+            .expect("premise: the vertex is proved at its root");
+        let held = crdt.hold_commit_lock();
+        let (sender, answers) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = sender.send(server.global_vertex_proof(root, address));
+            });
+            // It answers in milliseconds; a read waiting for the holder never
+            // does, so the generous bound only ends a failing run.
+            let answered = answers.recv_timeout(std::time::Duration::from_secs(30));
+            drop(held);
+            let now = answered
+                .expect("peer_proof_blocked_by_commit_lock: no answer while the lock was held");
+            assert!(now == Some(before), "the proof differs from the one before");
+        });
+    }
+
     /// The prover tree syncs over real gRPC through the batched reads (nodes,
     /// values, blobs) to the archive's exact root with readable data, and a
     /// second syncing node is answered largely from the archive's cache.
@@ -6827,6 +8006,7 @@ mod submit_sender_tests {
             from: from.to_vec(),
             via: PeerId::random().to_bytes(),
             direct: false,
+            ack: None,
         }
     }
 
@@ -6907,12 +8087,111 @@ mod submit_sender_tests {
 }
 
 #[cfg(test)]
+mod submit_reply_tests {
+    use super::submit_refusal_reply;
+    use quil_engine::message_collector::{MessageCollector, Refusal, Share, SubmitOutcome};
+    use quil_execution::global_intrinsic::storage_epoch_proof::{
+        SeatProof, StorageEpochProof, TYPE_STORAGE_EPOCH_PROOF,
+    };
+    use quil_execution::global_intrinsic::storage_seat::settlement_window;
+    use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+    use std::time::Instant;
+
+    /// The epoch the settlements below settle.
+    const EPOCH: u64 = 1478;
+
+    /// Member `id`'s settlement of one seat of [`EPOCH`], with 1 MB of proof.
+    fn settlement(id: u32) -> Vec<u8> {
+        let mut member = [0u8; 32];
+        member[..4].copy_from_slice(&id.to_be_bytes());
+        let mut bytes = vec![0u8; 1_000_000];
+        bytes[..4].copy_from_slice(&id.to_be_bytes());
+        let proof = StorageEpochProof {
+            member,
+            seats: vec![SeatProof {
+                shard_filter: member.to_vec(),
+                epoch: EPOCH,
+                settles: true,
+                ..Default::default()
+            }],
+            proof: bytes,
+        };
+        CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                inner_bytes: proof.to_canonical_bytes(),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// A peer refused for room in the active provers' full share, once
+    /// frames freed room in it twice, is told when it next frees room as
+    /// the collector reckons it, beside the reason and a retry; a refusal of
+    /// another kind tells no time.
+    #[test]
+    fn a_full_seal_share_reply_tells_when_room_frees() {
+        let mc = MessageCollector::new();
+        mc.set_class_shares();
+        mc.note_finalized_frame(settlement_window(EPOCH).0);
+        let mut held = Vec::new();
+        let refusal = loop {
+            assert!(held.len() < 100, "premise: 100 settlements filled no share");
+            let proof = settlement(held.len() as u32 + 1);
+            match mc.add_message_outcome(1, proof.clone()) {
+                SubmitOutcome::Accepted => held.push(proof),
+                SubmitOutcome::Filtered(refusal) => break refusal,
+                other => panic!("premise: settlement {}: {other:?}", held.len() + 1),
+            }
+        };
+        assert_eq!(
+            refusal,
+            Refusal::ShareFull(Share::Seals),
+            "premise: refused for the provers' share"
+        );
+        assert!(held.len() >= 2, "premise: {} held", held.len());
+        let before = Instant::now();
+        mc.mark_finalized(&held[..1]);
+        mc.mark_finalized(&held[1..2]);
+        let computed = mc.seal_room_in(refusal, before);
+        let reply = submit_refusal_reply(&mc, refusal, 7, (90, 100), before);
+        let other = submit_refusal_reply(&mc, Refusal::RankFull, 7, (90, 100), before);
+        eprintln!(
+            "REACH reply-hint retry_after={:?} computed={computed:?} other={:?} reason={:?}",
+            reply.retry_after, other.retry_after, reply.reason
+        );
+        assert!(
+            reply.retry_after.is_some() && reply.retry_after == computed,
+            "REPLY-HINT: the reply to a full share's refusal tells {:?}, the collector \
+             reckons {computed:?} from two drains",
+            reply.retry_after
+        );
+        assert!(
+            reply.retry
+                && reply.reason.contains(refusal.reason())
+                && reply.reason.contains("(rank 7, executed 90, head 100)"),
+            "REPLY-HINT-REASON: retry {}, reason {:?}",
+            reply.retry,
+            reply.reason
+        );
+        assert_eq!(
+            other.retry_after, None,
+            "REPLY-HINT-OTHER: a full rank's refusal tells a time"
+        );
+    }
+}
+
+#[cfg(test)]
 mod rpc_bound_tests {
     use super::{
-        node_service_bind, submit_refusal_reason, NodeServiceBind, SubmitRefusalSummary,
-        SubmitRefusals, SUBMIT_REFUSAL_REPORT_INTERVAL,
+        full_refusals_note, log_submit_refusals, node_service_bind, submit_refusal_reason,
+        submit_refusal_slot, NodeServiceBind, SubmitRefusalSummary, SubmitRefusals,
+        SUBMIT_REFUSAL_NAMES, SUBMIT_REFUSAL_REPORT_INTERVAL,
     };
-    use quil_engine::message_collector::Refusal;
+    use crate::util::log_capture::Capture;
+    use quil_engine::message_collector::{Refusal, Share};
     use std::time::{Duration, Instant};
 
     /// NodeService authenticates no caller: a non-loopback address is served
@@ -6971,7 +8250,8 @@ mod rpc_bound_tests {
         assert_eq!(
             refusals.record(Refusal::InvalidShardFrame, "a".into(), start),
             Some(SubmitRefusalSummary {
-                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0],
+                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                capacity_full: 0,
                 latest_peer: "a".into(),
                 latest_reason: Refusal::InvalidShardFrame.reason(),
                 since_previous: None,
@@ -6991,12 +8271,200 @@ mod rpc_bound_tests {
                 start + SUBMIT_REFUSAL_REPORT_INTERVAL
             ),
             Some(SubmitRefusalSummary {
-                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0],
+                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                capacity_full: 0,
                 latest_peer: "b".into(),
                 latest_reason: Refusal::RankFull.reason(),
                 since_previous: Some(SUBMIT_REFUSAL_REPORT_INTERVAL),
             })
         );
+    }
+
+    /// What one refusal over `share` comes to: the slot it is counted in, and
+    /// the level and text of the line `log_submit_refusals` writes for it.
+    fn share_line(share: Share) -> (&'static str, &'static str, String) {
+        let refusal = Refusal::ShareFull(share);
+        let summary = SubmitRefusals::new()
+            .record(refusal, "a".into(), Instant::now())
+            .expect("the first refusal is logged");
+        let counted: Vec<&str> = SUBMIT_REFUSAL_NAMES
+            .iter()
+            .copied()
+            .zip(summary.counts)
+            .filter(|(_, count)| *count > 0)
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            counted,
+            [SUBMIT_REFUSAL_NAMES[submit_refusal_slot(refusal)]],
+            "one refusal, one slot"
+        );
+        let logs = Capture::default();
+        {
+            let _guard = logs.install();
+            log_submit_refusals(&summary, 7, 9);
+        }
+        let lines = logs.lines_with("gRPC submits refused");
+        assert_eq!(lines.len(), 1, "one line: {lines:?}");
+        let line = lines[0].clone();
+        let level = if line.contains(" WARN ") {
+            "warn"
+        } else if line.contains(" INFO ") {
+            "info"
+        } else {
+            "other"
+        };
+        eprintln!(
+            "REACH share-full share={share:?} slot={} level={level} line={line:?}",
+            counted[0]
+        );
+        (counted[0], level, line)
+    }
+
+    /// A storage epoch proof share full: counted as `share_full`, logged at
+    /// info, with nothing to fix on this node.
+    fn assert_expected(share: Share, tag: &str, names: &str) {
+        let (slot, level, line) = share_line(share);
+        assert_eq!(
+            (slot, level),
+            ("share_full", "info"),
+            "{tag}: {share:?} counted as {slot} at {level}: {line}"
+        );
+        assert!(
+            line.contains("share_full counts storage epoch proofs")
+                && line.contains(names)
+                && line.contains("nothing to fix on this node")
+                && line.contains(Refusal::ShareFull(share).reason())
+                && !line.contains("trails")
+                && !line.contains("capacity messages"),
+            "{tag}: {share:?} explained as {line}"
+        );
+    }
+
+    /// A capacity messages' share full: counted as `rank_full` as on tip,
+    /// at warn, naming capacity senders and not this node's execution.
+    fn assert_capacity(share: Share, tag: &str) {
+        let (slot, level, line) = share_line(share);
+        assert_eq!(
+            (slot, level),
+            ("rank_full", "warn"),
+            "{tag}: {share:?} counted as {slot} at {level}: {line}"
+        );
+        assert!(
+            line.contains("members send capacity messages faster than GLOBAL carries them")
+                && line.contains("latest_member")
+                && !line.contains("trails")
+                && !line.contains("nothing to fix"),
+            "{tag}: {share:?} explained as {line}"
+        );
+    }
+
+    /// The room outside the reserve full: a full mempool, as on tip.
+    #[test]
+    fn a_full_unreserved_share_warns_as_a_full_rank() {
+        let (slot, level, line) = share_line(Share::Unreserved);
+        assert_eq!(
+            (slot, level),
+            ("rank_full", "warn"),
+            "SHARE-LINE-UNRESERVED: counted as {slot} at {level}: {line}"
+        );
+        assert!(
+            line.contains("trails its head")
+                && !line.contains("capacity messages")
+                && !line.contains("nothing to fix"),
+            "SHARE-LINE-UNRESERVED: explained as {line}"
+        );
+    }
+
+    #[test]
+    fn a_full_capacity_share_warns_of_capacity_senders() {
+        assert_capacity(Share::Capacity, "SHARE-LINE-CAPACITY");
+    }
+
+    #[test]
+    fn a_full_member_share_warns_of_capacity_senders() {
+        assert_capacity(Share::Member, "SHARE-LINE-MEMBER");
+    }
+
+    #[test]
+    fn a_full_seal_share_is_expected_at_info() {
+        assert_expected(Share::Seals, "SHARE-LINE-SEALS", "active provers' proofs");
+    }
+
+    /// Room in the active provers' share kept for another proof: counted
+    /// apart from a full share, at info, explained as kept room.
+    #[test]
+    fn a_kept_seal_share_refusal_counts_apart_at_info() {
+        let (slot, level, line) = share_line(Share::SealsKept);
+        assert_eq!(
+            (slot, level),
+            ("seal_room_kept", "info"),
+            "SHARE-LINE-KEPT: counted as {slot} at {level}: {line}"
+        );
+        assert!(
+            line.contains("seal_room_kept counts active provers' storage epoch proofs")
+                && line.contains("nothing to fix on this node")
+                && line.contains(Refusal::ShareFull(Share::SealsKept).reason())
+                && !line.contains("share_full counts")
+                && !line.contains("trails"),
+            "SHARE-LINE-KEPT: explained as {line}"
+        );
+    }
+
+    #[test]
+    fn a_full_other_seal_share_is_expected_at_info() {
+        assert_expected(
+            Share::OtherSeals,
+            "SHARE-LINE-OTHER-SEALS",
+            "other senders' proofs",
+        );
+    }
+
+    #[test]
+    fn a_full_sender_seal_share_is_expected_at_info() {
+        assert_expected(Share::Sender, "SHARE-LINE-SENDER", "one sender's proofs");
+    }
+
+    /// Full refusals of every kind in one interval: the line warns and
+    /// explains each kind once; an interval without one has no note.
+    #[test]
+    fn mixed_full_refusals_warn_and_explain_each_kind() {
+        let mut refusals = SubmitRefusals::new();
+        let start = Instant::now();
+        refusals.record(Refusal::InvalidShardFrame, "a".into(), start);
+        for refusal in [
+            Refusal::RankFull,
+            Refusal::ShareFull(Share::Capacity),
+            Refusal::ShareFull(Share::Seals),
+        ] {
+            assert_eq!(refusals.record(refusal, "b".into(), start), None);
+        }
+        let summary = refusals
+            .record(
+                Refusal::ShareFull(Share::Member),
+                "c".into(),
+                start + SUBMIT_REFUSAL_REPORT_INTERVAL,
+            )
+            .expect("the interval's line is due");
+        let (warns, note) = full_refusals_note(&summary).unwrap_or_default();
+        eprintln!(
+            "REACH share-full mixed counts={:?} note={note:?}",
+            summary.counts
+        );
+        assert!(
+            warns
+                && note.contains("trails its head")
+                && note.contains("members send capacity messages")
+                && note.contains("share_full counts storage epoch proofs")
+                && note.matches("rank_full").count() == 2,
+            "SHARE-LINE-MIXED: {:?} explained as {note:?} (warns {warns})",
+            summary.counts
+        );
+        assert_eq!(summary.capacity_full, 2, "SHARE-LINE-MIXED: {summary:?}");
+        let quiet = SubmitRefusals::new()
+            .record(Refusal::InvalidShardFrame, "a".into(), start)
+            .expect("the first refusal is logged");
+        assert_eq!(full_refusals_note(&quiet), None);
     }
 }
 
@@ -7039,15 +8507,9 @@ mod shard_submission_tests {
     struct LoneNode {
         p2p: quil_p2p::node::P2PHandle,
         inbound: mpsc::Receiver<quil_p2p::node::ReceivedMessage>,
+        /// The loopback TCP port it listens on.
+        port: u16,
         _sup: Supervisor<anyhow::Error>,
-    }
-
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
     }
 
     fn p2p_config() -> quil_config::P2PConfig {
@@ -7059,22 +8521,27 @@ mod shard_submission_tests {
         }
     }
 
-    async fn start_node(config: &quil_config::P2PConfig, port: u16) -> LoneNode {
+    async fn start_node(config: &quil_config::P2PConfig) -> LoneNode {
         let mut sup = Supervisor::<anyhow::Error>::new();
         let node = quil_p2p::P2PNode::new_with_options(config, true, None).unwrap();
-        let (p2p, inbound) = node
-            .start(&mut sup, &format!("/ip4/127.0.0.1/tcp/{port}"))
+        let (p2p, inbound, port) = node
+            .start_on_loopback(
+                &mut sup,
+                quil_p2p::node::ListenTransport::Tcp,
+                quil_p2p::node::ListenFamily::Ip4,
+            )
             .await
             .unwrap();
         LoneNode {
             p2p,
             inbound,
+            port,
             _sup: sup,
         }
     }
 
     async fn lone_node() -> LoneNode {
-        start_node(&p2p_config(), free_port()).await
+        start_node(&p2p_config()).await
     }
 
     fn engines_of(applications: &[[u8; 32]]) -> Engines {
@@ -7250,6 +8717,29 @@ mod shard_submission_tests {
         assert!(warned[0].contains(&hex::encode(app)), "{}", warned[0]);
     }
 
+    /// Every node takes at most a budget of one publisher's submissions to an
+    /// application in a window (`networking::PUBLISHER_BYTES`) and ignores the
+    /// rest. A submission of this node's past it is refused to retry, not
+    /// answered as sent while every other node drops it.
+    #[tokio::test]
+    async fn an_own_submission_past_the_mesh_budget_is_refused_to_retry() {
+        let app = [0x48u8; 32];
+        let node = lone_node().await;
+        let (loopback, _own_engines) = mpsc::channel(4);
+        let engines = engines_of(&[app]);
+        let big = vec![1u8; 700 << 10];
+        deliver_shard_submission(&node.p2p, &loopback, &engines, &app, big.clone())
+            .await
+            .expect("a window's first submission goes whatever its size");
+        let second = deliver_shard_submission(&node.p2p, &loopback, &engines, &app, big).await;
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|refusal| refusal.retry && refusal.reason.contains("budget")),
+            "OWN SUBMISSION PAST THE MESH BUDGET ANSWERED AS SENT: {second:?}"
+        );
+    }
+
     /// A message over the gossip limit fails the same on every resend, peers or
     /// not, and no engine here is handed what no peer could carry.
     #[tokio::test]
@@ -7285,6 +8775,7 @@ mod shard_submission_tests {
                 from: Vec::new(),
                 via: Vec::new(),
                 direct: false,
+                ack: None,
             })
             .unwrap();
         let server = node_rpc(node.p2p.clone(), loopback, engines_of(&[app]));
@@ -7300,8 +8791,7 @@ mod shard_submission_tests {
     async fn a_send_with_a_peer_on_the_topic_is_gossiped_and_ends_the_condition() {
         let app = [0x46u8; 32];
         let topic = quil_engine::bitmasks::app_prover_bitmask(&app);
-        let receiver_port = free_port();
-        let mut receiver = start_node(&p2p_config(), receiver_port).await;
+        let mut receiver = start_node(&p2p_config()).await;
         receiver
             .p2p
             .subscribe_confirmed(topic.clone())
@@ -7309,10 +8799,10 @@ mod shard_submission_tests {
             .unwrap();
         let mut sender_config = p2p_config();
         sender_config.bootstrap_peers = vec![format!(
-            "/ip4/127.0.0.1/tcp/{receiver_port}/p2p/{}",
-            receiver.p2p.peer_id
+            "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+            receiver.port, receiver.p2p.peer_id
         )];
-        let sender = start_node(&sender_config, free_port()).await;
+        let sender = start_node(&sender_config).await;
         let cap = std::time::Duration::from_secs(120);
         let deadline = tokio::time::Instant::now() + cap;
         while sender

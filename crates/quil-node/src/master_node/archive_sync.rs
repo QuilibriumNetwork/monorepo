@@ -100,6 +100,88 @@ struct SyncRegistry {
     noted: Arc<dyn Fn(u64, Option<u64>) + Send + Sync>,
 }
 
+/// Notes a refreshed prover registry everywhere this node reads it: the
+/// lifecycle, whose joins, leaves and expiries wait for the syncs it reflects,
+/// and the early-pull state (`refresh`), whose registry view this node's
+/// storage settlements wait for. One place for both, so neither misses a
+/// refresh the other sees.
+#[derive(Clone)]
+pub(crate) struct RegistryViewNotes {
+    refresh: Arc<quil_engine::global_view_refresh::ViewRefresh>,
+}
+
+impl RegistryViewNotes {
+    /// A node's notes on `refresh`. A regular node (not `archive_mode`) pulls
+    /// its registry from archives: that is noted now, before its workers
+    /// start, so their settlements wait for a pulled view from the start, not
+    /// only once the first pull ends.
+    pub(crate) fn new(
+        refresh: Arc<quil_engine::global_view_refresh::ViewRefresh>,
+        archive_mode: bool,
+    ) -> Self {
+        if !archive_mode {
+            refresh.note_registry_pulled();
+        }
+        Self { refresh }
+    }
+
+    /// The registry now reflects the sync `lifecycle` numbered `sync`, which
+    /// verified the GLOBAL view through the frame `view` names.
+    fn refreshed(
+        &self,
+        lifecycle: &quil_engine::provers::lifecycle::ProverLifecycle,
+        sync: u64,
+        view: Option<u64>,
+    ) {
+        lifecycle.note_registry_synced(sync);
+        if let Some(view) = view {
+            lifecycle.note_registry_view(view);
+            self.refresh.note_registry_view(view);
+        }
+    }
+
+    /// [`Self::refreshed`] on `lifecycle`, as [`SyncRegistry::noted`].
+    fn noted(
+        &self,
+        lifecycle: Arc<quil_engine::provers::lifecycle::ProverLifecycle>,
+    ) -> Arc<dyn Fn(u64, Option<u64>) + Send + Sync> {
+        let notes = self.clone();
+        Arc::new(move |sync, view| notes.refreshed(&lifecycle, sync, view))
+    }
+}
+
+/// Refreshes the prover registry (`refresh`) after the initial prover-tree
+/// sync `lifecycle` numbered `sync`, and notes it
+/// ([`RegistryViewNotes::refreshed`]) where that sync's data verified
+/// (`data_ok`), with the committed view (`committed_view`, read after the
+/// refresh): the registry's state is at least at that cursor. Whether the
+/// registry now holds verified data.
+async fn refresh_after_initial_sync(
+    refresh: impl FnOnce() -> quil_types::error::Result<()> + Send + 'static,
+    data_ok: bool,
+    committed_view: impl FnOnce() -> Option<u64>,
+    notes: &RegistryViewNotes,
+    lifecycle: &quil_engine::provers::lifecycle::ProverLifecycle,
+    sync: u64,
+) -> bool {
+    match tokio::task::spawn_blocking(refresh).await {
+        Ok(Ok(())) => {
+            if data_ok {
+                notes.refreshed(lifecycle, sync, committed_view());
+            }
+            data_ok
+        }
+        Ok(Err(error)) => {
+            warn!(%error, "prover registry refresh failed; lifecycle gate stays held");
+            false
+        }
+        Err(error) => {
+            warn!(%error, "prover registry refresh task failed; lifecycle gate stays held");
+            false
+        }
+    }
+}
+
 /// Runs the passes verified registry syncs owe, off the sync task: a pass can
 /// take minutes on a node with many seats, and awaited there it held the next
 /// pull, and with it the view every session and storage duty reads. A pass
@@ -1848,6 +1930,8 @@ pub(crate) struct ArchiveSyncArgs {
     pub exec_manager: Arc<quil_execution::ExecutionEngineManager>,
     pub worker_allocator: Arc<quil_engine::worker_allocator::WorkerAllocator>,
     pub prover_lifecycle: Arc<quil_engine::provers::lifecycle::ProverLifecycle>,
+    /// Where a refreshed prover registry is noted.
+    pub registry_notes: RegistryViewNotes,
     pub prover_registry: Arc<quil_execution::SharedProverRegistry>,
     pub worker_manager: Arc<dyn quil_engine::worker::WorkerManager>,
     pub coverage_monitor: Arc<quil_engine::coverage::CoverageMonitor>,
@@ -1961,6 +2045,9 @@ fn sequenced_ingest_hook(
         // The flag day's discard precedes the first GLOBAL frame from
         // activation, so no session frame it sequences is ever discarded.
         quil_engine::archive_ingest::lock_ingest(ingest).discard_legacy_history_at(frame_number)?;
+        // Each part's time, logged under `QUIL_MAT_STAGE_TIMING`: this runs
+        // between GLOBAL frames, and the next one waits for it.
+        let sequencing = std::time::Instant::now();
         let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
         let VouchedHeaders {
             shards: vouched,
@@ -1973,6 +2060,7 @@ fn sequenced_ingest_hook(
             frame_prover.as_ref(),
             prover_registry.as_ref(),
         );
+        let vouch = sequencing.elapsed();
         // Verify the frames' confidential proofs before taking the ingest:
         // a batch shield takes about two minutes, and while a backlog of
         // them verified under it, gossip ingest, its retry pass and the gap
@@ -1993,9 +2081,14 @@ fn sequenced_ingest_hook(
             .collect();
         quil_engine::archive_preverify::preverify_through(ingest, frame_number, &targets);
         drop(preverify);
+        let preverified = sequencing.elapsed();
         let mut ingest = quil_engine::archive_ingest::lock_ingest(ingest);
+        let locked = sequencing.elapsed();
         // Marked for the watchdog: gossip ingest waits for the lock this holds.
         let sequenced = probe::section(ProbeSection::SequencedIngest);
+        let headers_vouched: usize = vouched.values().map(|headers| headers.len()).sum();
+        let _ = quil_engine::archive_ingest::take_materialize_steps();
+        let _ = quil_hypergraph::take_commit_timing();
         let mut missing = Vec::new();
         for (address, headers) in vouched {
             let Some(&through) = headers.keys().max() else {
@@ -2011,6 +2104,20 @@ fn sequenced_ingest_hook(
             }
         }
         drop(sequenced);
+        if std::env::var_os("QUIL_MAT_STAGE_TIMING").is_some() {
+            log_sequenced_parts(
+                frame_number,
+                headers_vouched,
+                [
+                    vouch,
+                    preverified - vouch,
+                    locked - preverified,
+                    sequencing.elapsed() - locked,
+                ],
+                &quil_engine::archive_ingest::take_materialize_steps(),
+                &quil_hypergraph::take_commit_timing(),
+            );
+        }
         if missing.is_empty() && unheld_anchors.is_empty() {
             return Ok(true);
         }
@@ -2091,6 +2198,49 @@ struct VouchedHeaders {
 /// of a genuine header, whose certificate still verifies, requires nothing.
 ///
 /// [`GlobalIntrinsic::check_anchor_and_output`]: quil_execution::global_intrinsic::intrinsic::GlobalIntrinsic::check_anchor_and_output
+/// The parts of one GLOBAL frame's sequenced application-frame ingest
+/// (`QUIL_MAT_STAGE_TIMING`), which runs between GLOBAL frames: `parts` are
+/// the header checks, the proof preverify, the ingest lock wait and the
+/// materializations; `steps` and `commits` sum the materializations' steps
+/// and their CRDT commits' parts.
+fn log_sequenced_parts(
+    frame_number: u64,
+    headers: usize,
+    parts: [std::time::Duration; 4],
+    steps: &quil_engine::archive_ingest::MaterializeStepSum,
+    commits: &quil_hypergraph::CommitTiming,
+) {
+    let ms = |d: std::time::Duration| d.as_millis() as u64;
+    let [vouch, preverify, lock_wait, materialize] = parts;
+    tracing::info!(
+        frame = frame_number,
+        headers,
+        total_ms = ms(vouch + preverify + lock_wait + materialize),
+        vouch_ms = ms(vouch),
+        preverify_ms = ms(preverify),
+        lock_wait_ms = ms(lock_wait),
+        materialize_ms = ms(materialize),
+        app_frames = steps.frames,
+        empty_app_frames = steps.empty,
+        app_frames_ms = ms(steps.total),
+        app_preverify_ms = ms(steps.preverify),
+        app_pricing_ms = ms(steps.pricing),
+        app_process_ms = ms(steps.process),
+        app_commit_ms = ms(steps.commit),
+        crdt_commits = commits.commits,
+        crdt_commit_ms = ms(commits.total()),
+        crdt_lock_wait_ms = ms(commits.lock_wait),
+        crdt_setup_ms = ms(commits.setup),
+        crdt_shards_ms = ms(commits.prover_shard + commits.other_shards),
+        crdt_shards = commits.other_shard_count,
+        crdt_buckets_ms = ms(commits.buckets),
+        crdt_records_ms = ms(commits.records),
+        crdt_write_ms = ms(commits.write),
+        crdt_after_ms = ms(commits.after),
+        "MAT stage: application frames sequenced before this GLOBAL frame (header checks, proof preverify, ingest lock wait, materializations; app_commit_ms less crdt_commit_ms is the placed-coin fold and accumulator reports)"
+    );
+}
+
 fn vouched_shard_headers(
     frame: &quil_types::proto::global::GlobalFrame,
     frame_number: u64,
@@ -2100,26 +2250,38 @@ fn vouched_shard_headers(
     prover_registry: &quil_execution::SharedProverRegistry,
 ) -> VouchedHeaders {
     use quil_types::proto::global::message_request::Request;
+    use rayon::prelude::*;
     let mut vouched = VouchedHeaders {
         shards: Default::default(),
         unheld_anchors: Default::default(),
     };
-    for request in frame
+    let headers: Vec<&quil_types::proto::global::FrameHeader> = frame
         .requests
         .iter()
         .flat_map(|bundle| bundle.requests.iter())
-    {
-        let Some(Request::Shard(header)) = request.request.as_ref() else {
-            continue;
-        };
-        match vouch_shard_header(
-            header,
-            frame_number,
-            clock,
-            state,
-            frame_prover,
-            prover_registry,
-        ) {
+        .filter_map(|request| match request.request.as_ref() {
+            Some(Request::Shard(header)) => Some(header),
+            _ => None,
+        })
+        .collect();
+    // Each check only reads (the clock, committed state, the registry) and
+    // verifies a certificate, so the frame's headers are checked at once;
+    // their verdicts are taken in the frame's order, as one by one.
+    let verdicts: Vec<HeaderVouch> = headers
+        .par_iter()
+        .map(|header| {
+            vouch_shard_header(
+                header,
+                frame_number,
+                clock,
+                state,
+                frame_prover,
+                prover_registry,
+            )
+        })
+        .collect();
+    for (header, verdict) in headers.into_iter().zip(verdicts) {
+        match verdict {
             HeaderVouch::Vouched => {
                 vouched
                     .shards
@@ -2620,6 +2782,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         exec_manager,
         worker_allocator,
         prover_lifecycle,
+        registry_notes,
         prover_registry,
         worker_manager,
         coverage_monitor,
@@ -3280,6 +3443,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         {
             let pool = archive_pool.clone();
             let cs = clock_store.clone();
+            let verifier = frame_verifier.clone();
             // A blocked poller fetches and executes no GLOBAL frame; the
             // watchdog names where it is blocked.
             let poller_probe = super::stall_watch::watch(
@@ -3291,7 +3455,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                 let seed = seed.clone();
                 move |cancel| {
                     probe::task_probed(poller_probe, async move {
-                        quil_rpc::run_archive_poller(pool, cs, seed, poller_config, cancel).await;
+                        quil_rpc::run_archive_poller(
+                            pool,
+                            cs,
+                            seed,
+                            poller_config,
+                            verifier,
+                            cancel,
+                        )
+                        .await;
                         Ok(())
                     })
                 }
@@ -3308,6 +3480,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sync_pr = prover_registry.clone();
             let sync_wa = worker_allocator.clone();
             let sync_pl = prover_lifecycle.clone();
+            let sync_notes = registry_notes.clone();
             let sync_km = file_key_manager.clone();
             let sync_cs = clock_store.clone();
             let sync_fp = frame_prover.clone();
@@ -3432,29 +3605,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         false
                     }).await;
                     let Some(synced) = synced else { return Ok(()); };
-                    initial_sync_data_ok = synced;
-                    // Refresh prover registry from synced data
-                    let pr = sync_pr.clone();
-                    let hs2 = sync_hg.clone();
-                    match tokio::task::spawn_blocking(move || pr.refresh_from_store(hs2.as_ref())).await {
-                        Ok(Ok(())) => {
-                            if initial_sync_data_ok {
-                                // Its state is at least at the cursor committed with it.
-                                if let Some(view) = sync_cs.get_global_materialized_cursor() {
-                                    sync_pl.note_registry_view(view);
-                                }
-                                sync_pl.note_registry_synced(registry_sync);
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            initial_sync_data_ok = false;
-                            warn!(%error, "prover registry refresh failed; lifecycle gate stays held");
-                        }
-                        Err(error) => {
-                            initial_sync_data_ok = false;
-                            warn!(%error, "prover registry refresh task failed; lifecycle gate stays held");
-                        }
-                    }
+                    // Refresh the prover registry from the synced data.
+                    initial_sync_data_ok = refresh_after_initial_sync(
+                        {
+                            let (pr, hs) = (sync_pr.clone(), sync_hg.clone());
+                            move || pr.refresh_from_store(hs.as_ref())
+                        },
+                        synced,
+                        || sync_cs.get_global_materialized_cursor(),
+                        &sync_notes,
+                        &sync_pl,
+                        registry_sync,
+                    )
+                    .await;
                     // Reconstruct coverage streaks from synced prover
                     // data once at startup, before any frame-driven check.
                     // Without this, the first eviction pass after a
@@ -4332,14 +4495,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                     FinalizationStep::Published { frame, result } => {
                                                         // Consumed bundles leave the mempool
                                                         // only after publication.
-                                                        if !result.consumed_bundles.is_empty() {
-                                                            mc.mark_finalized(&result.consumed_bundles);
-                                                        }
-                                                        mc.mark_skipped(&result.skipped_bundles);
-                                                        if let Some(header) = frame.header.as_ref() {
-                                                            mc.note_finalized_frame(header.frame_number);
-                                                            if quil_types::consensus::global_committee_epoch(header.frame_number) == cf.rank_epoch() { mc.prune_after_finalization(header.rank); }
-                                                        }
+                                                        mc.learn_published(
+                                                            quil_engine::message_collector::Published {
+                                                                consumed: &result.consumed_bundles,
+                                                                skipped: &result.skipped_bundles,
+                                                                seat_parts: &result.seat_parts,
+                                                                frame: frame.header.as_ref().map(|h| (h.frame_number, h.rank)),
+                                                            },
+                                                            cf.rank_epoch(),
+                                                        );
                                                         pipeline.announce(&frame);
                                                         rebalance(&frame, next);
                                                         continue;
@@ -4405,14 +4569,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             probe::step(ProbeSection::MaterializerAtomic);
                                             match canonical_atomic_attempts(&m, &frame, attempts) {
                                                 Some(CanonicalAttempt::Published(result)) => {
-                                                    if !result.consumed_bundles.is_empty() {
-                                                        mc.mark_finalized(&result.consumed_bundles);
-                                                    }
-                                                    mc.mark_skipped(&result.skipped_bundles);
-                                                    if let Some(header) = frame.header.as_ref() {
-                                                        mc.note_finalized_frame(header.frame_number);
-                                                        if quil_types::consensus::global_committee_epoch(header.frame_number) == cf.rank_epoch() { mc.prune_after_finalization(header.rank); }
-                                                    }
+                                                    mc.learn_published(
+                                                        quil_engine::message_collector::Published {
+                                                            consumed: &result.consumed_bundles,
+                                                            skipped: &result.skipped_bundles,
+                                                            seat_parts: &result.seat_parts,
+                                                            frame: frame.header.as_ref().map(|h| (h.frame_number, h.rank)),
+                                                        },
+                                                        cf.rank_epoch(),
+                                                    );
                                                     if let Some(pipeline) = pipeline.as_ref() {
                                                         if pipeline.finish_legacy(&frame) {
                                                             pipeline.announce(&frame);
@@ -4445,16 +4610,22 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 // Consume the finalized frame's
                                                 // bundles from the mempool so they
                                                 // aren't re-proposed.
-                                                if !result.finalized_bundles.is_empty() {
-                                                    mc.mark_finalized(&result.finalized_bundles);
-                                                }
-                                                mc.mark_skipped(&result.skipped_bundles);
-                                                if m.last_materialized_frame() >= frame_number {
+                                                let in_place = m.last_materialized_frame() >= frame_number;
+                                                mc.learn_published(
+                                                    quil_engine::message_collector::Published {
+                                                        consumed: &result.finalized_bundles,
+                                                        skipped: &result.skipped_bundles,
+                                                        seat_parts: &result.seat_parts,
+                                                        frame: frame
+                                                            .header
+                                                            .as_ref()
+                                                            .filter(|_| in_place)
+                                                            .map(|h| (h.frame_number, h.rank)),
+                                                    },
+                                                    cf.rank_epoch(),
+                                                );
+                                                if in_place {
                                                     catch_up.record_in_place();
-                                                    if let Some(header) = frame.header.as_ref() {
-                                                        mc.note_finalized_frame(header.frame_number);
-                                                        if quil_types::consensus::global_committee_epoch(header.frame_number) == cf.rank_epoch() { mc.prune_after_finalization(header.rank); }
-                                                    }
                                                     // A consensus finalization that went
                                                     // through the legacy path is announced
                                                     // once it is materialized.
@@ -5141,18 +5312,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         Arc::new(move || lifecycle.set_sync_complete())
                     },
                     {
-                        let (registry, store, lifecycle) =
-                            (sync_pr.clone(), sync_hg.clone(), sync_pl.clone());
+                        let (registry, store) = (sync_pr.clone(), sync_hg.clone());
                         SyncRegistry {
                             refresh: Arc::new(move |capture: &dyn quil_types::store::SnapshotReadable| {
                                 registry.refresh_from_capture(store.as_ref(), capture)
                             }),
-                            noted: Arc::new(move |sync, view| {
-                                lifecycle.note_registry_synced(sync);
-                                if let Some(view) = view {
-                                    lifecycle.note_registry_view(view);
-                                }
-                            }),
+                            noted: sync_notes.noted(sync_pl.clone()),
                         }
                     },
                     sync_token.clone(),
@@ -5265,13 +5430,26 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             // has no other writer for the GLOBAL cursor after boot.
                             // Committee-session reads take the cursor and the
                             // authorization records from one snapshot, so it records
-                            // each root-verified sync, and the sync withholds the
-                            // committed view until then: the header binds the state
-                            // BEFORE its frame.
+                            // each root-verified sync, and the sync holds its records
+                            // from the committed view until then: the header binds
+                            // the state BEFORE its frame. Meanwhile those reads are
+                            // served the view from before the sync.
                             let record_view = !expected_root.is_empty()
                                 && sync_mat.is_none()
                                 && quil_types::consensus::committee_handoff_policy().is_some()
                                 && anchor.cursor.is_some();
+                            // Committee-session reads served the view from before
+                            // this pass's sync, or refused for want of one; logged
+                            // when the pass ends. Watched from here, the view is
+                            // kept though no read came before the sync.
+                            if record_view {
+                                if let Err(error) = sync_crdt.watch_whole_view(&[0xffu8; 32]) {
+                                    warn!(%error, registry_sync,
+                                        "could not keep the committed GLOBAL view from before this sync; \
+                                         committee-session reads may be refused while it installs");
+                                }
+                            }
+                            let view_reads = sync_crdt.whole_view_reads(&[0xffu8; 32]);
                             // Each archive pulled from under a pace watchdog; one
                             // serving below the floor is given up on for the next,
                             // a bounded number of times a pass.
@@ -5316,8 +5494,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         // captured header, even if gossip advanced during it.
                                         // Recorded with the end of the sync's hold in one
                                         // commit, before the registry refresh. A failure
-                                        // keeps the view withheld until a later verified
-                                        // sync records its cursor.
+                                        // keeps the view from before the sync until a later
+                                        // verified sync records its cursor.
                                         if let Some(frame) = anchor.cursor.filter(|_| record_view) {
                                             let crdt = sync_crdt.clone();
                                             let recorded = tokio::task::spawn_blocking(move || {
@@ -5338,15 +5516,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 Ok(Err(error)) => {
                                                     warn!(%error, frame, registry_sync,
                                                         "could not record the authenticated GLOBAL cursor; \
-                                                         committee-session reads wait until a later verified \
-                                                         sync records it");
+                                                         committee-session reads keep the view from before \
+                                                         this sync until a later verified sync records it");
                                                     continue;
                                                 }
                                                 Err(error) => {
                                                     warn!(%error, frame, registry_sync,
                                                         "recording the authenticated GLOBAL cursor failed; \
-                                                         committee-session reads wait until a later verified \
-                                                         sync records it");
+                                                         committee-session reads keep the view from before \
+                                                         this sync until a later verified sync records it");
                                                     continue;
                                                 }
                                             }
@@ -5517,6 +5695,53 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     peers = reconcile_peers.len(),
                                     "reconcile: no reachable peer holds the finalized prover root this round — will retry next cycle"
                                 );
+                            }
+                            if record_view {
+                                let reads = sync_crdt.whole_view_reads(&[0xffu8; 32]).since(view_reads);
+                                let duration_ms = pull_started.elapsed().as_millis() as u64;
+                                // How long the view from before a sync has been
+                                // served in place of the latest; none once a sync
+                                // recorded its cursor. It holds a store snapshot open.
+                                let prior_view_age_secs = match sync_crdt.prior_view_age(&[0xffu8; 32]) {
+                                    Ok(age) => age.map(|age| age.as_secs()),
+                                    Err(error) => {
+                                        warn!(%error, registry_sync,
+                                            "could not read how long the committed GLOBAL view from before \
+                                             a sync has been kept; its age is left out of the reconcile's end line");
+                                        None
+                                    }
+                                };
+                                let epoch_secs = quil_types::consensus::epoch_length_frames()
+                                    .saturating_mul(quil_types::consensus::ideal_frame_time_ms())
+                                    / 1000;
+                                if reads.refused == 0
+                                    && prior_view_age_secs.is_some_and(|age| age > epoch_secs)
+                                {
+                                    warn!(registry_sync, converged = reconcile_converged, duration_ms,
+                                        prior_view_reads = reads.prior, prior_view_age_secs = ?prior_view_age_secs,
+                                        epoch_secs,
+                                        "prover registry reconcile ended; committee-session reads have been served \
+                                         the committed GLOBAL view from before a sync for over an epoch: syncs keep \
+                                         failing to record their cursor, and the kept view holds a store snapshot \
+                                         open (disk use; compaction keeps what it supersedes). Check this node's archive sync \
+                                         warnings (archives unreachable or too slow, cursor record failures); the \
+                                         next recorded sync releases it");
+                                } else if reads.refused == 0 {
+                                    info!(registry_sync, converged = reconcile_converged, duration_ms,
+                                        prior_view_reads = reads.prior, prior_view_age_secs = ?prior_view_age_secs,
+                                        "prover registry reconcile ended; committee-session reads were served \
+                                         a committed GLOBAL view throughout, prior_view_reads of them the one \
+                                         from before its sync");
+                                } else {
+                                    warn!(registry_sync, converged = reconcile_converged, duration_ms,
+                                        prior_view_reads = reads.prior, refused_reads = reads.refused,
+                                        prior_view_age_secs = ?prior_view_age_secs,
+                                        "prover registry reconcile ended; committee-session reads were refused \
+                                         while its sync installed: no committed GLOBAL view from before it was \
+                                         kept, as after a restart during a sync. Members waited for their parent \
+                                         and may have refused proposals as 'parent unavailable'; the next \
+                                         recorded sync ends it");
+                                }
                             }
                             let committed_view = sync_cs.get_global_materialized_cursor();
                             if let Some(view) = committed_view {
@@ -6965,6 +7190,128 @@ mod validation_tests {
         assert_eq!(refreshes.load(Ordering::SeqCst), 2);
     }
 
+    /// A prover lifecycle on test workers and registry.
+    fn test_lifecycle() -> Arc<quil_engine::provers::lifecycle::ProverLifecycle> {
+        let allocator = Arc::new(quil_engine::worker_allocator::WorkerAllocator::new(
+            Arc::new(quil_engine::test_support::TestWorkerManager::new()),
+            Arc::new(quil_engine::test_support::TestProverRegistry::new()),
+            vec![0xAA; 32],
+        ));
+        Arc::new(quil_engine::provers::lifecycle::ProverLifecycle::new(
+            vec![0xAA; 32],
+            allocator,
+            Arc::new(quil_engine::halt_state::HaltState::new()),
+            quil_engine::current_frame::CurrentFrame::new(),
+            quil_engine::provers::proposer::Strategy::RewardGreedy,
+        ))
+    }
+
+    /// A regular node's notes mark its registry pulled when made, before its
+    /// workers start; an archive's do not.
+    #[test]
+    fn a_regular_nodes_registry_notes_mark_it_pulled_when_made() {
+        for archive_mode in [false, true] {
+            let refresh = Arc::new(quil_engine::global_view_refresh::ViewRefresh::default());
+            let _notes = RegistryViewNotes::new(refresh.clone(), archive_mode);
+            assert_eq!(
+                refresh.registry_pulled(),
+                !archive_mode,
+                "NOTES-PULLED: archive mode {archive_mode}"
+            );
+        }
+    }
+
+    /// A verified sync's refreshed registry is noted where this node's
+    /// storage settlements read its view, through the node's notes: the
+    /// view is the pass's cursor once the registry is refreshed, on the sync
+    /// task or deferred to the pass, and unchanged after a failed refresh.
+    #[tokio::test]
+    async fn a_refreshed_registry_notes_its_view_where_settlements_read_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let refresh = Arc::new(quil_engine::global_view_refresh::ViewRefresh::default());
+        let notes = RegistryViewNotes::new(refresh.clone(), false);
+        let fail = Arc::new(AtomicBool::new(false));
+        let reconciles = SyncReconciles::with_registry(
+            false,
+            Arc::new(|anchor: &RegistrySyncAnchor| Ok(anchor.cursor)),
+            Arc::new(|| {}),
+            SyncRegistry {
+                refresh: {
+                    let fail = fail.clone();
+                    Arc::new(move |_: &dyn quil_types::store::SnapshotReadable| {
+                        if fail.load(Ordering::SeqCst) {
+                            Err(quil_types::error::QuilError::Store("unreadable".into()))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                },
+                noted: notes.noted(test_lifecycle()),
+            },
+            tokio_util::sync::CancellationToken::new(),
+        );
+        assert_eq!(refresh.registry_view(), None, "premise: no view noted yet");
+        // Sync, whether its refresh fails, whether it is deferred to the
+        // pass, and the view noted after it.
+        for (sync, fails, defer, want) in [
+            (1u64, false, false, Some(2101)),
+            (2, true, false, Some(2101)),
+            (3, false, true, Some(2103)),
+            (4, true, true, Some(2103)),
+        ] {
+            fail.store(fails, Ordering::SeqCst);
+            let mut pass = sync_pass(2100 + sync);
+            pass.registry_sync = sync;
+            let capture: quil_types::error::Result<Arc<dyn quil_types::store::SnapshotReadable>> =
+                Ok(Arc::new(EmptyCapture));
+            let settled = settle_verified_sync(&reconciles, capture, pass, defer).await;
+            reconciles.wait_idle().await;
+            assert_eq!(
+                (settled.is_some(), refresh.registry_view()),
+                (defer || !fails, want),
+                "VIEW-UNNOTED: sync {sync} at view {}, refresh fails {fails}, deferred {defer}",
+                2100 + sync
+            );
+        }
+    }
+
+    /// The initial sync's refresh notes the committed view where this node's
+    /// storage settlements read it, once its data verified and the refresh
+    /// succeeded; else it notes nothing and the registry holds no verified
+    /// data.
+    #[tokio::test]
+    async fn the_initial_sync_notes_its_view_where_settlements_read_it() {
+        for (data_ok, fails, want) in [
+            (true, false, Some(2100)),
+            (true, true, None),
+            (false, false, None),
+        ] {
+            let refresh = Arc::new(quil_engine::global_view_refresh::ViewRefresh::default());
+            let notes = RegistryViewNotes::new(refresh.clone(), false);
+            let lifecycle = test_lifecycle();
+            let verified = refresh_after_initial_sync(
+                move || {
+                    if fails {
+                        Err(quil_types::error::QuilError::Store("unreadable".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                data_ok,
+                || Some(2100),
+                &notes,
+                &lifecycle,
+                lifecycle.begin_registry_sync(),
+            )
+            .await;
+            assert_eq!(
+                (verified, refresh.registry_view()),
+                (data_ok && !fails, want),
+                "INITIAL-UNNOTED: data verified {data_ok}, refresh fails {fails}"
+            );
+        }
+    }
+
     /// Shutdown waits for the running pass and starts no waiting one.
     #[tokio::test]
     async fn shutdown_waits_for_the_running_pass_and_starts_no_other() {
@@ -8218,5 +8565,50 @@ mod global_activation_tests {
         assert!(
             !await_global_allocation(&other, &prover, &cancel, Duration::from_millis(20)).await
         );
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    /// The three arms that publish a finalized GLOBAL frame, each with what
+    /// a test says when it drops the parts: the atomic step, the canonical
+    /// attempt and the in-place materialization.
+    const ARMS: [(&str, &str); 3] = [
+        (
+            "FinalizationStep::Published { frame, result } => {",
+            "ARCHIVE-PUBLISH-1: the atomic step published without its seat parts",
+        ),
+        (
+            "Some(CanonicalAttempt::Published(result)) => {",
+            "ARCHIVE-PUBLISH-2: the canonical attempt published without its seat parts",
+        ),
+        (
+            "match m.materialize(&frame) {",
+            "ARCHIVE-PUBLISH-3: the in-place execution published without its seat parts",
+        ),
+    ];
+
+    /// Each arm that publishes a GLOBAL frame tells the mempool the seat
+    /// parts the frame applied, so their proofs leave it on every path;
+    /// the arms are driven only by the live sync loop, so this reads them.
+    #[test]
+    fn every_publishing_arm_releases_the_seat_parts_it_applied() {
+        let source = include_str!("archive_sync.rs");
+        let code = &source[..source.find("\nmod fh_r1_tests;").unwrap()];
+        assert_eq!(
+            code.matches("mc.learn_published(").count(),
+            ARMS.len(),
+            "ARCHIVE-PUBLISH: a publishing arm was added or removed"
+        );
+        for (arm, dropped) in ARMS {
+            let start = code.find(arm).unwrap();
+            let end = start + code[start..].find("cf.rank_epoch()").unwrap();
+            let region = &code[start..end];
+            assert!(
+                region.contains("mc.learn_published(")
+                    && region.contains("seat_parts: &result.seat_parts,"),
+                "{dropped}"
+            );
+        }
     }
 }

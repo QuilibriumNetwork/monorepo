@@ -331,6 +331,7 @@ impl AppShardService for AppShardRpcServer {
             .await?
             .into_inner();
         Ok(Response::new(global::ListShardCoinsResponse {
+            change_cursor: page.change_cursor,
             network: page.network,
             snapshot_id: page.snapshot_id,
             root_record: page.root_record,
@@ -348,6 +349,40 @@ impl AppShardService for AppShardRpcServer {
                 .collect(),
             cursor: page.cursor,
             has_more: page.has_more,
+        }))
+    }
+
+    async fn list_shard_coin_changes(
+        &self,
+        request: Request<global::ListShardCoinChangesRequest>,
+    ) -> Result<Response<global::ListShardCoinChangesResponse>, Status> {
+        let req = request.into_inner();
+        let page = self
+            .reads
+            .list_coin_changes(Request::new(node::ListCoinChangesRequest {
+                domain: req.domain,
+                cursor: req.cursor,
+                max_coins: req.max_coins,
+            }))
+            .await?
+            .into_inner();
+        Ok(Response::new(global::ListShardCoinChangesResponse {
+            network: page.network,
+            coins: page
+                .coins
+                .into_iter()
+                .map(|coin| global::ShardCoin {
+                    address: coin.address,
+                    frame_number: coin.frame_number,
+                    owner: coin.owner,
+                    commitment: coin.commitment,
+                    memo: coin.memo,
+                    position: coin.position,
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
+            reset: page.reset,
         }))
     }
 
@@ -923,5 +958,87 @@ mod frame_read_tests {
             "an outgoing history read ran with every frame read slot taken, outside the \
              frame read bound: {outcome:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pruned_frame_tests {
+    use super::*;
+
+    /// A regular master whose copy of a served shard was pruned to its
+    /// window still serves the shard's latest frame and every frame in the
+    /// window, and answers a frame below it as absent, never an error, so
+    /// a peer asks its next endpoint.
+    #[tokio::test]
+    async fn a_pruned_master_serves_its_window_and_none_below() {
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+        let filter = vec![0x21; 35];
+        for n in 1..=400u64 {
+            let frame = global::AppShardFrame {
+                header: Some(global::FrameHeader {
+                    address: filter.clone(),
+                    frame_number: n,
+                    timestamp: 1_000 + n as i64,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            clock
+                .store_shard_clock_frame_for_serving(&[n as u8; 32], &frame)
+                .unwrap();
+        }
+        let window = quil_store::ServedWindow {
+            keep_frames: 256,
+            stamped_before_ms: 1_000_000,
+            estimate: false,
+        };
+        let view = quil_store::ShardView {
+            served: &|_| true,
+            committed_tip: &|_| Some(1_000),
+            held_from: &|_| None,
+            at_deletion: &|_| {
+                Some(quil_store::ShardNow {
+                    served: true,
+                    keep_from: Some(1_000),
+                })
+            },
+            barrier: None,
+        };
+        let pruned = clock
+            .prune_shard_frames(&view, 0, Some(&window), None, usize::MAX, false)
+            .unwrap();
+        assert_eq!(pruned.frames(), 143, "the frames below the window go");
+        let server = AppShardRpcServer::new(clock);
+        let ask = |frame_number| {
+            let request = Request::new(global::GetAppShardFrameRequest {
+                filter: filter.clone(),
+                frame_number,
+            });
+            let server = &server;
+            async move {
+                server.get_app_shard_frame(request).await.map(|response| {
+                    response
+                        .into_inner()
+                        .frame
+                        .and_then(|frame| frame.header)
+                        .map(|header| header.frame_number)
+                })
+            }
+        };
+
+        assert_eq!(ask(0).await.unwrap(), Some(400), "the latest frame");
+        assert_eq!(ask(300).await.unwrap(), Some(300));
+        assert_eq!(
+            ask(144).await.unwrap(),
+            Some(144),
+            "the window's lowest frame"
+        );
+        assert_eq!(
+            ask(143).await.unwrap(),
+            None,
+            "a frame below the window is absent"
+        );
+        assert_eq!(ask(1).await.unwrap(), None);
     }
 }

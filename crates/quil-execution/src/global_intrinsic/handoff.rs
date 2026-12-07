@@ -1202,7 +1202,9 @@ impl Records for HypergraphState {
 }
 
 /// Why [`CommittedView::capture`] refuses while an archive state sync of the
-/// GLOBAL shard has installed some of its chunks but not the last.
+/// GLOBAL shard has installed some of its chunks but not the last, or is
+/// held until its cursor is recorded, and no view from before it was kept
+/// (`HypergraphCrdt::capture_whole_snapshot`).
 pub const GLOBAL_SYNC_IN_PROGRESS: &str = "global state sync in progress";
 
 /// Whether `error` is [`CommittedView::capture`]'s wait for a GLOBAL state
@@ -1226,7 +1228,15 @@ impl CommittedView {
             quil_types::thread_probe::section(quil_types::thread_probe::Section::GlobalViewCapture);
         HypergraphState::new(crdt.clone())
             .require_full_domain_coverage(&GLOBAL_INTRINSIC_ADDRESS)?;
-        let snapshot = crdt.capture_committed_snapshot()?;
+        // Archive state sync installs the GLOBAL tree in bounded chunks, each
+        // its own commit, and a regular node's verified sync holds it until
+        // its cursor is recorded. Until then the records mix the old state
+        // with part of the new (a head whose session is not in yet, or an old
+        // head whose status already closed) or pair the new with the cursor
+        // from before them. The view from before the sync is served instead,
+        // cursor and records together.
+        let quil_hypergraph::crdt::WholeSnapshot { snapshot, served } =
+            crdt.capture_whole_snapshot(&GLOBAL_INTRINSIC_ADDRESS)?;
         let bytes = snapshot
             .read_record(&quil_store::encoding::global_materialized_cursor_key())?
             .ok_or_else(|| {
@@ -1240,14 +1250,8 @@ impl CommittedView {
                 .try_into()
                 .map_err(|_| QuilError::Store("corrupt global handoff snapshot cursor".into()))?,
         );
-        // Archive state sync installs the GLOBAL tree in bounded chunks, each
-        // its own commit. Until the last one lands, the records mix the old
-        // state with part of the new: a head whose session is not in yet, or
-        // an old head whose status already closed.
-        if quil_hypergraph::crdt::snapshot_sync_incomplete(
-            snapshot.as_ref(),
-            &GLOBAL_INTRINSIC_ADDRESS,
-        )? {
+        // No view from before the sync was kept, as after a restart in one.
+        if served == quil_hypergraph::crdt::WholeServed::Incomplete {
             return Err(QuilError::ExecutionUnavailable(
                 GLOBAL_SYNC_IN_PROGRESS.into(),
             ));

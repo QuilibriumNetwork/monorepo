@@ -24,6 +24,8 @@ pub const CONSENSUS: u8 = 0x0C;
 /// `[STORAGE_REPLICA][epoch:u64 BE][leaf_id]` (epoch-first so dropping a stale
 /// epoch is a single `delete_range`). Rust-only (no Go counterpart).
 pub const STORAGE_REPLICA: u8 = 0x0D;
+/// Explorer's per-vertex token supply contributions. Rust-only local index.
+pub const EXPLORER_SUPPLY: u8 = 0x0E;
 /// Sub-discriminators under CONSENSUS — match Go's
 /// `node/store/constants.go:178-179`. The Rust consensus store
 /// historically wrote these at top-level prefixes 0x01/0x02 which
@@ -119,6 +121,11 @@ pub const CLOCK_SHARD_ACCUMULATOR_REPORT: u8 = 0xF4;
 /// Per-shard-frame spend entries recorded at materialization; later headers
 /// relay them for the global commit.
 pub const CLOCK_SHARD_FRAME_SPENDS: u8 = 0xF3;
+/// Node-local Coin feed route table under the clock keyspace. The `q` tag is
+/// reserved so disjoint writes cannot overlap another clock record family.
+pub const CLOCK_COIN_FEED_ROUTE_CACHE: u8 = b'q';
+pub const COIN_FEED_ROUTE_TAGS: &[[u8; 2]] = &[[CLOCK_FRAME, CLOCK_COIN_FEED_ROUTE_CACHE]];
+pub const COIN_FEED_ROUTES_KEY: &[u8] = b"\x00quil/node/coin-feed-proxy/routes/v1";
 
 pub const INDEX_EARLIEST: u8 = 0x10;
 pub const INDEX_LATEST: u8 = 0x20;
@@ -830,6 +837,33 @@ pub fn prover_registry_row_prefixes() -> Vec<(&'static str, Vec<u8>)> {
         }
     }
     prefixes
+}
+
+/// The phase index (0 adds, 1 removes) and data address of the prover-shard
+/// vertex row a store key writes: one of [`prover_registry_row_prefixes`]
+/// followed by the address, then, versioned, its version. `None` for any
+/// other key, including one under those prefixes of another length.
+pub fn prover_registry_row_of_key(key: &[u8]) -> Option<(usize, [u8; 32])> {
+    static PREFIXES: std::sync::OnceLock<Vec<(usize, usize, Vec<u8>)>> = std::sync::OnceLock::new();
+    let prefixes = PREFIXES.get_or_init(|| {
+        prover_registry_row_prefixes()
+            .into_iter()
+            .map(|(phase, prefix)| {
+                let index = usize::from(phase == "removes");
+                let versioned = prefix.first() == Some(&HG_VERTEX_DATA_V2);
+                (
+                    index,
+                    prefix.len() + 32 + if versioned { 8 } else { 0 },
+                    prefix,
+                )
+            })
+            .collect()
+    });
+    let (phase, _, prefix) = prefixes
+        .iter()
+        .find(|(_, len, prefix)| key.len() == *len && key.starts_with(prefix))?;
+    let address = key.get(prefix.len()..prefix.len() + 32)?.try_into().ok()?;
+    Some((*phase, address))
 }
 
 /// `…vk_prefix ‖ version_be(8)` — the full MVCC key for one vertex at one version.

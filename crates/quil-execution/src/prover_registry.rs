@@ -49,6 +49,8 @@ use registry_budget::{collect_legacy, RegistryBudget};
 pub use registry_budget::{RegistryLimits, RegistryUsage};
 #[path = "registry_rows.rs"]
 mod registry_rows;
+pub(crate) use registry_rows::HeldRow;
+pub use registry_rows::KnownRow;
 use registry_rows::RegistryRows;
 #[path = "prover_registry_penalties.rs"]
 mod penalties;
@@ -1839,6 +1841,16 @@ pub(crate) struct RegistryUpdateTiming {
     pub decode: std::cell::Cell<std::time::Duration>,
     pub copy: std::cell::Cell<std::time::Duration>,
     pub rebuild: std::cell::Cell<std::time::Duration>,
+    /// Rows the branch's version batches answered without a store read, and
+    /// rows they looked up in the store.
+    pub rows_unread: u64,
+    pub rows_sought: u64,
+    /// Bytes the branch's newest-key record held after the update, and the
+    /// reads it refused to keep at its cap since its view was captured.
+    pub memo_bytes: usize,
+    pub memo_refused: u64,
+    /// The update's reads on the publishing thread.
+    pub reads: quil_forest::store_io::ThreadReads,
 }
 
 fn measure<T>(time: Option<&std::cell::Cell<std::time::Duration>>, work: impl FnOnce() -> T) -> T {
@@ -2340,7 +2352,18 @@ impl SharedProverRegistry {
     pub(crate) fn update_written_rows_timed(
         &self,
         store: &dyn HypergraphStore,
+        timing: Option<&mut RegistryUpdateTiming>,
+    ) -> QuilResult<RegistryCatchUp> {
+        self.update_written_rows_holding(store, timing, None)
+    }
+
+    /// [`Self::update_written_rows_timed`], taking each written row `held`
+    /// answers for `store`'s view instead of reading it there.
+    pub(crate) fn update_written_rows_holding(
+        &self,
+        store: &dyn HypergraphStore,
         mut timing: Option<&mut RegistryUpdateTiming>,
+        held: Option<registry_rows::HeldRow<'_>>,
     ) -> QuilResult<RegistryCatchUp> {
         if let Some(t) = timing.as_mut() {
             t.mode = "full";
@@ -2378,7 +2401,13 @@ impl SharedProverRegistry {
                     return Ok(RegistryCatchUp::Current);
                 }
                 if guard
-                    .update_rows(snapshot.as_ref(), &written, *limits, timing.as_deref_mut())
+                    .update_rows_holding(
+                        snapshot.as_ref(),
+                        &written,
+                        *limits,
+                        timing.as_deref_mut(),
+                        held,
+                    )
                     .map_err(unavailable)?
                 {
                     if let Some(t) = timing.as_mut() {
@@ -2417,6 +2446,17 @@ impl SharedProverRegistry {
         store: &dyn HypergraphStore,
         written_since: impl FnOnce(u64, u64) -> Option<Vec<Vec<u8>>>,
     ) -> QuilResult<RegistryCatchUp> {
+        self.catch_up_knowing(store, written_since, None)
+    }
+
+    /// [`Self::catch_up`], taking each written row from `known` where it
+    /// answers for the catch-up's snapshot, instead of reading it there.
+    pub fn catch_up_knowing(
+        &self,
+        store: &dyn HypergraphStore,
+        written_since: impl FnOnce(u64, u64) -> Option<Vec<Vec<u8>>>,
+        known: Option<KnownRow<'_>>,
+    ) -> QuilResult<RegistryCatchUp> {
         if self.execution_binding.is_some() {
             return Ok(RegistryCatchUp::Skipped);
         }
@@ -2447,7 +2487,13 @@ impl SharedProverRegistry {
                     Some((point, RegistryCatchUp::Current))
                 }
                 (Some(point), Some(written)) => guard
-                    .update_rows(snapshot.as_ref(), written, RegistryLimits::UNBOUNDED, None)?
+                    .update_rows_knowing(
+                        snapshot.as_ref(),
+                        written,
+                        RegistryLimits::UNBOUNDED,
+                        None,
+                        known,
+                    )?
                     .then_some((
                         point,
                         RegistryCatchUp::Updated {
@@ -2803,7 +2849,7 @@ fn log_local_prover_diff(before: Option<&ProverInfo>, after: Option<&ProverInfo>
             for (filter, alloc) in &after_map {
                 match before_map.get(filter) {
                     None => log_local_alloc_appear(alloc),
-                    Some(prev) => log_local_alloc_diff(prev, alloc),
+                    Some(prev) => log_local_alloc_diff(&a.address, prev, alloc),
                 }
             }
             for (filter, prev) in &before_map {
@@ -2820,6 +2866,9 @@ fn log_local_prover_diff(before: Option<&ProverInfo>, after: Option<&ProverInfo>
     }
 }
 
+/// The appear line is a state dump (every restart logs each retained
+/// allocation), so a leave that departed long ago shows its frames here and
+/// logs no leave event; 0 is unset, as in the other frame fields.
 fn log_local_alloc_appear(alloc: &ProverAllocationInfo) {
     tracing::info!(
         filter = %hex::encode(&alloc.confirmation_filter),
@@ -2829,12 +2878,42 @@ fn log_local_alloc_appear(alloc: &ProverAllocationInfo) {
         kick_frame = alloc.kick_frame_number,
         join_confirm_frame = alloc.join_confirm_frame_number,
         join_reject_frame = alloc.join_reject_frame_number,
+        leave_confirm_frame = alloc.leave_confirm_frame_number,
+        departs_at_frame = departs_at_frame(alloc).unwrap_or(0),
         last_active_frame = alloc.last_active_frame_number,
         "local prover allocation appeared"
     );
 }
 
-fn log_local_alloc_diff(prev: &ProverAllocationInfo, new: &ProverAllocationInfo) {
+/// The frame a leaving allocation departs at: the start of its
+/// `departure_epoch`, where `effective_status` turns it `ExpiredLeaving`.
+fn departs_at_frame(alloc: &ProverAllocationInfo) -> Option<u64> {
+    alloc
+        .departure_epoch()
+        .map(quil_types::consensus::epoch_start_frame)
+}
+
+/// Logs a leave confirmed just now (the allocation diff saw the confirm
+/// change) with the frame it departs at. A leave not (or no longer)
+/// confirmed logs nothing.
+fn log_leave_confirmed(prover: &[u8], alloc: &ProverAllocationInfo) {
+    if alloc.leave_confirm_frame_number == 0 {
+        return;
+    }
+    let Some(departs_at_frame) = departs_at_frame(alloc) else {
+        return;
+    };
+    tracing::info!(
+        prover = %hex::encode(prover),
+        allocation = %hex::encode(&alloc.vertex_address),
+        filter = %hex::encode(&alloc.confirmation_filter),
+        confirm_frame = alloc.leave_confirm_frame_number,
+        departs_at_frame,
+        "leave confirmed; departs at departs_at_frame"
+    );
+}
+
+fn log_local_alloc_diff(prover: &[u8], prev: &ProverAllocationInfo, new: &ProverAllocationInfo) {
     if prev.status != new.status {
         tracing::info!(
             filter = %hex::encode(&new.confirmation_filter),
@@ -2876,12 +2955,7 @@ fn log_local_alloc_diff(prev: &ProverAllocationInfo, new: &ProverAllocationInfo)
         );
     }
     if prev.leave_confirm_frame_number != new.leave_confirm_frame_number {
-        tracing::info!(
-            filter = %hex::encode(&new.confirmation_filter),
-            prev = prev.leave_confirm_frame_number,
-            new = new.leave_confirm_frame_number,
-            "local allocation leave_confirm_frame_number changed"
-        );
+        log_leave_confirmed(prover, new);
     }
     if prev.kick_frame_number != new.kick_frame_number {
         tracing::info!(
@@ -7158,6 +7232,149 @@ mod tests {
             epoch,
             ring: 0,
             vertex_address: Vec::new(),
+        }
+    }
+
+    /// Records the fields of each info event it sees, one line per event.
+    #[derive(Clone, Default)]
+    struct InfoLines(Arc<std::sync::Mutex<Vec<String>>>);
+    struct Text<'a>(&'a mut String);
+    impl tracing::field::Visit for Text<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+    impl tracing::Subscriber for InfoLines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::INFO {
+                let mut line = String::new();
+                event.record(&mut Text(&mut line));
+                self.0.lock().unwrap().push(line);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A confirmed leave of a local allocation says, in one info line, who
+    /// leaves which shard, the confirm frame and the frame it departs at:
+    /// the first frame of the epoch after the confirm, where
+    /// `effective_status` turns it `ExpiredLeaving`.
+    #[test]
+    fn a_confirmed_leave_logs_its_departure_frame() {
+        let len = quil_types::consensus::epoch_length_frames();
+        let confirm = 3 * len + 5;
+        let filter = vec![0xAB; 32];
+        let prev = leaving_alloc(filter.clone(), 3, 2 * len + 7, 0);
+        let mut new = leaving_alloc(filter, 3, 2 * len + 7, confirm);
+        new.vertex_address = vec![0xCD; 32];
+        let departs = 4 * len;
+        assert_eq!(new.effective_status(departs - 1), EffectiveStatus::Leaving);
+        assert_eq!(
+            new.effective_status(departs),
+            EffectiveStatus::ExpiredLeaving
+        );
+
+        let lines = InfoLines::default();
+        tracing::subscriber::with_default(lines.clone(), || {
+            log_local_alloc_diff(&[0xEF; 32], &prev, &new);
+            // A confirm cleared by a reused filter is no confirmed leave.
+            log_local_alloc_diff(&[0xEF; 32], &new, &prev);
+        });
+        let lines = lines.0.lock().unwrap().clone();
+        eprintln!("REACH leave-confirmed {} lines", lines.len());
+        assert_eq!(lines.len(), 1, "leave lines: {lines:?}");
+        assert_leave_line(&lines[0], confirm, departs);
+    }
+
+    /// The leave line of prover 0xEF.., allocation 0xCD.. on shard 0xAB...
+    fn assert_leave_line(line: &str, confirm: u64, departs: u64) {
+        for field in [
+            "message=leave confirmed; departs at departs_at_frame ".to_string(),
+            format!("prover={} ", hex::encode([0xEF; 32])),
+            format!("allocation={} ", hex::encode([0xCD; 32])),
+            format!("filter={} ", hex::encode([0xAB; 32])),
+            format!("confirm_frame={confirm} "),
+            format!("departs_at_frame={departs} "),
+        ] {
+            assert!(
+                line.contains(&field),
+                "{field:?} missing from the leave line {line:?}"
+            );
+        }
+    }
+
+    /// Every restart logs each retained allocation as appearing (the
+    /// registry refresh diffs no prover to the prover, or a prover without
+    /// the allocation to one with it), and a confirmed leave keeps its
+    /// Leaving status after it departs. So the appear line carries the
+    /// leave's frames, and a leave that departed long ago logs no leave
+    /// event.
+    #[test]
+    fn a_restart_logs_a_departed_leave_on_its_appear_line_only() {
+        let len = quil_types::consensus::epoch_length_frames();
+        let confirm = 3 * len + 5;
+        let mut departed = leaving_alloc(vec![0xAB; 32], 3, 2 * len + 7, confirm);
+        departed.vertex_address = vec![0xCD; 32];
+        let departs = 4 * len;
+        assert_eq!(
+            departed.effective_status(departs - 1),
+            EffectiveStatus::Leaving
+        );
+        assert_eq!(
+            departed.effective_status(departs + 100 * len),
+            EffectiveStatus::ExpiredLeaving
+        );
+        let after = ProverInfo {
+            public_key: Vec::new(),
+            address: vec![0xEF; 32],
+            status: ProverStatus::Active,
+            kick_frame_number: 0,
+            allocations: vec![departed],
+            available_storage: 0,
+            seniority: 0,
+            delegate_address: Vec::new(),
+        };
+        let without = ProverInfo {
+            allocations: Vec::new(),
+            ..after.clone()
+        };
+
+        for before in [None, Some(&without)] {
+            let lines = InfoLines::default();
+            tracing::subscriber::with_default(lines.clone(), || {
+                log_local_prover_diff(before, Some(&after));
+            });
+            let lines = lines.0.lock().unwrap().clone();
+            eprintln!("REACH leave-confirmed appear {} lines", lines.len());
+            assert!(
+                !lines.iter().any(|l| l.contains("message=leave confirmed")),
+                "leave event on the appear path: {lines:?}"
+            );
+            let appear: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("message=local prover allocation appeared"))
+                .collect();
+            assert_eq!(appear.len(), 1, "appear lines: {lines:?}");
+            for field in [
+                format!("filter={} ", hex::encode([0xAB; 32])),
+                format!("leave_confirm_frame={confirm} "),
+                format!("departs_at_frame={departs} "),
+            ] {
+                assert!(
+                    appear[0].contains(&field),
+                    "{field:?} missing from the appear line {:?}",
+                    appear[0]
+                );
+            }
         }
     }
 

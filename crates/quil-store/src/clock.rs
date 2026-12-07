@@ -468,6 +468,47 @@ impl RocksClockStore {
         Ok(frame)
     }
 
+    /// Whether the canonical record at `frame`'s height already holds its
+    /// block: the frame itself, or the same header and requests under
+    /// another finalization certificate while the stored record carries one
+    /// that `verified` accepts. Each committee member aggregates its own
+    /// certificate of a block and any of them authenticates it, so storing
+    /// another changes no state; it only advances the store's sequence under
+    /// an in-flight atomic GLOBAL execution, which then falls back and
+    /// executes again. A record stored without checking its certificate (no
+    /// committee known then, or a legacy signature) is not held, so a later
+    /// copy still replaces it. `verified` sees the stored header only.
+    pub fn holds_global_block(
+        &self,
+        frame: &global::GlobalFrame,
+        verified: impl FnOnce(&global::GlobalFrameHeader) -> bool,
+    ) -> bool {
+        let Some(header) = frame.header.as_ref() else {
+            return false;
+        };
+        let Ok(stored) = self.get_global_frame(header.frame_number) else {
+            return false;
+        };
+        if stored == *frame {
+            return true;
+        }
+        let Some(stored_header) = stored.header.as_ref() else {
+            return false;
+        };
+        let certified = stored_header
+            .public_key_signature_bls48581
+            .as_ref()
+            .is_some_and(|s| !s.signature.is_empty());
+        let uncertified = |h: &global::GlobalFrameHeader| global::GlobalFrameHeader {
+            public_key_signature_bls48581: None,
+            ..h.clone()
+        };
+        certified
+            && stored.requests == frame.requests
+            && uncertified(stored_header) == uncertified(header)
+            && verified(stored_header)
+    }
+
     /// The canonical global frame's header alone: from the frame cache when
     /// it holds the frame, else the header key, never its request bundles.
     pub fn get_global_frame_header(&self, frame_number: u64) -> Result<global::GlobalFrameHeader> {
@@ -972,7 +1013,9 @@ mod retention;
 pub use retention::{CandidatePrune, StagedFrameCleanup};
 #[path = "shard_frame_retention.rs"]
 mod shard_retention;
-pub use shard_retention::{KeptShard, PrunedShard, UnservedFramePrune};
+pub use shard_retention::{
+    KeptShard, PrunedShard, ServedWindow, ShardFramePrune, ShardNow, ShardView, TipLag,
+};
 
 #[cfg(test)]
 mod writer_hold_tests {
@@ -1960,6 +2003,54 @@ mod tests {
         );
     }
 
+    /// The highest certified candidate in a range, found from headers alone:
+    /// candidates without a certificate (proposals and votes) above it are
+    /// passed over, the range bounds it, and none in range answers `None`.
+    #[test]
+    fn the_highest_certified_candidate_passes_over_uncertified_ones() {
+        use store::ClockStore;
+        let s = test_db();
+        let candidate = |n: u64, certified: bool| {
+            let mut frame = cached_frame(n);
+            let header = frame.header.as_mut().unwrap();
+            header.output = vec![n as u8; 516];
+            header.public_key_signature_bls48581 =
+                certified.then(|| quil_types::proto::keys::Bls48581AggregateSignature {
+                    signature: vec![7; 74],
+                    ..Default::default()
+                });
+            frame.requests = vec![global::MessageBundle::default(); 2];
+            frame
+        };
+        assert_eq!(
+            s.highest_certified_global_clock_frame_candidate(0, u64::MAX)
+                .unwrap(),
+            None
+        );
+        for (n, certified) in [(10, true), (11, true), (12, false), (13, false)] {
+            let txn = s.new_transaction(false).unwrap();
+            s.put_global_clock_frame_candidate(&candidate(n, certified), txn.as_ref())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let highest = |min, max| {
+            s.highest_certified_global_clock_frame_candidate(min, max)
+                .unwrap()
+                .and_then(|frame| frame.header.map(|h| h.frame_number))
+        };
+        assert_eq!(highest(0, u64::MAX), Some(11));
+        assert_eq!(highest(10, 10), Some(10));
+        assert_eq!(highest(12, 13), None, "uncertified candidates only");
+        assert_eq!(highest(0, 9), None);
+        assert_eq!(highest(11, 10), None);
+        // The whole frame, its requests included.
+        assert_eq!(
+            s.highest_certified_global_clock_frame_candidate(0, 12)
+                .unwrap(),
+            Some(candidate(11, true))
+        );
+    }
+
     #[test]
     fn a_certificate_less_rewrite_keeps_the_stored_finalization_certificate() {
         use store::ClockStore;
@@ -2530,6 +2621,61 @@ impl store::ClockStore for RocksClockStore {
         }
         it.status().map_err(|e| QuilError::Store(e.to_string()))?;
         Ok(frames)
+    }
+    fn highest_certified_global_clock_frame_candidate(
+        &self,
+        min: u64,
+        max: u64,
+    ) -> Result<Option<proto::global::GlobalFrame>> {
+        use prost::Message as _;
+        // Proposals and votes kept as candidates above a certified frame are
+        // passed over one header each; past this many the answer is `None`.
+        const SCAN: usize = 256;
+        if min > max {
+            return Ok(None);
+        }
+        let prefix = [
+            encoding::CLOCK_FRAME,
+            encoding::CLOCK_GLOBAL_FRAME_CANDIDATE,
+        ];
+        let mut it = self.db.raw_iterator();
+        it.seek_for_prev(encoding::clock_global_frame_candidate_key(max, &[0xff; 32]));
+        for _ in 0..SCAN {
+            if !it.valid() {
+                break;
+            }
+            let (Some(key), Some(value)) = (it.key(), it.value()) else {
+                break;
+            };
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            if key.len() != 42 {
+                return Err(QuilError::Store("malformed global candidate key".into()));
+            }
+            let number = u64::from_be_bytes(key[2..10].try_into().unwrap());
+            if number < min {
+                break;
+            }
+            // The certificate rides in the header's signature field, as
+            // `put_global_clock_frame_candidate` keeps it.
+            let certified = proto::global::GlobalFrameHeader::decode(value).is_ok_and(|header| {
+                header.frame_number == number
+                    && header
+                        .public_key_signature_bls48581
+                        .as_ref()
+                        .is_some_and(|s| !s.signature.is_empty())
+            });
+            if certified {
+                let selector = key[10..].to_vec();
+                return self
+                    .get_global_clock_frame_candidate(number, &selector)
+                    .map(Some);
+            }
+            it.prev();
+        }
+        it.status().map_err(|e| QuilError::Store(e.to_string()))?;
+        Ok(None)
     }
     fn put_shard_frame_fee_total(
         &self,
@@ -3580,5 +3726,73 @@ mod serving_tests {
             .unwrap()
             .commit(&inner)
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod global_block_tests {
+    use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
+    use quil_types::proto::keys::Bls48581AggregateSignature;
+
+    use super::RocksClockStore;
+
+    fn block(output: u8, certificate: &[u8]) -> GlobalFrame {
+        GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: 9,
+                rank: 9,
+                output: vec![output; 516],
+                public_key_signature_bls48581: Some(Bls48581AggregateSignature {
+                    signature: certificate.to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            requests: vec![MessageBundle::default()],
+        }
+    }
+
+    /// Committee members certify one block with different signer sets: the
+    /// canonical record holds the block under any of them, so a copy under
+    /// another certificate is no new write; a different header or body at
+    /// that height, a record without a certificate, or one whose certificate
+    /// was not verified, is not held.
+    #[test]
+    fn a_block_under_another_certificate_is_held() {
+        let db = crate::RocksDb::open_in_memory().unwrap();
+        let clock = RocksClockStore::new(db.inner());
+        let stored = block(1, b"local");
+        clock.put_global_frame(&stored, None).unwrap();
+        let identical = clock.holds_global_block(&stored, |_| true);
+        eprintln!("REACH global-block checked");
+        assert!(identical, "identical");
+        assert!(
+            clock.holds_global_block(&block(1, b"leader"), |_| true),
+            "same block, another certificate"
+        );
+        assert!(
+            !clock.holds_global_block(&block(2, b"local"), |_| true),
+            "other block"
+        );
+        let mut body = block(1, b"leader");
+        body.requests.clear();
+        assert!(!clock.holds_global_block(&body, |_| true), "other body");
+        let mut timestamp = block(1, b"leader");
+        timestamp.header.as_mut().unwrap().timestamp = 7;
+        assert!(
+            !clock.holds_global_block(&timestamp, |_| true),
+            "other header field"
+        );
+        assert!(
+            !clock.holds_global_block(&block(1, b"leader"), |_| false),
+            "an unverified record is not held"
+        );
+
+        let bare = block(1, b"");
+        clock.put_global_frame(&bare, None).unwrap();
+        assert!(
+            !clock.holds_global_block(&block(1, b"leader"), |_| true),
+            "a record without a certificate takes one"
+        );
     }
 }

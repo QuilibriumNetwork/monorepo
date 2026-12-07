@@ -10,12 +10,12 @@ use std::mem::ManuallyDrop;
 use std::panic::Location;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::storage_health::{StoreRole, StoreState};
 use quil_types::store::{
-    BackingStoreIdentity, CapturePoint, ScanPoint, LOCAL_WITNESS_INDEX_PREFIX,
+    BackingStoreIdentity, BlobFileBytes, CapturePoint, ScanPoint, LOCAL_WITNESS_INDEX_PREFIX,
 };
 use rocksdb::{
     DBIterator, DBRawIterator, IteratorMode, ReadOptions, Snapshot, WriteBatch, WriteOptions, DB,
@@ -23,6 +23,8 @@ use rocksdb::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseCommitError {
+    #[error("a local batch projection is already registered or has an empty namespace")]
+    InvalidProjection,
     #[error("database write barrier is poisoned")]
     Poisoned,
     #[error(
@@ -77,27 +79,193 @@ pub(crate) struct DatabaseInner {
     /// Closed when dropped, unless the process is exiting ([`ExitHold`]).
     db: ManuallyDrop<DB>,
     writes: Mutex<WriteLedger>,
+    /// Set once during projection registration; capability reads need no write barrier.
+    projection_namespace: OnceLock<&'static [u8]>,
     /// The failed-write latch and the store's role in the operator log.
     state: Arc<StoreState>,
     /// Process-unique, never reused: a scan of one instance never matches a
     /// later database, even one reopened at the same path.
     instance: u64,
     watched: Option<Vec<Vec<u8>>>,
+    /// [`WriteLedger::watched`], readable without the write barrier. Set
+    /// under the barrier once a watched write has landed, so a reader can
+    /// see the database hold a write this does not count yet, never a count
+    /// whose write it cannot see.
+    watched_now: AtomicU64,
+    /// The last write under the watched prefixes no [`capture_watched_write`]
+    /// saw. Set under the write barrier; its lock is taken under no other.
+    uncaptured: Mutex<Option<UncapturedWatchedWrite>>,
     /// How long this store's writes took ([`CoordinatedDb::take_write_times`]).
     times: WriteTimes,
 }
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-impl DatabaseInner {
-    /// The bytes of the store's SST files as RocksDB counts them (no
-    /// directory walk); `None` when the property cannot be read.
-    pub(crate) fn sst_bytes(&self) -> Option<u64> {
-        self.db
-            .property_int_value("rocksdb.total-sst-files-size")
-            .ok()
-            .flatten()
+/// Whether an [`UncapturedWatchedWrite`] keeps its writer's stack.
+static TRACE_UNCAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep the stack of every write under the watched prefixes that no
+/// [`capture_watched_write`] sees, so a cache those writes drop can name
+/// the code that made them. Off by default: a stack costs microseconds.
+pub fn trace_uncaptured_watched_writes(on: bool) {
+    TRACE_UNCAPTURED.store(on, Ordering::Relaxed);
+}
+
+/// A write under a database's watched prefixes that no
+/// [`capture_watched_write`] saw: one a cache of watched rows cannot account
+/// for, so it drops them.
+#[derive(Clone, Debug)]
+pub struct UncapturedWatchedWrite {
+    /// The watched sequence after it.
+    pub sequence: u64,
+    /// Where it was made, as far as `#[track_caller]` reaches.
+    pub at: &'static Location<'static>,
+    /// The writing thread's name, when it has one.
+    pub thread: Option<String>,
+    /// The watched keys it wrote, when they were listed.
+    pub keys: Option<usize>,
+    /// The writer's stack, under [`trace_uncaptured_watched_writes`].
+    pub stack: Option<Arc<std::backtrace::Backtrace>>,
+}
+
+impl UncapturedWatchedWrite {
+    #[track_caller]
+    fn here(sequence: u64, keys: Option<usize>) -> Self {
+        Self {
+            sequence,
+            at: Location::caller(),
+            thread: std::thread::current().name().map(str::to_string),
+            keys,
+            stack: TRACE_UNCAPTURED
+                .load(Ordering::Relaxed)
+                .then(|| Arc::new(std::backtrace::Backtrace::force_capture())),
+        }
     }
+
+    /// The writer in one line: its thread and where it wrote.
+    pub fn writer(&self) -> String {
+        format!(
+            "{} at {}",
+            self.thread.as_deref().unwrap_or("unnamed thread"),
+            self.at
+        )
+    }
+
+    /// The stack's frames in this workspace's crates, outermost last, at
+    /// most `max`; empty without a stack.
+    pub fn workspace_frames(&self, max: usize) -> Vec<String> {
+        let Some(stack) = self.stack.as_ref() else {
+            return Vec::new();
+        };
+        stack
+            .to_string()
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.contains("quil_")
+                    && !line.contains("quil_forest::database")
+                    && !line.starts_with("at ")
+            })
+            .take(max)
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl DatabaseInner {
+    /// [`file_bytes`] of the store.
+    pub(crate) fn file_bytes(&self) -> Option<FileBytes> {
+        file_bytes(&self.db)
+    }
+}
+
+/// The column family in which a worker's store keeps its replica chunks,
+/// beside the default one holding the rest: the one family with blob
+/// files, so what they hold and free is the chunks'.
+pub const REPLICA_CHUNKS_FAMILY: &str = "replica_chunks";
+
+/// The column families a store may hold beside the default one.
+const FAMILIES: [&str; 1] = [REPLICA_CHUNKS_FAMILY];
+
+/// The column families `db` opened: `None` for the default one, first.
+fn families(db: &DB) -> impl Iterator<Item = Option<&rocksdb::ColumnFamily>> {
+    std::iter::once(None).chain(
+        FAMILIES
+            .iter()
+            .filter_map(|name| db.cf_handle(name))
+            .map(Some),
+    )
+}
+
+/// The integer property `name` of `family` of `db` (`None`: the default
+/// one); `None` when it cannot be read.
+fn family_property(db: &DB, family: Option<&rocksdb::ColumnFamily>, name: &str) -> Option<u64> {
+    match family {
+        None => db.property_int_value(name),
+        Some(family) => db.property_int_value_cf(family, name),
+    }
+    .ok()
+    .flatten()
+}
+
+/// What a store's files take as its RocksDB counts them (no directory
+/// walk): the one reader of its blob files' bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileBytes {
+    /// Its table files, those only an older version still reads included.
+    pub tables: u64,
+    /// Its blob files, those only an older version still reads included:
+    /// the replica chunks a worker's store keeps beside its table files.
+    pub blobs: u64,
+    /// Of those, the live version's blob files.
+    pub live_blobs: u64,
+    /// Of the live blob files' bytes, the values no table file reads any
+    /// more: what blob garbage collection frees.
+    pub blob_garbage: u64,
+}
+
+impl FileBytes {
+    /// What the store takes on disk.
+    pub fn total(self) -> u64 {
+        self.tables.saturating_add(self.blobs)
+    }
+
+    /// The live blob files, or `None` where the store has none.
+    pub fn live_blob_files(self) -> Option<BlobFileBytes> {
+        (self.live_blobs > 0).then_some(BlobFileBytes {
+            live: self.live_blobs,
+            garbage: self.blob_garbage,
+        })
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            tables: self.tables.saturating_add(other.tables),
+            blobs: self.blobs.saturating_add(other.blobs),
+            live_blobs: self.live_blobs.saturating_add(other.live_blobs),
+            blob_garbage: self.blob_garbage.saturating_add(other.blob_garbage),
+        }
+    }
+}
+
+/// [`FileBytes`] of `family` of `db` (`None`: the default one); `None`
+/// when a count cannot be read. RocksDB counts each family's files apart.
+fn family_file_bytes(db: &DB, family: Option<&rocksdb::ColumnFamily>) -> Option<FileBytes> {
+    let bytes = |name: &str| family_property(db, family, name);
+    Some(FileBytes {
+        tables: bytes("rocksdb.total-sst-files-size")?,
+        blobs: bytes("rocksdb.total-blob-file-size")?,
+        live_blobs: bytes("rocksdb.live-blob-file-size")?,
+        blob_garbage: bytes("rocksdb.live-blob-file-garbage-size")?,
+    })
+}
+
+/// [`FileBytes`] of all of `db`'s column families; `None` when a count
+/// cannot be read.
+fn file_bytes(db: &DB) -> Option<FileBytes> {
+    families(db).try_fold(FileBytes::default(), |sum, family| {
+        Some(sum.plus(family_file_bytes(db, family)?))
+    })
 }
 
 impl Drop for DatabaseInner {
@@ -282,6 +450,70 @@ impl WriteTimes {
 thread_local! {
     /// How long this thread's store writes took.
     static THREAD_WRITE_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The watched write this thread made while [`capture_watched_write`]
+    /// runs; `None` outside one.
+    static THREAD_WATCHED_WRITE: std::cell::RefCell<Option<WatchedCapture>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What [`capture_watched_write`] saw this thread write under a database's
+/// watched prefixes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WatchedCapture {
+    /// No write of a watched key.
+    #[default]
+    None,
+    /// One batch wrote watched keys, as the write barrier recorded it.
+    Batch(WatchedBatch),
+    /// More than one batch, or a batch whose watched writes cannot be listed
+    /// key by key (a range deletion, a failed write, a batch that does not
+    /// parse): what changed is unknown.
+    Unknown,
+}
+
+/// One batch's watched writes, recorded under the write barrier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedBatch {
+    /// [`CoordinatedDb::instance`] of the database written.
+    pub database: u64,
+    /// The watched sequence before the batch: the sequence after the last
+    /// earlier write of a watched key.
+    pub before: u64,
+    /// The watched sequence after the batch.
+    pub after: u64,
+    /// Every watched key the batch put, merged or deleted.
+    pub keys: Vec<Vec<u8>>,
+}
+
+/// Run `f`, and report the watched write this thread made in it. A cache of
+/// watched rows can then tell its own write from any other: none came
+/// between the cache's last known sequence and `before`, and only `keys`
+/// changed up to `after`.
+pub fn capture_watched_write<R>(f: impl FnOnce() -> R) -> (R, WatchedCapture) {
+    let previous = THREAD_WATCHED_WRITE.with(|slot| slot.replace(Some(WatchedCapture::None)));
+    let result = f();
+    let captured = THREAD_WATCHED_WRITE
+        .with(|slot| slot.replace(previous))
+        .unwrap_or_default();
+    (result, captured)
+}
+
+fn capture_armed() -> bool {
+    THREAD_WATCHED_WRITE.with(|slot| slot.borrow().is_some())
+}
+
+/// Record a watched write on this thread, if [`capture_watched_write`] runs.
+fn note_watched_write(batch: Option<WatchedBatch>) {
+    THREAD_WATCHED_WRITE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(captured) = slot.as_mut() else {
+            return;
+        };
+        *captured = match (&*captured, batch) {
+            (WatchedCapture::None, Some(batch)) => WatchedCapture::Batch(batch),
+            _ => WatchedCapture::Unknown,
+        };
+    });
 }
 
 /// How long this thread's writes to any store took since it started: the
@@ -304,6 +536,7 @@ pub fn take_all_stores_write_times() -> WriteTimesSample {
 /// declared prefixes is recorded per prefix; every other write is
 /// general. Execution publication compares these against its own footprint.
 struct WriteLedger {
+    projection: Option<Arc<dyn crate::LocalBatchProjection>>,
     general: WriteStamp,
     disjoint: BTreeMap<&'static [u8], WriteStamp>,
     /// Sequence after the last write that may have written a watched key.
@@ -547,6 +780,37 @@ impl WeakCoordinatedDb {
 }
 
 impl CoordinatedDb {
+    /// Install before the store serves snapshots. The callback runs under the
+    /// final write barrier and must never acquire an owner lock or write again.
+    pub fn register_local_projection(
+        &self,
+        projection: Arc<dyn crate::LocalBatchProjection>,
+    ) -> Result<(), DatabaseCommitError> {
+        let mut guard = self.lock_writes()?;
+        let namespace = projection.namespace();
+        if namespace.is_empty()
+            || guard.ledger.projection.is_some()
+            || self.0.projection_namespace.get().is_some()
+        {
+            return Err(DatabaseCommitError::InvalidProjection);
+        }
+        guard.ledger.projection = Some(projection);
+        // Only registration sets this, and registrations hold the same barrier.
+        self.0
+            .projection_namespace
+            .set(namespace)
+            .expect("projection namespace is set once under the write barrier");
+        Ok(())
+    }
+
+    pub fn has_local_projection(&self, namespace: &[u8]) -> Result<bool, DatabaseCommitError> {
+        Ok(self
+            .0
+            .projection_namespace
+            .get()
+            .is_some_and(|registered| *registered == namespace))
+    }
+
     pub fn new(db: DB) -> Self {
         Self::open(db, None)
     }
@@ -566,15 +830,19 @@ impl CoordinatedDb {
         let inner = Arc::new(DatabaseInner {
             db: ManuallyDrop::new(db),
             writes: Mutex::new(WriteLedger {
+                projection: None,
                 general: WriteStamp::at(general),
                 disjoint: BTreeMap::new(),
                 // Nothing written before the watch is known to be unwatched.
                 watched: general,
                 journal: None,
             }),
+            projection_namespace: OnceLock::new(),
             state,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             watched,
+            watched_now: AtomicU64::new(general),
+            uncaptured: Mutex::new(None),
             times: WriteTimes::default(),
         });
         let mut open = OPEN_STORES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -590,6 +858,36 @@ impl CoordinatedDb {
 
     pub(crate) fn watched_prefixes(&self) -> Option<&[Vec<u8>]> {
         self.0.watched.as_deref()
+    }
+
+    /// The sequence after the last write that may have written a watched
+    /// key, read without the write barrier; `None` when no keys are watched.
+    /// It can lag a write that has just landed, never lead one.
+    pub fn watched_sequence(&self) -> Option<u64> {
+        self.0
+            .watched
+            .as_ref()
+            .map(|_| self.0.watched_now.load(Ordering::Acquire))
+    }
+
+    /// The last write under the watched prefixes that no
+    /// [`capture_watched_write`] saw; `None` before one.
+    pub fn last_uncaptured_watched_write(&self) -> Option<UncapturedWatchedWrite> {
+        self.0
+            .uncaptured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    #[track_caller]
+    fn note_uncaptured(&self, sequence: u64, keys: Option<usize>) {
+        let write = UncapturedWatchedWrite::here(sequence, keys);
+        *self
+            .0
+            .uncaptured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(write);
     }
 
     /// Whether every write under these prefixes advances the watched sequence.
@@ -876,14 +1174,96 @@ impl CoordinatedDb {
         self.0.db.live_files()
     }
 
+    /// The default column family's integer property `name`.
     pub fn property_int_value(&self, name: &str) -> Result<Option<u64>, rocksdb::Error> {
         self.0.db.property_int_value(name)
+    }
+    /// The integer property `name` of each column family the store opened,
+    /// the default one first; `0` where it cannot be read. RocksDB keeps
+    /// memtables, table files and compactions per family.
+    pub fn family_properties(&self, name: &str) -> Vec<u64> {
+        families(&self.0.db)
+            .map(|family| family_property(&self.0.db, family, name).unwrap_or(0))
+            .collect()
+    }
+    /// What the store's table and blob files take ([`FileBytes`]), all its
+    /// column families'; `None` when a count cannot be read.
+    pub fn file_bytes(&self) -> Option<FileBytes> {
+        self.0.file_bytes()
+    }
+    /// [`FileBytes`] of the column family `name`; `None` where the store
+    /// did not open it or a count cannot be read.
+    pub fn family_file_bytes(&self, name: &str) -> Option<FileBytes> {
+        family_file_bytes(&self.0.db, Some(self.0.db.cf_handle(name)?))
+    }
+    /// The column family `name`, where the store opened it: reads and
+    /// compactions of its keys go through the `_cf` methods, writes through
+    /// a [`WriteBatch`]'s.
+    pub fn cf_handle(&self, name: &str) -> Option<&rocksdb::ColumnFamily> {
+        self.0.db.cf_handle(name)
+    }
+    pub fn get_cf(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        key: impl AsRef<[u8]>,
+    ) -> Result<Option<Vec<u8>>, rocksdb::Error> {
+        self.0.db.get_cf(family, key)
+    }
+    pub fn get_pinned_cf(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        key: impl AsRef<[u8]>,
+    ) -> Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error> {
+        self.0.db.get_pinned_cf(family, key)
+    }
+    pub fn raw_iterator_cf_opt(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        options: ReadOptions,
+    ) -> DBRawIterator<'_> {
+        self.0.db.raw_iterator_cf_opt(family, options)
+    }
+    pub fn iterator_cf_opt(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        mode: IteratorMode<'_>,
+        options: ReadOptions,
+    ) -> DBIterator<'_> {
+        self.0.db.iterator_cf_opt(family, options, mode)
+    }
+    pub fn compact_range_cf_opt<S: AsRef<[u8]>, E: AsRef<[u8]>>(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        start: Option<S>,
+        end: Option<E>,
+        opts: &rocksdb::CompactOptions,
+    ) {
+        self.0.db.compact_range_cf_opt(family, start, end, opts);
+    }
+    /// Change the default column family's mutable options `options` (name,
+    /// value) while the store is open, as RocksDB's `SetOptions`.
+    pub fn set_options(&self, options: &[(&str, &str)]) -> Result<(), rocksdb::Error> {
+        self.0.db.set_options(options)
+    }
+    /// Change the column family `family`'s mutable options `options`
+    /// (name, value) while the store is open, as RocksDB's `SetOptions`.
+    pub fn set_options_cf(
+        &self,
+        family: &rocksdb::ColumnFamily,
+        options: &[(&str, &str)],
+    ) -> Result<(), rocksdb::Error> {
+        self.0.db.set_options_cf(family, options)
     }
     pub fn path(&self) -> &Path {
         self.0.db.path()
     }
+    /// Flush the memtables of every column family the store opened.
     pub fn flush(&self) -> Result<(), rocksdb::Error> {
-        self.0.db.flush()
+        self.0.db.flush()?;
+        for family in families(&self.0.db).flatten() {
+            self.0.db.flush_cf(family)?;
+        }
+        Ok(())
     }
     pub fn flush_wal(&self, sync: bool) -> Result<(), rocksdb::Error> {
         self.0.db.flush_wal(sync)
@@ -905,6 +1285,11 @@ impl CoordinatedDb {
         let caught_up = self.0.db.try_catch_up_with_primary();
         let sequence = self.0.db.latest_sequence_number();
         guard.ledger.watched = sequence;
+        self.0.watched_now.store(sequence, Ordering::Release);
+        if !capture_armed() {
+            self.note_uncaptured(sequence, None);
+        }
+        note_watched_write(None);
         if let Some(journal) = guard.ledger.journal.as_mut() {
             *journal = WatchedJournal::starting_at(sequence);
         }
@@ -937,16 +1322,38 @@ impl Drop for DatabaseWriteGuard<'_> {
 }
 
 impl DatabaseWriteGuard<'_> {
+    #[track_caller]
     fn write_raw(
         &mut self,
-        batch: WriteBatch,
+        mut batch: WriteBatch,
         options: &WriteOptions,
     ) -> Result<(), DatabaseCommitError> {
         if self.database.0.state.is_latched() {
             return Err(self.database.refuse_write());
         }
-        // Keys are listed only for a journal someone reads.
-        let list = self.ledger.journal.is_some();
+        if let Some(projection) = self.ledger.projection.clone() {
+            let namespace = projection.namespace();
+            let mut output = crate::LocalProjectionBatch::new(namespace);
+            let projected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if batch.data().len() > crate::local_projection::MAX_INPUT_BYTES {
+                    return Err("local projection input byte limit".into());
+                }
+                projection.project(
+                    &crate::LocalProjectionRead(&self.database.0.db),
+                    batch.data(),
+                    &mut output,
+                )
+            }));
+            if !matches!(projected, Ok(Ok(()))) || !output.append(&mut batch) {
+                // Never commit a state change with an apparently usable feed
+                // cursor when projecting its event failed or panicked.
+                batch.put(crate::local_projection_invalid_key(namespace), b"1");
+            }
+        }
+        // Keys are listed only for a journal someone reads, or a capture.
+        let capturing = capture_armed();
+        let list = self.ledger.journal.is_some() || capturing;
+        let before = self.ledger.watched;
         let watched = self
             .database
             .0
@@ -968,15 +1375,35 @@ impl DatabaseWriteGuard<'_> {
             // Recorded even for a failed write, whose durable effect is unknown.
             let sequence = self.database.0.db.latest_sequence_number();
             self.ledger.watched = sequence;
+            self.database
+                .0
+                .watched_now
+                .store(sequence, Ordering::Release);
+            let watched = if written.is_ok() {
+                watched
+            } else {
+                WatchedWrite::Unlisted
+            };
+            if !capturing {
+                let keys = match &watched {
+                    WatchedWrite::Keys(keys) if list => Some(keys.len()),
+                    _ => None,
+                };
+                self.database.note_uncaptured(sequence, keys);
+            }
+            if capturing {
+                note_watched_write(match &watched {
+                    WatchedWrite::Keys(keys) => Some(WatchedBatch {
+                        database: self.database.0.instance,
+                        before,
+                        after: sequence,
+                        keys: keys.clone(),
+                    }),
+                    WatchedWrite::None | WatchedWrite::Unlisted => None,
+                });
+            }
             if let Some(journal) = self.ledger.journal.as_mut() {
-                journal.record(
-                    sequence,
-                    if written.is_ok() {
-                        watched
-                    } else {
-                        WatchedWrite::Unlisted
-                    },
-                );
+                journal.record(sequence, watched);
             }
         }
         if let Err(error) = written {
@@ -1065,6 +1492,7 @@ impl DatabaseWriteGuard<'_> {
         Ok(())
     }
 
+    #[track_caller]
     pub(crate) fn commit_execution(
         &mut self,
         source: &CoordinatedDb,
@@ -1333,6 +1761,125 @@ mod watched_write_tests {
         assert_eq!(plain.lock_writes().unwrap().watched_write_sequence(), None);
         assert_eq!(plain.current_capture_point().unwrap(), None);
         assert_ne!(plain.instance(), db.instance());
+        assert_eq!(plain.watched_sequence(), None);
+    }
+
+    /// The barrier-free watched sequence follows the ledger, and a capture
+    /// reports its thread's one watched batch exactly: the sequence before
+    /// it, after it, and its watched keys, put or deleted.
+    #[test]
+    fn a_capture_reports_this_threads_watched_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            CoordinatedDb::with_watched_prefixes(DB::open_default(dir.path()).unwrap(), prefixes());
+        let watched =
+            |db: &CoordinatedDb| db.lock_writes().unwrap().watched_write_sequence().unwrap();
+        assert_eq!(db.watched_sequence(), Some(watched(&db)));
+        db.put([0x21, 0x01, 1], b"v").unwrap();
+        assert_eq!(db.watched_sequence(), Some(watched(&db)));
+        let before = watched(&db);
+
+        // An unwatched write alone captures nothing and moves nothing.
+        let ((), captured) = capture_watched_write(|| db.put([0x05], b"v").unwrap());
+        assert_eq!(captured, WatchedCapture::None);
+        assert_eq!(db.watched_sequence(), Some(before));
+
+        let ((), captured) = capture_watched_write(|| {
+            let mut batch = WriteBatch::default();
+            batch.put([0x21, 0x01, 2], b"two");
+            batch.put([0x06], b"unwatched");
+            batch.delete([0x20, 0x01, 0xff, 3]);
+            db.write(batch).unwrap();
+        });
+        let after = db.latest_sequence_number();
+        assert_eq!(
+            captured,
+            WatchedCapture::Batch(WatchedBatch {
+                database: db.instance(),
+                before,
+                after,
+                keys: vec![vec![0x21, 0x01, 2], vec![0x20, 0x01, 0xff, 3]],
+            })
+        );
+        assert_eq!(db.watched_sequence(), Some(after));
+
+        // Two watched batches, a range deletion over a watched key and an
+        // unparseable batch are all unknown.
+        let ((), captured) = capture_watched_write(|| {
+            db.put([0x21, 0x01, 4], b"v").unwrap();
+            db.put([0x21, 0x01, 5], b"v").unwrap();
+        });
+        assert_eq!(captured, WatchedCapture::Unknown);
+        let ((), captured) = capture_watched_write(|| {
+            let mut batch = WriteBatch::default();
+            batch.delete_range(&[0x21, 0x01][..], &[0x21, 0x02][..]);
+            db.write(batch).unwrap();
+        });
+        assert_eq!(captured, WatchedCapture::Unknown);
+        assert_eq!(db.watched_sequence(), Some(db.latest_sequence_number()));
+
+        // Another thread's write is not this thread's.
+        let ((), captured) = capture_watched_write(|| {
+            std::thread::scope(|s| {
+                s.spawn(|| db.put([0x21, 0x01, 6], b"v").unwrap());
+            });
+        });
+        assert_eq!(captured, WatchedCapture::None);
+        // Nested captures each see their own writes; the outer one resumes.
+        let (inner, outer) = capture_watched_write(|| {
+            capture_watched_write(|| db.put([0x21, 0x01, 7], b"v").unwrap()).1
+        });
+        assert!(matches!(inner, WatchedCapture::Batch(_)));
+        assert_eq!(outer, WatchedCapture::None);
+    }
+
+    /// A watched write no capture sees is recorded with its writer: its
+    /// sequence, the caller's location, its thread and, when traced, its
+    /// stack. A captured one, or an unwatched one, leaves the record as it is.
+    #[test]
+    fn an_uncaptured_watched_write_names_its_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            CoordinatedDb::with_watched_prefixes(DB::open_default(dir.path()).unwrap(), prefixes());
+        assert!(db.last_uncaptured_watched_write().is_none());
+        let line = line!() + 1;
+        db.put([0x21, 0x01, 1], b"v").unwrap();
+        let write = db.last_uncaptured_watched_write().unwrap();
+        assert_eq!(write.sequence, db.watched_sequence().unwrap());
+        assert_eq!((write.at.file(), write.at.line()), (file!(), line));
+        assert_eq!(
+            write.keys, None,
+            "keys are listed for a journal or a capture"
+        );
+        assert!(write.stack.is_none(), "stacks are kept only when traced");
+
+        capture_watched_write(|| db.put([0x21, 0x01, 2], b"v").unwrap());
+        db.put([0x05], b"unwatched").unwrap();
+        assert_eq!(
+            db.last_uncaptured_watched_write().unwrap().sequence,
+            write.sequence
+        );
+
+        trace_uncaptured_watched_writes(true);
+        std::thread::Builder::new()
+            .name("watched-writer".into())
+            .spawn({
+                let db = db.clone();
+                move || {
+                    let mut batch = WriteBatch::default();
+                    batch.put([0x21, 0x01, 3], b"v");
+                    db.write(batch).unwrap();
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        trace_uncaptured_watched_writes(false);
+        let write = db.last_uncaptured_watched_write().unwrap();
+        assert_eq!(write.sequence, db.watched_sequence().unwrap());
+        assert_eq!(write.thread.as_deref(), Some("watched-writer"));
+        assert!(write.writer().starts_with("watched-writer at "));
+        assert!(write.stack.is_some());
     }
 
     /// A reader of the watched rows can list exactly the keys written since
@@ -1556,5 +2103,92 @@ mod write_times_tests {
         assert_eq!(thread_store_write_time(), before);
         db.put(b"b", b"2").unwrap();
         assert!(thread_store_write_time() > before);
+    }
+}
+
+#[cfg(test)]
+mod file_bytes_tests {
+    use super::*;
+
+    /// A store opened with the replica chunks' column family, blob files
+    /// in it alone.
+    fn chunks_store(dir: &Path) -> CoordinatedDb {
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let mut chunks = rocksdb::Options::default();
+        chunks.set_enable_blob_files(true);
+        chunks.set_min_blob_size(16 << 10);
+        let families = [
+            rocksdb::ColumnFamilyDescriptor::new("default", rocksdb::Options::default()),
+            rocksdb::ColumnFamilyDescriptor::new(REPLICA_CHUNKS_FAMILY, chunks),
+        ];
+        CoordinatedDb::new(DB::open_cf_descriptors(&opts, dir, families).unwrap())
+    }
+
+    /// The chunks' column family counts its blob files, and the store's
+    /// total counts them beside the default family's table files: RocksDB
+    /// reads each family's files apart, and the default family's count
+    /// alone left the chunks out. A blob file an iterator's older version
+    /// still reads stays on disk, counted in the total, but is not live:
+    /// counted live, a compaction freeing it read as freeing nothing.
+    #[test]
+    fn a_family_counts_its_blob_files_but_not_those_only_an_older_version_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = chunks_store(dir.path());
+        let family = db.cf_handle(REPLICA_CHUNKS_FAMILY).unwrap();
+        let value = 1u64 << 20;
+        let mut batch = WriteBatch::default();
+        for key in 0..4u8 {
+            batch.put_cf(family, [key], vec![key; value as usize]);
+        }
+        db.write(batch).unwrap();
+        db.put(b"small", b"value").unwrap();
+        db.flush().unwrap();
+        let chunks = db.family_file_bytes(REPLICA_CHUNKS_FAMILY).unwrap();
+        let before = db.file_bytes().unwrap();
+        let default_tables = db
+            .property_int_value("rocksdb.total-sst-files-size")
+            .unwrap()
+            .unwrap();
+        eprintln!("REACH family-bytes chunks={chunks:?} store={before:?}");
+        assert!(
+            chunks.live_blobs >= 4 * value && default_tables > 0,
+            "the control: {chunks:?} in the chunks' family, {default_tables} bytes of the \
+             default family's table files"
+        );
+        assert_eq!(
+            before,
+            FileBytes {
+                tables: chunks.tables + default_tables,
+                ..chunks
+            },
+            "FAMILY-UNCOUNTED: the store's files {before:?}, the chunks' family's {chunks:?}"
+        );
+        let pinned = db.raw_iterator_cf_opt(family, ReadOptions::default());
+        let mut batch = WriteBatch::default();
+        for key in 0..4u8 {
+            batch.delete_cf(family, [key]);
+        }
+        db.write(batch).unwrap();
+        db.flush().unwrap();
+        db.compact_range_cf_opt::<&[u8], &[u8]>(
+            family,
+            None,
+            None,
+            &rocksdb::CompactOptions::default(),
+        );
+        let after = db.family_file_bytes(REPLICA_CHUNKS_FAMILY).unwrap();
+        eprintln!("REACH blobs-pinned after={after:?}");
+        assert!(
+            after.live_blobs < value && after.blobs >= 4 * value,
+            "the control: an iterator keeps the deleted values' blob file on disk, {after:?}"
+        );
+        assert_eq!(
+            after.live_blob_files(),
+            None,
+            "BLOBS-HELD-PINNED: live blob files once the values are deleted, {after:?}"
+        );
+        drop(pinned);
     }
 }

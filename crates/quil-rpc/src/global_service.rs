@@ -390,6 +390,26 @@ pub type SubmitHandler = Arc<
 pub struct SubmitRefusal {
     pub reason: String,
     pub retry: bool,
+    /// For a retryable refusal, how long until the receiver expects room
+    /// for the message, sent as [`RETRY_AFTER_KEY`] beside the status.
+    /// `None` when it has no estimate, as from every receiver before
+    /// 2026-12-05: its sender keeps its own pace.
+    pub retry_after: Option<std::time::Duration>,
+}
+
+/// The status metadata key carrying [`SubmitRefusal::retry_after`], in whole
+/// milliseconds. A sender that does not read it sees the same status code
+/// and message as before it was sent ([`retry_after`]).
+pub const RETRY_AFTER_KEY: &str = "quil-retry-after-ms";
+
+/// The wait a refused submit's `status` carries ([`RETRY_AFTER_KEY`]), or
+/// `None` from a receiver that sends none or an unreadable one.
+pub fn retry_after(status: &Status) -> Option<std::time::Duration> {
+    let value = status.metadata().get(RETRY_AFTER_KEY)?.to_str().ok()?;
+    value
+        .parse::<u64>()
+        .ok()
+        .map(std::time::Duration::from_millis)
 }
 
 impl SubmitRefusal {
@@ -397,6 +417,7 @@ impl SubmitRefusal {
         Self {
             reason: reason.into(),
             retry: false,
+            retry_after: None,
         }
     }
 
@@ -404,7 +425,25 @@ impl SubmitRefusal {
         Self {
             reason: reason.into(),
             retry: true,
+            retry_after: None,
         }
+    }
+
+    /// The status a submitter gets for this refusal: retryable ones are
+    /// `resource_exhausted`, carrying [`Self::retry_after`] when known.
+    pub fn status(&self) -> Status {
+        let message = format!("submit rejected: {}", self.reason);
+        if !self.retry {
+            return Status::invalid_argument(message);
+        }
+        let mut status = Status::resource_exhausted(message);
+        if let Some(after) = self.retry_after {
+            let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+            if let Ok(value) = ms.to_string().parse() {
+                status.metadata_mut().insert(RETRY_AFTER_KEY, value);
+            }
+        }
+        status
     }
 }
 
@@ -431,10 +470,10 @@ impl From<&str> for SubmitRefusal {
 pub type ConsensusDeliveryHandler =
     Arc<dyn Fn(Request<global::SubmitGlobalConsensusRequest>) -> Result<(), String> + Send + Sync>;
 
-/// Delivers a standalone worker's shard resolver message to the committee
-/// members it names, directly over this node's peer connections:
-/// `(filter, channel, data, recipient committee keys)` → every recipient
-/// accepted it.
+/// Delivers a standalone worker's shard CW message to the committee members
+/// it names, directly over this node's peer connections:
+/// `(filter, channel, data, recipient committee keys)` → taken: each member
+/// took it, or gets a topic copy sent by this node.
 pub type ShardDirectRelay = Arc<
     dyn Fn(
             Vec<u8>,
@@ -445,6 +484,16 @@ pub type ShardDirectRelay = Arc<
         + Send
         + Sync,
 >;
+
+/// This node's answer to its worker's relay request: `delivered` ([`ShardDirectRelay`]),
+/// and that it relays votes, certificates and blocks
+/// ([`quil_p2p::direct::ANSWERS_TAKEN`]).
+pub fn shard_direct_relay_answer(delivered: bool) -> global::SendShardConsensusDirectResponse {
+    global::SendShardConsensusDirectResponse {
+        delivered,
+        relays_consensus: quil_p2p::direct::ANSWERS_TAKEN,
+    }
+}
 
 /// Sends one of a standalone worker's GLOBAL requests (a certified shard
 /// `FrameHeader` or a committee-handoff submission) on through this node's
@@ -821,13 +870,16 @@ async fn bounded_forest_read<T: Send + 'static>(
         Ok(permit) => permit,
         Err(_) if wait.is_zero() => return Err(busy()),
         Err(_) => {
-            if FOREST_READ_WAITERS.fetch_add(1, Ordering::Relaxed) >= MAX_FOREST_READ_WAITERS {
-                FOREST_READ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+            // A cancelled RPC drops this future mid-wait; the place still
+            // leaves.
+            let Some(place) =
+                crate::queue_place::QueuePlace::take(&FOREST_READ_WAITERS, MAX_FOREST_READ_WAITERS)
+            else {
                 return Err(busy());
-            }
+            };
             FOREST_READ_QUEUED.fetch_add(1, Ordering::Relaxed);
             let acquired = tokio::time::timeout(wait, workers.acquire()).await;
-            FOREST_READ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+            place.leave();
             match acquired {
                 Ok(Ok(permit)) => permit,
                 _ => return Err(busy()),
@@ -1455,9 +1507,9 @@ impl GlobalService for GlobalRpcServer {
             let topology = {
                 let version = version.as_ref().and_then(|version| version());
                 let slot = kept_topology(&topologies, &key, version);
-                APP_SHARDS_WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let place = crate::queue_place::QueuePlace::take(&APP_SHARDS_WAITING, usize::MAX);
                 let mut kept = slot.lock_owned().await;
-                APP_SHARDS_WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                drop(place);
                 lock_wait = started.elapsed();
                 match (version, kept.as_ref()) {
                     (Some(version), Some((at, rows))) if *at == version => rows.clone(),
@@ -1674,12 +1726,7 @@ impl GlobalService for GlobalRpcServer {
                 Ok(()) => Ok(Response::new(global::SubmitGlobalMessageResponse {})),
                 Err(refusal) => {
                     tracing::debug!(error = %refusal.reason, retry = refusal.retry, "global message submit rejected by collector");
-                    let message = format!("submit rejected: {}", refusal.reason);
-                    Err(if refusal.retry {
-                        Status::resource_exhausted(message)
-                    } else {
-                        Status::invalid_argument(message)
-                    })
+                    Err(refusal.status())
                 }
             },
             None => {
@@ -1719,13 +1766,16 @@ impl GlobalService for GlobalRpcServer {
             ));
         }
         let req = request.into_inner();
-        let delivered = match &self.shard_direct_relay {
-            Some(relay) => relay(req.filter, req.channel, req.data, req.recipients).await,
-            None => false,
+        let Some(relay) = &self.shard_direct_relay else {
+            return Ok(Response::new(
+                global::SendShardConsensusDirectResponse::default(),
+            ));
         };
-        Ok(Response::new(global::SendShardConsensusDirectResponse {
-            delivered,
-        }))
+        // A request naming no recipient asks only whether this node relays
+        // votes, certificates and blocks.
+        let delivered = req.recipients.is_empty()
+            || relay(req.filter, req.channel, req.data, req.recipients).await;
+        Ok(Response::new(shard_direct_relay_answer(delivered)))
     }
 
     async fn get_historical_committees(
@@ -2472,6 +2522,14 @@ mod identity_gate_tests {
             .await
             .unwrap();
         assert!(response.get_ref().delivered);
+        assert!(
+            response.get_ref().relays_consensus,
+            "its workers relay votes, certificates and blocks through it"
+        );
+        let mut probe = request(Some(me));
+        probe.get_mut().recipients.clear();
+        let probed = server.send_shard_consensus_direct(probe).await.unwrap();
+        assert!(probed.get_ref().relays_consensus && probed.get_ref().delivered);
         assert_eq!(
             seen.lock().unwrap().as_slice(),
             &[(vec![1; 32], 2, b"response".to_vec(), vec![vec![5; 897]])]
@@ -3155,6 +3213,55 @@ mod forest_read_tests {
                 .await
                 .unwrap(),
             42
+        );
+    }
+
+    /// A syncing peer that resets its stream while its forest read waits for
+    /// a slot gives its queue place back. A place once stayed counted; once
+    /// 64 were, a read that found every slot busy was refused at once
+    /// instead of waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_waiting_forest_read_gives_its_queue_place_back() {
+        use std::sync::atomic::Ordering;
+        static NO_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        let wait = std::time::Duration::from_secs(60);
+        let until_counted = |want: usize| async move {
+            for _ in 0..1_000_000 {
+                if FOREST_READ_WAITERS.load(Ordering::Relaxed) == want {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!(
+                "the queue never counted {want} (counts {})",
+                FOREST_READ_WAITERS.load(Ordering::Relaxed)
+            );
+        };
+        let waiting: Vec<_> = (0..MAX_FOREST_READ_WAITERS)
+            .map(|_| tokio::spawn(bounded_forest_read(&NO_SLOT, wait, None, || ())))
+            .collect();
+        until_counted(MAX_FOREST_READ_WAITERS).await;
+        let full = bounded_forest_read(&NO_SLOT, wait, None, || ()).await;
+        assert_eq!(full.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        for read in &waiting {
+            read.abort();
+        }
+        for read in waiting {
+            assert!(read.await.unwrap_err().is_cancelled());
+        }
+        println!("REACH forest-read-queue cancelled waiters");
+        assert_eq!(
+            FOREST_READ_WAITERS.load(Ordering::Relaxed),
+            0,
+            "cancelled forest reads still hold their queue places"
+        );
+        let next = tokio::spawn(bounded_forest_read(&NO_SLOT, wait, None, || 7));
+        until_counted(1).await;
+        NO_SLOT.add_permits(1);
+        assert_eq!(
+            next.await.unwrap().unwrap(),
+            7,
+            "a later read waits for a slot"
         );
     }
 
@@ -4089,6 +4196,59 @@ mod frame_read_bound_tests {
         assert_eq!(
             proposal_served(server.get_global_proposal(proposal_from(5, peer)).await),
             Ok(true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A retryable refusal carries its wait beside the status a sender of
+    /// any release reads: the same code and message with or without it, so
+    /// a sender that does not read the wait sees the refusal it saw before.
+    /// A refusal without one, as from an archive before it was sent, or not
+    /// retryable, carries none, and an unreadable one reads as none.
+    #[test]
+    fn a_retry_wait_rides_beside_an_unchanged_status() {
+        let reason = "rank buffer full: active provers' storage epoch proof share";
+        let mut hinted = SubmitRefusal::retry_later(reason);
+        hinted.retry_after = Some(Duration::from_millis(37_250));
+        let (hinted, plain) = (hinted.status(), SubmitRefusal::retry_later(reason).status());
+        eprintln!(
+            "REACH retry-after status hinted={:?} plain={:?}",
+            hinted.metadata().get(RETRY_AFTER_KEY),
+            plain.metadata().get(RETRY_AFTER_KEY)
+        );
+        assert_eq!(
+            (hinted.code(), hinted.message()),
+            (plain.code(), plain.message()),
+            "RETRY-AFTER-COMPAT: the hint changed what an older sender reads"
+        );
+        assert_eq!(
+            (plain.code(), plain.message()),
+            (
+                tonic::Code::ResourceExhausted,
+                "submit rejected: rank buffer full: active provers' storage epoch proof share"
+            ),
+            "RETRY-AFTER-COMPAT: a retryable refusal's status"
+        );
+        assert_eq!(
+            (retry_after(&hinted), retry_after(&plain)),
+            (Some(Duration::from_millis(37_250)), None),
+            "RETRY-AFTER-WIRE: the wait read back"
+        );
+        let mut invalid = SubmitRefusal::invalid("bad");
+        invalid.retry_after = Some(Duration::from_secs(5));
+        let mut garbled = Status::resource_exhausted("submit rejected: full");
+        garbled
+            .metadata_mut()
+            .insert(RETRY_AFTER_KEY, "soon".parse().unwrap());
+        assert_eq!(
+            (retry_after(&invalid.status()), retry_after(&garbled)),
+            (None, None),
+            "RETRY-AFTER-WIRE: a wait for a refusal not to retry, or unreadable"
         );
     }
 }

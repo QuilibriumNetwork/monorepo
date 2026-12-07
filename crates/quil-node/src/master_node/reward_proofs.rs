@@ -136,14 +136,67 @@ pub(crate) fn worker_submission(request: &[u8]) -> Option<WorkerSubmission> {
 /// How often the reward proofs submitted are summarised.
 const REWARD_PROOF_SUMMARY_SECS: u64 = 600;
 
-/// The reward proofs submitted since the last summary.
+/// What became of a reward proof this node sent to the archives
+/// (`prover_message_transport_prod`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RewardProofDelivery {
+    /// Taken at its first send.
+    Delivered,
+    /// No archive took it in time: queued to be sent again until its
+    /// window ends. A copy of a queued proof is not counted again: it has
+    /// the queued copy's fate.
+    Queued,
+    /// Taken when sent again: from the retry queue, or as a copy of the
+    /// queued proof.
+    DeliveredResent,
+    /// Every archive refused it, or failed it with no window to send it
+    /// again in: not sent again.
+    Refused,
+    /// Still queued as its window ended: GLOBAL packs it no more.
+    WindowEnded,
+    /// Dropped by a full retry queue.
+    QueueFull,
+    /// Still queued after the retry queue's give-up time, its window not
+    /// ended at a GLOBAL frame this node knows: none known, or the frames
+    /// stalled.
+    GaveUp,
+    /// Still queued as this node shut down.
+    Shutdown,
+}
+
+/// The reward proofs submitted since the last summary, and what became of
+/// the proofs sent: a proof generated late in one interval may be delivered
+/// or dropped in the next.
 #[derive(Default)]
 struct RewardProofTally {
     since: Option<std::time::Instant>,
     thread: u64,
     standalone: u64,
-    failed: u64,
     shards: std::collections::HashSet<Vec<u8>>,
+    delivery: DeliveryCounts,
+}
+
+/// One interval's reward proof deliveries, by outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeliveryCounts {
+    /// Taken by an archive, at the first send or a later one.
+    pub(crate) delivered: u64,
+    /// Of those, taken only when sent again.
+    pub(crate) resent: u64,
+    /// Queued to be sent again.
+    pub(crate) queued: u64,
+    /// Dropped undelivered, by reason.
+    pub(crate) refused: u64,
+    pub(crate) window_ended: u64,
+    pub(crate) queue_full: u64,
+    pub(crate) gave_up: u64,
+    pub(crate) shutdown: u64,
+}
+
+impl DeliveryCounts {
+    fn dropped(&self) -> u64 {
+        self.refused + self.window_ended + self.queue_full + self.gave_up + self.shutdown
+    }
 }
 
 /// One interval's reward proofs, by outcome.
@@ -152,89 +205,157 @@ struct RewardProofSummary {
     secs: u64,
     thread: u64,
     standalone: u64,
-    failed: u64,
     shards: usize,
+    delivery: DeliveryCounts,
+}
+
+/// What [`RewardProofTally::note`] counts: a proof generated for `filter`
+/// by a `thread` or `standalone` worker, or what became of a proof sent.
+enum Noted<'a> {
+    Generated(&'a str, Vec<u8>),
+    Delivery(RewardProofDelivery),
 }
 
 impl RewardProofTally {
-    /// Count a proof submitted for `filter` by a `thread` or `standalone`
-    /// worker at `now`, or (`filter` None) one whose transport submission
-    /// failed; the interval's summary once it has passed.
-    fn note(
-        &mut self,
-        now: std::time::Instant,
-        worker: &str,
-        filter: Option<Vec<u8>>,
-    ) -> Option<RewardProofSummary> {
+    /// Count `noted` at `now`; the interval's summary once it has passed.
+    fn note(&mut self, now: std::time::Instant, noted: Noted) -> Option<RewardProofSummary> {
         let since = *self.since.get_or_insert(now);
-        match (worker, filter) {
-            (_, None) => self.failed += 1,
-            ("thread", Some(filter)) => {
+        let d = &mut self.delivery;
+        match noted {
+            Noted::Generated("thread", filter) => {
                 self.thread += 1;
                 self.shards.insert(filter);
             }
-            (_, Some(filter)) => {
+            Noted::Generated(_, filter) => {
                 self.standalone += 1;
                 self.shards.insert(filter);
             }
+            Noted::Delivery(RewardProofDelivery::Delivered) => d.delivered += 1,
+            Noted::Delivery(RewardProofDelivery::DeliveredResent) => {
+                d.delivered += 1;
+                d.resent += 1;
+            }
+            Noted::Delivery(RewardProofDelivery::Queued) => d.queued += 1,
+            Noted::Delivery(RewardProofDelivery::Refused) => d.refused += 1,
+            Noted::Delivery(RewardProofDelivery::WindowEnded) => d.window_ended += 1,
+            Noted::Delivery(RewardProofDelivery::QueueFull) => d.queue_full += 1,
+            Noted::Delivery(RewardProofDelivery::GaveUp) => d.gave_up += 1,
+            Noted::Delivery(RewardProofDelivery::Shutdown) => d.shutdown += 1,
         }
         let secs = now.saturating_duration_since(since).as_secs();
-        if secs < REWARD_PROOF_SUMMARY_SECS {
+        (secs >= REWARD_PROOF_SUMMARY_SECS).then(|| self.summary(now, secs))
+    }
+
+    /// The open interval's summary, cut short at `now` as this node shuts
+    /// down; None if it counted nothing.
+    fn flush(&mut self, now: std::time::Instant) -> Option<RewardProofSummary> {
+        let since = self.since?;
+        if self.thread == 0 && self.standalone == 0 && self.delivery == DeliveryCounts::default() {
             return None;
         }
+        let secs = now.saturating_duration_since(since).as_secs();
+        Some(self.summary(now, secs))
+    }
+
+    /// The interval's summary, `secs` long, ending at `now`; the next
+    /// interval starts from zero.
+    fn summary(&mut self, now: std::time::Instant, secs: u64) -> RewardProofSummary {
         self.since = Some(now);
         let summary = RewardProofSummary {
             secs,
             thread: self.thread,
             standalone: self.standalone,
-            failed: self.failed,
             shards: self.shards.len(),
+            delivery: std::mem::take(&mut self.delivery),
         };
         self.thread = 0;
         self.standalone = 0;
-        self.failed = 0;
         self.shards.clear();
-        Some(summary)
+        summary
     }
 }
 
 static REWARD_PROOFS: std::sync::Mutex<Option<RewardProofTally>> = std::sync::Mutex::new(None);
 
-fn note_reward_proof(worker: &str, filter: Option<Vec<u8>>) {
+fn note_reward_proof(noted: Noted) {
     let summary = REWARD_PROOFS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_with(Default::default)
-        .note(std::time::Instant::now(), worker, filter);
-    let Some(s) = summary else { return };
-    if s.failed > 0 {
+        .note(std::time::Instant::now(), noted);
+    if let Some(summary) = summary {
+        log_summary(&summary, false);
+    }
+}
+
+/// Log the open interval's reward proof summary, cut short as this node
+/// shuts down, its proofs still queued counted (`shutdown`); returns it.
+pub(crate) fn flush_reward_proof_summary() -> Option<DeliveryCounts> {
+    let summary = REWARD_PROOFS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Default::default)
+        .flush(std::time::Instant::now())?;
+    log_summary(&summary, true);
+    Some(summary.delivery)
+}
+
+/// Log one interval's reward proof summary; `shutting_down` when cut short
+/// as this node shuts down.
+fn log_summary(s: &RewardProofSummary, shutting_down: bool) {
+    let d = s.delivery;
+    if d.dropped() > 0 {
         tracing::warn!(
             secs = s.secs,
+            shutting_down,
             thread = s.thread,
             standalone = s.standalone,
-            failed = s.failed,
             shards = s.shards,
+            delivered = d.delivered,
+            resent = d.resent,
+            queued = d.queued,
+            dropped = d.dropped(),
+            refused = d.refused,
+            window_ended = d.window_ended,
+            queue_full = d.queue_full,
+            gave_up = d.gave_up,
+            shutdown = d.shutdown,
             scope = "archive transport",
             action = "check",
-            "reward proofs submitted to GLOBAL_PROVER: some failed to send; check this node's \
-             connection to the archives (one summary per interval; each proof is logged at debug)"
+            "reward proofs submitted to GLOBAL_PROVER: some were dropped undelivered, so GLOBAL credits \
+             none for them; check this node's uplink and connection to the archives, unless all were \
+             dropped by a shutdown (one summary per interval; each failed send is logged at debug)"
         );
     } else {
         tracing::info!(
             secs = s.secs,
+            shutting_down,
             thread = s.thread,
             standalone = s.standalone,
-            failed = s.failed,
             shards = s.shards,
+            delivered = d.delivered,
+            resent = d.resent,
+            queued = d.queued,
+            dropped = 0,
             "reward proofs submitted to GLOBAL_PROVER (one summary per interval; each proof is \
              logged at debug)"
         );
     }
 }
 
-/// A reward proof's transport submission failed.
-pub(crate) fn reward_proof_failed() {
-    note_reward_proof("standalone", None);
+/// This interval's reward proof deliveries so far (tests).
+#[cfg(test)]
+pub(crate) fn delivery_counts() -> DeliveryCounts {
+    REWARD_PROOFS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Default::default)
+        .delivery
+}
+
+/// Count what became of a reward proof sent to the archives.
+pub(crate) fn reward_proof_delivery(outcome: RewardProofDelivery) {
+    note_reward_proof(Noted::Delivery(outcome));
 }
 
 /// Log a certified shard frame header going out as a reward proof: one debug
@@ -250,7 +371,7 @@ pub(crate) fn log_reward_proof(core_id: u32, worker: &'static str, header: &[u8]
             prover = %hex::encode(&h.prover),
             "submitting reward proof to GLOBAL_PROVER"
         );
-        note_reward_proof(worker, Some(h.address));
+        note_reward_proof(Noted::Generated(worker, h.address));
     }
 }
 
@@ -275,41 +396,107 @@ mod tests {
 
     #[test]
     fn reward_proofs_are_summarised_once_per_interval_by_outcome() {
+        use RewardProofDelivery::*;
         let start = std::time::Instant::now();
         let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let made = |worker, filter: u8| Noted::Generated(worker, vec![filter]);
         let mut tally = RewardProofTally::default();
-        assert_eq!(tally.note(at(0), "thread", Some(vec![1])), None);
-        assert_eq!(tally.note(at(1), "thread", Some(vec![1])), None);
-        assert_eq!(tally.note(at(2), "standalone", Some(vec![2])), None);
-        assert_eq!(tally.note(at(3), "standalone", None), None);
+        assert_eq!(tally.note(at(0), made("thread", 1)), None);
+        assert_eq!(tally.note(at(1), made("thread", 1)), None);
+        assert_eq!(tally.note(at(2), made("standalone", 2)), None);
+        for (secs, outcome) in [
+            (3, Delivered),
+            (3, Queued),
+            (4, DeliveredResent),
+            (5, Refused),
+        ] {
+            assert_eq!(tally.note(at(secs), Noted::Delivery(outcome)), None);
+        }
+        eprintln!("REACH reward-proof summary");
         assert_eq!(
-            tally.note(at(REWARD_PROOF_SUMMARY_SECS), "thread", Some(vec![3])),
+            tally.note(at(REWARD_PROOF_SUMMARY_SECS), made("thread", 3)),
             Some(RewardProofSummary {
                 secs: REWARD_PROOF_SUMMARY_SECS,
                 thread: 3,
                 standalone: 1,
-                failed: 1,
                 shards: 3,
-            })
+                delivery: DeliveryCounts {
+                    delivered: 2,
+                    resent: 1,
+                    queued: 1,
+                    refused: 1,
+                    ..Default::default()
+                },
+            }),
+            "summary_by_outcome"
         );
-        // The next interval starts from zero.
+        // The next interval starts from zero; each reason a proof was
+        // dropped for is counted on its own.
+        for (secs, outcome) in [
+            (1, WindowEnded),
+            (2, QueueFull),
+            (3, GaveUp),
+            (4, QueueFull),
+        ] {
+            let noted = Noted::Delivery(outcome);
+            assert_eq!(
+                tally.note(at(REWARD_PROOF_SUMMARY_SECS + secs), noted),
+                None
+            );
+        }
+        let summary = tally
+            .note(at(2 * REWARD_PROOF_SUMMARY_SECS), made("standalone", 1))
+            .expect("the interval is over");
         assert_eq!(
-            tally.note(at(REWARD_PROOF_SUMMARY_SECS + 1), "thread", Some(vec![1])),
-            None
+            (summary.thread, summary.standalone, summary.shards),
+            (0, 1, 1)
         );
         assert_eq!(
-            tally.note(
-                at(2 * REWARD_PROOF_SUMMARY_SECS),
-                "standalone",
-                Some(vec![1])
-            ),
-            Some(RewardProofSummary {
-                secs: REWARD_PROOF_SUMMARY_SECS,
+            summary.delivery,
+            DeliveryCounts {
+                window_ended: 1,
+                queue_full: 2,
+                gave_up: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(summary.delivery.dropped(), 4);
+    }
+
+    /// As this node shuts down, the open interval's summary is cut short
+    /// and logged, the reward proofs still queued counted as dropped by
+    /// the shutdown; an interval that counted nothing has none.
+    #[test]
+    fn the_open_intervals_summary_is_cut_short_at_shutdown() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let mut tally = RewardProofTally::default();
+        assert_eq!(tally.flush(at(0)), None, "nothing counted");
+        assert_eq!(tally.note(at(1), Noted::Generated("thread", vec![1])), None);
+        for outcome in [RewardProofDelivery::Queued, RewardProofDelivery::Shutdown] {
+            assert_eq!(tally.note(at(2), Noted::Delivery(outcome)), None);
+        }
+        eprintln!("REACH reward-proof cut short");
+        let summary = tally.flush(at(5)).expect("the interval counted a proof");
+        assert_eq!(
+            summary,
+            RewardProofSummary {
+                secs: 4,
                 thread: 1,
-                standalone: 1,
-                failed: 0,
+                standalone: 0,
                 shards: 1,
-            })
+                delivery: DeliveryCounts {
+                    queued: 1,
+                    shutdown: 1,
+                    ..Default::default()
+                },
+            }
+        );
+        assert_eq!(summary.delivery.dropped(), 1, "shutdown_dropped");
+        assert_eq!(
+            tally.flush(at(6)),
+            None,
+            "the next interval starts from zero"
         );
     }
 

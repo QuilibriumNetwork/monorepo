@@ -236,14 +236,12 @@ mod private {
         owner_only(path, &opened, 0o600)
     }
 
-    /// Open for appending, created 0600 if missing.
+    /// Open for appending, created 0600 if missing, through no link: one
+    /// swapped in after the check fails the open and creates nothing.
     pub(super) fn open_append(path: &Path) -> anyhow::Result<File> {
         check(path)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
+        let file = quil_config::open_private_create(path, quil_config::PrivateCreate::Append)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", name(path)))?;
         same(path, &file)?;
         Ok(file)
     }
@@ -538,10 +536,13 @@ fn cli_action(command: &super::TokenCommand) -> Option<(&'static str, serde_json
             serde_json::json!({ "escrow": escrow, "fee": fee(given) }),
         ),
         TokenCommand::Merge {
-            coins, fee: given, ..
+            coins,
+            batch,
+            fee: given,
+            ..
         } => (
             "merge",
-            serde_json::json!({ "coins": coins, "fee": fee(given) }),
+            serde_json::json!({ "coins": coins, "batch": batch, "fee": fee(given) }),
         ),
         TokenCommand::Mint {
             claim: Some(path), ..
@@ -842,6 +843,67 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "");
     }
 
+    /// The append follows no link swapped in after its check: a user who
+    /// may write the wallet directory puts a link naming nothing there
+    /// just after the check found no file, and the append creates nothing
+    /// where it points. The swaps race the appends, so they repeat up to
+    /// `ATTEMPTS` times, stopping at the first file created, and the name
+    /// must have taken both states while they ran.
+    #[test]
+    fn a_link_swapped_in_after_the_check_creates_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+        const ATTEMPTS: u32 = 50_000;
+        let config = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dir = config.path().join(DIR);
+        private::ensure_dir(&dir).unwrap();
+        let path = dir.join(FILE);
+        let target = elsewhere.path().join("nologin");
+        let stop = Arc::new(AtomicBool::new(false));
+        let swaps = Arc::new(AtomicU64::new(0));
+        let swapper = {
+            let (stop, swaps) = (stop.clone(), swaps.clone());
+            let (path, target, staged) = (path.clone(), target.clone(), dir.join("staged"));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // The name becomes a link naming nothing, then nothing.
+                    if symlink(&target, &staged).is_ok() && std::fs::rename(&staged, &path).is_ok()
+                    {
+                        swaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+            })
+        };
+        let (mut attempts, mut opened, mut refused) = (0u32, 0u32, 0u32);
+        while attempts < ATTEMPTS && std::fs::symlink_metadata(&target).is_err() {
+            attempts += 1;
+            match private::open_append(&path) {
+                Ok(_) => opened += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        let swaps = swaps.load(Ordering::Relaxed);
+        let created = std::fs::symlink_metadata(&target).is_ok();
+        eprintln!(
+            "REACH swapped-link attempts={attempts} opened={opened} refused={refused} \
+             swaps={swaps} created={created}"
+        );
+        assert!(
+            !created,
+            "LINK-CREATE-FOLLOWED: an append created the file a link swapped in after its \
+             check names ({attempts} attempts)"
+        );
+        assert!(
+            swaps > 0 && opened > 0 && refused > 0,
+            "the name never took both states while the appends ran: {swaps} swaps, \
+             {opened} opened, {refused} refused"
+        );
+    }
+
     /// A recorder stamps each record with its kind and source and ends with
     /// the outcome; after a refused write it writes nothing more and says
     /// why once.
@@ -934,6 +996,35 @@ mod tests {
             (s(&["reject", &"ab".repeat(32), "--fee", "98765"]), "refund"),
             (s(&["merge", &"ab".repeat(32), &"cd".repeat(32)]), "merge"),
         ]
+    }
+
+    /// `merge --batch` and `merge all` record one kind; the start record's
+    /// `batch` field tells them apart for `token history`.
+    #[cfg(feature = "native-proof")]
+    #[test]
+    fn a_batch_merge_records_its_batch_flag() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            token: super::super::TokenArgs,
+        }
+        for (arguments, batch) in [(["merge", "--batch"], true), (["merge", "all"], false)] {
+            let config = tempfile::tempdir().unwrap();
+            let log = ActionLog::new(config.path());
+            let command = Cli::try_parse_from([&["token"][..], &arguments[..]].concat())
+                .unwrap()
+                .token
+                .command;
+            let action = CliAction::with_log(Some(log.clone()), &command).unwrap();
+            assert!(action.finish(Ok(())).is_ok());
+            let start = &records(&log)[0];
+            assert_eq!(start["kind"], "merge");
+            assert_eq!(
+                start["batch"], batch,
+                "MERGE-BATCH-UNRECORDED: {arguments:?}"
+            );
+        }
     }
 
     /// Each CLI wallet command records its inputs and outcome in the

@@ -32,12 +32,37 @@ pub struct RecordMutation {
     pub value: Option<Vec<u8>>,
 }
 
+/// Maximum distinct addresses in a local-cache adoption notification. Journals
+/// may retain fewer keys when execution metadata headroom is smaller.
+pub const LOCAL_VERTEX_COMMIT_KEYS_LIMIT: usize = 16_384;
+
 /// Optional local-cache notification after a successful durable CRDT commit:
 /// the committed vertex-adds blobs, then the execution records it wrote.
 /// The callback must not block, perform I/O, or reenter the CRDT. Dropped
 /// notifications are permitted: consumers must validate/rebuild their caches.
 pub trait LocalVertexCommitObserver: Send + Sync {
     fn committed<'a>(&self, vertices: &mut dyn std::iter::Iterator<Item = (&'a [u8], &'a [u8])>);
+    /// Addresses whose vertex-remove tombstones became durable. Kept separate
+    /// from adds blobs so existing observers never interpret a removal as data.
+    fn removed<'a>(&self, _keys: &mut dyn std::iter::Iterator<Item = &'a [u8]>) {}
+    /// Immutable app domains for keys-only notifications after atomic adoption.
+    /// Captured once per journal, so private commits invoke no observer code.
+    /// Empty by default: legacy observers allocate no journal and retain their
+    /// committed-payload behavior. Must not block, perform I/O, or reenter the
+    /// CRDT, and must return the same domains for this observer's lifetime.
+    fn execution_key_domains(&self) -> &'static [[u8; 32]] {
+        &[]
+    }
+    /// Changed vertex addresses (adds and removes) after canonical adoption.
+    /// Only opted-in apps are included. No payloads or tentative execution
+    /// records are replayed as legacy `committed` notifications.
+    fn committed_keys(&self, _keys: Vec<[u8; 64]>) {
+        self.invalidated();
+    }
+    fn watches_sync(&self, _app: &[u8]) -> bool {
+        false
+    }
+    fn invalidated(&self) {}
 }
 
 /// A database's open point-in-time snapshots. Each keeps every key version
@@ -53,6 +78,25 @@ pub struct OpenSnapshots {
 /// ASCII keys beginning with `quil/` but live outside this namespace.
 pub const LOCAL_WITNESS_INDEX_PREFIX: &[u8] = b"quil/local/qct3-witness/v3/";
 
+/// The size and free space of the filesystem holding a database's files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub total_bytes: u64,
+    /// What an unprivileged writer may still use.
+    pub free_bytes: u64,
+}
+
+/// What a database's live blob files take: the large values it keeps
+/// beside its table files rather than in them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlobFileBytes {
+    /// Bytes of the live blob files.
+    pub live: u64,
+    /// Of those, the bytes of values no table file reads any more: what
+    /// blob garbage collection frees, or deleting a file wholly garbage.
+    pub garbage: u64,
+}
+
 /// Low-level key-value database interface (Pebble in Go, RocksDB in Rust).
 pub trait KvDb: Send + Sync {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
@@ -65,6 +109,38 @@ pub trait KvDb: Send + Sync {
     fn set(&self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&self, key: &[u8]) -> Result<()>;
     fn new_batch(&self, indexed: bool) -> Result<Box<dyn Transaction>>;
+    /// Atomically write only the declared two-byte key prefixes. Coordinated
+    /// stores keep these writes independent of execution branches which never
+    /// touched those prefixes; branches that did touch them still conflict.
+    /// Other stores retain ordinary transaction semantics. Validate the entire
+    /// batch before writing, including on stores without a conflict ledger.
+    fn write_disjoint(
+        &self,
+        prefixes: &'static [[u8; 2]],
+        mutations: &[RecordMutation],
+    ) -> Result<()> {
+        if mutations.iter().any(|m| {
+            m.key
+                .get(..2)
+                .is_none_or(|prefix| !prefixes.iter().any(|p| p.as_slice() == prefix))
+        }) {
+            return Err(QuilError::Store(
+                "disjoint write outside declared prefixes".into(),
+            ));
+        }
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let batch = self.new_batch(false)?;
+        for mutation in mutations {
+            match &mutation.value {
+                Some(value) => batch.set(&mutation.key, value)?,
+                None => batch.delete(&mutation.key)?,
+            }
+        }
+        batch.commit()
+    }
+
     /// An unindexed batch for extending the local witness index. Stores that
     /// track conflicts can check and record its complete key namespace.
     /// Other stores use an ordinary atomic batch.
@@ -72,6 +148,22 @@ pub trait KvDb: Send + Sync {
         self.new_batch(false)
     }
     fn new_iter(&self, lower: &[u8], upper: &[u8]) -> Result<Box<dyn Iterator>>;
+    /// At most `limit` keys in ascending order from `[lower, upper)`. Values
+    /// are not needed; persistent adapters should avoid materializing them.
+    fn key_page(&self, lower: &[u8], upper: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+        if lower >= upper || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut iter = self.new_iter(lower, upper)?;
+        let mut keys = Vec::new();
+        let mut valid = iter.first();
+        while valid && keys.len() < limit {
+            keys.push(iter.key().to_vec());
+            valid = iter.next();
+        }
+        iter.close()?;
+        Ok(keys)
+    }
     /// The first key in `[lower, upper)`, or `None`: a probe of a range
     /// whose values are too large to read, which RocksDB answers without
     /// reading them out. Elsewhere through [`Self::new_iter`], which may
@@ -97,6 +189,14 @@ pub trait KvDb: Send + Sync {
         let _ = (start, end, min_file_bytes);
         Ok(true)
     }
+    /// [`Self::compact_reclaiming`] of `[start, end)` that also moves the
+    /// live values its keys read out of every blob file, not only the
+    /// oldest: a blob file only those keys read then holds nothing live
+    /// and is deleted, its garbage with it. It writes every such value
+    /// again. Where the store keeps no blob files it is that compaction.
+    fn compact_collecting_blobs(&self, start: &[u8], end: &[u8]) -> Result<bool> {
+        self.compact_reclaiming(start, end, 0)
+    }
     /// Bytes of the store's live table files: all of them, or with `range`
     /// `[start, end)` those whose keys overlap it (an upper bound on what the
     /// range takes: a file there may also hold keys beside it). `0` where
@@ -104,6 +204,16 @@ pub trait KvDb: Send + Sync {
     fn live_file_bytes(&self, range: Option<(&[u8], &[u8])>) -> Result<u64> {
         let _ = range;
         Ok(0)
+    }
+    /// Bytes of all the store's files, its table files' and its blob
+    /// files': what it takes on disk. `0` where it keeps no files.
+    fn store_file_bytes(&self) -> Result<u64> {
+        self.live_file_bytes(None)
+    }
+    /// What the store's live blob files take, or `None` where it keeps
+    /// none: its values then all lie in its table files.
+    fn blob_file_bytes(&self) -> Result<Option<BlobFileBytes>> {
+        Ok(None)
     }
     fn compact_all(&self) -> Result<()>;
     /// Write the store's write-ahead log to disk and wait until it is
@@ -126,6 +236,11 @@ pub trait KvDb: Send + Sync {
     /// Open point-in-time snapshots, for diagnostics. `None` where the store
     /// does not track them (in-memory / test impls).
     fn open_snapshots(&self) -> Option<OpenSnapshots> {
+        None
+    }
+    /// The filesystem holding the store's files, as it is now. `None`
+    /// where the store keeps no files or it cannot be read.
+    fn disk_space(&self) -> Option<DiskSpace> {
         None
     }
 }
@@ -445,6 +560,19 @@ pub trait ClockStore: Send + Sync {
         _limit: usize,
     ) -> Result<Vec<proto::global::GlobalFrame>> {
         Ok(Vec::new())
+    }
+    /// The highest candidate frame in `[min_frame_number, max_frame_number]`
+    /// whose header carries a finalization certificate: a frame the network
+    /// finalized that this node holds durably but has not yet published
+    /// canonically. Proposals and votes kept as candidates carry none, so
+    /// they are never returned. `None` when there is none in the range, and
+    /// for backends that don't store candidates.
+    fn highest_certified_global_clock_frame_candidate(
+        &self,
+        _min_frame_number: u64,
+        _max_frame_number: u64,
+    ) -> Result<Option<proto::global::GlobalFrame>> {
+        Ok(None)
     }
     fn delete_global_clock_frame_range(&self, min_frame: u64, max_frame: u64) -> Result<()>;
     fn reset_global_clock_frames(&self) -> Result<()>;
@@ -930,6 +1058,7 @@ pub struct CoinWitnessBundle {
     pub witnesses: Vec<CoinWitnessData>,
 }
 
+#[derive(Debug)]
 pub struct CoinData {
     pub address: [u8; 32],
     pub frame_number: u64,
@@ -954,7 +1083,25 @@ pub struct CoinPageData {
     pub coins: Vec<CoinData>,
     pub cursor: Option<[u8; 32]>,
     pub has_more: bool,
+    /// Arrival watermark from this page's retained snapshot. Empty when the
+    /// provider does not support incremental discovery.
+    pub change_cursor: Vec<u8>,
 }
+
+/// Public encrypted outputs committed after a snapshot's arrival watermark.
+#[derive(Debug)]
+pub struct CoinChangesPageData {
+    pub network: [u8; 32],
+    pub coins: Vec<CoinData>,
+    pub cursor: Vec<u8>,
+    pub has_more: bool,
+    /// Continuity was lost; discard the cursor and restart ListCoins.
+    pub reset: bool,
+}
+
+pub const MAX_COIN_CHANGE_CURSOR_BYTES: usize = 64 * 1024;
+/// Maximum local source ranges represented by one Coin change cursor.
+pub const MAX_COIN_CHANGE_SOURCES: usize = 256;
 
 /// One legacy (transparent) coin of an owner. Owner, amount and origin are
 /// public; `shielded` is whether GLOBAL has recorded it consumed by a shield.
@@ -1001,6 +1148,15 @@ pub fn scan_page_bytes(entries: usize) -> usize {
 
 /// Node-side QCT3 wallet discovery, membership and mint-witness provider.
 pub trait CoinWitnessProvider: Send + Sync {
+    fn coin_changes(
+        &self,
+        _domain: &[u8; 32],
+        _cursor: &[u8],
+        _max_coins: usize,
+    ) -> Result<Option<CoinChangesPageData>> {
+        Ok(None)
+    }
+
     /// `owner`'s legacy coins in `domain` after `after`. `None` when this node
     /// cannot list them (no complete owner index): the caller asks an
     /// archive instead.
@@ -1278,6 +1434,36 @@ pub trait HypergraphStore: Send + Sync {
         Ok(())
     }
 
+    /// Invalidate local discovery cursors after a destructive state change.
+    /// This metadata is outside the committed hypergraph.
+    fn invalidate_coin_changes(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Stage invalidation with the destructive write where the backend supports
+    /// it, so an aborted transaction does not discard valid discovery history.
+    fn invalidate_coin_changes_in_transaction(&self, _txn: &dyn Transaction) -> Result<()> {
+        self.invalidate_coin_changes()
+    }
+
+    /// Suspend incremental discovery during a multi-batch replacement.
+    /// Keep the fence after failure until the same scope is repaired.
+    fn set_coin_changes_installing(&self, _scope: &[u8], _installing: bool) -> Result<()> {
+        self.invalidate_coin_changes()
+    }
+
+    /// Retain the intended roots so a completed rewind can be recognized
+    /// after a crash without replaying or changing canonical state.
+    fn begin_coin_changes_rewind(&self, scope: &[u8], _roots: &[[u8; 32]; 4]) -> Result<()> {
+        self.set_coin_changes_installing(scope, true)
+    }
+
+    /// Check this replacement scope. Durable backends return an error for
+    /// unknown recovery state.
+    fn is_coin_changes_installing(&self, _scope: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Load one vertex's underlying data blob (Go-serialized tree format
     /// per `SerializeNonLazyTree`), or `Ok(None)` if absent. Used by
     /// `NodeService::GetVertexData` / `GetHyperedgeData` to serve
@@ -1322,6 +1508,14 @@ pub trait HypergraphStore: Send + Sync {
         shard_key: &ShardKey,
         callback: &mut dyn FnMut(Vec<u8>, Vec<u8>),
     ) -> Result<usize>;
+
+    /// Read candidate application domains from vertex-adds tree roots,
+    /// without walking their vertex data.
+    fn range_vertex_adds_domains(&self) -> Result<Vec<[u8; 32]>> {
+        Err(QuilError::Store(
+            "vertex-adds shard enumeration is unsupported by this backend".into(),
+        ))
+    }
 
     /// Enumerate only vertices accepted by `matches`, with the same newest-version
     /// and legacy precedence as `for_each_vertex_underlying`. Returns the number
@@ -1716,6 +1910,22 @@ pub trait SnapshotReadable: Send + Sync {
         Err(QuilError::Store(
             "fixed vertex snapshot paging is unsupported by this backend".into(),
         ))
+    }
+
+    /// Fixed-key paging for a full scan, with the same snapshot, limits and
+    /// results as [`Self::page_vertex_underlying_fixed`]. Backends may keep
+    /// scanned blocks out of their point-read cache. The default delegates
+    /// without changing cache policy.
+    fn page_vertex_underlying_fixed_for_scan(
+        &self,
+        set_type: &str,
+        phase_type: &str,
+        shard: &ShardKey,
+        domain: &[u8; 32],
+        after: Option<&[u8; 32]>,
+        limits: VertexPageLimits,
+    ) -> Result<VertexDataPage> {
+        self.page_vertex_underlying_fixed(set_type, phase_type, shard, domain, after, limits)
     }
 
     /// Read one fixed domain/address row at the captured sequence, charging

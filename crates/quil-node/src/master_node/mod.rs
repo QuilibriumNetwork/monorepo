@@ -14,6 +14,8 @@ use quil_lifecycle::{ShutdownReason, Supervisor};
 
 pub(crate) mod allocator_and_lifecycle;
 pub(crate) mod archive_sync;
+#[cfg(feature = "confidential-tokens")]
+mod coin_changes;
 mod committee_builds;
 mod committee_peer_policy;
 pub(crate) mod consensus_intake;
@@ -790,6 +792,14 @@ pub(crate) async fn start(
     };
     let archive_pool = std::sync::Arc::new(quil_rpc::ArchiveEndpointPool::new(blacklist_ttl));
 
+    // Before the workers start: a regular node pulls its prover registry
+    // from archives, and its workers' settlements wait for a view at their
+    // window's start, none pulled yet when they start.
+    let registry_notes = archive_sync::RegistryViewNotes::new(
+        quil_engine::global_view_refresh::shared(),
+        archive_mode,
+    );
+
     let worker_manager: Arc<dyn quil_engine::worker::WorkerManager> = worker_manager::init(
         &mut sup,
         worker_manager::WorkerManagerArgs {
@@ -823,8 +833,9 @@ pub(crate) async fn start(
             proof_worker: proof_worker.clone(),
         },
     );
-    // Only a regular master's copy of shard frames may go: an archive serves
-    // their history, and engines read their own worker's store.
+    // Only a regular master's copy of shard frames may go (an archive serves
+    // their history), never one an engine still holds: an engine whose
+    // worker store could not be built reads the master's.
     if !archive_mode {
         crate::clock_retention::spawn_unserved_frame_pruner(
             &storage.clock_store,
@@ -832,6 +843,8 @@ pub(crate) async fn start(
                 Arc::downgrade(&worker_manager),
                 Arc::downgrade(&shard_engines),
             ),
+            crate::clock_retention::committed_tips(Arc::downgrade(&crdt)),
+            network,
             "master".into(),
         );
     }
@@ -1168,6 +1181,13 @@ pub(crate) async fn start(
     // also publish on BlossomSub for maximum dissemination; non-archive
     // nodes skip the gossip publish (they don't subscribe to
     // GLOBAL_PROVER so publishing into it is wasteful and unreliable).
+    // GLOBAL refuses a proof whole once one of its seats' slots closed
+    // (settled, or its window ended) or its registration was sealed.
+    let retry_queue = Arc::new(
+        crate::prover_message_transport_prod::SubmitRetryQueue::reading_slots(
+            crate::prover_message_transport_prod::registry_slots(prover_registry.clone()),
+        ),
+    );
     let prover_message_transport: Arc<
         dyn quil_engine::prover_message_transport::ProverMessageTransport,
     > = Arc::new(
@@ -1179,14 +1199,7 @@ pub(crate) async fn start(
             // transport identity, gated by mtls_seed as before).
             falcon_signing_key: mtls_seed.map(|_| falcon_signing_key.clone()),
             publish_to_blossomsub: archive_mode,
-            // GLOBAL refuses a proof whole once one of its seats' slots
-            // closed (settled, or its window ended) or its registration
-            // was sealed.
-            retry_queue: Arc::new(
-                crate::prover_message_transport_prod::SubmitRetryQueue::reading_slots(
-                    crate::prover_message_transport_prod::registry_slots(prover_registry.clone()),
-                ),
-            ),
+            retry_queue: retry_queue.clone(),
             join_header_check,
         },
     );
@@ -1568,6 +1581,7 @@ pub(crate) async fn start(
             exec_manager: exec_manager.clone(),
             worker_allocator: worker_allocator.clone(),
             prover_lifecycle: prover_lifecycle.clone(),
+            registry_notes,
             prover_registry: prover_registry.clone(),
             worker_manager: worker_manager.clone(),
             coverage_monitor: coverage_monitor.clone(),
@@ -1778,23 +1792,17 @@ pub(crate) async fn start(
                     const LOCAL: &str = "this archive's store";
                     let local = |number: u64| ingest.as_ref()
                         .and_then(|(_, verifier)| verifier.stored_above_cursor(&filter, number));
-                    type Attempt = Result<Result<Option<quil_types::proto::global::AppShardFrame>, String>,
-                        tokio::time::error::Elapsed>;
-                    let stored = local(frame_number)
-                        .map(|frame| (LOCAL.to_string(), None::<quil_p2p::PeerId>, Attempt::Ok(Ok(Some(frame)))));
+                    let stored = local(frame_number).map(|frame| {
+                        let attempt: peer_info_file::GapAttempt = Ok(Ok(Some(frame)));
+                        (LOCAL.to_string(), None::<quil_p2p::PeerId>, attempt)
+                    });
                     let mut attempts = futures::stream::iter(stored).chain(futures::stream::iter(endpoints.iter().cloned().map(|(addr, peer)| {
                         let attempt = fetch_from(addr.clone(), peer, frame_number);
                         async move { (addr, peer, attempt.await) }
                     })).buffer_unordered(CONCURRENT));
-                    while let Some((source, source_peer, attempt)) = attempts.next().await {
-                        let frame = match attempt {
-                            Ok(Ok(Some(frame))) if frame.header.as_ref().is_some_and(|h|
-                                h.address == filter && h.frame_number == frame_number) => frame,
-                            Ok(Ok(Some(_))) => { failures.push(format!("{source}: served another frame")); continue; }
-                            Ok(Ok(None)) => { failures.push(format!("{source}: does not have the frame")); continue; }
-                            Ok(Err(error)) => { failures.push(format!("{source}: {error}")); continue; }
-                            Err(_) => { failures.push(format!("{source}: timed out")); continue; }
-                        };
+                    while let Some((source, source_peer, frame)) =
+                        peer_info_file::next_gap_frame(&mut attempts, &filter, frame_number, &mut failures).await
+                    {
                         // A frame anchored to a GLOBAL frame this archive has
                         // not stored cannot validate: it is parked below,
                         // unprepared, until that GLOBAL frame is stored.
@@ -2023,7 +2031,7 @@ pub(crate) async fn start(
             recent_messages: recent_messages.clone(),
             config_brief: crate::effective_config::EffectiveConfig::resolve(
                 config,
-                &crate::effective_config::Runtime::detect(0, network, archive_mode, false),
+                &crate::effective_config::Runtime::detect(config, 0, network, archive_mode, false),
             )
             .status_brief({
                 // The slots the built verifier admits, whatever chose them.
@@ -2156,9 +2164,17 @@ pub(crate) async fn start(
         // Final production-history rows survive a restart: it then
         // backfills only the rows after the last saved one.
         let state = state.with_history_file(config_dir.join("explorer-history.json"), network);
-        let router = quil_explorer::router(state.clone());
+        // Token operations since 2.1 outlive the pruned request bodies.
+        let state = state.with_token_ops_file(config_dir.join("explorer-token-ops.json"), network);
         match tokio::net::TcpListener::bind(&listen_addr).await {
             Ok(listener) => {
+                let (supply_index, supply_runner) = quil_explorer::supply_index::SupplyIndex::start(
+                    crdt.clone(),
+                    hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
+                    db_arc.clone() as Arc<dyn quil_types::store::KvDb>,
+                );
+                let state = state.with_supply_index(supply_index);
+                let router = quil_explorer::router(state.clone());
                 info!(addr = %listen_addr, "explorer REST API listening");
                 sup.spawn("explorer-http", move |token| async move {
                     quil_explorer::serve(listener, router, async move {
@@ -2166,6 +2182,34 @@ pub(crate) async fn start(
                     })
                     .await
                     .map_err(anyhow::Error::from)
+                });
+                sup.spawn("explorer-token-supply", move |token| async move {
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let worker_stop = stop.clone();
+                    let mut worker =
+                        tokio::task::spawn_blocking(move || supply_runner.run(&worker_stop));
+                    tokio::select! {
+                        _ = token.cancelled() => {
+                            stop.store(true, std::sync::atomic::Ordering::Release);
+                            if let Err(error) = worker.await {
+                                warn!(%error, "explorer supply worker failed during shutdown");
+                            }
+                        }
+                        result = &mut worker => {
+                            warn!(?result, "explorer supply worker stopped; full-scan fallback remains available");
+                            // This is an optional cache. Report its failure now,
+                            // but do not turn it into a canonical node shutdown.
+                            token.cancelled().await;
+                        }
+                    }
+                    Ok(())
+                });
+                // Token-ops ledger for `/token/supply`; it saves on cancellation.
+                let ledger_state = state.clone();
+                sup.spawn("explorer-token-ops", move |token| {
+                    quil_explorer::token_ops::run(ledger_state, async move {
+                        token.cancelled().await;
+                    })
                 });
                 // App-shard production index for `/shards/production`; it
                 // saves the history rows on cancellation.
@@ -2201,6 +2245,9 @@ pub(crate) async fn start(
         ),
         Err(error) => warn!(%error, "worker shutdown task failed"),
     }
+    // What the archives were never handed is lost with the process: count
+    // it, and the open interval's reward proof summary.
+    retry_queue.at_shutdown();
 
     // Release retained RocksDB snapshots before teardown so they don't
     // pin superseded versions past the DB's life. Drop would eventually
@@ -2386,5 +2433,51 @@ mod grid_clobber_repro {
         // `!valid.contains(&fh.address)` — so `!valid_clobbered.contains(&deep_filter)`
         // above IS the observed reject, and `valid_split.contains(&deep_filter)` above
         // is the accept once the grid stops being clobbered.
+    }
+}
+
+#[cfg(test)]
+mod genesis_archive_pool_tests {
+    use std::collections::BTreeSet;
+
+    /// The mainnet archive pool holds each bootstrap archive once, at its
+    /// IPv4 address on port 8340 and pinned to that archive: the archives
+    /// serve `tcp/8340` over IPv4 only, while the bootstrap list names
+    /// them over both families.
+    #[test]
+    fn the_genesis_archive_pool_holds_each_archive_once_over_ipv4() {
+        let entries = quil_config::MAINNET_BOOTSTRAP_PEERS;
+        assert!(
+            entries.iter().any(|entry| entry.starts_with("/ip6/")),
+            "premise: the bootstrap list names the archives over IPv6 too"
+        );
+        let expected: BTreeSet<(String, String)> = entries
+            .iter()
+            .filter_map(|entry| {
+                let rest = entry.strip_prefix("/ip4/")?;
+                let ip = rest.split('/').next()?;
+                let peer = entry.rsplit("/p2p/").next()?;
+                Some((format!("{ip}:8340"), peer.to_string()))
+            })
+            .collect();
+        let endpoints = super::pin_genesis_archive_endpoints();
+        let pooled: BTreeSet<(String, String)> = endpoints
+            .iter()
+            .map(|endpoint| {
+                let peer = quil_rpc::archive_client::pinned_archive_peer(endpoint)
+                    .unwrap_or_else(|| panic!("archive pool endpoint {endpoint} unpinned"));
+                (endpoint.clone(), peer.to_string())
+            })
+            .collect();
+        let peers: BTreeSet<&String> = pooled.iter().map(|(_, peer)| peer).collect();
+        assert_eq!(
+            pooled, expected,
+            "archive pool endpoints are not the bootstrap list's IPv4 entries at 8340"
+        );
+        assert_eq!(
+            (endpoints.len(), peers.len()),
+            (4, 4),
+            "archive pool endpoints and their archives"
+        );
     }
 }

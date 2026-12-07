@@ -21,6 +21,7 @@ pub mod pqnoise_channel;
 pub mod prover_counts;
 pub mod proxy_pubsub;
 pub mod pubsub_proxy;
+mod queue_place;
 pub mod quil_tls;
 pub mod reachability;
 pub mod shard_info_refresh;
@@ -36,7 +37,9 @@ pub use forest_sync_reader::RemoteTreeReader;
 pub use frame_sync::{
     run_archive_poller, ArchiveEndpointPool, ArchivePollerConfig, GossipFreshness,
 };
-pub use global_service::{FrameLookup, GlobalRpcServer, SubmitHandler, SubmitRefusal};
+pub use global_service::{
+    retry_after, FrameLookup, GlobalRpcServer, SubmitHandler, SubmitRefusal, RETRY_AFTER_KEY,
+};
 pub use node_service::{
     NodeRpcServer, SendHandler, TraversalProofGenerator, WorkerControl, WorkerEntry,
 };

@@ -343,9 +343,9 @@ impl ParentSource {
     }
 
     /// Behind for longer than a leader's parent waits: the committed GLOBAL
-    /// view is withheld while a state sync installs its chunks, so no parent
-    /// reads until the sync records its cursor
-    /// (`HandoffProposer::with_behind_probe`).
+    /// view is withheld while a state sync installs its chunks and no view
+    /// from before it was kept, so no parent reads until the sync records
+    /// its cursor (`HandoffProposer::with_behind_probe`).
     pub fn behind_probe(self: &Arc<Self>) -> BehindProbe {
         let source = self.clone();
         Arc::new(move || match CommittedView::capture(&source.global) {
@@ -1760,7 +1760,16 @@ pub fn committed_frame_digest_looked_through(
     filter: &[u8],
     number: u64,
 ) -> Result<Option<[u8; 32]>> {
-    committed_frame_digest_in(&CommittedView::capture(global)?, filter, number, true)
+    committed_frame_digest_looked_through_in(&CommittedView::capture(global)?, filter, number)
+}
+
+/// [`committed_frame_digest_looked_through`] read from a captured `view`.
+pub fn committed_frame_digest_looked_through_in(
+    view: &CommittedView,
+    filter: &[u8],
+    number: u64,
+) -> Result<Option<[u8; 32]>> {
+    committed_frame_digest_in(view, filter, number, true)
 }
 
 fn committed_frame_digest_in(
@@ -1841,6 +1850,134 @@ pub fn committed_tips(
             ))
         })
         .collect())
+}
+
+/// The lowest of its own shard frames a member running `session` may still
+/// read: its base (the journal genesis), and of each same-filter origin it
+/// took over from, or was looked through to, the base and checkpoint. A
+/// handoff reads an origin's executed tip, its checkpoint and the frames past
+/// it ([`own_session_chain`], [`fence_rewind_held`],
+/// [`successor_state_matches_held`]); each lies at or above that origin's
+/// base.
+pub fn session_floor(global: &Arc<HypergraphCrdt>, session: &Session) -> Result<u64> {
+    let view = CommittedView::capture(global)?;
+    let effective = effective_origins(&view, session)?;
+    let origins = effective
+        .origins
+        .iter()
+        .filter(|(origin, _)| origin.filter == session.filter)
+        .flat_map(|(origin, checkpoint)| [origin.base_frame, checkpoint.frame]);
+    let looked_through = effective.looked_through.iter().map(|past| past.base_frame);
+    Ok(origins
+        .chain(looked_through)
+        .fold(session.base_frame, u64::min))
+}
+
+/// The lowest of its own shard frames a member running `session` still
+/// reads once GLOBAL has executed the session past its base: GLOBAL's
+/// executed tip of it, when the member holds GLOBAL's frame there and its
+/// materialized cursor `cursor` is at or past it. `None` otherwise, and for
+/// generation zero, whose restart reads its legacy journal's genesis frame:
+/// the [`session_floor`] its start pinned still holds.
+///
+/// Past its start a session reads its frames from its head down only to
+/// publish a seal ([`drained_seal`]: GLOBAL's executed tip to the
+/// checkpoint). A restart of it reads, through [`fence_rewind_held`] and
+/// [`successor_state_matches_held`], the frame at that tip and returns
+/// there ([`holds_executed_tip`]); a frame it reads below it, the one after
+/// the checkpoint, is optional (a member holding none there is not
+/// checked). Its genesis comes from GLOBAL, not this store. GLOBAL never
+/// discards the frames it executed, so a successor's checkpoint lies at or
+/// past the tip.
+pub fn executed_session_floor(
+    global: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    session: &Session,
+    cursor: u64,
+) -> Result<Option<u64>> {
+    if session.generation == 0 {
+        return Ok(None);
+    }
+    let view = CommittedView::capture(global)?;
+    let Some(tip) = handoff::session_tip(&view, &session.id()?)? else {
+        return Ok(None);
+    };
+    let held = clock
+        .get_shard_clock_frame(&session.filter, tip.frame, false)
+        .ok()
+        .and_then(|frame| frame.header)
+        .map(|header| quil_crypto::poseidon::hash_bytes_to_32(&header.output))
+        .transpose()?;
+    let past_base = tip.frame > session.base_frame && cursor >= tip.frame;
+    Ok((past_base && held == Some(tip.digest)).then_some(tip.frame))
+}
+
+/// Which ended session journals of a shard may go while `running` runs,
+/// judged by session identity (a journal dir is named for its session's id).
+///
+/// A host journals only under its running session, and replays a journal
+/// only when it runs that session again. GLOBAL's head record is written
+/// only when a new session is created, and creation refuses a generation or
+/// id already authorized (`create_session`), so executed GLOBAL frames never
+/// make an ended session the head again. Only a GLOBAL view that steps back
+/// (this node's GLOBAL state behind what it was) could run one again. Kept,
+/// so that such a step back finds its journal: the session one generation
+/// below the running one, every same-filter session the running one's
+/// handoff reads ([`effective_origins`]: origins and sessions looked
+/// through), every session of another filter and every one GLOBAL's view
+/// does not show. Only an older session of the same filter goes.
+pub struct EndedJournals {
+    filter: Vec<u8>,
+    generation: u64,
+    origins: std::collections::HashSet<[u8; 32]>,
+    view: Option<CommittedView>,
+}
+
+impl EndedJournals {
+    /// Read from GLOBAL's committed view for `running`.
+    pub fn read(global: &Arc<HypergraphCrdt>, running: &Session) -> Result<Self> {
+        let view = CommittedView::capture(global)?;
+        let effective = effective_origins(&view, running)?;
+        let origins = effective
+            .origins
+            .iter()
+            .map(|(origin, _)| origin)
+            .chain(effective.looked_through.iter())
+            .filter(|origin| origin.filter == running.filter)
+            .map(Session::id)
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            filter: running.filter.clone(),
+            generation: running.generation,
+            origins,
+            view: Some(view),
+        })
+    }
+
+    /// Whether the journal of session `id` may go.
+    pub fn may_go(&self, id: &[u8; 32]) -> bool {
+        let ended = self
+            .view
+            .as_ref()
+            .and_then(|view| handoff::session(view, id).ok().flatten());
+        self.judge(
+            id,
+            ended
+                .as_ref()
+                .map(|ended| (ended.filter.as_slice(), ended.generation)),
+        )
+    }
+
+    /// [`Self::may_go`] for session `id`, which GLOBAL's view shows as
+    /// `ended` (its filter and generation), or does not.
+    fn judge(&self, id: &[u8; 32], ended: Option<(&[u8], u64)>) -> bool {
+        let Some((filter, generation)) = ended else {
+            return false;
+        };
+        filter == self.filter.as_slice()
+            && generation.saturating_add(1) < self.generation
+            && !self.origins.contains(id)
+    }
 }
 
 /// Whether `ended`, a session of `filter`, is one the current session was
@@ -2929,7 +3066,7 @@ pub fn rebase_for_reanchor(
 }
 
 #[cfg(test)]
-mod successor_tests {
+pub(crate) mod successor_tests {
     use super::*;
     use quil_cw_consensus::handoff::{Checkpoint, Seal};
     use quil_execution::global_intrinsic::handoff::{CertificateSubmission, DesiredCommittee};
@@ -2937,7 +3074,7 @@ mod successor_tests {
     use quil_execution::token_intrinsic::{settlement_record, spend_relay};
     use quil_types::crypto::Signer as _;
 
-    fn crdt() -> Arc<HypergraphCrdt> {
+    pub(crate) fn crdt() -> Arc<HypergraphCrdt> {
         let db = quil_store::RocksDb::open_in_memory().unwrap();
         let crdt = Arc::new(HypergraphCrdt::new(
             Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
@@ -2951,7 +3088,7 @@ mod successor_tests {
     }
 
     /// Frame `frame`'s outgoing records, as the materializer writes them.
-    fn outflow_records(filter: &[u8], frame: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn outflow_records(filter: &[u8], frame: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         use quil_store::encoding;
         vec![
             (
@@ -2973,13 +3110,13 @@ mod successor_tests {
         ]
     }
 
-    fn global_state() -> (Arc<HypergraphCrdt>, HypergraphState) {
+    pub(crate) fn global_state() -> (Arc<HypergraphCrdt>, HypergraphState) {
         let global = crdt();
         let state = HypergraphState::new(global.clone());
         (global, state)
     }
 
-    fn commit(global: &Arc<HypergraphCrdt>, state: &HypergraphState, frame: u64) {
+    pub(crate) fn commit(global: &Arc<HypergraphCrdt>, state: &HypergraphState, frame: u64) {
         state.commit().unwrap();
         state.abort();
         global
@@ -3021,7 +3158,7 @@ mod successor_tests {
     }
 
     /// A first session on `filter` with a successor scheduled at frame 3.
-    fn closing_session(
+    pub(crate) fn closing_session(
         global: &Arc<HypergraphCrdt>,
         state: &HypergraphState,
         filter: &[u8],
@@ -3091,19 +3228,19 @@ mod successor_tests {
     }
 
     /// While an archive state sync of GLOBAL installs its chunks, the
-    /// committed view is withheld, and a member of the head session keeps
-    /// its worker: the wait says nothing about the session, unlike a node
-    /// with no GLOBAL state yet. Once the sync is in, the view shows the
-    /// archive's state (here without the session). Meanwhile its leaders
-    /// are behind: they give their turns up at once.
+    /// committed view from before it is served: a member of the head session
+    /// keeps its worker and its session retains it, and its leaders are not
+    /// behind. Once the sync is in, the view shows the archive's state (here
+    /// without the session).
     #[test]
-    fn a_global_sync_between_chunks_withholds_the_view_but_keeps_the_worker() {
-        use quil_execution::global_intrinsic::handoff::global_sync_in_progress;
+    fn a_global_sync_between_chunks_serves_the_prior_view_and_keeps_the_worker() {
         let (global, state) = global_state();
         let filter = vec![0x0c; 32];
         let (source, _, _) = closing_session(&global, &state, &filter);
         let member = source.members[0].clone();
         assert!(retains_worker(&global, &filter, &member));
+        let retention = worker_retention(&global, &filter, &member);
+        assert!(retention.is_some(), "{retention:?}");
         let behind = ParentSource::new(
             source.clone(),
             global.clone(),
@@ -3116,63 +3253,37 @@ mod successor_tests {
         .behind_probe();
         assert_eq!(behind(), None);
 
-        let address = [0xff; 32];
-        let archive = Arc::new(HypergraphCrdt::new(
-            Arc::new(quil_hypergraph::testing::MemStore::new()),
-            Arc::new(quil_hypergraph::testing::StubProver),
-        ));
-        for byte in 1..=3u8 {
-            let location = quil_hypergraph::Location {
-                app_address: address,
-                data_address: [byte; 32],
-            };
-            archive.add_vertex(&location, &[byte; 48]).unwrap();
-        }
-        archive.commit(1).unwrap();
-        let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
-        let reader = quil_hypergraph::testing::CrdtTreeReader {
-            source: archive,
-            shard_id: address.to_vec(),
-            phase: 0,
-        };
-        let mut plan = global
-            .prepare_phase_sync(
-                &reader,
-                version,
-                &address,
-                0,
-                &[],
-                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
-            )
-            .unwrap();
-        // The archive's records replace the local ones, which it lacks.
-        let blob = |(key, leaf): &([u8; 32], Option<Vec<u8>>)| {
-            if leaf.is_some() {
-                vec![key[0]; 48]
-            } else {
-                Vec::new()
-            }
-        };
-        let first = vec![blob(&plan.remaining()[0])];
-        global.apply_sync_chunk(&mut plan, &first).unwrap();
+        let archive = global_archive(1..=3);
+        let (mut plan, blobs, root) = global_sync_plan(&archive, &global);
+        global.apply_sync_chunk(&mut plan, &blobs[..1]).unwrap();
         assert!(!plan.remaining().is_empty());
-        let error = CommittedView::capture(&global)
-            .err()
-            .expect("no committed view between a sync's chunks");
-        assert!(global_sync_in_progress(&error), "{error}");
-        assert_eq!(behind(), Some(error.to_string()));
+        let view = CommittedView::capture(&global)
+            .expect("the view from before the sync is served between its chunks");
+        assert_eq!(view.frame(), 3);
+        assert_eq!(
+            handoff::head(&view, &filter)
+                .unwrap()
+                .map(|head| head.generation),
+            Some(1),
+            "the session head of the view from before the sync"
+        );
+        drop(view);
+        assert_eq!(
+            behind(),
+            None,
+            "leaders are not behind while the sync installs"
+        );
         assert!(
             retains_worker(&global, &filter, &member),
             "the member keeps its worker while the sync installs"
         );
         assert_eq!(
             worker_retention(&global, &filter, &member),
-            None,
-            "whether the session retains it is unknown meanwhile"
+            retention,
+            "its session retains it as before the sync"
         );
 
-        let rest: Vec<_> = plan.remaining().iter().map(blob).collect();
-        global.apply_sync_chunk(&mut plan, &rest).unwrap();
+        global.apply_sync_chunk(&mut plan, &blobs[1..]).unwrap();
         assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
         let view = CommittedView::capture(&global).unwrap();
         assert_eq!(behind(), None);
@@ -3184,7 +3295,40 @@ mod successor_tests {
     /// Install `archive`'s GLOBAL records into `global` as a regular node's
     /// verified prover-tree sync does, in one chunk, before its cursor is
     /// recorded.
-    fn sync_global_from(archive: &Arc<HypergraphCrdt>, global: &Arc<HypergraphCrdt>) {
+    pub(crate) fn sync_global_from(archive: &Arc<HypergraphCrdt>, global: &Arc<HypergraphCrdt>) {
+        let (mut plan, blobs, root) = global_sync_plan(archive, global);
+        plan.hold_view();
+        if !blobs.is_empty() {
+            global.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        }
+        assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
+    }
+
+    /// An archive whose GLOBAL shard holds one record per byte of `bytes`.
+    pub(crate) fn global_archive(bytes: std::ops::RangeInclusive<u8>) -> Arc<HypergraphCrdt> {
+        let archive = crdt();
+        for byte in bytes {
+            let location = quil_hypergraph::Location {
+                app_address: [0xff; 32],
+                data_address: [byte; 32],
+            };
+            archive.add_vertex(&location, &[byte; 48]).unwrap();
+        }
+        archive.commit(1).unwrap();
+        archive
+    }
+
+    /// An unheld sync of `archive`'s GLOBAL records into `global`, the blob
+    /// of each leaf it plans, in order, and the root it installs. The
+    /// archive's records replace the local ones, which it lacks.
+    pub(crate) fn global_sync_plan(
+        archive: &Arc<HypergraphCrdt>,
+        global: &Arc<HypergraphCrdt>,
+    ) -> (
+        quil_hypergraph::crdt::ForestSyncPlan,
+        Vec<Vec<u8>>,
+        [u8; 32],
+    ) {
         let address = [0xff; 32];
         let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
         let reader = quil_hypergraph::testing::CrdtTreeReader {
@@ -3192,7 +3336,7 @@ mod successor_tests {
             shard_id: address.to_vec(),
             phase: 0,
         };
-        let mut plan = global
+        let plan = global
             .prepare_phase_sync(
                 &reader,
                 version,
@@ -3202,7 +3346,6 @@ mod successor_tests {
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
             )
             .unwrap();
-        plan.hold_view();
         let blob = |key: &[u8; 32]| {
             let location = quil_hypergraph::Location {
                 app_address: address,
@@ -3210,15 +3353,250 @@ mod successor_tests {
             };
             archive.get_vertex_data_checked(&location).unwrap()
         };
-        let blobs: Vec<Vec<u8>> = plan
+        let blobs = plan
             .remaining()
             .iter()
             .map(|(key, leaf)| leaf.as_ref().and_then(|_| blob(key)).unwrap_or_default())
             .collect();
-        if !blobs.is_empty() {
-            global.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        (plan, blobs, root)
+    }
+
+    /// A regular node's verified GLOBAL sync, held and installed one leaf
+    /// per chunk, swaps the committed view in one step: a reader on another
+    /// thread is served the view from before it, cursor and records
+    /// together, until the cursor record ends the hold, then the synced
+    /// view; never part of either, a refusal or a step back.
+    #[test]
+    fn a_held_global_sync_swaps_the_committed_view_in_one_step() {
+        use std::sync::atomic::Ordering;
+        let filter = vec![0x0f; 32];
+        let (archive, archive_state) = global_state();
+        let _ = closing_session(&archive, &archive_state, &filter);
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        // The frame of a view that is the state before the sync or the
+        // synced one.
+        let whole = |view: &CommittedView| {
+            let head = handoff::head(view, &filter).unwrap();
+            assert!(
+                matches!((view.frame(), head.is_some()), (1, false) | (3, true)),
+                "the committed view pairs frame {} with the session head {:?}",
+                view.frame(),
+                head.map(|session| session.generation),
+            );
+            view.frame()
+        };
+        let prior = |when: &str| {
+            let view = CommittedView::capture(&global)
+                .unwrap_or_else(|error| panic!("no committed view {when}: {error}"));
+            assert_eq!(whole(&view), 1, "{when}");
+        };
+        prior("before the sync");
+        let done = AtomicBool::new(false);
+        // Stops the reader also when this thread panics.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
         }
-        assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
+        std::thread::scope(|scope| {
+            let stop = Stop(&done);
+            let reader = scope.spawn(|| {
+                let mut frames: Vec<u64> = Vec::new();
+                loop {
+                    let last = done.load(Ordering::SeqCst);
+                    let view = CommittedView::capture(&global)
+                        .unwrap_or_else(|error| panic!("no committed view mid-sync: {error}"));
+                    let frame = whole(&view);
+                    if frames.last() != Some(&frame) {
+                        frames.push(frame);
+                    }
+                    if last {
+                        return frames;
+                    }
+                }
+            });
+            let (mut plan, blobs, root) = global_sync_plan(&archive, &global);
+            plan.hold_view();
+            assert!(blobs.len() >= 2, "{} leaves", blobs.len());
+            for blob in &blobs {
+                global
+                    .apply_sync_chunk(&mut plan, std::slice::from_ref(blob))
+                    .unwrap();
+                prior("between the sync's chunks");
+            }
+            assert_eq!(global.finish_phase_sync(&plan).unwrap(), root);
+            prior("with every chunk in and the cursor not yet recorded");
+            let checkpoint = global
+                .checkpoint_synced_view(&[0xff; 32], 3, &cursor)
+                .unwrap();
+            assert_eq!((checkpoint.previous, checkpoint.held), (Some(1), true));
+            let view = CommittedView::capture(&global).unwrap();
+            assert_eq!(whole(&view), 3, "the synced view once its cursor is in");
+            drop(view);
+            drop(stop);
+            let frames = reader.join().unwrap();
+            assert!(
+                frames == [1, 3] || frames == [3],
+                "the reader saw the frames {frames:?}"
+            );
+        });
+    }
+
+    /// A held GLOBAL sync given up after a chunk, or whose cursor record
+    /// fails, leaves the view from before it served; the next verified sync
+    /// that records its cursor swaps the synced view in.
+    #[test]
+    fn a_failed_or_abandoned_global_sync_keeps_the_prior_view() {
+        let filter = vec![0x10; 32];
+        let (archive, archive_state) = global_state();
+        let _ = closing_session(&archive, &archive_state, &filter);
+        let (global, store) = failing_global();
+        let state = HypergraphState::new(global.clone());
+        commit(&global, &state, 1);
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        let prior = |when: &str| {
+            let view = CommittedView::capture(&global)
+                .unwrap_or_else(|error| panic!("no committed view {when}: {error}"));
+            assert_eq!(view.frame(), 1, "{when}");
+            assert!(handoff::head(&view, &filter).unwrap().is_none(), "{when}");
+        };
+        prior("before the sync");
+
+        let (mut plan, blobs, _) = global_sync_plan(&archive, &global);
+        plan.hold_view();
+        assert!(blobs.len() >= 2, "{} leaves", blobs.len());
+        global.apply_sync_chunk(&mut plan, &blobs[..1]).unwrap();
+        drop(plan);
+        prior("after a sync given up after its first chunk");
+
+        sync_global_from(&archive, &global);
+        store.fail_commit_for_test(true);
+        let failed = global.checkpoint_synced_view(&[0xff; 32], 3, &cursor);
+        assert!(failed.is_err(), "{failed:?}");
+        store.fail_commit_for_test(false);
+        prior("after a failed cursor record");
+
+        sync_global_from(&archive, &global);
+        let checkpoint = global
+            .checkpoint_synced_view(&[0xff; 32], 3, &cursor)
+            .unwrap();
+        assert_eq!((checkpoint.previous, checkpoint.held), (Some(1), true));
+        let view = CommittedView::capture(&global).unwrap();
+        assert_eq!(view.frame(), 3);
+        assert!(handoff::head(&view, &filter).unwrap().is_some());
+    }
+
+    /// The reconcile's end line counts the reads a GLOBAL sync served from
+    /// the view before it and those it refused: none before the sync, one
+    /// per read while it is held with a view kept, and a refusal on a node
+    /// that kept none, as after a restart during the sync. A view watched
+    /// before the sync starts is kept with no read before it.
+    #[test]
+    fn reads_during_a_global_sync_are_counted_as_prior_or_refused() {
+        use quil_hypergraph::crdt::WholeViewReads;
+        let address = [0xff; 32];
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        let archive = global_archive(1..=3);
+        let reads = |prior, refused| WholeViewReads { prior, refused };
+
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        CommittedView::capture(&global).unwrap();
+        let start = global.whole_view_reads(&address);
+        assert_eq!(start, reads(0, 0));
+        sync_global_from(&archive, &global);
+        CommittedView::capture(&global).unwrap();
+        CommittedView::capture(&global).unwrap();
+        global.checkpoint_synced_view(&address, 3, &cursor).unwrap();
+        CommittedView::capture(&global).unwrap();
+        assert_eq!(
+            global.whole_view_reads(&address).since(start),
+            reads(2, 0),
+            "prior_reads_counted"
+        );
+
+        // A node whose first read comes mid-sync kept no view to serve.
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        sync_global_from(&archive, &global);
+        let error = CommittedView::capture(&global)
+            .err()
+            .expect("no view kept to serve");
+        assert!(
+            quil_execution::global_intrinsic::handoff::global_sync_in_progress(&error),
+            "{error}"
+        );
+        assert_eq!(
+            global.whole_view_reads(&address),
+            reads(0, 1),
+            "refused_reads_counted"
+        );
+
+        // Watched before the sync, as the reconcile does, the view is kept
+        // though no read came before it.
+        let (global, state) = global_state();
+        commit(&global, &state, 1);
+        global.watch_whole_view(&address).unwrap();
+        sync_global_from(&archive, &global);
+        let view = CommittedView::capture(&global)
+            .unwrap_or_else(|error| panic!("watched_view_not_kept: {error}"));
+        assert_eq!(view.frame(), 1);
+        assert_eq!(global.whole_view_reads(&address), reads(1, 0));
+    }
+
+    /// The reconcile's end line reports how long the view from before a
+    /// GLOBAL sync has been kept while the sync holds it: none while the
+    /// latest view is whole, from when the view was kept through a failed
+    /// cursor record, and none again once a sync records its cursor.
+    #[test]
+    fn a_kept_global_view_reports_its_age_while_a_sync_holds_it() {
+        use std::time::Instant;
+        let address = [0xff; 32];
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        let archive = global_archive(1..=3);
+        let (global, store) = failing_global();
+        let state = HypergraphState::new(global.clone());
+        let before_kept = Instant::now();
+        commit(&global, &state, 1);
+        global.watch_whole_view(&address).unwrap();
+        assert_eq!(
+            global.prior_view_age(&address).unwrap(),
+            None,
+            "prior_view_age_when_whole"
+        );
+        // A capture of the whole shard, as the call above makes, keeps the
+        // view again; the sync below keeps none.
+        let kept = Instant::now();
+
+        sync_global_from(&archive, &global);
+        let at_least = kept.elapsed();
+        let age = global
+            .prior_view_age(&address)
+            .unwrap()
+            .expect("an age while the sync holds the view");
+        let at_most = before_kept.elapsed();
+        assert!(
+            at_least <= age && age <= at_most,
+            "age {age:?} outside {at_least:?}..={at_most:?}"
+        );
+
+        store.fail_commit_for_test(true);
+        let failed = global.checkpoint_synced_view(&address, 3, &cursor);
+        assert!(failed.is_err(), "{failed:?}");
+        store.fail_commit_for_test(false);
+        let at_least = kept.elapsed();
+        let age = global
+            .prior_view_age(&address)
+            .unwrap()
+            .expect("an age after a failed cursor record");
+        assert!(at_least <= age, "age {age:?} below {at_least:?}: kept anew");
+
+        sync_global_from(&archive, &global);
+        global.checkpoint_synced_view(&address, 3, &cursor).unwrap();
+        assert_eq!(global.prior_view_age(&address).unwrap(), None);
     }
 
     /// A regular node's verified GLOBAL sync installs the archive's records
@@ -4397,6 +4775,65 @@ mod successor_tests {
         );
     }
 
+    #[test]
+    fn a_headless_rewind_with_an_optional_fence_still_updates_the_handoff_cursor_and_clock() {
+        use quil_types::store::{ClockStore as _, HypergraphStore as _};
+
+        let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+        let shard = Arc::new(HypergraphCrdt::new(
+            store.clone(),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        let app = [5; 32];
+        let filter = [app.as_slice(), &[1]].concat();
+        let forest = quil_forest::Forest::in_memory();
+        // Migration can install real version-zero nodes without a head.
+        let staged = forest
+            .stage_synced_phase(
+                &app,
+                quil_forest::Phase::VertexAdds,
+                0,
+                [(quil_forest::KeyHash([1; 32]), Some(vec![9]))],
+                &[],
+                None,
+            )
+            .unwrap();
+        let root = staged.root();
+        staged.publish_memory().unwrap();
+        shard.set_forest(forest);
+        shard.set_unified_tree(true);
+        let scope = [b"rewind/".as_slice(), filter.as_slice()].concat();
+        store.set_coin_changes_installing(&scope, true).unwrap();
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&filter);
+        shard.checkpoint_frame_cursor(4, &cursor_key).unwrap();
+        let clock_db = quil_store::RocksDb::open_in_memory().unwrap();
+        let clock = quil_store::RocksClockStore::new(clock_db.inner());
+        for number in [3, 4] {
+            store_header(
+                &clock,
+                header_frame(&filter, number, number as u8).header.unwrap(),
+            );
+        }
+        assert_eq!(shard.read_frame_cursor(&cursor_key).unwrap(), 4);
+        assert_eq!(
+            clock.get_latest_shard_clock_frame_number(&filter).unwrap(),
+            Some(4)
+        );
+        assert_eq!(shard.current_forest_phase_root(&app, 0).unwrap(), root);
+
+        rewind_shard(&shard, &clock, &filter, 3, 4, &[[0; 32]; 4]).unwrap();
+
+        assert_eq!(shard.read_frame_cursor(&cursor_key).unwrap(), 3);
+        assert_eq!(
+            clock.get_latest_shard_clock_frame_number(&filter).unwrap(),
+            Some(3)
+        );
+        assert!(clock.get_shard_clock_frame(&filter, 3, false).is_ok());
+        assert!(clock.get_shard_clock_frame(&filter, 4, false).is_err());
+        assert!(store.coin_change_installing());
+        assert_eq!(shard.current_forest_phase_root(&app, 0).unwrap(), root);
+    }
+
     // Fixture k's shard …000804: GLOBAL fenced its generation 5 at app frame
     // 651 while every member had materialized 652, so none could start the
     // successor. A member past the fence rewinds to it: state, cursor and head.
@@ -4580,14 +5017,14 @@ mod successor_tests {
     /// past the fence GLOBAL set at frame 3, as in
     /// `a_member_past_a_fence_rewinds_its_shard_to_the_fenced_frame`: shard
     /// state, cursor and frames 3 and 4 as the fenced session left them.
-    struct PastFence {
-        global: Arc<HypergraphCrdt>,
+    pub(crate) struct PastFence {
+        pub(crate) global: Arc<HypergraphCrdt>,
         state: HypergraphState,
-        shard: Arc<HypergraphCrdt>,
-        clock: quil_store::RocksClockStore,
-        _clock_db: quil_store::RocksDb,
+        pub(crate) shard: Arc<HypergraphCrdt>,
+        pub(crate) clock: quil_store::RocksClockStore,
+        pub(crate) _clock_db: quil_store::RocksDb,
         successor: Session,
-        filter: Vec<u8>,
+        pub(crate) filter: Vec<u8>,
         fenced_digest: [u8; 32],
         fenced_roots: [[u8; 32]; 4],
         due: u64,
@@ -4624,7 +5061,7 @@ mod successor_tests {
         }
     }
 
-    fn store_header(
+    pub(crate) fn store_header(
         clock: &quil_store::RocksClockStore,
         header: quil_types::proto::global::FrameHeader,
     ) {
@@ -4658,7 +5095,7 @@ mod successor_tests {
             if *generation == session.generation)
     }
 
-    fn past_fence() -> PastFence {
+    pub(crate) fn past_fence() -> PastFence {
         past_fence_due(
             3 + schedule::FENCE_AFTER_EPOCHS * quil_types::consensus::epoch_length_frames(),
         )
@@ -4752,7 +5189,7 @@ mod successor_tests {
 
     impl PastFence {
         /// GLOBAL executes the successor through frame 4, whose output is `output`.
-        fn execute_successor(&self, output: u8) {
+        pub(crate) fn execute_successor(&self, output: u8) {
             handoff::record_session_tip(
                 &self.state,
                 self.due + 1,
@@ -7943,5 +8380,88 @@ mod successor_tests {
             sealable.checkpoint.history_root,
             handoff::history::root(records.as_ref(), &zero, 7).unwrap()
         );
+    }
+
+    /// A member's session floor reaches down to what a handoff reads of the
+    /// same-filter sessions it took over from, also through a session it
+    /// looks through: here the fenced first session, based at 0, whose
+    /// checkpoint is frame 3.
+    #[test]
+    fn a_session_floor_covers_the_origins_a_handoff_reads() {
+        let past = past_fence();
+        assert_eq!(past.successor.base_frame, 3);
+        assert_eq!(
+            session_floor(&past.global, &past.successor).unwrap(),
+            0,
+            "the fenced origin's frames stay"
+        );
+        let next = past.fence_successor_at_its_base();
+        assert_eq!(
+            session_floor(&past.global, &next).unwrap(),
+            0,
+            "a session looked through leaves its origin's frames held"
+        );
+    }
+
+    /// The ended journals a running session lets go are only those of
+    /// older sessions of its filter: never one GLOBAL's view does not show,
+    /// one of another filter, the generation below the running one or an
+    /// origin its handoff reads.
+    #[test]
+    fn only_older_sessions_of_the_filter_lose_their_journals() {
+        let judge = EndedJournals {
+            filter: vec![7; 32],
+            generation: 5,
+            origins: [[2; 32]].into(),
+            view: None,
+        };
+        let filter = [7u8; 32];
+        assert!(
+            judge.judge(&[1; 32], Some((&filter, 3))),
+            "an older session of the filter goes"
+        );
+        assert!(
+            !judge.judge(&[1; 32], Some((&filter, 4))),
+            "the generation below the running one keeps its journal"
+        );
+        assert!(
+            !judge.judge(&[2; 32], Some((&filter, 1))),
+            "an origin the handoff reads stays"
+        );
+        assert!(
+            !judge.judge(&[1; 32], Some((&[8; 32], 1))),
+            "another filter's session stays"
+        );
+        assert!(
+            !judge.judge(&[1; 32], None),
+            "a session GLOBAL does not show stays"
+        );
+        assert!(!judge.may_go(&[1; 32]), "without a view nothing goes");
+    }
+
+    /// Read from GLOBAL, the sessions a handoff reads keep their journals
+    /// by identity: here the session looked through and the fenced origin
+    /// below it, two generations below the running one.
+    #[test]
+    fn the_origins_of_a_running_session_keep_their_journals() {
+        let past = past_fence();
+        let next = past.fence_successor_at_its_base();
+        let judge = EndedJournals::read(&past.global, &next).unwrap();
+        let sessions: Vec<Session> = (0..next.generation)
+            .filter_map(|generation| {
+                handoff::session_at_generation(&past.state, &past.filter, generation).unwrap()
+            })
+            .collect();
+        let oldest = sessions
+            .first()
+            .expect("an origin below the running session");
+        assert!(oldest.generation + 1 < next.generation);
+        for ended in &sessions {
+            assert!(
+                !judge.may_go(&ended.id().unwrap()),
+                "an origin the handoff reads keeps its journal (generation {})",
+                ended.generation
+            );
+        }
     }
 }

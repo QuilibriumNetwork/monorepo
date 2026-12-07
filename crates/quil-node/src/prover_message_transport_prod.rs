@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tracing::{debug, error, info, warn};
 
+use quil_engine::message_collector::SEAL_WAIT_STALE;
 use quil_engine::prover_message_transport::ProverMessageTransport;
 use quil_engine::storage_epoch_batch::ArchiveAnswer;
 use quil_rpc::archive_client::{ArchiveClientError, SharedSubmitError};
@@ -21,6 +22,10 @@ use quil_rpc::{ArchiveClient, ArchiveEndpointPool};
 use quil_types::error::{QuilError, Result};
 use quil_types::proto::global::GlobalFrameHeader;
 use quil_types::store::ClockStore;
+
+use crate::master_node::reward_proofs::{
+    flush_reward_proof_summary, reward_proof_delivery, DeliveryCounts, RewardProofDelivery,
+};
 
 const GLOBAL_PROVER_BITMASK: &[u8] = &[0x00, 0x00, 0x00];
 
@@ -113,9 +118,11 @@ fn freshest_verified_header(
 /// gets one submission per node per round rather than a resend of
 /// everything, and an undelivered proof holds back no other message. A proof
 /// goes to the archives one after another when sent again. Rounds
-/// back off from 5 s to a minute. A message is given up after ten minutes, a
+/// back off from 5 s to a minute, or less while proofs are refused only for
+/// room ([`run_retries`]). A message is given up after ten minutes, a
 /// storage epoch proof once this node's GLOBAL frame reaches its window's
-/// end, and either oldest first once the queue is full. Until 2026-10-15 a
+/// end, and either oldest first once the queue is full. An archive that
+/// refused a proof for room rests ([`ArchiveRests`]). Until 2026-10-15 a
 /// refused submission was simply dropped: during the 880,560 halt every
 /// regular's reward proofs and seals were lost. Until 2026-10-30 a storage
 /// epoch proof that timed out on every archive was dropped too, and GLOBAL
@@ -126,9 +133,10 @@ pub(crate) struct SubmitRetryQueue {
     running: AtomicBool,
     ids: AtomicU64,
     /// What became of the storage epoch proofs of each window, summarized
-    /// once it ends ([`SubmitRetryQueue::report_windows`]). Locked after
+    /// once it ends ([`SubmitRetryQueue::report_windows`]): per window end
+    /// and kind ([`StorageProofSubmission::tally_key`]). Locked after
     /// `pending` when both are.
-    tally: std::sync::Mutex<std::collections::BTreeMap<u64, WindowTally>>,
+    tally: std::sync::Mutex<std::collections::BTreeMap<(u64, SubmissionKind), WindowTally>>,
     /// Messages dropped from the full queue, logged at most once per
     /// [`RETRY_DROP_LOG_EVERY`]. Never locked with `pending` or `tally`
     /// held.
@@ -140,6 +148,237 @@ pub(crate) struct SubmitRetryQueue {
     /// ([`SubmitRetryQueue::warn_settled`]). Locked after `pending` when
     /// both are.
     settled_lines: std::sync::Mutex<ArchiveRefusals>,
+    /// The archives resting after a refusal for room, first sends and
+    /// resends alike. Never locked with another lock held.
+    rests: ArchiveRests,
+    /// How often each storage epoch proof was handed over, per digest, with
+    /// its window's end ([`SubmitRetryQueue::handed_over`]). Never locked
+    /// with another lock held.
+    handovers: std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    /// When this node's GLOBAL frame last changed, as the queue's worker
+    /// read it: an anchored reward proof's give-up time counts from then.
+    advance: FrameAdvance,
+}
+
+/// When this node's GLOBAL frame last changed, as the retry queue's worker
+/// read it ([`run_retries`]): an anchored reward proof's give-up time counts
+/// from then ([`expire`]), so frames that advance, however slowly, keep it
+/// to its window's end. A leaf lock: nothing else is locked while it is
+/// held.
+#[derive(Default)]
+struct FrameAdvance(std::sync::Mutex<Option<(u64, Instant)>>);
+
+impl FrameAdvance {
+    /// Record `frame`, read now, and return it.
+    fn read(&self, frame: Option<u64>) -> Option<u64> {
+        if let Some(frame) = frame {
+            let mut last = self.0.lock().unwrap();
+            if last.is_none_or(|(seen, _)| seen != frame) {
+                *last = Some((frame, Instant::now()));
+            }
+        }
+        frame
+    }
+
+    /// When the give-up time of a message queued at `queued` counts from:
+    /// then, or the frame's last change if later.
+    fn since(&self, queued: Instant) -> Instant {
+        self.0
+            .lock()
+            .unwrap()
+            .map_or(queued, |(_, changed)| changed.max(queued))
+    }
+}
+
+/// The most digests [`SubmitRetryQueue::handed_over`] counts: about the
+/// proofs and capacity messages of a node's seats and sectors over a window.
+const HANDOVERS_HELD: usize = 4096;
+
+/// The archives that refused this node's storage epoch proof for room (a
+/// full rank or share of held proofs), each resting until a time: sent no
+/// proof whose window ends no sooner than the one it refused, as it would
+/// refuse that too. A proof due sooner still goes: an archive makes room
+/// for it by dropping proofs due later. The share of held proofs is full
+/// for most of an epoch at about 8 MiB carried a GLOBAL frame, one frame
+/// about 18.5 s, and one sender's share holds about one proof: rounds 5 s
+/// apart sent every queued proof to every archive, and four archives
+/// refused about 130,000 sends an epoch each, against about 1,100 seats
+/// (2026-11-21). The rests are read as each send starts: an archive is
+/// sent past its refusal only the proofs already on their way to it. An
+/// archive holds capacity messages in shares of their own and refuses
+/// room in each alike, so it rests per [`Share`]: a precommit refused for
+/// room rests no seat proof, and a seat proof refused rests no
+/// certificate (106 room refusals an hour on one node, 2026-11-22). A
+/// rest ends within one GLOBAL frame: an archive frees room each frame,
+/// and a sender resting longer leaves it to those sending sooner. Nodes
+/// resting 40-60 s had 113 of 218 seats withheld, others 115 of 3,520
+/// (three epochs, 2026-11-23). An archive that tells when its share frees
+/// room next rests the proof until then instead ([`hinted_rest`]).
+#[derive(Default)]
+struct ArchiveRests {
+    rests: std::sync::Mutex<std::collections::HashMap<(String, Share), Vec<Rest>>>,
+}
+
+/// The share of an archive's held proofs a storage epoch proof envelope
+/// takes room in ([`ArchiveRests`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Share {
+    Seats,
+    Capacity,
+}
+
+/// An archive resting ([`ArchiveRests`]) after refusing for room a proof
+/// whose window ends at `window_end`: until when. Each window end keeps its
+/// own rest, as a rest is bound to its proof's window ([`hinted_rest`]): a
+/// proof due sooner, refused beside one due later, rests no longer than its
+/// own refusal asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rest {
+    until: Instant,
+    window_end: u64,
+}
+
+impl ArchiveRests {
+    /// How long `archive` still rests at `now` for a proof of `share` whose
+    /// window ends at `window_end`: the longest rest of a refused proof due
+    /// no later. `None` when it is sent.
+    fn rests(
+        &self,
+        archive: &str,
+        share: Share,
+        window_end: u64,
+        now: Instant,
+    ) -> Option<Duration> {
+        let rests = self.rests.lock().unwrap();
+        rests
+            .get(&(archive.to_string(), share))?
+            .iter()
+            .filter(|rest| rest.until > now && window_end >= rest.window_end)
+            .map(|rest| rest.until - now)
+            .max()
+    }
+
+    /// `archive` refused a proof of `share` whose window ends at
+    /// `window_end` for room at `now`: it rests `rest` from now for that
+    /// share's proofs due no sooner, the longer rest of two refusals of one
+    /// window end.
+    fn refused_room(
+        &self,
+        archive: &str,
+        share: Share,
+        window_end: u64,
+        now: Instant,
+        rest: Duration,
+    ) {
+        let mut rests = self.rests.lock().unwrap();
+        rests.retain(|_, kept| {
+            kept.retain(|rest| rest.until > now);
+            !kept.is_empty()
+        });
+        let until = now + rest;
+        let kept = rests.entry((archive.to_string(), share)).or_default();
+        match kept.iter_mut().find(|rest| rest.window_end == window_end) {
+            Some(rest) => rest.until = rest.until.max(until),
+            None => kept.push(Rest { until, window_end }),
+        }
+    }
+
+    /// How long until the soonest rest still running at `now` ends.
+    fn soonest_end(&self, now: Instant) -> Option<Duration> {
+        let rests = self.rests.lock().unwrap();
+        rests
+            .values()
+            .flatten()
+            .filter(|rest| rest.until > now)
+            .map(|rest| rest.until - now)
+            .min()
+    }
+}
+
+/// A storage epoch proof's send, skipping the archives resting for it
+/// ([`ArchiveRests`]).
+#[derive(Clone, Copy)]
+struct Resting<'a> {
+    rests: &'a ArchiveRests,
+    /// The share the proof takes room in ([`SubmissionKind::share`]).
+    share: Share,
+    /// The proof's window end ([`StorageProofSubmission::window_end`]).
+    window_end: u64,
+    /// How long an archive refusing it for room rests at least, before
+    /// jitter ([`room_rest`]).
+    rest: Duration,
+    /// How long until the proof's window ends, less
+    /// [`ROOM_HINT_MARGIN_FRAMES`]: no hint rests it past that
+    /// ([`hinted_rest`]). `None` with no frame known.
+    time_left: Option<Duration>,
+}
+
+impl<'a> Resting<'a> {
+    /// The send of a storage epoch proof of `share` whose window ends at
+    /// `window_end`, this node at GLOBAL frame `frame`.
+    fn new(rests: &'a ArchiveRests, share: Share, window_end: u64, frame: Option<u64>) -> Self {
+        let time_left = frame.map(|frame| {
+            let frames = window_end
+                .saturating_sub(frame)
+                .saturating_sub(ROOM_HINT_MARGIN_FRAMES);
+            Duration::from_millis(
+                frames.saturating_mul(quil_types::consensus::ideal_frame_time_ms()),
+            )
+        });
+        Self {
+            rests,
+            share,
+            window_end,
+            rest: RETRY_TIMING.room_rest,
+            time_left,
+        }
+    }
+}
+
+/// The GLOBAL frames before a proof's window ends that an archive's hint
+/// leaves for sending it ([`hinted_rest`]): rests ending then leave the
+/// proof time for a refusal or two more and the frame carrying it. Counted
+/// at the ideal frame time, shorter than mainnet's (18.5-23 s,
+/// 2026-11-23), so the margin is longer in time than it reads.
+const ROOM_HINT_MARGIN_FRAMES: u64 = 10;
+
+/// The longest rest an archive's hint makes ([`hinted_rest`]), whatever it
+/// asks: how long an archive keeps room for a proof it refused since its
+/// last refusal ([`SEAL_WAIT_STALE`]), less the floor
+/// ([`RetryTiming::room_rest`]). Jitter adds up to a quarter of the floor
+/// ([`room_rest`]) and the rest of it leaves the resend time to reach the
+/// archive, so a proof resting this long is sent again before the room
+/// kept for it frees. An archive asks at most
+/// [`SEAL_ROOM_HINT_MOST`](quil_engine::message_collector::SEAL_ROOM_HINT_MOST).
+const ROOM_HINT_MOST: Duration = SEAL_WAIT_STALE.saturating_sub(RETRY_TIMING.room_rest);
+
+/// How long an archive that refused a proof for room rests it, before
+/// jitter: until the archive's share is due to free room (`hint`, from
+/// [`quil_rpc::retry_after`]), at most [`ROOM_HINT_MOST`] and `time_left`
+/// of the proof's window ([`Resting::time_left`]), and never under
+/// `floor`, the rest of an archive that tells nothing. An archive frees
+/// its share only as frames carry the proofs it holds, so a proof sent
+/// again before then is refused again: about 12,400 of 14,100 resends were
+/// (one node, 2026-12-01 to 2026-12-05). Without a hint or a known window
+/// it rests `floor`, as before archives told.
+fn hinted_rest(floor: Duration, hint: Option<Duration>, time_left: Option<Duration>) -> Duration {
+    match (hint, time_left) {
+        (Some(hint), Some(left)) => hint.min(left).min(ROOM_HINT_MOST).max(floor),
+        _ => floor,
+    }
+}
+
+/// The rest an archive refusing a proof for room sets ([`ArchiveRests`]):
+/// [`hinted_rest`] plus `draw` of up to a quarter of `floor`, so nodes
+/// refused together do not all send again together. `draw` is
+/// [`random_part`] but in tests.
+fn room_rest(
+    floor: Duration,
+    hint: Option<Duration>,
+    time_left: Option<Duration>,
+    draw: impl FnOnce(Duration) -> Duration,
+) -> Duration {
+    hinted_rest(floor, hint, time_left) + draw(floor / 4)
 }
 
 /// What this node's view of GLOBAL shows of `member`'s seat slot on a
@@ -207,10 +446,28 @@ impl SubmitRetryQueue {
         found
     }
 
+    /// Count a handover of the storage epoch proof with `digest`, whose
+    /// window ends at `window_end`: the times these bytes were handed to
+    /// this transport, this one included. Once [`HANDOVERS_HELD`] digests
+    /// are counted, those whose window ended by `frame` are forgotten, and
+    /// all of them if that frees none.
+    fn handed_over(&self, digest: &str, window_end: u64, frame: Option<u64>) -> u64 {
+        let mut held = self.handovers.lock().unwrap();
+        if held.len() >= HANDOVERS_HELD && !held.contains_key(digest) {
+            held.retain(|_, (end, _)| frame.is_none_or(|frame| *end > frame));
+            if held.len() >= HANDOVERS_HELD {
+                held.clear();
+            }
+        }
+        let count = &mut held.entry(digest.to_owned()).or_insert((window_end, 0)).1;
+        *count += 1;
+        *count
+    }
+
     /// Count `proof`, not sent or dropped from the retry queue for a
     /// settled seat ([`Self::settled_seats`]), in its window's tally.
     fn count_settled(&self, proof: &StorageProofSubmission) {
-        self.tally(proof.window_end, |t| t.settled += 1);
+        self.tally_of(proof, |t| t.settled += 1);
     }
 
     /// Warn that `proof`, of `bytes` bytes digesting to `digest`
@@ -238,12 +495,14 @@ impl SubmitRetryQueue {
             return;
         };
         let (member, _, epochs) = proof.fields();
-        warn!(member, digest, seats = proof.seats.len(), ?settled, ?epochs, bytes,
-            frame = %or_unknown(frame), action, times, secs,
+        let (window_end, frames_left, _) = proof.time_left(frame);
+        let owed = proof.owed_beside(settled);
+        warn!(member, digest, seats = proof.seats.len(), ?settled, ?owed, ?epochs, bytes,
+            frame = %or_unknown(frame), window_end, %frames_left, action, times, secs,
             "storage epoch proof holds a seat this node's view shows settled or closed, or seals a registration it \
              shows sealed: GLOBAL refuses the whole proof (a duplicate or late), so it is not sent (again) and its \
-             acceptance drops no other queued proof; the workers of its other seats send them again while their \
-             slots show them owed");
+             acceptance drops no other queued proof; the workers of its other seats (owed) send them again while \
+             their slots show them owed, and one not taken by window_end is lost");
     }
 
     /// Drop the queued storage epoch proofs holding a seat this node's view
@@ -297,12 +556,77 @@ impl SubmitRetryQueue {
             let Some(proof) = &queued.proof else {
                 continue;
             };
+            abandoned(proof, "settled");
             let digest = proof_digest(&queued.bytes);
             let sent = (digest.as_str(), queued.bytes.len());
             self.warn_settled(proof, sent, &settled, frame, "dropped from the retry queue");
             self.count_settled(proof);
         }
     }
+}
+
+/// Tell the node's storage epoch proof batching that this transport gave
+/// `proof` up undelivered (`storage_epoch_batch::note_proof_abandoned`), so
+/// the stamps it set are taken back by its id and its seats' retries go at
+/// once; `why` names the path. Every path that removes a proof without an
+/// archive taking it calls this: GLOBAL refuses it whole (`settled`), every
+/// archive refused it for good (`refused`), a full queue dropped it
+/// (`evicted`), a later proof supersedes it (`superseded`, unless the same
+/// bytes: [`StorageProofSubmission::gives_up`]). Not a window's end, after
+/// which no retry lands.
+fn abandoned(proof: &StorageProofSubmission, why: &'static str) {
+    #[cfg(test)]
+    abandoned_proofs()
+        .lock()
+        .unwrap()
+        .push((why, proof.member, proof.id));
+    let (member, shards, epochs) = proof.fields();
+    debug!(
+        member,
+        ?shards,
+        ?epochs,
+        why,
+        "storage epoch proof given up undelivered: its seats' retries are proved at once"
+    );
+    quil_engine::storage_epoch_batch::note_proof_abandoned(&proof.member, &proof.id);
+}
+
+/// Remove from `pending` each storage epoch proof `by` supersedes
+/// ([`StorageProofSubmission::supersedes`]); returns those it gives up
+/// ([`StorageProofSubmission::gives_up`]), for the caller to pass to
+/// [`abandoned`] once it releases `pending`. The one supersede path for a
+/// proof queued, delivered or delivered when sent again.
+fn take_superseded(
+    pending: &mut VecDeque<Queued>,
+    by: &StorageProofSubmission,
+) -> Vec<StorageProofSubmission> {
+    let mut given_up = Vec::new();
+    pending.retain(|queued| {
+        let Some(old) = queued.proof.as_ref().filter(|old| by.supersedes(old)) else {
+            return true;
+        };
+        if by.gives_up(old) {
+            given_up.push(old.clone());
+        }
+        false
+    });
+    given_up
+}
+
+/// A proof given up ([`abandoned`]): why, its member and its id.
+#[cfg(test)]
+type AbandonedProof = (
+    &'static str,
+    [u8; 32],
+    quil_engine::storage_epoch_batch::ProofId,
+);
+
+/// Each proof given up ([`abandoned`]), so tests see each path call it.
+#[cfg(test)]
+fn abandoned_proofs() -> &'static std::sync::Mutex<Vec<AbandonedProof>> {
+    static ABANDONED: std::sync::OnceLock<std::sync::Mutex<Vec<AbandonedProof>>> =
+        std::sync::OnceLock::new();
+    ABANDONED.get_or_init(Default::default)
 }
 
 /// How long a proof's last line on a settled seat is kept to bound the next
@@ -364,10 +688,28 @@ struct Queued {
     queued: Instant,
     /// The storage epoch proof it carries.
     proof: Option<StorageProofSubmission>,
+    /// The reward proof it carries.
+    reward: Option<RewardProof>,
     /// Resends every archive failed.
     attempts: u32,
     /// When a failure to send it was last logged.
     logged: Instant,
+}
+
+impl Queued {
+    /// Whether it is sent again until its window ends ([`windowed`]).
+    fn windowed(&self) -> bool {
+        windowed(self.proof.as_ref(), self.reward.as_ref())
+    }
+}
+
+/// Whether a submission carrying `proof` and `reward` is sent again until
+/// its window ends: it carries a storage epoch proof, or a reward proof
+/// naming its anchor ([`RewardProof::anchored`]). Still refused when sent
+/// again, it stays queued while its retry round goes on to the next
+/// message ([`resent`]).
+fn windowed(proof: Option<&StorageProofSubmission>, reward: Option<&RewardProof>) -> bool {
+    proof.is_some() || reward.is_some_and(RewardProof::anchored)
 }
 
 #[derive(Clone, Copy)]
@@ -380,6 +722,10 @@ struct RetryTiming {
     proof_give_up: Duration,
     /// How often a storage epoch proof's failed resends are logged.
     proof_log_every: Duration,
+    /// How long an archive refusing a storage epoch proof for room rests
+    /// at least ([`ArchiveRests`]), before jitter adds up to a quarter
+    /// ([`room_rest`]).
+    room_rest: Duration,
 }
 
 const RETRY_TIMING: RetryTiming = RetryTiming {
@@ -388,9 +734,24 @@ const RETRY_TIMING: RetryTiming = RetryTiming {
     give_up: Duration::from_secs(600),
     proof_give_up: Duration::from_secs(4 * 3600),
     proof_log_every: Duration::from_secs(300),
+    // Under one GLOBAL frame at mainnet's pace (18.5-23 s each,
+    // 2026-11-23), so a refused proof goes again in the frame that frees
+    // the room, and over half of one, so an archive gets about one a
+    // frame; jitter makes it 12-15 s.
+    room_rest: Duration::from_secs(12),
 };
 const RETRY_MAX_MESSAGES: usize = 256;
 const RETRY_MAX_BYTES: usize = 32 << 20;
+
+/// Whether the retry queue sends `proof`'s submission again: all but a
+/// capacity message, which the engine sends again itself until GLOBAL takes
+/// or refuses it (`precommit_due`, `certificate_due`). Queued, a sector's
+/// certificates took most of the queue's bytes (36 in an hour, 29 MB,
+/// 2026-11-22), and a full queue drops the oldest messages, seat proofs
+/// among them.
+fn retried(proof: Option<&StorageProofSubmission>) -> bool {
+    proof.is_none_or(|proof| proof.kind == SubmissionKind::SeatProof)
+}
 /// How often messages dropped from a full retry queue are logged: the first
 /// at once, then those of each interval in one line.
 const RETRY_DROP_LOG_EVERY: Duration = Duration::from_secs(60);
@@ -398,51 +759,59 @@ const RETRY_DROP_LOG_EVERY: Duration = Duration::from_secs(60);
 impl SubmitRetryQueue {
     /// Queue `bytes` (once), in place of the queued storage epoch proofs it
     /// supersedes ([`StorageProofSubmission::supersedes`]); true if no
-    /// worker is running and the caller must start one.
+    /// worker is running and the caller must start one. A capacity message
+    /// is not queued ([`retried`]).
     fn push(&self, bytes: Vec<u8>) -> bool {
         let proof = StorageProofSubmission::of(&bytes);
+        if !retried(proof.as_ref()) {
+            return false;
+        }
         let mut pending = self.pending.lock().unwrap();
         if !pending.iter().any(|queued| queued.bytes == bytes) {
-            if let Some(proof) = &proof {
-                let (mut replaced, mut replaced_bytes) = (0usize, 0usize);
-                pending.retain(|queued| {
-                    let gone = queued
-                        .proof
-                        .as_ref()
-                        .is_some_and(|old| proof.supersedes(old));
-                    replaced += usize::from(gone);
-                    replaced_bytes += if gone { queued.bytes.len() } else { 0 };
-                    !gone
-                });
+            let queued_bytes = |pending: &VecDeque<Queued>| -> usize {
+                pending.iter().map(|queued| queued.bytes.len()).sum()
+            };
+            let given_up = proof.as_ref().map_or_else(Vec::new, |proof| {
+                let (before, before_bytes) = (pending.len(), queued_bytes(&pending));
+                let given_up = take_superseded(&mut pending, proof);
+                let replaced = before - pending.len();
                 if replaced > 0 {
+                    let replaced_bytes = before_bytes - queued_bytes(&pending);
                     let (member, shards, epochs) = proof.fields();
                     info!(member, ?shards, ?epochs, bytes = bytes.len(), replaced, replaced_bytes,
                         "storage epoch proof queued in place of earlier proofs of the same settlements or seals: GLOBAL \
                          applies only the first of them to ride a frame, so the archives hold one copy");
                 }
-            }
+                given_up
+            });
+            let reward = RewardProof::of(&bytes);
+            let reward_queued = reward.is_some();
             pending.push_back(Queued {
                 id: self.ids.fetch_add(1, Ordering::Relaxed),
                 bytes,
                 queued: Instant::now(),
                 proof,
+                reward,
                 attempts: 0,
                 // Its first failure was logged as it was queued.
                 logged: Instant::now(),
             });
-            let mut total: usize = pending.iter().map(|queued| queued.bytes.len()).sum();
-            let mut dropped = Vec::new();
-            while pending.len() > RETRY_MAX_MESSAGES || total > RETRY_MAX_BYTES {
-                let Some(oldest) = pending.pop_front() else {
-                    break;
-                };
-                total -= oldest.bytes.len();
-                dropped.push(oldest);
-            }
-            let queued = (pending.len(), total);
+            let for_proof = pending.back().is_some_and(|queued| queued.proof.is_some());
+            let dropped = self.make_room(&mut pending, for_proof);
+            let queued = (
+                pending.len(),
+                pending.iter().map(|queued| queued.bytes.len()).sum(),
+            );
             drop(pending);
+            // A copy of a queued reward proof has the queued copy's fate.
+            if reward_queued {
+                reward_proof_delivery(RewardProofDelivery::Queued);
+            }
             if !dropped.is_empty() {
                 self.dropped(&dropped, queued);
+            }
+            for old in &given_up {
+                abandoned(old, "superseded");
             }
         } else {
             drop(pending);
@@ -450,15 +819,80 @@ impl SubmitRetryQueue {
         !self.running.swap(true, Ordering::AcqRel)
     }
 
+    /// Whether the queue holds a copy of `bytes`, a reward proof whose send
+    /// just ended; `taken` (it landed), the copy leaves the queue.
+    fn take_copy(&self, bytes: &[u8], taken: bool) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        let Some(at) = pending.iter().position(|queued| queued.bytes == bytes) else {
+            return false;
+        };
+        if taken {
+            pending.remove(at);
+        }
+        true
+    }
+
+    /// Bring a queue over its caps back within them, dropping in order:
+    /// what can no longer land ([`expire`]; a storage epoch proof only once
+    /// its longest window is over, as no frame is read here), the oldest
+    /// reward proof (a shard frame header), the oldest message other than a
+    /// storage epoch proof, and, only to make room for a proof just queued
+    /// (`for_proof`), the oldest proof. A reward proof carries one shard
+    /// frame's credit; a lifecycle message is built again only once its
+    /// retry fence lapses, and a proof's window lasts an epoch and carries
+    /// its seats' rewards, so a burst of refused headers pushes out neither.
+    /// Returns what it dropped beyond [`expire`].
+    fn make_room(&self, pending: &mut VecDeque<Queued>, for_proof: bool) -> Vec<Queued> {
+        let size = |pending: &VecDeque<Queued>| -> usize {
+            pending.iter().map(|queued| queued.bytes.len()).sum()
+        };
+        let over = |pending: &VecDeque<Queued>, total: usize| {
+            pending.len() > RETRY_MAX_MESSAGES || total > RETRY_MAX_BYTES
+        };
+        let mut dropped = Vec::new();
+        if !over(pending, size(pending)) {
+            return dropped;
+        }
+        for window_end in expire(pending, RETRY_TIMING, None, &self.advance) {
+            self.tally(window_end, |t| t.undelivered += 1);
+        }
+        let mut total = size(pending);
+        while over(pending, total) {
+            let at = pending
+                .iter()
+                .position(|queued| queued.reward.is_some())
+                .or_else(|| pending.iter().position(|queued| queued.proof.is_none()))
+                .or_else(|| for_proof.then_some(0));
+            let Some(gone) = at.and_then(|at| pending.remove(at)) else {
+                break;
+            };
+            total -= gone.bytes.len();
+            dropped.push(gone);
+        }
+        dropped
+    }
+
     /// Count the messages a full queue `dropped` (the storage epoch proofs
-    /// among them in their window's tally) and log them
-    /// ([`Self::log_drops`]); `queued` is what the queue still holds, in
-    /// messages and bytes.
+    /// among them in their window's tally, each named in a line) and log
+    /// them ([`Self::log_drops`]); `queued` is what the queue still holds,
+    /// in messages and bytes.
     fn dropped(&self, dropped: &[Queued], queued: (usize, usize)) {
+        for _ in dropped.iter().filter(|queued| queued.reward.is_some()) {
+            reward_proof_delivery(RewardProofDelivery::QueueFull);
+        }
         let mut proofs = 0u64;
-        for proof in dropped.iter().filter_map(|queued| queued.proof.as_ref()) {
+        for gone in dropped {
+            let Some(proof) = &gone.proof else {
+                continue;
+            };
             proofs += 1;
             self.tally(proof.window_end, |t| t.dropped += 1);
+            let (member, shards, epochs) = proof.fields();
+            warn!(member, ?shards, ?epochs, digest = %proof_digest(&gone.bytes), bytes = gone.bytes.len(),
+                window_end = proof.window_end, attempts = gone.attempts + 1, secs = gone.queued.elapsed().as_secs(),
+                queued = queued.0, "storage epoch proof dropped from the full retry queue to make room for a later \
+                 proof: the queue held nothing else to drop. The archives refused or did not answer this node's \
+                 proofs for longer than the queue holds; a worker's later send of these seats may still deliver them");
         }
         let mut drops = self.drops.lock().unwrap();
         drops.messages += dropped.len() as u64;
@@ -468,6 +902,10 @@ impl SubmitRetryQueue {
             .map(|queued| queued.bytes.len() as u64)
             .sum::<u64>();
         Self::log_drops(&mut drops, queued, false);
+        drop(drops);
+        for proof in dropped.iter().filter_map(|queued| queued.proof.as_ref()) {
+            abandoned(proof, "evicted");
+        }
     }
 
     /// One line for the messages dropped from the full queue since the last
@@ -486,8 +924,8 @@ impl SubmitRetryQueue {
         warn!(dropped = drops.messages, proofs = drops.proofs, bytes = drops.bytes,
             since_secs = %or_unknown(secs), queued, queued_bytes,
             max_messages = RETRY_MAX_MESSAGES, max_bytes = RETRY_MAX_BYTES,
-            "prover submission retry queue full: its oldest messages were dropped since the last such line \
-             (since_secs unknown: the first). The archives refused or did not answer this node's submissions \
+            "prover submission retry queue full: messages were dropped since the last such line (since_secs \
+             unknown: the first), the oldest reward proofs first, then the oldest other than storage epoch proofs, a proof only for a later proof. The archives refused or did not answer this node's submissions \
              for longer than the queue holds: see the 'storage epoch proof still not delivered' lines for their \
              reasons. A dropped storage epoch proof counts as dropped, not undelivered, in its window's summary: \
              a worker's later send of its seats may still deliver them");
@@ -495,6 +933,44 @@ impl SubmitRetryQueue {
             logged: Some(Instant::now()),
             ..Default::default()
         };
+    }
+
+    /// As this node shuts down, log what the queue still holds, by kind,
+    /// which no send will deliver, the drops left unlogged
+    /// ([`Self::log_drops`]) and the open interval's reward proof summary,
+    /// its queued reward proofs counted as dropped by the shutdown. Returns
+    /// the kinds counted and the summary's deliveries.
+    pub(crate) fn at_shutdown(
+        &self,
+    ) -> (
+        std::collections::BTreeMap<&'static str, usize>,
+        Option<DeliveryCounts>,
+    ) {
+        let mut kinds = std::collections::BTreeMap::new();
+        let (mut rewards, mut bytes) = (0, 0);
+        for queued in self.pending.lock().unwrap().iter() {
+            let kind = match (&queued.proof, &queued.reward) {
+                (Some(proof), _) => proof.kind.label(),
+                (None, Some(_)) => "reward proof",
+                (None, None) => quil_engine::message_collector::message_kind(&queued.bytes),
+            };
+            *kinds.entry(kind).or_insert(0) += 1;
+            rewards += usize::from(queued.reward.is_some());
+            bytes += queued.bytes.len();
+        }
+        let queued: usize = kinds.values().sum();
+        if queued > 0 {
+            warn!(queued, bytes, ?kinds,
+                "prover submission retry queue at shutdown: what it still holds is dropped undelivered, as the queue \
+                 is kept in memory only (each reward proof counted in the reward proof summary)");
+        } else {
+            info!("prover submission retry queue empty at shutdown");
+        }
+        self.report_drops(true);
+        for _ in 0..rewards {
+            reward_proof_delivery(RewardProofDelivery::Shutdown);
+        }
+        (kinds, flush_reward_proof_summary())
     }
 
     /// Log the drops left unlogged once their interval is over, or with
@@ -520,13 +996,13 @@ impl SubmitRetryQueue {
         }
         let mut pending = self.pending.lock().unwrap();
         let before = pending.len();
-        pending.retain(|queued| {
-            !queued
-                .proof
-                .as_ref()
-                .is_some_and(|old| delivered.supersedes(old))
-        });
-        before - pending.len()
+        let given_up = take_superseded(&mut pending, delivered);
+        let superseded = before - pending.len();
+        drop(pending);
+        for old in &given_up {
+            abandoned(old, "superseded");
+        }
+        superseded
     }
 
     fn len(&self) -> usize {
@@ -538,7 +1014,23 @@ impl SubmitRetryQueue {
     #[cfg(test)]
     fn settled_in(&self, window_end: u64) -> u64 {
         let tally = self.tally.lock().unwrap();
-        tally.get(&window_end).map_or(0, |t| t.settled)
+        tally
+            .iter()
+            .filter(|((end, _), _)| *end == window_end)
+            .map(|(_, t)| t.settled)
+            .sum()
+    }
+
+    /// Proofs of the window ending at `window_end` undelivered
+    /// ([`WindowTally::undelivered`]).
+    #[cfg(test)]
+    fn undelivered_in(&self, window_end: u64) -> u64 {
+        let tally = self.tally.lock().unwrap();
+        tally
+            .iter()
+            .filter(|((end, _), _)| *end == window_end)
+            .map(|(_, t)| t.undelivered)
+            .sum()
     }
 
     /// Whether queued storage epoch proofs of `proof`'s member cover each of
@@ -553,9 +1045,21 @@ impl SubmitRetryQueue {
         })
     }
 
-    /// Count in the tally of the window ending at `window_end`.
+    /// Count in the tally of the seat proofs' window ending at `window_end`.
     fn tally(&self, window_end: u64, count: impl FnOnce(&mut WindowTally)) {
-        count(self.tally.lock().unwrap().entry(window_end).or_default());
+        let key = (window_end, SubmissionKind::SeatProof);
+        count(self.tally.lock().unwrap().entry(key).or_default());
+    }
+
+    /// Count `proof` in its tally ([`StorageProofSubmission::tally_key`]).
+    fn tally_of(&self, proof: &StorageProofSubmission, count: impl FnOnce(&mut WindowTally)) {
+        count(
+            self.tally
+                .lock()
+                .unwrap()
+                .entry(proof.tally_key())
+                .or_default(),
+        );
     }
 
     /// Log, once, what became of the storage epoch proofs of each window
@@ -564,12 +1068,35 @@ impl SubmitRetryQueue {
         let Some(frame) = frame else {
             return;
         };
-        let ended: Vec<(u64, WindowTally)> = {
+        let ended: Vec<((u64, SubmissionKind), WindowTally)> = {
             let mut tally = self.tally.lock().unwrap();
-            let open = tally.split_off(&frame.saturating_add(1));
+            let open = tally.split_off(&(frame.saturating_add(1), SubmissionKind::SeatProof));
             std::mem::replace(&mut *tally, open).into_iter().collect()
         };
-        for (window_end, t) in ended {
+        for ((window_end, kind), t) in ended {
+            if let SubmissionKind::CapacityCertificate { epoch }
+            | SubmissionKind::CapacityPrecommit { epoch } = kind
+            {
+                macro_rules! capacity_line {
+                    ($level:ident) => {
+                        $level!(kind = kind.label(), epoch, global_until = window_end,
+                            published = t.published, sent = t.sent, accepted = t.accepted,
+                            refused = t.refused, refused_for_good = t.refused_for_good,
+                            undelivered = t.undelivered,
+                            "capacity messages of an epoch whose window ended: handed over by the engine, sends to \
+                             the archives, sends an archive took, sends every archive refused for now (the engine \
+                             sends them again) or for good, and messages not sent as GLOBAL refused them already. \
+                             A certificate's commit shows in its 'sector certificate committed' line; undelivered \
+                             above 0 means the engine handed one over too late (check what held up its proving)")
+                    };
+                }
+                if t.undelivered > 0 {
+                    capacity_line!(warn);
+                } else {
+                    capacity_line!(info);
+                }
+                continue;
+            }
             // A window ending at the start of epoch E + 2 settles epoch E.
             let epoch = (window_end / quil_types::consensus::epoch_length_frames().max(1))
                 .saturating_sub(2);
@@ -602,24 +1129,45 @@ impl SubmitRetryQueue {
 /// `delay` less a random part of up to half of it, so nodes refused
 /// together do not all send again together.
 fn jittered(delay: Duration) -> Duration {
+    delay - random_part(delay / 2)
+}
+
+/// A random duration of up to `most`.
+fn random_part(most: Duration) -> Duration {
     use std::hash::BuildHasher;
-    let half = delay / 2;
-    let spread = u64::try_from(half.as_nanos()).unwrap_or(u64::MAX);
+    let spread = u64::try_from(most.as_nanos()).unwrap_or(u64::MAX);
     let draw = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
-    delay - Duration::from_nanos(draw % spread.saturating_add(1))
+    Duration::from_nanos(draw % spread.saturating_add(1))
 }
 
 /// The archives' answers to one submission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Delivery {
     accepted: usize,
-    /// Refusals that ask for a retry.
+    /// Refusals that ask for a retry ([`asks_for_retry`]), refused
+    /// connections among them.
     retry: usize,
     /// Of those, refusals for room: a full rank or share of held proofs.
     room: usize,
     /// Every refusing archive's refusal, `<archive>: <reason>`, in the
     /// pool's order: at most one per archive ([`archive_name`]).
     refusals: Vec<String>,
+    /// Of the refusals for room, archives not sent to as they rest
+    /// ([`ArchiveRests`]).
+    rested: usize,
+}
+
+impl Delivery {
+    /// No archive was sent to: each was resting ([`ArchiveRests`]).
+    fn unsent(&self) -> bool {
+        self.rested > 0 && self.rested == self.refusals.len() && self.accepted == 0
+    }
+
+    /// Every archive refused it for room, or was not sent to as it rests
+    /// ([`ArchiveRests`]).
+    fn refused_for_room(&self) -> bool {
+        self.room > 0 && self.room == self.refusals.len() && self.accepted == 0
+    }
 }
 
 /// What `delivery` tells the node's storage epoch proof batching
@@ -675,25 +1223,54 @@ fn transient(error: &ArchiveClientError) -> bool {
         ArchiveClientError::Transport(_) | ArchiveClientError::TlsInit(_) => true,
         ArchiveClientError::InvalidEndpoint(_)
         | ArchiveClientError::MissingField(_)
-        | ArchiveClientError::Tls(_) => false,
+        | ArchiveClientError::Tls(_)
+        | ArchiveClientError::FrameRefused(_) => false,
     }
 }
 
+/// The archive refused the connection: nothing listened at its address (a
+/// restarting archive), so the message never reached it.
+fn refused_connection(error: &ArchiveClientError) -> bool {
+    let refused_io =
+        std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |cause| {
+            cause.source()
+        })
+        .any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+        });
+    refused_io
+        || matches!(error, ArchiveClientError::Rpc(status)
+            if status.code() == tonic::Code::Unavailable
+                && status.message().to_ascii_lowercase().contains("connection refused"))
+}
+
 /// Whether a submission `error` failed is sent again: a refusal asking for a
-/// retry, and for a storage epoch proof (`proof`), whose window lasts an
-/// epoch, any transient failure too.
+/// retry, a refused connection, and for a storage epoch proof or a reward
+/// proof naming its anchor (`proof`), each sent again while its window
+/// lasts, any transient failure too: a slot on the shared connection still
+/// taken at its deadline, a timeout, a failed connection. A message the
+/// archive refused the connection for never reached it, so sending it again
+/// cannot apply it twice; dropped, a shard header submitted while every
+/// archive restarted reached none of them, and the archives' sequenced
+/// ingest waited for it.
 fn asks_for_retry(error: &ArchiveClientError, proof: bool) -> bool {
-    retryable(error) || (proof && transient(error))
+    retryable(error) || refused_connection(error) || (proof && transient(error))
 }
 
 /// Resend the queue until it empties. A round sends the storage epoch proofs
-/// whose window ends soonest first, then the other messages, each oldest
-/// first, and ends at the first message other than a storage epoch proof
-/// still refused for now everywhere. Rounds start a jittered back-off apart:
-/// from `timing.first`, doubling after a round that ended at a message still
-/// refused, up to `timing.longest`, each wait a random part of up to half
-/// shorter ([`jittered`]). `frame` reads this node's latest GLOBAL frame, at
-/// which a storage epoch proof's window ends.
+/// whose window ends soonest first, then the reward proofs with a window,
+/// then the other messages, each oldest first, and ends at the first
+/// message without a window ([`Queued::windowed`]) still refused for now
+/// everywhere. Rounds start a jittered back-off apart: from `timing.first`,
+/// doubling after a round that ended at a message still refused, up to
+/// `timing.longest`, each wait a random part of up to half shorter
+/// ([`jittered`]). After a round whose undelivered messages were all
+/// storage epoch proofs refused for room, the next starts no later than the
+/// soonest archive rest ends ([`ArchiveRests`]): the back-off reaches 30-60
+/// s, past the GLOBAL frame that frees the room. `frame` reads this node's
+/// latest GLOBAL frame, at which a proof's window ends.
 async fn run_retries<F, Fut, G>(
     queue: Arc<SubmitRetryQueue>,
     timing: RetryTiming,
@@ -704,19 +1281,27 @@ async fn run_retries<F, Fut, G>(
     Fut: std::future::Future<Output = Delivery>,
     G: Fn() -> Option<u64>,
 {
+    // Each read records when the frame last changed ([`FrameAdvance`]).
+    let frame = {
+        let queue = &queue;
+        move || queue.advance.read(frame())
+    };
     let mut delay = timing.first;
+    let mut wait = jittered(delay);
     loop {
-        tokio::time::sleep(jittered(delay)).await;
+        tokio::time::sleep(wait).await;
         // Once a round: a proof settled while it ran goes at most once more,
         // and its acceptance drops no queued proof ([`resent`]).
         queue.drop_settled(timing, &frame);
         let mut sent = std::collections::HashSet::new();
         let mut failed = false;
+        // Each message still undelivered is a proof refused for room.
+        let mut for_room = true;
         loop {
             let next = {
                 let frame = frame();
                 let mut pending = queue.pending.lock().unwrap();
-                for window_end in expire(&mut pending, timing, frame) {
+                for window_end in expire(&mut pending, timing, frame, &queue.advance) {
                     queue.tally(window_end, |t| t.undelivered += 1);
                 }
                 drop(pending);
@@ -728,7 +1313,11 @@ async fn run_retries<F, Fut, G>(
                     .filter(|queued| !sent.contains(&queued.id))
                     .min_by_key(|queued| {
                         let window_end = queued.proof.as_ref().map(|proof| proof.window_end);
-                        (window_end.unwrap_or(u64::MAX), queued.id)
+                        (
+                            window_end.unwrap_or(u64::MAX),
+                            !queued.windowed(),
+                            queued.id,
+                        )
                     })
                     .map(|queued| (queued.id, queued.bytes.clone()))
             };
@@ -751,12 +1340,24 @@ async fn run_retries<F, Fut, G>(
             sent.insert(id);
             match resent(&queue, id, &delivery, timing, &frame) {
                 Resent::Done => delay = timing.first,
-                Resent::ProofFailed => failed = true,
-                Resent::Failed => break,
+                Resent::ProofFailed => {
+                    failed = true;
+                    for_room &= delivery.refused_for_room();
+                }
+                Resent::Failed => {
+                    for_room = false;
+                    break;
+                }
             }
         }
         // The round ended at a message still undelivered.
         delay = (delay * 2).min(timing.longest);
+        wait = jittered(delay);
+        if for_room {
+            if let Some(left) = queue.rests.soonest_end(Instant::now()) {
+                wait = wait.min(left);
+            }
+        }
     }
 }
 
@@ -764,9 +1365,10 @@ async fn run_retries<F, Fut, G>(
 enum Resent {
     /// Delivered, refused for good or no longer queued.
     Done,
-    /// A storage epoch proof stays queued.
+    /// A message sent until its window ends ([`Queued::windowed`]) stays
+    /// queued: the round goes on.
     ProofFailed,
-    /// Another message stays queued.
+    /// Another message stays queued: the round ends.
     Failed,
 }
 
@@ -783,6 +1385,10 @@ fn resent(
     let Some(index) = pending.iter().position(|queued| queued.id == id) else {
         return Resent::Done;
     };
+    // Not sent: every archive rests ([`ArchiveRests`]).
+    if pending[index].proof.is_some() && delivery.unsent() {
+        return Resent::ProofFailed;
+    }
     if let Some(proof) = &pending[index].proof {
         note_answer(proof, delivery, false);
         queue.tally(proof.window_end, |t| {
@@ -799,8 +1405,12 @@ fn resent(
     if delivery.accepted == 0 && delivery.retry > 0 {
         let queued = &mut pending[index];
         queued.attempts += 1;
-        let Some(proof) = &queued.proof else {
+        if !queued.windowed() {
             return Resent::Failed;
+        }
+        let Some(proof) = &queued.proof else {
+            // A reward proof: its fate reaches the interval's summary.
+            return Resent::ProofFailed;
         };
         if queued.logged.elapsed() >= timing.proof_log_every {
             queued.logged = Instant::now();
@@ -815,8 +1425,27 @@ fn resent(
     }
     let queued = pending.remove(index).expect("present");
     let Some(proof) = &queued.proof else {
-        if delivery.accepted == 0 {
-            warn!("queued prover submission refused for good — dropping");
+        drop(pending);
+        if queued.reward.is_some() {
+            reward_proof_delivery(if delivery.accepted > 0 {
+                RewardProofDelivery::DeliveredResent
+            } else {
+                RewardProofDelivery::Refused
+            });
+        }
+        let kind = quil_engine::message_collector::message_kind(&queued.bytes);
+        let (attempts, secs) = (queued.attempts + 1, queued.queued.elapsed().as_secs());
+        if queued.reward.is_some() {
+            // The interval's reward proof summary counts its fate.
+            debug!(attempts, secs, accepted = delivery.accepted, refusals = %refusals(delivery),
+                "queued reward proof {} when sent again",
+                if delivery.accepted == 0 { "refused for good" } else { "delivered" });
+        } else if delivery.accepted == 0 {
+            warn!(kind, attempts, secs, refusals = %refusals(delivery),
+                "queued prover submission refused for good — dropping");
+        } else {
+            info!(kind, attempts, secs, accepted = delivery.accepted, refusals = %refusals(delivery),
+                "queued prover submission delivered when sent again");
         }
         return Resent::Done;
     };
@@ -826,25 +1455,26 @@ fn resent(
         warn!(member, ?shards, ?epochs, bytes = queued.bytes.len(), attempts = queued.attempts + 1,
             refusals = %refusals(delivery),
             "storage epoch proof refused by every archive when sent again; an earlier send may have landed — not sent again");
+        abandoned(proof, "refused");
         return Resent::Done;
     }
     // Holding a seat settled meanwhile, it seals and settles none.
     let settled = queue.settled_seats(proof);
     let before = pending.len();
-    if settled.is_empty() {
-        pending.retain(|other| {
-            !other
-                .proof
-                .as_ref()
-                .is_some_and(|old| proof.supersedes(old))
-        });
+    let given_up = if settled.is_empty() {
+        take_superseded(&mut pending, proof)
     } else {
+        abandoned(proof, "settled");
         let digest = proof_digest(&queued.bytes);
         let sent = (digest.as_str(), queued.bytes.len());
         queue.warn_settled(proof, sent, &settled, frame(), "taken by an archive");
-    }
+        Vec::new()
+    };
     let superseded = before - pending.len();
     drop(pending);
+    for old in &given_up {
+        abandoned(old, "superseded");
+    }
     let (window_end, frames_left, _) = proof.time_left(frame());
     info!(member, ?shards, ?epochs, bytes = queued.bytes.len(), accepted = delivery.accepted,
         attempts = queued.attempts + 1,
@@ -869,21 +1499,50 @@ fn window_over(
 }
 
 /// Drop what can no longer land: a message refused for `timing.give_up`, a
-/// storage epoch proof once its window is over ([`window_over`]).
-/// Returns the window ends of the storage epoch proofs dropped.
-fn expire(pending: &mut VecDeque<Queued>, timing: RetryTiming, frame: Option<u64>) -> Vec<u64> {
+/// storage epoch proof once its window is over ([`window_over`]), a reward
+/// proof once its window is over or `timing.give_up` passed
+/// ([`RewardProof::over`]): for a proof naming its anchor, since it was
+/// queued or `advance` saw the frame last change, whichever is later; for
+/// one naming none, which has no window end to wait for, since it was
+/// queued. Returns the window ends of the storage epoch proofs dropped.
+fn expire(
+    pending: &mut VecDeque<Queued>,
+    timing: RetryTiming,
+    frame: Option<u64>,
+    advance: &FrameAdvance,
+) -> Vec<u64> {
     let mut given_up = 0;
+    let mut kinds = std::collections::BTreeSet::new();
     let mut undelivered = Vec::new();
     pending.retain(|queued| {
+        if let Some(reward) = &queued.reward {
+            // With no window end, the frames advancing would keep it for
+            // good, ending each retry round at itself.
+            let since = if reward.anchored() {
+                advance.since(queued.queued)
+            } else {
+                queued.queued
+            };
+            let Some(over) = reward.over(since, timing, frame) else {
+                return true;
+            };
+            debug!(window_end = ?reward.window_end, frame = %or_unknown(frame), attempts = queued.attempts + 1,
+                secs = queued.queued.elapsed().as_secs(), ?over, "reward proof undelivered: no archive took it");
+            reward_proof_delivery(over);
+            return false;
+        }
         let Some(proof) = &queued.proof else {
             let keep = queued.queued.elapsed() < timing.give_up;
-            given_up += usize::from(!keep);
+            if !keep {
+                given_up += 1;
+                kinds.insert(quil_engine::message_collector::message_kind(&queued.bytes));
+            }
             return keep;
         };
         let closed = window_over(proof, queued.queued, timing, frame);
         if closed {
             let (member, shards, epochs) = proof.fields();
-            error!(member, ?shards, ?epochs, bytes = queued.bytes.len(), window_end = proof.window_end,
+            error!(kind = proof.kind.label(), member, ?shards, ?epochs, bytes = queued.bytes.len(), window_end = proof.window_end,
                 frame = %or_unknown(frame), attempts = queued.attempts + 1, secs = queued.queued.elapsed().as_secs(),
                 consequence = proof.consequence(),
                 "storage epoch proof undelivered when its window ended: no archive took it");
@@ -894,6 +1553,7 @@ fn expire(pending: &mut VecDeque<Queued>, timing: RetryTiming, frame: Option<u64
     if given_up > 0 {
         warn!(
             given_up,
+            ?kinds,
             "prover submissions still refused by every archive — giving up"
         );
     }
@@ -936,29 +1596,34 @@ fn latest_frame(clock_store: &dyn ClockStore) -> Option<u64> {
 
 /// Submit `bytes` to every archive in `pool` over mTLS, each request allowed
 /// a deadline for its size (`quil_rpc::archive_client::submit_deadline`).
+#[cfg(test)]
 async fn submit_to_archives(
     pool: &ArchiveEndpointPool,
     seed: Option<Vec<u8>>,
     bytes: Vec<u8>,
 ) -> (usize, Delivery) {
-    submit_to_archives_with(pool, seed, bytes, false).await
+    submit_to_archives_with(pool, seed, bytes, false, None).await
 }
 
 /// [`submit_to_archives`]; `resending_proof` sends a storage epoch proof again
-/// (see [`fan_out_to_archives`]). A storage epoch proof is sent again after
-/// any transient failure, and when no archive is known yet.
+/// (see [`fan_out_to_archives`]), and `resting` skips the archives resting
+/// for it ([`fan_out_resting`]). A storage epoch proof, and a reward proof
+/// naming its anchor ([`RewardProof::anchored`]), is sent again after any
+/// transient failure, and when no archive is known yet.
 async fn submit_to_archives_with(
     pool: &ArchiveEndpointPool,
     seed: Option<Vec<u8>>,
     bytes: Vec<u8>,
     resending_proof: bool,
+    resting: Option<Resting<'_>>,
 ) -> (usize, Delivery) {
     let Some(seed) = seed else {
         return (0, Delivery::default());
     };
     let archive_addrs = pool.archives().await;
     let archives = archive_addrs.len();
-    let proof = carries_storage_proof(&bytes);
+    let proof = carries_storage_proof(&bytes)
+        || RewardProof::of(&bytes).is_some_and(|reward| reward.anchored());
     let submit = move |stream_addr: String, bytes: Vec<u8>| {
         let seed = seed.clone();
         async move {
@@ -971,21 +1636,34 @@ async fn submit_to_archives_with(
                 Err(SharedSubmitError::Submit(e)) => {
                     debug!(addr = %stream_addr, error = %e, "prover bundle submit rejected by archive");
                     let retry = asks_for_retry(&e, proof);
+                    let hint = match &e {
+                        quil_rpc::archive_client::ArchiveClientError::Rpc(status) => {
+                            quil_rpc::retry_after(status)
+                        }
+                        _ => None,
+                    };
                     Err((
                         stream_addr,
                         format!("submit rejected: {}", refusal_reason(&e)),
                         retry,
+                        hint,
                     ))
                 }
                 Err(SharedSubmitError::Dial(e)) => {
                     debug!(addr = %stream_addr, error = %e, "prover bundle submit: archive connect failed");
                     let retry = asks_for_retry(&e, proof);
-                    Err((stream_addr, connect_failure(dialing.elapsed(), &*e), retry))
+                    Err((
+                        stream_addr,
+                        connect_failure(dialing.elapsed(), &*e),
+                        retry,
+                        None,
+                    ))
                 }
             }
         }
     };
-    let mut delivery = fan_out_to_archives(archive_addrs, bytes, submit, resending_proof).await;
+    let mut delivery =
+        fan_out_resting(archive_addrs, bytes, submit, resending_proof, resting).await;
     if archives == 0 && proof {
         delivery.retry = 1;
         delivery.refusals = vec!["no archive known yet".to_string()];
@@ -1123,14 +1801,18 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         let proof = StorageProofSubmission::of(&bundle_bytes);
         let bytes = bundle_bytes.len();
         if let Some(proof) = &proof {
+            let digest = proof_digest(&bundle_bytes);
+            let handovers = self.retry_queue.handed_over(
+                &digest,
+                proof.window_end,
+                latest_frame(self.clock_store.as_ref()),
+            );
             self.retry_queue
                 .report_windows(latest_frame(self.clock_store.as_ref()));
-            self.retry_queue
-                .tally(proof.window_end, |t| t.published += 1);
+            self.retry_queue.tally_of(proof, |t| t.published += 1);
             // GLOBAL refuses it whole: it would only take the archives' room.
             let settled = self.retry_queue.settled_seats(proof);
             if !settled.is_empty() {
-                let digest = proof_digest(&bundle_bytes);
                 self.retry_queue.warn_settled(
                     proof,
                     (&digest, bytes),
@@ -1139,6 +1821,21 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                     "not sent",
                 );
                 self.retry_queue.count_settled(proof);
+                abandoned(proof, "settled");
+                return Ok(());
+            }
+            // GLOBAL refuses it whole: its window ended before it came.
+            let frame = latest_frame(self.clock_store.as_ref());
+            if let Some(frame) =
+                frame.filter(|_| window_over(proof, Instant::now(), RETRY_TIMING, frame))
+            {
+                self.retry_queue.tally_of(proof, |t| t.undelivered += 1);
+                let (member, shards, epochs) = proof.fields();
+                warn!(kind = proof.kind.label(), member, ?shards, ?epochs, bytes, %digest, handovers,
+                    global_until = proof.window_end, frame, frames_past = frame.saturating_sub(proof.window_end),
+                    consequence = proof.consequence(),
+                    "storage epoch proof not sent: its window ended before it was handed over (GLOBAL refuses it whole); \
+                     check what held up its proving");
                 return Ok(());
             }
             // A worker sends a seat's part again while no archive has taken
@@ -1147,7 +1844,7 @@ impl ProverMessageTransport for ProdProverMessageTransport {
             // at the queue's next round, so each pending seat is sent once a
             // round instead of also at once to every archive.
             if self.retry_queue.holds(proof) {
-                self.retry_queue.tally(proof.window_end, |t| t.folded += 1);
+                self.retry_queue.tally_of(proof, |t| t.folded += 1);
                 if self.retry_queue.push(bundle_bytes) {
                     self.start_retries();
                 }
@@ -1160,10 +1857,22 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         // Fan out to archives concurrently. Each closure connects + submits
         // independently so a slow / unreachable archive does not block the
         // others.
-        let grpc_future = submit_to_archives(
+        // A storage epoch proof skips the archives resting after refusing
+        // one for room ([`ArchiveRests`]).
+        let resting = proof.as_ref().map(|proof| {
+            Resting::new(
+                &self.retry_queue.rests,
+                proof.kind.share(),
+                proof.window_end,
+                latest_frame(self.clock_store.as_ref()),
+            )
+        });
+        let grpc_future = submit_to_archives_with(
             &self.archive_pool,
             self.falcon_signing_key.clone(),
             bundle_bytes.clone(),
+            false,
+            resting,
         );
 
         // BlossomSub publish runs concurrently with the gRPC fan-out
@@ -1206,18 +1915,45 @@ impl ProverMessageTransport for ProdProverMessageTransport {
             }
             _ => None,
         };
-        // Every archive refused it for now: resend it later.
-        let queued = outcome.is_err() && delivery.retry > 0;
+        // Every archive refused it for now: resend it later, from the retry
+        // queue unless the engine sends it again ([`retried`]).
+        let resent = outcome.is_err() && delivery.retry > 0;
+        let queued = resent && retried(proof.as_ref());
+        // What a message no archive took carries, for its line.
+        let kind = if archive_count > 0 && grpc_ok_count == 0 && proof.is_none() {
+            quil_engine::message_collector::message_kind(&bundle_bytes)
+        } else {
+            ""
+        };
+        // A reward proof queued is counted as it is queued, and a copy of
+        // one queued has the queued copy's fate: taken, the queued copy
+        // leaves the queue, counted as taken when sent again
+        // (`SubmitRetryQueue::take_copy`).
+        let reward = RewardProof::of(&bundle_bytes).is_some();
+        if reward && !queued {
+            let copy = self.retry_queue.take_copy(&bundle_bytes, outcome.is_ok());
+            match (outcome.is_ok(), copy) {
+                (true, false) => reward_proof_delivery(RewardProofDelivery::Delivered),
+                (true, true) => reward_proof_delivery(RewardProofDelivery::DeliveredResent),
+                (false, false) => reward_proof_delivery(RewardProofDelivery::Refused),
+                (false, true) => {}
+            }
+        }
         if queued && self.retry_queue.push(bundle_bytes) {
             self.start_retries();
         }
+        // No archive was sent to: each rests.
+        let unsent = delivery.unsent();
         if let Some(proof) = &proof {
             note_answer(proof, &delivery, publish_bs && bs_result.is_ok());
-            self.retry_queue.tally(proof.window_end, |t| {
+            self.retry_queue.tally_of(proof, |t| {
+                if unsent {
+                    return;
+                }
                 t.sent += 1;
                 if grpc_ok_count > 0 {
                     t.accepted += 1;
-                } else if queued {
+                } else if resent {
                     t.refused += 1;
                 } else if outcome.is_err() {
                     t.refused_for_good += 1;
@@ -1228,6 +1964,7 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 proof.time_left(latest_frame(self.clock_store.as_ref()));
             if grpc_ok_count > 0 {
                 if let Some((settled, digest)) = &taken_settled {
+                    abandoned(proof, "settled");
                     let frame = latest_frame(self.clock_store.as_ref());
                     let sent = (digest.as_str(), bytes);
                     self.retry_queue.warn_settled(
@@ -1242,29 +1979,50 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 info!(member, ?shards, ?epochs, bytes, accepted = grpc_ok_count, archives = archive_count,
                     secs = started.elapsed().as_secs_f64(), window_end, %frames_left, superseded,
                     "storage epoch proof delivered");
+            } else if queued && unsent {
+                info!(member, ?shards, ?epochs, bytes, archives = archive_count, refusals = %refusals(&delivery),
+                    window_end, %frames_left, %mins_left, queued = self.retry_queue.len(),
+                    "storage epoch proof queued unsent: every archive refused an earlier proof for room and rests; \
+                     it goes at the retry queue's rounds, soonest window first");
             } else if queued {
                 warn!(member, ?shards, ?epochs, bytes, archives = archive_count,
                     deadline_secs = quil_rpc::archive_client::submit_deadline(bytes).as_secs(),
                     refusals = %refusals(&delivery), window_end, %frames_left, %mins_left,
                     consequence = proof.consequence(),
                     "storage epoch proof not delivered: no archive took it in time; sending it again until its window ends");
+            } else if resent {
+                info!(kind = proof.kind.label(), member, ?shards, ?epochs, bytes, archives = archive_count,
+                    refusals = %refusals(&delivery), global_until = window_end, %frames_left,
+                    "capacity message not delivered: every archive refused it for now; the engine sends it again \
+                     (a precommit every few frames, a certificate at widening intervals) until GLOBAL takes it or \
+                     global_until passes");
             } else if outcome.is_err() {
                 warn!(member, ?shards, ?epochs, bytes, archives = archive_count, refusals = %refusals(&delivery),
                     "storage epoch proof refused by every archive — not sent again");
+                abandoned(proof, "refused");
             }
         }
         if archive_count > 0 && grpc_ok_count == 0 && proof.is_none() {
-            if queued {
+            if reward {
+                // The interval's reward proof summary counts its fate.
+                debug!(archive_count, refusals = %refusals(&delivery), queued = self.retry_queue.len(),
+                    "reward proof not delivered: no archive took it in time; {}",
+                    if queued { "sending it again until its window ends" } else { "not sent again" });
+            } else if queued {
                 warn!(
+                    kind,
                     archive_count,
-                    full = delivery.retry,
+                    refused_for_now = delivery.retry,
                     queued = self.retry_queue.len(),
-                    "no archive accepted submission yet — queued to retry"
+                    "no archive accepted submission yet — queued to retry (refused_for_now: archives that \
+                     refused it asking for a retry or refused the connection)"
                 );
             } else {
                 warn!(
+                    kind,
                     archive_count,
-                    publish_bs, "no archive accepted submission — message likely dropped"
+                    publish_bs,
+                    "no archive accepted submission — message likely dropped"
                 );
             }
         }
@@ -1286,14 +2044,23 @@ impl ProdProverMessageTransport {
     fn start_retries(&self) {
         let (pool, seed) = (self.archive_pool.clone(), self.falcon_signing_key.clone());
         let clock_store = self.clock_store.clone();
+        let queue = self.retry_queue.clone();
+        let frames = self.clock_store.clone();
         tokio::spawn(run_retries(
             self.retry_queue.clone(),
             RETRY_TIMING,
             move |bytes| {
-                let (pool, seed) = (pool.clone(), seed.clone());
+                let (pool, seed, queue) = (pool.clone(), seed.clone(), queue.clone());
                 let resending_proof = carries_storage_proof(&bytes);
+                let due = StorageProofSubmission::of(&bytes).map(|proof| {
+                    let frame = latest_frame(frames.as_ref());
+                    (proof.kind.share(), proof.window_end, frame)
+                });
                 async move {
-                    submit_to_archives_with(&pool, seed, bytes, resending_proof)
+                    let resting = due.map(|(share, window_end, frame)| {
+                        Resting::new(&queue.rests, share, window_end, frame)
+                    });
+                    submit_to_archives_with(&pool, seed, bytes, resending_proof, resting)
                         .await
                         .1
                 }
@@ -1340,6 +2107,7 @@ fn combine_publish_outcome(
 /// to carry to every archive within its deadline would time out everywhere at
 /// each resend, and an archive holds what it took for its own proposals only.
 /// Its refusals log at debug: the resends' summary names them.
+#[cfg(test)]
 async fn fan_out_to_archives<F, Fut>(
     archive_addrs: Vec<String>,
     bundle_bytes: Vec<u8>,
@@ -1352,12 +2120,63 @@ where
         + Send
         + 'static,
 {
+    fan_out_resting(archive_addrs, bundle_bytes, submit, resending_proof, None).await
+}
+
+/// One archive's refusal of a submission ([`fan_out_resting`]): the
+/// archive, the reason, whether to send again, and how long until it
+/// expects room ([`quil_rpc::retry_after`]).
+trait SubmitRefused: Send + 'static {
+    fn parts(self) -> (String, String, bool, Option<Duration>);
+}
+
+/// A refusal telling no wait.
+impl SubmitRefused for (String, String, bool) {
+    fn parts(self) -> (String, String, bool, Option<Duration>) {
+        (self.0, self.1, self.2, None)
+    }
+}
+
+impl SubmitRefused for (String, String, bool, Option<Duration>) {
+    fn parts(self) -> (String, String, bool, Option<Duration>) {
+        self
+    }
+}
+
+/// [`fan_out_to_archives`], a storage epoch proof skipping the archives
+/// `resting` names resting for it and resting each that refuses it for room
+/// ([`ArchiveRests`]), for as long as its refusal asks ([`hinted_rest`]). A
+/// skipped archive counts as a refusal for room.
+async fn fan_out_resting<F, Fut, E>(
+    archive_addrs: Vec<String>,
+    bundle_bytes: Vec<u8>,
+    submit: F,
+    resending_proof: bool,
+    resting: Option<Resting<'_>>,
+) -> Delivery
+where
+    F: Fn(String, Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::result::Result<String, E>> + Send + 'static,
+    E: SubmitRefused,
+{
     let mut handles = Vec::with_capacity(archive_addrs.len());
     let mut results = Vec::with_capacity(archive_addrs.len());
-    for addr in archive_addrs {
+    let mut skipped = Vec::new();
+    for (place, addr) in archive_addrs.into_iter().enumerate() {
         // Archive peer-info multiaddrs use the pubsub port (:8336);
         // the gRPC stream service listens on :8340.
         let stream_addr = crate::util::multiaddr::pubsub_to_stream_endpoint(&addr);
+        if let Some(resting) = resting {
+            if let Some(left) = resting.rests.rests(
+                &stream_addr,
+                resting.share,
+                resting.window_end,
+                Instant::now(),
+            ) {
+                skipped.push((place, stream_addr, left));
+                continue;
+            }
+        }
         let bytes = bundle_bytes.clone();
         let submit = submit.clone();
         // Parallel fan-out: each handle's result is awaited below, so
@@ -1365,32 +2184,49 @@ where
         // logged individually. This is the correct use of bare spawn.
         let handle = tokio::spawn(async move { submit(stream_addr, bytes).await });
         if resending_proof {
-            results.push(handle.await);
+            results.push((place, handle.await));
         } else {
-            handles.push(handle);
+            handles.push((place, handle));
         }
     }
-    for handle in handles {
-        results.push(handle.await);
+    for (place, handle) in handles {
+        results.push((place, handle.await));
     }
     let mut delivery = Delivery::default();
     let mut refused = Vec::new();
-    for (place, result) in results.into_iter().enumerate() {
+    let mut named = Vec::new();
+    for (place, result) in results {
         match result {
             Ok(Ok(addr)) => {
                 debug!(%addr, "prover message submitted via gRPC");
                 delivery.accepted += 1;
             }
-            Ok(Err((addr, reason, retry))) => {
+            Ok(Err(refused_by)) => {
+                let (addr, reason, retry, hint) = refused_by.parts();
                 if retry {
                     delivery.retry += 1;
-                    // The collector's refusal for room (`Refusal::RankFull`).
+                    // The collector's refusals for room (`Refusal::RankFull` and
+                    // `Refusal::ShareFull`, whose reasons keep its text).
                     if reason.contains("rank buffer full") {
                         delivery.room += 1;
+                        if let Some(resting) = resting {
+                            let rest =
+                                room_rest(resting.rest, hint, resting.time_left, random_part);
+                            let now = Instant::now();
+                            resting.rests.refused_room(
+                                &addr,
+                                resting.share,
+                                resting.window_end,
+                                now,
+                                rest,
+                            );
+                        }
                     }
                 }
-                let archive = archive_name(&addr, place + 1);
-                delivery.refusals.push(format!("{archive}: {reason}"));
+                named.push((
+                    place,
+                    format!("{}: {reason}", archive_name(&addr, place + 1)),
+                ));
                 refused.push((addr, reason, retry));
             }
             Err(e) => {
@@ -1398,6 +2234,19 @@ where
             }
         }
     }
+    for (place, addr, left) in skipped {
+        delivery.retry += 1;
+        delivery.room += 1;
+        delivery.rested += 1;
+        let archive = archive_name(&addr, place + 1);
+        let secs = left.as_secs();
+        named.push((
+            place,
+            format!("{archive}: not sent, resting {secs} s more after refusing an earlier proof for room"),
+        ));
+    }
+    named.sort_by_key(|(place, _)| *place);
+    delivery.refusals = named.into_iter().map(|(_, refusal)| refusal).collect();
     // A refusal another archive made up for loses nothing: summarize each
     // such archive at most every ARCHIVE_REFUSAL_EVERY, its reason naming
     // its state (a stale archive reports its executed frame against its
@@ -1536,22 +2385,127 @@ fn carries_storage_proof(bundle: &[u8]) -> bool {
     })
 }
 
+/// The reward proof a submission carries: a certified shard frame header,
+/// from which GLOBAL credits its shard's provers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RewardProof {
+    /// The last GLOBAL frame that can pack it: its anchor's lockstep
+    /// window ends there (`frame_header::anchor_in_window`). None for a
+    /// header naming no anchor, which GLOBAL refuses from the
+    /// required-anchor epoch: not sent again after a transient failure.
+    window_end: Option<u64>,
+}
+
+impl RewardProof {
+    fn of(bundle: &[u8]) -> Option<Self> {
+        use quil_execution::global_intrinsic::frame_header::{
+            FrameHeader, STORAGE_ANCHOR_LOCKSTEP_WINDOW, TYPE_FRAME_HEADER,
+        };
+        use quil_execution::message_envelope::CanonicalMessageBundle;
+        let bundle = CanonicalMessageBundle::from_canonical_bytes(bundle).ok()?;
+        let request = bundle
+            .requests
+            .iter()
+            .flatten()
+            .find(|request| request.inner_type_prefix == TYPE_FRAME_HEADER)?;
+        let anchor = FrameHeader::from_canonical_bytes(&request.inner_bytes)
+            .map_or(0, |header| header.global_frame_number);
+        Some(Self {
+            window_end: (anchor != 0).then(|| {
+                anchor
+                    .saturating_add(1)
+                    .saturating_add(STORAGE_ANCHOR_LOCKSTEP_WINDOW)
+            }),
+        })
+    }
+
+    /// Whether it names its anchor, and so has a window to be sent again
+    /// in.
+    fn anchored(&self) -> bool {
+        self.window_end.is_some()
+    }
+
+    /// Why it is dropped from the retry queue, or None while it can still
+    /// land: `frame`, this node's latest GLOBAL frame, reached its window's
+    /// end, or `timing.give_up` passed `since` ([`expire`]): no frame is
+    /// known, or the frames stalled.
+    fn over(
+        &self,
+        since: Instant,
+        timing: RetryTiming,
+        frame: Option<u64>,
+    ) -> Option<RewardProofDelivery> {
+        if frame
+            .zip(self.window_end)
+            .is_some_and(|(frame, end)| frame >= end)
+        {
+            return Some(RewardProofDelivery::WindowEnded);
+        }
+        (since.elapsed() >= timing.give_up).then_some(RewardProofDelivery::GaveUp)
+    }
+}
+
+/// What a storage epoch proof envelope carries: GLOBAL checks a capacity
+/// message (`persistent_storage::check_capacity`) instead of a seat proof
+/// (`storage_epoch_proof::check`), under its own deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SubmissionKind {
+    SeatProof,
+    /// A certificate for its sector's precommit of `epoch`.
+    CapacityCertificate {
+        epoch: u64,
+    },
+    /// A precommit for `epoch`.
+    CapacityPrecommit {
+        epoch: u64,
+    },
+}
+
+impl SubmissionKind {
+    /// The share of an archive's held proofs it takes room in.
+    fn share(self) -> Share {
+        match self {
+            Self::SeatProof => Share::Seats,
+            Self::CapacityCertificate { .. } | Self::CapacityPrecommit { .. } => Share::Capacity,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SeatProof => "storage epoch proof",
+            Self::CapacityCertificate { .. } => "capacity certificate",
+            Self::CapacityPrecommit { .. } => "capacity precommit",
+        }
+    }
+}
+
 /// The storage epoch proof a submission carries: its member, its seats and
 /// the GLOBAL frame from which GLOBAL refuses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StorageProofSubmission {
+    kind: SubmissionKind,
     member: [u8; 32],
     /// Each seat's shard filter, the epoch it settles, and whether it seals
     /// (the registration two epochs on) and settles.
     seats: Vec<(Vec<u8>, u64, bool, bool)>,
+    /// Its id, as the node's batching keys its stamps
+    /// (`storage_epoch_batch::proof_id` of the request's bytes).
+    id: quil_engine::storage_epoch_batch::ProofId,
     /// The end of its earliest seat's window: a settlement's window ends as
     /// the epoch after the next begins, and a seal's as the epoch it seals
-    /// begins, the same frame (`storage_epoch_proof::check`).
+    /// begins, the same frame (`storage_epoch_proof::check`). A capacity
+    /// message's seat is only its envelope: its window ends where
+    /// `check_capacity` refuses it as late
+    /// (`CapacityMessage::refused_from`), for a certificate three epochs
+    /// after its envelope's seal epoch begins.
     window_end: u64,
 }
 
 impl StorageProofSubmission {
     fn of(bundle: &[u8]) -> Option<Self> {
+        use quil_execution::global_intrinsic::persistent_storage::{
+            capacity_message, CapacityMessage,
+        };
         use quil_execution::global_intrinsic::storage_epoch_proof::{
             StorageEpochProof, TYPE_STORAGE_EPOCH_PROOF,
         };
@@ -1564,7 +2518,7 @@ impl StorageProofSubmission {
             .flatten()
             .find(|request| request.inner_type_prefix == TYPE_STORAGE_EPOCH_PROOF)?;
         let proof = StorageEpochProof::from_canonical_bytes(&request.inner_bytes).ok()?;
-        let window_end = proof
+        let seat_window_end = proof
             .seats
             .iter()
             .flat_map(|seat| {
@@ -1575,7 +2529,30 @@ impl StorageProofSubmission {
                 settles.into_iter().chain(seals)
             })
             .min()?;
+        // GLOBAL refuses a capacity message it cannot read at every frame:
+        // the seat rule bounds such a one as before.
+        let capacity = capacity_message(&proof)
+            .then(|| CapacityMessage::decode(&proof).ok())
+            .flatten();
+        let (kind, window_end) = match capacity {
+            Some(message) if message.proof.is_empty() => {
+                let epoch = message.epoch;
+                (
+                    SubmissionKind::CapacityPrecommit { epoch },
+                    message.refused_from(),
+                )
+            }
+            Some(message) => {
+                let epoch = message.epoch;
+                (
+                    SubmissionKind::CapacityCertificate { epoch },
+                    message.refused_from(),
+                )
+            }
+            None => (SubmissionKind::SeatProof, seat_window_end),
+        };
         Some(Self {
+            id: quil_engine::storage_epoch_batch::proof_id(&request.inner_bytes),
             member: proof.member,
             seats: proof
                 .seats
@@ -1590,7 +2567,15 @@ impl StorageProofSubmission {
                 })
                 .collect(),
             window_end,
+            kind,
         })
+    }
+
+    /// Whether `old`, which this supersedes, is given up ([`abandoned`]):
+    /// unless it is the same bytes, the same proof going on as this, whose
+    /// stamps giving it up would take back.
+    fn gives_up(&self, old: &Self) -> bool {
+        self.id != old.id
     }
 
     /// Whether `other` is needless once this is delivered: the same member,
@@ -1628,6 +2613,23 @@ impl StorageProofSubmission {
             .any(|(s, e, se, st)| s == shard && e == epoch && (*se || !seals) && (*st || !settles))
     }
 
+    /// Its seats `settled` ([`SubmitRetryQueue::settled_seats`]) does not
+    /// name, `<shard>@<epoch>` each: GLOBAL refusing the proof whole leaves
+    /// them owed.
+    fn owed_beside(&self, settled: &[String]) -> Vec<String> {
+        self.seats
+            .iter()
+            .filter(|(shard, epoch, seals, settles)| {
+                let shard = hex::encode(shard);
+                let closed = *settles && settled.contains(&format!("{shard}@{epoch}"));
+                let sealed = *seals
+                    && settled.contains(&format!("{shard}@{} sealed", epoch.saturating_add(2)));
+                !closed && !sealed
+            })
+            .map(|(shard, epoch, _, _)| format!("{}@{epoch}", hex::encode(shard)))
+            .collect()
+    }
+
     /// Its member, shards and epochs, for log lines.
     fn fields(&self) -> (String, Vec<String>, Vec<u64>) {
         let mut epochs: Vec<u64> = self.seats.iter().map(|seat| seat.1).collect();
@@ -1650,9 +2652,28 @@ impl StorageProofSubmission {
         (self.window_end, or_unknown(frames), or_unknown(mins))
     }
 
+    /// The tally it counts in ([`SubmitRetryQueue::report_windows`]): a
+    /// seat proof's that of its window, a capacity message's that of its
+    /// kind and epoch, which ends with GLOBAL's deadline for the epoch's
+    /// messages of that kind. Precommits are signed again every few frames
+    /// for a short freshness, so one line sums an epoch's.
+    fn tally_key(&self) -> (u64, SubmissionKind) {
+        match self.kind {
+            SubmissionKind::CapacityPrecommit { epoch } => (
+                quil_types::consensus::capacity_precommit_end(epoch),
+                self.kind,
+            ),
+            kind => (self.window_end, kind),
+        }
+    }
+
     /// What follows if no archive takes it before its window ends.
     fn consequence(&self) -> &'static str {
-        if self.seats.iter().any(|seat| seat.3) {
+        if let SubmissionKind::CapacityCertificate { .. } = self.kind {
+            "unless an archive takes it before the window ends, GLOBAL does not certify this sector and its precommit expires"
+        } else if let SubmissionKind::CapacityPrecommit { .. } = self.kind {
+            "GLOBAL refuses it as stale once the window ends: the sector waits for its next precommit"
+        } else if self.seats.iter().any(|seat| seat.3) {
             "unless an archive takes it before the window ends, GLOBAL withholds this prover's storage share on these shards (before epoch 1342: kicks it)"
         } else {
             "unless an archive takes it before the window ends, the registrations it seals stay unsealed"
@@ -1663,15 +2684,16 @@ impl StorageProofSubmission {
 #[cfg(test)]
 mod tests {
     use super::{
-        asks_for_retry, combine_publish_outcome, describe_bundle, fan_out_to_archives,
-        refusal_reason, refusals, retryable, run_retries, submit_to_archives,
-        submit_to_archives_with, ArchiveRefusals, Delivery, RetryTiming, StorageProofSubmission,
-        SubmitRetryQueue, ARCHIVE_REFUSAL_EVERY,
+        asks_for_retry, combine_publish_outcome, describe_bundle, fan_out_resting,
+        fan_out_to_archives, refusal_reason, refusals, retryable, run_retries, submit_to_archives,
+        submit_to_archives_with, ArchiveRefusals, ArchiveRests, Delivery, Resting, RetryTiming,
+        Share, StorageProofSubmission, SubmitRetryQueue, ARCHIVE_REFUSAL_EVERY, RETRY_TIMING,
     };
+    use super::{hinted_rest, room_rest, ROOM_HINT_MARGIN_FRAMES, ROOM_HINT_MOST, SEAL_WAIT_STALE};
     use quil_types::error::QuilError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn publish_errors_distinguish_skipped_and_failed_paths() {
@@ -1800,6 +2822,7 @@ mod tests {
                     "unpinned#2: rank buffer full".to_string(),
                     "unpinned#3: invalid".to_string(),
                 ],
+                rested: 0,
             }
         );
     }
@@ -1931,7 +2954,30 @@ mod tests {
         give_up: Duration::from_secs(60),
         proof_give_up: Duration::from_secs(60),
         proof_log_every: Duration::from_secs(60),
+        room_rest: Duration::from_secs(60),
     };
+
+    /// A GLOBAL frame at mainnet's fastest measured pace (2026-11-21).
+    const MAINNET_FRAME: Duration = Duration::from_millis(18_500);
+
+    /// A GLOBAL frame at mainnet's slowest measured pace (2026-11-23).
+    const SLOWEST_FRAME: Duration = Duration::from_secs(23);
+
+    /// The shortest room rest keeping an archive's refused sends from one
+    /// node to twice a frame at most, at the slowest frame's pace.
+    const LEAST_ROOM_REST: Duration = SLOWEST_FRAME.checked_div(2).unwrap();
+
+    /// `timing` with each wait divided by `by`: mainnet's pace, faster.
+    fn scaled(timing: RetryTiming, by: u32) -> RetryTiming {
+        RetryTiming {
+            first: timing.first / by,
+            longest: timing.longest / by,
+            give_up: timing.give_up / by,
+            proof_give_up: timing.proof_give_up / by,
+            proof_log_every: timing.proof_log_every / by,
+            room_rest: timing.room_rest / by,
+        }
+    }
 
     #[tokio::test]
     async fn queued_submissions_are_resent_oldest_first_until_accepted() {
@@ -2220,18 +3266,6 @@ mod tests {
     /// that holds each submission for `delay` before taking it. Returns its
     /// address and [`Counts`].
     async fn counting_archive(delay: Duration) -> (String, Counts) {
-        use quil_types::proto::global::global_service_server::GlobalServiceServer;
-        use quil_types::proto::global::GlobalFrame;
-        use tokio::net::TcpListener;
-        struct NoFrames;
-        impl quil_rpc::FrameLookup for NoFrames {
-            fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
-                Err("no frames".into())
-            }
-            fn get_frame(&self, _frame_number: u64) -> Result<GlobalFrame, String> {
-                Err("no frames".into())
-            }
-        }
         let counts = Counts::default();
         let holding = Arc::new(AtomicUsize::new(0));
         let handler: quil_rpc::SubmitHandler = {
@@ -2248,11 +3282,30 @@ mod tests {
                 })
             })
         };
+        let address = serve_archive(handler, counts.accepted.clone()).await;
+        (address, counts)
+    }
+
+    /// An archive's peer listener (a PQNoise handshake, then `GlobalService`)
+    /// whose submissions `handler` answers, counting the connections it
+    /// accepted in `accepted`. Returns its address.
+    async fn serve_archive(handler: quil_rpc::SubmitHandler, accepted: Arc<AtomicUsize>) -> String {
+        use quil_types::proto::global::global_service_server::GlobalServiceServer;
+        use quil_types::proto::global::GlobalFrame;
+        use tokio::net::TcpListener;
+        struct NoFrames;
+        impl quil_rpc::FrameLookup for NoFrames {
+            fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+            fn get_frame(&self, _frame_number: u64) -> Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+        }
         let server_key = quil_p2p::generate_falcon_signing_key();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (streams_tx, streams) = tokio::sync::mpsc::unbounded_channel();
-        let accepted = counts.accepted.clone();
         tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
@@ -2279,7 +3332,7 @@ mod tests {
                 .add_service(service)
                 .serve_with_incoming(incoming),
         );
-        (address, counts)
+        address
     }
 
     /// Two hundred submissions at once to an archive that holds each for
@@ -2396,7 +3449,7 @@ mod tests {
             (0, 4),
             "the first send, to all at once, times out everywhere: {first:?}"
         );
-        let (_, resent) = submit_to_archives_with(&pool, Some(key), bundle, true).await;
+        let (_, resent) = submit_to_archives_with(&pool, Some(key), bundle, true, None).await;
         assert_eq!(
             resent.accepted, 4,
             "the resend, to one after another, reaches every archive: {resent:?}"
@@ -2427,6 +3480,32 @@ mod tests {
         assert!(!asks_for_retry(&unavailable, false));
         let full = ArchiveClientError::Rpc(tonic::Status::resource_exhausted("full"));
         assert!(asks_for_retry(&full, false) && asks_for_retry(&full, true));
+    }
+
+    /// A message any archive refused the connection for is sent again: it
+    /// never reached the archive. A timeout or a reset may have landed, so
+    /// a message other than a storage epoch proof is not.
+    #[test]
+    fn a_message_an_archive_refused_the_connection_for_is_sent_again() {
+        use quil_rpc::archive_client::ArchiveClientError;
+        let refused = ArchiveClientError::Rpc(tonic::Status::unavailable(
+            "Connection refused (os error 111)",
+        ));
+        let retry = asks_for_retry(&refused, false);
+        println!("REACH restart-gap refused connection retry {retry}");
+        assert!(
+            retry,
+            "refused_retry: a header refused at connect is dropped"
+        );
+        let mut beneath = tonic::Status::unavailable("transport error");
+        beneath.set_source(std::sync::Arc::new(Outer(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "tcp connect error",
+        ))));
+        assert!(asks_for_retry(&ArchiveClientError::Rpc(beneath), false));
+        let reset = ArchiveClientError::Rpc(tonic::Status::unavailable("connection reset"));
+        let timeout = ArchiveClientError::Rpc(tonic::Status::cancelled("Timeout expired"));
+        assert!(!asks_for_retry(&reset, false) && !asks_for_retry(&timeout, false));
     }
 
     #[derive(Debug)]
@@ -2461,12 +3540,15 @@ mod tests {
     }
 
     /// Over the real transport: an archive refusing connections leaves a
-    /// storage epoch proof queued to retry, and any other message not.
+    /// storage epoch proof queued to retry, and any other message too: it
+    /// never reached the archive.
     #[tokio::test]
     async fn an_unreachable_archive_queues_a_storage_proof_to_retry() {
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A bound socket that never listens: a dial is refused, and no other
+        // socket can take the port while the test dials it.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = closed.local_addr().unwrap().to_string();
-        drop(closed);
         let pool = quil_rpc::ArchiveEndpointPool::new(Duration::ZERO);
         pool.add(address).await;
         let key = quil_p2p::generate_falcon_signing_key();
@@ -2489,7 +3571,12 @@ mod tests {
         )
         .unwrap();
         let (_, delivery) = submit_to_archives(&pool, Some(key), header).await;
-        assert_eq!((delivery.accepted, delivery.retry), (0, 0), "{delivery:?}");
+        println!("REACH restart-gap refused dial {delivery:?}");
+        assert_eq!(
+            (delivery.accepted, delivery.retry),
+            (0, 1),
+            "refused_retry: a header refused at connect is dropped: {delivery:?}"
+        );
     }
 
     /// A storage epoch proof no archive took is sent again until one takes
@@ -2617,21 +3704,363 @@ mod tests {
         assert!(super::carries_storage_proof(&settles));
     }
 
+    /// A capacity message of `member` for `sector` and `epoch`, in its
+    /// storage epoch proof envelope: a certificate if `proof`, else a
+    /// precommit signed at `signed_at`.
+    fn capacity_bundle(member: u8, sector: u8, epoch: u64, signed_at: u64, proof: bool) -> Vec<u8> {
+        sized_capacity_bundle(member, sector, epoch, signed_at, if proof { 64 } else { 0 })
+    }
+
+    /// [`capacity_bundle`] with a proof of `proof_bytes` bytes: a precommit
+    /// if none.
+    fn sized_capacity_bundle(
+        member: u8,
+        sector: u8,
+        epoch: u64,
+        signed_at: u64,
+        proof_bytes: usize,
+    ) -> Vec<u8> {
+        use quil_execution::global_intrinsic::persistent_storage::CapacityMessage;
+        let proof = proof_bytes > 0;
+        let message = CapacityMessage {
+            member: [member; 32],
+            epoch,
+            certificate: quil_crypto::persistent_storage::Certificate {
+                profile: quil_types::consensus::StorageSealProfile::Eleven,
+                sector: [sector; 32],
+                n: 32,
+                columns: [0; 32],
+                labels: [0; 32],
+            },
+            signed_at: if proof { 0 } else { signed_at },
+            signature: if proof { Vec::new() } else { vec![1; 666] },
+            proof: vec![0x5a; proof_bytes],
+        };
+        crate::master_node::reward_proofs::prover_bundle(message.envelope().to_canonical_bytes())
+            .unwrap()
+    }
+
+    /// A capacity message's window ends where `check_capacity` refuses it
+    /// as late, not where its envelope's seat would: a certificate for
+    /// epoch E as epoch E + 3 begins (current > E + 2 refused), a precommit
+    /// once it is more than 10 frames old or its epoch has ended, whichever
+    /// comes first. The envelope's seat (epoch E - 2, sealing) ends at the
+    /// start of epoch E.
+    #[test]
+    fn a_capacity_messages_window_ends_where_global_refuses_it() {
+        use quil_types::consensus::epoch_start_frame;
+        let window_end = |bundle: &[u8]| StorageProofSubmission::of(bundle).unwrap().window_end;
+        let certificate = capacity_bundle(1, 3, 1500, 0, true);
+        eprintln!(
+            "REACH capacity-window certificate={}",
+            window_end(&certificate)
+        );
+        assert_eq!(
+            window_end(&certificate),
+            epoch_start_frame(1503),
+            "capacity_window: a certificate's window is not GLOBAL's"
+        );
+        let early = epoch_start_frame(1499) + 20;
+        assert_eq!(
+            window_end(&capacity_bundle(1, 3, 1500, early, false)),
+            early + 11,
+            "capacity_window: a precommit's window is not its freshness"
+        );
+        let late = epoch_start_frame(1501) - 3;
+        assert_eq!(
+            window_end(&capacity_bundle(1, 3, 1500, late, false)),
+            epoch_start_frame(1501),
+            "capacity_window: a precommit's window outlasts its epoch"
+        );
+    }
+
+    /// A capacity certificate handed over after its envelope's seal epoch
+    /// began goes to the archives while GLOBAL still takes it; one handed
+    /// over once GLOBAL refuses it does not, and counts undelivered.
+    #[tokio::test]
+    async fn a_capacity_certificate_goes_until_global_refuses_it() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        use quil_types::store::ClockStore;
+        let (address, seen) = full_archive().await;
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        pool.add(address).await;
+        let deadline = quil_types::consensus::epoch_start_frame(1503);
+        eprintln!("REACH capacity-window publish at={deadline}");
+        let clock_store = quil_store::testing::InMemoryClockStore::new();
+        let frame = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: deadline,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let txn = clock_store.new_transaction(false).unwrap();
+        clock_store
+            .put_global_clock_frame(&frame, txn.as_ref())
+            .unwrap();
+        let transport = super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(clock_store),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Default::default(),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        };
+        let refused = capacity_bundle(1, 3, 1500, 0, true);
+        let _ = transport.publish_prover_bundle(refused).await;
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            0,
+            "a certificate GLOBAL refuses went"
+        );
+        assert_eq!(
+            transport.retry_queue.undelivered_in(deadline),
+            1,
+            "capacity_window: a refused certificate not counted at GLOBAL's deadline"
+        );
+        let taken = capacity_bundle(1, 4, 1501, 0, true);
+        let _ = transport.publish_prover_bundle(taken).await;
+        let sends = seen.load(Ordering::SeqCst);
+        eprintln!("REACH capacity-window publish sends={sends}");
+        assert_eq!(
+            sends, 1,
+            "capacity_window: a certificate GLOBAL still takes was not sent"
+        );
+    }
+
+    /// Capacity messages stay out of the retry queue: the engine sends them
+    /// again itself. Queued, every sector's message for one epoch shared
+    /// its envelope's seat, so one replaced or held back another.
+    #[test]
+    fn capacity_messages_stay_out_of_the_retry_queue() {
+        let queue = SubmitRetryQueue::default();
+        let first = capacity_bundle(1, 3, 1500, 0, true);
+        let second = capacity_bundle(1, 4, 1500, 0, true);
+        let precommit = capacity_bundle(1, 5, 1500, 7, false);
+        queue.push(first);
+        eprintln!("REACH capacity-window queue holds {}", queue.len());
+        let second_proof = StorageProofSubmission::of(&second).unwrap();
+        assert!(
+            !queue.holds(&second_proof),
+            "capacity_queued: another sector's queued certificate holds this one back"
+        );
+        queue.push(second);
+        queue.push(precommit);
+        assert_eq!(
+            queue.len(),
+            0,
+            "capacity_queued: the retry queue holds capacity messages"
+        );
+    }
+
+    /// A full burst of certificates every archive refuses (36 in an hour,
+    /// 29 MB, 2026-11-22) leaves every seat proof a retry queue near its
+    /// byte cap holds: the certificates are not queued.
+    #[tokio::test]
+    async fn seat_proofs_in_a_full_retry_queue_outlast_a_burst_of_certificates() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let (address, _seen) = full_archive().await;
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        pool.add(address).await;
+        let transport = super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Default::default(),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        };
+        let held = |queue: &SubmitRetryQueue| {
+            let pending = queue.pending.lock().unwrap();
+            let bytes: usize = pending.iter().map(|queued| queued.bytes.len()).sum();
+            (pending.len(), bytes)
+        };
+        for shard in 0..24u8 {
+            let proof = storage_proof_bundle(1, &[(shard, 1500, false, true)], 1 << 20);
+            transport.retry_queue.push(proof);
+        }
+        let before = held(transport.retry_queue.as_ref());
+        assert_eq!(before.0, 24, "premise: every seat proof queued");
+        let mut burst = 0;
+        for sector in 0..36u8 {
+            let certificate = sized_capacity_bundle(sector, sector, 1500, 0, 800 << 10);
+            burst += certificate.len();
+            let _ = transport.publish_prover_bundle(certificate).await;
+        }
+        assert!(
+            before.1 + burst > super::RETRY_MAX_BYTES,
+            "premise: queued, the burst overflows the queue's bytes"
+        );
+        let after = held(transport.retry_queue.as_ref());
+        eprintln!("REACH capacity-burst burst={burst} before={before:?} after={after:?}");
+        assert_eq!(
+            after, before,
+            "capacity_queued: a burst of certificates changed the queued seat proofs"
+        );
+    }
+
+    /// An archive refusing a proof for room rests only that proof's share:
+    /// a precommit refused rests no seat proof, though its window ends
+    /// first, and a seat proof refused rests no certificate, whose window
+    /// ends after every seat proof's. Archives hold capacity messages in
+    /// shares of their own.
+    #[test]
+    fn a_room_refusal_rests_only_its_share() {
+        use quil_types::consensus::epoch_start_frame;
+        let of = |bundle: Vec<u8>| StorageProofSubmission::of(&bundle).unwrap();
+        let precommit = of(capacity_bundle(
+            1,
+            3,
+            1500,
+            epoch_start_frame(1499) + 20,
+            false,
+        ));
+        let seat = of(storage_proof_bundle(1, &[(7, 1500, false, true)], 64));
+        let certificate = of(capacity_bundle(1, 4, 1500, 0, true));
+        assert!(
+            precommit.window_end < seat.window_end && seat.window_end < certificate.window_end,
+            "premise: the precommit is due first, the certificate last"
+        );
+        let now = Instant::now();
+        let rested = |rests: &ArchiveRests, proof: &StorageProofSubmission| {
+            rests
+                .rests("a", proof.kind.share(), proof.window_end, now)
+                .is_some()
+        };
+        let refused = |proof: &StorageProofSubmission| {
+            let rests = ArchiveRests::default();
+            let share = proof.kind.share();
+            rests.refused_room("a", share, proof.window_end, now, Duration::from_secs(60));
+            rests
+        };
+        let after_precommit = refused(&precommit);
+        let after_seat = refused(&seat);
+        eprintln!(
+            "REACH capacity-rest seat_after_precommit={} certificate_after_seat={}",
+            rested(&after_precommit, &seat),
+            rested(&after_seat, &certificate)
+        );
+        assert!(
+            !rested(&after_precommit, &seat),
+            "capacity_rest: a precommit refused for room rests seat proofs"
+        );
+        assert!(
+            !rested(&after_seat, &certificate),
+            "capacity_rest: a seat proof refused for room rests certificates"
+        );
+        assert!(
+            rested(&after_precommit, &certificate) && rested(&after_seat, &seat),
+            "a refusal for room rests its own share's proofs due no sooner"
+        );
+    }
+
+    /// Capacity messages are summarized apart from seat proofs, per kind and
+    /// epoch: a certificate for epoch E, whose window ends with that of a
+    /// seat proof settling E + 1, stays out of that proof's line, and an
+    /// epoch's precommits, each fresh only briefly, share one line.
+    #[test]
+    fn capacity_messages_are_summarized_apart_from_seat_proofs() {
+        use quil_types::consensus::epoch_start_frame;
+        #[derive(Clone)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured: Arc<std::sync::Mutex<Vec<u8>>> = Default::default();
+        let writer = Lines(captured.clone());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let of = |bundle: Vec<u8>| StorageProofSubmission::of(&bundle).unwrap();
+        let seat = of(storage_proof_bundle(1, &[(7, 1501, false, true)], 64));
+        let certificate = of(capacity_bundle(1, 4, 1500, 0, true));
+        assert_eq!(
+            seat.window_end, certificate.window_end,
+            "premise: one window end"
+        );
+        let precommits = [20, 40].map(|at| {
+            of(capacity_bundle(
+                1,
+                5,
+                1500,
+                epoch_start_frame(1500) + at,
+                false,
+            ))
+        });
+        let queue = SubmitRetryQueue::default();
+        for proof in [&seat, &certificate, &precommits[0], &precommits[1]] {
+            queue.tally_of(proof, |t| t.published += 1);
+        }
+        queue.report_windows(Some(certificate.window_end));
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let lines =
+            |what: &str| -> Vec<&str> { text.lines().filter(|line| line.contains(what)).collect() };
+        let seats = lines("storage epoch proofs of a window that ended");
+        let capacity = lines("capacity messages of an epoch whose window ended");
+        eprintln!(
+            "REACH capacity-tally seat_lines={} capacity_lines={}",
+            seats.len(),
+            capacity.len()
+        );
+        assert!(
+            seats.len() == 1 && seats[0].contains("epoch=1501") && seats[0].contains("published=1"),
+            "capacity_tally: seat proof lines {seats:?}"
+        );
+        let named = |kind: &str, published: &str| {
+            capacity.iter().any(|line| {
+                line.contains(kind) && line.contains("epoch=1500") && line.contains(published)
+            })
+        };
+        assert!(
+            capacity.len() == 2
+                && named("capacity certificate", "published=1")
+                && named("capacity precommit", "published=2"),
+            "capacity_tally: capacity lines {capacity:?}"
+        );
+    }
+
+    /// Handovers count per digest, repeats included, and the count holds
+    /// at most `HANDOVERS_HELD` digests, forgetting ended windows first.
+    #[test]
+    fn handovers_count_repeats_and_stay_bounded() {
+        let queue = SubmitRetryQueue::default();
+        assert_eq!(queue.handed_over("a", 100, Some(10)), 1);
+        assert_eq!(queue.handed_over("a", 100, Some(11)), 2);
+        for i in 1..super::HANDOVERS_HELD {
+            queue.handed_over(&format!("ended{i}"), 50, Some(10));
+        }
+        assert_eq!(
+            queue.handed_over("a", 100, Some(60)),
+            3,
+            "a repeat is counted"
+        );
+        assert_eq!(queue.handed_over("b", 100, Some(60)), 1);
+        let held = queue.handovers.lock().unwrap().len();
+        eprintln!("REACH handovers held={held}");
+        assert_eq!(held, 2, "handover_bound: ended windows were not forgotten");
+        for i in 0..2 * super::HANDOVERS_HELD {
+            queue.handed_over(&format!("live{i}"), 1000, Some(60));
+        }
+        let held = queue.handovers.lock().unwrap().len();
+        assert!(
+            held <= super::HANDOVERS_HELD,
+            "handover_bound: {held} digests held"
+        );
+    }
+
     /// An archive's peer listener whose collector is full: it refuses every
     /// submission for now. Returns its address and the submissions it saw.
     async fn full_archive() -> (String, Arc<AtomicUsize>) {
-        use quil_types::proto::global::global_service_server::GlobalServiceServer;
-        use quil_types::proto::global::GlobalFrame;
-        use tokio::net::TcpListener;
-        struct NoFrames;
-        impl quil_rpc::FrameLookup for NoFrames {
-            fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
-                Err("no frames".into())
-            }
-            fn get_frame(&self, _frame_number: u64) -> Result<GlobalFrame, String> {
-                Err("no frames".into())
-            }
-        }
         let seen = Arc::new(AtomicUsize::new(0));
         let handler: quil_rpc::SubmitHandler = {
             let seen = seen.clone();
@@ -2644,6 +4073,24 @@ mod tests {
                 })
             })
         };
+        (archive_answering(handler).await, seen)
+    }
+
+    /// An archive's peer listener answering each submission with `handler`.
+    /// Returns its address.
+    async fn archive_answering(handler: quil_rpc::SubmitHandler) -> String {
+        use quil_types::proto::global::global_service_server::GlobalServiceServer;
+        use quil_types::proto::global::GlobalFrame;
+        use tokio::net::TcpListener;
+        struct NoFrames;
+        impl quil_rpc::FrameLookup for NoFrames {
+            fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+            fn get_frame(&self, _frame_number: u64) -> Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+        }
         let server_key = quil_p2p::generate_falcon_signing_key();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -2673,13 +4120,14 @@ mod tests {
                 .add_service(service)
                 .serve_with_incoming(incoming),
         );
-        (address, seen)
+        address
     }
 
     /// A worker's next part for a seat the retry queue holds, sent while
     /// every archive is full, takes the queued copy's place and goes at the
     /// queue's next round: the archives see one send of the seat, not that
-    /// and another at once.
+    /// and another at once. Another seat's proof due no sooner is queued
+    /// unsent while the archive rests; one due sooner goes at once.
     #[tokio::test]
     async fn a_seat_sent_again_while_queued_goes_at_the_queues_round() {
         use quil_engine::prover_message_transport::ProverMessageTransport;
@@ -2714,11 +4162,773 @@ mod tests {
         let _ = transport
             .publish_prover_bundle(storage_proof_bundle(1, &[(8, 1335, false, true)], 64))
             .await;
+        let sends = seen.load(Ordering::SeqCst);
+        eprintln!("REACH room-rest publish sends={sends}");
+        assert_eq!(
+            sends, 1,
+            "room_rest: a proof due no sooner went to the archive resting after a refusal for room"
+        );
+        assert_eq!(transport.retry_queue.len(), 2, "queued unsent");
+        let _ = transport
+            .publish_prover_bundle(storage_proof_bundle(1, &[(9, 1334, false, true)], 64))
+            .await;
         assert_eq!(
             seen.load(Ordering::SeqCst),
             2,
-            "a seat not queued goes at once"
+            "a proof due sooner goes at once"
         );
+    }
+
+    /// A hinted rest lasts until the archive's share frees room, never past
+    /// the proof's window less the margin nor [`ROOM_HINT_MOST`], and never
+    /// under the floor; with no hint or no window known it is the floor.
+    #[test]
+    fn a_room_hint_rests_within_the_window_and_floor() {
+        let floor = RETRY_TIMING.room_rest;
+        let secs = Duration::from_secs;
+        let cases = [
+            ("ROOM-HINT-HINT", Some(secs(60)), Some(secs(600)), secs(60)),
+            ("ROOM-HINT-CLAMP", Some(secs(60)), Some(secs(30)), secs(30)),
+            (
+                "ROOM-HINT-CLAMP-UNDER-FLOOR",
+                Some(secs(60)),
+                Some(secs(5)),
+                floor,
+            ),
+            (
+                "ROOM-HINT-HINT-UNDER-FLOOR",
+                Some(secs(3)),
+                Some(secs(600)),
+                floor,
+            ),
+            (
+                "ROOM-HINT-CAP",
+                Some(secs(3600)),
+                Some(secs(7200)),
+                ROOM_HINT_MOST,
+            ),
+            ("ROOM-HINT-ABSENT", None, Some(secs(600)), floor),
+            ("ROOM-HINT-NO-WINDOW", Some(secs(60)), None, floor),
+        ];
+        let rests: Vec<(&str, Duration)> = cases
+            .iter()
+            .map(|(name, hint, left, _)| (*name, hinted_rest(floor, *hint, *left)))
+            .collect();
+        eprintln!("REACH room-hint pure rests={rests:?}");
+        for ((name, hint, left, want), (_, rest)) in cases.iter().zip(&rests) {
+            assert_eq!(
+                rest, want,
+                "{name}: hint {hint:?}, {left:?} of the window left"
+            );
+        }
+    }
+
+    /// The rest an archive refusing a storage epoch proof for room over the
+    /// wire sets, the refusal telling `retry_after` and this node at
+    /// `frame`, the proof's window ending at frame 1,000. Returns the rest
+    /// as read before the send and the time the send took.
+    async fn wire_rest(
+        retry_after: Option<Duration>,
+        frame: Option<u64>,
+    ) -> (Option<Duration>, Duration) {
+        const WINDOW_END: u64 = 1_000;
+        let handler: quil_rpc::SubmitHandler = Arc::new(move |_request| {
+            Box::pin(async move {
+                let mut refusal = quil_rpc::SubmitRefusal::retry_later(
+                    "rank buffer full: active provers' storage epoch proof share",
+                );
+                refusal.retry_after = retry_after;
+                Err(refusal)
+            })
+        });
+        let address = archive_answering(handler).await;
+        let pool = quil_rpc::ArchiveEndpointPool::new(Duration::ZERO);
+        pool.add(address.clone()).await;
+        let rests = ArchiveRests::default();
+        let resting = Resting::new(&rests, Share::Seats, WINDOW_END, frame);
+        let before = Instant::now();
+        let (_, delivery) = submit_to_archives_with(
+            &pool,
+            Some(quil_p2p::generate_falcon_signing_key()),
+            storage_proof_bundle(1, &[(8, 1335, false, true)], 64),
+            true,
+            Some(resting),
+        )
+        .await;
+        let took = before.elapsed();
+        assert_eq!(
+            delivery.room, 1,
+            "premise: the archive refused for room: {delivery:?}"
+        );
+        (
+            rests.rests(&address, Share::Seats, WINDOW_END, before),
+            took,
+        )
+    }
+
+    /// An archive's hint, sent beside its refusal, rests the proof until
+    /// then, within the proof's window; an archive of a release sending no
+    /// hint rests it the 12-15 s it did before, as does a hint with no
+    /// frame known.
+    #[tokio::test]
+    async fn a_hint_over_the_wire_rests_the_proof_until_room() {
+        let floor = RETRY_TIMING.room_rest;
+        let hint = Duration::from_secs(60);
+        let frame_ms = quil_types::consensus::ideal_frame_time_ms();
+        // Three frames left past the margin: under the hint.
+        let near = 1_000 - ROOM_HINT_MARGIN_FRAMES - 3;
+        let clamp = Duration::from_millis(3 * frame_ms).max(floor);
+        assert!(clamp < hint, "premise: the window ends before the hint");
+        let cases = [
+            ("WIRE-HINT", Some(hint), Some(500), hint),
+            ("WIRE-CLAMP", Some(hint), Some(near), clamp),
+            ("WIRE-ABSENT", None, Some(500), floor),
+            ("WIRE-NO-WINDOW", Some(hint), None, floor),
+        ];
+        for (tag, retry_after, frame, want) in cases {
+            let (rest, took) = wire_rest(retry_after, frame).await;
+            eprintln!("REACH room-hint wire {tag} rest={rest:?} took={took:?}");
+            let rest = rest.unwrap_or_default();
+            // Jitter adds up to a quarter of the floor; the send's own time
+            // passes between the read's start and the rest's.
+            let most = want + floor / 4 + took;
+            assert!(
+                rest >= want && rest <= most,
+                "{tag}: rested {rest:?}, want {want:?} to {most:?}"
+            );
+        }
+    }
+
+    /// Two proofs one archive refused for room, each told the archive's
+    /// hint: the one whose window ends sooner rests until its window less
+    /// the margin and is sent again then, while the one due later still
+    /// rests the hint, in either order of their refusals. One rest an
+    /// archive, the longer of the two for the sooner window, rested the
+    /// sooner proof past its window's margin.
+    #[tokio::test]
+    async fn a_proof_due_sooner_keeps_its_own_rest_beside_one_due_later() {
+        const FRAME: u64 = 1_000;
+        let floor = RETRY_TIMING.room_rest;
+        let hint = Duration::from_secs(120);
+        let frame_ms = quil_types::consensus::ideal_frame_time_ms();
+        // Three frames left past the margin for the sooner, many for the later.
+        let (sooner, later) = (FRAME + ROOM_HINT_MARGIN_FRAMES + 3, FRAME + 1_000);
+        let clamp = Duration::from_millis(3 * frame_ms).max(floor);
+        assert!(
+            clamp + floor / 4 < hint,
+            "premise: the sooner window ends before the hint"
+        );
+        let handler: quil_rpc::SubmitHandler = Arc::new(move |_request| {
+            Box::pin(async move {
+                let mut refusal = quil_rpc::SubmitRefusal::retry_later(
+                    "rank buffer full: active provers' storage epoch proof share",
+                );
+                refusal.retry_after = Some(hint);
+                Err(refusal)
+            })
+        });
+        let address = archive_answering(handler).await;
+        let pool = quil_rpc::ArchiveEndpointPool::new(Duration::ZERO);
+        pool.add(address.clone()).await;
+        let rests = ArchiveRests::default();
+        let before = Instant::now();
+        // The later proof first: resting it rests no proof due sooner.
+        for (seat, window_end) in [(8, later), (9, sooner)] {
+            let resting = Resting::new(&rests, Share::Seats, window_end, Some(FRAME));
+            let (_, delivery) = submit_to_archives_with(
+                &pool,
+                Some(quil_p2p::generate_falcon_signing_key()),
+                storage_proof_bundle(1, &[(seat, 1335, false, true)], 64),
+                true,
+                Some(resting),
+            )
+            .await;
+            assert_eq!(
+                delivery.room, 1,
+                "premise: the archive refused the proof due at {window_end} for room: {delivery:?}"
+            );
+        }
+        let took = before.elapsed();
+        // The sooner proof's rest has ended, its jitter and the sends' time
+        // included.
+        let ended = before + clamp + floor / 4 + took;
+        let rested = (
+            rests.rests(&address, Share::Seats, sooner, ended),
+            rests.rests(&address, Share::Seats, later, ended),
+        );
+        // Refused in the other order, as sends started together are.
+        let swapped = ArchiveRests::default();
+        let now = Instant::now();
+        swapped.refused_room("a", Share::Seats, sooner, now, clamp);
+        swapped.refused_room("a", Share::Seats, later, now, hint);
+        let swapped = swapped.rests("a", Share::Seats, sooner, now + clamp);
+        eprintln!(
+            "REACH room-hint two-windows clamp={clamp:?} took={took:?} rested={rested:?} swapped={swapped:?}"
+        );
+        assert!(
+            rested.1.is_some(),
+            "TWO-WINDOWS-LATER: the proof due later rests the archive's hint: {rested:?}"
+        );
+        assert_eq!(
+            (rested.0, swapped),
+            (None, None),
+            "TWO-WINDOWS-SOONER: the proof due sooner rested past its window less the margin"
+        );
+    }
+
+    /// The longest rest a hint makes, its jitter at its most, ends before
+    /// an archive stops keeping room for the proof it refused
+    /// ([`SEAL_WAIT_STALE`]), and an archive's longest hint is rested in
+    /// full. A rest as long as the wait, plus jitter, lost the room kept for
+    /// it.
+    #[test]
+    fn the_longest_hinted_rest_ends_before_kept_room_frees() {
+        let floor = RETRY_TIMING.room_rest;
+        let hour = Duration::from_secs(3600);
+        let longest = room_rest(floor, Some(hour), Some(2 * hour), |most| most);
+        let archive_most = quil_engine::message_collector::SEAL_ROOM_HINT_MOST;
+        let asked = room_rest(floor, Some(archive_most), Some(2 * hour), |most| most);
+        eprintln!(
+            "REACH room-hint stale longest={longest:?} asked={asked:?} stale={SEAL_WAIT_STALE:?}"
+        );
+        assert!(
+            longest < SEAL_WAIT_STALE,
+            "ROOM-REST-STALE: the longest rest {longest:?} outlives kept room ({SEAL_WAIT_STALE:?})"
+        );
+        assert!(
+            asked >= archive_most && ROOM_HINT_MOST >= archive_most,
+            "ROOM-REST-ARCHIVE-CAP: an archive's longest hint {archive_most:?} rested {asked:?}"
+        );
+    }
+
+    /// An archive refusing a proof for room rests: proofs whose window ends
+    /// no sooner skip it until the rest ends, a proof due sooner does not,
+    /// and the skipped send counts as a refusal for room, not a send.
+    #[tokio::test]
+    async fn an_archive_refusing_for_room_rests() {
+        let rests = ArchiveRests::default();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let submit = move |addr: String, _bytes: Vec<u8>| {
+            log.lock().unwrap().push(addr.clone());
+            async move {
+                if addr.contains("full") {
+                    Err((
+                        addr,
+                        "message collector rejected: rank buffer full".to_string(),
+                        true,
+                    ))
+                } else {
+                    Ok(addr)
+                }
+            }
+        };
+        let archives = vec!["full".to_string(), "taking".to_string()];
+        let resting = |window_end| {
+            Some(Resting {
+                rests: &rests,
+                share: Share::Seats,
+                window_end,
+                rest: Duration::from_secs(60),
+                time_left: None,
+            })
+        };
+        let first = fan_out_resting(
+            archives.clone(),
+            vec![1],
+            submit.clone(),
+            true,
+            resting(100),
+        )
+        .await;
+        assert_eq!((first.accepted, first.room, first.rested), (1, 1, 0));
+        let later = fan_out_resting(
+            archives.clone(),
+            vec![1],
+            submit.clone(),
+            true,
+            resting(100),
+        )
+        .await;
+        let full_sends = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|addr| addr.contains("full"))
+            .count();
+        eprintln!("REACH room-rest fan-out full_sends={full_sends}");
+        assert_eq!(
+            full_sends, 1,
+            "room_rest: the archive refusing for room was sent the next proof due no sooner"
+        );
+        assert_eq!(
+            (later.accepted, later.retry, later.room, later.rested),
+            (1, 1, 1, 1)
+        );
+        assert!(!later.unsent(), "the taking archive was sent to");
+        assert!(
+            later.refusals[0].contains("resting"),
+            "{:?}",
+            later.refusals
+        );
+        let sooner = fan_out_resting(archives, vec![1], submit, true, resting(99)).await;
+        assert_eq!(
+            sooner.rested, 0,
+            "a proof due sooner goes to the resting archive"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 5);
+        // The rest ends at its time; each refused window rests its own, and
+        // a proof due later the longest of those due no later.
+        let now = Instant::now();
+        rests.refused_room("a", Share::Seats, 200, now, Duration::from_secs(10));
+        rests.refused_room("a", Share::Seats, 150, now, Duration::from_secs(5));
+        assert_eq!(
+            rests.rests("a", Share::Seats, 150, now),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            rests.rests("a", Share::Seats, 200, now),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(rests.rests("a", Share::Seats, 149, now), None);
+        assert_eq!(
+            rests.rests("a", Share::Seats, 200, now + Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(rests.rests("b", Share::Seats, 200, now), None);
+    }
+
+    /// Queued proofs sent again while the only archive refuses each for
+    /// room: rounds every few milliseconds, against an archive rest far
+    /// longer, reach the archive once, not once a round.
+    #[tokio::test]
+    async fn queued_proofs_reach_a_full_archive_once_a_rest() {
+        let queue = Arc::new(SubmitRetryQueue::default());
+        for seat in 1..=3 {
+            queue.push(storage_proof_bundle(1, &[(seat, 1335, false, true)], 64));
+        }
+        let sends = Arc::new(AtomicUsize::new(0));
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let (counted, queue_in) = (sends.clone(), queue.clone());
+        let rounds_in = rounds.clone();
+        let task = tokio::spawn(run_retries(
+            queue.clone(),
+            FAST,
+            move |bytes| {
+                let (counted, queue_in) = (counted.clone(), queue_in.clone());
+                rounds_in.fetch_add(1, Ordering::SeqCst);
+                let window_end = StorageProofSubmission::of(&bytes).unwrap().window_end;
+                async move {
+                    let submit = move |addr: String, _bytes: Vec<u8>| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Err((
+                                addr,
+                                "message collector rejected: rank buffer full".to_string(),
+                                true,
+                            ))
+                        }
+                    };
+                    let resting = Resting {
+                        rests: &queue_in.rests,
+                        share: Share::Seats,
+                        window_end,
+                        rest: FAST.room_rest,
+                        time_left: None,
+                    };
+                    fan_out_resting(vec!["full".into()], bytes, submit, true, Some(resting)).await
+                }
+            },
+            || None,
+        ));
+        while rounds.load(Ordering::SeqCst) < 30 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.abort();
+        let sends = sends.load(Ordering::SeqCst);
+        eprintln!("REACH room-rest rounds sends={sends}");
+        assert_eq!(
+            sends, 1,
+            "room_rest: queued proofs went to the resting archive at each round"
+        );
+        assert_eq!(queue.len(), 3, "all still queued");
+    }
+
+    /// An archive refusing a proof for room rests over half the slowest
+    /// GLOBAL frame (11.5 s) at mainnet's pace (`RETRY_TIMING.room_rest`,
+    /// 12 s), and jitter adds up to a quarter: it ends within the fastest
+    /// frame (18.5 s).
+    #[tokio::test]
+    async fn a_room_rest_ends_within_a_frame() {
+        let rests = ArchiveRests::default();
+        let submit = |addr: String, _bytes: Vec<u8>| async move {
+            Err((
+                addr,
+                "message collector rejected: rank buffer full".to_string(),
+                true,
+            ))
+        };
+        let archives: Vec<String> = (0..8).map(|n| format!("full-{n}")).collect();
+        let resting = Resting {
+            rests: &rests,
+            share: Share::Seats,
+            window_end: 100,
+            rest: RETRY_TIMING.room_rest,
+            time_left: None,
+        };
+        let before = Instant::now();
+        let delivery =
+            fan_out_resting(archives.clone(), vec![1], submit, true, Some(resting)).await;
+        let sent = before.elapsed();
+        assert_eq!(delivery.room, 8, "each archive refused for room");
+        let lefts: Vec<Duration> = archives
+            .iter()
+            .map(|addr| {
+                rests
+                    .rests(addr, Share::Seats, 100, before)
+                    .expect("each archive rests")
+            })
+            .collect();
+        eprintln!("REACH room rest lengths={lefts:?}");
+        let most = Duration::from_secs(15) + sent;
+        assert!(
+            lefts.iter().all(|left| *left >= LEAST_ROOM_REST),
+            "room_rest_short: a rest shorter than half the slowest GLOBAL frame: {lefts:?}"
+        );
+        assert!(
+            lefts
+                .iter()
+                .all(|left| *left <= most && *left < MAINNET_FRAME),
+            "room_rest_long: a rest past the GLOBAL frame that frees the room: {lefts:?}"
+        );
+    }
+
+    /// A queued proof refused for room by the only archive goes to it
+    /// again once the archive's rest ends, and is delivered then, not
+    /// before.
+    #[tokio::test]
+    async fn a_queued_proof_goes_again_once_its_rest_ends() {
+        let timing = RetryTiming {
+            room_rest: Duration::from_millis(50),
+            ..FAST
+        };
+        let queue = Arc::new(SubmitRetryQueue::default());
+        queue.push(storage_proof_bundle(1, &[(1, 1335, false, true)], 64));
+        let sends = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+        let rounds = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+        let (sends_in, rounds_in, queue_in) = (sends.clone(), rounds.clone(), queue.clone());
+        let task = tokio::spawn(run_retries(
+            queue.clone(),
+            timing,
+            move |bytes| {
+                let (sends_in, queue_in) = (sends_in.clone(), queue_in.clone());
+                rounds_in.lock().unwrap().push(Instant::now());
+                let window_end = StorageProofSubmission::of(&bytes).unwrap().window_end;
+                async move {
+                    let submit = move |addr: String, _bytes: Vec<u8>| {
+                        let first = {
+                            let mut sends = sends_in.lock().unwrap();
+                            sends.push(Instant::now());
+                            sends.len() == 1
+                        };
+                        async move {
+                            if first {
+                                Err((
+                                    addr,
+                                    "message collector rejected: rank buffer full".to_string(),
+                                    true,
+                                ))
+                            } else {
+                                Ok(addr)
+                            }
+                        }
+                    };
+                    let resting = Resting {
+                        rests: &queue_in.rests,
+                        share: Share::Seats,
+                        window_end,
+                        rest: timing.room_rest,
+                        time_left: None,
+                    };
+                    fan_out_resting(vec!["full".into()], bytes, submit, true, Some(resting)).await
+                }
+            },
+            || None,
+        ));
+        // Progress: the proof delivered, or 20 rounds after the longest
+        // rest (with jitter) ended.
+        let longest = timing.room_rest + timing.room_rest / 2;
+        let rounds_past_rest = || {
+            let first = sends.lock().unwrap().first().copied();
+            first.map_or(0, |first| {
+                let rounds = rounds.lock().unwrap();
+                rounds.iter().filter(|at| **at > first + longest).count()
+            })
+        };
+        let guard = Instant::now();
+        while queue.len() > 0
+            && rounds_past_rest() < 20
+            && guard.elapsed() < Duration::from_secs(30)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.abort();
+        let sends = sends.lock().unwrap().clone();
+        let rounds = rounds.lock().unwrap().len();
+        eprintln!("REACH rest end sends={} rounds={rounds}", sends.len());
+        assert_eq!(
+            sends.len(),
+            2,
+            "rest_ends: the queued proof did not go again once its rest ended ({rounds} rounds)"
+        );
+        assert!(
+            sends[1] - sends[0] >= timing.room_rest,
+            "sent again before its rest ended"
+        );
+        assert_eq!(queue.len(), 0, "delivered once sent again");
+    }
+
+    /// A proof the only archive refused for room, its share full until the
+    /// next GLOBAL frame frees room, goes to it again in that frame and is
+    /// taken before its window ends a frame later (mainnet's timing, ten
+    /// times faster). An archive resting two frames or more was sent it
+    /// again only once its window had ended.
+    #[tokio::test]
+    async fn a_room_refused_proof_is_taken_in_the_frame_freeing_room() {
+        const BY: u32 = 10;
+        let timing = scaled(RETRY_TIMING, BY);
+        let frame_len = MAINNET_FRAME / BY;
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let bundle = storage_proof_bundle(1, &[(1, 1335, false, true)], 64);
+        let window_end = StorageProofSubmission::of(&bundle).unwrap().window_end;
+        // Frame window_end - 2 begins now: the archive frees room as the
+        // next begins, and the window ends as the one after begins.
+        let start = Instant::now();
+        let frame_at = move |at: Instant| {
+            let frames = (at - start).as_nanos() / frame_len.as_nanos();
+            window_end - 2 + u64::try_from(frames).unwrap()
+        };
+        let sends = Arc::new(std::sync::Mutex::new(Vec::<(u64, bool)>::new()));
+        let archive = {
+            let sends = sends.clone();
+            move |addr: String, _bytes: Vec<u8>| {
+                let frame = frame_at(Instant::now());
+                let taken = frame >= window_end - 1;
+                sends.lock().unwrap().push((frame, taken));
+                async move {
+                    if taken {
+                        Ok(addr)
+                    } else {
+                        Err((
+                            addr,
+                            "message collector rejected: rank buffer full".to_string(),
+                            true,
+                        ))
+                    }
+                }
+            }
+        };
+        // Handed over: refused for room, so queued.
+        let resting = Resting {
+            rests: &queue.rests,
+            share: Share::Seats,
+            window_end,
+            rest: timing.room_rest,
+            time_left: None,
+        };
+        let first = fan_out_resting(
+            vec!["full".into()],
+            bundle.clone(),
+            archive.clone(),
+            false,
+            Some(resting),
+        )
+        .await;
+        assert_eq!(first.room, 1, "premise: the archive refused for room");
+        assert!(
+            queue
+                .rests
+                .rests("full", Share::Seats, window_end, Instant::now())
+                .is_some(),
+            "premise: the archive rests"
+        );
+        assert!(queue.push(bundle), "premise: the worker starts");
+        let queue_in = queue.clone();
+        let task = tokio::spawn(run_retries(
+            queue.clone(),
+            timing,
+            move |bytes| {
+                let (archive, queue_in) = (archive.clone(), queue_in.clone());
+                async move {
+                    let resting = Resting {
+                        rests: &queue_in.rests,
+                        share: Share::Seats,
+                        window_end,
+                        rest: timing.room_rest,
+                        time_left: None,
+                    };
+                    fan_out_resting(vec!["full".into()], bytes, archive, true, Some(resting)).await
+                }
+            },
+            move || Some(frame_at(Instant::now())),
+        ));
+        // Progress: the proof taken, or given up as its window ended.
+        let guard = Instant::now();
+        while queue.len() > 0 && guard.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.abort();
+        let sends = sends.lock().unwrap().clone();
+        eprintln!("REACH room frame window_end={window_end} sends(frame, taken)={sends:?}");
+        assert!(
+            sends.iter().any(|&(frame, taken)| taken && frame < window_end),
+            "rest_past_frame: room freed a frame before the window ended, and the proof was not sent again in it: {sends:?}"
+        );
+        assert_eq!(queue.len(), 0, "taken, so no longer queued");
+    }
+
+    /// Queued proofs that two archives keep refusing for room, frame after
+    /// frame, go to each again within every frame, and at most twice a
+    /// frame: sends to one archive come no closer than half the slowest
+    /// GLOBAL frame and no further apart than the fastest one (mainnet's
+    /// timing, ten times faster).
+    #[tokio::test]
+    async fn room_refusals_reach_each_archive_once_or_twice_a_frame() {
+        const BY: u32 = 10;
+        const SENDS: usize = 6;
+        let timing = scaled(RETRY_TIMING, BY);
+        let frame_len = MAINNET_FRAME / BY;
+        let queue = Arc::new(SubmitRetryQueue::default());
+        for seat in 1..=3 {
+            queue.push(storage_proof_bundle(1, &[(seat, 1335, false, true)], 64));
+        }
+        let archives = ["full-a", "full-b"];
+        type Sends = std::collections::HashMap<String, Vec<Instant>>;
+        let sends = Arc::new(std::sync::Mutex::new(Sends::new()));
+        let (sends_in, queue_in) = (sends.clone(), queue.clone());
+        let task = tokio::spawn(run_retries(
+            queue.clone(),
+            timing,
+            move |bytes| {
+                let (sends_in, queue_in) = (sends_in.clone(), queue_in.clone());
+                let window_end = StorageProofSubmission::of(&bytes).unwrap().window_end;
+                async move {
+                    let submit = move |addr: String, _bytes: Vec<u8>| {
+                        let mut sends = sends_in.lock().unwrap();
+                        sends.entry(addr.clone()).or_default().push(Instant::now());
+                        async move {
+                            Err((
+                                addr,
+                                "message collector rejected: rank buffer full".to_string(),
+                                true,
+                            ))
+                        }
+                    };
+                    let resting = Resting {
+                        rests: &queue_in.rests,
+                        share: Share::Seats,
+                        window_end,
+                        rest: timing.room_rest,
+                        time_left: None,
+                    };
+                    let archives = archives.iter().map(|addr| addr.to_string()).collect();
+                    fan_out_resting(archives, bytes, submit, true, Some(resting)).await
+                }
+            },
+            || None,
+        ));
+        // Progress: SENDS to each archive, or one gone without a send for
+        // two frames.
+        let enough = |sends: &Sends| {
+            archives
+                .iter()
+                .all(|addr| sends.get(*addr).is_some_and(|at| at.len() >= SENDS))
+        };
+        let stalled = |sends: &Sends| {
+            sends.values().any(|at| {
+                at.last()
+                    .is_some_and(|last| last.elapsed() >= frame_len * 2)
+            })
+        };
+        let guard = Instant::now();
+        loop {
+            {
+                let sends = sends.lock().unwrap();
+                if enough(&sends) || stalled(&sends) || guard.elapsed() >= Duration::from_secs(60) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.abort();
+        let ended = Instant::now();
+        let sends = sends.lock().unwrap().clone();
+        assert_eq!(queue.len(), 3, "premise: all still queued");
+        for addr in archives {
+            let at = sends.get(addr).cloned().unwrap_or_default();
+            let gaps: Vec<Duration> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            // Since the last send, when the wait ended short of SENDS.
+            let waiting = (at.len() < SENDS).then(|| ended - at.last().copied().unwrap_or(guard));
+            eprintln!(
+                "REACH room frames {addr} sends={} gaps={gaps:?} waiting={waiting:?}",
+                at.len()
+            );
+            assert!(
+                gaps.iter().all(|gap| *gap >= LEAST_ROOM_REST / BY),
+                "room_unbounded: {addr} sent again within half the slowest GLOBAL frame: {gaps:?}"
+            );
+            assert!(
+                gaps.iter().chain(&waiting).all(|gap| *gap < frame_len),
+                "rest_past_frame: {addr} not sent again within a GLOBAL frame: {gaps:?}, waiting {waiting:?}"
+            );
+        }
+    }
+
+    /// A proof handed over once its window ended is not sent: GLOBAL
+    /// refuses it whole. Its window counts it undelivered.
+    #[tokio::test]
+    async fn a_proof_whose_window_ended_is_not_sent() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        use quil_types::store::ClockStore;
+        let (address, seen) = full_archive().await;
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        pool.add(address).await;
+        let late = storage_proof_bundle(1, &[(7, 1335, false, true)], 64);
+        let window_end = StorageProofSubmission::of(&late).unwrap().window_end;
+        let clock_store = quil_store::testing::InMemoryClockStore::new();
+        let frame = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: window_end,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let txn = clock_store.new_transaction(false).unwrap();
+        clock_store
+            .put_global_clock_frame(&frame, txn.as_ref())
+            .unwrap();
+        let transport = super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(clock_store),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Default::default(),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        };
+        let _ = transport.publish_prover_bundle(late).await;
+        let sends = seen.load(Ordering::SeqCst);
+        eprintln!("REACH late-proof publish sends={sends}");
+        assert_eq!(
+            sends, 0,
+            "late_skip: a proof whose window ended went to the archives"
+        );
+        assert_eq!(transport.retry_queue.len(), 0, "nor queued");
+        assert_eq!(transport.retry_queue.undelivered_in(window_end), 1);
+        let due = storage_proof_bundle(1, &[(7, 1336, false, true)], 64);
+        let _ = transport.publish_prover_bundle(due).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "a proof still due went");
     }
 
     /// A round sends the storage epoch proof whose window ends soonest first,
@@ -2911,6 +5121,131 @@ mod tests {
         assert!(
             drops.len() == 1 && drops[0].contains(" dropped=1 proofs=1 "),
             "retry-drop warn-once: not one line for the first of 3 drops within one interval: {drops:?}"
+        );
+    }
+
+    /// A shard header refused by every archive, with the frame number
+    /// `frame`.
+    fn refused_header(frame: u64) -> Vec<u8> {
+        let header = quil_execution::global_intrinsic::frame_header::FrameHeader {
+            frame_number: frame,
+            ..Default::default()
+        };
+        crate::master_node::reward_proofs::prover_bundle(header.to_canonical_bytes().unwrap())
+            .unwrap()
+    }
+
+    /// A burst of refused shard headers never pushes a storage epoch proof
+    /// out of the full retry queue: the oldest headers go, and a header
+    /// meeting a queue of proofs goes itself. A proof is dropped only for
+    /// a later proof, in a line naming it. Until 2026-11-23 the oldest
+    /// message went whatever it was, so once refused headers were queued
+    /// too, 256 of them during an outage of every archive pushed out a
+    /// proof whose window and rewards lasted an epoch.
+    #[test]
+    fn refused_headers_never_push_a_storage_epoch_proof_out_of_the_retry_queue() {
+        let logs = Logs::capture();
+        let queue = SubmitRetryQueue::default();
+        let proof = storage_proof_bundle(1, &[(7, 1335, false, true)], 8);
+        queue.push(proof.clone());
+        // A bundle carries its time: each header is made once.
+        let headers: Vec<Vec<u8>> = (0..=super::RETRY_MAX_MESSAGES as u64)
+            .map(refused_header)
+            .collect();
+        for header in &headers {
+            queue.push(header.clone());
+        }
+        let held = |queue: &SubmitRetryQueue, bytes: &[u8]| {
+            queue
+                .pending
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|queued| queued.bytes == bytes)
+        };
+        let kept = held(&queue, &proof);
+        eprintln!(
+            "REACH restart-gap eviction proof kept {kept} queued {}",
+            queue.len()
+        );
+        assert!(
+            kept,
+            "proof_eviction: refused headers pushed the proof out of the full queue"
+        );
+        assert_eq!(queue.len(), super::RETRY_MAX_MESSAGES);
+        assert!(
+            !held(&queue, &headers[0]) && !held(&queue, &headers[1]),
+            "proof_eviction: the two oldest headers made the room"
+        );
+        assert!(headers[2..].iter().all(|header| held(&queue, header)));
+        let drops = logs.lines("retry queue full");
+        assert!(
+            drops.len() == 1 && drops[0].contains(" dropped=1 proofs=0 "),
+            "proof_eviction: one line for the first dropped header: {drops:?}"
+        );
+
+        // A queue of proofs drops a header pushed into it, and a proof only
+        // for a later proof, naming it.
+        let logs = Logs::capture();
+        let queue = SubmitRetryQueue::default();
+        let proofs = overfull_queue(0);
+        for bundle in &proofs {
+            queue.push(bundle.clone());
+        }
+        let header = refused_header(7);
+        queue.push(header.clone());
+        assert!(
+            !held(&queue, &header) && proofs.iter().all(|proof| held(&queue, proof)),
+            "proof_eviction: a header pushed a proof out of a queue of proofs"
+        );
+        queue.push(storage_proof_bundle(3, &[(7, 1335, false, true)], 8));
+        assert!(!held(&queue, &proofs[0]) && held(&queue, &proofs[1]));
+        let named = logs.lines("storage epoch proof dropped from the full retry queue");
+        assert!(
+            named.len() == 1 && named[0].contains("WARN") && named[0].contains("window_end="),
+            "proof_eviction: the dropped proof is named: {named:?}"
+        );
+    }
+
+    /// A full retry queue first drops what can no longer land: a header
+    /// refused for longer than a message is retried goes before the oldest
+    /// header still live, and is not counted as a drop of the full queue.
+    #[test]
+    fn a_full_retry_queue_drops_expired_messages_before_live_ones() {
+        let logs = Logs::capture();
+        let queue = SubmitRetryQueue::default();
+        let headers: Vec<Vec<u8>> = (0..=super::RETRY_MAX_MESSAGES as u64)
+            .map(refused_header)
+            .collect();
+        let (last, filling) = headers.split_last().unwrap();
+        for header in filling {
+            queue.push(header.clone());
+        }
+        assert_eq!(queue.len(), super::RETRY_MAX_MESSAGES, "premise: full");
+        // The second oldest has been refused for as long as one is retried.
+        queue.pending.lock().unwrap()[1].queued =
+            Instant::now().checked_sub(RETRY_TIMING.give_up).unwrap();
+        queue.push(last.clone());
+        let held = |bytes: &[u8]| {
+            queue
+                .pending
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|queued| queued.bytes == bytes)
+        };
+        let (oldest, expired) = (held(&headers[0]), held(&headers[1]));
+        eprintln!("REACH restart-gap expire-first oldest kept {oldest} expired kept {expired}");
+        assert!(
+            oldest && !expired && held(last),
+            "expire_first: the full queue dropped a live header before an expired one \
+             (oldest kept {oldest}, expired kept {expired})"
+        );
+        assert_eq!(queue.len(), super::RETRY_MAX_MESSAGES);
+        let drops = logs.lines("retry queue full");
+        assert!(
+            drops.is_empty(),
+            "expire_first: an expiry counted as a drop: {drops:?}"
         );
     }
 
@@ -3491,6 +5826,1179 @@ mod tests {
             super::SlotState::default(),
             "another member's seat shows open"
         );
+    }
+
+    /// A queued proof dropped for one seat this node's view shows sealed
+    /// names the seats it leaves owed and its window's end: the other seat
+    /// of such a proof was sent again a frame after its window, and no line
+    /// named it (devnet, 2026-11-22).
+    #[test]
+    fn a_proof_dropped_for_a_sealed_seat_names_the_seats_it_leaves_owed() {
+        let (settled, view) = settled_view();
+        let queue = SubmitRetryQueue::reading_slots(view);
+        let group = storage_proof_bundle(1, &[(7, 1495, true, false), (9, 1495, true, false)], 8);
+        let window_end = super::StorageProofSubmission::of(&group)
+            .expect("premise: a storage epoch proof")
+            .window_end;
+        queue.push(group);
+        settled.lock().unwrap().sealed.insert((9, 1497));
+        let logs = Logs::capture();
+        queue.drop_settled(FAST, &|| Some(5));
+        assert_eq!(queue.len(), 0, "premise: the proof was dropped");
+        let lines = logs.lines("holds a seat this node's view");
+        eprintln!("REACH seat-hold-owed-named lines={}", lines.len());
+        assert_eq!(lines.len(), 1, "premise: one line: {lines:?}");
+        let owed = lines[0]
+            .split("owed=[")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_default();
+        assert!(
+            owed.contains(&format!("{}@1495", hex::encode([7u8; 35])))
+                && !owed.contains(&hex::encode([9u8; 35]))
+                && lines[0].contains(&format!("window_end={window_end}")),
+            "OWED-UNNAMED: the line does not name the seat left owed and the window's end: {}",
+            lines[0]
+        );
+    }
+
+    /// Whether the transport gave up the proof `bundle` carries, `why`
+    /// ([`super::abandoned`]).
+    fn given_up(why: &str, bundle: &[u8]) -> bool {
+        let proof = StorageProofSubmission::of(bundle).expect("premise: a storage epoch proof");
+        super::abandoned_proofs()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(said, member, id)| *said == why && *member == proof.member && *id == proof.id)
+    }
+
+    /// A transport to `archive` (none: no archive), reading `view`.
+    async fn transport_to(
+        archive: Option<String>,
+        view: super::SettledSeat,
+    ) -> super::ProdProverMessageTransport {
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        if let Some(address) = archive {
+            pool.add(address).await;
+        }
+        super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Arc::new(SubmitRetryQueue::reading_slots(view)),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        }
+    }
+
+    /// The transport names a proof as the node's batching does: its seats
+    /// (`storage_epoch_batch::named_proof_seats`) and its id
+    /// (`storage_epoch_batch::proof_id`), by which giving it up takes back
+    /// the stamps it set and no other proof's.
+    #[test]
+    fn a_proof_is_named_as_its_batching_names_it() {
+        use quil_execution::global_intrinsic::storage_epoch_proof::{SeatProof, StorageEpochProof};
+        let part = |shard: u8, epoch: u64, seals: bool, settles: bool| SeatProof {
+            shard_filter: vec![shard; 35],
+            epoch,
+            seals,
+            settles,
+            ..Default::default()
+        };
+        let parts = vec![
+            part(9, 1495, true, false),
+            part(3, 1496, false, true),
+            part(5, 1495, true, true),
+        ];
+        let proof = StorageEpochProof {
+            member: [1; 32],
+            seats: parts.clone(),
+            proof: vec![0x5a; 8],
+        };
+        let published = proof.to_canonical_bytes();
+        let bundle = crate::master_node::reward_proofs::prover_bundle(published.clone()).unwrap();
+        let submission =
+            StorageProofSubmission::of(&bundle).expect("premise: a storage epoch proof");
+        let mut named = submission.seats.clone();
+        named.sort_unstable();
+        let stamped = quil_engine::storage_epoch_batch::named_proof_seats(&parts);
+        eprintln!("REACH seat-hold-seats-named equal={}", named == stamped);
+        assert_eq!(
+            named, stamped,
+            "SEATS-MISNAMED: the transport names a proof's seats unlike its batching"
+        );
+        assert_eq!(
+            submission.id,
+            quil_engine::storage_epoch_batch::proof_id(&published),
+            "ID-MISNAMED: the transport names a proof's id unlike its batching's stamps"
+        );
+    }
+
+    /// A bundle of `proof`, the bytes a node's batching published, sent at
+    /// `timestamp`: copies of one proof differ only in it.
+    fn bundle_of(proof: &[u8], timestamp: i64) -> Vec<u8> {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest::wrap(proof.to_vec()).unwrap())],
+            timestamp,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// The proof bytes `bundle` carries.
+    fn proof_in(bundle: &[u8]) -> Vec<u8> {
+        use quil_execution::message_envelope::CanonicalMessageBundle;
+        let bundle = CanonicalMessageBundle::from_canonical_bytes(bundle).unwrap();
+        bundle.requests[0].as_ref().unwrap().inner_bytes.clone()
+    }
+
+    /// A queued proof a later one supersedes as it is queued is given up:
+    /// its seats' retries go at once, as the later proof does not carry
+    /// them all (read, 2026-11-23).
+    #[test]
+    fn a_queued_proof_a_later_one_supersedes_is_given_up() {
+        let (_, view) = settled_view();
+        let queue = SubmitRetryQueue::reading_slots(view);
+        let earlier = storage_proof_bundle(1, &[(8, 1495, true, true)], 64);
+        let later = storage_proof_bundle(1, &[(8, 1495, false, true), (9, 1495, false, true)], 64);
+        queue.push(earlier.clone());
+        queue.push(later);
+        assert_eq!(
+            queue.len(),
+            1,
+            "premise: the later proof took the earlier one's place"
+        );
+        let given = given_up("superseded", &earlier);
+        eprintln!("REACH seat-hold-given-up-superseded given={given}");
+        assert!(
+            given,
+            "KEPT-SUPERSEDED: a queued proof a later one superseded was not given up"
+        );
+    }
+
+    /// A queued proof a delivered one supersedes is given up.
+    #[test]
+    fn a_queued_proof_a_delivered_one_supersedes_is_given_up() {
+        let (_, view) = settled_view();
+        let queue = SubmitRetryQueue::reading_slots(view);
+        let earlier = storage_proof_bundle(1, &[(8, 1495, true, true)], 64);
+        let delivered = storage_proof_bundle(1, &[(8, 1495, false, true)], 64);
+        queue.push(earlier.clone());
+        let delivered =
+            StorageProofSubmission::of(&delivered).expect("premise: a storage epoch proof");
+        assert_eq!(
+            queue.delivered(&delivered),
+            1,
+            "premise: the queued proof was dropped"
+        );
+        let given = given_up("superseded", &earlier);
+        eprintln!("REACH seat-hold-given-up-delivered-superseded given={given}");
+        assert!(
+            given,
+            "KEPT-DELIVERED-SUPERSEDED: a queued proof a delivered one superseded was not given up"
+        );
+    }
+
+    /// A queued proof one sent again from the queue supersedes once an
+    /// archive takes it is given up (read, 2026-11-23: the resend path had
+    /// its own copy of the supersede give-up).
+    #[tokio::test]
+    async fn a_queued_proof_a_resent_one_supersedes_is_given_up() {
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let earlier = storage_proof_bundle(1, &[(13, 1495, true, true)], 8);
+        let seal_only = storage_proof_bundle(1, &[(13, 1495, true, false)], 8);
+        queue.push(earlier);
+        queue.push(seal_only.clone());
+        assert_eq!(
+            queue.len(),
+            2,
+            "premise: a seal alone does not supersede the earlier seal and settlement"
+        );
+        let sends = Arc::new(AtomicUsize::new(0));
+        let counted = sends.clone();
+        run_retries(
+            queue.clone(),
+            FAST,
+            move |_| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Delivery {
+                        accepted: 1,
+                        ..Default::default()
+                    }
+                }
+            },
+            || Some(1),
+        )
+        .await;
+        assert_eq!(queue.len(), 0, "premise: the queue emptied");
+        assert_eq!(
+            sends.load(Ordering::Relaxed),
+            1,
+            "premise: the earlier proof went first and its delivery took the seal alone off the queue"
+        );
+        let given = given_up("superseded", &seal_only);
+        eprintln!("REACH seat-hold-given-up-resent-superseded given={given}");
+        assert!(
+            given,
+            "KEPT-RESENT-SUPERSEDED: a queued proof a resent one superseded was not given up"
+        );
+    }
+
+    /// A copy of the same proof bytes queued later takes the earlier copy's
+    /// place without giving it up: the proof goes on, and giving it up
+    /// would take back its stamps (read, 2026-11-23).
+    #[test]
+    fn a_copy_of_the_same_proof_queued_later_is_not_given_up() {
+        let (_, view) = settled_view();
+        let queue = SubmitRetryQueue::reading_slots(view);
+        let proof = proof_in(&storage_proof_bundle(1, &[(8, 1495, false, true)], 64));
+        let (first, copy) = (bundle_of(&proof, 1), bundle_of(&proof, 2));
+        queue.push(first.clone());
+        queue.push(copy);
+        assert_eq!(
+            queue.len(),
+            1,
+            "premise: the copy took the first one's place"
+        );
+        let given = given_up("superseded", &first);
+        eprintln!("REACH seat-hold-same-copy given={given}");
+        assert!(
+            !given,
+            "COPY-GIVEN-UP: a proof's earlier copy was given up as its later copy took its place"
+        );
+    }
+
+    /// A queued proof dropped for a seat this node's view shows sealed is
+    /// given up: its other seats' retries go at once.
+    #[test]
+    fn a_queued_proof_dropped_as_settled_is_given_up() {
+        let (settled, view) = settled_view();
+        let queue = SubmitRetryQueue::reading_slots(view);
+        let group = storage_proof_bundle(1, &[(7, 1495, true, false), (9, 1495, true, false)], 8);
+        queue.push(group.clone());
+        settled.lock().unwrap().sealed.insert((9, 1497));
+        queue.drop_settled(FAST, &|| Some(5));
+        assert_eq!(queue.len(), 0, "premise: the proof was dropped");
+        let given = given_up("settled", &group);
+        eprintln!("REACH seat-hold-given-up-dropped given={given}");
+        assert!(
+            given,
+            "KEPT-DROPPED: a queued proof dropped as settled was not given up"
+        );
+    }
+
+    /// A proof sent again from the queue, taken as one of its seats
+    /// settled, is given up: GLOBAL refuses it whole.
+    #[tokio::test]
+    async fn a_resent_proof_taken_as_its_seat_settled_is_given_up() {
+        let (settled, view) = settled_view();
+        let queue = Arc::new(SubmitRetryQueue::reading_slots(view));
+        let group = storage_proof_bundle(1, &[(10, 1495, true, true), (11, 1495, false, true)], 8);
+        queue.push(group.clone());
+        let flip = settled.clone();
+        run_retries(
+            queue.clone(),
+            FAST,
+            move |_| {
+                flip.lock().unwrap().closed.insert((11, 1495));
+                async {
+                    Delivery {
+                        accepted: 1,
+                        ..Default::default()
+                    }
+                }
+            },
+            || Some(1),
+        )
+        .await;
+        assert_eq!(queue.len(), 0, "premise: an archive took it");
+        let given = given_up("settled", &group);
+        eprintln!("REACH seat-hold-given-up-resent-settled given={given}");
+        assert!(
+            given,
+            "KEPT-RESENT-SETTLED: a resent proof taken as its seat settled was not given up"
+        );
+    }
+
+    /// A proof sent again from the queue and refused for good by every
+    /// archive is given up.
+    #[tokio::test]
+    async fn a_resent_proof_every_archive_refuses_for_good_is_given_up() {
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let proof = storage_proof_bundle(1, &[(12, 1495, false, true)], 8);
+        queue.push(proof.clone());
+        run_retries(
+            queue.clone(),
+            FAST,
+            |_| async { Delivery::default() },
+            || Some(1),
+        )
+        .await;
+        assert_eq!(queue.len(), 0, "premise: it was dropped");
+        let given = given_up("refused", &proof);
+        eprintln!("REACH seat-hold-given-up-resent-refused given={given}");
+        assert!(
+            given,
+            "KEPT-RESENT-REFUSED: a resent proof refused for good was not given up"
+        );
+    }
+
+    /// A queued submission delivered when sent again logs one line per
+    /// delivery, naming its kind and how many sends it took; a resend
+    /// still refused logs none of it. Until 2026-11-29 a delivery on a
+    /// resend logged nothing, so a refused committee handoff's fate was
+    /// not in the log.
+    #[tokio::test]
+    async fn a_queued_submission_delivered_when_sent_again_logs_once() {
+        use quil_execution::global_intrinsic::handoff::TYPE_COMMITTEE_HANDOFF;
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let handoff = CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_COMMITTEE_HANDOFF,
+                inner_bytes: TYPE_COMMITTEE_HANDOFF.to_be_bytes().repeat(8),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        queue.push(handoff.clone());
+        queue.push(b"two".to_vec());
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = sends.clone();
+        run_retries(
+            queue.clone(),
+            FAST,
+            move |_| {
+                // The first resend is refused for now; each later one lands.
+                let first = sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        Delivery {
+                            retry: 1,
+                            refusals: vec!["a: rank buffer full".into()],
+                            ..Default::default()
+                        }
+                    } else {
+                        Delivery {
+                            accepted: 1,
+                            ..Default::default()
+                        }
+                    }
+                }
+            },
+            || None,
+        )
+        .await;
+        assert_eq!(queue.len(), 0, "premise: both were delivered");
+        let lines = logs.lines("queued prover submission delivered when sent again");
+        eprintln!("REACH resend-delivered lines={}", lines.len());
+        assert_eq!(
+            lines.len(),
+            2,
+            "RESEND-DELIVERED: one line per delivery on a resend: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("kind=\"committee_handoff\"")
+                || lines[0].contains("kind=committee_handoff"),
+            "RESEND-DELIVERED: the line names no kind: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(" attempts=2 ") && lines[1].contains(" attempts=1 "),
+            "RESEND-DELIVERED: the lines name no send count: {lines:?}"
+        );
+    }
+
+    /// A proof a full retry queue drops is given up.
+    #[test]
+    fn a_proof_a_full_queue_drops_is_given_up() {
+        let queue = SubmitRetryQueue::default();
+        let bundles = overfull_queue(1);
+        let oldest = bundles[0].clone();
+        for bundle in bundles {
+            queue.push(bundle);
+        }
+        assert_eq!(queue.len(), super::RETRY_MAX_MESSAGES, "premise: full");
+        let given = given_up("evicted", &oldest);
+        eprintln!("REACH seat-hold-given-up-evicted given={given}");
+        assert!(
+            given,
+            "KEPT-EVICTED: a proof a full queue dropped was not given up"
+        );
+    }
+
+    /// A proof holding a seat this node's view shows settled, not sent, is
+    /// given up.
+    #[tokio::test]
+    async fn a_proof_not_sent_for_a_settled_seat_is_given_up() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let (settled, view) = settled_view();
+        settled.lock().unwrap().closed.insert((9, 1495));
+        let transport = transport_to(None, view).await;
+        let group = storage_proof_bundle(1, &[(8, 1495, false, true), (9, 1495, false, true)], 64);
+        let _ = transport.publish_prover_bundle(group.clone()).await;
+        assert_eq!(transport.retry_queue.len(), 0, "premise: not queued");
+        let given = given_up("settled", &group);
+        eprintln!("REACH seat-hold-given-up-not-sent given={given}");
+        assert!(
+            given,
+            "KEPT-NOT-SENT: a proof not sent for a settled seat was not given up"
+        );
+    }
+
+    /// A proof an archive takes as one of its seats settles is given up:
+    /// GLOBAL refuses it whole.
+    #[tokio::test]
+    async fn a_proof_taken_as_its_seat_settled_is_given_up() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let (settled, view) = settled_view();
+        let flip = settled.clone();
+        let handler: quil_rpc::SubmitHandler = Arc::new(move |_request| {
+            flip.lock().unwrap().closed.insert((9, 1495));
+            Box::pin(async { Ok(()) })
+        });
+        let transport = transport_to(Some(archive_answering(handler).await), view).await;
+        let group = storage_proof_bundle(1, &[(8, 1495, false, true), (9, 1495, false, true)], 64);
+        let _ = transport.publish_prover_bundle(group.clone()).await;
+        assert!(
+            settled.lock().unwrap().closed.contains(&(9, 1495)),
+            "premise: the archive took it"
+        );
+        let given = given_up("settled", &group);
+        eprintln!("REACH seat-hold-given-up-taken-settled given={given}");
+        assert!(
+            given,
+            "KEPT-TAKEN-SETTLED: a proof taken as its seat settled was not given up"
+        );
+    }
+
+    /// A proof every archive refuses for good is given up.
+    #[tokio::test]
+    async fn a_proof_every_archive_refuses_for_good_is_given_up() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let handler: quil_rpc::SubmitHandler = Arc::new(|_request| {
+            Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid("invalid proof")) })
+        });
+        let (_, view) = settled_view();
+        let transport = transport_to(Some(archive_answering(handler).await), view).await;
+        let proof = storage_proof_bundle(1, &[(13, 1495, false, true)], 64);
+        let _ = transport.publish_prover_bundle(proof.clone()).await;
+        assert_eq!(transport.retry_queue.len(), 0, "premise: not queued");
+        let given = given_up("refused", &proof);
+        eprintln!("REACH seat-hold-given-up-refused given={given}");
+        assert!(
+            given,
+            "KEPT-REFUSED: a proof every archive refused for good was not given up"
+        );
+    }
+
+    /// A reward proof: a shard frame header for shard frame `frame`,
+    /// anchored to GLOBAL frame `anchor`, in a one-request bundle.
+    fn reward_proof_bundle(frame: u64, anchor: u64) -> Vec<u8> {
+        crate::master_node::reward_proofs::prover_bundle(
+            quil_execution::global_intrinsic::frame_header::FrameHeader {
+                address: vec![0x0a; 32],
+                frame_number: frame,
+                global_frame_number: anchor,
+                ..Default::default()
+            }
+            .to_canonical_bytes()
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A burst of reward proofs larger than twice the slots of the shared
+    /// connection, to an archive that answers none of them until the burst
+    /// has failed: the first 64 time out sending, the rest time out
+    /// waiting for a slot (as a slow uplink holds them). Each is sent again
+    /// until the archive takes it; they used to be dropped, and GLOBAL
+    /// credited none of them.
+    #[tokio::test]
+    async fn a_burst_of_reward_proofs_past_the_slot_deadline_is_sent_again_until_taken() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        use std::sync::atomic::AtomicBool;
+        const BURST: u64 = 2 * quil_rpc::archive_client::SUBMISSIONS_IN_FLIGHT as u64 + 2;
+        let logs = Logs::capture();
+        let open = Arc::new(AtomicBool::new(false));
+        let taken = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let handler: quil_rpc::SubmitHandler = {
+            let (open, taken) = (open.clone(), taken.clone());
+            Arc::new(move |request| {
+                let (open, taken) = (open.clone(), taken.clone());
+                Box::pin(async move {
+                    if !open.load(Ordering::SeqCst) {
+                        // Held past the sender's deadline.
+                        std::future::pending::<()>().await;
+                    }
+                    taken.lock().unwrap().insert(request.into_inner().data);
+                    Ok(())
+                })
+            })
+        };
+        let address = serve_archive(handler, Default::default()).await;
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        pool.add(address).await;
+        let transport = super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Default::default(),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        };
+        let proofs: Vec<Vec<u8>> = (1..=BURST)
+            .map(|frame| reward_proof_bundle(frame, 100))
+            .collect();
+        let sent = futures::future::join_all(
+            proofs
+                .iter()
+                .map(|proof| transport.publish_prover_bundle(proof.clone())),
+        )
+        .await;
+        // The premise: every send failed, some waiting for a slot.
+        let failed = sent.iter().filter(|sent| sent.is_err()).count();
+        assert_eq!(failed as u64, BURST, "no archive took any: {sent:?}");
+        let slot_waits = logs
+            .lines("every submission slot on the shared connection stayed taken past the deadline")
+            .len();
+        assert!(slot_waits > 0, "some waited for a slot past the deadline");
+        eprintln!("REACH reward-proof burst failed={failed} slot_waits={slot_waits}");
+        assert_eq!(
+            transport.retry_queue.len() as u64,
+            BURST,
+            "every reward proof that failed is queued to be sent again; failed={failed} slot_waits={slot_waits}"
+        );
+        open.store(true, Ordering::SeqCst);
+        // Wait on progress: each round of resends takes more of them.
+        let mut last = (0, tokio::time::Instant::now());
+        loop {
+            let count = taken.lock().unwrap().len();
+            if count as u64 == BURST {
+                break;
+            }
+            if count > last.0 {
+                last = (count, tokio::time::Instant::now());
+            }
+            assert!(
+                last.1.elapsed() < Duration::from_secs(90),
+                "resends stalled at {count} of {BURST} taken"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let taken = taken.lock().unwrap();
+        assert!(
+            proofs.iter().all(|proof| taken.contains(proof)),
+            "each proof taken"
+        );
+        assert_eq!(transport.retry_queue.len(), 0, "the queue drained");
+    }
+
+    /// A reward proof is sent again until this node's GLOBAL frame reaches
+    /// the last that can pack it (its anchor, plus one, plus the lockstep
+    /// window), or the give-up time passes first (no frame known, or the
+    /// frames stalled); a header naming no anchor is not sent again after a
+    /// failure that tells nothing about it.
+    #[test]
+    fn a_reward_proofs_window_ends_at_the_last_frame_that_packs_it() {
+        use crate::master_node::reward_proofs::RewardProofDelivery;
+        use quil_execution::global_intrinsic::frame_header::{
+            anchor_in_window, STORAGE_ANCHOR_LOCKSTEP_WINDOW,
+        };
+        let last = 100 + 1 + STORAGE_ANCHOR_LOCKSTEP_WINDOW;
+        let reward = super::RewardProof::of(&reward_proof_bundle(7, 100)).expect("a reward proof");
+        assert_eq!(reward.window_end, Some(last));
+        assert!(anchor_in_window(100, last) && !anchor_in_window(100, last + 1));
+        eprintln!("REACH reward-proof window");
+        assert!(super::windowed(None, Some(&reward)), "anchored_resent");
+        assert!(!super::windowed(
+            None,
+            super::RewardProof::of(&reward_proof_bundle(7, 0)).as_ref()
+        ));
+        assert_eq!(super::RewardProof::of(b"other"), None);
+        let now = std::time::Instant::now();
+        assert_eq!(reward.over(now, FAST, Some(last - 1)), None);
+        assert_eq!(
+            reward.over(now, FAST, Some(last)),
+            Some(RewardProofDelivery::WindowEnded),
+            "window_end_drops"
+        );
+        assert_eq!(reward.over(now, FAST, None), None);
+        let long_ago = now - FAST.give_up;
+        assert_eq!(
+            reward.over(long_ago, FAST, None),
+            Some(RewardProofDelivery::GaveUp)
+        );
+        assert_eq!(
+            reward.over(long_ago, FAST, Some(last - 1)),
+            Some(RewardProofDelivery::GaveUp),
+            "stalled_frame_gives_up"
+        );
+    }
+
+    /// A queued reward proof no archive takes is sent again each round
+    /// until the window ends, then dropped and the queue's worker stops.
+    #[tokio::test]
+    async fn a_queued_reward_proof_is_sent_until_its_window_ends() {
+        use std::sync::atomic::AtomicU64;
+        let last = 100
+            + 1
+            + quil_execution::global_intrinsic::frame_header::STORAGE_ANCHOR_LOCKSTEP_WINDOW;
+        let queue = Arc::new(SubmitRetryQueue::default());
+        queue.push(reward_proof_bundle(7, 100));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let frame = Arc::new(AtomicU64::new(last - 1));
+        let submit = {
+            let sends = sends.clone();
+            move |_bytes: Vec<u8>| {
+                sends.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Delivery {
+                        retry: 1,
+                        refusals: vec![
+                            "…aB3cD9: submit rejected: Cancelled: Timeout expired".into()
+                        ],
+                        ..Default::default()
+                    }
+                }
+            }
+        };
+        let worker = tokio::spawn(run_retries(queue.clone(), FAST, submit, {
+            let frame = frame.clone();
+            move || Some(frame.load(Ordering::SeqCst))
+        }));
+        while sends.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(queue.len(), 1, "kept while its window lasts");
+        eprintln!("REACH reward-proof window-run");
+        frame.store(last, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("window_run_dropped: the worker stops once the queue empties")
+            .unwrap();
+        assert_eq!(queue.len(), 0, "dropped as its window ended");
+    }
+
+    /// A reward proof naming no anchor, refused for now by every archive
+    /// each round (a full mempool), is given up its give-up time after it
+    /// was queued, however the frames advance: it has no window end to
+    /// wait for. It ends each round at itself, so while kept it would hold
+    /// back every message queued behind it.
+    #[tokio::test]
+    async fn an_unanchored_reward_proof_refused_for_now_is_given_up_while_the_frames_advance() {
+        use crate::master_node::reward_proofs::delivery_counts;
+        use std::sync::atomic::AtomicU64;
+        let before = delivery_counts();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let queued = std::time::Instant::now();
+        queue.push(reward_proof_bundle(7, 0));
+        assert!(!queue.pending.lock().unwrap()[0].windowed(), "not windowed");
+        let sends = Arc::new(AtomicUsize::new(0));
+        let frame = Arc::new(AtomicU64::new(100));
+        // A frame per round, each round a back-off of at most 20 ms.
+        let submit = {
+            let (frame, sends) = (frame.clone(), sends.clone());
+            move |_bytes: Vec<u8>| {
+                sends.fetch_add(1, Ordering::SeqCst);
+                frame.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Delivery {
+                        retry: 1,
+                        room: 1,
+                        refusals: vec![
+                            "…aB3cD9: submit rejected: ResourceExhausted: rank buffer full".into(),
+                        ],
+                        ..Default::default()
+                    }
+                }
+            }
+        };
+        let timing = RetryTiming {
+            give_up: Duration::from_millis(300),
+            ..FAST
+        };
+        let worker = tokio::spawn(run_retries(queue.clone(), timing, submit, {
+            let frame = frame.clone();
+            move || Some(frame.load(Ordering::SeqCst))
+        }));
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "unanchored_gave_up: given up and the worker stopped; still queued after {} sends, frame {}",
+                    sends.load(Ordering::SeqCst),
+                    frame.load(Ordering::SeqCst)
+                )
+            })
+            .unwrap();
+        eprintln!("REACH reward-proof unanchored give-up");
+        let sends = sends.load(Ordering::SeqCst);
+        assert!(
+            sends >= 2,
+            "the frames advanced while it was kept: {sends} sends"
+        );
+        assert!(
+            queued.elapsed() >= timing.give_up,
+            "kept until its give-up time"
+        );
+        assert_eq!(queue.len(), 0);
+        assert_eq!(
+            delivery_counts().gave_up - before.gave_up,
+            1,
+            "dropped as given up"
+        );
+    }
+
+    /// A queued reward proof is given up once the give-up time passes
+    /// though this node's GLOBAL frame stalled short of its window's end:
+    /// it gets a fate, and the queue's worker stops.
+    #[tokio::test]
+    async fn a_reward_proof_is_given_up_while_the_global_frame_stalls() {
+        let timing = RetryTiming {
+            give_up: Duration::from_millis(300),
+            ..FAST
+        };
+        let queue = Arc::new(SubmitRetryQueue::default());
+        queue.push(reward_proof_bundle(7, 100));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let submit = {
+            let sends = sends.clone();
+            move |_bytes: Vec<u8>| {
+                sends.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Delivery {
+                        retry: 1,
+                        refusals: vec![
+                            "…aB3cD9: submit rejected: Cancelled: Timeout expired".into()
+                        ],
+                        ..Default::default()
+                    }
+                }
+            }
+        };
+        // Stalled one frame past its anchor: its window never ends.
+        let worker = tokio::spawn(run_retries(queue.clone(), timing, submit, || Some(101)));
+        while sends.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        eprintln!("REACH reward-proof stalled");
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("stalled_frame_gave_up: the worker stops once the queue empties")
+            .unwrap();
+        assert_eq!(queue.len(), 0, "given up");
+    }
+
+    /// What became of each reward proof sent reaches the interval's
+    /// summary: taken, queued to be sent again, or refused.
+    #[tokio::test]
+    async fn a_sent_reward_proofs_fate_is_counted_for_the_summary() {
+        use crate::master_node::reward_proofs::delivery_counts;
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let (taking, _) = counting_archive(Duration::ZERO).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let refusing = serve_archive(
+            Arc::new(|_| {
+                Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid("invalid header")) })
+            }),
+            Default::default(),
+        )
+        .await;
+        let transport = |address: String| async move {
+            let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+            pool.add(address).await;
+            super::ProdProverMessageTransport {
+                archive_pool: pool,
+                clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+                p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+                falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+                publish_to_blossomsub: false,
+                retry_queue: Default::default(),
+                join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+            }
+        };
+        let before = delivery_counts();
+        let taking = transport(taking).await;
+        taking
+            .publish_prover_bundle(reward_proof_bundle(1, 100))
+            .await
+            .unwrap();
+        let unreachable = transport(unreachable).await;
+        let queued = unreachable
+            .publish_prover_bundle(reward_proof_bundle(2, 100))
+            .await;
+        assert!(
+            queued.is_err() && unreachable.retry_queue.len() == 1,
+            "{queued:?}"
+        );
+        let refusing = transport(refusing).await;
+        let dropped = refusing
+            .publish_prover_bundle(reward_proof_bundle(3, 100))
+            .await;
+        assert!(
+            dropped.is_err() && refusing.retry_queue.len() == 0,
+            "{dropped:?}"
+        );
+        let after = delivery_counts();
+        eprintln!("REACH reward-proof counted");
+        assert_eq!(
+            (
+                after.delivered - before.delivered,
+                after.queued - before.queued,
+                after.refused - before.refused,
+            ),
+            (1, 1, 1),
+            "fates_counted"
+        );
+    }
+
+    /// One queued reward proof refused every round holds back no other,
+    /// nor does an older message without a window refused every round:
+    /// each queued proof goes once before any goes twice, and every other
+    /// is taken.
+    #[tokio::test]
+    async fn a_reward_proof_refused_every_round_holds_back_no_other() {
+        const PROOFS: u64 = 5;
+        let queue = Arc::new(SubmitRetryQueue::default());
+        queue.push(b"other".to_vec());
+        let proofs: Vec<Vec<u8>> = (1..=PROOFS)
+            .map(|frame| reward_proof_bundle(frame, 100))
+            .collect();
+        for proof in &proofs {
+            queue.push(proof.clone());
+        }
+        assert_eq!(queue.len() as u64, PROOFS + 1, "every proof queued");
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let submit = {
+            let (log, refused) = (log.clone(), proofs[0].clone());
+            move |bytes: Vec<u8>| {
+                let taken = bytes != refused && bytes != b"other";
+                log.lock().unwrap().push(bytes);
+                async move {
+                    if taken {
+                        Delivery {
+                            accepted: 1,
+                            ..Default::default()
+                        }
+                    } else {
+                        Delivery {
+                            retry: 1,
+                            refusals: vec![
+                                "…aB3cD9: submit rejected: Cancelled: Timeout expired".into()
+                            ],
+                            ..Default::default()
+                        }
+                    }
+                }
+            }
+        };
+        // Its window lasts throughout.
+        let worker = tokio::spawn(run_retries(queue.clone(), FAST, submit, || Some(100)));
+        let first_round = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let first = log
+                    .lock()
+                    .unwrap()
+                    .get(..PROOFS as usize)
+                    .map(<[_]>::to_vec);
+                if let Some(first) = first {
+                    break first;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("sends");
+        eprintln!("REACH reward-proof round");
+        assert!(
+            proofs.iter().all(|proof| first_round.contains(proof)),
+            "refused_holds_none: each queued proof goes once before any goes twice: {} of {PROOFS} \
+             in the first sends",
+            proofs.iter().filter(|proof| first_round.contains(proof)).count()
+        );
+        while queue.len() > 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let pending = queue.pending.lock().unwrap();
+        let held: Vec<&[u8]> = pending.iter().map(|queued| &queued.bytes[..]).collect();
+        assert!(
+            held.contains(&&proofs[0][..]) && held.contains(&&b"other"[..]),
+            "only the refused ones stay"
+        );
+        drop(pending);
+        worker.abort();
+    }
+
+    /// A reward proof a full retry queue drops is counted as dropped for
+    /// the interval's summary.
+    #[test]
+    fn a_reward_proof_dropped_from_the_full_queue_is_counted() {
+        use crate::master_node::reward_proofs::delivery_counts;
+        let queue = SubmitRetryQueue::default();
+        // Bundles carry their time of making: each is made once.
+        let rewards: Vec<Vec<u8>> = (1..=super::RETRY_MAX_MESSAGES as u64 + 1)
+            .map(|frame| reward_proof_bundle(frame, 100))
+            .collect();
+        let before = delivery_counts();
+        for reward in &rewards {
+            queue.push(reward.clone());
+        }
+        assert_eq!(queue.len(), super::RETRY_MAX_MESSAGES);
+        eprintln!("REACH reward-proof queue-full");
+        let after = delivery_counts();
+        assert_eq!(
+            (
+                after.queued - before.queued,
+                after.queue_full - before.queue_full
+            ),
+            (super::RETRY_MAX_MESSAGES as u64 + 1, 1),
+            "queue_full_counted"
+        );
+    }
+
+    /// A full retry queue drops its oldest reward proof first, keeping an
+    /// older storage epoch proof and lifecycle message: a lifecycle message
+    /// is built again only once its retry fence lapses.
+    #[test]
+    fn a_full_retry_queue_drops_its_oldest_reward_proof_first() {
+        let queue = SubmitRetryQueue::default();
+        let proof = storage_proof_bundle(1, &[(7, 1335, false, true)], 64);
+        queue.push(proof.clone());
+        queue.push(b"other".to_vec());
+        // Bundles carry their time of making: each is made once.
+        let rewards: Vec<Vec<u8>> = (1..=super::RETRY_MAX_MESSAGES as u64 - 1)
+            .map(|frame| reward_proof_bundle(frame, 100))
+            .collect();
+        let (newest, older) = rewards.split_last().unwrap();
+        for reward in older {
+            queue.push(reward.clone());
+        }
+        assert_eq!(queue.len(), super::RETRY_MAX_MESSAGES, "the queue is full");
+        queue.push(newest.clone());
+        eprintln!("REACH reward-proof eviction");
+        let pending = queue.pending.lock().unwrap();
+        let held: Vec<&[u8]> = pending.iter().map(|queued| &queued.bytes[..]).collect();
+        assert_eq!(held.len(), super::RETRY_MAX_MESSAGES);
+        assert!(
+            held.contains(&&proof[..]) && held.contains(&&b"other"[..]),
+            "storage_proof_and_other_kept"
+        );
+        assert!(
+            !held.contains(&&rewards[0][..]),
+            "the oldest reward proof went"
+        );
+        assert!(held.contains(&&rewards[1][..]) && held.contains(&&newest[..]));
+    }
+
+    /// A reward proof published again while its copy is queued is folded
+    /// into the queued copy, which has its fate: it is not counted as
+    /// queued a second time.
+    #[tokio::test]
+    async fn a_copy_of_a_queued_reward_proof_is_not_counted_as_queued_again() {
+        use crate::master_node::reward_proofs::delivery_counts;
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        pool.add(unreachable).await;
+        let transport = super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Default::default(),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        };
+        let proof = reward_proof_bundle(2, 100);
+        let before = delivery_counts();
+        for _ in 0..2 {
+            let sent = transport.publish_prover_bundle(proof.clone()).await;
+            assert!(sent.is_err(), "{sent:?}");
+        }
+        assert_eq!(transport.retry_queue.len(), 1, "one copy queued");
+        eprintln!("REACH reward-proof copy");
+        assert_eq!(
+            delivery_counts().queued - before.queued,
+            1,
+            "copy_not_counted"
+        );
+    }
+
+    /// A reward proof queued while a slow chain's GLOBAL frames advance is
+    /// kept past its give-up time, counted from the frame's last change: a
+    /// frame each 100 ms, its window's 13 frames outlast the 500 ms give-up
+    /// time, as mainnet frames over 46 s each outlast its 600 s. Dropped
+    /// once its window ends, it is counted so.
+    #[tokio::test]
+    async fn a_reward_proof_is_kept_past_its_give_up_time_while_the_frames_advance() {
+        use crate::master_node::reward_proofs::delivery_counts;
+        use std::sync::atomic::AtomicU64;
+        let last = 100
+            + 1
+            + quil_execution::global_intrinsic::frame_header::STORAGE_ANCHOR_LOCKSTEP_WINDOW;
+        let tick = Duration::from_millis(100);
+        let timing = RetryTiming {
+            give_up: Duration::from_millis(500),
+            ..FAST
+        };
+        let before = delivery_counts();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let queued = Instant::now();
+        queue.push(reward_proof_bundle(7, 100));
+        let frame = Arc::new(AtomicU64::new(101));
+        let submit = |_bytes: Vec<u8>| async {
+            Delivery {
+                retry: 1,
+                refusals: vec!["…aB3cD9: submit rejected: Cancelled: Timeout expired".into()],
+                ..Default::default()
+            }
+        };
+        let worker = tokio::spawn(run_retries(queue.clone(), timing, submit, {
+            let frame = frame.clone();
+            move || Some(frame.load(Ordering::SeqCst))
+        }));
+        // A frame a tick, short of its window's end, until its give-up time
+        // and a margin passed since it was queued.
+        while queued.elapsed() < timing.give_up + 2 * tick {
+            tokio::time::sleep(tick).await;
+            if frame.load(Ordering::SeqCst) + 1 < last {
+                frame.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        eprintln!("REACH reward-proof frames-advance");
+        assert_eq!(
+            queue.len(),
+            1,
+            "kept_while_frames_advance: kept {:?} after queueing, at frame {} of {last}",
+            queued.elapsed(),
+            frame.load(Ordering::SeqCst)
+        );
+        frame.store(last, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("the worker stops once its window ends")
+            .unwrap();
+        let after = delivery_counts();
+        assert_eq!(
+            (
+                after.window_ended - before.window_ended,
+                after.gave_up - before.gave_up
+            ),
+            (1, 0),
+            "dropped as its window ended"
+        );
+    }
+
+    /// A reward proof sent again while its copy is queued, and taken at
+    /// that send, takes the queued copy off the queue: counted delivered
+    /// once, as taken when sent again. Sent again and refused for good, it
+    /// leaves the queued copy its fate.
+    #[tokio::test]
+    async fn a_copy_of_a_queued_reward_proof_taken_at_its_send_is_counted_delivered_once() {
+        use crate::master_node::reward_proofs::delivery_counts;
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let (taking, _) = counting_archive(Duration::ZERO).await;
+        let refusing = serve_archive(
+            Arc::new(|_| {
+                Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid("invalid header")) })
+            }),
+            Default::default(),
+        )
+        .await;
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let transport = |address: String| {
+            let queue = queue.clone();
+            async move {
+                let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+                pool.add(address).await;
+                super::ProdProverMessageTransport {
+                    archive_pool: pool,
+                    clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+                    p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+                    falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+                    publish_to_blossomsub: false,
+                    retry_queue: queue,
+                    join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+                }
+            }
+        };
+        let proof = reward_proof_bundle(2, 100);
+        let before = delivery_counts();
+        queue.push(proof.clone());
+        let refused = transport(refusing)
+            .await
+            .publish_prover_bundle(proof.clone())
+            .await;
+        assert!(refused.is_err() && queue.len() == 1, "{refused:?}");
+        transport(taking)
+            .await
+            .publish_prover_bundle(proof.clone())
+            .await
+            .unwrap();
+        // The queue's worker sends again what it still holds, and stops
+        // once the queue is empty.
+        let submit = |_bytes: Vec<u8>| async {
+            Delivery {
+                accepted: 1,
+                ..Default::default()
+            }
+        };
+        let worker = tokio::spawn(run_retries(queue.clone(), FAST, submit, || Some(100)));
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("the worker stops once the queue empties")
+            .unwrap();
+        let after = delivery_counts();
+        eprintln!("REACH reward-proof copy-taken");
+        assert_eq!(
+            (
+                after.delivered - before.delivered,
+                after.resent - before.resent,
+                after.queued - before.queued,
+                after.refused - before.refused,
+            ),
+            (1, 1, 1, 0),
+            "copy_delivered_once"
+        );
+    }
+
+    /// What the retry queue holds as this node shuts down is counted by
+    /// kind, its reward proofs as dropped by the shutdown, and the open
+    /// interval's reward proof summary is logged then; the next starts
+    /// from zero.
+    #[test]
+    fn the_retry_queue_counts_what_it_holds_at_shutdown() {
+        use crate::master_node::reward_proofs::{delivery_counts, DeliveryCounts};
+        let queue = SubmitRetryQueue::default();
+        queue.push(reward_proof_bundle(1, 100));
+        queue.push(reward_proof_bundle(2, 100));
+        queue.push(b"other".to_vec());
+        let (kinds, flushed) = queue.at_shutdown();
+        eprintln!("REACH reward-proof shutdown");
+        assert_eq!(
+            (kinds.get("reward proof"), kinds.values().sum::<usize>()),
+            (Some(&2), 3),
+            "{kinds:?}"
+        );
+        let flushed = flushed.expect("summary_flushed: the open interval's summary");
+        assert_eq!(
+            (flushed.queued, flushed.shutdown),
+            (2, 2),
+            "summary_flushed: {flushed:?}"
+        );
+        assert_eq!(delivery_counts(), DeliveryCounts::default());
     }
 }
 

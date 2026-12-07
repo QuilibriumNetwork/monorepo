@@ -48,7 +48,7 @@ mod sync;
 pub use forest::tree_generation;
 pub use forest::{
     node_size_sum, rollup_phase_roots, subtree_leaf_count, subtree_size, Forest, Phase, ShardRoots,
-    SplitBifurcation, PHASES,
+    SplitBifurcation, SubtreeRootMismatch, PHASES,
 };
 pub use scope::ScopeDeletion;
 pub use storage_health::{DiskThresholds, StoreRole};
@@ -58,19 +58,25 @@ pub use sync::{
 // Re-export so sync callers can name the diff's key type + the reader bound
 // without depending on jmt directly.
 pub use database::{
-    take_all_stores_write_times, thread_store_write_time, CoordinatedDb, DatabaseCommitError,
-    DatabaseWriteGuard, DisjointBatch, ExitHold, KeyPrefixSet, WeakCoordinatedDb, WriteTimesSample,
+    capture_watched_write, take_all_stores_write_times, thread_store_write_time,
+    trace_uncaptured_watched_writes, CoordinatedDb, DatabaseCommitError, DatabaseWriteGuard,
+    DisjointBatch, ExitHold, FileBytes, KeyPrefixSet, UncapturedWatchedWrite, WatchedBatch,
+    WatchedCapture, WeakCoordinatedDb, WriteTimesSample, REPLICA_CHUNKS_FAMILY,
 };
+mod local_projection;
 pub use jmt::storage::TreeReader;
 pub use jmt::KeyHash;
+pub use local_projection::{
+    local_projection_invalid_key, LocalBatchProjection, LocalProjectionBatch, LocalProjectionRead,
+};
 pub use membership_proof::{
     verify_vertex_membership, verify_vertex_membership_with, MembershipProof, ShardAggregation,
     VertexMembershipProof,
 };
 pub use overlay::{
-    seek_latest_in_range, ExecutionOverlay, ExecutionViewAdmission, OverlayCursor, OverlayLimits,
-    OverlayMutation, OverlayReadView, OverlayStats, PreparedOverlayCommit, VersionedValue,
-    DEFAULT_EXECUTION_VIEW_MAX_AGE,
+    count_batch_rows, seek_latest_in_range, BatchRows, ExecutionOverlay, ExecutionViewAdmission,
+    OverlayCursor, OverlayLimits, OverlayMutation, OverlayReadView, OverlayStats,
+    PreparedOverlayCommit, VersionedValue, DEFAULT_EXECUTION_VIEW_MAX_AGE,
 };
 pub use store::{ForestStore, MemTreeStore, RocksTreeStore, SizeIndex};
 

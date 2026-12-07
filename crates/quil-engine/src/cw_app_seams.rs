@@ -44,9 +44,10 @@ use crate::frame_validator::BlsAppFrameValidator;
 pub const CW_APP_BLOCK_CHANNEL: u64 = 3;
 
 /// The simplex resolver's channel: requests for missing certificates and their
-/// responses, each addressed to one committee member. The only channel whose
-/// recipients travel to the network layer ([`crate::app_engine::AppEngineEvent::CwOut`]),
-/// so it can be delivered directly instead of to the shard's whole topic.
+/// responses, each addressed to one committee member
+/// ([`crate::app_engine::AppEngineEvent::CwOut`]). One lost is asked again, so
+/// a member on an earlier build, which answers a direct send once queued,
+/// counts as served on this channel only.
 pub const CW_APP_RESOLVER_CHANNEL: u64 = 2;
 
 /// Build the full `AppShardFrame{header, requests}` from a produced consensus
@@ -2728,6 +2729,22 @@ impl AppConsensusCwHandle {
     }
 }
 
+/// An application shard's engine tunables. Its transport
+/// ([`AppConsensusTransport`]) reaches every member a message names, directly
+/// or else through the shard's gossip topic every member reads, so
+/// certificates go out from `f+1` members
+/// ([`GlobalEngineParams::certificate_fanout`]).
+fn app_engine_params(
+    partition: String,
+    epoch: u64,
+    genesis_digest: Digest,
+    leader_timeout_secs: u64,
+) -> GlobalEngineParams {
+    GlobalEngineParams::new(partition, epoch, genesis_digest)
+        .with_leader_timeout_secs(leader_timeout_secs)
+        .with_relaying_transport()
+}
+
 /// Assemble + start the simplex-backed app-shard consensus for one shard.
 /// Must be called from within the node's tokio runtime (spawns the outbound
 /// drain there); the engine runs on its own runtime thread.
@@ -2911,8 +2928,7 @@ pub fn activate_app_consensus_cw(
         tracing::info!(filter = %hex::encode(&proposer.filter),
             "replaying authenticated closing certificate after restart");
     }
-    let mut params = GlobalEngineParams::new(partition, epoch, genesis_digest)
-        .with_leader_timeout_secs(leader_timeout_secs);
+    let mut params = app_engine_params(partition, epoch, genesis_digest, leader_timeout_secs);
     params.liveness = session.as_ref().map(|host| host.liveness.clone());
     params.thread_tag = reporting.thread_tag;
     params.late_finalizes = late_finalizes;
@@ -3083,6 +3099,23 @@ mod tests {
     use super::*;
     use quil_types::crypto::Signer as _;
 
+    /// An application shard's certificates go out from `f+1` members over
+    /// its gossip, with waits from the engine's `fetch_timeout`.
+    #[test]
+    fn app_shard_certificates_fan_out_from_f_plus_one() {
+        use quil_cw_consensus::_consensus::simplex::CertificateFanout;
+        let genesis = digest_from_identity([0; 32]);
+        let params = app_engine_params("app-fanout".into(), 1, genesis, 0);
+        let fanout = params
+            .certificate_fanout()
+            .expect("an app shard fans out certificates over its gossip");
+        let waits = CertificateFanout::from_fetch_timeout(params.fetch_timeout);
+        assert_eq!(
+            fanout, waits,
+            "an app shard fans out, waiting from fetch_timeout"
+        );
+    }
+
     /// A consensus frame past the bundles and requests a frame may carry is
     /// refused unread; one at the bound decodes.
     #[test]
@@ -3135,7 +3168,7 @@ mod tests {
             outbound_task: tokio::spawn(std::future::pending()),
         };
         let joining = tokio::spawn(handle.shutdown_and_join());
-        tokio::time::timeout(std::time::Duration::from_secs(5), observed_rx)
+        tokio::time::timeout(quil_cw_consensus::engine_host::TEST_HANG, observed_rx)
             .await
             .unwrap()
             .unwrap();
@@ -3144,7 +3177,7 @@ mod tests {
             "replacement must wait for runtime exit"
         );
         release_tx.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), joining)
+        tokio::time::timeout(quil_cw_consensus::engine_host::TEST_HANG, joining)
             .await
             .unwrap()
             .unwrap()

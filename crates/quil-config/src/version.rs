@@ -2,7 +2,7 @@
 pub const VERSION: [u8; 3] = [0x02, 0x01, 0x00];
 
 /// Patch number (mirror of Go `config.GetPatchNumber`).
-pub const PATCH_NUMBER: u8 = 0x19;
+pub const PATCH_NUMBER: u8 = 0x1A;
 
 /// Minimum compatible version.
 pub const MINIMUM_VERSION: [u8; 3] = [0x02, 0x01, 0x00];
@@ -12,7 +12,7 @@ pub const MINIMUM_PATCH_NUMBER: u8 = 0x04;
 
 /// Full protocol version string including patch — must stay in sync
 /// with `VERSION` and `PATCH_NUMBER`.
-pub const VERSION_STRING: &str = "2.1.0.25";
+pub const VERSION_STRING: &str = "2.1.0.26";
 
 /// The repository's `subpatch` counter at build time, bumped with each fix
 /// within a patch release; empty when the build had no `subpatch` file.

@@ -44,8 +44,17 @@ fn check_authorization(
     if s.application != domains::QUIL_TOKEN {
         return Err(invalid("custom-token mint policy is not integrated"));
     }
-    if s.cited_frame > finalized_global_frame || &s.reward_root != trusted_root {
-        return Err(invalid("untrusted or future reward root"));
+    if s.cited_frame > finalized_global_frame {
+        return Err(
+            if s.cited_frame - finalized_global_frame <= super::constants::REFUSED_FOR_NOW_HORIZON {
+                QuilError::InvalidArgument(super::MINT_FUTURE_ROOT.into())
+            } else {
+                invalid("reward root of a far future global frame")
+            },
+        );
+    }
+    if &s.reward_root != trusted_root {
+        return Err(invalid("untrusted reward root"));
     }
     if tx.signatures.len() != s.claims.len() {
         return Err(invalid("signature count mismatch"));
@@ -659,11 +668,31 @@ mod tests {
         changed = f.mint.clone();
         changed.statement.cited_frame = 3;
         sign(&f, &mut changed);
-        assert!(check_authorization(&changed, 2, &s.reward_root).is_err());
+        // A root of a frame past the anchor is refused only at this anchor
+        // (a later one takes the mint); a far one, or an untrusted root, for
+        // good.
+        let future = check_authorization(&changed, 2, &s.reward_root).unwrap_err();
+        assert!(
+            super::super::is_refused_only_at_this_anchor(&future),
+            "FUTURE ROOT CONSUMED: {future}"
+        );
+        changed.statement.cited_frame = 2 + super::super::constants::REFUSED_FOR_NOW_HORIZON + 1;
+        sign(&f, &mut changed);
+        let far = check_authorization(&changed, 2, &s.reward_root).unwrap_err();
+        assert!(
+            matches!(far, QuilError::InvalidArgument(_))
+                && !super::super::is_refused_only_at_this_anchor(&far),
+            "FAR FUTURE ROOT KEPT: {far}"
+        );
         changed = f.mint.clone();
         changed.statement.outputs[0].memo[0] ^= 1;
         assert!(check_authorization(&changed, 2, &s.reward_root).is_err());
-        assert!(check_authorization(&f.mint, 2, &[99; 32]).is_err());
+        let untrusted = check_authorization(&f.mint, 2, &[99; 32]).unwrap_err();
+        assert!(
+            matches!(untrusted, QuilError::InvalidArgument(_))
+                && !super::super::is_refused_only_at_this_anchor(&untrusted),
+            "UNTRUSTED ROOT KEPT: {untrusted}"
+        );
         let disc = vertex_adds_discriminator().unwrap();
         let (address, blob) = &f.rewards[0];
         let mut tree = quil_tries::VectorCommitmentTree {
@@ -732,6 +761,7 @@ mod tests {
                     finalized_global_frame: None,
                     venue: None,
                     shard: quil_types::execution::ShardPath::WHOLE,
+                    pomw_basis: None,
                 },
                 fee,
                 app,
@@ -1081,6 +1111,7 @@ mod tests {
             finalized_global_frame: Some(3),
             venue: None,
             shard: quil_types::execution::ShardPath::WHOLE,
+            pomw_basis: None,
         };
         let verify_claim = || {
             super::super::mint_claim::verify_from_clock(
@@ -1151,6 +1182,7 @@ mod tests {
                             finalized_global_frame: Some(2),
                             venue: None,
                             shard: quil_types::execution::ShardPath::WHOLE,
+                            pomw_basis: None,
                         },
                         &num_bigint::BigInt::from(0),
                         &s.application,

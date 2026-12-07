@@ -34,7 +34,10 @@ use quil_forest::{
 };
 use quil_types::crypto::InclusionProver;
 use quil_types::error::{QuilError, Result};
-use quil_types::store::{HypergraphStore, RecordMutation, ShardKey};
+use quil_types::store::{
+    HypergraphStore, RecordMutation, ShardKey,
+    LOCAL_VERTEX_COMMIT_KEYS_LIMIT as MAX_EXECUTION_OBSERVER_KEYS,
+};
 
 use crate::addressing::{shard_key_for_location, Location};
 
@@ -78,6 +81,75 @@ type CommittedSnapshot = Arc<dyn quil_types::store::SnapshotReadable>;
 struct CommittedViews {
     capture: std::sync::OnceLock<Box<dyn Fn() -> Option<CommittedSnapshot> + Send + Sync>>,
     latest: std::sync::Mutex<Option<CommittedSnapshot>>,
+    /// Per shard a reader asked a whole view of
+    /// ([`HypergraphCrdt::capture_whole_snapshot`]).
+    whole: std::sync::Mutex<Vec<WholeView>>,
+}
+
+/// The latest committed snapshot that showed a shard whole: no scope of it
+/// listed as partly installed or held by a sync
+/// ([`snapshot_sync_incomplete`]). Replaced only under the commit lock, by a
+/// later one, so its readers never step back to an older state.
+struct WholeView {
+    shard: Vec<u8>,
+    view: Option<CommittedSnapshot>,
+    /// When `view` was kept.
+    kept_at: Option<std::time::Instant>,
+    reads: WholeViewReads,
+}
+
+impl WholeView {
+    /// Keep `view` from now, returning the view it replaces.
+    fn keep(&mut self, view: CommittedSnapshot) -> Option<CommittedSnapshot> {
+        self.kept_at = Some(std::time::Instant::now());
+        self.view.replace(view)
+    }
+
+    /// Keep `view` if no view is kept.
+    fn seed(&mut self, view: &CommittedSnapshot) {
+        if self.view.is_none() {
+            self.keep(view.clone());
+        }
+    }
+}
+
+/// Reads of a shard's whole view ([`HypergraphCrdt::capture_whole_snapshot`])
+/// while a sync of it was installing or held, since the process started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WholeViewReads {
+    /// Served the last whole view from before the sync.
+    pub prior: u64,
+    /// Refused: no whole view of the shard was kept, as after a restart
+    /// during a sync.
+    pub refused: u64,
+}
+
+impl WholeViewReads {
+    /// The reads since `earlier`.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            prior: self.prior.saturating_sub(earlier.prior),
+            refused: self.refused.saturating_sub(earlier.refused),
+        }
+    }
+}
+
+/// What [`HypergraphCrdt::capture_whole_snapshot`] served.
+pub struct WholeSnapshot {
+    pub snapshot: Arc<dyn quil_types::store::SnapshotReadable>,
+    pub served: WholeServed,
+}
+
+/// Which committed view [`WholeSnapshot::snapshot`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeServed {
+    /// The latest, showing the shard whole.
+    Latest,
+    /// The last whole view from before a sync of the shard that is still
+    /// installing or held.
+    Prior,
+    /// The latest, showing part of a sync: no whole view was kept.
+    Incomplete,
 }
 
 impl CommittedViews {
@@ -88,7 +160,12 @@ impl CommittedViews {
         self.keep(capture());
     }
 
+    /// Called under the commit lock, so `view` is newer than every view kept
+    /// before it.
     fn keep(&self, view: Option<CommittedSnapshot>) {
+        if let Some(view) = &view {
+            self.keep_whole(view);
+        }
         let previous = std::mem::replace(
             &mut *self
                 .latest
@@ -98,6 +175,114 @@ impl CommittedViews {
         );
         // Released outside the lock: the last handle frees a store snapshot.
         drop(previous);
+    }
+
+    /// Keep `view` as the whole view of each watched shard it shows whole.
+    /// A shard it does not, or cannot be read for, keeps its last.
+    fn keep_whole(&self, view: &CommittedSnapshot) {
+        let mut released = Vec::new();
+        {
+            let mut whole = self
+                .whole
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in whole.iter_mut() {
+                if matches!(
+                    snapshot_sync_incomplete(view.as_ref(), &entry.shard),
+                    Ok(false)
+                ) {
+                    released.extend(entry.keep(view.clone()));
+                }
+            }
+        }
+        // Released outside the lock: the last handle frees a store snapshot.
+        drop(released);
+    }
+
+    /// Watch `shard`'s whole view from now on.
+    fn watch(&self, shard: &[u8]) {
+        let mut whole = self
+            .whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !whole.iter().any(|entry| entry.shard == shard) {
+            whole.push(WholeView {
+                shard: shard.to_vec(),
+                view: None,
+                kept_at: None,
+                reads: WholeViewReads::default(),
+            });
+        }
+    }
+
+    /// `latest`, taken after [`Self::watch`]ing `shard`, if it shows `shard`
+    /// whole; else the whole view kept, if any. `latest` seeds a watch that
+    /// has none: no commit since the watch began showed `shard` whole, so it
+    /// is the newest view that did.
+    fn whole_or_prior(
+        &self,
+        shard: &[u8],
+        latest: CommittedSnapshot,
+        incomplete: bool,
+    ) -> WholeSnapshot {
+        let mut whole = self
+            .whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = whole.iter_mut().find(|entry| entry.shard == shard);
+        let served = |snapshot, served| WholeSnapshot { snapshot, served };
+        match (entry, incomplete) {
+            (Some(entry), false) => {
+                entry.seed(&latest);
+                served(latest, WholeServed::Latest)
+            }
+            (None, false) => served(latest, WholeServed::Latest),
+            (Some(entry), true) => match entry.view.clone() {
+                Some(prior) => {
+                    entry.reads.prior += 1;
+                    served(prior, WholeServed::Prior)
+                }
+                None => {
+                    entry.reads.refused += 1;
+                    served(latest, WholeServed::Incomplete)
+                }
+            },
+            (None, true) => served(latest, WholeServed::Incomplete),
+        }
+    }
+
+    /// Keep `latest`, taken after [`Self::watch`]ing `shard` and showing it
+    /// whole, for a watch that has no whole view, as
+    /// [`Self::whole_or_prior`] does.
+    fn seed(&self, shard: &[u8], latest: CommittedSnapshot) {
+        let mut whole = self
+            .whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = whole.iter_mut().find(|entry| entry.shard == shard) {
+            entry.seed(&latest);
+        }
+    }
+
+    /// How long `shard`'s whole view has been kept, if one is.
+    fn whole_age(&self, shard: &[u8]) -> Option<std::time::Duration> {
+        self.whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.shard == shard)
+            .and_then(|entry| entry.kept_at)
+            .map(|kept_at| kept_at.elapsed())
+    }
+
+    fn whole_reads(&self, shard: &[u8]) -> WholeViewReads {
+        self.whole
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.shard == shard)
+            .map(|entry| entry.reads)
+            .unwrap_or_default()
     }
 
     fn latest(&self) -> Option<CommittedSnapshot> {
@@ -236,6 +421,9 @@ pub struct CommittedShardSnapshot {
     pub records: Arc<dyn quil_types::store::SnapshotReadable>,
 }
 
+/// `(version, vertex key, blob)` of a GLOBAL vertex at a retained root.
+type GlobalVertexAt = (u64, Vec<u8>, Vec<u8>);
+
 /// GLOBAL vertex reads at retained roots over one committed view
 /// ([`HypergraphCrdt::committed_global_view`]). Every read of one view sees
 /// the same commits; none waits for the commit lock.
@@ -251,6 +439,19 @@ impl CommittedGlobalView {
         root: &[u8; 32],
         data_address: &[u8; 32],
     ) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .vertex_at_root(root, data_address)?
+            .map(|(_, _, blob)| blob))
+    }
+
+    /// `(version, vertex key, blob)` of the GLOBAL vertex at `data_address`
+    /// at `root`: what [`HypergraphCrdt::global_vertex_blob_at_root`] reads
+    /// under the commit lock.
+    fn vertex_at_root(
+        &self,
+        root: &[u8; 32],
+        data_address: &[u8; 32],
+    ) -> Result<Option<GlobalVertexAt>> {
         let app = [0xff; 32];
         let (version, _) = self
             .0
@@ -264,8 +465,74 @@ impl CommittedGlobalView {
         };
         let mut vertex = app.to_vec();
         vertex.extend_from_slice(data_address);
-        self.0
-            .vertex_underlying_at("vertex", "adds", &shard, &vertex, version)
+        let blob = self
+            .0
+            .vertex_underlying_at("vertex", "adds", &shard, &vertex, version)?;
+        Ok(blob.map(|blob| (version, vertex, blob)))
+    }
+}
+
+/// The serving read of GLOBAL vertex proofs at retained roots, for client
+/// and peer RPCs: the mint claim witness, the reward witness and a peer's
+/// `global_vertex_proof`. Roots, versions and blobs come from one committed
+/// view and proofs from the forest, none waiting for the commit lock, so a
+/// GLOBAL finalization holding it while it executes a frame (minutes for a
+/// large proof) holds up no answer. A proof is the one
+/// [`HypergraphCrdt::global_vertex_membership_at_root`] builds for the root.
+///
+/// Execution (the mint and mint claim in `mint.rs`, delivery, frame
+/// validation) keeps that locked live read on purpose: what it accepts must
+/// not depend on when a view was last published.
+pub struct ServedGlobalReads<'a> {
+    crdt: &'a HypergraphCrdt,
+    view: CommittedGlobalView,
+}
+
+impl ServedGlobalReads<'_> {
+    /// Whether this view indexes the GLOBAL prover-shard root `root` and the
+    /// forest still holds it at that version:
+    /// [`HypergraphCrdt::global_root_available`] read through the view, so a
+    /// root chosen here is one [`Self::membership`] can read.
+    pub fn root_available(&self, root: &[u8; 32]) -> Result<bool> {
+        let app = [0xff; 32];
+        let Some((version, _)) = self.view.0.root_version("vertex", "adds", &app, root)? else {
+            return Ok(false);
+        };
+        let forest = self.crdt.forest.read().map_err(|_| {
+            QuilError::ExecutionUnavailable("historical global reward forest poisoned".into())
+        })?;
+        Ok(matches!(
+            forest.shard_phase_root(&app, PHASES[0], version),
+            Ok(Some(found)) if found == *root
+        ))
+    }
+
+    /// The blob of the GLOBAL vertex at `data_address` at `root`, read from
+    /// this view without a proof
+    /// ([`CommittedGlobalView::vertex_blob_at_root`]).
+    pub fn vertex_blob_at_root(
+        &self,
+        root: &[u8; 32],
+        data_address: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>> {
+        self.view.vertex_blob_at_root(root, data_address)
+    }
+
+    /// The membership proof of the GLOBAL vertex at `data_address` at `root`,
+    /// checked against `root`. A retention prune racing the proof read leaves
+    /// a proof that fails to build or to verify: `ExecutionUnavailable`, as
+    /// for a root no longer retained.
+    pub fn membership(
+        &self,
+        root: &[u8; 32],
+        data_address: &[u8; 32],
+    ) -> Result<Option<quil_forest::VertexMembershipProof>> {
+        let Some((version, vertex, blob)) = self.view.vertex_at_root(root, data_address)? else {
+            return Ok(None);
+        };
+        self.crdt
+            .prove_global_vertex(root, version, &vertex, &blob)
+            .map(Some)
     }
 }
 
@@ -287,6 +554,10 @@ pub struct ForestSyncPlan {
     removals: bool,
     /// See [`Self::hold_view`].
     hold: bool,
+    /// Chunks installed and rebases taken since prepared; logged when the
+    /// last chunk's subtree differs from the source.
+    chunks: u32,
+    rebases: u32,
 }
 
 impl ForestSyncPlan {
@@ -310,6 +581,51 @@ impl ForestSyncPlan {
     pub fn hold_view(&mut self) {
         self.hold = true;
     }
+}
+
+/// A forest sync step whose reconstructed subtree was checked against its
+/// source, and what the sync knew there; logged by [`sync_step_error`].
+struct SyncStep<'a> {
+    /// The step's name, its error's prefix.
+    step: &'a str,
+    shard: &'a [u8],
+    phase: usize,
+    bit_path_bits: usize,
+    base_version: Option<u64>,
+    staged_version: u64,
+    /// Chunks installed before this one; 0 for a step that is not chunked.
+    chunk: u32,
+    chunk_leaves: usize,
+    planned_leaves: usize,
+    rebases: u32,
+}
+
+/// A forest sync step's error, prefixed with the step's name. A
+/// reconstructed subtree differing from its source also warns once with
+/// the step's context and both roots (first 8 bytes): the one place every
+/// sync step logs it.
+fn sync_step_error(e: anyhow::Error, at: SyncStep<'_>) -> QuilError {
+    if let Some(mismatch) = e.downcast_ref::<quil_forest::SubtreeRootMismatch>() {
+        // Which of a confinement mid-sync, an unaligned child path or a
+        // chunked reconstruction differing from the preview it was:
+        // answered from operators' warnings.
+        tracing::warn!(
+            shard = %hex::encode(at.shard),
+            phase = at.phase,
+            bit_path_bits = at.bit_path_bits,
+            base_version = ?at.base_version,
+            staged_version = at.staged_version,
+            chunk = at.chunk,
+            chunk_leaves = at.chunk_leaves,
+            planned_leaves = at.planned_leaves,
+            rebases = at.rebases,
+            expected_root = %hex::encode(&mismatch.expected[..8]),
+            staged_root = %hex::encode(&mismatch.staged[..8]),
+            "{}: {mismatch}",
+            at.step
+        );
+    }
+    QuilError::Internal(format!("{}: {e}", at.step))
 }
 
 /// What [`HypergraphCrdt::checkpoint_synced_view`] found.
@@ -533,6 +849,18 @@ fn encode_sync_scopes(scopes: &[(u8, Vec<bool>)]) -> Vec<u8> {
 /// has this index, and its empty bit path overlaps every scope.
 const SYNC_HOLD_SCOPE: usize = 0xff;
 
+/// What [`mark_sync_scopes`] staged for a shard's incomplete scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeChange {
+    /// Nothing listed or unlisted.
+    Unchanged,
+    /// A scope listed or unlisted, with some still listed after.
+    Changed,
+    /// The last listed scope unlisted: once committed, a committed snapshot
+    /// shows the shard's synced state ([`snapshot_sync_incomplete`]).
+    Completed,
+}
+
 /// List or unlist `(phase, bit_path)` among `shard_id`'s incomplete scopes
 /// in `txn`. Callers hold the commit lock, so the read is current.
 fn mark_sync_incomplete(
@@ -541,18 +869,18 @@ fn mark_sync_incomplete(
     phase_idx: usize,
     bit_path: &[bool],
     incomplete: bool,
-) -> Result<bool> {
+) -> Result<ScopeChange> {
     mark_sync_scopes(txn, shard_id, &[(phase_idx, bit_path, incomplete)])
 }
 
 /// Stage [`HypergraphCrdt::checkpoint_synced_view`] in `txn`, under the
-/// commit lock.
+/// commit lock, and what it staged for the shard's incomplete scopes.
 fn stage_synced_view(
     txn: &dyn quil_types::store::Transaction,
     shard_id: &[u8],
     frame: u64,
     cursor_key: &[u8],
-) -> Result<SyncedViewCheckpoint> {
+) -> Result<(SyncedViewCheckpoint, ScopeChange)> {
     let previous = txn
         .get(cursor_key)?
         .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
@@ -561,8 +889,9 @@ fn stage_synced_view(
         txn.set(cursor_key, &frame.to_be_bytes())?;
     }
     let hold: [(usize, &[bool], bool); 1] = [(SYNC_HOLD_SCOPE, &[], false)];
-    let held = mark_sync_scopes(txn, shard_id, &hold)?;
-    Ok(SyncedViewCheckpoint { previous, held })
+    let change = mark_sync_scopes(txn, shard_id, &hold)?;
+    let held = change != ScopeChange::Unchanged;
+    Ok((SyncedViewCheckpoint { previous, held }, change))
 }
 
 /// [`mark_sync_incomplete`] for several scopes in one write: a store
@@ -571,7 +900,7 @@ fn mark_sync_scopes(
     txn: &dyn quil_types::store::Transaction,
     shard_id: &[u8],
     changes: &[(usize, &[bool], bool)],
-) -> Result<bool> {
+) -> Result<ScopeChange> {
     let key = sync_incomplete_key(shard_id);
     let mut scopes = txn
         .get(&key)?
@@ -589,14 +918,15 @@ fn mark_sync_scopes(
         changed = true;
     }
     if !changed {
-        return Ok(false);
+        return Ok(ScopeChange::Unchanged);
     }
     if scopes.is_empty() {
         txn.delete(&key)?;
+        Ok(ScopeChange::Completed)
     } else {
         txn.set(&key, &encode_sync_scopes(&scopes))?;
+        Ok(ScopeChange::Changed)
     }
-    Ok(true)
 }
 
 /// Whether committed snapshot `records` lists any scope of `shard_id` as
@@ -823,6 +1153,221 @@ pub type LineageRecord = (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
 /// before (`None`: absent).
 type SizePreImages = HashMap<Vec<u8>, Option<(u64, i128)>>;
 
+#[cfg(test)]
+mod supply_observer_tests {
+    use super::*;
+    use quil_types::store::LocalVertexCommitObserver;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Observer {
+        removed: std::sync::Mutex<Vec<Vec<u8>>>,
+        invalidations: AtomicUsize,
+        panic_after_first: bool,
+    }
+
+    impl Observer {
+        fn new(panic_after_first: bool) -> Self {
+            Self {
+                removed: std::sync::Mutex::new(Vec::new()),
+                invalidations: AtomicUsize::new(0),
+                panic_after_first,
+            }
+        }
+    }
+
+    impl LocalVertexCommitObserver for Observer {
+        fn committed<'a>(&self, _: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>) {}
+
+        fn removed<'a>(&self, keys: &mut dyn Iterator<Item = &'a [u8]>) {
+            for key in keys {
+                self.removed.lock().unwrap().push(key.to_vec());
+                assert!(!self.panic_after_first, "simulated cache failure");
+            }
+        }
+
+        fn watches_sync(&self, app: &[u8]) -> bool {
+            app == [7; 32]
+        }
+        fn invalidated(&self) {
+            self.invalidations.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn removal_chain_replays_consumed_prefix_after_observer_panic() {
+        let first = Arc::new(Observer::new(true));
+        let second = Arc::new(Observer::new(false));
+        let chain = ChainedLocalVertexObserver {
+            first,
+            second: second.clone(),
+        };
+        let keys = [[1; 64], [2; 64]];
+        chain.removed(&mut keys.iter().map(|key| key.as_slice()));
+        assert_eq!(
+            *second.removed.lock().unwrap(),
+            keys.iter().map(|key| key.to_vec()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn execution_keys_are_bounded_deduplicated_and_filtered_before_overflow() {
+        struct KeyObserver;
+        impl LocalVertexCommitObserver for KeyObserver {
+            fn committed<'a>(&self, _: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>) {}
+            fn execution_key_domains(&self) -> &'static [[u8; 32]] {
+                &[[7; 32]]
+            }
+        }
+        let mut changes = ExecutionVertexChanges::new(Arc::new(KeyObserver)).unwrap();
+        let mut key = [8; 64];
+        for n in 0..=MAX_EXECUTION_OBSERVER_KEYS {
+            key[32..40].copy_from_slice(&(n as u64).to_be_bytes());
+            changes.record(&key);
+        }
+        assert!(changes.keys.is_empty());
+        assert!(!changes.overflowed);
+        key[..32].fill(7);
+        // Fill the shared limit; duplicate addresses must not consume capacity.
+        for n in 0..MAX_EXECUTION_OBSERVER_KEYS {
+            key[32..40].copy_from_slice(&(n as u64).to_be_bytes());
+            changes.record(&key);
+            changes.record(&key);
+        }
+        assert_eq!(changes.keys.len(), MAX_EXECUTION_OBSERVER_KEYS);
+        assert!(!changes.overflowed);
+        key[32..40].copy_from_slice(&(MAX_EXECUTION_OBSERVER_KEYS as u64).to_be_bytes());
+        changes.record(&key);
+        assert!(changes.keys.is_empty());
+        assert!(changes.overflowed);
+        changes.record(&[7; 64]);
+        assert!(changes.keys.is_empty());
+    }
+
+    #[test]
+    fn vertex_removes_sync_invalidates_only_interested_observers() {
+        let crdt = HypergraphCrdt::new(
+            Arc::new(crate::testing::MemStore::new()),
+            Arc::new(crate::testing::StubProver),
+        );
+        let observer = Arc::new(Observer::new(false));
+        crdt.set_local_vertex_observer(observer.clone());
+        crdt.invalidate_local_observer_after_sync(&[7; 32], 1);
+        assert_eq!(observer.invalidations.load(Ordering::Acquire), 1);
+        crdt.invalidate_local_observer_after_sync(&[8; 32], 1);
+        crdt.invalidate_local_observer_after_sync(&[7; 32], 2);
+        assert_eq!(observer.invalidations.load(Ordering::Acquire), 1);
+    }
+}
+
+struct ChainedLocalVertexObserver {
+    first: Arc<dyn quil_types::store::LocalVertexCommitObserver>,
+    second: Arc<dyn quil_types::store::LocalVertexCommitObserver>,
+}
+
+impl quil_types::store::LocalVertexCommitObserver for ChainedLocalVertexObserver {
+    fn committed<'a>(&self, vertices: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>) {
+        let mut consumed = Vec::new();
+        let mut first = (&mut *vertices).inspect(|vertex| consumed.push(*vertex));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.first.committed(&mut first)
+        }))
+        .is_err()
+        {
+            tracing::warn!("first local vertex observer panicked after durable commit");
+        }
+        drop(first);
+        self.second
+            .committed(&mut consumed.into_iter().chain(vertices));
+    }
+
+    fn removed<'a>(&self, keys: &mut dyn Iterator<Item = &'a [u8]>) {
+        let mut consumed = Vec::new();
+        let mut first = (&mut *keys).inspect(|key| consumed.push(*key));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.first.removed(&mut first)
+        }))
+        .is_err()
+        {
+            tracing::warn!("first local vertex removal observer panicked after durable commit");
+        }
+        drop(first);
+        self.second.removed(&mut consumed.into_iter().chain(keys));
+    }
+
+    fn watches_sync(&self, app: &[u8]) -> bool {
+        self.first.watches_sync(app) || self.second.watches_sync(app)
+    }
+
+    fn invalidated(&self) {
+        self.first.invalidated();
+        self.second.invalidated();
+    }
+}
+
+// Optional, per-observer execution journals. They contain addresses only, and
+// grow only for apps the observer opted into. Overflow degrades that observer
+// to one invalidation at publication, never a failed canonical execution.
+#[derive(Clone)]
+struct ExecutionVertexChanges {
+    observer: Arc<dyn quil_types::store::LocalVertexCommitObserver>,
+    domains: &'static [[u8; 32]],
+    keys: std::collections::BTreeSet<[u8; 64]>,
+    overflowed: bool,
+    max_keys: usize,
+}
+
+impl ExecutionVertexChanges {
+    fn new(observer: Arc<dyn quil_types::store::LocalVertexCommitObserver>) -> Option<Self> {
+        let domains = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            observer.execution_key_domains()
+        }))
+        .ok()?;
+        if domains.is_empty() {
+            return None;
+        }
+        Some(Self {
+            observer,
+            domains,
+            keys: Default::default(),
+            overflowed: false,
+            max_keys: MAX_EXECUTION_OBSERVER_KEYS,
+        })
+    }
+
+    fn clone_bounded(&self, max_keys: usize) -> Self {
+        let overflowed = self.overflowed || self.keys.len() > max_keys;
+        Self {
+            observer: self.observer.clone(),
+            domains: self.domains,
+            keys: if overflowed {
+                Default::default()
+            } else {
+                self.keys.clone()
+            },
+            overflowed,
+            max_keys,
+        }
+    }
+
+    fn record(&mut self, key: &[u8]) {
+        if self.overflowed || key.len() != 64 || !self.watches_app(key) {
+            return;
+        }
+        let key: [u8; 64] = key.try_into().expect("checked address width");
+        if self.keys.len() == self.max_keys && !self.keys.contains(&key) {
+            self.keys.clear();
+            self.overflowed = true;
+        } else {
+            self.keys.insert(key);
+        }
+    }
+
+    fn watches_app(&self, app: &[u8]) -> bool {
+        app.get(..32)
+            .is_some_and(|app| self.domains.iter().any(|domain| domain.as_slice() == app))
+    }
+}
+
 /// The forest-native hypergraph CRDT.
 pub struct HypergraphCrdt {
     /// Key-value store: per-vertex blobs, the shard-commit cache, the cursor.
@@ -940,6 +1485,10 @@ pub struct HypergraphCrdt {
     /// Snapshot-generation registry for sync `expected_root` gating.
     snapshot_mgr: SnapshotManager,
     local_vertex_observer: RwLock<Option<Arc<dyn quil_types::store::LocalVertexCommitObserver>>>,
+    // Keep the registered leaves so adoption never forwards a keys-only
+    // notification to an uninterested legacy/witness observer in a chain.
+    local_vertex_key_observers: RwLock<Vec<Arc<dyn quil_types::store::LocalVertexCommitObserver>>>,
+    execution_vertex_changes: Option<std::sync::Mutex<Vec<ExecutionVertexChanges>>>,
     /// Covered nibble prefix (address gating). Empty = accept all.
     covered_prefix: RwLock<Vec<i32>>,
     /// Serializes mutation batches, commits and coordinated forest updates.
@@ -954,6 +1503,14 @@ pub struct HypergraphCrdt {
     /// flipped at the flag-day frame AFTER the one-time consolidation, since
     /// a split app's existing data lives in the per-prefix trees until then.
     unified_tree: AtomicBool,
+    /// Per shard, a counter of its syncs' completions, for
+    /// [`Self::sync_completions`]; a shard is listed once subscribed.
+    sync_completions: std::sync::Mutex<HashMap<Vec<u8>, tokio::sync::watch::Sender<u64>>>,
+    /// The prover shard's rows as the store last committed them, kept
+    /// across frames once enabled ([`Self::enable_committed_rows`]). They
+    /// follow the store's database, which a CRDT never replaces. A branch
+    /// forked from a CRDT keeping them reads them through its overlay.
+    committed_rows: RwLock<Option<crate::committed_rows::KeptRows>>,
 }
 
 /// READ-ONLY snapshot of where an app's forest leaves actually live — the
@@ -1098,9 +1655,175 @@ impl HypergraphCrdt {
             size_warm_lock: std::sync::Mutex::new(()),
             snapshot_mgr: SnapshotManager::new(),
             local_vertex_observer: RwLock::new(None),
+            local_vertex_key_observers: RwLock::new(Vec::new()),
+            execution_vertex_changes: None,
             covered_prefix: RwLock::new(Vec::new()),
             commit_lock: CommitLock::default(),
             unified_tree: AtomicBool::new(false),
+            sync_completions: std::sync::Mutex::new(HashMap::new()),
+            committed_rows: RwLock::new(None),
+        }
+    }
+
+    /// Keep the prover shard's committed rows across frames
+    /// ([`crate::committed_rows`]), up to `max_bytes` of them. `row_of_key`
+    /// names the row each watched store key writes. False, keeping none,
+    /// when the store's database is not the forest's or watches no keys.
+    pub fn enable_committed_rows(
+        &self,
+        row_of_key: crate::committed_rows::RowOfKey,
+        max_bytes: usize,
+    ) -> bool {
+        let db = {
+            let forest = self.forest.read().unwrap();
+            match forest.db() {
+                Some(db)
+                    if self.store.backing_store_identity() == Some(db.backing_store_identity()) =>
+                {
+                    db.clone()
+                }
+                _ => return false,
+            }
+        };
+        let rows = crate::committed_rows::CommittedRows::new(db, row_of_key, max_bytes);
+        let enabled = rows.is_some();
+        *self.committed_rows.write().unwrap() =
+            rows.map(|rows| crate::committed_rows::KeptRows::Own(Arc::new(rows)));
+        enabled
+    }
+
+    /// Whether this CRDT's forest commits to a database of its own, over
+    /// which [`Self::enable_committed_rows`] may keep rows. An execution
+    /// branch's forest, over its overlay, has none: the branch reads its
+    /// durable CRDT's rows, when that keeps any.
+    pub fn has_forest_database(&self) -> bool {
+        self.forest.read().is_ok_and(|forest| forest.db().is_some())
+    }
+
+    /// What the kept prover-shard rows have done; `None` when none are kept.
+    pub fn committed_row_stats(&self) -> Option<crate::committed_rows::CommittedRowStats> {
+        self.committed_rows().map(|rows| rows.stats())
+    }
+
+    /// The kept prover-shard rows' stats as the last call returned them, and
+    /// now (a branch's are its durable CRDT's): the difference covers every
+    /// reader, commit and publication between two calls.
+    pub fn committed_row_report(
+        &self,
+    ) -> Option<(
+        crate::committed_rows::CommittedRowStats,
+        crate::committed_rows::CommittedRowStats,
+    )> {
+        self.committed_rows().map(|rows| rows.report())
+    }
+
+    /// The last watched write no commit of this CRDT made that dropped the
+    /// kept prover-shard rows, when one did.
+    pub fn committed_rows_emptied_by(&self) -> Option<quil_forest::UncapturedWatchedWrite> {
+        self.committed_rows().and_then(|rows| rows.emptied_by())
+    }
+
+    pub(crate) fn committed_rows(&self) -> Option<crate::committed_rows::KeptRows> {
+        self.committed_rows
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The kept rows and the data address of `id`, when it names a row of
+    /// the prover shard's vertex adds or removes.
+    fn prover_row(
+        &self,
+        shard: &ShardKey,
+        phase_idx: usize,
+        id: &[u8],
+    ) -> Option<(crate::committed_rows::KeptRows, [u8; 32])> {
+        use crate::committed_rows::PROVER_SHARD;
+        if phase_idx > 1
+            || shard.l2 != PROVER_SHARD
+            || shard.l1 != [0u8; 3]
+            || id.len() != 64
+            || id[..32] != PROVER_SHARD
+        {
+            return None;
+        }
+        let address = id[32..].try_into().ok()?;
+        Some((self.committed_rows()?, address))
+    }
+
+    /// A prover-shard row the registry reads of a snapshot at `point`, as
+    /// this CRDT's last commit wrote it, while no other watched write has
+    /// landed since: `None` reads the snapshot. `phase` is `"adds"` or
+    /// `"removes"`; a row over `max_bytes` is left to the snapshot read.
+    pub fn committed_registry_row(
+        &self,
+        point: &quil_types::store::ScanPoint,
+        phase: &str,
+        address: &[u8; 32],
+        max_bytes: usize,
+    ) -> Option<Option<Vec<u8>>> {
+        let phase_idx = match phase {
+            "adds" => 0,
+            "removes" => 1,
+            _ => return None,
+        };
+        self.committed_rows()?
+            .own()?
+            .committed_for_registry(point, phase_idx, address, max_bytes)
+    }
+
+    /// A prover-shard row the registry of this execution branch reads of
+    /// `overlay`, the branch's own, as a commit of this CRDT staged it, while
+    /// every watched write in the overlay is accounted for by those commits:
+    /// `None` reads the overlay. The branch's registry reads the rows its
+    /// frames wrote before it publishes; each read of the overlay resolves
+    /// the row's newest version beneath it too (~0.6 ms a row on a mainnet
+    /// archive, ~3.5 s a frame). `phase` is `"adds"` or `"removes"`; a row
+    /// over `max_bytes` less its 64-byte key is left to the overlay read, as
+    /// [`Self::committed_registry_row`] leaves it.
+    pub fn branch_written_row(
+        &self,
+        overlay: &quil_forest::ExecutionOverlay,
+        phase: &str,
+        address: &[u8; 32],
+        max_bytes: usize,
+    ) -> Option<Option<Vec<u8>>> {
+        let phase_idx = match phase {
+            "adds" => 0,
+            "removes" => 1,
+            _ => return None,
+        };
+        let blob = self
+            .committed_rows()?
+            .branch()?
+            .written_row(overlay, phase_idx, address)?;
+        let max_value = max_bytes.checked_sub(64)?;
+        (blob.len() <= max_value).then_some(Some(blob))
+    }
+
+    /// A receiver whose value changes at each commit that completes a sync
+    /// of `shard_id`: the one unlisting its last partly installed scope or
+    /// ending a held sync's hold, after which a committed snapshot shows the
+    /// synced state ([`snapshot_sync_incomplete`]). A wait on that state
+    /// ends at the change, not at its next poll.
+    pub fn sync_completions(&self, shard_id: &[u8]) -> tokio::sync::watch::Receiver<u64> {
+        self.sync_completions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(shard_id.to_vec())
+            .or_insert_with(|| tokio::sync::watch::channel(0).0)
+            .subscribe()
+    }
+
+    /// A commit completed a sync of `shard_id` ([`Self::sync_completions`]).
+    fn sync_completed(&self, shard_id: &[u8]) {
+        if let Some(completions) = self
+            .sync_completions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(shard_id)
+        {
+            completions.send_modify(|count| *count = count.wrapping_add(1));
         }
     }
 
@@ -1110,7 +1833,72 @@ impl HypergraphCrdt {
         &self,
         observer: Arc<dyn quil_types::store::LocalVertexCommitObserver>,
     ) {
-        *self.local_vertex_observer.write().unwrap() = Some(observer);
+        let mut slot = self.local_vertex_observer.write().unwrap();
+        *self.local_vertex_key_observers.write().unwrap() = vec![observer.clone()];
+        *slot = Some(observer);
+    }
+
+    /// Add a local cache observer without replacing the existing witness
+    /// observer. The first observer may consume only a prefix of the stream;
+    /// the second still receives every committed vertex.
+    pub fn add_local_vertex_observer(
+        &self,
+        observer: Arc<dyn quil_types::store::LocalVertexCommitObserver>,
+    ) {
+        let mut slot = self.local_vertex_observer.write().unwrap();
+        self.local_vertex_key_observers
+            .write()
+            .unwrap()
+            .push(observer.clone());
+        let previous = slot.take();
+        *slot = Some(match previous {
+            Some(first) => Arc::new(ChainedLocalVertexObserver {
+                first,
+                second: observer,
+            }),
+            None => observer,
+        });
+    }
+
+    /// Invalidate interested caches after an out-of-band shard wipe. Call
+    /// under the same forest-write barrier as the reset, before readers can
+    /// capture the changed database. Private execution has no live observers.
+    pub fn invalidate_local_vertex_observer_for_app(&self, app: &[u8]) {
+        if let Some(changes) = &self.execution_vertex_changes {
+            if let Ok(mut changes) = changes.lock() {
+                for change in changes.iter_mut() {
+                    // A branch-local wipe cannot enumerate all removed keys.
+                    // Defer invalidation to adoption, just like key deltas.
+                    if change.watches_app(app) {
+                        change.keys.clear();
+                        change.overflowed = true;
+                    }
+                }
+            }
+        }
+        let observers = self
+            .local_vertex_key_observers
+            .read()
+            .ok()
+            .map(|observers| observers.clone())
+            .unwrap_or_default();
+        for observer in observers {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if observer.watches_sync(app) {
+                    observer.invalidated();
+                }
+            }))
+            .is_err()
+            {
+                tracing::warn!("local vertex reset observer panicked after durable reset");
+            }
+        }
+    }
+
+    fn invalidate_local_observer_after_sync(&self, app: &[u8], phase: usize) {
+        if phase <= 1 {
+            self.invalidate_local_vertex_observer_for_app(app);
+        }
     }
 
     /// Enable/disable [`unified_tree`](Self::unified_tree) mode. Flag-day gated in
@@ -1725,7 +2513,33 @@ impl HypergraphCrdt {
             }
         }
         let (set, phase) = PHASE_STR[phase_idx];
-        self.store.load_vertex_underlying_raw(set, phase, shard, id)
+        let Some((rows, address)) = self.prover_row(shard, phase_idx, id) else {
+            return self.store.load_vertex_underlying_raw(set, phase, shard, id);
+        };
+        use crate::committed_rows::Lookup;
+        match rows.lookup(phase_idx, &address) {
+            Lookup::Hit(value, _) if !rows.sample() => Ok(value),
+            Lookup::Hit(value, answered) => {
+                let stored = self
+                    .store
+                    .load_vertex_underlying_raw(set, phase, shard, id)?;
+                if stored == value {
+                    rows.verified();
+                } else {
+                    rows.mismatch(answered, phase_idx, &address);
+                }
+                Ok(stored)
+            }
+            Lookup::Miss(ticket) => {
+                let stored = self
+                    .store
+                    .load_vertex_underlying_raw(set, phase, shard, id)?;
+                if let Some(ticket) = ticket {
+                    rows.fill(ticket, phase_idx, &address, stored.as_deref());
+                }
+                Ok(stored)
+            }
+        }
     }
 
     // ---- per-sub-shard live metadata (size + raw count) -----------------
@@ -2068,6 +2882,11 @@ impl HypergraphCrdt {
             .for_each_vertex_underlying(set_type, phase_type, shard, cb)
     }
 
+    /// Read candidate application domains from persisted vertex-adds roots.
+    pub fn vertex_adds_domains(&self) -> Result<Vec<[u8; 32]>> {
+        self.store.range_vertex_adds_domains()
+    }
+
     // ---- commit ---------------------------------------------------------
 
     pub fn commit(&self, frame_number: u64) -> Result<HashMap<ShardKey, Vec<Vec<u8>>>> {
@@ -2127,8 +2946,11 @@ impl HypergraphCrdt {
         })?;
         let txn = self.store.new_transaction(false)?;
         match stage_synced_view(txn.as_ref(), shard_id, frame, cursor_key) {
-            Ok(checkpoint) => {
+            Ok((checkpoint, change)) => {
                 txn.commit()?;
+                if change == ScopeChange::Completed {
+                    self.sync_completed(shard_id);
+                }
                 Ok(checkpoint)
             }
             Err(error) => {
@@ -2168,7 +2990,16 @@ impl HypergraphCrdt {
         cursor_key: Option<&[u8]>,
         records: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<HashMap<ShardKey, Vec<Vec<u8>>>> {
+        let locking = std::time::Instant::now();
         let _guard = self.commit_lock.lock().unwrap();
+        // Each part's time, for `take_commit_timing` on this thread.
+        let mut timing = crate::commit_timing::CommitTiming {
+            commits: 1,
+            lock_wait: locking.elapsed(),
+            ..Default::default()
+        };
+        let mut part = std::time::Instant::now();
+        let mut lap = || std::mem::replace(&mut part, std::time::Instant::now()).elapsed();
 
         // Complete fallible store setup before taking ownership of staged
         // writes. An unavailable transaction or root read must leave them
@@ -2214,7 +3045,11 @@ impl HypergraphCrdt {
         // its root is carried separately as `prover_tree_commitment`.
         let mut l1_buckets: HashMap<u8, Vec<(Vec<u8>, quil_forest::AppEntry)>> = HashMap::new();
 
+        timing.setup = lap();
         for shard in &shard_keys {
+            let shard_deltas: usize = (0..4)
+                .map(|phase| pending.get(&(shard.clone(), phase)).map_or(0, |d| d.len()))
+                .sum();
             let cached_row = cached.get(shard);
             let prefixes = self.app_prefixes(&shard.l2);
             // UNIFIED mode commits every app as a SINGLE tree keyed by the app
@@ -2437,6 +3272,13 @@ impl HypergraphCrdt {
                 ));
             }
             result.insert(shard.clone(), roots.to_vec());
+            let took = lap();
+            if shard.l2 == crate::committed_rows::PROVER_SHARD {
+                timing.prover_shard += took;
+                timing.prover_deltas += shard_deltas;
+            } else {
+                timing.other_shard(&shard.l2, shard_deltas, took);
+            }
         }
 
         // Commit the touched Level-1 global buckets into the SAME txn (atomic
@@ -2485,6 +3327,7 @@ impl HypergraphCrdt {
             }
         }
 
+        timing.buckets = lap();
         for (key, value) in &staged.records {
             match value {
                 Some(value) => txn.set(key, value)?,
@@ -2509,8 +3352,60 @@ impl HypergraphCrdt {
             SIZE_BUCKETS_KEY,
             &serialize_buckets(&self.sub_meta.read().unwrap()),
         )?;
-        txn.commit()?;
+        timing.records = lap();
+        // The kept prover-shard rows take this batch's own writes, as the
+        // write barrier records them; an error drops them all.
+        // A branch's commit instead records the rows it wrote, for its
+        // publication to give the durable CRDT's kept rows.
+        let kept_rows = self.committed_rows();
+        let window = kept_rows
+            .as_ref()
+            .and_then(|rows| rows.own())
+            .map(|rows| rows.begin_commit());
+        let branch_rows = kept_rows.as_ref().and_then(|rows| rows.branch());
+        let branch_before = branch_rows.map(|rows| rows.before_commit());
+        let (written, captured) = match &window {
+            Some(_) => quil_forest::capture_watched_write(|| txn.commit()),
+            None => (txn.commit(), quil_forest::WatchedCapture::None),
+        };
+        timing.write = lap();
+        let prover_shard = ShardKey {
+            l1: [0u8; 3],
+            l2: crate::committed_rows::PROVER_SHARD,
+        };
+        if let (Some(rows), Some(before)) = (branch_rows, branch_before) {
+            if written.is_ok() {
+                rows.committed(
+                    before,
+                    (0..2).flat_map(|phase| {
+                        pending_blobs
+                            .get(&(prover_shard.clone(), phase))
+                            .into_iter()
+                            .flatten()
+                            .filter_map(move |(id, blob)| {
+                                let address: [u8; 32] = id
+                                    .strip_prefix(&crate::committed_rows::PROVER_SHARD[..])?
+                                    .try_into()
+                                    .ok()?;
+                                Some((phase, address, blob.as_slice()))
+                            })
+                    }),
+                );
+            } else {
+                rows.taint();
+            }
+        }
+        written?;
         staged.committed = true;
+        if let Some(window) = window {
+            window.finish(&captured, |phase, address| {
+                let id = [&crate::committed_rows::PROVER_SHARD[..], &address[..]].concat();
+                pending_blobs
+                    .get(&(prover_shard.clone(), phase))
+                    .and_then(|blobs| blobs.get(id.as_slice()))
+                    .cloned()
+            });
+        }
         // The committed sizes now include what staging counted.
         self.staged_sizes_base.write().unwrap().clear();
         // Publish only heads whose nodes and blobs are now durable. A failed
@@ -2521,6 +3416,27 @@ impl HypergraphCrdt {
             .unwrap()
             .extend(global_versions);
         self.shard_metadata.write().unwrap().extend(shard_metadata);
+        if let Some(changes) = &self.execution_vertex_changes {
+            // Only this private CRDT owns these journals. No callback escapes
+            // until its overlay is successfully committed and adopted.
+            if let Ok(mut changes) = changes.lock() {
+                for change in changes.iter_mut() {
+                    if change.overflowed {
+                        continue;
+                    }
+                    'groups: for ((_, phase), blobs) in pending_blobs.iter() {
+                        if *phase <= 1 {
+                            for key in blobs.keys() {
+                                change.record(key);
+                                if change.overflowed {
+                                    break 'groups;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let observer = self
             .local_vertex_observer
             .read()
@@ -2547,8 +3463,21 @@ impl HypergraphCrdt {
             {
                 tracing::warn!("local vertex commit observer panicked after durable commit");
             }
+            let mut removed = pending_blobs
+                .iter()
+                .filter(|((_, phase), _)| *phase == 1)
+                .flat_map(|(_, blobs)| blobs.keys().map(Vec::as_slice));
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.removed(&mut removed)
+            }))
+            .is_err()
+            {
+                tracing::warn!("local vertex removal observer panicked after durable commit");
+            }
         }
 
+        timing.after = lap();
+        crate::commit_timing::record_commit(timing);
         Ok(result)
     }
 
@@ -3831,6 +4760,14 @@ impl HypergraphCrdt {
         let forest = self.forest.write().map_err(|_| poisoned("forest"))?;
         let mut dropped = Vec::new();
         for (phase_idx, phase) in PHASES.iter().enumerate() {
+            if dropped.is_empty()
+                && forest
+                    .orphaned_phase_head(shard_id, *phase)
+                    .map_err(|e| QuilError::ExecutionUnavailable(format!("read phase head: {e}")))?
+                    .is_some()
+            {
+                self.store.invalidate_coin_changes()?;
+            }
             if let Some(version) = forest
                 .drop_orphaned_phase_head(shard_id, *phase)
                 .map_err(|e| QuilError::ExecutionUnavailable(format!("drop phase head: {e}")))?
@@ -3993,7 +4930,21 @@ impl HypergraphCrdt {
                     target_root,
                 )
                 .map_err(|e| {
-                    QuilError::Internal(format!("sync phase {phase_idx} reconstruction: {e}"))
+                    sync_step_error(
+                        e,
+                        SyncStep {
+                            step: &format!("sync phase {phase_idx} reconstruction"),
+                            shard: shard_id,
+                            phase: phase_idx,
+                            bit_path_bits: bit_path.len(),
+                            base_version,
+                            staged_version: version,
+                            chunk: 0,
+                            chunk_leaves: leaves.len(),
+                            planned_leaves: leaves.len(),
+                            rebases: 0,
+                        },
+                    )
                 })?;
         }
         Ok(ForestSyncPlan {
@@ -4011,6 +4962,8 @@ impl HypergraphCrdt {
                 && bit_path.is_empty()
                 && anchor.is_some(),
             hold: false,
+            chunks: 0,
+            rebases: 0,
         })
     }
 
@@ -4083,6 +5036,7 @@ impl HypergraphCrdt {
         plan.leaves = remaining;
         plan.next = 0;
         plan.base_version = Some(now);
+        plan.rebases = plan.rebases.saturating_add(1);
         Ok(plan.leaves.len())
     }
 
@@ -4176,7 +5130,24 @@ impl HypergraphCrdt {
                 &plan.bit_path,
                 final_chunk.then_some(plan.target_root),
             )
-            .map_err(|e| QuilError::Internal(format!("stage sync chunk: {e}")))?;
+            .map_err(|e| {
+                sync_step_error(
+                    e,
+                    SyncStep {
+                        step: "stage sync chunk",
+                        shard: &plan.shard_id,
+                        phase: plan.phase_idx,
+                        bit_path_bits: plan.bit_path.len(),
+                        // The current version: a differing one returned above.
+                        base_version: plan.base_version,
+                        staged_version: version,
+                        chunk: plan.chunks,
+                        chunk_leaves: blobs.len(),
+                        planned_leaves: plan.leaves.len(),
+                        rebases: plan.rebases,
+                    },
+                )
+            })?;
         let txn = self.store.new_transaction(false)?;
         for (key, value) in staged.puts() {
             txn.set(key, value)?;
@@ -4228,8 +5199,15 @@ impl HypergraphCrdt {
         if plan.hold {
             scopes.push((SYNC_HOLD_SCOPE, &[][..], true));
         }
-        mark_sync_scopes(txn.as_ref(), &plan.shard_id, &scopes)?;
+        let change = mark_sync_scopes(txn.as_ref(), &plan.shard_id, &scopes)?;
+        if leaves.iter().any(|(_, leaf)| leaf.is_none()) {
+            // Additions remain ordinary arrivals. A destructive repair resets
+            // the baseline in the same transaction as its removals.
+            self.store
+                .invalidate_coin_changes_in_transaction(txn.as_ref())?;
+        }
         txn.commit()?;
+        self.invalidate_local_observer_after_sync(&app, plan.phase_idx);
         staged
             .publish_memory()
             .map_err(|e| QuilError::Internal(format!("publish synced memory tree: {e}")))?;
@@ -4242,6 +5220,10 @@ impl HypergraphCrdt {
         }
         plan.base_version = Some(version);
         plan.next += blobs.len();
+        plan.chunks = plan.chunks.saturating_add(1);
+        if change == ScopeChange::Completed {
+            self.sync_completed(&plan.shard_id);
+        }
         Ok(())
     }
 
@@ -4319,16 +5301,20 @@ impl HypergraphCrdt {
         // A retry can find nothing left to install (its source already equal
         // to the partial tree); the scope is complete all the same.
         let txn = self.store.new_transaction(false)?;
-        if mark_sync_incomplete(
+        let change = mark_sync_incomplete(
             txn.as_ref(),
             &plan.shard_id,
             plan.phase_idx,
             &plan.bit_path,
             false,
-        )? {
-            txn.commit()?;
-        } else {
+        )?;
+        if change == ScopeChange::Unchanged {
             txn.abort()?;
+        } else {
+            txn.commit()?;
+            if change == ScopeChange::Completed {
+                self.sync_completed(&plan.shard_id);
+            }
         }
         Ok(plan.target_root)
     }
@@ -4394,8 +5380,10 @@ impl HypergraphCrdt {
         let txn = self.store.new_transaction(false)?;
         let mut staged = Vec::new();
         let mut wiped = Vec::new();
+        let mut without_head = Vec::new();
         for (phase_idx, target) in targets.into_iter().enumerate() {
             let Some(head) = self.resolve_phase_version_with(&forest, &app, phase_idx) else {
+                without_head.push(phase_idx);
                 continue;
             };
             let current = forest
@@ -4520,25 +5508,98 @@ impl HypergraphCrdt {
             }
             staged.push((phase_idx, version, phase));
         }
-        if staged.is_empty() && wiped.is_empty() {
-            txn.abort()?;
-            return Ok(());
+        let coin_scope = [b"rewind/".as_slice(), filter].concat();
+        let unchanged = staged.is_empty() && wiped.is_empty();
+        if unchanged {
+            match self.store.is_coin_changes_installing(&coin_scope) {
+                Ok(true) => {}
+                state => {
+                    if let Err(error) = state {
+                        tracing::warn!(
+                            filter = %hex::encode(filter),
+                            %error,
+                            "cannot query optional Coin rewind recovery; keeping its state unchanged"
+                        );
+                    }
+                    txn.abort()?;
+                    return Ok(());
+                }
+            }
         }
-        txn.commit()?;
-        for (phase_idx, version, phase) in staged {
-            phase
-                .publish_memory()
-                .map_err(|e| QuilError::Internal(format!("publish rewound memory tree: {e}")))?;
-            self.phase_versions
-                .write()
-                .unwrap()
-                .insert((app.to_vec(), phase_idx), version);
+        let mut unverified = false;
+        for phase_idx in without_head {
+            // A headless phase may still contain migrated nodes. Only physical
+            // absence proves it empty. Clear root indices only for whole-phase
+            // rewinds.
+            let verified_absent = if empty(&roots[phase_idx]) {
+                match self.read_shard_phase_root_checked(&forest, &app, phase_idx) {
+                    Ok(root) => root == [0; 32],
+                    Err(error) if unchanged => {
+                        txn.abort()?;
+                        return Err(error);
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if verified_absent {
+                if bits.is_empty() {
+                    wiped.push(phase_idx);
+                }
+            } else if unchanged {
+                txn.abort()?;
+                tracing::warn!(
+                    filter = %hex::encode(filter),
+                    phase_idx,
+                    "cannot verify optional Coin rewind recovery; keeping canonical state and its feed fence unchanged"
+                );
+                return Ok(());
+            } else {
+                unverified = true;
+            }
+        }
+        // Unverified recovery keeps the feed fenced without failing this rewind.
+        let finish_scope = if !unchanged && unverified {
+            match self.store.is_coin_changes_installing(&coin_scope) {
+                Ok(false) => true,
+                state => {
+                    tracing::warn!(
+                        filter = %hex::encode(filter),
+                        scope_state = ?state,
+                        "rewind cannot verify an earlier installation; keeping its Coin feed fence"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if unchanged {
+            txn.abort()?;
+        } else {
+            self.store.begin_coin_changes_rewind(&coin_scope, roots)?;
+            txn.commit()?;
+            self.invalidate_local_observer_after_sync(&app, 0);
+            for (phase_idx, version, phase) in staged {
+                phase.publish_memory().map_err(|e| {
+                    QuilError::Internal(format!("publish rewound memory tree: {e}"))
+                })?;
+                self.phase_versions
+                    .write()
+                    .unwrap()
+                    .insert((app.to_vec(), phase_idx), version);
+            }
         }
         for phase_idx in wiped {
             self.finish_phase_wipe(&forest, &app, phase_idx)?;
         }
         drop(forest);
-        self.rebucket_app_locked(&app)
+        self.rebucket_app_locked(&app)?;
+        if finish_scope {
+            self.store.set_coin_changes_installing(&coin_scope, false)?;
+        }
+        Ok(())
     }
 
     /// Empty one phase tree of the single-shard tree `shard_id` (a 32-byte
@@ -4557,6 +5618,32 @@ impl HypergraphCrdt {
         phase_idx: usize,
         expected: [u8; 32],
     ) -> Result<usize> {
+        self.wipe_shard_phase_inner(shard_id, phase_idx, expected, false)
+    }
+
+    /// Resume an empty phase wipe only while its durable scope is active.
+    /// Unfenced empty and placeholder phases remain unchanged.
+    pub fn resume_empty_shard_phase_wipe(
+        &self,
+        shard_id: &[u8],
+        phase_idx: usize,
+        expected: [u8; 32],
+    ) -> Result<usize> {
+        if expected != [0; 32] && expected != *b"SPARSE_MERKLE_PLACEHOLDER_HASH__" {
+            return Err(QuilError::InvalidArgument(
+                "a phase wipe resume needs an empty phase".into(),
+            ));
+        }
+        self.wipe_shard_phase_inner(shard_id, phase_idx, expected, true)
+    }
+
+    fn wipe_shard_phase_inner(
+        &self,
+        shard_id: &[u8],
+        phase_idx: usize,
+        expected: [u8; 32],
+        only_if_installing: bool,
+    ) -> Result<usize> {
         let app: [u8; 32] = shard_id
             .try_into()
             .map_err(|_| QuilError::InvalidArgument("a phase wipe needs a 32-byte shard".into()))?;
@@ -4569,8 +5656,29 @@ impl HypergraphCrdt {
             l1: crate::addressing::get_bloom_filter_indices(&app, 256, 3),
             l2: app,
         };
+        let coin_scope = [b"wipe/".as_slice(), shard_id, &[phase_idx as u8]].concat();
+        let installing = || match self.store.is_coin_changes_installing(&coin_scope) {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::warn!(
+                    shard = %hex::encode(shard_id),
+                    phase_idx,
+                    %error,
+                    "cannot query optional Coin phase wipe recovery; keeping its state unchanged"
+                );
+                false
+            }
+        };
+        if only_if_installing && !installing() {
+            return Ok(0);
+        }
         let _forest_guard = self.forest_write_lock.lock().unwrap();
         let _guard = self.commit_lock.lock().unwrap();
+        // A concurrent wipe can finish while we wait for the locks.
+        let resuming = only_if_installing && installing();
+        if only_if_installing && !resuming {
+            return Ok(0);
+        }
         if self
             .pending
             .read()
@@ -4596,7 +5704,13 @@ impl HypergraphCrdt {
             ));
         }
         if root == [0; 32] {
-            return Ok(0); // never committed
+            if resuming || installing() {
+                // A reset can succeed before its root-index cleanup fails.
+                // Finish both before declaring this exact wipe complete.
+                self.finish_phase_wipe(&forest, &app, phase_idx)?;
+                self.store.set_coin_changes_installing(&coin_scope, false)?;
+            }
+            return Ok(0);
         }
         // A migrated tree has no head marker; its root reads at the forest version.
         let head = self
@@ -4604,8 +5718,11 @@ impl HypergraphCrdt {
             .unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
         let txn = self.store.new_transaction(false)?;
         let leaves = self.stage_phase_wipe(&forest, txn.as_ref(), &shard, phase_idx, head)?;
+        self.store.set_coin_changes_installing(&coin_scope, true)?;
         txn.commit()?;
+        self.invalidate_local_observer_after_sync(&app, phase_idx);
         self.finish_phase_wipe(&forest, &app, phase_idx)?;
+        self.store.set_coin_changes_installing(&coin_scope, false)?;
         Ok(leaves)
     }
 
@@ -4642,12 +5759,14 @@ impl HypergraphCrdt {
         forest
             .reset_shard_phase_tree(shard_id, PHASES[phase_idx])
             .map_err(|e| QuilError::Internal(format!("phase reset: {e}")))?;
-        let (set, kind) = PHASE_STR[phase_idx];
-        self.store.clear_phase_root_versions(set, kind, shard_id)?;
+        // The tree is gone even if clearing its root index fails. A stale
+        // cached head would prevent the retry from recognizing the empty tree.
         self.phase_versions
             .write()
             .unwrap()
             .remove(&(shard_id.to_vec(), phase_idx));
+        let (set, kind) = PHASE_STR[phase_idx];
+        self.store.clear_phase_root_versions(set, kind, shard_id)?;
         Ok(())
     }
 
@@ -4793,6 +5912,8 @@ impl HypergraphCrdt {
                 if staged.is_empty() {
                     txn.abort()?;
                 } else {
+                    self.store
+                        .invalidate_coin_changes_in_transaction(txn.as_ref())?;
                     txn.commit()?;
                     outcome.dropped_lineages.extend(dropped);
                     for (phase_idx, version) in &staged {
@@ -5057,7 +6178,23 @@ impl HypergraphCrdt {
                 bit_path,
                 src_subtree_root,
             )
-            .map_err(|e| QuilError::Internal(format!("apply synced subtree: {e}")))?;
+            .map_err(|e| {
+                sync_step_error(
+                    e,
+                    SyncStep {
+                        step: "apply synced subtree",
+                        shard: app,
+                        phase: phase_idx,
+                        bit_path_bits: bit_path.len(),
+                        base_version: cur_opt,
+                        staged_version: ver,
+                        chunk: 0,
+                        chunk_leaves: changed.len(),
+                        planned_leaves: changed.len(),
+                        rebases: 0,
+                    },
+                )
+            })?;
         let txn = self.store.new_transaction(false)?;
         for (k, v) in puts {
             txn.set(&k, &v)?;
@@ -5466,9 +6603,34 @@ impl HypergraphCrdt {
         else {
             return Ok(None);
         };
+        self.prove_global_vertex(root, version, &vertex, &blob)
+            .map(Some)
+    }
+
+    /// The serving read of GLOBAL vertex proofs: one committed view
+    /// ([`Self::committed_global_view`]) and proofs built without the commit
+    /// lock ([`ServedGlobalReads`]).
+    pub fn served_global_reads(&self) -> Result<ServedGlobalReads<'_>> {
+        Ok(ServedGlobalReads {
+            crdt: self,
+            view: self.committed_global_view()?,
+        })
+    }
+
+    /// The membership proof of a GLOBAL vertex read at `version`, checked
+    /// against `root`. JMT nodes of a version never change; only retention
+    /// pruning removes them, which the check turns into
+    /// `ExecutionUnavailable`.
+    fn prove_global_vertex(
+        &self,
+        root: &[u8; 32],
+        version: u64,
+        vertex: &[u8],
+        blob: &[u8],
+    ) -> Result<quil_forest::VertexMembershipProof> {
         let forest = self.forest.read().unwrap();
         let proof = forest
-            .build_vertex_membership_proof(&[0xff; 32], PHASES[0], version, &vertex, &blob)
+            .build_vertex_membership_proof(&[0xff; 32], PHASES[0], version, vertex, blob)
             .map_err(|e| {
                 QuilError::ExecutionUnavailable(format!("historical global reward proof: {e}"))
             })?;
@@ -5476,7 +6638,7 @@ impl HypergraphCrdt {
         quil_forest::verify_vertex_membership(root, &proof, &[]).map_err(|_| {
             QuilError::ExecutionUnavailable("historical global reward blob/root mismatch".into())
         })?;
-        Ok(Some(proof))
+        Ok(proof)
     }
 
     /// Whether a GLOBAL vertex exists at a retained root: the read of
@@ -5512,7 +6674,7 @@ impl HypergraphCrdt {
         &self,
         root: &[u8; 32],
         data_address: &[u8; 32],
-    ) -> Result<Option<(u64, Vec<u8>, Vec<u8>)>> {
+    ) -> Result<Option<GlobalVertexAt>> {
         let app = [0xff; 32];
         let (version, _) = self
             .store
@@ -5622,6 +6784,8 @@ impl HypergraphCrdt {
         shard_l2: &[u8],
     ) -> Result<()> {
         self.maintain_forest(guard, |forest| {
+            let coin_scope = [b"reset/".as_slice(), shard_l2].concat();
+            self.store.set_coin_changes_installing(&coin_scope, true)?;
             forest.reset_shard_phase_trees(shard_l2).map_err(|e| {
                 QuilError::ExecutionUnavailable(format!("reset_shard_forest_trees: {e}"))
             })?;
@@ -5629,7 +6793,7 @@ impl HypergraphCrdt {
             // it resolves old roots to the rebuilt tree's reused versions, and the
             // retention pruner reads the restart as a history it must not touch.
             self.store.clear_root_versions(shard_l2)?;
-            Ok(())
+            self.store.set_coin_changes_installing(&coin_scope, false)
         })
     }
 
@@ -6189,6 +7353,7 @@ impl HypergraphCrdt {
             version,
         )?;
         txn.commit()?;
+        self.invalidate_local_observer_after_sync(&shard.l2, phase_idx);
         Ok(())
     }
 
@@ -6385,7 +7550,11 @@ impl HypergraphCrdt {
             }
             .to_id()
         };
-        let (snapshot, candidates, mut rows) = {
+        use crate::committed_rows::KeptBatch;
+        let kept = (shard.l1 == [0u8; 3] && *domain == crate::committed_rows::PROVER_SHARD)
+            .then(|| self.committed_rows())
+            .flatten();
+        let (snapshot, candidates, mut rows, mut known) = {
             let _guard = self.commit_lock.lock_to_read().map_err(|_| {
                 QuilError::ExecutionUnavailable("CRDT mutation/commit lock poisoned".into())
             })?;
@@ -6407,7 +7576,15 @@ impl HypergraphCrdt {
             if candidates.is_empty() {
                 return Ok(rows);
             }
-            (self.store.capture_tree_snapshot()?, candidates, rows)
+            // Kept rows are looked up where the snapshot is taken, so a
+            // commit between the two cannot add a row read before it.
+            let known = KeptBatch::look_up(kept.as_ref(), &candidates, &rows);
+            let snapshot = if known.complete() {
+                None
+            } else {
+                self.store.capture_tree_snapshot()?
+            };
+            (snapshot, candidates, rows, known)
         };
         let read = |phase: &str, keys: &[[u8; 32]]| -> Result<Vec<Option<Vec<u8>>>> {
             if keys.is_empty() {
@@ -6429,7 +7606,7 @@ impl HypergraphCrdt {
                     .collect()
             }
         };
-        let removes = read("removes", &candidates)?;
+        let removes = known.resolve(kept.as_ref(), 1, &candidates, |keys| read("removes", keys))?;
         let mut missing = Vec::new();
         for (address, removed) in candidates.into_iter().zip(removes) {
             if removed.is_some() {
@@ -6438,7 +7615,7 @@ impl HypergraphCrdt {
                 missing.push(address);
             }
         }
-        let adds = read("adds", &missing)?;
+        let adds = known.resolve(kept.as_ref(), 0, &missing, |keys| read("adds", keys))?;
         rows.extend(
             missing
                 .into_iter()
@@ -6943,6 +8120,106 @@ impl HypergraphCrdt {
         Ok(view)
     }
 
+    /// A committed snapshot showing `shard_id` whole
+    /// ([`snapshot_sync_incomplete`]): the latest, as
+    /// [`Self::capture_committed_snapshot`] takes it, or, while a sync of the
+    /// shard is installing or held ([`ForestSyncPlan::hold_view`]), the last
+    /// committed one that showed it whole before that sync, kept until a
+    /// commit shows the shard whole again. Readers switch from the one to
+    /// the other in one step and never see part of a sync. With no whole view
+    /// kept, the latest is served as [`WholeServed::Incomplete`]: one is kept
+    /// from the first call for the shard on, so a sync a restart left
+    /// incomplete has none.
+    pub fn capture_whole_snapshot(&self, shard_id: &[u8]) -> Result<WholeSnapshot> {
+        let views = &self.commit_lock.view;
+        views.watch(shard_id);
+        let latest = self.capture_committed_snapshot()?;
+        let incomplete = snapshot_sync_incomplete(latest.as_ref(), shard_id)?;
+        Ok(views.whole_or_prior(shard_id, latest, incomplete))
+    }
+
+    /// Watch `shard_id`'s whole view as [`Self::capture_whole_snapshot`]
+    /// does, without a read: called before a sync of the shard starts, it
+    /// keeps the view from before that sync for readers that come only
+    /// while it installs.
+    pub fn watch_whole_view(&self, shard_id: &[u8]) -> Result<()> {
+        let views = &self.commit_lock.view;
+        views.watch(shard_id);
+        let latest = self.capture_committed_snapshot()?;
+        if !snapshot_sync_incomplete(latest.as_ref(), shard_id)? {
+            views.seed(shard_id, latest);
+        }
+        Ok(())
+    }
+
+    /// The reads [`Self::capture_whole_snapshot`] served from a prior view
+    /// of `shard_id`, or refused, since the process started.
+    pub fn whole_view_reads(&self, shard_id: &[u8]) -> WholeViewReads {
+        self.commit_lock.view.whole_reads(shard_id)
+    }
+
+    /// How long the whole view of `shard_id` served in place of the latest
+    /// ([`Self::capture_whole_snapshot`]) has been kept, while the latest
+    /// committed view shows a sync of the shard installing or held: from the
+    /// commit, or the first read or watch, that kept it. None while the
+    /// latest shows the shard whole, or with no whole view kept. For that
+    /// long the kept view holds a store snapshot open.
+    pub fn prior_view_age(&self, shard_id: &[u8]) -> Result<Option<std::time::Duration>> {
+        let latest = self.capture_committed_snapshot()?;
+        if !snapshot_sync_incomplete(latest.as_ref(), shard_id)? {
+            return Ok(None);
+        }
+        Ok(self.commit_lock.view.whole_age(shard_id))
+    }
+
+    /// Forget every whole view kept and its watch, as a restart does: a
+    /// sync listed now is read as [`WholeServed::Incomplete`] until a
+    /// commit shows its shard whole.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn forget_whole_views_for_test(&self) {
+        let forgotten = std::mem::take(
+            &mut *self
+                .commit_lock
+                .view
+                .whole
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        drop(forgotten);
+    }
+
+    /// Capture a fresh view after the active commit releases its lock. Local
+    /// indexes use this to align their snapshot with commit notifications.
+    pub fn capture_fresh_committed_snapshot(
+        &self,
+    ) -> Result<Arc<dyn quil_types::store::SnapshotReadable>> {
+        self.capture_fresh_committed_snapshot_with(|| ())
+            .map(|(snapshot, ())| snapshot)
+    }
+
+    /// Pair a committed snapshot with a local observer's position while the
+    /// same forest/commit barriers exclude its notifications. `at_capture`
+    /// must only read local state; it must not block or reenter this CRDT.
+    pub fn capture_fresh_committed_snapshot_with<T>(
+        &self,
+        at_capture: impl FnOnce() -> T,
+    ) -> Result<(Arc<dyn quil_types::store::SnapshotReadable>, T)> {
+        // Out-of-band resets hold the forest barrier across the entire wipe
+        // and reseed. Wait until that maintenance completes, so a local index
+        // cannot publish a snapshot of the intermediate cleared keyspace.
+        let _forest = self.forest_write_lock.lock().map_err(|_| {
+            QuilError::ExecutionUnavailable("snapshot forest barrier poisoned".into())
+        })?;
+        let _guard = self
+            .commit_lock
+            .lock_to_read()
+            .map_err(|_| QuilError::ExecutionUnavailable("snapshot commit lock poisoned".into()))?;
+        let snapshot = self.store.capture_tree_snapshot()?.ok_or_else(|| {
+            QuilError::ExecutionUnavailable("committed snapshots unsupported by this store".into())
+        })?;
+        Ok((snapshot, at_capture()))
+    }
+
     /// Capture a full-filter checkpoint without interpreting read failures as
     /// empty state. The forest must use the same persistent database as the
     /// hypergraph store. Persisted phase heads are authoritative here; pending
@@ -7095,6 +8372,38 @@ impl HypergraphCrdt {
             ),
             None => None,
         })
+    }
+
+    /// Capture a new Coin scan snapshot under the forest maintenance lock.
+    /// A current shared scan is immutable and needs no maintenance lock.
+    /// Reject snapshots with an incomplete sync for this domain.
+    pub fn acquire_or_capture_coin_scan_snapshot(
+        &self,
+        id: Option<&[u8; 32]>,
+        domain: &[u8; 32],
+    ) -> Result<Option<GenerationHandle>> {
+        let check_sync = |view: &GenerationHandle| -> Result<()> {
+            if let Some(records) = view.db_snapshot.as_ref() {
+                if snapshot_sync_incomplete(records.as_ref(), domain)? {
+                    return Err(QuilError::ExecutionUnavailable(
+                        "Coin scan snapshot contains an incomplete sync".into(),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if id.is_none() {
+            if let Some(shared) = self.snapshot_mgr.current_scan(self.commit_lock.releases()) {
+                check_sync(&shared)?;
+                return Ok(Some(shared));
+            }
+        }
+        let _forest_guard = self.lock_forest_writes();
+        let snapshot = self.acquire_or_capture_scan_snapshot(id)?;
+        if let Some(view) = snapshot.as_ref() {
+            check_sync(view)?;
+        }
+        Ok(snapshot)
     }
 
     pub fn known_snapshot_roots(&self) -> Vec<Vec<u8>> {
@@ -7965,7 +9274,7 @@ mod sync_value_binding_tests {
 #[cfg(test)]
 mod phase_wipe_tests {
     use super::*;
-    use crate::testing::{MemStore, StubProver};
+    use crate::testing::{CrdtTreeReader, MemStore, StubProver};
     use std::sync::Arc;
 
     fn at(app: [u8; 32], byte: u8) -> Location {
@@ -7973,6 +9282,221 @@ mod phase_wipe_tests {
             app_address: app,
             data_address: [byte; 32],
         }
+    }
+
+    #[test]
+    fn coin_feed_resets_for_semantic_wipe_and_rewind_but_not_commits_or_retention() {
+        let store = Arc::new(MemStore::new());
+        let hg = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        hg.set_unified_tree(true);
+        let app = [5; 32];
+        hg.add_vertex(&at(app, 1), b"coin").unwrap();
+        hg.remove_vertex(&at(app, 1)).unwrap();
+        hg.commit(1).unwrap();
+        hg.prune_to_frame(1).unwrap();
+        assert_eq!(store.coin_change_resets(), 0);
+
+        let root = hg.current_forest_phase_root(&app, 1).unwrap();
+        assert!(hg.wipe_shard_phase(&app, 1, [7; 32]).is_err());
+        assert_eq!(store.coin_change_resets(), 0, "a refused wipe is unchanged");
+        hg.wipe_shard_phase(&app, 1, root).unwrap();
+        let after_wipe = store.coin_change_resets();
+        assert!(
+            after_wipe > 0,
+            "a semantic wipe invalidates existing cursors"
+        );
+        assert!(!store.coin_change_installing());
+        hg.wipe_shard_phase(&app, 1, [0; 32]).unwrap();
+        assert_eq!(
+            store.coin_change_resets(),
+            after_wipe,
+            "an empty wipe is a no-op"
+        );
+
+        hg.rewind_app_shard(&app, &[[0; 32]; 4]).unwrap();
+        assert!(
+            store.coin_change_resets() > after_wipe,
+            "a rewind invalidates cursors"
+        );
+        assert!(!store.coin_change_installing());
+        let after_rewind = store.coin_change_resets();
+        hg.rewind_app_shard(&app, &[[0; 32]; 4]).unwrap();
+        assert_eq!(
+            store.coin_change_resets(),
+            after_rewind,
+            "an unchanged rewind is a no-op"
+        );
+    }
+
+    #[test]
+    fn coin_feed_resets_for_destructive_sync_but_not_regular_arrivals() {
+        let app = [0xff; 32];
+        let source = Arc::new(HypergraphCrdt::new(
+            Arc::new(MemStore::new()),
+            Arc::new(StubProver),
+        ));
+        source.set_unified_tree(true);
+        let mut tree = quil_tries::VectorCommitmentTree::new();
+        tree.insert(&[0], b"value", &[], &BigInt::from(5)).unwrap();
+        let blob = quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap();
+        source.add_vertex(&at(app, 1), &blob).unwrap();
+        source.commit(1).unwrap();
+        let (version, root) = source.serve_forest_head(&app, 0).unwrap();
+        let reader = CrdtTreeReader {
+            source,
+            shard_id: app.to_vec(),
+            phase: 0,
+        };
+        let store = Arc::new(MemStore::new());
+        let target = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        target.set_unified_tree(true);
+        let prepare = || {
+            target
+                .prepare_phase_sync(
+                    &reader,
+                    version,
+                    &app,
+                    0,
+                    &[],
+                    Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                )
+                .unwrap()
+        };
+        let mut additions = prepare();
+        target
+            .apply_sync_chunk(&mut additions, &[blob.clone()])
+            .unwrap();
+        assert_eq!(store.coin_change_resets(), 0, "ordinary sync is an arrival");
+
+        target.add_vertex(&at(app, 2), &blob).unwrap();
+        target.commit(2).unwrap();
+        let mut repair = prepare();
+        assert!(repair.remaining().iter().any(|(_, value)| value.is_none()));
+        let blobs = repair
+            .remaining()
+            .iter()
+            .map(|(_, value)| value.as_ref().map_or_else(Vec::new, |_| blob.clone()))
+            .collect::<Vec<_>>();
+        target.apply_sync_chunk(&mut repair, &blobs).unwrap();
+        assert!(
+            store.coin_change_resets() > 0,
+            "a destructive repair invalidates cursors"
+        );
+    }
+
+    #[test]
+    fn coin_feed_keeps_a_failed_wipes_fence_until_that_scope_is_repaired() {
+        let store = Arc::new(MemStore::new());
+        let hg = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        hg.set_unified_tree(true);
+        let (first, second) = ([5; 32], [6; 32]);
+        for app in [first, second] {
+            hg.add_vertex(&at(app, 1), b"coin").unwrap();
+        }
+        hg.commit(1).unwrap();
+        let first_root = hg.current_forest_phase_root(&first, 0).unwrap();
+        let second_root = hg.current_forest_phase_root(&second, 0).unwrap();
+        store.fail_phase_root_clear(true);
+        assert!(hg.wipe_shard_phase(&first, 0, first_root).is_err());
+        assert!(
+            store.coin_change_installing(),
+            "failure leaves its durable fence"
+        );
+        store.fail_phase_root_clear(false);
+        hg.wipe_shard_phase(&second, 0, second_root).unwrap();
+        assert!(
+            store.coin_change_installing(),
+            "another scope cannot clear the fence"
+        );
+        hg.wipe_shard_phase(&first, 0, [0; 32]).unwrap();
+        assert!(
+            !store.coin_change_installing(),
+            "the completed retry clears its fence"
+        );
+    }
+
+    #[test]
+    fn an_empty_wipe_retry_keeps_its_fence_until_root_index_cleanup_succeeds() {
+        let store = Arc::new(MemStore::new());
+        let hg = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        hg.set_unified_tree(true);
+        let app = [5; 32];
+        hg.add_vertex(&at(app, 1), b"coin").unwrap();
+        hg.commit(1).unwrap();
+        let root = hg.current_forest_phase_root(&app, 0).unwrap();
+        store.fail_phase_root_clear(true);
+        assert!(hg.wipe_shard_phase(&app, 0, root).is_err());
+        assert_eq!(hg.current_forest_phase_root(&app, 0).unwrap(), [0; 32]);
+        assert!(hg.wipe_shard_phase(&app, 0, [0; 32]).is_err());
+        assert!(store.coin_change_installing());
+        store.fail_phase_root_clear(false);
+        hg.wipe_shard_phase(&app, 0, [0; 32]).unwrap();
+        assert!(!store.coin_change_installing());
+    }
+
+    #[test]
+    fn an_unchanged_rewind_retry_keeps_its_fence_until_root_index_cleanup_succeeds() {
+        let store = Arc::new(MemStore::new());
+        let hg = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        hg.set_unified_tree(true);
+        let app = [5; 32];
+        hg.add_vertex(&at(app, 1), b"coin").unwrap();
+        hg.commit(1).unwrap();
+        store.fail_phase_root_clear(true);
+        assert!(hg.rewind_app_shard(&app, &[[0; 32]; 4]).is_err());
+        assert_eq!(hg.current_forest_phase_root(&app, 0).unwrap(), [0; 32]);
+        assert!(hg.rewind_app_shard(&app, &[[0; 32]; 4]).is_err());
+        assert!(store.coin_change_installing());
+        store.fail_phase_root_clear(false);
+        hg.rewind_app_shard(&app, &[[0; 32]; 4]).unwrap();
+        assert!(!store.coin_change_installing());
+    }
+
+    #[test]
+    fn a_prefix_rewind_retry_can_verify_absent_phases_without_clearing_whole_phase_indices() {
+        let store = Arc::new(MemStore::new());
+        let hg = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        hg.set_unified_tree(true);
+        let app = [5; 32];
+        let filter = [app.as_slice(), &[1]].concat();
+        let scope = [b"rewind/".as_slice(), filter.as_slice()].concat();
+        store.set_coin_changes_installing(&scope, true).unwrap();
+        // Empty phases prove the prefix target, but do not permit clearing
+        // the application's indices.
+        store.fail_phase_root_clear(true);
+        hg.rewind_app_shard(&filter, &[[0; 32]; 4]).unwrap();
+        assert!(!store.coin_change_installing());
+    }
+
+    #[test]
+    fn an_unchanged_prefix_rewind_keeps_an_unverified_phase_and_its_optional_fence() {
+        let store = Arc::new(MemStore::new());
+        let hg = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        hg.set_unified_tree(true);
+        let app = [5; 32];
+        // Migrated trees can have version-zero nodes without a head marker.
+        // A missing head alone therefore cannot prove a wipe completed.
+        let staged = hg
+            .forest
+            .read()
+            .unwrap()
+            .stage_synced_phase(
+                &app,
+                PHASES[0],
+                0,
+                [(quil_forest::KeyHash([1; 32]), Some(vec![9]))],
+                &[],
+                None,
+            )
+            .unwrap();
+        let root = staged.root();
+        staged.publish_memory().unwrap();
+        let filter = [app.as_slice(), &[1]].concat();
+        let scope = [b"rewind/".as_slice(), filter.as_slice()].concat();
+        store.set_coin_changes_installing(&scope, true).unwrap();
+        hg.rewind_app_shard(&filter, &[[0; 32]; 4]).unwrap();
+        assert!(store.coin_change_installing());
+        assert_eq!(hg.current_forest_phase_root(&app, 0).unwrap(), root);
     }
 
     /// A phase wipe empties one phase tree with the blobs of its leaves, so a
@@ -8065,6 +9589,123 @@ mod committed_view_tests {
             .unwrap()
             .read_record(KEY)
             .unwrap()
+    }
+
+    #[test]
+    fn a_coin_scan_waits_until_the_entire_forest_maintenance_finishes() {
+        let (store, hg) = crdt();
+        commit(&store, b"before");
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = hg.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                let snapshot = hg
+                    .acquire_or_capture_coin_scan_snapshot(None, &[5; 32])
+                    .unwrap()
+                    .unwrap();
+                snapshot_tx.send(snapshot).unwrap();
+            });
+            asked_rx.recv().unwrap();
+            let early = snapshot_rx.recv_timeout(Duration::from_millis(100));
+            commit(&store, b"after");
+            drop(guard);
+            let snapshot = match early {
+                Ok(snapshot) => snapshot,
+                Err(_) => snapshot_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+            };
+            assert_eq!(
+                snapshot
+                    .db_snapshot
+                    .unwrap()
+                    .read_record(KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"after"[..]),
+                "Coin bootstrap must not capture a maintenance intermediate state"
+            );
+        });
+    }
+
+    #[test]
+    fn a_shared_coin_scan_does_not_wait_for_forest_maintenance() {
+        let (_store, hg) = crdt();
+        let domain = [5; 32];
+        let shared = hg
+            .acquire_or_capture_coin_scan_snapshot(None, &domain)
+            .unwrap()
+            .unwrap();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = hg.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                let snapshot = hg.acquire_or_capture_coin_scan_snapshot(None, &domain);
+                snapshot_tx.send(snapshot).unwrap();
+            });
+            asked_rx.recv().unwrap();
+            let early = snapshot_rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            let snapshot = early.expect("a shared scan must not wait for forest maintenance");
+            assert_eq!(snapshot.unwrap().unwrap().scan_id, shared.scan_id);
+        });
+    }
+
+    #[test]
+    fn an_unmarked_empty_phase_wipe_does_not_wait_for_forest_maintenance() {
+        let (_store, hg) = crdt();
+        let shard = [5; 32];
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = hg.lock_forest_writes();
+            scope.spawn(|| {
+                asked_tx.send(()).unwrap();
+                result_tx
+                    .send(hg.resume_empty_shard_phase_wipe(&shard, 0, [0; 32]))
+                    .unwrap();
+            });
+            asked_rx.recv().unwrap();
+            let early = result_rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            assert_eq!(early.expect("an unmarked wipe must not wait").unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn a_coin_scan_refuses_an_incomplete_sync_but_keeps_an_older_retained_view() {
+        let (store, hg) = crdt();
+        let app = [5; 32];
+        let before = hg
+            .acquire_or_capture_coin_scan_snapshot(None, &app)
+            .unwrap()
+            .unwrap();
+        {
+            let _guard = hg.commit_lock.lock().unwrap();
+            let txn = store.new_transaction(false).unwrap();
+            mark_sync_incomplete(txn.as_ref(), &app, 0, &[], true).unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(hg
+            .acquire_or_capture_coin_scan_snapshot(None, &app)
+            .is_err());
+        assert!(
+            hg.acquire_or_capture_coin_scan_snapshot(None, &app)
+                .is_err(),
+            "a shared current scan must still reject an incomplete sync"
+        );
+        assert!(hg
+            .acquire_or_capture_coin_scan_snapshot(before.scan_id.as_ref(), &app)
+            .unwrap()
+            .is_some());
+        assert!(
+            hg.acquire_or_capture_coin_scan_snapshot(None, &[6; 32])
+                .unwrap()
+                .is_some(),
+            "another application's sync does not withhold this scan"
+        );
     }
 
     /// With a holder at work, a reader neither waits for it nor sees its
@@ -8191,6 +9832,325 @@ mod commit_lock_wait_tests {
             waited >= Duration::from_millis(200),
             "the wait is counted: {waited:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sync_mismatch_log_tests {
+    use super::*;
+    use crate::testing::{CrdtTreeReader, MemStore, StubProver};
+    use std::sync::Mutex;
+
+    /// The lines logged at warn or above from now on. Installs this
+    /// process's subscriber (nextest runs each test in its own process).
+    fn capture_warnings() -> Arc<Mutex<Vec<u8>>> {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(lines.clone());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || sink.clone())
+                .finish(),
+        )
+        .expect("no other subscriber in this test's process");
+        lines
+    }
+
+    fn location(app: [u8; 32], byte: u8) -> Location {
+        Location {
+            app_address: app,
+            data_address: [byte; 32],
+        }
+    }
+
+    const APP: [u8; 32] = [0x74; 32];
+
+    /// A store holding `APP`'s vertices `bytes` (each `[byte; 48]`),
+    /// committed, and its phase 0 head.
+    fn holding(bytes: &[u8]) -> (Arc<HypergraphCrdt>, u64, [u8; 32]) {
+        let crdt = Arc::new(HypergraphCrdt::new(
+            Arc::new(MemStore::new()),
+            Arc::new(StubProver),
+        ));
+        for &byte in bytes {
+            crdt.add_vertex(&location(APP, byte), &[byte; 48]).unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let (version, root) = crdt.serve_forest_head(&APP, 0).unwrap();
+        (crdt, version, root)
+    }
+
+    fn reader(source: &Arc<HypergraphCrdt>) -> CrdtTreeReader {
+        CrdtTreeReader {
+            source: source.clone(),
+            shard_id: APP.to_vec(),
+            phase: 0,
+        }
+    }
+
+    /// The source's blobs of the plan's next `count` leaves.
+    fn blobs(source: &HypergraphCrdt, plan: &ForestSyncPlan, count: usize) -> Vec<Vec<u8>> {
+        plan.remaining()[..count]
+            .iter()
+            .map(|(key, _)| {
+                source
+                    .get_vertex_data_checked(&location(APP, key[0]))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// The one captured line holding `text`, asserted to hold each field.
+    fn assert_one_line(logs: &Mutex<Vec<u8>>, text: &str, fields: &[String]) {
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logs.lines().filter(|line| line.contains(text)).collect();
+        assert_eq!(lines.len(), 1, "one line: {logs}");
+        for field in fields {
+            assert!(lines[0].contains(field.as_str()), "{field}: {}", lines[0]);
+        }
+    }
+
+    /// The fields every step's line gives, each with its value (a
+    /// trailing space ends a value; `staged_root` ends the line). `phase`
+    /// and `bit_path_bits` hold their fields, `counts` the chunk, leaf and
+    /// rebase fields, `expected_root` its field.
+    fn mismatch_fields(
+        phase: &str,
+        bit_path_bits: &str,
+        base_version: u64,
+        counts: &str,
+        expected_root: String,
+        staged: &[u8; 32],
+    ) -> Vec<String> {
+        vec![
+            format!("shard={} ", hex::encode(APP)),
+            phase.into(),
+            bit_path_bits.into(),
+            format!("base_version=Some({base_version}) "),
+            format!("staged_version={} ", base_version + 1),
+            counts.into(),
+            expected_root,
+            format!("staged_root={}", hex::encode(&staged[..8])),
+        ]
+    }
+
+    const STAGE_MISMATCH: &str =
+        "stage sync chunk: reconstructed subtree differs from the authenticated source";
+
+    /// A sync's last chunk whose reconstructed subtree differs from the
+    /// source is refused, and one warning gives what separates the causes
+    /// operators' nodes report: the phase, the subtree's path length, the
+    /// versions, the chunk, the rebases taken and both roots.
+    #[test]
+    fn a_last_chunk_differing_from_its_source_is_logged_with_its_sync_context() {
+        let logs = capture_warnings();
+        let (source, version, root) = holding(&[0x10, 0x90]);
+        let target = HypergraphCrdt::new(Arc::new(MemStore::new()), Arc::new(StubProver));
+        let mut plan = target
+            .prepare_phase_sync(
+                &reader(&source),
+                version,
+                &APP,
+                0,
+                &[],
+                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+            )
+            .unwrap();
+        assert_eq!(plan.remaining().len(), 2, "two leaves to install");
+        let first = blobs(&source, &plan, 1);
+        target.apply_sync_chunk(&mut plan, &first).unwrap();
+        let base = plan.base_version.expect("the first chunk's version");
+        // A source root the reconstruction cannot reach.
+        plan.target_root = [0xee; 32];
+        let last = blobs(&source, &plan, 1);
+        let error = target.apply_sync_chunk(&mut plan, &last).unwrap_err();
+        assert!(error.to_string().contains(STAGE_MISMATCH), "{error}");
+        let fields = mismatch_fields(
+            "phase=0 ",
+            "bit_path_bits=0 ",
+            base,
+            "chunk=1 chunk_leaves=1 planned_leaves=2 rebases=0 ",
+            "expected_root=eeeeeeeeeeeeeeee ".into(),
+            &root,
+        );
+        assert_one_line(&logs, STAGE_MISMATCH, &fields);
+    }
+
+    /// After a local commit moved the tree under a sync and the sync was
+    /// rebased onto it, a last chunk differing from its source is logged
+    /// with the rebase counted and the rebased plan's leaves.
+    #[test]
+    fn a_last_chunk_differing_after_a_rebase_is_logged_with_the_rebase() {
+        let logs = capture_warnings();
+        let (source, version, root) = holding(&[0x10, 0x90]);
+        let target = HypergraphCrdt::new(Arc::new(MemStore::new()), Arc::new(StubProver));
+        let mut plan = target
+            .prepare_phase_sync(
+                &reader(&source),
+                version,
+                &APP,
+                0,
+                &[],
+                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+            )
+            .unwrap();
+        let first = blobs(&source, &plan, 1);
+        target.apply_sync_chunk(&mut plan, &first).unwrap();
+        let before = plan.base_version;
+        // The node overwrites the installed leaf in a frame of its own.
+        target
+            .add_vertex(&location(APP, 0x10), b"local frame write")
+            .unwrap();
+        target.commit(2).unwrap();
+        assert_eq!(
+            target.rebase_phase_sync(&mut plan).unwrap(),
+            2,
+            "0x10 again, 0x90"
+        );
+        let base = plan.base_version.expect("the local commit's version");
+        assert_ne!(Some(base), before, "the rebase moved the plan's base");
+        plan.target_root = [0xee; 32];
+        let last = blobs(&source, &plan, 2);
+        let error = target.apply_sync_chunk(&mut plan, &last).unwrap_err();
+        assert!(error.to_string().contains(STAGE_MISMATCH), "{error}");
+        let fields = mismatch_fields(
+            "phase=0 ",
+            "bit_path_bits=0 ",
+            base,
+            "chunk=1 chunk_leaves=2 planned_leaves=2 rebases=1 ",
+            "expected_root=eeeeeeeeeeeeeeee ".into(),
+            &root,
+        );
+        assert_one_line(&logs, STAGE_MISMATCH, &fields);
+    }
+
+    /// A removes-phase sync under an unaligned child path (three bits)
+    /// whose last chunk differs from its source is logged with that phase
+    /// and the path's length: what separates a child path's mismatch from
+    /// an app root's.
+    #[test]
+    fn a_last_chunk_differing_under_a_child_path_is_logged_with_its_phase_and_path() {
+        let logs = capture_warnings();
+        let unified = || {
+            let crdt = Arc::new(HypergraphCrdt::new(
+                Arc::new(MemStore::new()),
+                Arc::new(StubProver),
+            ));
+            crdt.set_unified_tree(true);
+            crdt
+        };
+        let bits = [true, false, true];
+        // Two vertices under the path (0b101...) and one outside it, removed.
+        let source = unified();
+        for byte in [0xa1, 0xb2, 0x10] {
+            source
+                .add_vertex(&location(APP, byte), &[byte; 48])
+                .unwrap();
+        }
+        source.commit(1).unwrap();
+        for byte in [0xa1, 0xb2, 0x10] {
+            source.remove_vertex(&location(APP, byte)).unwrap();
+        }
+        source.commit(2).unwrap();
+        let (version, _) = source.serve_forest_head(&APP, 1).unwrap();
+        let reader = CrdtTreeReader {
+            source: source.clone(),
+            shard_id: APP.to_vec(),
+            phase: 1,
+        };
+        let target = unified();
+        let mut plan = target
+            .prepare_phase_sync(&reader, version, &APP, 1, &bits, None)
+            .unwrap();
+        let keys: Vec<u8> = plan.remaining().iter().map(|(key, _)| key[0]).collect();
+        assert_eq!(keys, [0xa1, 0xb2], "the two removals under the path");
+        // A removal's blob is empty.
+        let removal = vec![Vec::new()];
+        target.apply_sync_chunk(&mut plan, &removal).unwrap();
+        let base = plan.base_version.expect("the first chunk's version");
+        let source_root = plan.target_root;
+        plan.target_root = [0xee; 32];
+        let error = target.apply_sync_chunk(&mut plan, &removal).unwrap_err();
+        assert!(error.to_string().contains(STAGE_MISMATCH), "{error}");
+        let fields = mismatch_fields(
+            "phase=1 ",
+            "bit_path_bits=3 ",
+            base,
+            "chunk=1 chunk_leaves=1 planned_leaves=2 rebases=0 ",
+            "expected_root=eeeeeeeeeeeeeeee ".into(),
+            &source_root,
+        );
+        assert_one_line(&logs, STAGE_MISMATCH, &fields);
+    }
+
+    /// A target holding a leaf its source lacks: what a sync of the
+    /// source's two leaves reconstructs there, and the target's version.
+    fn target_with_an_extra_leaf() -> (Arc<HypergraphCrdt>, u64, [u8; 32]) {
+        let (target, base, _) = holding(&[0x50]);
+        let (_, _, reconstructed) = holding(&[0x10, 0x50, 0x90]);
+        (target, base, reconstructed)
+    }
+
+    /// A sync whose preview of the complete result differs from its source
+    /// is refused before any chunk, logged with its versions and both roots.
+    #[test]
+    fn a_preview_differing_from_its_source_is_logged_with_its_sync_context() {
+        let logs = capture_warnings();
+        let (source, version, root) = holding(&[0x10, 0x90]);
+        let (target, base, reconstructed) = target_with_an_extra_leaf();
+        let error = target
+            .prepare_phase_sync(&reader(&source), version, &APP, 0, &[], None)
+            .err()
+            .expect("the preview differs");
+        let text = "sync phase 0 reconstruction: reconstructed subtree differs from the \
+                    authenticated source";
+        assert!(error.to_string().contains(text), "{error}");
+        let fields = mismatch_fields(
+            "phase=0 ",
+            "bit_path_bits=0 ",
+            base,
+            "chunk=0 chunk_leaves=2 planned_leaves=2 rebases=0 ",
+            format!("expected_root={} ", hex::encode(&root[..8])),
+            &reconstructed,
+        );
+        assert_one_line(&logs, text, &fields);
+    }
+
+    /// A one-shot subtree sync whose result differs from its source is
+    /// refused, logged with its versions and both roots.
+    #[test]
+    fn an_applied_subtree_differing_from_its_source_is_logged_with_its_sync_context() {
+        let logs = capture_warnings();
+        let (source, version, root) = holding(&[0x10, 0x90]);
+        let (target, base, reconstructed) = target_with_an_extra_leaf();
+        let error = target
+            .sync_shard_subtree_phase_from(&reader(&source), version, &APP, 0, &[], None)
+            .unwrap_err();
+        let text = "apply synced subtree: reconstructed subtree differs from the authenticated \
+                    source";
+        assert!(error.to_string().contains(text), "{error}");
+        let fields = mismatch_fields(
+            "phase=0 ",
+            "bit_path_bits=0 ",
+            base,
+            "chunk=0 chunk_leaves=2 planned_leaves=2 rebases=0 ",
+            format!("expected_root={} ", hex::encode(&root[..8])),
+            &reconstructed,
+        );
+        assert_one_line(&logs, text, &fields);
     }
 }
 

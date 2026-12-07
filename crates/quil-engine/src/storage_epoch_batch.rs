@@ -814,6 +814,141 @@ pub fn settlement_due(epoch: u64, frame: u64, view: SettlementView) -> Option<Se
     })
 }
 
+/// Whether a seat's settlement waits for this node's registry view
+/// ([`settlement_view_wait`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewWait {
+    /// It goes: the view reaches its window's start, the frame is past its
+    /// window, or this process's registry is not pulled.
+    Synced,
+    /// The frame is before its window, where nothing is sent: a wait
+    /// begun is left as it is. The frame a seat's check runs at can fall
+    /// back (an app frame's GLOBAL anchor, the stored GLOBAL head, behind
+    /// a GLOBAL frame received), so only the view or an unpulled registry
+    /// ends a wait.
+    Before,
+    /// It waits for a pull whose view reaches its window's start.
+    Held,
+    /// Its window's closing frames came with the view still short: it goes
+    /// with the frames the view lists.
+    Overrun,
+}
+
+/// A settlement of `epoch` proves the frames its seat committed in it, as
+/// this node's registry lists them. GLOBAL has recorded the last of them by
+/// the settlement window's start (no frame anchored in the epoch executes
+/// later), but a registry pulled from an archive every few minutes can show
+/// the state of a frame before it and list too few: GLOBAL refuses such a
+/// proof. At GLOBAL frame `frame`, the settlement waits for a view (`view`,
+/// the GLOBAL frame whose state the registry reflects; `None` before its
+/// first pull) at the window's start where this process's registry is
+/// `pulled` ([`crate::global_view_refresh::ViewRefresh::registry_pulled`]),
+/// until the window's closing frames ([`settle_closing_frames`]): then it
+/// goes with what the view lists, so the wait never outlasts the window. A
+/// frame before the window leaves a wait as it is ([`ViewWait::Before`]). A
+/// cluster worker's own process is not `pulled`: its registry, synced from
+/// its master, records no GLOBAL frame for its view.
+pub fn settlement_view_wait(epoch: u64, frame: u64, pulled: bool, view: Option<u64>) -> ViewWait {
+    let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    if !pulled || view.is_some_and(|view| view >= from) || frame >= until {
+        return ViewWait::Synced;
+    }
+    if frame < from {
+        return ViewWait::Before;
+    }
+    if frame >= until.saturating_sub(settle_closing_frames()) {
+        ViewWait::Overrun
+    } else {
+        ViewWait::Held
+    }
+}
+
+/// The settlements waiting for this node's registry view: the GLOBAL frame
+/// each began waiting at, and whether its overrun was reported.
+fn view_waits() -> &'static Mutex<HashMap<SettlementKey, (u64, bool)>> {
+    static WAITS: OnceLock<Mutex<HashMap<SettlementKey, (u64, bool)>>> = OnceLock::new();
+    WAITS.get_or_init(Default::default)
+}
+
+/// Whether `member`'s settlement of `epoch` on `filter` goes at GLOBAL frame
+/// `frame` as far as this process's registry view `view` goes
+/// ([`settlement_view_wait`]; `refresh`: this process's early pulls). `view`
+/// is read before the slot: it is noted after the registry's refresh. While
+/// it waits with the committed view short of the window's start, it asks for
+/// an early pull whose view reaches it: the sync task starts one once GLOBAL
+/// is past that frame, at least [`crate::global_view_refresh::MIN_GAP`] after
+/// the last pull, while the epoch's storage budget lasts
+/// ([`crate::global_view_refresh::STORAGE_PER_EPOCH`]); the periodic pull
+/// reaches it otherwise. Once the committed view reaches it, a pull already
+/// did, and the registry's refresh from that pull is what it waits for (run
+/// after the pull, or by the next one where it failed). A frame before its
+/// window, to which the check's frame can fall back, neither ends nor
+/// restarts a wait ([`ViewWait::Before`]). A wait's start, with
+/// what it waits for, and its end are logged once each, and a window nearing
+/// its end with the view still short once as a warning.
+pub fn settlement_view_ready(
+    member: &[u8; 32],
+    filter: &[u8],
+    epoch: u64,
+    frame: u64,
+    view: Option<u64>,
+    refresh: &crate::global_view_refresh::ViewRefresh,
+) -> bool {
+    let wait = settlement_view_wait(epoch, frame, refresh.registry_pulled(), view);
+    let Ok(mut waits) = view_waits().lock() else {
+        return wait != ViewWait::Held;
+    };
+    waits.retain(|(_, _, e), _| {
+        quil_execution::global_intrinsic::storage_seat::settlement_window(*e).1 > frame
+    });
+    let key = (*member, filter.to_vec(), epoch);
+    let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    if wait == ViewWait::Synced {
+        if let Some((since, _)) = waits.remove(&key) {
+            info!(epoch, filter = %hex::encode(filter), registry_view = ?view, window_start = from,
+                global_frame = frame, waited_frames = frame.saturating_sub(since),
+                "storage settlement goes: this node's registry view reached its window's start");
+        }
+        return true;
+    }
+    if wait == ViewWait::Before {
+        return true;
+    }
+    let committed = refresh.committed_view();
+    let pulled = committed.is_some_and(|committed| committed >= from);
+    if !pulled {
+        refresh.request(
+            crate::global_view_refresh::Reason::StorageRecordAwaited,
+            from,
+            Instant::now(),
+        );
+    }
+    let (since, warned) = waits.entry(key).or_insert_with(|| {
+        let awaits = if pulled {
+            "the last registry pull reached it and the registry's refresh from that pull is awaited"
+        } else if refresh.enabled() {
+            "an early registry pull is asked"
+        } else {
+            "the next periodic registry pull reaches it"
+        };
+        info!(epoch, filter = %hex::encode(filter), registry_view = ?view, committed_view = ?committed,
+            window_start = from, global_frame = frame,
+            "storage settlement waits for this node's registry view to reach its window's start, so it \
+             lists every frame its seat committed; {awaits}");
+        (frame, false)
+    });
+    if wait == ViewWait::Overrun && !*warned {
+        *warned = true;
+        warn!(epoch, filter = %hex::encode(filter), registry_view = ?view, window_start = from,
+            global_frame = frame, window_end = until, waited_frames = frame.saturating_sub(*since),
+            "storage settlement near its window's end while this node's registry view is still short of the \
+             window's start: sending it with the frames the view lists, which GLOBAL refuses if the view misses \
+             any. This node's registry pulls have not caught up; check its `prover tree sync` lines and its \
+             connections to the archives");
+    }
+    wait == ViewWait::Overrun
+}
+
 /// What a worker sent of a seat's settlement: the GLOBAL frames of its first
 /// and last sends, how many, and the last sent alone.
 #[derive(Debug, Clone, Copy)]
@@ -1027,8 +1162,8 @@ fn settlements_sent() -> &'static Mutex<HashMap<SettlementKey, Instant>> {
 /// else. A node's own view of GLOBAL frames may stand still (one whose
 /// workers run apart notes an epoch's start only), and a guard of 720 s of
 /// wall time dropped every other one of its worker's sends at mainnet's
-/// incident pace (2026-11-08). None is sent once its window has closed
-/// (`crate::storage_snapshot::settlement_closed`): GLOBAL refuses it.
+/// incident pace (2026-11-08). No part is sent once its window has closed
+/// ([`window_closed`]): GLOBAL refuses its settlement and its seal.
 fn claim_settlements(seats: Vec<PreparedSeat>) -> (Vec<PreparedSeat>, Vec<SettlementKey>) {
     let Ok(mut sent) = settlements_sent().lock() else {
         return (seats, Vec::new());
@@ -1037,17 +1172,15 @@ fn claim_settlements(seats: Vec<PreparedSeat>) -> (Vec<PreparedSeat>, Vec<Settle
     sent.retain(|(_, _, e), _| e.saturating_add(1) >= newest);
     let (mut out, mut claimed) = (Vec::with_capacity(seats.len()), Vec::new());
     for seat in seats {
-        if !seat.part.settles {
-            out.push(seat);
+        if window_closed(&seat) {
+            info!(member = %hex::encode(seat.member), shard = %hex::encode(&seat.part.shard_filter),
+                epoch = seat.part.epoch, seals = seat.part.seals, settles = seat.part.settles,
+                "storage epoch proof: this seat's window has closed, for its seal as for its settlement \
+                 (both end as the epoch it seals begins); GLOBAL refuses either, so the part is not sent");
             continue;
         }
-        if crate::storage_snapshot::settlement_closed(seat.part.epoch, 0) {
-            info!(member = %hex::encode(seat.member), shard = %hex::encode(&seat.part.shard_filter),
-                epoch = seat.part.epoch, seals = seat.part.seals,
-                "storage epoch proof: this seat's settlement window has closed; the part is not sent with it");
-            if let (Some(seal), _) = seat.halves() {
-                out.push(seal);
-            }
+        if !seat.part.settles {
+            out.push(seat);
             continue;
         }
         let key = (seat.member, seat.part.shard_filter.clone(), seat.part.epoch);
@@ -1144,19 +1277,15 @@ fn reuse_settlement_proof(seats: &[PreparedSeat]) -> Option<(Arc<Vec<u8>>, u32)>
     reused
 }
 
-/// Send `seats`, settlements sent alone again from the same parts, as the
-/// proof made of them before ([`reuse_settlement_proof`]). False when there
-/// is none, or a window has closed (the proving path drops it and logs why).
-fn resend_settlement(seats: &[PreparedSeat], publish: &Publish) -> bool {
-    if seats
-        .iter()
-        .any(|seat| crate::storage_snapshot::settlement_closed(seat.part.epoch, 0))
-    {
-        return false;
+/// The proof to send `seats`, settlements sent alone again from the same
+/// parts, as: the one made of them before ([`reuse_settlement_proof`]),
+/// published through [`publish_stamped`]. `None` when there is none, or a
+/// window has closed (the proving path drops it and logs why).
+fn resend_settlement(seats: &[PreparedSeat]) -> Option<Arc<Vec<u8>>> {
+    if seats.iter().any(window_closed) {
+        return None;
     }
-    let Some((bytes, resends)) = reuse_settlement_proof(seats) else {
-        return false;
-    };
+    let (bytes, resends) = reuse_settlement_proof(seats)?;
     if let Ok(mut sent) = settlements_sent().lock() {
         for seat in seats {
             sent.insert(
@@ -1172,8 +1301,7 @@ fn resend_settlement(seats: &[PreparedSeat], publish: &Publish) -> bool {
     tracing::debug!(member = %seats.first().map(|seat| hex::encode(seat.member)).unwrap_or_default(),
         ?shards, resends, bytes = bytes.len(),
         "storage settlements sent again alone, as the proof made before");
-    publish(bytes.to_vec());
-    true
+    Some(bytes)
 }
 
 /// Give back the settlements a proof that failed claimed.
@@ -1229,10 +1357,41 @@ fn note_published_alone(key: SettlementKey) {
     }
 }
 
-/// Why a settlement left a proof before it went out ([`batch_to_send`]).
+/// Whether the window of a seat's part for `epoch` has closed at `frame`
+/// or this node's later view of GLOBAL: its settlement's
+/// (`storage_seat::settlement_window`) and its seal's, which ends as the
+/// epoch it seals begins, at the same frame (`storage_epoch_proof::check`).
+/// GLOBAL refuses either half from then. The one rule for every part:
+/// queued, batched or sent again.
+pub(crate) fn epoch_window_closed(epoch: u64, frame: u64) -> bool {
+    crate::storage_snapshot::settlement_closed(epoch, frame)
+}
+
+/// The refusal of a storage job for `epoch` started once its window had
+/// closed ([`epoch_window_closed`]).
+pub(crate) fn window_closed_error(epoch: u64) -> String {
+    format!("{WINDOW_OF_EPOCH}{epoch}{HAS_CLOSED}")
+}
+
+/// Whether `error` is a [`window_closed_error`]; the seal report classifies
+/// by it (`crate::seal_report::Reason::classify`).
+pub(crate) fn names_window_closed(error: &str) -> bool {
+    error.contains(WINDOW_OF_EPOCH) && error.ends_with(HAS_CLOSED)
+}
+
+const WINDOW_OF_EPOCH: &str = "the window of epoch ";
+const HAS_CLOSED: &str = " has closed";
+
+/// Whether `seat`'s window has closed ([`epoch_window_closed`]).
+fn window_closed(seat: &PreparedSeat) -> bool {
+    epoch_window_closed(seat.part.epoch, 0)
+}
+
+/// Why a seat left a proof before it went out ([`batch_to_send`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftOut {
-    /// Its window has closed: GLOBAL refuses it.
+    /// Its window has closed ([`window_closed`]): GLOBAL refuses its
+    /// settlement and its seal.
     Closed,
     /// Committed GLOBAL state shows it settled at this frame: GLOBAL refuses
     /// it as a duplicate.
@@ -1252,14 +1411,15 @@ impl std::fmt::Display for LeftOut {
 }
 
 /// `seats`, a proof about to be made or sent again, rebuilt without each
-/// settlement that would make GLOBAL refuse it, and with it every other
-/// seat in it: one whose window has closed, one committed GLOBAL state
-/// shows settled ([`set_settled_view`]), and, in a proof of several, one
-/// that went out in a proof of its own ([`note_published_alone`]). A part
-/// that also seals keeps its seal. A settlement left out for going alone
-/// is returned apart, to prove alone, when its seat proves alone
-/// (`solo`); else it is dropped: a proof of several would skip it as
-/// already sent ([`claim_settlements`]). Proofs wait in their lane, and a
+/// part that would make GLOBAL refuse it, and with it every other seat in
+/// it: one whose window has closed, seal and settlement alike
+/// ([`window_closed`]), a settlement committed GLOBAL state shows settled
+/// ([`set_settled_view`]), and, in a proof of several, a settlement that
+/// went out in a proof of its own ([`note_published_alone`]). A part that
+/// also seals keeps its seal while its window is open. A settlement left
+/// out for going alone is returned apart, to prove alone, when its seat
+/// proves alone (`solo`); else it is dropped: a proof of several would
+/// skip it as already sent ([`claim_settlements`]). Proofs wait in their lane, and a
 /// worker's view of its slot may trail GLOBAL: re-sent batches carried
 /// seats settled 3 to 498 frames before, and GLOBAL refused each whole, so
 /// the open seats in them missed their window (mainnet, 2026-11-13). `None`
@@ -1271,14 +1431,21 @@ fn batch_to_send(seats: Vec<PreparedSeat>) -> Option<(Vec<PreparedSeat>, Vec<Pre
     let alone = published_alone().lock().ok().map(|alone| alone.clone());
     let (mut kept, mut apart, mut left) = (Vec::with_capacity(total), Vec::new(), Vec::new());
     for seat in seats {
+        let key = settlement_key(&seat);
+        if window_closed(&seat) {
+            left.push(format!(
+                "{}@{}: {}",
+                hex::encode(&key.1),
+                key.2,
+                LeftOut::Closed
+            ));
+            continue;
+        }
         if !seat.part.settles {
             kept.push(seat);
             continue;
         }
-        let key = settlement_key(&seat);
-        let why = if crate::storage_snapshot::settlement_closed(key.2, 0) {
-            Some(LeftOut::Closed)
-        } else if let Some(at) = view.as_ref().and_then(|view| view(&key.0, &key.1, key.2)) {
+        let why = if let Some(at) = view.as_ref().and_then(|view| view(&key.0, &key.1, key.2)) {
             Some(LeftOut::Settled(at))
         } else if settling > 1 && alone.as_ref().is_some_and(|alone| alone.contains(&key)) {
             Some(LeftOut::SentAlone)
@@ -1305,8 +1472,8 @@ fn batch_to_send(seats: Vec<PreparedSeat>) -> Option<(Vec<PreparedSeat>, Vec<Pre
         epochs.dedup();
         info!(member = %member.map(hex::encode).unwrap_or_default(), seats = total, kept = kept.len(),
             alone = apart.len(), ?epochs, left_out = ?left,
-            "storage epoch proof rebuilt before sending: left out settlements GLOBAL would refuse, which would make it refuse \
-             the proof whole; those sent alone before go alone");
+            "storage epoch proof rebuilt before sending: left out parts GLOBAL would refuse, which would make it refuse \
+             the proof whole (a closed window takes the seal too); settlements sent alone before go alone");
     }
     (!kept.is_empty() || !apart.is_empty()).then_some((kept, apart))
 }
@@ -1431,6 +1598,12 @@ fn settles_only_persistent(seat: &PreparedSeat) -> bool {
         && quil_types::consensus::persistent_storage_at(seat.claim.settle_epoch)
 }
 
+/// [`chunks_why`]'s proofs.
+#[cfg(test)]
+fn chunks(seats: Vec<PreparedSeat>, leaves: usize, bytes: usize) -> Vec<Vec<PreparedSeat>> {
+    chunks_why(seats, leaves, bytes).0
+}
+
 /// Split `seats` into the proofs to make: each solo part alone but a
 /// settlement on persistent storage's schedule, the others in chunks of at
 /// most `leaves` sealed leaves and `bytes` of parts, each shard once and one
@@ -1442,8 +1615,15 @@ fn settles_only_persistent(seat: &PreparedSeat) -> bool {
 /// to [`SETTLEMENT_PROOF_BYTES`] of proving memory and as many seats as
 /// each may share a proof with ([`proof_seats`]): one STARK carries them,
 /// where alone each took about 0.66 MB of GLOBAL's 4 MiB a frame (mainnet,
-/// 2026-11-09).
-fn chunks(seats: Vec<PreparedSeat>, leaves: usize, bytes: usize) -> Vec<Vec<PreparedSeat>> {
+/// 2026-11-09). Also returns why each proof of one seat went alone.
+fn chunks_why(
+    seats: Vec<PreparedSeat>,
+    leaves: usize,
+    bytes: usize,
+) -> (Vec<Vec<PreparedSeat>>, Alone) {
+    let mut alone = Alone::default();
+    // Why the last proof closed before a seat that could not join it.
+    let mut closed_for = None;
     let constrained = crate::storage_jobs::constrained_memory();
     let native = |seat: &PreparedSeat| {
         !seat.part.settles
@@ -1494,6 +1674,11 @@ fn chunks(seats: Vec<PreparedSeat>, leaves: usize, bytes: usize) -> Vec<Vec<Prep
         {
             // A part that seals and settles keeps its persistent settlement
             // AIR seat-sized, a memory-admitted proof of its own.
+            if seat.solo && !settling {
+                alone.solo += 1;
+            } else {
+                alone.seal_settle += 1;
+            }
             out.push(vec![seat]);
             continue;
         }
@@ -1517,13 +1702,20 @@ fn chunks(seats: Vec<PreparedSeat>, leaves: usize, bytes: usize) -> Vec<Vec<Prep
                     .map(proof_seats)
                     .min()
                     .unwrap_or(usize::MAX);
-        if !open.is_empty()
-            && (apart
-                || over_memory
-                || over_count
-                || weight + seat.weight() > leaf_limit
-                || size + part > budget)
-        {
+        let why = if apart {
+            Some(Cause::Apart)
+        } else if over_count {
+            Some(Cause::Bound)
+        } else if over_memory || weight + seat.weight() > leaf_limit || size + part > budget {
+            Some(Cause::Limits)
+        } else {
+            None
+        };
+        if let (false, Some(why)) = (open.is_empty(), why) {
+            if open.len() == 1 {
+                alone.count(why);
+            }
+            closed_for = Some(why);
             out.push(std::mem::take(&mut open));
             (weight, size) = (0, 0);
         }
@@ -1532,9 +1724,102 @@ fn chunks(seats: Vec<PreparedSeat>, leaves: usize, bytes: usize) -> Vec<Vec<Prep
         open.push(seat);
     }
     if !open.is_empty() {
+        if open.len() == 1 {
+            alone.count(closed_for.unwrap_or(Cause::Only));
+        }
         out.push(open);
     }
-    out
+    (out, alone)
+}
+
+/// The seats in each of `proofs`, for [`log_batching`].
+fn seats_in(proofs: &[Vec<PreparedSeat>]) -> Vec<usize> {
+    proofs.iter().map(Vec::len).collect()
+}
+
+/// Why each proof of one seat a batching decision made went alone
+/// ([`log_batching`]), by cause.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Alone {
+    /// No other seat due could share its proof.
+    only: usize,
+    /// A part sent alone (`solo`) that is no settlement on persistent
+    /// storage's schedule: it proves alone by design.
+    solo: usize,
+    /// A part that seals and settles on persistent storage's schedule: it
+    /// proves alone by design ([`chunks_why`]).
+    seal_settle: usize,
+    /// A settlement before persistent storage's schedule: one a proof.
+    unscheduled: usize,
+    /// A settlement whose proofs may hold fewer seats ([`proof_seats`]):
+    /// halved after a proof too large, or alone after one that failed.
+    bound: usize,
+    /// The seat beside it was of another epoch, the same shard, or another
+    /// kind of part.
+    apart: usize,
+    /// The seat beside it would have gone over a proof's proving memory,
+    /// sealed leaves or message bytes.
+    limits: usize,
+}
+
+/// Why a proof closed before a seat that could not join it ([`Alone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    Only,
+    Bound,
+    Apart,
+    Limits,
+}
+
+impl Alone {
+    fn count(&mut self, cause: Cause) {
+        let count = match cause {
+            Cause::Only => &mut self.only,
+            Cause::Bound => &mut self.bound,
+            Cause::Apart => &mut self.apart,
+            Cause::Limits => &mut self.limits,
+        };
+        *count += 1;
+    }
+}
+
+impl std::fmt::Display for Alone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let causes = [
+            ("only", self.only),
+            ("solo", self.solo),
+            ("seal_settle", self.seal_settle),
+            ("unscheduled", self.unscheduled),
+            ("bound", self.bound),
+            ("apart", self.apart),
+            ("limits", self.limits),
+        ];
+        let mut any = false;
+        for (cause, count) in causes.into_iter().filter(|(_, count)| *count > 0) {
+            write!(f, "{}{cause}={count}", if any { " " } else { "" })?;
+            any = true;
+        }
+        if !any {
+            write!(f, "none")?;
+        }
+        Ok(())
+    }
+}
+
+/// Log one batching decision of `member`'s seats (`route`: how they were
+/// gathered): the seats due, the proofs made of them (`seats` in each),
+/// the seats in each proof of several and why each proof of one went alone
+/// (`alone`).
+fn log_batching(route: &'static str, member: &[u8; 32], due: usize, seats: &[usize], alone: Alone) {
+    let together: Vec<usize> = seats.iter().copied().filter(|&n| n > 1).collect();
+    let single = seats.iter().filter(|&&n| n == 1).count();
+    info!(member = %hex::encode(member), route, due, proofs = seats.len(), together = ?together,
+        alone = single, why_alone = %alone,
+        "storage epoch proof batching: the member's seats due together, the proofs made of them, the seats in each proof \
+         of several, and why each proof of one went alone. A proof of one takes more of GLOBAL's seal bytes a seat; \
+         only: no other seat due could share it; solo, seal_settle, unscheduled: such parts prove alone; bound: halved \
+         or stopped after a proof too large or failed; apart, limits: another epoch, the same shard or a memory, leaf or \
+         byte bound");
 }
 
 /// Proving memory a proof of several settlements takes per seat beyond
@@ -1632,31 +1917,258 @@ pub fn prove(seats: Vec<PreparedSeat>) -> Result<Vec<u8>> {
     .to_canonical_bytes())
 }
 
-/// How long after a seat's proof went out a retried part for it is dropped.
+/// How long after a seat's proof went out a retried part for it is dropped,
+/// unless that proof failed or GLOBAL refuses it ([`Stamped`]).
 const RECENTLY_PROVED: Duration = Duration::from_secs(60);
 
-/// When each member's seat parts were last proved, by member and part.
-fn proved() -> &'static Mutex<HashMap<([u8; 32], SeatKey), Instant>> {
-    static PROVED: OnceLock<Mutex<HashMap<([u8; 32], SeatKey), Instant>>> = OnceLock::new();
+/// A proof's seats as its message names them, sorted: each part's shard,
+/// the epoch it settles, and whether it seals and settles.
+type ProofSeats = Vec<(Vec<u8>, u64, bool, bool)>;
+
+/// A published proof's id: the SHA3-256 of its bytes, the request a
+/// transport bundle carries. Its stamps are keyed by it
+/// ([`publish_stamped`]), and a transport giving the proof up names it
+/// alike ([`note_proof_abandoned`]). Two copies of the same bytes are one
+/// proof: a settlement sent again goes as the bytes made before.
+pub type ProofId = [u8; 32];
+
+/// The id of the proof published as `bytes` ([`ProofId`]).
+pub fn proof_id(bytes: &[u8]) -> ProofId {
+    use sha3::Digest;
+    sha3::Sha3_256::digest(bytes).into()
+}
+
+/// The proof a seat's stamp is of: one being made, by its number, or one
+/// published, by its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StampedBy {
+    Making(u64),
+    Sent(ProofId),
+}
+
+/// When each member's seat parts were proved, by member and part: one
+/// stamp per proof covering the part, so each proof sets, re-keys and
+/// takes back only its own. One stamp per part, its proof named by its
+/// seat list, let a proof given up take back a later proof's stamps of the
+/// same seats, and kept a proof's stamps it no longer carried (read,
+/// 2026-11-23).
+type ProvedSeats = HashMap<([u8; 32], SeatKey), Vec<(Instant, StampedBy)>>;
+
+fn proved() -> &'static Mutex<ProvedSeats> {
+    static PROVED: OnceLock<Mutex<ProvedSeats>> = OnceLock::new();
     PROVED.get_or_init(Default::default)
 }
 
-fn note_proved(seats: &[PreparedSeat]) {
+/// Take back the stamps of `member`'s proof `by`, and every stamp lapsed.
+fn take_back(proved: &mut ProvedSeats, member: &[u8; 32], by: StampedBy) {
+    proved.retain(|(of, _), stamps| {
+        stamps.retain(|(at, of_proof)| {
+            at.elapsed() < RECENTLY_PROVED && !(of == member && *of_proof == by)
+        });
+        !stamps.is_empty()
+    });
+}
+
+#[cfg(test)]
+fn named_seats(seats: &[PreparedSeat]) -> ProofSeats {
+    named_proof_seats(seats.iter().map(|seat| &seat.part))
+}
+
+/// The seats a proof's message names (`StorageEpochProof::seats`), sorted:
+/// each part's shard, the epoch it settles, and whether it seals and
+/// settles. A transport reads a proof's seats alike.
+pub fn named_proof_seats<'a>(
+    parts: impl IntoIterator<Item = &'a SeatProof>,
+) -> Vec<(Vec<u8>, u64, bool, bool)> {
+    let mut named: ProofSeats = parts
+        .into_iter()
+        .map(|part| {
+            let filter = part.shard_filter.clone();
+            (filter, part.epoch, part.seals, part.settles)
+        })
+        .collect();
+    named.sort_unstable();
+    named
+}
+
+/// A proof made: its member and seats.
+#[cfg(test)]
+type MadeProof = ([u8; 32], Arc<ProofSeats>);
+
+/// Each proof made ([`note_proved`]), by member: tests see a proof made of
+/// seats whose fake leaves fail to prove, the stamps going with it.
+#[cfg(test)]
+fn proofs_made() -> &'static Mutex<Vec<MadeProof>> {
+    static MADE: OnceLock<Mutex<Vec<MadeProof>>> = OnceLock::new();
+    MADE.get_or_init(Default::default)
+}
+
+/// Stamp `seats` proved now by one proof, whose stamps it returns.
+fn note_proved(seats: &[PreparedSeat]) -> Stamped {
+    static MAKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let by = StampedBy::Making(MAKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let at = Instant::now();
+    #[cfg(test)]
+    if let (Some(seat), Ok(mut made)) = (seats.first(), proofs_made().lock()) {
+        made.push((seat.member, Arc::new(named_seats(seats))));
+    }
     if let Ok(mut proved) = proved().lock() {
-        proved.retain(|_, at| at.elapsed() < RECENTLY_PROVED);
+        proved.retain(|_, stamps| {
+            stamps.retain(|(at, _)| at.elapsed() < RECENTLY_PROVED);
+            !stamps.is_empty()
+        });
         for seat in seats {
-            proved.insert((seat.member, seat.key()), Instant::now());
+            proved
+                .entry((seat.member, seat.key()))
+                .or_default()
+                .push((at, by));
+        }
+    }
+    Stamped {
+        member: seats.first().map(|seat| seat.member).unwrap_or_default(),
+        by,
+        at,
+        kept: false,
+    }
+}
+
+/// Note that this node's transport gave up `member`'s proof `proof`
+/// ([`proof_id`] of the bytes it was published as) unsettled: GLOBAL
+/// refuses it whole, a seat beside the others settled or sealed already;
+/// every archive refused it for good; a full retry queue dropped it; or a
+/// later proof superseded it. The one call for each such path: the stamps
+/// that proof set are taken back, and its seats' retries go at once, while
+/// another proof's stamps of the same seats stay; stamped proved, each was
+/// dropped for a minute, and one sent near its window's end missed it.
+pub fn note_proof_abandoned(member: &[u8; 32], proof: &ProofId) {
+    if let Ok(mut proved) = proved().lock() {
+        take_back(&mut proved, member, StampedBy::Sent(*proof));
+    }
+}
+
+/// A proof's stamps on its seats ([`note_proved`]), taken back unless it
+/// was published ([`publish_stamped`]): one that failed, was dropped, left
+/// every seat out or found them all claimed settles none, and its workers
+/// send each again alone at once.
+#[must_use = "dropped unpublished, it takes its stamps back"]
+struct Stamped {
+    member: [u8; 32],
+    by: StampedBy,
+    /// When its proof stamped its seats.
+    at: Instant,
+    kept: bool,
+}
+
+/// Publish `bytes`, the proof of the seats `carried` (the parts its
+/// message names), whose job `stamped` its seats as it began: its stamps
+/// are first keyed to the message ([`proof_id`]) and to those seats,
+/// keeping their time, so a transport giving the message up takes back
+/// exactly them ([`note_proof_abandoned`]). The one way a proof job
+/// publishes: after stamping, the job may leave seats out or cut one to
+/// its seal half ([`rebuilt`], [`claim_settlements`]), and a settlement
+/// sent again goes as the bytes made before ([`resend_settlement`]);
+/// keyed as queued, such stamps outlived the message given up (read,
+/// 2026-11-23).
+fn publish_stamped(mut stamped: Stamped, carried: &[SeatKey], bytes: Vec<u8>, publish: &Publish) {
+    let sent = StampedBy::Sent(proof_id(&bytes));
+    if let Ok(mut proved) = proved().lock() {
+        take_back(&mut proved, &stamped.member, stamped.by);
+        if stamped.at.elapsed() < RECENTLY_PROVED {
+            for key in carried {
+                let stamps = proved.entry((stamped.member, key.clone())).or_default();
+                match stamps.iter_mut().find(|(_, by)| *by == sent) {
+                    // The same bytes went out before: stamped from now.
+                    Some((at, _)) => *at = (*at).max(stamped.at),
+                    None => stamps.push((stamped.at, sent)),
+                }
+            }
+        }
+    }
+    stamped.by = sent;
+    stamped.kept = true;
+    publish(bytes);
+}
+
+impl Drop for Stamped {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        if let Ok(mut proved) = proved().lock() {
+            take_back(&mut proved, &self.member, self.by);
         }
     }
 }
 
+/// Whether a proof covering `seat` went out within [`RECENTLY_PROVED`] or
+/// is on its way ([`Proving`]).
 fn recently_proved(seat: &PreparedSeat) -> bool {
     let key = seat.key();
-    proved().lock().is_ok_and(|proved| {
-        proved.iter().any(|((member, proved_key), at)| {
-            *member == seat.member && proved_key.overlaps(&key) && at.elapsed() < RECENTLY_PROVED
+    let held = proving().lock().is_ok_and(|proving| {
+        proving
+            .keys()
+            .any(|(member, held)| *member == seat.member && held.overlaps(&key))
+    });
+    held || proved().lock().is_ok_and(|proved| {
+        proved.iter().any(|((member, proved_key), stamps)| {
+            *member == seat.member
+                && proved_key.overlaps(&key)
+                && stamps.iter().any(|(at, _)| at.elapsed() < RECENTLY_PROVED)
         })
     })
+}
+
+/// Seats by member and part, each with the [`Proving`] holds on it.
+type HeldSeats = HashMap<([u8; 32], SeatKey), usize>;
+
+/// The seats proofs are being made of.
+fn proving() -> &'static Mutex<HeldSeats> {
+    static PROVING: OnceLock<Mutex<HeldSeats>> = OnceLock::new();
+    PROVING.get_or_init(Default::default)
+}
+
+/// A proof's hold on its seats ([`recently_proved`]), taken under the lock
+/// that removes its parts from their collection or gather and released when
+/// the last proof job sharing it ends: published, failed or dropped. A part
+/// sent again meanwhile is dropped, as the proof covers it. Taken only as
+/// the proof was queued, a retry let in between proved its seat twice: four
+/// archives refused the proof of two seats as one seat's duplicate, and the
+/// other seat's resend came a frame after its window (devnet, 2026-11-22).
+struct Proving {
+    seats: Vec<([u8; 32], SeatKey)>,
+    held: bool,
+}
+
+impl Proving {
+    fn hold(seats: &[PreparedSeat]) -> Arc<Proving> {
+        let seats: Vec<([u8; 32], SeatKey)> =
+            seats.iter().map(|seat| (seat.member, seat.key())).collect();
+        let held = proving().lock().is_ok_and(|mut proving| {
+            for key in &seats {
+                *proving.entry(key.clone()).or_default() += 1;
+            }
+            true
+        });
+        Arc::new(Proving { seats, held })
+    }
+}
+
+impl Drop for Proving {
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        if let Ok(mut proving) = proving().lock() {
+            for key in &self.seats {
+                if let Some(count) = proving.get_mut(key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        proving.remove(key);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A member's parts being collected for one proof.
@@ -1945,12 +2457,16 @@ fn proved_alone(seat: &PreparedSeat) -> bool {
 }
 
 /// The proofs to make of a member's seals sent again together
-/// ([`gather_seals`]): in [`chunks`], as a collection's.
+/// ([`gather_seals`]): in [`chunks_why`], as a collection's.
 fn seal_retry_proofs(mut parts: Vec<PreparedSeat>) -> Vec<Vec<PreparedSeat>> {
     for part in &mut parts {
         part.solo = false;
     }
-    let proofs = chunks(parts, chunk_leaves(), chunk_bytes());
+    let (member, due) = (parts.first().map(|seat| seat.member), parts.len());
+    let (proofs, alone) = chunks_why(parts, chunk_leaves(), chunk_bytes());
+    if let Some(member) = member {
+        log_batching("seals sent again", &member, due, &seats_in(&proofs), alone);
+    }
     for proof in &proofs {
         seal_proof_made(proof, proof.len() > 1);
     }
@@ -1959,14 +2475,31 @@ fn seal_retry_proofs(mut parts: Vec<PreparedSeat>) -> Vec<Vec<PreparedSeat>> {
 
 /// The proofs to make of a member's settlements sent alone together: those
 /// on persistent storage's schedule that may still share a proof
-/// ([`proof_seats`]) in [`chunks`], one epoch each, ordered by epoch and
+/// ([`proof_seats`]) in [`chunks_why`], one epoch each, ordered by epoch and
 /// shard so that sent again unchanged they make the same proof
 /// ([`reuse_settlement_proof`]); the others one each, as before persistent
 /// storage. Each proof of several counts a send of each of its
 /// settlements, taken back if every archive refused it for room each time
 /// ([`note_archive_answer`]); a group sent [`BATCHED_SETTLEMENT_SENDS`]
-/// times goes in proofs of half as many seats.
-fn settlement_proofs_to_make(mut parts: Vec<PreparedSeat>) -> Vec<Vec<PreparedSeat>> {
+/// times goes in proofs of half as many seats. Logs the decision
+/// ([`log_batching`]).
+fn settlement_proofs_to_make(parts: Vec<PreparedSeat>) -> Vec<Vec<PreparedSeat>> {
+    let (member, due) = (parts.first().map(|seat| seat.member), parts.len());
+    let (proofs, alone) = plan_settlements(parts);
+    if let Some(member) = member {
+        log_batching(
+            "settlements sent alone",
+            &member,
+            due,
+            &seats_in(&proofs),
+            alone,
+        );
+    }
+    proofs
+}
+
+/// [`settlement_proofs_to_make`], and why each proof of one seat went alone.
+fn plan_settlements(mut parts: Vec<PreparedSeat>) -> (Vec<Vec<PreparedSeat>>, Alone) {
     parts.sort_by(|a, b| {
         (a.part.epoch, &a.part.shard_filter).cmp(&(b.part.epoch, &b.part.shard_filter))
     });
@@ -1986,7 +2519,17 @@ fn settlement_proofs_to_make(mut parts: Vec<PreparedSeat>) -> Vec<Vec<PreparedSe
     let (together, apart): (Vec<PreparedSeat>, Vec<PreparedSeat>) = parts
         .into_iter()
         .partition(|seat| settles_only_persistent(seat) && proof_seats(seat) > 1);
-    let mut proofs = chunks(together, chunk_leaves(), chunk_bytes());
+    let only = together.len() + apart.len() == 1;
+    let (mut proofs, mut alone) = chunks_why(together, chunk_leaves(), chunk_bytes());
+    for seat in &apart {
+        if only {
+            alone.only += 1;
+        } else if !settles_only_persistent(seat) {
+            alone.unscheduled += 1;
+        } else {
+            alone.bound += 1;
+        }
+    }
     if let Ok(mut batching) = batching().lock() {
         for proof in proofs.iter().filter(|proof| proof.len() > 1) {
             for seat in proof {
@@ -2000,7 +2543,7 @@ fn settlement_proofs_to_make(mut parts: Vec<PreparedSeat>) -> Vec<Vec<PreparedSe
         }
     }
     proofs.extend(apart.into_iter().map(|seat| vec![seat]));
-    proofs
+    (proofs, alone)
 }
 
 /// Gather `seat`, a settlement sent alone, with the member's others sent
@@ -2019,15 +2562,17 @@ fn gather_settlement(seat: PreparedSeat, publish: Publish) {
     );
 }
 
+/// Each member's seals sent again, gathered ([`gather_seals`]).
+fn seal_gathers() -> &'static Mutex<HashMap<[u8; 32], SettlementGather>> {
+    static GATHERS: OnceLock<Mutex<HashMap<[u8; 32], SettlementGather>>> = OnceLock::new();
+    GATHERS.get_or_init(Default::default)
+}
+
 /// Gather `seat`, a seal sent again whose last proof every archive refused
 /// for room, with the member's others sent within [`SETTLEMENT_GATHER`]
 /// (its workers' retry clocks run from one proof's publication), then
 /// prove them ([`seal_retry_proofs`]).
 fn gather_seals(seat: PreparedSeat, publish: Publish) {
-    fn seal_gathers() -> &'static Mutex<HashMap<[u8; 32], SettlementGather>> {
-        static GATHERS: OnceLock<Mutex<HashMap<[u8; 32], SettlementGather>>> = OnceLock::new();
-        GATHERS.get_or_init(Default::default)
-    }
     gather(seal_gathers(), seat, publish, seal_retry_proofs);
 }
 
@@ -2046,6 +2591,13 @@ fn gather(
             prove_and_publish(vec![seat], publish);
             return;
         };
+        // A seal sent again while the gather that took it is being proved:
+        // read under the lock the gather's proof takes its hold in.
+        if seat.part.seals && recently_proved(&seat) {
+            tracing::debug!(member = %hex::encode(seat.member), shard = %hex::encode(&seat.part.shard_filter),
+                "storage epoch proof part retried while its proof may still be on its way; dropped");
+            return;
+        }
         let start = !gathers.contains_key(&member);
         let gather = gathers.entry(member).or_insert_with(|| SettlementGather {
             parts: Vec::new(),
@@ -2063,15 +2615,15 @@ fn gather(
             .name("settle-gather".into())
             .spawn(move || {
                 std::thread::sleep(SETTLEMENT_GATHER);
-                let Some(gather) = gathers
-                    .lock()
-                    .ok()
-                    .and_then(|mut gathers| gathers.remove(&member))
-                else {
+                let Some((gather, held)) = gathers.lock().ok().and_then(|mut gathers| {
+                    let gather = gathers.remove(&member)?;
+                    let held = Proving::hold(&gather.parts);
+                    Some((gather, held))
+                }) else {
                     return;
                 };
                 for proof in plan(gather.parts) {
-                    prove_and_publish(proof, gather.publish.clone());
+                    prove_held(proof, gather.publish.clone(), held.clone());
                 }
             })
             .expect("spawn a storage settlement gather thread");
@@ -2106,16 +2658,29 @@ pub fn deliver(message: SeatMessage, publish: Publish) {
                     // covers it.
                     return;
                 }
+                // Read, and the part held ([`Proving`]), under the lock a
+                // collection's proof takes its hold in ([`watch`]): held
+                // only as its proof was queued, a copy sent again meanwhile
+                // was proved beside it.
+                let held =
+                    (!recently_proved(&seat)).then(|| Proving::hold(std::slice::from_ref(&seat)));
                 drop(collections);
-                if recently_proved(&seat) {
+                let Some(held) = held else {
                     tracing::debug!(member = %hex::encode(seat.member), shard = %hex::encode(&seat.part.shard_filter),
                         "storage epoch proof part retried while its proof may still be on its way; dropped");
                     return;
-                }
+                };
                 if proved_alone(&seat) {
                     seal_proof_made(std::slice::from_ref(&seat), false);
-                    prove_and_publish(vec![seat], publish);
+                    let alone = Alone {
+                        solo: 1,
+                        ..Alone::default()
+                    };
+                    log_batching("part sent alone", &seat.member, 1, &[1], alone);
+                    prove_held(vec![seat], publish, held);
                 } else {
+                    // A gather takes its own hold, under its lock.
+                    drop(held);
                     gather_seals(seat, publish);
                 }
                 return;
@@ -2225,6 +2790,7 @@ fn watch(member: [u8; 32]) {
             continue;
         }
         let collection = collections.remove(&member).expect("present");
+        let held = Proving::hold(&collection.parts);
         drop(collections);
         let missing: Vec<String> = collection
             .announced
@@ -2239,8 +2805,12 @@ fn watch(member: [u8; 32]) {
         if collection.parts.is_empty() {
             return;
         }
-        for chunk in chunks(join_halves(collection.parts), chunk_leaves(), chunk_bytes()) {
-            prove_and_publish(chunk, collection.publish.clone());
+        let parts = join_halves(collection.parts);
+        let due = parts.len();
+        let (proofs, alone) = chunks_why(parts, chunk_leaves(), chunk_bytes());
+        log_batching("collection", &member, due, &seats_in(&proofs), alone);
+        for chunk in proofs {
+            prove_held(chunk, collection.publish.clone(), held.clone());
         }
         return;
     }
@@ -2385,13 +2955,22 @@ fn proof_reservation(seats: &[PreparedSeat], persistent: bool) -> Result<u64> {
 /// proofs, and its memory never waits behind seals
 /// (`crate::storage_jobs::reserve_settlement`).
 fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
-    note_proved(&seats);
+    let held = Proving::hold(&seats);
+    prove_held(seats, publish, held);
+}
+
+/// [`prove_and_publish`], `held` ([`Proving`]) until its job ends.
+fn prove_held(seats: Vec<PreparedSeat>, publish: Publish, held: Arc<Proving>) {
+    let stamped = note_proved(&seats);
     let alone = seats
         .iter()
         .all(|seat| seat.solo && seat.part.settles && !seat.part.seals);
     let persistent = persistent_schedule(&seats);
     let lane = proof_lane(&seats, alone, persistent);
     crate::storage_jobs::spawn(&lane, "member epoch proof", move || {
+        let _held = held;
+        // Dropped before the hold, unpublished, it takes its stamps back.
+        let stamped = stamped;
         // Queued in its lane, or sent again, a proof leaves out what would
         // make GLOBAL refuse it whole.
         let Some(seats) = rebuilt(seats, &publish) else {
@@ -2399,7 +2978,9 @@ fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
         };
         // Sent again from the same part, a settlement alone goes as the
         // proof made of it before: nothing is proved again.
-        if alone && resend_settlement(&seats, &publish) {
+        if let Some(bytes) = alone.then(|| resend_settlement(&seats)).flatten() {
+            let carried: Vec<SeatKey> = seats.iter().map(PreparedSeat::key).collect();
+            publish_stamped(stamped, &carried, bytes.to_vec(), &publish);
             return Ok(());
         }
         let bytes = proof_reservation(&seats, persistent)?;
@@ -2414,6 +2995,9 @@ fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
         };
         let (seats, claimed) = claim_settlements(seats);
         if seats.is_empty() {
+            // Claimed by a proof on its way, which covers them with stamps
+            // of its own: kept, these outlived that proof given up (read,
+            // 2026-11-23).
             return Ok(());
         }
         let kept = alone.then(|| parts_digest(&seats));
@@ -2451,6 +3035,7 @@ fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
         let together =
             (count > 1 && seats.iter().all(settles_only_persistent)).then(|| seats.clone());
         let alone_key = alone_in(&seats);
+        let carried: Vec<SeatKey> = seats.iter().map(PreparedSeat::key).collect();
         let proof = prove(seats);
         watch.finish();
         match proof {
@@ -2473,7 +3058,7 @@ fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
                 if let Some(parts) = kept {
                     keep_settlement_proof(parts, &proved, &bytes);
                 }
-                publish(bytes);
+                publish_stamped(stamped, &carried, bytes, &publish);
                 if let Some(key) = alone_key {
                     note_published_alone(key);
                 }
@@ -2612,6 +3197,188 @@ mod tests {
         part
     }
 
+    /// The registry-view wait's edges: the last view and the last frame it
+    /// holds at, the first it ends at, a view not yet pulled, a registry not
+    /// pulled, and frames outside the window.
+    #[test]
+    fn a_settlement_view_wait_ends_at_its_window_start_and_closing_frames() {
+        use ViewWait::{Before, Held, Overrun, Synced};
+        let epoch = 5;
+        let (from, until) =
+            quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let closing = until - settle_closing_frames();
+        let at = from + 1;
+        // The last view short of the start, the first at it; no view yet;
+        // no pull; the last frame before closing, the first closing frame;
+        // the frames on either side of the window.
+        for (frame, pulled, view, want) in [
+            (at, true, Some(from - 1), Held),
+            (at, true, Some(from), Synced),
+            (at, true, None, Held),
+            (at, false, None, Synced),
+            (closing - 1, true, Some(from - 1), Held),
+            (closing, true, Some(from - 1), Overrun),
+            (closing, true, None, Overrun),
+            (from - 1, true, None, Before),
+            (from - 1, true, Some(from), Synced),
+            (until, true, None, Synced),
+        ] {
+            assert_eq!(
+                settlement_view_wait(epoch, frame, pulled, view),
+                want,
+                "VIEW-WAIT at frame {frame} (window {from}..{until}, closing from {closing}), \
+                 pulled {pulled}, view {view:?}"
+            );
+        }
+    }
+
+    /// A waiting settlement asks for an early pull only while the committed
+    /// view is short of its window's start. Once the committed view reaches
+    /// it, a pull already did and the registry's refresh from that pull is
+    /// awaited: no pull is asked, and the wait's line says so. Where this
+    /// process takes no early pulls, the line names the periodic pull.
+    #[test]
+    fn a_settlement_wait_asks_a_pull_only_while_the_committed_view_is_short() {
+        use crate::global_view_refresh::{Reason, ViewRefresh};
+        let epoch = 5;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        for (key, committed, enabled, asked, awaits) in [
+            (1u8, from - 1, true, true, "an early registry pull is asked"),
+            (2, from, true, false, "refresh from that pull is awaited"),
+            (3, from - 1, false, false, "next periodic registry pull"),
+        ] {
+            let refresh = ViewRefresh::default();
+            if enabled {
+                refresh.enable(quil_types::consensus::epoch_length_frames());
+            }
+            refresh.note_registry_pulled();
+            refresh.note_registry_view(from - 1);
+            refresh.settle(committed);
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = {
+                let lines = lines.clone();
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::INFO)
+                    .with_ansi(false)
+                    .with_writer(move || LineSink(lines.clone()))
+                    .finish()
+            };
+            let ready = tracing::subscriber::with_default(subscriber, || {
+                settlement_view_ready(
+                    &[key; 32],
+                    &[0x5A; 35],
+                    epoch,
+                    from + 1,
+                    refresh.registry_view(),
+                    &refresh,
+                )
+            });
+            let logged = String::from_utf8_lossy(&lines.lock().unwrap()).into_owned();
+            assert!(
+                !ready,
+                "premise: the settlement waits (view {}, window start {from})",
+                from - 1
+            );
+            assert_eq!(
+                refresh.requested(Reason::StorageRecordAwaited).is_some(),
+                asked,
+                "WAIT-ASK: committed view {committed}, window start {from}, early pulls {enabled}"
+            );
+            assert!(
+                logged.contains("storage settlement waits for this node's registry view")
+                    && logged.contains(awaits),
+                "WAIT-LINE: committed view {committed}, early pulls {enabled}, want {awaits:?}: {logged}"
+            );
+        }
+    }
+
+    /// The frame a seat's check runs at can fall back below the window's
+    /// start after a wait began (a devnet saw it in every seat-epoch):
+    /// that frame leaves the wait alone. With the view short throughout,
+    /// one wait line and no end; the view reaching the start ends it,
+    /// counting from the frame it began at.
+    #[test]
+    fn a_frame_falling_back_before_its_window_leaves_a_settlement_wait_alone() {
+        use crate::global_view_refresh::ViewRefresh;
+        let epoch = 5;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let (member, filter) = ([0xB4; 32], [0x5B; 35]);
+        let refresh = ViewRefresh::default();
+        refresh.note_registry_pulled();
+        refresh.note_registry_view(from - 1);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = {
+            let lines = lines.clone();
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(move || LineSink(lines.clone()))
+                .finish()
+        };
+        let logged = || String::from_utf8_lossy(&lines.lock().unwrap()).into_owned();
+        let waits = "storage settlement waits for this node's registry view";
+        let goes = "storage settlement goes";
+        tracing::subscriber::with_default(subscriber, || {
+            let ready = |frame: u64| {
+                settlement_view_ready(
+                    &member,
+                    &filter,
+                    epoch,
+                    frame,
+                    refresh.registry_view(),
+                    &refresh,
+                )
+            };
+            assert!(
+                !ready(from + 3),
+                "premise: the settlement waits at {}",
+                from + 3
+            );
+            ready(from - 1);
+            assert!(
+                !ready(from + 4),
+                "FELL-BACK-SENT: the view {} is short of the window start {from}",
+                from - 1
+            );
+            let seen = logged();
+            assert!(
+                seen.matches(waits).count() == 1 && !seen.contains(goes),
+                "FELL-BACK-ENDED: frames {}, {}, {} with the view {} short of {from}: \
+                 want one wait line and no end: {seen}",
+                from + 3,
+                from - 1,
+                from + 4,
+                from - 1
+            );
+            refresh.note_registry_view(from);
+            assert!(
+                ready(from + 6),
+                "premise: the view reached the window start"
+            );
+        });
+        let seen = logged();
+        assert!(
+            seen.matches(goes).count() == 1 && seen.contains("waited_frames=3"),
+            "FELL-BACK-RESTARTED: the wait began at {}, ended at {}: {seen}",
+            from + 3,
+            from + 6
+        );
+    }
+
+    /// Collects a test's log lines.
+    struct LineSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LineSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// Once persistent storage holds, a member's settlements of one epoch go
     /// in one proof, collected or sent alone: each alone took about 0.66 MB
     /// of GLOBAL's 4 MiB a frame, and at a settlement window's opening
@@ -2650,6 +3417,61 @@ mod tests {
         assert!(estimate
             .iter()
             .all(|bytes| bytes.as_ref().is_ok_and(|&b| b > 0)));
+    }
+
+    /// Each batching decision names why each proof of one seat went alone:
+    /// 91% of the proofs an archive took proved one seat (2026-11-21), and
+    /// no line told why ([`log_batching`]).
+    #[test]
+    fn a_batching_decision_names_why_each_proof_of_one_went_alone() {
+        let mut joint = sealing_and_settling(15);
+        joint.part.epoch = 1500;
+        joint.claim.settle_epoch = 1500;
+        joint.claim.seal_epoch = 1502;
+        let parts = vec![
+            settling(11, 1500, false),
+            settling(12, 1500, true),
+            settling(13, 1501, true),
+            joint,
+        ];
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
+        let (proofs, alone) = chunks_why(parts, 24, chunk_bytes());
+        let (_, only) = chunks_why(vec![settling(16, 1500, true)], 24, chunk_bytes());
+        let member = settlements_of(0x57, &[(1, 1500), (2, 1500), (3, 1500)]);
+        stop_batching(&[settlement_key(&member[2])]);
+        let (planned, planned_alone) = plan_settlements(member);
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(None);
+        eprintln!("REACH why-alone {alone} | {only} | {planned_alone}");
+        assert_eq!(seats_in(&proofs), vec![1, 2, 1], "premise: the proofs made");
+        assert_eq!(
+            alone,
+            Alone {
+                seal_settle: 1,
+                apart: 1,
+                ..Alone::default()
+            },
+            "WHY-ALONE: a proof of one went alone for a cause the line does not name"
+        );
+        assert_eq!(
+            only,
+            Alone {
+                only: 1,
+                ..Alone::default()
+            },
+            "WHY-ALONE: the only seat due was named another cause"
+        );
+        assert_eq!(
+            (seats_in(&planned), planned_alone),
+            (
+                vec![2, 1],
+                Alone {
+                    bound: 1,
+                    ..Alone::default()
+                }
+            ),
+            "WHY-ALONE: a settlement bound to proofs of one was named another cause"
+        );
+        assert_eq!(planned_alone.to_string(), "bound=1");
     }
 
     /// A proof carries one epoch's parts: GLOBAL refuses it whole once its
@@ -3120,6 +3942,36 @@ mod tests {
         }
     }
 
+    /// Stamp `seats` proved by a proof published ([`note_proved`]).
+    fn stamp_published(seats: &[PreparedSeat]) {
+        publish_as(seats, b"a proof");
+    }
+
+    /// Stamp `seats` proved by a proof published as `bytes`, as a proof job
+    /// does ([`publish_stamped`]).
+    fn publish_as(seats: &[PreparedSeat], bytes: &[u8]) {
+        let carried: Vec<SeatKey> = seats.iter().map(PreparedSeat::key).collect();
+        let publish: Publish = Arc::new(|_| {});
+        publish_stamped(note_proved(seats), &carried, bytes.to_vec(), &publish);
+    }
+
+    /// Give up the proof of `seats` published as `bytes`, as this node's
+    /// transport does ([`note_proof_abandoned`]).
+    fn give_up(seats: &[PreparedSeat], bytes: &[u8]) {
+        let member = seats.first().map(|seat| seat.member).unwrap_or_default();
+        note_proof_abandoned(&member, &proof_id(bytes));
+    }
+
+    /// Whether a proof was made of `part` ([`proofs_made`]).
+    fn proof_made(part: &PreparedSeat) -> bool {
+        let named = named_seats(std::slice::from_ref(part)).remove(0);
+        proofs_made()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(member, seats)| *member == part.member && seats.contains(&named))
+    }
+
     /// Settlements a member's workers send alone at once are gathered and
     /// proved in one proof.
     #[test]
@@ -3138,11 +3990,11 @@ mod tests {
             deliver(SeatMessage::Part(part.clone()), publish.clone());
         }
         let deadline = Instant::now() + SETTLEMENT_GATHER + Duration::from_secs(30);
-        while !parts.iter().all(recently_proved) && Instant::now() < deadline {
+        while !parts.iter().all(proof_made) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(
-            parts.iter().all(recently_proved),
+            parts.iter().all(proof_made),
             "the gathered settlements were not proved"
         );
         let batching = batching().lock().unwrap();
@@ -3439,7 +4291,7 @@ mod tests {
         let mut first = seat(201, 1, false);
         first.member = [201; 32];
         assert!(!recently_proved(&first));
-        note_proved(std::slice::from_ref(&first));
+        stamp_published(std::slice::from_ref(&first));
         assert!(recently_proved(&first));
         let mut settling = first.clone();
         settling.part.seals = false;
@@ -3450,7 +4302,7 @@ mod tests {
         let mut combined = seat(203, 1, false);
         combined.member = [203; 32];
         combined.part.settles = true;
-        note_proved(std::slice::from_ref(&combined));
+        stamp_published(std::slice::from_ref(&combined));
         let mut sealing = combined.clone();
         sealing.part.settles = false;
         let mut settling = combined.clone();
@@ -3579,11 +4431,11 @@ mod tests {
         alone.member = member;
         deliver(SeatMessage::Part(alone.clone()), publish.clone());
         let deadline = Instant::now() + SETTLEMENT_GATHER + Duration::from_secs(30);
-        while !recently_proved(&alone) && Instant::now() < deadline {
+        while !proof_made(&alone) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(
-            recently_proved(&alone),
+            proof_made(&alone),
             "the settlement sent alone waited for its seat's slow part in the member's collection"
         );
         // A seal sent again still waits for the collection's proof.
@@ -3744,29 +4596,68 @@ mod tests {
         );
     }
 
-    /// No proof carries a settlement once this node saw GLOBAL past its
-    /// window's end: GLOBAL refuses it, losing the seals proved with it.
+    /// No proof carries a part once this node saw GLOBAL past its window's
+    /// end, its seal no more than its settlement: the seal's window ends as
+    /// the epoch it seals begins, the same frame, so GLOBAL refuses either
+    /// (2026-11-21: 55% of one node's refused sends went with no frames
+    /// left).
     #[test]
-    fn a_settlement_past_its_window_is_not_sent() {
+    fn a_part_past_its_window_is_not_sent() {
         let mut joint = sealing_and_settling(0xA1);
         joint.member = [0xA1; 32];
         let (_, until) =
             quil_execution::global_intrinsic::storage_seat::settlement_window(joint.part.epoch);
         crate::storage_snapshot::note_global_frame(until);
+        assert!(
+            window_closed(&joint),
+            "premise: this node's view of GLOBAL is at the window's end"
+        );
         let (out, claimed) = claim_settlements(vec![joint.clone()]);
+        eprintln!("REACH stale-seal claim out={}", out.len());
         assert!(
             claimed.is_empty(),
             "a settlement past its window was claimed"
         );
-        assert_eq!(out.len(), 1);
-        assert!(
-            out[0].part.seals && !out[0].part.settles,
-            "the part proves its seal only"
+        let halves: Vec<(bool, bool)> = out
+            .iter()
+            .map(|seat| (seat.part.seals, seat.part.settles))
+            .collect();
+        assert_eq!(
+            halves,
+            Vec::<(bool, bool)>::new(),
+            "STALE-SEAL: a part past its window still sent its seal"
         );
-        let (_, alone) = joint.halves();
+        let (seal, alone) = joint.halves();
         let mut alone = alone.unwrap();
         alone.solo = true;
         assert!(claim_settlements(vec![alone]).0.is_empty());
+        assert!(
+            claim_settlements(vec![seal.unwrap()]).0.is_empty(),
+            "STALE-SEAL: a seal past its window was sent"
+        );
+    }
+
+    /// A seal's window ends where its seat's settlement window does: GLOBAL
+    /// refuses a seal from the frame the epoch it seals begins
+    /// (`storage_epoch_proof::check`), two epochs after the one settled, as
+    /// the settlement window ends ([`window_closed`] reads one for both).
+    #[test]
+    fn a_seals_window_ends_with_its_settlements() {
+        let length = quil_types::consensus::epoch_length_frames();
+        for epoch in [3, 1500, 1541] {
+            let part = epoch_proof::SeatProof {
+                epoch,
+                ..Default::default()
+            };
+            let (_, until) =
+                quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+            eprintln!("REACH seal-window epoch={epoch} until={until}");
+            assert_eq!(
+                part.seal_epoch() * length,
+                until,
+                "the seal's window ends apart from the settlement's at epoch {epoch}"
+            );
+        }
     }
 
     /// A settlement sent alone goes out each time its worker sends it again,
@@ -4493,10 +5384,10 @@ mod tests {
         );
     }
 
-    /// A settlement whose window has closed leaves the proof, and a part
-    /// that also seals keeps its seal.
+    /// A part whose window has closed leaves the proof, its seal with its
+    /// settlement: GLOBAL refuses both from the same frame.
     #[test]
-    fn a_batch_leaves_out_a_settlement_whose_window_closed() {
+    fn a_batch_leaves_out_a_part_whose_window_closed() {
         let epoch = 3;
         let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
         crate::storage_snapshot::note_global_frame(until);
@@ -4504,22 +5395,517 @@ mod tests {
         joint.part.epoch = epoch;
         joint.claim.settle_epoch = epoch;
         let mut parts = settlements_of(1, &[(6, epoch)]);
+        let (seal, _) = joint.clone().halves();
+        let mut seal = seal.expect("a seal half");
+        seal.part.shard_filter = vec![7];
         parts.push(joint);
-        let (kept, apart) = batch_to_send(parts).expect("the seal is left to send");
-        let halves: Vec<(u8, bool, bool)> = kept
-            .iter()
-            .map(|seat| {
-                (
-                    seat.part.shard_filter[0],
-                    seat.part.seals,
-                    seat.part.settles,
-                )
-            })
-            .collect();
+        parts.push(seal);
+        let halves = batch_to_send(parts).map(|(kept, apart)| {
+            let kept: Vec<(u8, bool, bool)> = kept
+                .iter()
+                .map(|seat| {
+                    (
+                        seat.part.shard_filter[0],
+                        seat.part.seals,
+                        seat.part.settles,
+                    )
+                })
+                .collect();
+            (kept, apart.len())
+        });
+        eprintln!("REACH stale-seal batch kept={halves:?}");
         assert_eq!(
-            (halves, apart.len()),
-            (vec![(5, true, false)], 0),
-            "closed_settlement_sent: a settlement past its window went out, or its seal was lost"
+            halves, None,
+            "STALE-SEAL: a part past its window went out, its seal or its settlement"
+        );
+    }
+
+    /// The member whose epoch batch thread [`GateWriter`] stops.
+    const GATED_MEMBER: [u8; 32] = [0x71; 32];
+
+    /// The member whose first part sent alone [`GateWriter`] stops.
+    const GATED_ALONE: [u8; 32] = [0x79; 32];
+
+    /// Every thread's log lines, and the gate [`GateWriter`] holds.
+    struct Gate {
+        lines: Mutex<String>,
+        /// Whether the epoch batch thread reached the gate, and whether the
+        /// test let it go.
+        state: Mutex<(bool, bool)>,
+        turn: std::sync::Condvar,
+    }
+
+    fn gate() -> &'static Gate {
+        static GATE: OnceLock<Gate> = OnceLock::new();
+        GATE.get_or_init(|| Gate {
+            lines: Mutex::new(String::new()),
+            state: Mutex::new((false, false)),
+            turn: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Writes log lines to [`gate`], stopping the first thread that writes
+    /// [`GATED_MEMBER`]'s "collection" batching line, or [`GATED_ALONE`]'s
+    /// "part sent alone" one, until the test lets it go: there [`watch`]
+    /// has taken the collection, or [`deliver`] has let the part through,
+    /// and not yet queued its proof.
+    struct GateWriter;
+
+    impl std::io::Write for GateWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let line = String::from_utf8_lossy(bytes).into_owned();
+            let gate = gate();
+            gate.lines.lock().unwrap().push_str(&line);
+            let collection =
+                line.contains("route=\"collection\"") || line.contains("route=collection");
+            let alone = line.contains("route=\"part sent alone\"");
+            let gated = (collection && line.contains(&hex::encode(GATED_MEMBER)))
+                || (alone && line.contains(&hex::encode(GATED_ALONE)));
+            let mut state = gate.state.lock().unwrap();
+            if gated && !state.0 {
+                state.0 = true;
+                gate.turn.notify_all();
+                let cap = Instant::now() + Duration::from_secs(120);
+                while !state.1 && Instant::now() < cap {
+                    state = gate
+                        .turn
+                        .wait_timeout(state, Duration::from_millis(200))
+                        .unwrap()
+                        .0;
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A seat's part sent again alone (a worker's retry) just as the epoch
+    /// batch thread takes the member's collection holding that seat is not
+    /// proved beside the collection's proof: proved twice, the seat made
+    /// four archives refuse the collection's proof of two seats as a
+    /// duplicate, and the other seat missed its window (devnet, 2026-11-22).
+    #[test]
+    fn a_seat_sent_again_as_its_collection_is_taken_is_not_proved_twice() {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(|| GateWriter)
+                .finish(),
+        );
+        let publish: Publish = Arc::new(|_| {});
+        let mut first = seat(0x30, 1, false);
+        first.member = GATED_MEMBER;
+        let mut second = seat(0x32, 1, false);
+        second.member = GATED_MEMBER;
+        deliver(SeatMessage::Part(first), publish.clone());
+        deliver(SeatMessage::Part(second), publish.clone());
+        let gate = gate();
+        let reached = {
+            let cap = Instant::now() + Duration::from_secs(collect_secs() + 60);
+            let mut state = gate.state.lock().unwrap();
+            while !state.0 && Instant::now() < cap {
+                state = gate
+                    .turn
+                    .wait_timeout(state, Duration::from_millis(200))
+                    .unwrap()
+                    .0;
+            }
+            state.0
+        };
+        assert!(
+            reached,
+            "premise: the epoch batch thread took the member's collection and logged it"
+        );
+        let mut retry = seat(0x30, 1, true);
+        retry.member = GATED_MEMBER;
+        deliver(SeatMessage::Part(retry), publish);
+        let member = hex::encode(GATED_MEMBER);
+        let alone: Vec<String> = gate
+            .lines
+            .lock()
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&member) && line.contains("part sent alone"))
+            .map(str::to_owned)
+            .collect();
+        {
+            let mut state = gate.state.lock().unwrap();
+            state.1 = true;
+            gate.turn.notify_all();
+        }
+        eprintln!("REACH seat-hold-collection-taken alone={}", alone.len());
+        assert!(
+            alone.is_empty(),
+            "SEAT-PROVED-TWICE: a part sent again as its collection was taken was proved alone beside it: {alone:?}"
+        );
+    }
+
+    /// A proof that failed to prove leaves its seats unstamped: its line
+    /// says their workers send each again alone, and stamped proved, each
+    /// retry was dropped for a minute, one near its window's end past it.
+    #[test]
+    fn a_failed_proofs_seats_are_taken_again_at_once() {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(|| GateWriter)
+                .finish(),
+        );
+        let mut part = seat(0x38, 1, false);
+        part.member = [0x75; 32];
+        prove_and_publish(vec![part.clone()], Arc::new(|_| {}));
+        let ended = || {
+            gate().lines.lock().unwrap().lines().any(|line| {
+                line.contains("member epoch proof") && line.contains("storage snapshot job failed")
+            })
+        };
+        let cap = Instant::now() + Duration::from_secs(60);
+        while !ended() && Instant::now() < cap {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (ended, taken) = (ended(), !recently_proved(&part));
+        eprintln!("REACH seat-hold-stamp-failed ended={ended} taken={taken}");
+        assert!(ended, "premise: the proof failed");
+        assert!(
+            taken,
+            "STAMP-KEPT: a seat of a proof that failed stayed stamped proved, its retries dropped"
+        );
+    }
+
+    /// GLOBAL refusing a proof whole takes back the stamps it set on its
+    /// seats, so their retries go at once, and none a later proof set.
+    #[test]
+    fn a_proof_refused_whole_lets_its_seats_be_sent_again_at_once() {
+        let member = [0x76; 32];
+        let mut sealing = seat(0x3a, 1, false);
+        sealing.member = member;
+        let mut settling = seat(0x3b, 0, false);
+        settling.member = member;
+        let both = [sealing.clone(), settling.clone()];
+        publish_as(&both, b"a proof GLOBAL refuses whole");
+        // The settlement sent again and proved alone since.
+        publish_as(std::slice::from_ref(&settling), b"a later proof");
+        give_up(&both, b"a proof GLOBAL refuses whole");
+        let (freed, kept) = (!recently_proved(&sealing), recently_proved(&settling));
+        eprintln!("REACH seat-hold-stamp-refused freed={freed} kept={kept}");
+        assert!(
+            freed,
+            "REFUSED-KEPT: a seat of a proof GLOBAL refuses whole stayed stamped proved"
+        );
+        assert!(
+            kept,
+            "a later proof's stamp on a seat was taken back with a refused proof's"
+        );
+    }
+
+    /// A proof's hold on its seats ends with its job, whether it proves,
+    /// fails or leaves every seat out: a hold kept would drop each later
+    /// retry of those seats for good.
+    #[test]
+    fn a_proofs_hold_on_its_seats_ends_with_its_job() {
+        let mut part = seat(0x34, 1, true);
+        part.member = [0x73; 32];
+        let holding = || {
+            proving()
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(member, _)| *member == [0x73; 32])
+        };
+        let held = Proving::hold(std::slice::from_ref(&part));
+        assert!(holding(), "premise: the proof holds its seat");
+        prove_held(vec![part], Arc::new(|_| {}), held);
+        let cap = Instant::now() + Duration::from_secs(60);
+        while holding() && Instant::now() < cap {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("REACH seat-hold-hold-released holding={}", holding());
+        assert!(
+            !holding(),
+            "HOLD-KEPT: the seat stayed held after its proof job ended"
+        );
+    }
+
+    /// A seal sent again while the proof of the gather that took it is on
+    /// its way is dropped, not gathered for a second proof of its seat.
+    #[test]
+    fn a_seal_sent_again_while_its_gathers_proof_is_on_its_way_is_dropped() {
+        let mut part = seat(0x36, 1, true);
+        part.member = [0x74; 32];
+        let held = Proving::hold(std::slice::from_ref(&part));
+        gather_seals(part, Arc::new(|_| {}));
+        let gathered = seal_gathers().lock().unwrap().contains_key(&[0x74; 32]);
+        drop(held);
+        eprintln!("REACH seat-hold-gather-held gathered={gathered}");
+        assert!(
+            !gathered,
+            "GATHERED-TWICE: a seal sent again while its proof was on its way was gathered for another"
+        );
+    }
+
+    /// A proof job that leaves a seat out after stamping its seats
+    /// ([`rebuilt`]) keys its stamps to the seats it publishes: a transport
+    /// giving the message up frees them. Keyed as queued, they stayed
+    /// stamped proved for a minute, each retry dropped (read, 2026-11-23).
+    #[test]
+    fn a_proof_given_up_as_published_frees_the_seats_it_carried() {
+        let member = [0x78; 32];
+        let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let publish: Publish = {
+            let sent = sent.clone();
+            Arc::new(move |bytes| sent.lock().unwrap().push(bytes))
+        };
+        let seat = |shard: u8| provable_settlement(member, vec![shard; 35], 1500, 4, 2, 1 << 10);
+        let (a, left, b) = (seat(0x81), seat(0x82), seat(0x83));
+        let left_key = settlement_key(&left);
+        let view_key = left_key.clone();
+        set_settled_view(Arc::new(move |of: &[u8; 32], filter: &[u8], epoch: u64| {
+            (*of == view_key.0 && filter == view_key.1.as_slice() && epoch == view_key.2)
+                .then_some(1_070_300)
+        }));
+        prove_and_publish(vec![a.clone(), left, b.clone()], publish);
+        let holding = || {
+            proving()
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(of, _)| *of == member)
+        };
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while (sent.lock().unwrap().is_empty() || holding()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "premise: one proof went out");
+        let message =
+            StorageEpochProof::from_canonical_bytes(&sent[0]).expect("premise: an epoch proof");
+        let published = named_proof_seats(&message.seats);
+        assert!(
+            published.len() == 2 && published.iter().all(|seat| seat.0 != left_key.1),
+            "premise: the proof left the settled seat out: {published:?}"
+        );
+        assert!(
+            !holding() && recently_proved(&a) && recently_proved(&b),
+            "premise: its job ended and the seats it carried stay stamped"
+        );
+        note_proof_abandoned(&member, &proof_id(&sent[0]));
+        let freed = !recently_proved(&a) && !recently_proved(&b);
+        eprintln!("REACH seat-hold-stamp-published freed={freed}");
+        assert!(
+            freed,
+            "STAMP-UNKEYED: the seats of a proof given up as published stayed stamped proved"
+        );
+    }
+
+    /// A settlement sent again as the proof made before
+    /// ([`resend_settlement`]) keys its stamps to the seats that proof
+    /// carries: a transport giving it up frees them. Its job stamped the
+    /// seats it was queued with, one GLOBAL settled since among them, and
+    /// published the kept bytes unkeyed: given up, its seats stayed stamped
+    /// proved for a minute, each retry dropped (read, 2026-11-23).
+    #[test]
+    fn a_settlement_sent_again_and_given_up_frees_the_seats_it_carried() {
+        let member = [0x7d; 32];
+        let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let publish: Publish = {
+            let sent = sent.clone();
+            Arc::new(move |bytes| sent.lock().unwrap().push(bytes))
+        };
+        let seat = |shard: u8| provable_settlement(member, vec![shard; 35], 1500, 4, 2, 1 << 10);
+        let (a, b, left) = (seat(0x84), seat(0x85), seat(0x86));
+        let holding = || {
+            proving()
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(of, _)| *of == member)
+        };
+        let wait = |sends: usize| {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while (sent.lock().unwrap().len() < sends || holding()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        prove_and_publish(vec![a.clone(), b.clone()], publish.clone());
+        wait(1);
+        // GLOBAL settles `left` since: the retry of the three leaves it out
+        // and goes as the proof made of the other two.
+        let view_key = settlement_key(&left);
+        set_settled_view(Arc::new(move |of: &[u8; 32], filter: &[u8], epoch: u64| {
+            (*of == view_key.0 && filter == view_key.1.as_slice() && epoch == view_key.2)
+                .then_some(1_070_300)
+        }));
+        prove_and_publish(vec![a.clone(), left, b.clone()], publish);
+        wait(2);
+        let sent = sent.lock().unwrap().clone();
+        assert!(
+            sent.len() == 2 && sent[0] == sent[1],
+            "premise: sent again as the proof made before ({} sends)",
+            sent.len()
+        );
+        assert!(
+            !holding() && recently_proved(&a) && recently_proved(&b),
+            "premise: its job ended and the seats it carried stay stamped"
+        );
+        give_up(&[a.clone(), b.clone()], &sent[1]);
+        let freed = !recently_proved(&a) && !recently_proved(&b);
+        eprintln!("REACH seat-hold-resent-given-up freed={freed}");
+        assert!(
+            freed,
+            "RESENT-KEPT: the seats of a settlement sent again and given up stayed stamped proved"
+        );
+    }
+
+    /// A proof given up takes back only its own stamps: a later proof of
+    /// the same seats keeps them stamped. With one stamp per seat, its
+    /// proof named by its seat list, an earlier proof given up (a full
+    /// queue dropped it, or every archive refused it sent again) took back
+    /// the later proof's stamps, and their retries were proved again beside
+    /// it (read, 2026-11-23).
+    #[test]
+    fn a_proof_given_up_leaves_a_later_proofs_stamps_of_the_same_seats() {
+        let member = [0x7e; 32];
+        let mut sealing = seat(0x3d, 1, false);
+        sealing.member = member;
+        let mut settling = seat(0x3e, 0, false);
+        settling.member = member;
+        let both = [sealing.clone(), settling.clone()];
+        publish_as(&both, b"an earlier proof");
+        publish_as(&both, b"a later proof");
+        give_up(&both, b"an earlier proof");
+        let kept = recently_proved(&sealing) && recently_proved(&settling);
+        eprintln!("REACH seat-hold-later-kept kept={kept}");
+        assert!(
+            kept,
+            "LATER-TAKEN: a proof given up took back a later proof's stamps of the same seats"
+        );
+    }
+
+    /// A proof whose seats a proof on its way all claimed
+    /// ([`claim_settlements`]) keeps no stamps of its own: the claiming
+    /// proof's cover them, and given up, it frees them. Kept, its stamps
+    /// outlived the claiming proof given up, each retry dropped for a
+    /// minute (read, 2026-11-23).
+    #[test]
+    fn a_proof_whose_seats_another_claimed_keeps_no_stamps_of_its_own() {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(|| GateWriter)
+                .finish(),
+        );
+        let member = [0x7f; 32];
+        let settling = |shard: u8| {
+            let mut part = seat(shard, 0, false);
+            part.member = member;
+            part.part.epoch = 1500;
+            part
+        };
+        let (s, t, u) = (settling(0x3f), settling(0x40), settling(0x41));
+        let claiming = [s.clone(), t.clone(), u];
+        let (_, claimed) = claim_settlements(claiming.to_vec());
+        assert_eq!(
+            claimed.len(),
+            3,
+            "premise: the first proof claimed the settlements"
+        );
+        publish_as(&claiming, b"the claiming proof");
+        prove_and_publish(vec![s.clone(), t.clone()], Arc::new(|_| {}));
+        let holding = || {
+            proving()
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(of, _)| *of == member)
+        };
+        let cap = Instant::now() + Duration::from_secs(60);
+        while holding() && Instant::now() < cap {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cut = gate()
+            .lines
+            .lock()
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                line.contains(&hex::encode(member)) && line.contains("not sent again with it")
+            })
+            .count();
+        assert!(
+            !holding() && cut == 2,
+            "premise: the job ended, both its settlements claimed ({cut} cut)"
+        );
+        give_up(&claiming, b"the claiming proof");
+        let freed = !recently_proved(&s) && !recently_proved(&t);
+        eprintln!("REACH seat-hold-claimed-stamps freed={freed}");
+        assert!(
+            freed,
+            "CLAIMED-KEPT: a proof whose seats another claimed kept them stamped after that one was given up"
+        );
+    }
+
+    /// A part sent alone again (a worker's retry) after its first copy
+    /// passed [`deliver`]'s check, and before that copy's proof held its
+    /// seat, is dropped: the check and the hold share the collections
+    /// lock, so the seat is not proved twice (read, 2026-11-23).
+    #[test]
+    fn a_part_sent_alone_again_as_its_first_copy_goes_is_not_proved_twice() {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(|| GateWriter)
+                .finish(),
+        );
+        let publish: Publish = Arc::new(|_| {});
+        let mut part = seat(0x3c, 1, true);
+        part.member = GATED_ALONE;
+        let (first, sent) = (part.clone(), publish.clone());
+        let sender = std::thread::spawn(move || deliver(SeatMessage::Part(first), sent));
+        let gate = gate();
+        let reached = {
+            let cap = Instant::now() + Duration::from_secs(60);
+            let mut state = gate.state.lock().unwrap();
+            while !state.0 && Instant::now() < cap {
+                state = gate
+                    .turn
+                    .wait_timeout(state, Duration::from_millis(200))
+                    .unwrap()
+                    .0;
+            }
+            state.0
+        };
+        assert!(
+            reached,
+            "premise: the first copy was let through and logged"
+        );
+        deliver(SeatMessage::Part(part), publish);
+        let member = hex::encode(GATED_ALONE);
+        let alone: Vec<String> = gate
+            .lines
+            .lock()
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&member) && line.contains("part sent alone"))
+            .map(str::to_owned)
+            .collect();
+        {
+            let mut state = gate.state.lock().unwrap();
+            state.1 = true;
+            gate.turn.notify_all();
+        }
+        sender.join().expect("the first copy's deliver");
+        eprintln!("REACH seat-hold-alone-held alone={}", alone.len());
+        assert_eq!(
+            alone.len(),
+            1,
+            "ALONE-PROVED-TWICE: a part sent again as its first copy went was proved alone again: {alone:?}"
         );
     }
 }

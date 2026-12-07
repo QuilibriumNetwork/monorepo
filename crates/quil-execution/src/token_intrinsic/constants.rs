@@ -16,6 +16,14 @@ pub const GLOBAL_ANCHOR_SAFETY_MARGIN: u64 = 4;
 /// far behind the latest global frame, leaving slack for proposer lag.
 pub const MINT_CLAIM_CITATION_LAG: u64 = 2 * GLOBAL_ANCHOR_SAFETY_MARGIN;
 
+/// How far past the executing frame's GLOBAL anchor a frame an operation
+/// names (a cited reward frame, a refund deadline) may lie for its refusal to
+/// count as only for now (`is_refused_only_at_this_anchor`). An honest
+/// operation names a frame near its wallet node's head, which a lagging
+/// leader's anchor trails by a few frames; a bundle kept for a farther frame
+/// would age out of the collector before it, re-carried free meanwhile.
+pub const REFUSED_FOR_NOW_HORIZON: u64 = 2 * MINT_CLAIM_CITATION_LAG;
+
 pub const TYPE_LATTICE_TRANSACTION: u32 = 0x0512;
 pub const TYPE_LATTICE_MINT: u32 = 0x0513;
 pub const TYPE_LATTICE_PENDING: u32 = 0x0514;
@@ -212,9 +220,14 @@ mod uncovered_shard_tx_tests {
 pub const TOKEN_PREFIX: &[u8] = b"q_token";
 
 /// `poseidon("q_token")` → TOKEN_BASE_DOMAIN. Computed at init time
-/// in Go; we compute lazily and cache.
+/// in Go; we compute it once, on first use. Engine routing reads it on
+/// every arrival, and a Poseidon hash costs about half a millisecond in a
+/// debug build.
 pub fn token_base_domain() -> [u8; 32] {
-    hash_bytes_to_32(TOKEN_PREFIX).expect("poseidon hash of q_token")
+    static DOMAIN: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+        hash_bytes_to_32(TOKEN_PREFIX).expect("poseidon hash of q_token")
+    });
+    *DOMAIN
 }
 
 /// `poseidon("q_token_current_supply")` with byte 0 set to 0xFF

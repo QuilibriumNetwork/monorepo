@@ -1892,6 +1892,7 @@ pub(crate) fn gap_fetched_frame_message(
         from: Vec::new(),
         via: Vec::new(),
         direct: false,
+        ack: None,
     }
 }
 
@@ -2052,6 +2053,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
         super::shard_sender::ShardSenderKeys::default(),
     ));
     let loop_queue_drops = Arc::new(super::shard_cw_lane::LoopQueueDrops::default());
+    // Shard CW topics whose standalone worker lacks direct delivery.
+    let remote_direct_unsupported: Arc<parking_lot::Mutex<std::collections::HashSet<Vec<u8>>>> =
+        Default::default();
     let inbound = msg_rx;
     let (to_loop, mut msg_rx) = tokio::sync::mpsc::channel(LOOP_QUEUE);
     {
@@ -2061,13 +2065,83 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
         let keys = shard_sender_keys.clone();
         let ring = recent_messages_for_recv.clone();
         let drops = loop_queue_drops.clone();
+        let remote_workers = remote_workers_for_recv.clone();
+        let unsupported = remote_direct_unsupported.clone();
+        let p2p = p2p_for_recv.clone();
+        let spawner = spawner.clone();
         sup.run_until_cancelled("shard-cw-lane", move |_| async move {
             super::shard_cw_lane::run(inbound, to_loop, drops, move |received| {
                 let Some((filter, handle)) = engines.read().iter().find_map(|(filter, handle)| {
                     (quil_engine::bitmasks::shard_cw_bitmask(filter) == received.bitmask)
                         .then(|| (filter.clone(), handle.clone()))
                 }) else {
-                    return false;
+                    // A committee member's message sent to this node
+                    // directly, for a shard one of its standalone workers
+                    // runs: handed to that worker here, not behind the
+                    // loop's queue, and its sender answered once the
+                    // worker takes it.
+                    if !received.direct {
+                        return false;
+                    }
+                    let Some(remote) = remote_workers.get().cloned() else {
+                        return false;
+                    };
+                    let Some(filter) = remote
+                        .served_filters()
+                        .into_iter()
+                        .find(|filter| quil_engine::bitmasks::shard_cw_bitmask(filter) == received.bitmask)
+                    else {
+                        return false;
+                    };
+                    // The worker counts what it is handed.
+                    let Some((channel, cw_bytes)) =
+                        quil_engine::bitmasks::shard_cw_admit(&filter, &received.data, &local_cw_tag)
+                    else {
+                        return true;
+                    };
+                    let peer_info_key = peer_infos
+                        .read()
+                        .get(&received.from)
+                        .map(|info| info.public_key.clone());
+                    let from_key = shard_sender_key(
+                        &mut keys
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        &received.from,
+                        peer_info_key,
+                        &global,
+                        &filter,
+                    );
+                    let data = cw_bytes.to_vec();
+                    let topic = received.bitmask.clone();
+                    let mut ack = received.ack.take();
+                    // Bounded like the other tasks remote input spawns: a
+                    // stalled worker would otherwise hold one per message.
+                    let Some(place) = super::shard_cw_lane::forward_place(
+                        &super::shard_cw_lane::WORKER_FORWARDS,
+                        &mut ack,
+                    ) else {
+                        return true;
+                    };
+                    let (p2p, unsupported) = (p2p.clone(), unsupported.clone());
+                    spawner.detach("shard-cw-forward", async move {
+                        use quil_engine::remote_worker::RemoteDelivery;
+                        let _place = place;
+                        let delivery = super::shard_cw_lane::forward_to_worker(
+                            remote.as_ref(), &filter, channel, data, from_key, ack,
+                        )
+                        .await;
+                        if delivery == RemoteDelivery::Unsupported {
+                            // Senders fall back to the topic, which the
+                            // worker hears itself.
+                            warn!(filter = %hex::encode(&filter),
+                                "standalone worker lacks direct shard delivery; refusing direct messages for its shard");
+                            unsupported.lock().insert(topic.clone());
+                            p2p.revoke_direct(topic).await;
+                        }
+                        Ok(())
+                    });
+                    return true;
                 };
                 if let Some(ring) = &ring {
                     ring.push_received(&received.from, &received.bitmask, &received.data);
@@ -2092,11 +2166,13 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                     tracing::debug!(filter = %hex::encode(&filter), channel,
                         sender_known = !from_key.is_empty(), bytes = cw_bytes.len(),
                         "routing shard CW message to its engine");
-                    handle.send(quil_engine::app_engine::AppEngineMessage::CwIn {
+                    super::shard_cw_lane::deliver_in_process(
+                        received,
+                        |message| handle.try_deliver(message),
                         channel,
-                        from: from_key,
-                        data: cw_bytes.to_vec(),
-                    });
+                        from_key,
+                        cw_bytes.to_vec(),
+                    );
                 }
                 true
             })
@@ -2275,8 +2351,11 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
         let mut epoch_writes = super::disk_writes::EpochWrites::default();
         let mut pending_committee_policy: Option<(std::collections::HashSet<quil_p2p::PeerId>, Arc<std::sync::atomic::AtomicBool>)> = None;
         let mut remote_direct_allowed: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        let remote_direct_unsupported: Arc<parking_lot::Mutex<std::collections::HashSet<Vec<u8>>>> =
-            Default::default();
+        // When the committee sends were last logged, and their counts then.
+        let mut committee_sends_logged = (
+            tokio::time::Instant::now(),
+            <[super::direct_delivery::ChannelSendCounts; 4]>::default(),
+        );
         // Track the highest frame number we've fully executed (through
         // the execution manager + lifecycle). New frames arriving via
         // gossip can be wildly out of order; only execute consecutive
@@ -2485,6 +2564,16 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                     // Resolver messages delivered point-to-point instead of to
                     // the shard topic, cumulative since start.
                     let direct = p2p_for_recv.direct_stats();
+                    let since_sends = committee_sends_logged.0.elapsed();
+                    if since_sends >= super::direct_delivery::COMMITTEE_SENDS_EVERY {
+                        committee_sends_logged = (
+                            tokio::time::Instant::now(),
+                            super::direct_delivery::log_committee_sends(
+                                committee_sends_logged.1,
+                                since_sends.as_secs(),
+                            ),
+                        );
+                    }
                     let sender_keys = {
                         let keys = shard_sender_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         (keys.peer_info, keys.session, keys.cached, keys.unresolved)
@@ -2587,6 +2676,8 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                         direct_failed = direct.failed,
                         direct_received = direct.received,
                         direct_received_refused = direct.received_refused,
+                        direct_queued = direct.queued,
+                        direct_received_untaken = direct.received_untaken,
                         gossip_received = direct.gossip_received,
                         gossip_received_queue_full = direct.gossip_received_queue_full,
                         gossip_received_queue_closed = direct.gossip_received_queue_closed,
@@ -2649,6 +2740,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             "forest reads served",
                         );
                     }
+                    // Coin reads served to wallets: slots, queue and
+                    // refusals, every few minutes.
+                    quil_rpc::node_service::log_coin_reads();
                     // Memory snapshot. Logged separately so the size
                     // fields don't crowd `node status`; growth between
                     // ticks is the diagnosis signal.
@@ -2798,8 +2892,13 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             resident_mb = %crate::mem_stats::fmt_mb(j.resident),
                             retained_mb = %crate::mem_stats::fmt_mb(j.retained),
                             mapped_mb = %crate::mem_stats::fmt_mb(j.mapped),
+                            dirty_mb = %crate::mem_stats::fmt_mb(j.dirty),
+                            muzzy_mb = %crate::mem_stats::fmt_mb(j.muzzy),
                             "jemalloc stats"
                         );
+                        // Freed pages an idle arena keeps resident: purged
+                        // on a blocking thread past the bound.
+                        crate::jemalloc_purge::spawn_if_due(j);
                         // Localize the leak BY ALLOCATION SIZE: the dominant
                         // size class says small-objects-leak vs big-buffers-leak
                         // and the exact byte size to cross-reference. Sampled
@@ -3479,6 +3578,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                             store_gossip_frame(
                                                 &frame,
                                                 |frame| pipeline.is_some_and(|pipeline| pipeline.offer_synced(frame)),
+                                                gossip_block_held(&frame_validator_for_recv, &clock_store_recv),
                                                 |frame| clock_store_recv.put_global_frame(frame, None),
                                             )
                                         };
@@ -3887,9 +3987,15 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                 let submitted = submission_engines(bm, &entries);
                                 if let Some((last, others)) = submitted.split_last() {
                                     for handle in others {
-                                        handle.send(quil_engine::app_engine::AppEngineMessage::Prover(received.data.clone()));
+                                        handle.send(quil_engine::app_engine::AppEngineMessage::Prover {
+                                            data: received.data.clone(),
+                                            via: received.via.clone(),
+                                        });
                                     }
-                                    last.send(quil_engine::app_engine::AppEngineMessage::Prover(std::mem::take(&mut received.data)));
+                                    last.send(quil_engine::app_engine::AppEngineMessage::Prover {
+                                        data: std::mem::take(&mut received.data),
+                                        via: received.via.clone(),
+                                    });
                                 }
                                 let mut routed = !submitted.is_empty();
                                 for (filter, handle) in entries.iter().filter(|_| submitted.is_empty()) {
@@ -3906,7 +4012,10 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                         break;
                                     }
                                     if bm == quil_engine::bitmasks::shard_dispatch_bitmask(filter).as_slice() {
-                                        handle.send(quil_engine::app_engine::AppEngineMessage::Dispatch(std::mem::take(&mut received.data)));
+                                        handle.send(quil_engine::app_engine::AppEngineMessage::Dispatch {
+                                            data: std::mem::take(&mut received.data),
+                                            via: received.via.clone(),
+                                        });
                                         routed = true;
                                         break;
                                     }
@@ -3928,59 +4037,16 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                             tracing::debug!(filter = %hex::encode(filter), channel,
                                                 sender_known = !from_key.is_empty(), bytes = cw_bytes.len(),
                                                 "routing shard CW message to its engine");
-                                            handle.send(quil_engine::app_engine::AppEngineMessage::CwIn {
+                                            super::shard_cw_lane::deliver_in_process(
+                                                &received,
+                                                |message| handle.try_deliver(message),
                                                 channel,
-                                                from: from_key,
-                                                data: cw_bytes.to_vec(),
-                                            });
+                                                from_key,
+                                                cw_bytes.to_vec(),
+                                            );
                                         }
                                         routed = true;
                                         break;
-                                    }
-                                }
-                                // A committee member's message sent to this node
-                                // directly, for a shard one of its standalone
-                                // workers runs: hand it to that worker.
-                                if !routed && received.direct {
-                                    if let Some(remote) = remote_workers_for_recv.get().cloned() {
-                                        let served = remote
-                                            .served_filters()
-                                            .into_iter()
-                                            .find(|filter| quil_engine::bitmasks::shard_cw_bitmask(filter).as_slice() == bm);
-                                        if let Some(filter) = served {
-                                            // The worker counts what it is handed.
-                                            let elsewhere = quil_engine::bitmasks::shard_cw_addressee(&received.data)
-                                                .is_some_and(|tag| tag != local_cw_tag);
-                                            if let Some((channel, cw_bytes)) =
-                                                quil_engine::bitmasks::shard_cw_split_payload(&received.data)
-                                                    .filter(|_| !elsewhere)
-                                            {
-                                                let peer_info_key = pic_for_recv.read().get(&received.from)
-                                                    .map(|info| info.public_key.clone());
-                                                let from_key = shard_sender_key(
-                                                    &mut shard_sender_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-                                                    &received.from, peer_info_key, &crdt_for_recv, &filter);
-                                                let data = cw_bytes.to_vec();
-                                                let topic = bm.to_vec();
-                                                let p2p = p2p_for_recv.clone();
-                                                let unsupported = remote_direct_unsupported.clone();
-                                                spawner.detach("shard-cw-forward", async move {
-                                                    use quil_engine::remote_worker::RemoteDelivery;
-                                                    if remote.deliver_shard_consensus(&filter, channel, data, from_key).await
-                                                        == RemoteDelivery::Unsupported
-                                                    {
-                                                        // Senders fall back to the topic,
-                                                        // which the worker hears itself.
-                                                        warn!(filter = %hex::encode(&filter),
-                                                            "standalone worker lacks direct shard delivery; refusing direct messages for its shard");
-                                                        unsupported.lock().insert(topic.clone());
-                                                        p2p.revoke_direct(topic).await;
-                                                    }
-                                                    Ok(())
-                                                });
-                                            }
-                                            routed = true;
-                                        }
                                     }
                                 }
                                 if !routed {
@@ -4100,17 +4166,32 @@ where
 /// The duty of storing a gossiped GLOBAL frame canonically.
 const GOSSIP_FRAME_STORE: &str = "store gossiped GLOBAL frame";
 
+/// Gossip's held check: `clock`'s canonical record holds a received frame's
+/// block as `verifier` judges it ([`GlobalFrameVerifier::holds_global_block`]).
+///
+/// [`GlobalFrameVerifier::holds_global_block`]: quil_engine::frame_validator::GlobalFrameVerifier::holds_global_block
+fn gossip_block_held<'a>(
+    verifier: &'a quil_engine::frame_validator::GlobalFrameVerifier,
+    clock: &'a quil_store::RocksClockStore,
+) -> impl FnOnce(&quil_types::proto::global::GlobalFrame) -> bool + 'a {
+    move |frame| verifier.holds_global_block(clock, frame)
+}
+
 /// Store a gossiped GLOBAL frame: the finalization pipeline keeps it as a
-/// certified candidate (`offer` true), else `put` writes it canonically. A
+/// certified candidate (`offer` true), else `put` writes it canonically
+/// unless the canonical record already holds its block (`held` true; a
+/// rewrite would only make an in-flight atomic execution fall back). A
 /// store that refuses writes fails every received frame, so the canonical
 /// write's outcome is logged bounded per [`GOSSIP_FRAME_STORE`]; a frame the
-/// pipeline took is no canonical write and ends no condition.
+/// pipeline took or the record held is no canonical write and ends no
+/// condition.
 fn store_gossip_frame<E: std::fmt::Display>(
     frame: &quil_types::proto::global::GlobalFrame,
     offer: impl FnOnce(&quil_types::proto::global::GlobalFrame) -> bool,
+    held: impl FnOnce(&quil_types::proto::global::GlobalFrame) -> bool,
     put: impl FnOnce(&quil_types::proto::global::GlobalFrame) -> Result<(), E>,
 ) -> Result<(), E> {
-    if offer(frame) {
+    if offer(frame) || held(frame) {
         return Ok(());
     }
     let stored = put(frame);
@@ -4146,7 +4227,12 @@ mod tests {
         let _logs = logs.install();
         let refused = "store error: database has a failed write; reopen and reconcile durable state before writing again";
         for number in 1..=50 {
-            let stored = store_gossip_frame(&global_frame(number), |_| false, |_| Err(refused));
+            let stored = store_gossip_frame(
+                &global_frame(number),
+                |_| false,
+                |_| false,
+                |_| Err(refused),
+            );
             assert!(stored.is_err(), "premise: frame {number} refused");
         }
         assert_eq!(
@@ -4160,16 +4246,129 @@ mod tests {
             Some(50),
             "gossip_store_unbounded"
         );
-        assert!(store_gossip_frame(&global_frame(60), |_| true, |_| Err(refused)).is_ok());
-        assert!(store_gossip_frame(&global_frame(49), |_| false, |_| Ok::<(), &str>(())).is_ok());
+        assert!(
+            store_gossip_frame(&global_frame(60), |_| true, |_| false, |_| Err(refused)).is_ok()
+        );
+        assert!(store_gossip_frame(
+            &global_frame(49),
+            |_| false,
+            |_| false,
+            |_| Ok::<(), &str>(())
+        )
+        .is_ok());
         assert!(
             logs.lines_with("succeeded after failures").is_empty(),
             "gossip_store_ended_early"
         );
-        assert!(store_gossip_frame(&global_frame(50), |_| false, |_| Ok::<(), &str>(())).is_ok());
+        assert!(store_gossip_frame(
+            &global_frame(50),
+            |_| false,
+            |_| false,
+            |_| Ok::<(), &str>(())
+        )
+        .is_ok());
         let ended = logs.lines_with("store gossiped GLOBAL frame succeeded after failures");
         assert_eq!(ended.len(), 1, "gossip_store_end_missing");
         assert!(ended[0].contains("attempts=50"), "{ended:?}");
+    }
+
+    /// The leader gossips the parent frame under its own finalization
+    /// certificate after this archive executed and stored it under another.
+    /// Receiving it is no canonical write, so the atomic execution of the
+    /// next frame keeps its base; a different block at that height is still
+    /// written.
+    #[test]
+    fn a_gossiped_parent_under_another_certificate_is_not_rewritten() {
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let signed = |output: u8, certificate: &[u8]| {
+            let mut frame = global_frame(8);
+            let header = frame.header.as_mut().unwrap();
+            header.output = vec![output; 516];
+            header.public_key_signature_bls48581 =
+                Some(quil_types::proto::keys::Bls48581AggregateSignature {
+                    signature: certificate.to_vec(),
+                    ..Default::default()
+                });
+            frame
+        };
+        let receive = |frame: &quil_types::proto::global::GlobalFrame| {
+            store_gossip_frame(
+                frame,
+                |_| false,
+                |frame| clock.holds_global_block(frame, |_| true),
+                |frame| clock.put_global_frame(frame, None),
+            )
+        };
+        let stored = signed(1, b"local");
+        clock.put_global_frame(&stored, None).unwrap();
+        let sequence = db.inner().latest_sequence_number();
+        receive(&signed(1, b"leader")).unwrap();
+        eprintln!("REACH global-block checked");
+        assert_eq!(
+            db.inner().latest_sequence_number(),
+            sequence,
+            "same block rewritten"
+        );
+        assert_eq!(clock.get_global_frame(8).unwrap(), stored);
+
+        let other = signed(2, b"leader");
+        receive(&other).unwrap();
+        assert_ne!(
+            db.inner().latest_sequence_number(),
+            sequence,
+            "other block kept out"
+        );
+        assert_eq!(clock.get_global_frame(8).unwrap(), other);
+    }
+
+    /// Gossip's held check is the verifier's: the leader's copy of the block
+    /// a member finalized at its own view is no write; a record finalized
+    /// at another view (the gossip check passes it, execution refuses it)
+    /// is replaced by the copy.
+    #[test]
+    fn a_gossiped_copy_is_held_only_by_a_record_at_its_own_view() {
+        use quil_engine::test_support::{global_committee_verifier, global_frame_finalized_at};
+        use quil_types::crypto::Signer as _;
+        let member = quil_crypto::FalconSigner::generate();
+        let leader = quil_crypto::FalconSigner::generate();
+        let verifier = global_committee_verifier(vec![member.public_key().to_vec()]);
+        let copy = global_frame_finalized_at(&leader, 9, 9);
+        for (stored, rewritten) in [
+            (global_frame_finalized_at(&member, 9, 9), false),
+            (global_frame_finalized_at(&member, 9, 10), true),
+        ] {
+            assert!(
+                verifier.verify_global_finalization_cert(stored.header.as_ref().unwrap()),
+                "premise: the gossip check passes"
+            );
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let clock = quil_store::RocksClockStore::new(db.inner());
+            clock.put_global_frame(&stored, None).unwrap();
+            let sequence = db.inner().latest_sequence_number();
+            store_gossip_frame(
+                &copy,
+                |_| false,
+                gossip_block_held(&verifier, &clock),
+                |frame| clock.put_global_frame(frame, None),
+            )
+            .unwrap();
+            eprintln!("REACH global-block checked");
+            if rewritten {
+                assert_eq!(
+                    clock.get_global_frame(9).unwrap(),
+                    copy,
+                    "held at another view"
+                );
+            } else {
+                assert_eq!(
+                    db.inner().latest_sequence_number(),
+                    sequence,
+                    "same block rewritten"
+                );
+                assert_eq!(clock.get_global_frame(9).unwrap(), stored);
+            }
+        }
     }
 
     /// A store error while summarizing the prover registry after the prover
@@ -5312,6 +5511,7 @@ mod tests {
                 from: from.to_vec(),
                 via: via.to_vec(),
                 direct: false,
+                ack: None,
             };
             let data = std::mem::take(&mut received.data);
             assert!(unrouted_shard_message(
@@ -5373,6 +5573,7 @@ mod tests {
                 from: from.to_vec(),
                 via: b"relay".to_vec(),
                 direct: false,
+                ack: None,
             };
             assert!(unrouted_shard_message(
                 &topic,

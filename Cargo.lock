@@ -6238,6 +6238,7 @@ dependencies = [
  "prost 0.13.5",
  "quil-config",
  "quil-crypto",
+ "quil-engine",
  "quil-execution",
  "quil-forest",
  "quil-hypergraph",
@@ -6281,6 +6282,7 @@ name = "quil-config"
 version = "0.1.0"
 dependencies = [
  "hex 0.4.3",
+ "libc",
  "serde",
  "serde_yaml",
  "thiserror 2.0.12",
@@ -6462,6 +6464,8 @@ dependencies = [
  "bs58",
  "chrono",
  "hex 0.4.3",
+ "hyper",
+ "hyper-util",
  "num-bigint 0.4.6",
  "parking_lot",
  "prost 0.13.5",
@@ -6471,6 +6475,7 @@ dependencies = [
  "quil-forest",
  "quil-forest-migrate",
  "quil-hypergraph",
+ "quil-lattice-ct",
  "quil-p2p",
  "quil-rpc",
  "quil-store",
@@ -6546,6 +6551,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -6672,6 +6678,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tokio-rustls",
@@ -6827,6 +6834,7 @@ dependencies = [
 name = "quil-store"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.2.15",
  "hex 0.4.3",
  "libc",
  "num-bigint 0.4.6",

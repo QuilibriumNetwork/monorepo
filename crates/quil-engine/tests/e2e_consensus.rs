@@ -653,6 +653,127 @@ async fn a_new_legacy_committee_continues_from_the_head_its_predecessor_certifie
     new.shutdown().await;
 }
 
+/// A successful host start lowers the hold its start took on every own
+/// frame to its host's floor (the adopted head, the journal genesis), and
+/// the worker store's pruner then deletes the frames below that floor.
+/// The head is frame 1: a later one would leave a materialization gap
+/// the archive replay refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_started_host_releases_its_hold_so_its_old_frames_prune() {
+    use prost::Message;
+    let old = AppShardHarness::build_cw(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let head = loop {
+        let frames = old.workers[0].full_frames.lock().clone();
+        if let Some(frame) = frames
+            .iter()
+            .map(|bytes| gpb::AppShardFrame::decode(bytes.as_slice()).unwrap())
+            .find(|frame| {
+                frame
+                    .header
+                    .as_ref()
+                    .is_some_and(|header| header.frame_number == 1)
+            })
+        {
+            break frame;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the old committee never certified frame 1"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let committee = vec![old.workers[0].prover.bls_pubkey.clone()];
+    old.shutdown().await;
+
+    let new = AppShardHarness::build_cw_from_head(
+        1,
+        HeadSeed {
+            frame: head,
+            committee,
+        },
+    )
+    .await;
+    let filter = new.filter.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let floor = loop {
+        let above = new.workers[0].full_frames.lock().iter().any(|bytes| {
+            gpb::AppShardFrame::decode(bytes.as_slice())
+                .unwrap()
+                .header
+                .is_some_and(|header| header.frame_number > 1)
+        });
+        let floor = quil_engine::frame_retention::pinned(0)
+            .into_iter()
+            .find(|pinned| pinned.filter == filter)
+            .map(|pinned| pinned.floor);
+        if above {
+            break floor;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the started host finalized no frame above the head; hold {floor:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    new.shutdown().await;
+    let floor = floor.expect("the started host pins its shard");
+    assert!(
+        floor >= 1,
+        "the start's hold on every frame is lowered to the head it adopted: {floor}"
+    );
+
+    let rocks = quil_store::RocksDb::open_in_memory().unwrap();
+    let store = quil_store::RocksClockStore::new(rocks.inner());
+    for n in 0..=floor + 4 {
+        let frame = gpb::AppShardFrame {
+            header: Some(gpb::FrameHeader {
+                address: filter.clone(),
+                frame_number: n,
+                timestamp: 1,
+                output: vec![n as u8; 64],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store
+            .store_shard_clock_frame_for_serving(&[n as u8; 32], &frame)
+            .unwrap();
+    }
+    let served = |f: &[u8]| f == filter.as_slice();
+    let held = |f: &[u8]| (f == filter.as_slice()).then_some(floor);
+    let view = quil_store::ShardView {
+        served: &served,
+        committed_tip: &|_| Some(u64::MAX),
+        held_from: &held,
+        at_deletion: &|f| {
+            Some(quil_store::ShardNow {
+                served: served(f),
+                keep_from: held(f),
+            })
+        },
+        barrier: Some(quil_engine::frame_retention::deletion_barrier()),
+    };
+    let window = quil_store::ServedWindow {
+        keep_frames: 0,
+        stamped_before_ms: i64::MAX,
+        estimate: false,
+    };
+    let pruned = store
+        .prune_shard_frames(&view, 0, Some(&window), None, usize::MAX, false)
+        .unwrap();
+    let kept = (0..=floor + 4)
+        .filter(|&n| store.get_shard_clock_frame(&filter, n, false).is_ok())
+        .count() as u64;
+    let went: u64 = pruned.pruned.iter().map(|shard| shard.frames).sum();
+    assert_eq!(
+        (kept, went),
+        (5, floor),
+        "the frames below the released floor go: {:?}",
+        pruned.pruned
+    );
+}
+
 async fn assert_deterministic_app_chain(harness: &AppShardHarness, timeout: std::time::Duration) {
     use prost::Message;
     use std::collections::BTreeMap;
@@ -971,9 +1092,10 @@ async fn worker_carries_real_dispatch_message_in_shard_frame() {
     // assertion doesn't hinge on worker 0 happening to be the leader.
     for w in &harness.workers {
         w.handle
-            .send(quil_engine::app_engine::AppEngineMessage::Dispatch(
-                dispatch_bytes.clone(),
-            ));
+            .send(quil_engine::app_engine::AppEngineMessage::Dispatch {
+                data: dispatch_bytes.clone(),
+                via: Vec::new(),
+            });
     }
 
     // Wait for at least one shard frame to be produced. Under commonware-simplex

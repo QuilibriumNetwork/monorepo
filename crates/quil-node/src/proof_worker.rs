@@ -34,7 +34,7 @@ const REGULAR_MAX_CONCURRENT_CAP: usize = 16;
 /// its slots: the largest resident size recorded for one depth-32 child
 /// (2.73 GB, see `proofWorker.maxResidentBytes`) plus margin, so busy slots
 /// fit the memory they were sized to.
-const ARCHIVE_CHILD_MEMORY_BYTES: u64 = 3 << 30;
+const ARCHIVE_CHILD_MEMORY_BYTES: u64 = quil_engine::storage_jobs::VERIFIER_RESERVE_BYTES;
 /// Available memory a regular node sets aside per verifier child when it
 /// sizes its slots: as much as an archive, and that much again for its own
 /// growth, since it reads this at startup, before its stores load (one node's
@@ -210,6 +210,29 @@ fn available_for_verifiers() -> Option<u64> {
         .map(|memory| limit.map_or(memory.available_bytes, |l| l.min(memory.available_bytes)))
 }
 
+/// The memory a node sizes its verifier slots from:
+/// [`available_for_verifiers`] judged by [`verifier_memory`] against the
+/// block cache an archive's store fills once open
+/// (`quil_store::effective_block_cache_bytes`).
+fn memory_for_verifiers(archive: bool) -> Option<u64> {
+    let available = available_for_verifiers()?;
+    let cache = quil_store::effective_block_cache_bytes(true) as u64;
+    Some(verifier_memory(available, cache, archive))
+}
+
+/// Of `available` bytes, those an archive's verifiers may count: less the
+/// block `cache` its store fills once open (a quarter of its memory up to
+/// 32 GiB), never below zero. Slots are sized before the stores open, while
+/// that memory still reads as available. A regular node's stores share a
+/// small cache, left in: it counts all of `available`.
+fn verifier_memory(available: u64, cache: u64, archive: bool) -> u64 {
+    if archive {
+        available.saturating_sub(cache)
+    } else {
+        available
+    }
+}
+
 /// Resolution order: `proofWorker.path`, then `QUIL_AMOUNT_WORKER_PATH`, then
 /// the running node executable itself, started in its worker mode
 /// ([`WORKER_MODE_ARG`]); the returned flag says which. The result must be an
@@ -355,7 +378,7 @@ pub(crate) fn build_node_worker_as(
 ) -> anyhow::Result<Option<WorkerVerifier>> {
     let proof = &config.proof_worker;
     if let (Some(configured), false) = (proof.max_concurrent, proof.disabled) {
-        let available = available_for_verifiers();
+        let available = memory_for_verifiers(archive);
         if let Some(admitted) = configured_over_memory(configured, archive, available) {
             tracing::warn!(
                 configured,
@@ -371,20 +394,32 @@ pub(crate) fn build_node_worker_as(
         }
     }
     let slots = if proof.max_concurrent.is_none() && !proof.disabled {
-        verifier_slots(proof, archive, process_cpus(), available_for_verifiers())
+        verifier_slots(
+            proof,
+            archive,
+            process_cpus(),
+            memory_for_verifiers(archive),
+        )
     } else {
         verifier_slots(proof, archive, None, None)
     };
     let Some(worker) = build_worker(proof, slots)? else {
         return Ok(None);
     };
+    let automatic = automatic_slots(proof, archive, slots, || {
+        (process_cpus(), memory_for_verifiers(archive))
+    });
     #[cfg(target_os = "macos")]
     let worker = worker.with_memory_admission(std::sync::Arc::new(|deadline, frame| {
         // The measured depth-32 child peak is 2.73 GB; reserve 3 GiB from
         // the same scheduler and host ledger as storage creation. Keep the
         // permit through process exit, including failures and timeouts.
-        quil_engine::storage_jobs::reserve_verifier_until(3 << 30, deadline, frame)
-            .map(|permit| Box::new(permit) as _)
+        quil_engine::storage_jobs::reserve_verifier_until(
+            quil_engine::storage_jobs::VERIFIER_RESERVE_BYTES,
+            deadline,
+            frame,
+        )
+        .map(|permit| Box::new(permit) as _)
     }));
     let base = if config.db.path.is_empty() {
         PathBuf::from(".config/store")
@@ -392,12 +427,53 @@ pub(crate) fn build_node_worker_as(
         PathBuf::from(&config.db.path)
     };
     std::fs::create_dir_all(&base)?;
-    quil_engine::admission_verify::use_worker_slots(worker.concurrency());
+    quil_engine::admission_verify::use_worker_slots(worker_slots(
+        &slots,
+        &automatic,
+        worker.concurrency(),
+    ));
     let lock = std::fs::canonicalize(base)?.join(".proof-worker-admission.lock");
     worker
         .with_shared_admission(lock.clone())
         .map(Some)
         .map_err(|e| anyhow::anyhow!("proof worker admission file {}: {e:?}", lock.display()))
+}
+
+/// The count this process would size itself to with `maxConcurrent`
+/// unset, for the proof wait warnings: `slots` when `maxConcurrent` did not
+/// choose them, else the slots `machine` (this process's CPUs and the
+/// memory it sizes slots from, [`memory_for_verifiers`]) gives without it.
+fn automatic_slots(
+    proof: &ProofWorkerConfig,
+    archive: bool,
+    slots: VerifierSlots,
+    machine: impl FnOnce() -> (Option<usize>, Option<u64>),
+) -> VerifierSlots {
+    if slots.source != SlotSource::Configured {
+        return slots;
+    }
+    let unset = ProofWorkerConfig {
+        max_concurrent: None,
+        ..proof.clone()
+    };
+    let (cpus, available_memory) = machine();
+    verifier_slots(&unset, archive, cpus, available_memory)
+}
+
+/// What the proof wait warnings say of a worker admitting `concurrency`
+/// verifications, chosen as `chosen` says; `automatic`: the count this
+/// process would size itself to with `maxConcurrent` unset, known only when
+/// it counted its CPUs.
+fn worker_slots(
+    chosen: &VerifierSlots,
+    automatic: &VerifierSlots,
+    concurrency: usize,
+) -> quil_engine::admission_verify::WorkerSlots {
+    quil_engine::admission_verify::WorkerSlots {
+        slots: concurrency,
+        configured: chosen.source == SlotSource::Configured,
+        automatic: (automatic.source == SlotSource::Machine).then_some(automatic.slots),
+    }
 }
 
 /// Install the network policy and a clone of the shared worker on a manager.
@@ -484,6 +560,74 @@ mod tests {
                 (configured, SlotSource::Configured)
             );
         }
+    }
+
+    /// The proof wait warnings learn whether `maxConcurrent` set the slot
+    /// count and the count this process would size itself to with
+    /// `maxConcurrent` unset: a regular node configured to 2 on 128 CPUs
+    /// with ample memory would take 16.
+    /// Without a CPU count no automatic value is claimed.
+    #[test]
+    fn the_proof_wait_warnings_learn_the_configured_and_automatic_slots() {
+        const GIB: u64 = 1 << 30;
+        let unset = ProofWorkerConfig::default();
+        let explicit = ProofWorkerConfig {
+            max_concurrent: Some(2),
+            ..ProofWorkerConfig::default()
+        };
+        let machine = |config| verifier_slots(config, false, Some(128), Some(320 * GIB));
+        let automatic = machine(&unset);
+        assert_eq!(
+            worker_slots(&machine(&explicit), &automatic, 2),
+            quil_engine::admission_verify::WorkerSlots {
+                slots: 2,
+                configured: true,
+                automatic: Some(16),
+            },
+            "configured_slots_unlearned"
+        );
+        assert_eq!(
+            worker_slots(&automatic, &automatic, 16),
+            quil_engine::admission_verify::WorkerSlots {
+                slots: 16,
+                configured: false,
+                automatic: Some(16),
+            }
+        );
+        let unknown = verifier_slots(&unset, false, None, Some(320 * GIB));
+        assert_eq!(
+            worker_slots(&unknown, &unknown, 2).automatic,
+            None,
+            "an unknown machine claims no automatic count"
+        );
+    }
+
+    /// A configured slot count asks the machine again without
+    /// `maxConcurrent` (the node built it without asking): 2 configured on
+    /// 128 CPUs with ample memory gives this process's 16. Unset, the
+    /// machine's own slots are kept and it is not asked again.
+    #[test]
+    fn a_configured_slot_count_learns_what_the_machine_sizes_itself_to() {
+        const GIB: u64 = 1 << 30;
+        let explicit = ProofWorkerConfig {
+            max_concurrent: Some(2),
+            ..ProofWorkerConfig::default()
+        };
+        let configured = verifier_slots(&explicit, false, None, None);
+        let automatic = automatic_slots(&explicit, false, configured, || {
+            (Some(128), Some(320 * GIB))
+        });
+        assert_eq!(
+            (automatic.slots, automatic.source),
+            (16, SlotSource::Machine),
+            "automatic_not_recomputed"
+        );
+        let unset = ProofWorkerConfig::default();
+        let machine = verifier_slots(&unset, false, Some(128), Some(320 * GIB));
+        assert_eq!(
+            automatic_slots(&unset, false, machine, || unreachable!("asked again")),
+            machine
+        );
     }
 
     /// An explicit `maxConcurrent` above what available memory admits under
@@ -633,6 +777,138 @@ mod tests {
         assert_eq!((slots, lines.len()), (2, 0), "two slots warned: {lines:?}");
     }
 
+    /// An archive sizes its verifier slots before its store opens, so the
+    /// memory it counts for them leaves out the block cache that store
+    /// takes once open (a quarter of its memory, up to 32 GiB): counted
+    /// twice, the children and the cache together outgrow the machine.
+    /// Wiring only: the count a node logs is its available memory, read
+    /// between `before` and `after`, less that cache, on any host.
+    #[test]
+    fn an_archive_counts_its_verifier_memory_net_of_its_block_cache() {
+        let read = || available_for_verifiers().expect("premise: this host reports its memory");
+        let before = read();
+        let cache = quil_store::effective_block_cache_bytes(true) as u64;
+        let directory = tempfile::tempdir().unwrap();
+        let worker = directory.path().join(WORKER_FILE_NAME);
+        std::fs::write(&worker, b"#!/bin/sh\ncat >/dev/null\nexit 80\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut config = quil_config::Config::default();
+        config.db.path = directory
+            .path()
+            .join("base-store")
+            .to_string_lossy()
+            .into_owned();
+        // Unset, so the node sizes its slots from the memory it counts and
+        // logs that memory whatever the host holds.
+        config.proof_worker = ProofWorkerConfig {
+            path: worker.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let logs = Recorder::default();
+        {
+            let _logging = tracing::subscriber::set_default(logs.clone());
+            build_node_worker_as(&config, true).unwrap().unwrap();
+        }
+        let after = read();
+        let counted: u64 = logs
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("token proof worker configured"))
+            .find_map(|line| {
+                let field = line.split(" available_memory_bytes=").nth(1)?;
+                let field = field.strip_prefix("Some(").unwrap_or(field);
+                field
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .expect("the configured line names the memory the slots were sized from");
+        // What else the host did between the reads moves them by at most
+        // this; a count holding the cache lies above the band by the cache.
+        let drift = before.abs_diff(after) + (256 << 20);
+        assert!(
+            cache > drift && before.min(after) > drift,
+            "premise: a block cache of {cache} and {before}..{after} available each exceed \
+             the drift of {drift}, so a count holding the cache is told apart"
+        );
+        let net = |bytes: u64| bytes.saturating_sub(cache);
+        let (low, high) = (
+            net(before.min(after)).saturating_sub(drift),
+            net(before.max(after)) + drift,
+        );
+        eprintln!(
+            "REACH archive verifier memory: counted {counted}, available {before}..{after}, \
+             block cache {cache}, expected {low}..={high}"
+        );
+        assert!(
+            counted <= high,
+            "VERIFIER-MEMORY-COUNTS-CACHE: an archive counted {counted} bytes for its verifiers \
+             with {before}..{after} available and a block cache of {cache} still to open"
+        );
+        assert!(
+            counted >= low,
+            "an archive counted {counted} bytes for its verifiers, under {low}: more than its \
+             block cache of {cache} left out of {before}..{after} available"
+        );
+    }
+
+    /// An archive's verifiers count its available memory less the block
+    /// cache its store fills once open, never below zero; a regular node's
+    /// count all of it. The slots sized from that never fall under
+    /// [`DEFAULT_MAX_CONCURRENT`].
+    #[test]
+    fn verifier_memory_leaves_out_an_archives_block_cache_at_each_edge() {
+        const GIB: u64 = 1 << 30;
+        let cache = 8 * GIB;
+        let archive_child = ARCHIVE_CHILD_MEMORY_BYTES;
+        let regular_child = REGULAR_CHILD_MEMORY_BYTES;
+        let unset = ProofWorkerConfig::default();
+        // (available, archive bytes, archive slots, regular slots)
+        let cases = [
+            (0, 0, 2, 2),
+            (cache - 1, 0, 2, 2),
+            (cache, 0, 2, 2),
+            (cache + archive_child, archive_child, 2, 2),
+            (cache + 3 * archive_child, 3 * archive_child, 3, 2),
+            (cache + 3 * regular_child, 3 * regular_child, 6, 4),
+        ];
+        for (available, net, archive_slots, regular_slots) in cases {
+            assert_eq!(
+                verifier_memory(available, cache, true),
+                net,
+                "VERIFIER-MEMORY-COUNTS-CACHE: an archive with {available} bytes available \
+                 and a block cache of {cache}"
+            );
+            assert_eq!(
+                verifier_memory(available, cache, false),
+                available,
+                "a regular node with {available} bytes available"
+            );
+            let slots = |archive| {
+                let memory = verifier_memory(available, cache, archive);
+                verifier_slots(&unset, archive, Some(1024), Some(memory)).slots
+            };
+            assert_eq!(
+                slots(true),
+                archive_slots,
+                "VERIFIER-MEMORY-COUNTS-CACHE: archive slots with {available} bytes available"
+            );
+            assert_eq!(
+                slots(false),
+                regular_slots,
+                "regular slots with {available} bytes available"
+            );
+        }
+        assert_eq!(DEFAULT_MAX_CONCURRENT, 2, "premise: the floor above");
+    }
+
     /// An archive budgets 3 GiB of available memory per verifier slot, above
     /// the 2.73 GB a depth-32 child has been recorded holding: N × 3 GiB
     /// admits N slots, one byte less admits N − 1.
@@ -720,7 +996,9 @@ mod tests {
     #[test]
     fn an_archive_node_sizes_its_verifier_slots_to_the_machine() {
         let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
-        let available = available_for_verifiers();
+        // An archive counts its memory less the block cache its store takes.
+        let cache = quil_store::effective_block_cache_bytes(true) as u64;
+        let available = available_for_verifiers().map(|bytes| bytes.saturating_sub(cache));
         // Three slots at 3 GiB each; a literal so the test builds on the base.
         if cpus < 3 || available.is_some_and(|bytes| bytes < 9 << 30) {
             eprintln!("skipped: {cpus} CPUs and {available:?} bytes available fit two slots");

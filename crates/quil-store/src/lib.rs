@@ -1,6 +1,7 @@
 mod clock;
 mod clock_codec;
 mod clock_overlay;
+pub mod coin_changes;
 pub mod disk_monitor;
 mod dispatch;
 pub mod encoding;
@@ -9,6 +10,7 @@ pub mod import;
 mod key;
 pub mod large_vertex_index;
 pub mod migration;
+pub mod open_files;
 mod overlay;
 pub mod replica_store;
 mod retention;
@@ -20,8 +22,8 @@ mod worker;
 pub mod write_stats;
 
 pub use clock::{
-    CandidatePrune, GlobalFrameCacheStats, KeptShard, PrunedShard, RocksClockStore,
-    StagedFrameCleanup, UnservedFramePrune,
+    CandidatePrune, GlobalFrameCacheStats, KeptShard, PrunedShard, RocksClockStore, ServedWindow,
+    ShardFramePrune, ShardNow, ShardView, StagedFrameCleanup, TipLag,
 };
 pub use clock_overlay::OverlayClockStore;
 pub use dispatch::{InboxUsage, RocksInboxStore, INBOX_MESSAGE_KEY_LEN};

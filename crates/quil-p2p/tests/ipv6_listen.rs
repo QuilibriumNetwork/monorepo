@@ -2,7 +2,9 @@
 //! IPv6 listener serves gossip, it still dials out over IPv4 (a DS-Lite host:
 //! IPv6 inbound, IPv4 only through its carrier's NAT), and an IPv4 config stays
 //! on IPv4. The IPv4 and IPv6 wildcards share a port, as the default config
-//! has them. A host without an IPv6 loopback skips with the reason.
+//! has them. A peer listed at both families gets one connection, over the
+//! listened family while it answers and over the other family when it does
+//! not. A host without an IPv6 loopback skips with the reason.
 //!
 //! Every listener binds port 0 and the test reads the port the kernel gave
 //! it: a probed port is free only until the probe closes, and nextest runs
@@ -10,6 +12,7 @@
 
 use std::time::Duration;
 
+use quil_p2p::node::{ListenFamily, ListenTransport, BEFORE_A_TICK, CONNECT_WAIT};
 use quil_p2p::{P2PHandle, P2PNode, ReceivedMessage};
 use tokio::sync::mpsc;
 
@@ -26,26 +29,12 @@ fn ipv6_loopback(test: &str) -> bool {
     }
 }
 
-/// The port in a listen address `prefix<port>...`, such as
-/// `/ip4/127.0.0.1/udp/` for a QUIC listener on the IPv4 loopback.
-fn port_after(addr: &str, prefix: &str) -> Option<u16> {
-    addr.strip_prefix(prefix)?.split('/').next()?.parse().ok()
-}
-
-/// The port the kernel gave a listener bound to port 0, once the node lists
-/// an address starting with `prefix`.
-async fn bound_port(node: &P2PHandle, prefix: &str) -> u16 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let addrs = node.listen_addresses();
-        if let Some(port) = addrs.iter().find_map(|a| port_after(a, prefix)) {
-            return port;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no listener on {prefix}: {addrs:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+/// The address `ip` names with `port` over `transport`, such as
+/// `/ip4/127.0.0.1/udp/4001/quic-v1`.
+fn on(ip: &str, transport: ListenTransport, port: u16) -> String {
+    match transport {
+        ListenTransport::Tcp => format!("{ip}/tcp/{port}"),
+        ListenTransport::QuicV1 => format!("{ip}/udp/{port}/quic-v1"),
     }
 }
 
@@ -90,18 +79,31 @@ async fn gossip_to(
 ) {
     let mut config = base_config();
     config.bootstrap_peers = vec![dial.to_string()];
-    let node = P2PNode::new_with_options(&config, true, None).unwrap();
+    publish_over(sup, &config, listen, inbound, payload).await;
+}
+
+/// A node with `config` on `listen` that publishes one message, which
+/// `inbound` must deliver; the node, once it did.
+async fn publish_over(
+    sup: &mut Supervisor,
+    config: &quil_config::P2PConfig,
+    listen: &str,
+    inbound: &mut mpsc::Receiver<ReceivedMessage>,
+    payload: &[u8],
+) -> P2PHandle {
+    let dial = &config.bootstrap_peers;
+    let node = P2PNode::new_with_options(config, true, None).unwrap();
     let (sender, _rx) = node.start(sup, listen).await.unwrap();
     sender.subscribe_confirmed(topic()).await.unwrap();
-    // The sender dials its bootstrap peer on its first discovery tick, and
+    // The sender dials its bootstrap peer once its listener binds, and
     // publishing fails until it knows the receiver's subscription.
     let data = [&[0x80u8][..], &[1u8; 8][..], payload].concat();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + CONNECT_WAIT;
     loop {
         match sender.publish(topic(), data.clone()).await {
             Ok(()) => break,
             Err(e) if tokio::time::Instant::now() > deadline => {
-                panic!("not published over {dial}: {e}")
+                panic!("not published over {dial:?}: {e}")
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
         }
@@ -115,8 +117,9 @@ async fn gossip_to(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("not delivered over {dial}"));
+    .unwrap_or_else(|_| panic!("not delivered over {dial:?}"));
     assert_eq!(message.bitmask, topic());
+    sender
 }
 
 /// Whether the node lists `expected` within `wait`.
@@ -139,13 +142,13 @@ async fn listening_on(node: &P2PHandle, expected: &str) -> Vec<String> {
     addrs
 }
 
-/// A listen address family: the address a config names and the loopback a
-/// test dials on it.
-type Family = (&'static str, &'static str);
-const IPV4_WILDCARD: Family = ("/ip4/0.0.0.0", "/ip4/127.0.0.1");
+/// A listen address family: the address a config names, the loopback a
+/// test dials on it, and the family.
+type Family = (&'static str, &'static str, ListenFamily);
+const IPV4_WILDCARD: Family = ("/ip4/0.0.0.0", "/ip4/127.0.0.1", ListenFamily::Ip4);
 /// An IPv4 config naming a specific IP, which binds `0.0.0.0`.
-const IPV4_NAMED: Family = ("/ip4/192.0.2.10", "/ip4/127.0.0.1");
-const IPV6_WILDCARD: Family = ("/ip6/::", "/ip6/::1");
+const IPV4_NAMED: Family = ("/ip4/192.0.2.10", "/ip4/127.0.0.1", ListenFamily::Ip4);
+const IPV6_WILDCARD: Family = ("/ip6/::", "/ip6/::1", ListenFamily::Ip6);
 
 /// Tries before a second listener that does not bind the first's port fails
 /// the test: another test process may hold that port in the second family.
@@ -153,10 +156,9 @@ const SHARED_PORT_TRIES: u32 = 3;
 
 /// A node on the `first` family's wildcard binds port 0; a second node takes
 /// the port it got in the `second` family, as written, and both serve gossip
-/// on it. `transport` is `tcp` or `udp`, with `suffix` `/quic-v1` for QUIC.
+/// on it.
 async fn second_family_takes_the_first_ones_port(
-    transport: &str,
-    suffix: &str,
+    transport: ListenTransport,
     first: Family,
     second: Family,
 ) {
@@ -168,16 +170,12 @@ async fn second_family_takes_the_first_ones_port(
     let mut sup = Supervisor::new();
     for attempt in 1..=SHARED_PORT_TRIES {
         let (a, mut a_inbound, a_id) =
-            start_receiver(&mut sup, &format!("{}/{transport}/0{suffix}", first.0), &[]).await;
-        let port = bound_port(&a, &format!("{}/{transport}/", first.1)).await;
-        let a_addr = format!("{}/{transport}/{port}{suffix}", first.1);
-        let (b, mut b_inbound, b_id) = start_receiver(
-            &mut sup,
-            &format!("{}/{transport}/{port}{suffix}", second.0),
-            &[],
-        )
-        .await;
-        let b_addr = format!("{}/{transport}/{port}{suffix}", second.1);
+            start_receiver(&mut sup, &on(first.0, transport, 0), &[]).await;
+        let port = a.bound_port(transport, first.2).await.unwrap();
+        let a_addr = on(first.1, transport, port);
+        let (b, mut b_inbound, b_id) =
+            start_receiver(&mut sup, &on(second.0, transport, port), &[]).await;
+        let b_addr = on(second.1, transport, port);
         if !lists_within(&b, &b_addr, Duration::from_secs(10)).await {
             let addrs = b.listen_addresses();
             assert!(
@@ -194,7 +192,7 @@ async fn second_family_takes_the_first_ones_port(
         ] {
             gossip_to(
                 &mut sup,
-                &format!("{}/{transport}/0{suffix}", family.0),
+                &on(family.0, transport, 0),
                 &format!("{addr}/p2p/{id}"),
                 inbound,
                 addr.as_bytes(),
@@ -212,7 +210,12 @@ async fn specific_ipv6_address_binds_as_written_and_serves_gossip_over_tcp() {
     }
     let mut sup = Supervisor::new();
     let (node, mut inbound, id) = start_receiver(&mut sup, "/ip6/::1/tcp/0", &[]).await;
-    let bound = format!("/ip6/::1/tcp/{}", bound_port(&node, "/ip6/::1/tcp/").await);
+    let bound = format!(
+        "/ip6/::1/tcp/{}",
+        node.bound_port(ListenTransport::Tcp, ListenFamily::Ip6)
+            .await
+            .unwrap()
+    );
     assert_eq!(listening_on(&node, &bound).await, [bound.clone()]);
     gossip_to(
         &mut sup,
@@ -231,7 +234,10 @@ async fn ipv6_wildcard_takes_ipv6_only_and_serves_gossip_over_quic() {
     }
     let mut sup = Supervisor::new();
     let (node, mut inbound, id) = start_receiver(&mut sup, "/ip6/::/udp/0/quic-v1", &[]).await;
-    let port = bound_port(&node, "/ip6/::1/udp/").await;
+    let port = node
+        .bound_port(ListenTransport::QuicV1, ListenFamily::Ip6)
+        .await
+        .unwrap();
     let loopback = format!("/ip6/::1/udp/{port}/quic-v1");
     let addrs = listening_on(&node, &loopback).await;
     assert!(addrs.iter().all(|a| a.starts_with("/ip6/")), "{addrs:?}");
@@ -251,17 +257,15 @@ async fn ipv6_only_listener_dials_an_ipv4_peer() {
     if !ipv6_loopback("ipv6_only_listener_dials_an_ipv4_peer") {
         return;
     }
-    for (prefix, transport, sender_listen) in [
-        ("/ip4/127.0.0.1/tcp/", "", "/ip6/::/tcp/0"),
-        ("/ip4/127.0.0.1/udp/", "/quic-v1", "/ip6/::/udp/0/quic-v1"),
-    ] {
+    for transport in [ListenTransport::Tcp, ListenTransport::QuicV1] {
         let mut sup = Supervisor::new();
         let (node, mut inbound, id) =
-            start_receiver(&mut sup, &format!("{prefix}0{transport}"), &[]).await;
-        let v4 = format!("{prefix}{}{transport}", bound_port(&node, prefix).await);
+            start_receiver(&mut sup, &on("/ip4/127.0.0.1", transport, 0), &[]).await;
+        let port = node.bound_port(transport, ListenFamily::Ip4).await.unwrap();
+        let v4 = on("/ip4/127.0.0.1", transport, port);
         gossip_to(
             &mut sup,
-            sender_listen,
+            &on("/ip6/::", transport, 0),
             &format!("{v4}/p2p/{id}"),
             &mut inbound,
             b"out over ipv4",
@@ -283,9 +287,17 @@ async fn additional_listener_serves_the_other_family() {
         "/ip4/0.0.0.0/tcp/0".to_string(),
     ];
     let (node, mut inbound, id) = start_receiver(&mut sup, "/ip4/0.0.0.0/tcp/0", &additional).await;
-    let v4_port = bound_port(&node, "/ip4/127.0.0.1/tcp/").await;
+    let v4_port = node
+        .bound_port(ListenTransport::Tcp, ListenFamily::Ip4)
+        .await
+        .unwrap();
     let v4 = format!("/ip4/127.0.0.1/tcp/{v4_port}");
-    let v6 = format!("/ip6/::1/tcp/{}", bound_port(&node, "/ip6/::1/tcp/").await);
+    let v6 = format!(
+        "/ip6/::1/tcp/{}",
+        node.bound_port(ListenTransport::Tcp, ListenFamily::Ip6)
+            .await
+            .unwrap()
+    );
     let addrs = listening_on(&node, &v6).await;
     // The ignored IPv4 entry would have bound a second IPv4 port.
     assert!(
@@ -321,8 +333,9 @@ async fn ipv4_and_ipv6_wildcards_share_a_port_over_quic() {
     if !ipv6_loopback("ipv4_and_ipv6_wildcards_share_a_port_over_quic") {
         return;
     }
-    second_family_takes_the_first_ones_port("udp", "/quic-v1", IPV4_WILDCARD, IPV6_WILDCARD).await;
-    second_family_takes_the_first_ones_port("udp", "/quic-v1", IPV6_WILDCARD, IPV4_NAMED).await;
+    let quic = ListenTransport::QuicV1;
+    second_family_takes_the_first_ones_port(quic, IPV4_WILDCARD, IPV6_WILDCARD).await;
+    second_family_takes_the_first_ones_port(quic, IPV6_WILDCARD, IPV4_NAMED).await;
 }
 
 /// As over QUIC, the TCP wildcards share one port.
@@ -331,8 +344,9 @@ async fn ipv4_and_ipv6_wildcards_share_a_port_over_tcp() {
     if !ipv6_loopback("ipv4_and_ipv6_wildcards_share_a_port_over_tcp") {
         return;
     }
-    second_family_takes_the_first_ones_port("tcp", "", IPV4_WILDCARD, IPV6_WILDCARD).await;
-    second_family_takes_the_first_ones_port("tcp", "", IPV6_WILDCARD, IPV4_NAMED).await;
+    let tcp = ListenTransport::Tcp;
+    second_family_takes_the_first_ones_port(tcp, IPV4_WILDCARD, IPV6_WILDCARD).await;
+    second_family_takes_the_first_ones_port(tcp, IPV6_WILDCARD, IPV4_NAMED).await;
 }
 
 /// An IPv4 config, even one naming a specific IP, binds `0.0.0.0` and no IPv6
@@ -341,7 +355,10 @@ async fn ipv4_and_ipv6_wildcards_share_a_port_over_tcp() {
 async fn ipv4_config_stays_on_the_ipv4_wildcard() {
     let mut sup = Supervisor::new();
     let (node, _inbound, _id) = start_receiver(&mut sup, "/ip4/192.0.2.10/tcp/0", &[]).await;
-    let port = bound_port(&node, "/ip4/127.0.0.1/tcp/").await;
+    let port = node
+        .bound_port(ListenTransport::Tcp, ListenFamily::Ip4)
+        .await
+        .unwrap();
     let addrs = listening_on(&node, &format!("/ip4/127.0.0.1/tcp/{port}")).await;
     assert!(addrs.iter().all(|a| a.starts_with("/ip4/")), "{addrs:?}");
     assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -366,7 +383,10 @@ async fn an_ipv6_listener_that_cannot_bind_leaves_ipv4_serving() {
         .await
         .expect("a failed IPv6 listener stopped the node");
     node.subscribe_confirmed(topic()).await.unwrap();
-    let port = bound_port(&node, "/ip4/127.0.0.1/udp/").await;
+    let port = node
+        .bound_port(ListenTransport::QuicV1, ListenFamily::Ip4)
+        .await
+        .unwrap();
     let listen = format!("/ip4/127.0.0.1/udp/{port}/quic-v1");
     let addrs = listening_on(&node, &listen).await;
     assert!(addrs.iter().all(|a| a.starts_with("/ip4/")), "{addrs:?}");
@@ -378,4 +398,242 @@ async fn an_ipv6_listener_that_cannot_bind_leaves_ipv4_serving() {
         b"over ipv4 beside a failed ipv6 listener",
     )
     .await;
+}
+
+/// The outbound connections `node` established, from its metrics.
+fn outbound_connections(node: &P2PHandle) -> u64 {
+    let metrics = node.render_metrics();
+    let line = metrics
+        .lines()
+        .find(|line| {
+            line.starts_with("libp2p_connections_established")
+                && line.to_ascii_lowercase().contains("direction=\"outbound\"")
+        })
+        .unwrap_or_else(|| panic!("no outbound connection count in the metrics:\n{metrics}"));
+    let count = line.rsplit(' ').next().unwrap_or_default();
+    count
+        .parse::<f64>()
+        .unwrap_or_else(|e| panic!("{line}: {e}")) as u64
+}
+
+/// A node listed at the two addresses `at` (address prefixes to the port,
+/// read from its listener `bound`) in a peer's bootstrap and direct
+/// lists, as the built-in list names each archive at its IPv4 and its IPv6
+/// address: the peer delivers gossip to it over one connection, not one
+/// per address or list entry.
+async fn one_connection_to_a_peer_at(
+    listen: &str,
+    additional: &[String],
+    bound: [(ListenTransport, ListenFamily); 2],
+    at: [&str; 2],
+    suffix: &str,
+) {
+    let mut sup = Supervisor::new();
+    let (node, mut inbound, id) = start_receiver(&mut sup, listen, additional).await;
+    let mut entries = Vec::new();
+    for ((transport, family), at) in bound.into_iter().zip(at) {
+        let port = node.bound_port(transport, family).await.unwrap();
+        entries.push(format!("{at}{port}{suffix}/p2p/{id}"));
+    }
+    let mut config = base_config();
+    config.additional_listen_multiaddrs = additional.to_vec();
+    config.bootstrap_peers = entries.clone();
+    config.direct_peers = entries.iter().rev().cloned().collect();
+    let sender = publish_over(&mut sup, &config, listen, &mut inbound, b"one connection").await;
+    let connections = outbound_connections(&sender);
+    eprintln!("REACH v6-bootstrap checked: {connections} connection(s) over {entries:?}");
+    assert_eq!(
+        connections, 1,
+        "a peer listed at two addresses holds one connection per address: {entries:?}"
+    );
+}
+
+/// An archive listed at its IPv4 and its IPv6 address gets one connection
+/// from a dual-stack node; two IPv4 addresses of one peer stand in for the
+/// pair on a host without an IPv6 loopback, and run on every host.
+#[tokio::test]
+async fn a_peer_listed_at_two_addresses_gets_one_connection() {
+    one_connection_to_a_peer_at(
+        "/ip4/0.0.0.0/tcp/0",
+        &[],
+        [(ListenTransport::Tcp, ListenFamily::Ip4); 2],
+        ["/ip4/127.0.0.1/tcp/", "/ip4/127.0.0.2/tcp/"],
+        "",
+    )
+    .await;
+    if !ipv6_loopback("a_peer_listed_at_two_addresses_gets_one_connection, its dual-stack half") {
+        return;
+    }
+    one_connection_to_a_peer_at(
+        "/ip4/0.0.0.0/udp/0/quic-v1",
+        &["/ip6/::/udp/0/quic-v1".to_string()],
+        [
+            (ListenTransport::QuicV1, ListenFamily::Ip4),
+            (ListenTransport::QuicV1, ListenFamily::Ip6),
+        ],
+        ["/ip4/127.0.0.1/udp/", "/ip6/::1/udp/"],
+        "/quic-v1",
+    )
+    .await;
+}
+
+/// The QUIC multiaddr of a UDP socket address.
+fn quic_at(addr: std::net::SocketAddr) -> String {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => format!("/ip4/{ip}/udp/{}/quic-v1", addr.port()),
+        std::net::IpAddr::V6(ip) => format!("/ip6/{ip}/udp/{}/quic-v1", addr.port()),
+    }
+}
+
+/// A UDP socket on `loopback` (`127.0.0.1` or `[::1]`) that answers
+/// nothing: a configured address that does not answer.
+fn silent_udp(loopback: &str) -> std::net::UdpSocket {
+    let socket = std::net::UdpSocket::bind(format!("{loopback}:0")).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    socket
+}
+
+/// The datagrams `socket` received so far.
+fn datagrams(socket: &std::net::UdpSocket) -> usize {
+    let mut buf = [0u8; 2048];
+    let mut count = 0;
+    loop {
+        match socket.recv_from(&mut buf) {
+            Ok(_) => count += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return count,
+            Err(e) => panic!("{socket:?}: {e}"),
+        }
+    }
+}
+
+/// A listened family for the dial-order tests: the node's QUIC listen
+/// address and loopback, and the other family's loopback.
+type DialFamily = (&'static str, &'static str, &'static str);
+const DIAL_FAMILIES: [DialFamily; 2] = [
+    ("/ip4/0.0.0.0/udp/0/quic-v1", "127.0.0.1", "[::1]"),
+    ("/ip6/::/udp/0/quic-v1", "[::1]", "127.0.0.1"),
+];
+
+/// The receiving node's QUIC listen address on `loopback`.
+fn quic_listen(loopback: &str) -> &'static str {
+    if loopback == "127.0.0.1" {
+        "/ip4/0.0.0.0/udp/0/quic-v1"
+    } else {
+        "/ip6/::/udp/0/quic-v1"
+    }
+}
+
+/// The family of `loopback`.
+fn loopback_family(loopback: &str) -> ListenFamily {
+    if loopback == "127.0.0.1" {
+        ListenFamily::Ip4
+    } else {
+        ListenFamily::Ip6
+    }
+}
+
+/// Its QUIC listen address prefix, to the port.
+fn quic_prefix(loopback: &str) -> &'static str {
+    if loopback == "127.0.0.1" {
+        "/ip4/127.0.0.1/udp/"
+    } else {
+        "/ip6/::1/udp/"
+    }
+}
+
+/// An archive listed at both families, with both answering, is reached
+/// over the family of the node's listen address only: a server dials back
+/// over the family a probe arrives on. The other family's address is a
+/// UDP socket that must receive no datagram: one dial of both families
+/// sends its first packet there at once, before the listened family's
+/// handshake ends, and so before the gossip that follows it arrives.
+#[tokio::test]
+async fn an_archive_listed_at_both_families_is_reached_over_the_listened_one() {
+    if !ipv6_loopback("an_archive_listed_at_both_families_is_reached_over_the_listened_one") {
+        return;
+    }
+    for (listen, own, other) in DIAL_FAMILIES {
+        let mut sup = Supervisor::new();
+        let (node, mut inbound, id) = start_receiver(&mut sup, quic_listen(own), &[]).await;
+        let port = node
+            .bound_port(ListenTransport::QuicV1, loopback_family(own))
+            .await
+            .unwrap();
+        let own = format!("{}{port}/quic-v1/p2p/{id}", quic_prefix(own));
+        let decoy = silent_udp(other);
+        let other = format!("{}/p2p/{id}", quic_at(decoy.local_addr().unwrap()));
+        let mut config = base_config();
+        config.bootstrap_peers = vec![other.clone(), own.clone()];
+        config.direct_peers = vec![other.clone(), own.clone()];
+        publish_over(&mut sup, &config, listen, &mut inbound, b"listened family").await;
+        let received = datagrams(&decoy);
+        eprintln!("REACH v6-bootstrap checked: listen {listen}, {received} datagram(s) at {other}");
+        assert_eq!(
+            received, 0,
+            "an archive listed at both families was dialed over the family this node does not \
+             listen on: {other} (listen {listen})"
+        );
+    }
+}
+
+/// An archive whose listened-family addresses `dead` do not answer is
+/// reached over its address in the other family by the same dial, before
+/// a tick redial.
+async fn reached_over_the_other_family(listen: &str, other: &str, dead: &[String], case: &str) {
+    let mut sup = Supervisor::new();
+    let (node, mut inbound, id) = start_receiver(&mut sup, quic_listen(other), &[]).await;
+    let port = node
+        .bound_port(ListenTransport::QuicV1, loopback_family(other))
+        .await
+        .unwrap();
+    let reachable = format!("{}{port}/quic-v1/p2p/{id}", quic_prefix(other));
+    let mut config = base_config();
+    config.bootstrap_peers = dead
+        .iter()
+        .map(|addr| format!("{addr}/p2p/{id}"))
+        .chain([reachable.clone()])
+        .collect();
+    let started = tokio::time::Instant::now();
+    publish_over(&mut sup, &config, listen, &mut inbound, case.as_bytes()).await;
+    let took = started.elapsed();
+    eprintln!("REACH v6-bootstrap checked: {case}, listen {listen}, reached in {took:?}");
+    assert!(
+        took < BEFORE_A_TICK,
+        "an archive whose listened-family addresses do not answer was reached over {reachable} \
+         only after {took:?}, by a later redial ({case}, listen {listen})"
+    );
+}
+
+/// An archive whose listened-family address is closed is reached over its
+/// address in the other family by the same dial.
+#[tokio::test]
+async fn an_archive_whose_listened_address_is_closed_is_reached_over_the_other_family() {
+    if !ipv6_loopback(
+        "an_archive_whose_listened_address_is_closed_is_reached_over_the_other_family",
+    ) {
+        return;
+    }
+    for (listen, own, other) in DIAL_FAMILIES {
+        let closed = quic_at(silent_udp(own).local_addr().unwrap());
+        reached_over_the_other_family(listen, other, &[closed], "closed listened address").await;
+    }
+}
+
+/// An archive behind two silent listened-family addresses is reached over
+/// its third address, in the other family: every address of one libp2p
+/// dial starts its transport timeout when the dial starts, so the other
+/// family takes a dial of its own.
+#[tokio::test]
+async fn an_archive_behind_two_silent_listened_addresses_is_reached_over_the_third() {
+    if !ipv6_loopback("an_archive_behind_two_silent_listened_addresses_is_reached_over_the_third") {
+        return;
+    }
+    for (listen, own, other) in DIAL_FAMILIES {
+        let silent = [silent_udp(own), silent_udp(own)];
+        let dead: Vec<String> = silent
+            .iter()
+            .map(|socket| quic_at(socket.local_addr().unwrap()))
+            .collect();
+        reached_over_the_other_family(listen, other, &dead, "two silent listened addresses").await;
+    }
 }
