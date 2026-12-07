@@ -50,7 +50,10 @@ pub fn awaits_execution(error: &QuilError, anchor: u64, executed: u64) -> bool {
 /// behind the window, or ahead past the leader's bound, can ride no frame
 /// after the head: it is refused, and its sender hears so. Held (until
 /// 2026-11-21), a header anchored up to `u64::MAX` stayed in an archive's
-/// mempool, its certificate unchecked, until a leader refused it.
+/// mempool, its certificate unchecked, until a leader refused it. The
+/// collector holds it only if this node or an active prover delivered it
+/// ([`Provenance::holds_unverified`]), and refuses any other sender's
+/// retryably.
 ///
 /// [`anchor_ahead_of_window`]: quil_execution::global_intrinsic::frame_header::anchor_ahead_of_window
 /// [`bundle_shard_frames_ahead`]: crate::message_collector::bundle_shard_frames_ahead
@@ -66,7 +69,8 @@ pub fn held_unverified(error: &QuilError, bundle: &[u8], verified_for: u64) -> b
 /// frame then supersedes its shard's lower ones, and no forged header can
 /// stand in for a real one (decided 2026-10-15). One that cannot be verified
 /// now ([`held_unverified`]) is held unverified for the leader to check
-/// (decided 2026-10-16). So is one whose session executed GLOBAL state has not
+/// (decided 2026-10-16), if this node or an active prover delivered it
+/// (2026-11-23). So is one whose session executed GLOBAL state has not
 /// authorized yet while it is anchored past it, if this node or an active
 /// prover delivered it ([`CollectorDeferrals::verdict_from`]): while execution
 /// trails the head, a session a GLOBAL frame up to the anchor authorized is

@@ -4050,12 +4050,14 @@ fn an_archive_files_certified_fence_evidence_verified_and_its_leader_fences() {
 
 /// Fee vote fence evidence an archive cannot verify yet, its session
 /// authorized by no GLOBAL frame executed here while it is anchored past
-/// execution, from a sender not known as a prover, is filed unverified for
-/// the leader to verify, as before the archive verified evidence. Refused as
-/// awaiting execution, it was never offered again.
+/// execution, is filed unverified for the leader to verify, as before the
+/// archive verified evidence, when an active prover delivered it. Refused as
+/// awaiting execution from every sender (until 2026-11-22), it was never
+/// offered again. Any other sender's is refused retryably (2026-11-23):
+/// anyone can write evidence, and held unverified it filled a rank's count.
 #[test]
 fn fence_evidence_a_lagging_archive_cannot_verify_is_filed_unverified() {
-    use quil_engine::message_collector::{Provenance, SubmitOutcome};
+    use quil_engine::message_collector::{Provenance, Refusal, SubmitOutcome};
     let rig = FenceRig::new(0x6c);
     let anchor_output = vec![0x4b; 516];
     store_global_frame(&rig.fixture, 4, &anchor_output);
@@ -4072,11 +4074,61 @@ fn fence_evidence_a_lagging_archive_cannot_verify_is_filed_unverified() {
     let collector = &rig.archive.collector;
     assert_eq!(
         collector.add_message_outcome_from(1, evidence.clone(), Provenance::Other),
+        SubmitOutcome::Filtered(Refusal::AwaitingExecution),
+        "EVIDENCE-OTHER: a sender no active prover had its unverifiable evidence held"
+    );
+    assert!(Refusal::AwaitingExecution.retryable());
+    assert_eq!(collector.total_pending(), 0);
+    assert_eq!(
+        collector.add_message_outcome_from(1, evidence.clone(), Provenance::Prover),
         SubmitOutcome::Accepted,
-        "EVIDENCE-AWAITS: an archive whose execution lags refused fence evidence"
+        "EVIDENCE-AWAITS: an archive whose execution lags refused a prover's fence evidence"
     );
     assert!(!collector.is_verified(&evidence));
     assert_eq!(collector.total_pending(), 1);
+}
+
+/// A frame an archive cannot judge yet, as it lacks the GLOBAL frame it
+/// anchors to, is refused retryably from a sender that is no active
+/// prover; once the archive holds that anchor, the same copy from that
+/// sender is verified and accepted, so the refusal's retry ends.
+#[test]
+fn a_frame_refused_awaiting_its_anchor_is_accepted_once_the_anchor_is_held() {
+    use quil_engine::message_collector::{Provenance, Refusal, SubmitOutcome};
+    let rig = FenceRig::new(0x71);
+    let anchor_output = vec![0x4e; 516];
+    let frame = header_bundle(rig.second(100, 4, &anchor_output, 3));
+    let unavailable = rig
+        .validate(&frame)
+        .expect_err("SETUP: the archive must lack the anchor");
+    assert!(
+        unavailable.is_execution_unavailable(),
+        "SETUP: {unavailable}"
+    );
+    let collector = &rig.archive.collector;
+    let submit = || collector.add_message_outcome_from(1, frame.clone(), Provenance::Other);
+    assert_eq!(
+        submit(),
+        SubmitOutcome::Filtered(Refusal::AwaitingExecution),
+        "SETUP: a sender no active prover must be refused while the archive lacks the anchor"
+    );
+    assert_eq!(collector.total_pending(), 0);
+
+    store_global_frame(&rig.fixture, 4, &anchor_output);
+    rig.validate(&frame)
+        .unwrap_or_else(|error| panic!("SETUP: the frame must validate with its anchor: {error}"));
+    let outcome = submit();
+    eprintln!("HELD-SEAL-FILL rank=1 awaiting execution gate end, anchor held: {outcome:?}");
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Accepted,
+        "AWAIT-GATE-END: the archive holds the anchor, yet the frame refused while it lacked it \
+         was refused again"
+    );
+    assert!(
+        collector.is_verified(&frame),
+        "AWAIT-GATE-END: accepted unverified"
+    );
 }
 
 /// Fee vote fence evidence that waits for execution takes no place among

@@ -48,6 +48,8 @@ fn line_level(share: Share) -> String {
         seals: Seals::default(),
         member: None,
         sender: None,
+        unverified: (0, 0),
+        unverified_sender: None,
     };
     tracing::subscriber::with_default(subscriber, || {
         mc.note_share_full(Instant::now(), state, || ShareFullDetail {

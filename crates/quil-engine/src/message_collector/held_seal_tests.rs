@@ -185,6 +185,8 @@ fn share_full_lines_count_every_refusal_once() {
         seals: Seals::default(),
         member: None,
         sender: None,
+        unverified: (0, 0),
+        unverified_sender: None,
     };
     let t0 = Instant::now();
     let mut refused = 0u64;
@@ -546,6 +548,8 @@ fn a_refusal_after_a_quiet_interval_begins_an_episode() {
         seals: Seals::default(),
         member: None,
         sender: None,
+        unverified: (0, 0),
+        unverified_sender: None,
     };
     let t0 = Instant::now();
     for _ in 0..3 {

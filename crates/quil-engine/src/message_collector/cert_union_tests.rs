@@ -320,8 +320,10 @@ fn one_shard(committees: bool) -> (Arc<Shard>, MessageCollector, Arc<Calls>, Arc
     (shard, mc, calls, available)
 }
 
+/// A copy as a shard's prover delivers it: only theirs are held unverified
+/// while the verifier cannot judge them ([`Provenance::holds_unverified`]).
 fn submit(mc: &MessageCollector, raw: Vec<u8>) -> SubmitOutcome {
-    mc.add_message_outcome_from(RANK, raw, Provenance::Other)
+    mc.add_message_outcome_from(RANK, raw, Provenance::Prover)
 }
 
 /// No copy names them all, yet the held one ends up paying every signer: only
@@ -1226,7 +1228,11 @@ fn sca_a_union_keeps_the_capacity_share_of_the_copy_it_extended() {
     mc.set_class_shares();
     available.store(false, Ordering::SeqCst);
     let first = with_capacity(&shard, &[0, 1, 2, 3, 4]);
-    assert_eq!(by(&mc, b"first", first), SubmitOutcome::Accepted);
+    // Held unverified: a prover's copy, as only theirs are.
+    assert_eq!(
+        mc.add_message_outcome_by(RANK, first, Provenance::Prover, b"first"),
+        SubmitOutcome::Accepted
+    );
     available.store(true, Ordering::SeqCst);
     let second = with_capacity(&shard, &[1, 2, 3, 4, 5]);
     assert_eq!(by(&mc, b"second", second), SubmitOutcome::Accepted);

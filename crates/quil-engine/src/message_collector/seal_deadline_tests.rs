@@ -889,7 +889,8 @@ fn header(addr: u8, len: usize) -> Vec<u8> {
 fn a_full_rank_makes_no_room() {
     let mc = knowing(now());
     let held = fill(&mc, 1, Provenance::Prover, 1, late);
-    // Rank 2 full: other messages fill their part, shard headers the rest.
+    // Rank 2 full: other messages fill their part, verified shard headers
+    // the rest (unverified ones stop at their share, `UNVERIFIED_PER_RANK`).
     for i in 0..70u32 {
         let mut filler = vec![0u8; 1 << 20];
         filler[..4].copy_from_slice(&i.to_be_bytes());
@@ -899,7 +900,13 @@ fn a_full_rank_makes_no_room() {
     for len in [1 << 20, 1 << 18, 1 << 16] {
         loop {
             addr += 1;
-            match mc.add_message_outcome(2, header(addr, len)) {
+            match mc.admit(
+                2,
+                header(addr, len),
+                true,
+                Provenance::Prover,
+                Sender::Local,
+            ) {
                 SubmitOutcome::Accepted => {}
                 SubmitOutcome::Filtered(Refusal::RankFull | Refusal::ShareFull(_)) => break,
                 other => panic!("header {addr}: {other:?}"),
