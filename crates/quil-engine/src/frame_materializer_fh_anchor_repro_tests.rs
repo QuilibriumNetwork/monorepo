@@ -450,7 +450,8 @@ fn fh_fix_a_collector_refuses_an_anchor_past_the_leaders_bound() {
 /// archive's collector room for a prover's header at their rank. Its
 /// verifier cannot judge such an anchor yet, and that verdict held a header
 /// unverified from any sender: a rank's count of them, which anyone can
-/// write, refused every shard header at the rank.
+/// write, refused every shard header at the rank. Each comes from its own
+/// peer, so no peer's share of the rank binds before that gate does.
 #[test]
 fn forged_headers_anchored_ahead_leave_a_rank_room_for_a_provers_header() {
     use crate::execution_deferral::{collector_verifier, CollectorDeferrals};
@@ -502,7 +503,8 @@ fn forged_headers_anchored_ahead_leave_a_rank_room_for_a_provers_header() {
     }
     let held = (0..RANK_COUNT)
         .filter(|n| {
-            collector.add_message_outcome_by(1, forged(*n), Provenance::Other, b"forger")
+            let forger = format!("forger {n}");
+            collector.add_message_outcome_by(1, forged(*n), Provenance::Other, forger.as_bytes())
                 == SubmitOutcome::Accepted
         })
         .count();
