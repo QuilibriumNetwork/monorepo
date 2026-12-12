@@ -2217,9 +2217,7 @@ fn executes_within(rig: &Rig, frames: &[&GlobalFrame], cap: usize) -> bool {
     for frame in frames {
         let clock = branch.execution().clock_store().clone();
         let outcome = (|| -> std::result::Result<(), String> {
-            let txn = clock
-                .new_transaction(false)
-                .map_err(|e| format!("{e:?}"))?;
+            let txn = clock.new_transaction(false).map_err(|e| format!("{e:?}"))?;
             clock
                 .put_global_clock_frame(frame, txn.as_ref())
                 .map_err(|e| format!("{e:?}"))?;
@@ -2227,9 +2225,16 @@ fn executes_within(rig: &Rig, frames: &[&GlobalFrame], cap: usize) -> bool {
             branch.materialize(frame).map_err(|e| format!("{e:?}"))?;
             Ok(())
         })();
+        // The delta cap bounds the overlay's delta and each transaction
+        // staged into it, which counts a key it rewrites again.
         match outcome {
             Ok(()) => {}
-            Err(error) if error.contains("overlay delta byte limit") => return false,
+            Err(error)
+                if error.contains("overlay delta byte limit")
+                    || error.contains("transaction byte limit") =>
+            {
+                return false
+            }
             Err(error) => panic!("a frame executes in a capped branch: {error}"),
         }
     }
@@ -2237,8 +2242,9 @@ fn executes_within(rig: &Rig, frames: &[&GlobalFrame], cap: usize) -> bool {
 }
 
 /// The least delta byte cap `frames` execute within in one branch. The
-/// overlay refuses a write past its cap, so this counts what the branch
-/// holds at its peak, which can exceed the delta a frame leaves.
+/// overlay refuses a write or a staged transaction past its cap, so this
+/// counts the branch at its peak, which can exceed the delta a frame
+/// leaves.
 fn least_delta_cap(rig: &Rig, frames: &[&GlobalFrame]) -> usize {
     let (mut refused, mut fits) = (0, 1 << 30);
     assert!(executes_within(rig, frames, fits));
