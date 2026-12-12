@@ -36,6 +36,20 @@ impl MaterializerBranchLimits {
         self.execution.state.overlay.max_read_operations = u64::MAX;
         self
     }
+
+    /// These per-frame limits for `frames` frames executed in one overlay.
+    /// Its delta and reads accumulate across them, so those caps scale by
+    /// `frames`; record, cursor, metadata and frame input caps stay per
+    /// frame.
+    pub fn for_frames(mut self, frames: usize) -> Self {
+        let frames = frames.max(1);
+        let overlay = &mut self.execution.state.overlay;
+        overlay.max_delta_bytes = overlay.max_delta_bytes.saturating_mul(frames);
+        overlay.max_delta_entries = overlay.max_delta_entries.saturating_mul(frames);
+        overlay.max_read_bytes = overlay.max_read_bytes.saturating_mul(frames as u64);
+        overlay.max_read_operations = overlay.max_read_operations.saturating_mul(frames as u64);
+        self
+    }
 }
 
 /// A GLOBAL execution that reads at least this much logs its totals at info.

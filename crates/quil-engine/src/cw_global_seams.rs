@@ -70,7 +70,7 @@ impl Transaction for NoopTxn {
 
 /// Rebuild a `GlobalFrame` from a produced/finalized `State<GlobalState>`.
 /// Mirrors the finalized-frame rebuild at `archive_sync.rs:1932`.
-fn global_frame_from_state(state: &State<GlobalState>) -> GlobalFrame {
+pub(crate) fn global_frame_from_state(state: &State<GlobalState>) -> GlobalFrame {
     let app = &state.state;
     let header = GlobalFrameHeader {
         frame_number: app.frame_number,
