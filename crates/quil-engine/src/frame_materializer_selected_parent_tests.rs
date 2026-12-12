@@ -2208,6 +2208,51 @@ fn delta_bytes_after(rig: &Rig, frames: &[&GlobalFrame]) -> Vec<usize> {
         .collect()
 }
 
+/// Whether `frames`, executed in turn in one branch over the rig's
+/// published state, keep its delta within `cap` bytes at every write.
+fn executes_within(rig: &Rig, frames: &[&GlobalFrame], cap: usize) -> bool {
+    let mut capped = limits();
+    capped.execution.state.overlay.max_delta_bytes = cap;
+    let mut branch = rig.source.capture_execution_branch(capped).unwrap();
+    for frame in frames {
+        let clock = branch.execution().clock_store().clone();
+        let outcome = (|| -> std::result::Result<(), String> {
+            let txn = clock
+                .new_transaction(false)
+                .map_err(|e| format!("{e:?}"))?;
+            clock
+                .put_global_clock_frame(frame, txn.as_ref())
+                .map_err(|e| format!("{e:?}"))?;
+            txn.commit().map_err(|e| format!("{e:?}"))?;
+            branch.materialize(frame).map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {}
+            Err(error) if error.contains("overlay delta byte limit") => return false,
+            Err(error) => panic!("a frame executes in a capped branch: {error}"),
+        }
+    }
+    true
+}
+
+/// The least delta byte cap `frames` execute within in one branch. The
+/// overlay refuses a write past its cap, so this counts what the branch
+/// holds at its peak, which can exceed the delta a frame leaves.
+fn least_delta_cap(rig: &Rig, frames: &[&GlobalFrame]) -> usize {
+    let (mut refused, mut fits) = (0, 1 << 30);
+    assert!(executes_within(rig, frames, fits));
+    while fits - refused > 1 {
+        let cap = refused + (fits - refused) / 2;
+        if executes_within(rig, frames, cap) {
+            fits = cap;
+        } else {
+            refused = cap;
+        }
+    }
+    fits
+}
+
 /// An executor over the rig whose per-frame delta byte cap is `cap`.
 fn capped_executor(rig: &Rig, cap: usize) -> GlobalParentExecutor {
     let mut branch = limits();
@@ -2241,11 +2286,20 @@ fn a_leader_proved_parent_over_an_unpublished_one_executes_past_one_frames_cap()
         .expect("the leader proves on its unpublished parent");
     let second = crate::consensus_wire::decode_global_frame(&bytes).unwrap();
     rig.put(&second);
+    // Sized where the overlay refuses, through a branch path the fix does
+    // not change: the second frame needs what both need above the delta
+    // the first leaves.
     let after = delta_bytes_after(&rig, &[&first, &second]);
-    let cap = after[0].max(after[1].saturating_sub(after[0]));
+    let first_needs = least_delta_cap(&rig, &[&first]);
+    let both_need = least_delta_cap(&rig, &[&first, &second]);
+    let cap = first_needs.max(both_need.saturating_sub(after[0]));
+    eprintln!(
+        "capped parent: delta after each frame {after:?}, first needs {first_needs}, \
+         both need {both_need}, cap {cap}"
+    );
     assert!(
-        after[0] > 0 && after[1] > cap,
-        "each frame fits the cap and both do not: {after:?}"
+        after[0] > 0 && both_need > cap,
+        "each frame fits the cap and both do not: {after:?} {first_needs} {both_need}"
     );
     let capped = capped_executor(&rig, cap);
     capped
@@ -2314,7 +2368,7 @@ fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
     let with_full = delta_bytes_after(&rig, &[&parent, &full]);
     let with_empty = delta_bytes_after(&rig, &[&parent, &empty]);
     let full_writes = with_full[1] - with_full[0];
-    let fitting = with_full[0].max(with_empty[1] - with_empty[0]);
+    let fitting = least_delta_cap(&rig, &[&parent]).max(with_empty[1] - with_empty[0]);
     assert!(
         full_writes > fitting,
         "the deploy writes more than the parent or an empty frame: {with_full:?} {with_empty:?}"
