@@ -2187,6 +2187,223 @@ fn an_unfinalized_ancestry_is_executed_once_and_extended_in_children() {
     assert_eq!(rig.db.inner().latest_sequence_number(), sequence);
 }
 
+/// The delta bytes of one branch over the rig's published state after each
+/// of `frames`, executed in turn and recorded as a selected parent's
+/// execution records each ancestor.
+fn delta_bytes_after(rig: &Rig, frames: &[&GlobalFrame]) -> Vec<usize> {
+    let mut wide = limits();
+    wide.execution.state.overlay.max_delta_bytes = 1 << 30;
+    wide.execution.state.overlay.max_delta_entries = 10_000_000;
+    let mut branch = rig.source.capture_execution_branch(wide).unwrap();
+    frames
+        .iter()
+        .map(|frame| {
+            let clock = branch.execution().clock_store().clone();
+            let txn = clock.new_transaction(false).unwrap();
+            clock.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+            txn.commit().unwrap();
+            branch.materialize(frame).unwrap();
+            branch.storage_usage().delta_bytes
+        })
+        .collect()
+}
+
+/// Whether `frames`, executed in turn in one branch over the rig's
+/// published state, keep its delta within `cap` bytes at every write.
+fn executes_within(rig: &Rig, frames: &[&GlobalFrame], cap: usize) -> bool {
+    let mut capped = limits();
+    capped.execution.state.overlay.max_delta_bytes = cap;
+    let mut branch = rig.source.capture_execution_branch(capped).unwrap();
+    for frame in frames {
+        let clock = branch.execution().clock_store().clone();
+        let outcome = (|| -> std::result::Result<(), String> {
+            let txn = clock.new_transaction(false).map_err(|e| format!("{e:?}"))?;
+            clock
+                .put_global_clock_frame(frame, txn.as_ref())
+                .map_err(|e| format!("{e:?}"))?;
+            txn.commit().map_err(|e| format!("{e:?}"))?;
+            branch.materialize(frame).map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        })();
+        // The delta cap bounds the overlay's delta and each transaction
+        // staged into it, which counts a key it rewrites again.
+        match outcome {
+            Ok(()) => {}
+            Err(error)
+                if error.contains("overlay delta byte limit")
+                    || error.contains("transaction byte limit") =>
+            {
+                return false
+            }
+            Err(error) => panic!("a frame executes in a capped branch: {error}"),
+        }
+    }
+    true
+}
+
+/// The least delta byte cap `frames` execute within in one branch. The
+/// overlay refuses a write or a staged transaction past its cap, so this
+/// counts the branch at its peak, which can exceed the delta a frame
+/// leaves.
+fn least_delta_cap(rig: &Rig, frames: &[&GlobalFrame]) -> usize {
+    let (mut refused, mut fits) = (0, 1 << 30);
+    assert!(executes_within(rig, frames, fits));
+    while fits - refused > 1 {
+        let cap = refused + (fits - refused) / 2;
+        if executes_within(rig, frames, cap) {
+            fits = cap;
+        } else {
+            refused = cap;
+        }
+    }
+    fits
+}
+
+/// An executor over the rig whose per-frame delta byte cap is `cap`.
+fn capped_executor(rig: &Rig, cap: usize) -> GlobalParentExecutor {
+    let mut branch = limits();
+    branch.execution.state.overlay.max_delta_bytes = cap;
+    GlobalParentExecutor::new(
+        rig.source.clone(),
+        rig.leader.clone(),
+        0,
+        0,
+        rig.genesis,
+        GlobalParentLimits {
+            branch,
+            ..GlobalParentLimits::default()
+        },
+    )
+}
+
+/// GLOBAL halted at a certified frame no member could execute as a parent:
+/// its leader proved it with its parent still unpublished, and parent
+/// execution held the delta of both frames to one frame's cap. Each frame
+/// fits that cap; the ancestry executes under the cap scaled by the
+/// ancestors it may hold.
+#[test]
+fn a_leader_proved_parent_over_an_unpublished_one_executes_past_one_frames_cap() {
+    let rig = Rig::new();
+    let first = rig.deploy();
+    rig.put(&first);
+    let (_, bytes) = rig
+        .seam(&first)
+        .propose_with_context(rig.context(&first))
+        .expect("the leader proves on its unpublished parent");
+    let second = crate::consensus_wire::decode_global_frame(&bytes).unwrap();
+    rig.put(&second);
+    // Sized where the overlay refuses, through a branch path the fix does
+    // not change: the second frame needs what both need above the delta
+    // the first leaves.
+    let after = delta_bytes_after(&rig, &[&first, &second]);
+    let first_needs = least_delta_cap(&rig, &[&first]);
+    let both_need = least_delta_cap(&rig, &[&first, &second]);
+    let cap = first_needs.max(both_need.saturating_sub(after[0]));
+    eprintln!(
+        "capped parent: delta after each frame {after:?}, first needs {first_needs}, \
+         both need {both_need}, cap {cap}"
+    );
+    assert!(
+        after[0] > 0 && both_need > cap,
+        "each frame fits the cap and both do not: {after:?} {first_needs} {both_need}"
+    );
+    let capped = capped_executor(&rig, cap);
+    capped
+        .prepare(rig.context(&first), 1, &rig.blocks, &rig.verifier, false)
+        .expect("one frame executes within one frame's cap");
+
+    let expected = Fixture::new(Some(rig.signer.public_key()));
+    expected.source.materialize(&first).unwrap();
+    expected.source.materialize(&second).unwrap();
+    let context = ProposalContext {
+        epoch: 0,
+        view: 74,
+        parent_view: second.header.as_ref().unwrap().rank,
+        parent: id(&second),
+        leader: None,
+    };
+    let child = state_frame(&expected.source, 3, context.view, context.parent);
+    let lease = capped.prepare(context, 2, &rig.blocks, &rig.verifier, false);
+    eprintln!("REACH capped parent prepared, ok {}", lease.is_ok());
+    let lease = lease
+        .unwrap_or_else(|error| panic!("a certified leader-proved parent must execute: {error}"));
+    assert!(
+        lease.matches_child(child.header.as_ref().unwrap()),
+        "the parent executes to the state an uncapped execution reaches"
+    );
+}
+
+/// The frame the rig's leader proposes on `parent` through a seam over
+/// `executor`.
+fn proposed_frame(
+    rig: &Rig,
+    executor: &Arc<GlobalParentExecutor>,
+    parent: &GlobalFrame,
+) -> GlobalFrame {
+    let seam = GlobalSeamProposer::new(
+        rig.leader.clone(),
+        rig.verifier.clone(),
+        vec![],
+        rig.clock.clone(),
+        None,
+    )
+    .with_block_store(rig.blocks.clone())
+    .with_selected_execution(executor.clone());
+    seam.note_frame(id(parent), parent.header.as_ref().unwrap().frame_number);
+    let (_, bytes) = seam
+        .propose_with_context(rig.context(parent))
+        .expect("the leader proposes");
+    crate::consensus_wire::decode_global_frame(&bytes).unwrap()
+}
+
+/// A leader whose proposal would write past one frame's budget, which
+/// members execute it under only as a parent, proves it again with fewer
+/// messages. What it leaves out stays pending and rides a later proposal
+/// that fits.
+#[test]
+fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
+    let rig = Rig::paying();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let empty = proposed_frame(&rig, &rig.executor, &parent);
+    assert!(empty.requests.is_empty());
+    let raw = paid_request(&rig);
+    assert!(rig.collector.add_message(1, raw.clone()));
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), vec![raw.clone()]);
+    let with_full = delta_bytes_after(&rig, &[&parent, &full]);
+    let with_empty = delta_bytes_after(&rig, &[&parent, &empty]);
+    let full_writes = with_full[1] - with_full[0];
+    let fitting = least_delta_cap(&rig, &[&parent]).max(with_empty[1] - with_empty[0]);
+    assert!(
+        full_writes > fitting,
+        "the deploy writes more than the parent or an empty frame: {with_full:?} {with_empty:?}"
+    );
+    let cap = (fitting + full_writes) / 2;
+
+    let trimmed = proposed_frame(&rig, &Arc::new(capped_executor(&rig, cap)), &parent);
+    eprintln!(
+        "REACH capped proposal proved, carrying {}",
+        trimmed.requests.len()
+    );
+    assert!(
+        trimmed.requests.is_empty(),
+        "PROPOSAL-WRITE-TRIM: a proposal past one frame's write budget was proved as collected"
+    );
+    let with_trimmed = delta_bytes_after(&rig, &[&parent, &trimmed]);
+    assert!(with_trimmed[1] - with_trimmed[0] <= cap);
+    assert_eq!(
+        rig.collector.collect_for_rank(1),
+        vec![raw.clone()],
+        "a message a trimmed proposal leaves out stays pending"
+    );
+    assert_eq!(
+        carried(&proposed_frame(&rig, &rig.executor, &parent).requests),
+        vec![raw],
+        "and rides a proposal it fits"
+    );
+}
+
 fn certify(frame: &mut GlobalFrame, signer: &quil_crypto::FalconSigner, epoch: u64) {
     certify_parent(frame, signer, epoch, 0);
 }

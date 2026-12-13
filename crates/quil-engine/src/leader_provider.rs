@@ -858,9 +858,22 @@ pub struct GlobalLeaderProvider {
     /// or below both ([`release_applied`]). `None` for a leader over the
     /// mempool itself.
     mempool: Option<(Arc<MessageCollector>, u64)>,
+    /// At most this many messages ride the proposal
+    /// ([`Self::limit_messages`]); `usize::MAX` for no limit.
+    message_limit: std::sync::atomic::AtomicUsize,
 }
 
 impl GlobalLeaderProvider {
+    /// Prove later proposals with at most the first `limit` of the messages
+    /// they would carry. The rest are not refused: they stay pending, in
+    /// this leader's copy and the public mempool, for a later frame. The
+    /// selected-parent executor trims a proposal whose execution would
+    /// exceed the per-frame write budget parent execution allows.
+    pub(crate) fn limit_messages(&self, limit: usize) {
+        self.message_limit
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn matches_execution_source(
         &self,
         manager: &Arc<quil_execution::ExecutionEngineManager>,
@@ -1002,6 +1015,7 @@ impl GlobalLeaderProvider {
             proof_settlement: None,
             pool: None,
             mempool: None,
+            message_limit: std::sync::atomic::AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -2148,6 +2162,22 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
             }
             None => handoff.first_copies(),
         };
+        // A trimmed proposal carries the leading messages only; the order
+        // above keeps what rides first and capacity last.
+        let mut messages = messages;
+        let limit = self
+            .message_limit
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if messages.len() > limit {
+            tracing::debug!(
+                frame = frame_number,
+                rank,
+                carried = limit,
+                deferred = messages.len() - limit,
+                "GLOBAL proposal trimmed to its write budget; the rest stay pending",
+            );
+            messages.truncate(limit);
+        }
 
         match &self.pool {
             // One line per own proposal; the pool fields describe the public

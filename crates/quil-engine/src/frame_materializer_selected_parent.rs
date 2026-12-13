@@ -13,8 +13,15 @@ use std::time::{Duration, Instant};
 /// `max_frame_bytes` of [`GlobalParentLimits`]).
 pub const MAX_GLOBAL_FRAME_BYTES: usize = 16 << 20;
 
+/// Proofs of one proposal: as collected, trimmed in proportion to its
+/// writes, then without messages.
+const MAX_PROPOSAL_PROOFS: usize = 3;
+
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalParentLimits {
+    /// One frame's execution budget. A leader proves only a frame whose
+    /// writes fit it ([`PreparedGlobalParent::prove`]); an unpublished
+    /// ancestry executes under [`Self::ancestry_branch`].
     pub branch: MaterializerBranchLimits,
     pub max_ancestors: usize,
     pub max_ancestry_bytes: usize,
@@ -86,6 +93,29 @@ impl Default for GlobalParentLimits {
             max_kept_age: MAX_KEPT_EXECUTION_AGE,
         }
     }
+}
+
+impl GlobalParentLimits {
+    /// What a selected parent's unpublished ancestry executes under. One
+    /// overlay executes every ancestor above the published cursor, and the
+    /// children of a kept execution inherit its delta, so the per-frame
+    /// caps of `branch` scale by `max_ancestors`: at the defaults 2 GiB and
+    /// 16M delta entries. No ancestor is held to one frame's budget: a
+    /// certified frame this refuses halts GLOBAL, since nobody can vote on
+    /// a child of it and it finalizes only through one.
+    pub fn ancestry_branch(&self) -> MaterializerBranchLimits {
+        self.branch.for_frames(self.max_ancestors)
+    }
+}
+
+/// How far a proved frame's writes exceed one frame's budget: what it
+/// added, at least, when the ancestry's own cap refused it.
+#[derive(Clone, Copy, Debug)]
+struct WriteExcess {
+    delta_bytes: usize,
+    delta_entries: usize,
+    /// The share of its writes that fit.
+    fits: f64,
 }
 
 fn unavailable(message: &str) -> QuilError {
@@ -330,6 +360,7 @@ pub(crate) struct PreparedGlobalParent {
     context: ProposalContext,
     started: Instant,
     max_elapsed: Duration,
+    limits: GlobalParentLimits,
     /// The parent is a certified canonical head without a receipt (an older
     /// store); a child's certificate authenticates its state before publication.
     receipt_less_base: bool,
@@ -433,14 +464,98 @@ impl PreparedGlobalParent {
             .header
             .as_ref()
             .ok_or_else(|| unavailable("selected GLOBAL parent missing header"))?;
-        let result = leader.prove_next_state(
-            self.context.view,
-            filter,
-            header.frame_number,
-            &self.context.parent.as_ref().to_vec(),
-        )?;
+        let parent = self.context.parent.as_ref().to_vec();
+        let prove =
+            || leader.prove_next_state(self.context.view, filter, header.frame_number, &parent);
+        let mut state = prove()?;
+        // Members execute this frame only as the parent of the next one, so
+        // a frame past one frame's write budget is caught here or nowhere.
+        for proof in 1..MAX_PROPOSAL_PROOFS {
+            let frame = crate::cw_global_seams::global_frame_from_state(&state);
+            let carried = frame.requests.len();
+            if carried == 0 {
+                break;
+            }
+            let Some(excess) = self.write_excess(&frame) else {
+                break;
+            };
+            let limit = if proof + 1 < MAX_PROPOSAL_PROOFS {
+                ((carried as f64 * excess.fits * 0.9) as usize).min(carried - 1)
+            } else {
+                0
+            };
+            let budget = self.limits.branch.execution.state.overlay;
+            tracing::warn!(
+                frame = header.frame_number + 1,
+                rank = self.context.view,
+                carried,
+                limit,
+                delta_bytes = excess.delta_bytes,
+                max_delta_bytes = budget.max_delta_bytes,
+                delta_entries = excess.delta_entries,
+                max_delta_entries = budget.max_delta_entries,
+                check = "no action: the deferred messages stay pending for a later frame; report repeats",
+                "GLOBAL proposal exceeds one frame's write budget; proving it again with fewer messages",
+            );
+            leader.limit_messages(limit);
+            self.check()?;
+            state = prove()?;
+        }
         self.check()?;
-        Ok(result)
+        Ok(state)
+    }
+
+    /// How far `frame`, proved on this parent, exceeds one frame's write
+    /// budget, executed in a child of this branch; `None` when it fits or
+    /// the trial could not tell (the frame is then proposed as proved).
+    /// Measured above the executed ancestry, the delta leaves out rewrites
+    /// of keys it holds, which the margin of [`Self::prove`] covers. A
+    /// trial refused by the ancestry's own cap fits nothing.
+    fn write_excess(&self, frame: &GlobalFrame) -> Option<WriteExcess> {
+        let budget = self.limits.branch.execution.state.overlay;
+        let before = self.branch.storage_usage();
+        let mut trial = self.branch.capture_child(self.limits.ancestry_branch());
+        let outcome = trial.as_mut().map_err(|e| e.to_string()).and_then(|trial| {
+            let clock = trial.execution().clock_store().clone();
+            let txn = clock.new_transaction(false).map_err(|e| e.to_string())?;
+            clock
+                .put_global_clock_frame(frame, txn.as_ref())
+                .map_err(|e| e.to_string())?;
+            txn.commit().map_err(|e| e.to_string())?;
+            trial.materialize(frame).map_err(|e| e.to_string())?;
+            Ok(trial.storage_usage())
+        });
+        match outcome {
+            Ok(after) => {
+                let delta_bytes = after.delta_bytes.saturating_sub(before.delta_bytes);
+                let delta_entries = after.delta_entries.saturating_sub(before.delta_entries);
+                (delta_bytes > budget.max_delta_bytes || delta_entries > budget.max_delta_entries)
+                    .then(|| WriteExcess {
+                        delta_bytes,
+                        delta_entries,
+                        fits: (budget.max_delta_bytes as f64 / delta_bytes.max(1) as f64)
+                            .min(budget.max_delta_entries as f64 / delta_entries.max(1) as f64),
+                    })
+            }
+            Err(error) if error.contains("overlay delta") => {
+                let ancestry = self.limits.ancestry_branch().execution.state.overlay;
+                Some(WriteExcess {
+                    delta_bytes: ancestry.max_delta_bytes.saturating_sub(before.delta_bytes),
+                    delta_entries: ancestry
+                        .max_delta_entries
+                        .saturating_sub(before.delta_entries),
+                    fits: 0.0,
+                })
+            }
+            Err(error) => {
+                tracing::debug!(
+                    frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
+                    %error,
+                    "GLOBAL proposal write trial failed; proposing it as proved",
+                );
+                None
+            }
+        }
     }
 }
 
@@ -946,7 +1061,7 @@ impl GlobalParentExecutor {
         };
         let mut captured = Instant::now();
         let mut branch = self.source.capture_execution_branch_as(
-            self.limits.branch,
+            self.limits.ancestry_branch(),
             crate::execution_summary::ExecutionRole::Proposal,
         )?;
         timing.mark("capture branch");
@@ -1085,7 +1200,7 @@ impl GlobalParentExecutor {
         if let Some(base) = keep.filter(|_| kept < ancestry.len()) {
             // Keep this execution unchanged; the proposal or vote works in a
             // child of it. Without a child it proceeds here, keeping nothing.
-            match branch.capture_child(self.limits.branch) {
+            match branch.capture_child(self.limits.ancestry_branch()) {
                 Ok(working) => {
                     let executed = std::mem::replace(&mut branch, working);
                     if let Ok(mut slot) = self.executed.lock() {
@@ -1136,6 +1251,7 @@ impl GlobalParentExecutor {
             context,
             started,
             max_elapsed: self.limits.max_elapsed,
+            limits: self.limits,
             receipt_less_base,
             receipted_base,
             #[cfg(test)]
@@ -1174,7 +1290,7 @@ impl GlobalParentExecutor {
         {
             return None;
         }
-        match kept.branch.capture_child(self.limits.branch) {
+        match kept.branch.capture_child(self.limits.ancestry_branch()) {
             Ok(branch) => Some(KeptExecution {
                 branch,
                 executed: kept.frames.len(),
