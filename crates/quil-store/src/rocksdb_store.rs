@@ -430,6 +430,45 @@ const MOVE_COMPACT_BYTES: u64 = 1 << 30;
 /// The interval of [`move_chunks_apart`]'s progress lines.
 const MOVE_PROGRESS: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Held by the store of this process moving its chunks
+/// ([`move_chunks_apart`]), so one moves at a time. Until its next
+/// compaction a moving store keeps the chunks it moved three times: in
+/// its old tables, its log and its blob files. A node opens all its
+/// workers' stores at once, so their moves together took that for every
+/// worker and filled disks the stores fit. One lock serves every disk: a
+/// needless turn costs time once, while a lock per device would miss btrfs
+/// subvolumes, which share space under different device ids, and fill the
+/// disk again.
+static MOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Wait for [`MOVING`], logging the wait's start and its length for the
+/// store at `path`.
+fn one_store_moving(path: &Path) -> std::sync::MutexGuard<'static, ()> {
+    match MOVING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waiting = std::time::Instant::now();
+            tracing::info!(
+                store = %path.display(),
+                "waiting to move the replica chunks of a worker's store into their own column \
+                 family: one store moves at a time, so the move needs free space for one; the \
+                 worker starts once its store has moved"
+            );
+            let guard = MOVING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tracing::info!(
+                store = %path.display(),
+                ms = waiting.elapsed().as_millis() as u64,
+                "waited to move the replica chunks of a worker's store into their own column \
+                 family"
+            );
+            guard
+        }
+    }
+}
+
 /// Move the replica chunks the store at `path` wrote in its default column
 /// family into theirs ([`quil_forest::REPLICA_CHUNKS_FAMILY`]), where it
 /// keeps one: a worker's store written before it kept them apart. A replica
@@ -438,8 +477,9 @@ const MOVE_PROGRESS: std::time::Duration = std::time::Duration::from_secs(10);
 /// one atomically, so a chunk is in one of them whenever the move stops,
 /// and the next open resumes it. Every [`MOVE_COMPACT_BYTES`] it compacts
 /// the default family's moved keys, so the store takes at most that much
-/// twice. It logs its start, its progress every [`MOVE_PROGRESS`] and its
-/// end; a store with none to move costs one seek.
+/// twice. One store of the process moves at a time ([`MOVING`]). It logs
+/// its start, its progress every [`MOVE_PROGRESS`] and its end; a store
+/// with none to move costs one seek.
 fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
     let Some(family) = db.cf_handle(quil_forest::REPLICA_CHUNKS_FAMILY) else {
         return Ok(());
@@ -451,17 +491,32 @@ fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
              does not open; its next open resumes the move: {error}"
         ))
     };
-    let started = std::time::Instant::now();
+    let mut started = std::time::Instant::now();
     let mut logged = started;
     let (mut keys, mut bytes, mut compacted_at) = (0u64, 0u64, 0u64);
     // The last key moved: deleted, so a seek to it lands past it.
     let mut from = start.to_vec();
+    // Held from the first chunk found to the move's end.
+    let mut moving = None;
     loop {
         let mut options = rocksdb::ReadOptions::default();
         options.set_iterate_upper_bound(end.to_vec());
         options.fill_cache(false);
         let mut iter = db.raw_iterator_opt(options);
         iter.seek(&from);
+        if moving.is_none() {
+            if !iter.valid() {
+                iter.status().map_err(failed)?;
+                break;
+            }
+            drop(iter);
+            moving = Some(one_store_moving(path));
+            // The move's time and its progress lines' interval leave out
+            // the wait for its turn.
+            started = std::time::Instant::now();
+            logged = started;
+            continue;
+        }
         let mut batch = rocksdb::WriteBatch::default();
         let (mut batch_keys, mut batch_bytes) = (0u64, 0);
         let mut last = None;
@@ -521,6 +576,7 @@ fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
             "moved the replica chunks of a worker's store into their own column family"
         );
     }
+    drop(moving);
     Ok(())
 }
 
