@@ -31,6 +31,8 @@ use crate::outage::OutageEvent;
 
 #[path = "app_parent.rs"]
 mod app_parent;
+#[path = "app_seat_prewarm.rs"]
+mod seat_prewarm;
 use crate::consensus_wire;
 use crate::frame_validator::BlsAppFrameValidator;
 use crate::message_collector::MessageCollector;
@@ -3542,6 +3544,9 @@ pub struct AppConsensusEngine {
     refusals: RefusalWindow,
     /// What the last start attempt learned before it was refused.
     start_context: StartContext,
+    /// The prewarm of the predecessor's proofs while this worker's seat in
+    /// its successor session waits ([`seat_prewarm`]).
+    seat_prewarm: seat_prewarm::SeatPrewarm,
     /// The GLOBAL frame at which this store discarded its legacy app
     /// history, once read ([`Self::legacy_history_discarded`]).
     history_discarded: std::sync::OnceLock<u64>,
@@ -3892,6 +3897,7 @@ impl AppConsensusEngine {
             behind_shard: BehindShard::default(),
             refusals: RefusalWindow::default(),
             start_context: StartContext::default(),
+            seat_prewarm: seat_prewarm::SeatPrewarm::default(),
             history_discarded: std::sync::OnceLock::new(),
             discarded_records_dropped: false,
             start_pace: StartPace::default(),
@@ -7371,7 +7377,9 @@ impl AppConsensusEngine {
             // proofs verify, on the retry timer or at the next recovery's
             // `retry_proof_wait`, without being fetched again.
             if let Some(wait) = self.proof_wait.filter(|wait| wait.frame == number) {
-                self.log_proof_wait(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                self.log_proof_wait(now);
+                self.step_catch_up_prewarm(crate::admission_verify::global(), now);
                 return Err(QuilError::ExecutionUnavailable(wait.reason()));
             }
             return Err(QuilError::ExecutionUnavailable(
@@ -11173,6 +11181,11 @@ impl AppConsensusEngine {
             Ok(_) => self.observe_consensus_phase(),
             Err(error) => self.report_start_refused(error),
         }
+        self.step_seat_prewarm(
+            result.is_ok(),
+            crate::admission_verify::global(),
+            std::time::Instant::now(),
+        );
         result
     }
 
@@ -13897,8 +13910,16 @@ impl AppConsensusEngine {
     /// it, and the frame's `requests` recompute to that root. A mismatch
     /// rejects the frame (it didn't come from the consensus-finalized
     /// frame). Out-of-order frames stay buffered until the gap fills
-    /// (or a future sync resolves it).
+    /// (or a future sync resolves it). Then the catch-up prewarm steps
+    /// ([`Self::step_catch_up_prewarm`]): one begins when an archive
+    /// recovery's frame waits for proofs.
     async fn try_materialize_follower_frames(&mut self) {
+        self.materialize_follower_frames().await;
+        self.step_catch_up_prewarm(crate::admission_verify::global(), std::time::Instant::now());
+    }
+
+    /// [`Self::try_materialize_follower_frames`] without the prewarm's step.
+    async fn materialize_follower_frames(&mut self) {
         if let Some((height, frame)) = self.pending_follower_clock.as_ref() {
             if let Err(error) = self.commit_shard_clock_head(frame, *height) {
                 warn!(core_id = self.core_id, frame = *height, error = %error,
@@ -35035,6 +35056,9 @@ mod arrival_tests;
 #[path = "app_engine_relay_tests.rs"]
 mod relay_tests;
 
+#[cfg(test)]
+#[path = "app_engine_seat_prewarm_tests.rs"]
+mod seat_prewarm_tests;
 #[cfg(test)]
 #[path = "app_engine_shield_hold_tests.rs"]
 mod shield_hold_tests;
