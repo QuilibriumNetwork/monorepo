@@ -6834,9 +6834,14 @@ dependencies = [
 name = "quil-store"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "borsh",
+ "cc",
  "getrandom 0.2.15",
  "hex 0.4.3",
+ "jmt",
  "libc",
+ "librocksdb-sys",
  "num-bigint 0.4.6",
  "prost 0.13.5",
  "quil-config",

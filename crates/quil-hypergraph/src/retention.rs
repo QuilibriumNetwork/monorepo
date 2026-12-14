@@ -1,21 +1,41 @@
 //! Background pruning of superseded tree versions, blob versions and index
 //! entries, so a node's store stops growing with every commit. On by default
-//! on nodes that do not serve history (`QUIL_PRUNE_RETAINED_VERSIONS=0` turns
-//! it off, `=1` turns it on for an archive): which trees are prunable is decided by
-//! [`HypergraphCrdt::prune_retaining`], which keeps every root syncing peers
-//! may still request and leaves any tree whose history it cannot read alone.
+//! on every node (`QUIL_PRUNE_RETAINED_VERSIONS=0` turns it off). Archives
+//! prune only GLOBAL state: application subtrees may need an older certified
+//! checkpoint to recover an idle shard. GLOBAL frames are retained separately.
+//! Which trees are prunable is decided by
+//! [`HypergraphCrdt::prune_retaining`], which keeps the retained roots readable
+//! and leaves any tree whose history it cannot read alone.
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::HypergraphCrdt;
 
+/// An archive serves application checkpoints that can outlive the usual
+/// retention window. Until those checkpoints are pinned, prune GLOBAL only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionScope {
+    All,
+    Global,
+}
+
+impl RetentionScope {
+    pub(crate) fn includes(self, tree: &[u8]) -> bool {
+        self == Self::All || tree.get(..32) == Some([0xff; 32].as_slice())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetentionPolicy {
+    pub scope: RetentionScope,
     /// Frames of each tree's own history kept resolvable and readable.
     pub retain_frames: u64,
     pub interval: Duration,
     /// Blob versions deleted per pass; the next pass continues.
     pub max_blob_deletes: usize,
+    /// Superseded forest nodes deleted per pass; `None` has no pass limit.
+    /// A node deletion also removes its size and stale-index records.
+    pub max_node_deletes: Option<usize>,
     /// Superseded JMT leaf values deleted per pass, or `None` to keep them.
     /// On whenever retained-version pruning is (`QUIL_PRUNE_JMT_VALUES=0`
     /// keeps them).
@@ -53,6 +73,9 @@ pub struct RetentionPass {
     /// Trees refused and warned about because their watermark lay above
     /// their head.
     pub refused_trees: usize,
+    /// Forest scans or prune batches that failed. Offline maintenance must
+    /// not mistake an empty result after an error for exhausted history.
+    pub failures: usize,
     /// A tree was wiped or its head dropped during the pass, which ended it;
     /// the next pass plans afresh.
     pub abandoned: bool,
@@ -137,49 +160,87 @@ pub const LONG_HOLD: Duration = Duration::from_secs(5);
 pub const SLOW_SCAN: Duration = Duration::from_secs(5);
 
 impl RetentionPolicy {
-    /// Everything a peer may still sync from ([`crate::SNAPSHOT_MAX_GENERATIONS`])
-    /// plus an epoch of margin.
+    /// Existing retention on regular masters and workers.
     pub const DEFAULT_RETAIN_FRAMES: u64 =
         crate::SNAPSHOT_MAX_GENERATIONS as u64 + quil_types::consensus::EPOCH_LENGTH_FRAMES;
+    /// Two epochs of GLOBAL materialized state on archives.
+    pub const ARCHIVE_RETAIN_FRAMES: u64 = 2 * quil_types::consensus::EPOCH_LENGTH_FRAMES;
+
+    pub fn for_archive(archive: bool) -> Self {
+        Self {
+            scope: if archive {
+                RetentionScope::Global
+            } else {
+                RetentionScope::All
+            },
+            retain_frames: if archive {
+                Self::ARCHIVE_RETAIN_FRAMES
+            } else {
+                Self::DEFAULT_RETAIN_FRAMES
+            },
+            interval: Duration::from_secs(600),
+            max_blob_deletes: 100_000,
+            max_node_deletes: archive.then_some(100_000),
+            max_value_deletes: Some(100_000),
+        }
+    }
 
     /// The policy for a store, or `None` when pruning is off: see
     /// [`pruning_enabled`]. `QUIL_PRUNE_RETAIN_FRAMES` and
     /// `QUIL_PRUNE_INTERVAL_SECS` override the defaults. A retention below
     /// the sync window is refused.
-    pub fn from_env(serves_history: bool) -> Option<Self> {
+    pub fn from_env(archive: bool) -> Option<Self> {
         if !pruning_enabled(
             std::env::var("QUIL_PRUNE_RETAINED_VERSIONS")
                 .ok()
                 .as_deref(),
-            serves_history,
         ) {
             return None;
         }
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        let default = Self::for_archive(archive);
         Some(Self {
             retain_frames: number("QUIL_PRUNE_RETAIN_FRAMES")
-                .unwrap_or(Self::DEFAULT_RETAIN_FRAMES)
+                .unwrap_or(default.retain_frames)
                 .max(crate::SNAPSHOT_MAX_GENERATIONS as u64),
             interval: Duration::from_secs(
                 number("QUIL_PRUNE_INTERVAL_SECS").unwrap_or(600).max(10),
             ),
-            max_blob_deletes: 100_000,
             max_value_deletes: (std::env::var("QUIL_PRUNE_JMT_VALUES").ok().as_deref()
                 != Some("0"))
             .then_some(100_000),
+            ..default
         })
+    }
+
+    /// Drain an archive's existing backlog in bounded passes instead of
+    /// sleeping a full interval after every deletion budget is exhausted.
+    /// Failed or abandoned passes keep the normal retry interval.
+    fn wait_after(&self, pass: Option<&RetentionPass>) -> Duration {
+        let exhausted = self.scope == RetentionScope::Global
+            && pass.is_some_and(|pass| {
+                !pass.abandoned
+                    && ((self.max_blob_deletes > 0 && pass.blobs >= self.max_blob_deletes)
+                        || self
+                            .max_node_deletes
+                            .is_some_and(|limit| limit > 0 && pass.nodes >= limit)
+                        || self
+                            .max_value_deletes
+                            .is_some_and(|limit| limit > 0 && pass.values >= limit))
+            });
+        if exhausted {
+            self.interval.min(Duration::from_secs(10))
+        } else {
+            self.interval
+        }
     }
 }
 
 /// Whether retained-version pruning runs for a `QUIL_PRUNE_RETAINED_VERSIONS`
-/// setting: `0` turns it off and `1` on; unset (or anything else) leaves it on
-/// unless the store serves history, as an archive's master store does.
-pub fn pruning_enabled(setting: Option<&str>, serves_history: bool) -> bool {
-    match setting.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => !serves_history,
-    }
+/// setting: `0` turns it off; unset (or anything else) leaves it on, including
+/// for archives. Frame history is retained separately from materialized state.
+pub fn pruning_enabled(setting: Option<&str>) -> bool {
+    setting.map(str::trim) != Some("0")
 }
 
 /// `QUIL_SNAPSHOT_PINNED_MAX`: how many of the newest published generations
@@ -293,22 +354,20 @@ fn first_wait(interval: Duration, label: &str) -> Duration {
     Duration::from_millis(interval_ms / 2 + seed % interval_ms)
 }
 
-/// Prune `crdt` every `policy.interval`, the first time after
-/// [`first_wait`], until it is dropped.
+/// Prune `crdt` every `policy.interval`, the first time after [`first_wait`],
+/// until it is dropped. A pass exhausting a deletion budget resumes after
+/// at most ten seconds to drain the backlog without unbounded batches.
 pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolicy, label: String) {
     let crdt: Weak<HypergraphCrdt> = Arc::downgrade(crdt);
     let mut summary = PassSummary::new(std::time::Instant::now());
     let mut wait = first_wait(policy.interval, &label);
     let spawned = std::thread::Builder::new().name(format!("prune-{label}")).spawn(move || loop {
         std::thread::sleep(wait);
-        wait = policy.interval;
         let Some(crdt) = crdt.upgrade() else { return };
         let started = std::time::Instant::now();
         let mut announced = false;
-        let outcome = crdt.prune_retaining_observed(
-            policy.retain_frames,
-            policy.max_blob_deletes,
-            policy.max_value_deletes,
+        let outcome = crdt.prune_retaining_policy(
+            &policy,
             &mut |step| {
                 // Announced once the scans show deletions to make, or were
                 // slow; a pass finding nothing quickly only counts in the
@@ -348,6 +407,7 @@ pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolic
                 None
             }
         };
+        wait = policy.wait_after(pass.as_ref());
         if let Some((tally, window)) = summary.record(pass, std::time::Instant::now()) {
             let PassTally { passes, empty, failed, trees, nodes, values, blobs, roots, max_hold } = tally;
             tracing::info!(
@@ -365,16 +425,97 @@ pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolic
 mod tests {
     use super::*;
 
-    /// Pruning is on by default except where history is served, and the
-    /// setting overrides either default.
+    /// Archiving frames must not implicitly retain every materialized state
+    /// version. Only an explicit operator setting disables state pruning.
     #[test]
-    fn retained_version_pruning_defaults_on_unless_history_is_served() {
-        assert!(pruning_enabled(None, false));
-        assert!(!pruning_enabled(None, true));
-        assert!(pruning_enabled(Some("not a switch"), false));
-        assert!(!pruning_enabled(Some("not a switch"), true));
-        assert!(!pruning_enabled(Some("0"), false));
-        assert!(pruning_enabled(Some(" 1 "), true));
+    fn retained_version_pruning_defaults_on_for_every_store() {
+        assert!(pruning_enabled(None));
+        assert!(pruning_enabled(Some("not a switch")));
+        assert!(!pruning_enabled(Some("0")));
+        assert!(!pruning_enabled(Some(" 0 ")));
+        assert!(pruning_enabled(Some(" 1 ")));
+    }
+
+    #[test]
+    fn archives_prune_two_epochs_of_global_only_and_regular_policy_is_unchanged() {
+        let archive = RetentionPolicy::for_archive(true);
+        let regular = RetentionPolicy::for_archive(false);
+        assert_eq!(
+            archive.retain_frames,
+            2 * quil_types::consensus::EPOCH_LENGTH_FRAMES,
+        );
+        assert!(archive.retain_frames >= crate::SNAPSHOT_MAX_GENERATIONS as u64);
+        assert_eq!(
+            regular.retain_frames,
+            crate::SNAPSHOT_MAX_GENERATIONS as u64 + quil_types::consensus::EPOCH_LENGTH_FRAMES
+        );
+        assert_eq!(archive.scope, RetentionScope::Global);
+        assert_eq!(regular.scope, RetentionScope::All);
+        assert_eq!(archive.max_node_deletes, Some(100_000));
+        assert_eq!(regular.max_node_deletes, None);
+        assert!(archive.scope.includes(&[0xff; 32]));
+        assert!(!archive.scope.includes(&[9; 32]));
+        assert!(!archive.scope.includes(&[0xff; 31]));
+    }
+
+    #[test]
+    fn exhausted_budgets_catch_up_but_failures_and_disabled_budgets_do_not_spin() {
+        let policy = RetentionPolicy {
+            max_blob_deletes: 2,
+            max_node_deletes: Some(4),
+            max_value_deletes: Some(3),
+            ..RetentionPolicy::for_archive(true)
+        };
+        for pass in [
+            RetentionPass {
+                blobs: 2,
+                ..Default::default()
+            },
+            RetentionPass {
+                values: 3,
+                ..Default::default()
+            },
+            RetentionPass {
+                nodes: 4,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(policy.wait_after(Some(&pass)), Duration::from_secs(10));
+        }
+        for pass in [
+            None,
+            Some(RetentionPass::default()),
+            Some(RetentionPass {
+                blobs: 1,
+                values: 2,
+                ..Default::default()
+            }),
+            Some(RetentionPass {
+                blobs: 2,
+                abandoned: true,
+                ..Default::default()
+            }),
+        ] {
+            assert_eq!(policy.wait_after(pass.as_ref()), policy.interval);
+        }
+        let disabled = RetentionPolicy {
+            max_blob_deletes: 0,
+            max_node_deletes: Some(0),
+            max_value_deletes: None,
+            ..policy
+        };
+        assert_eq!(
+            disabled.wait_after(Some(&RetentionPass::default())),
+            disabled.interval
+        );
+        let regular = RetentionPolicy::for_archive(false);
+        assert_eq!(
+            regular.wait_after(Some(&RetentionPass {
+                blobs: 100_000,
+                ..Default::default()
+            })),
+            regular.interval
+        );
     }
 
     /// Passes are summarized once the interval has elapsed, empty and failed

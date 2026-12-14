@@ -6903,6 +6903,46 @@ impl HypergraphCrdt {
         pacing: crate::retention::RetentionPacing,
         observe: &mut dyn FnMut(crate::retention::RetentionStep),
     ) -> Result<crate::retention::RetentionPass> {
+        self.prune_retaining_in(
+            retain_frames,
+            max_blob_deletes,
+            max_value_deletes,
+            pacing,
+            crate::retention::RetentionScope::All,
+            None,
+            observe,
+        )
+    }
+
+    /// Apply a store's retention policy, including its application scope and
+    /// per-pass forest-node budget. Archive policies never enqueue APP work,
+    /// including APP root-index deletions or versioned blobs.
+    pub fn prune_retaining_policy(
+        &self,
+        policy: &crate::retention::RetentionPolicy,
+        observe: &mut dyn FnMut(crate::retention::RetentionStep),
+    ) -> Result<crate::retention::RetentionPass> {
+        self.prune_retaining_in(
+            policy.retain_frames,
+            policy.max_blob_deletes,
+            policy.max_value_deletes,
+            crate::retention::RetentionPacing::default(),
+            policy.scope,
+            policy.max_node_deletes,
+            observe,
+        )
+    }
+
+    fn prune_retaining_in(
+        &self,
+        retain_frames: u64,
+        max_blob_deletes: usize,
+        max_value_deletes: Option<usize>,
+        pacing: crate::retention::RetentionPacing,
+        retention_scope: crate::retention::RetentionScope,
+        max_node_deletes: Option<usize>,
+        observe: &mut dyn FnMut(crate::retention::RetentionStep),
+    ) -> Result<crate::retention::RetentionPass> {
         use crate::retention::{RetentionPass, RetentionStep, LONG_HOLD};
         use std::collections::{HashSet, VecDeque};
         use std::time::Instant;
@@ -6961,7 +7001,7 @@ impl HypergraphCrdt {
 
         let started = Instant::now();
         let generation = quil_forest::tree_generation();
-        let plan = self
+        let mut plan = self
             .store
             .retention_plan(retain_frames, &|shard_id, phase_idx| {
                 if phase_idx >= 4 {
@@ -6970,6 +7010,9 @@ impl HypergraphCrdt {
                 let forest = self.forest.read().ok()?;
                 self.resolve_phase_version_with(&forest, shard_id, phase_idx)
             })?;
+        plan.trees.retain(|(id, _, _)| retention_scope.includes(id));
+        plan.keyspaces
+            .retain(|keyspace| retention_scope.includes(&keyspace.application));
         let mut pass = RetentionPass {
             scanned: plan.index_entries,
             ..RetentionPass::default()
@@ -7031,12 +7074,12 @@ impl HypergraphCrdt {
                         });
                     }
                 }
-                Err(e) => tracing::warn!(
-                    shard = %hex::encode(shard_id),
-                    phase = *phase_idx,
-                    error = %e,
-                    "forest value scan of a shard/phase tree failed (will retry next cycle)",
-                ),
+                Err(e) => {
+                    pass.failures += 1;
+                    tracing::warn!(
+                        shard = %hex::encode(shard_id), phase = *phase_idx, error = %e,
+                        "forest value scan of a shard/phase tree failed (will retry next cycle)");
+                }
             }
         }
         drop(forest);
@@ -7063,6 +7106,7 @@ impl HypergraphCrdt {
         // The deletions, in short holds of the commit lock.
         let mut blob_budget = max_blob_deletes;
         let mut value_budget = max_value_deletes.unwrap_or(0);
+        let mut node_budget = max_node_deletes.unwrap_or(usize::MAX);
         // Live plans, valid while the lock's release count is ours.
         let mut lives: HashMap<Scope, quil_types::store::RetentionLive> = HashMap::new();
         let mut released_at: Option<u64> = None;
@@ -7186,6 +7230,9 @@ impl HypergraphCrdt {
                         phase_idx,
                         mut from,
                     } => {
+                        if node_budget == 0 {
+                            continue;
+                        }
                         let Some(min_ver) = checked_watermark(&shard_id, phase_idx) else {
                             continue;
                         };
@@ -7195,22 +7242,30 @@ impl HypergraphCrdt {
                                 PHASES[phase_idx],
                                 min_ver,
                                 from.as_deref(),
-                                node_batch,
+                                node_batch.min(node_budget),
                                 &stop,
                             ) {
                                 Ok((reclaimed, None)) => {
                                     pass.nodes += reclaimed;
+                                    node_budget = node_budget.saturating_sub(reclaimed);
                                     pass.trees += 1;
                                     break false;
                                 }
                                 Ok((reclaimed, Some(next))) => {
                                     pass.nodes += reclaimed;
+                                    node_budget = node_budget.saturating_sub(reclaimed);
                                     from = Some(next);
+                                    if node_budget == 0 {
+                                        // Deleted stale-index rows are the durable
+                                        // cursor: the next pass resumes here.
+                                        break false;
+                                    }
                                     if stop() {
                                         break true;
                                     }
                                 }
                                 Err(e) => {
+                                    pass.failures += 1;
                                     tracing::warn!(
                                         shard = %hex::encode(&shard_id),
                                         phase = phase_idx,
@@ -7257,6 +7312,7 @@ impl HypergraphCrdt {
                                     next += judged.max(1).min(end - next);
                                 }
                                 Err(e) => {
+                                    pass.failures += 1;
                                     tracing::warn!(
                                         shard = %hex::encode(&shard_id),
                                         phase = phase_idx,

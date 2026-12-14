@@ -74,13 +74,21 @@ pub(crate) fn init_engines(
             }
         }
     }
-    // Superseded tree and blob versions otherwise accumulate with every
-    // commit. An archive serves history, so it prunes only when
-    // `QUIL_PRUNE_RETAINED_VERSIONS=1`; other nodes unless it is `0`.
-    if let (true, Some(policy)) = (
-        crdt.forest_is_persistent(),
-        quil_hypergraph::RetentionPolicy::from_env(archive_mode),
-    ) {
+    // Archives keep two epochs of GLOBAL state. Application histories stay
+    // intact because an idle shard's recovery checkpoint may be older.
+    // Regular nodes keep their existing retention policy; frames are separate.
+    let retention = if archive_mode
+        && (network != 0
+            || storage.clock_store.get_latest_frame_number().unwrap_or(0)
+                < quil_types::consensus::MAINNET_COMMITTEE_HANDOFF_FRAME)
+    {
+        // This rollout is for post-cutover mainnet archives. Earlier history
+        // and other networks can still need the legacy GLOBAL committee view.
+        None
+    } else {
+        quil_hypergraph::RetentionPolicy::from_env(archive_mode)
+    };
+    if let (true, Some(policy)) = (crdt.forest_is_persistent(), retention) {
         tracing::info!(
             ?policy,
             "retained-version pruning enabled on the global CRDT"

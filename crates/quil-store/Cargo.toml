@@ -6,12 +6,17 @@ license = "Apache-2.0"
 description = "RocksDB-backed storage implementations for the Quilibrium node"
 
 [features]
+archive-reclaim = ["dep:librocksdb-sys"]
 # Exposes non-transactional store helpers (e.g. the direct
 # `save_vertex_underlying`) for use as test fixtures. Off in production
 # builds; enable from a consuming crate's `[dev-dependencies]`.
 test-utils = []
 
 [dependencies]
+librocksdb-sys = { version = "=0.16.0", default-features = false, optional = true }
+anyhow = "1"
+borsh = "1"
+jmt = "0.11"
 quil-types = { path = "../quil-types" }
 quil-config = { path = "../quil-config" }
 quil-hypergraph = { path = "../quil-hypergraph" }
@@ -36,6 +41,14 @@ tokio-util = "0.7"
 quil-forest = { path = "../quil-forest" }
 quil-execution = { path = "../quil-execution" }
 sha3 = "0.10"
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "quil-archive-reclaim"
+path = "src/bin/quil-archive-reclaim.rs"
+required-features = ["archive-reclaim"]
 
 [lints]
 workspace = true

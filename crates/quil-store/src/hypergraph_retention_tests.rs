@@ -142,6 +142,186 @@ fn retention_keeps_recent_roots_and_every_newest_value_and_reclaims_the_rest() {
     assert_eq!(fixture.blob_versions(&record()).len(), 4);
 }
 
+/// Only archive GLOBAL state expires after two epochs. APP roots, nodes,
+/// values and blobs, GLOBAL headers and requests, and unchanged live vertices
+/// remain. The archive policy is exercised through the scheduler's entry point.
+#[test]
+fn two_epoch_state_retention_keeps_global_frames_and_live_vertices() {
+    use quil_hypergraph::RetentionPolicy;
+    use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
+
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    let clock = crate::RocksClockStore::new(fixture.db.clone());
+    let policy = RetentionPolicy::for_archive(true);
+    let retained = policy.retain_frames;
+    let head = 4 * quil_types::consensus::EPOCH_LENGTH_FRAMES;
+    let cutoff = head - retained;
+    let frames = [1, cutoff - 1, cutoff, cutoff + 1, head];
+    let apps = [APP, [0xff; 32]];
+    let mut committed = Vec::new();
+    let mut archived = Vec::new();
+    for frame in frames {
+        for app in apps {
+            crdt.add_vertex(
+                &Location {
+                    app_address: app,
+                    data_address: [1; 32],
+                },
+                format!("value {frame}").as_bytes(),
+            )
+            .unwrap();
+            if frame == 1 {
+                crdt.add_vertex(
+                    &Location {
+                        app_address: app,
+                        data_address: [2; 32],
+                    },
+                    b"untouched",
+                )
+                .unwrap();
+            }
+        }
+        committed.push((frame, crdt.commit(frame).unwrap()));
+        let global = GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: frame,
+                ..Default::default()
+            }),
+            requests: vec![MessageBundle {
+                timestamp: frame as i64,
+                ..Default::default()
+            }],
+        };
+        clock.put_global_frame(&global, None).unwrap();
+        archived.push(global);
+    }
+
+    let pass = crdt.prune_retaining_policy(&policy, &mut |_| {}).unwrap();
+    assert_eq!(pass.trees, 1);
+    assert!(pass.nodes > 0 && pass.values > 0 && pass.blobs > 0 && pass.roots > 0);
+    let forest = quil_forest::Forest::with_namespace(fixture.db.clone(), FOREST_NAMESPACE);
+    for app in apps {
+        let changed = Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        let unchanged = Location {
+            app_address: app,
+            data_address: [2; 32],
+        };
+        assert_eq!(
+            fixture.blob_versions(&changed),
+            if app == [0xff; 32] {
+                vec![2, 3, 4]
+            } else {
+                vec![0, 1, 2, 3, 4]
+            }
+        );
+        assert_eq!(fixture.blob_versions(&unchanged), vec![0]);
+        assert_eq!(
+            crdt.get_vertex_data_checked(&unchanged).unwrap().as_deref(),
+            Some(&b"untouched"[..]),
+        );
+        let shard = quil_hypergraph::shard_key_for_location(&changed);
+        for (frame, roots) in &committed {
+            let root = roots[&shard][0].as_slice().try_into().unwrap();
+            let resolved = crdt.resolve_root(&app, 0, root);
+            if app == [0xff; 32] && *frame < cutoff {
+                assert!(resolved.is_none(), "old root at {frame} must expire");
+                continue;
+            }
+            let (version, _) = resolved.expect("two epochs of roots stay resolvable");
+            assert_eq!(
+                forest
+                    .shard_phase_root(&app, quil_forest::Phase::VertexAdds, version)
+                    .unwrap(),
+                Some(root),
+            );
+            for (location, bytes) in [
+                (&changed, format!("value {frame}").into_bytes()),
+                (&unchanged, b"untouched".to_vec()),
+            ] {
+                let leaf = forest
+                    .shard_phase_get_with_proof_raw(
+                        &app,
+                        quil_forest::Phase::VertexAdds,
+                        version,
+                        &location.data_address,
+                    )
+                    .unwrap()
+                    .0;
+                assert_eq!(leaf, Some(quil_tries::vertex_leaf_value(&bytes).unwrap()));
+                assert_eq!(
+                    fixture
+                        .store
+                        .load_vertex_underlying_at(
+                            "vertex",
+                            "adds",
+                            &shard,
+                            &location.to_id(),
+                            version,
+                        )
+                        .unwrap(),
+                    Some(bytes),
+                );
+            }
+        }
+    }
+    // A fresh store avoids satisfying these reads from the writer's cache.
+    let reader = crate::RocksClockStore::new(fixture.db.clone());
+    for frame in archived {
+        let number = frame.header.as_ref().unwrap().frame_number;
+        assert_eq!(reader.get_global_frame(number).unwrap(), frame);
+    }
+}
+
+/// Each node budget is durable progress, including when the store reopens
+/// after the first pass has already deleted its old root-index entries.
+#[test]
+fn archive_node_retention_budget_resumes_after_reopen() {
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    let global = Location {
+        app_address: [0xff; 32],
+        data_address: [1; 32],
+    };
+    for frame in 1..=12 {
+        crdt.add_vertex(&global, format!("value {frame}").as_bytes())
+            .unwrap();
+        crdt.commit(frame).unwrap();
+    }
+    let policy = quil_hypergraph::RetentionPolicy {
+        retain_frames: 3,
+        max_blob_deletes: 0,
+        max_value_deletes: None,
+        max_node_deletes: Some(1),
+        ..quil_hypergraph::RetentionPolicy::for_archive(true)
+    };
+    let first = crdt.prune_retaining_policy(&policy, &mut |_| {}).unwrap();
+    assert_eq!(first.nodes, 1);
+    drop(crdt);
+    let crdt = fixture.crdt();
+    let mut reclaimed = first.nodes;
+    for _ in 0..100 {
+        let pass = crdt.prune_retaining_policy(&policy, &mut |_| {}).unwrap();
+        assert!(
+            pass.nodes <= 1,
+            "per-pass budget must include every node batch"
+        );
+        reclaimed += pass.nodes;
+        if pass.nodes == 0 {
+            assert!(reclaimed > 1, "the reopened pruner must resume the backlog");
+            assert_eq!(
+                crdt.get_vertex_data_checked(&global).unwrap(),
+                Some(b"value 12".to_vec())
+            );
+            return;
+        }
+    }
+    panic!("bounded passes never drained this small tree");
+}
+
 /// Versions restarted without a wipe (the old version-zero rebuild): the
 /// index holds a history that fell back. Nothing is pruned, because stale
 /// records of the old history may name node keys the rebuild reused.
