@@ -45,3 +45,6 @@ pub fn init_logging() {
 /// own signature/structure verification. See the module for scope.
 #[cfg(test)]
 mod request_acceptance_tests;
+
+#[cfg(test)]
+mod test_binaries;

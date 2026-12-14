@@ -766,6 +766,11 @@ mod tests {
     /// and by no official signatory; returns its path. qclient's own parse
     /// reads a space or a tab there.
     fn custom_release_in(root: &Path, sep: &str) -> std::path::PathBuf {
+        custom_release_of(root, sep, b"node release".to_vec())
+    }
+
+    /// [`custom_release_in`], its binary `bin`.
+    fn custom_release_of(root: &Path, sep: &str, bin: Vec<u8>) -> std::path::PathBuf {
         use quil_types::crypto::Signer;
         use sha3::{Digest, Sha3_256};
         let seed = [7u8; 57];
@@ -777,7 +782,6 @@ mod tests {
         let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
         release_source::store_at(&path, Some(source), &root_only, &[]).unwrap();
         let base = release::release_filename(system::RELEASE_TYPE_NODE, "2.1.0.25").unwrap();
-        let bin = b"node release".to_vec();
         let digest = format!(
             "SHA3-256({base})={sep}{}\n",
             hex::encode(Sha3_256::digest(&bin))
@@ -824,6 +828,24 @@ mod tests {
                 Err(e) => assert!(e.to_string().contains("would not start it"), "{e}"),
             }
         }
+    }
+
+    /// `node link` does not link a release this host lacks a shared
+    /// library for, though the startup check starts it: linked, the node
+    /// would fail at its next start with only the loader's error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_refuses_a_release_missing_a_shared_library() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = custom_release_of(&root, " ", crate::test_binaries::elf_missing_a_library());
+        let link = root.join("quilibrium-node");
+        let lock = root.join(".auto-update.lock");
+        let result = link_startable(&bin, "2.1.0.25", &link, &lock, &root_only);
+        let linked = std::fs::read_link(&link).ok();
+        assert_eq!(linked, None, "linked_missing_library: {result:?}");
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("libQ.so.6"), "{err}");
     }
 
     /// `node link` does not link while an install, update or source change
