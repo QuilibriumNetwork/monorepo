@@ -1276,6 +1276,20 @@ macro_rules! impl_hypergraph_storage {
                         deleted += 1;
                     }
                 }
+                // Each deletion above leaves the same vertex's floor key in
+                // this store. Count only those deletes, so any mixed batch
+                // (including a delete of the floor) invalidates as usual.
+                if deleted > 0 && keyspace.set == 0 && keyspace.application == [0xff; 32] {
+                    if let Some(staged) = txn.as_any().downcast_ref::<RocksTxn>() {
+                        if self.backing_store_identity_backend()
+                            == staged.db.backing_store_identity()
+                        {
+                            staged
+                                .older_version_deletes
+                                .fetch_add(deleted, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
                 Ok((deleted, judged))
             }
 

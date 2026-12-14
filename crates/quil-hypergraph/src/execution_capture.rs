@@ -86,6 +86,22 @@ impl HypergraphCrdt {
         db.watched_writes_since(sequence).ok()?
     }
 
+    /// Like [`Self::watched_writes_since_for`], grouping versions of each
+    /// row by its first `width` bytes. Only for readers of the latest value.
+    pub fn watched_rows_since_for(
+        &self,
+        database: u64,
+        sequence: u64,
+        prefixes: &[Vec<u8>],
+        width: usize,
+    ) -> Option<Vec<Vec<u8>>> {
+        let forest = self.forest.try_read().ok()?;
+        let db = forest
+            .db()
+            .filter(|db| db.instance() == database && db.watches_all(prefixes))?;
+        db.watched_rows_since(sequence, width).ok()?
+    }
+
     /// Start the watched-write journal of this forest's database now
     /// ([`quil_forest::CoordinatedDb::enable_watched_journal`]); a no-op for
     /// a forest over no database.

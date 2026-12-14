@@ -1597,6 +1597,37 @@ fn in_place_execution_catches_the_registry_up_with_rows_written_since_its_scan()
     );
 }
 
+#[test]
+fn in_place_archive_registry_catches_up_across_large_retention_batches() {
+    let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
+    let fixture = Fixture::new(Some(&key));
+    let source = &fixture.source;
+    let shard = quil_store::encoding::prover_registry_shard();
+    let vertex = [[0xff; 32], [7; 32]].concat();
+    let mut batch = rocksdb::WriteBatch::default();
+    for version in 0..100_000 {
+        batch.delete(quil_store::encoding::hypergraph_vertex_data_v2_key(
+            "vertex", "adds", &shard, &vertex, version,
+        ));
+    }
+    fixture.db.inner().write(batch).unwrap();
+    assert!(!source.capture_would_seed());
+    source.catch_up_registry(1);
+    assert!(source.capture_would_seed());
+    assert_eq!(source.execution_counts().registry_reads, 0);
+
+    let mut range = rocksdb::WriteBatch::default();
+    let start =
+        quil_store::encoding::hypergraph_vertex_data_v2_key("vertex", "adds", &shard, &vertex, 0);
+    let end =
+        quil_store::encoding::hypergraph_vertex_data_v2_key("vertex", "adds", &shard, &vertex, 1);
+    range.delete_range(start, end);
+    fixture.db.inner().write(range).unwrap();
+    source.catch_up_registry(2);
+    assert_eq!(source.execution_counts().registry_reads, 1);
+    assert!(source.capture_would_seed());
+}
+
 /// A shard's GLOBAL venue route depends on its active committee count, which
 /// a confirm written earlier in the epoch changes. In-place execution counts
 /// what an atomic capture counts, not the registry as the epoch began.

@@ -118,6 +118,25 @@ fn message_limit(bitmask: &[u8]) -> Option<usize> {
     }
 }
 
+const DELIVERY_KINDS: [&str; 7] = [
+    "vote",
+    "certificate",
+    "resolver",
+    "block",
+    "legacy_frame",
+    "legacy_consensus",
+    "unknown",
+];
+
+fn delivery_kind(bitmask: &[u8]) -> usize {
+    match bitmasks::global_cw_channel_of(bitmask) {
+        Some(channel @ 0..=3) => channel as usize,
+        _ if bitmask == bitmasks::GLOBAL_FRAME => 4,
+        _ if bitmask == bitmasks::GLOBAL_CONSENSUS => 5,
+        _ => 6,
+    }
+}
+
 /// A queued delivery's share of its budget, released when the message loop
 /// takes the delivery.
 struct Admission {
@@ -198,6 +217,7 @@ impl PeerRates {
 #[derive(Default)]
 struct RefusalLog {
     counts: [u64; REFUSALS],
+    rate_limited_by_kind: [u64; DELIVERY_KINDS.len()],
     /// Of those, refusals of committee members' deliveries.
     members: u64,
     latest_peer: Vec<u8>,
@@ -206,6 +226,7 @@ struct RefusalLog {
 
 struct RefusalSummary {
     counts: [u64; REFUSALS],
+    rate_limited_by_kind: [u64; DELIVERY_KINDS.len()],
     members: u64,
     latest_peer: Vec<u8>,
     since_previous: Option<Duration>,
@@ -216,10 +237,14 @@ impl RefusalLog {
         &mut self,
         refusal: Refusal,
         from: &[u8],
+        bitmask: &[u8],
         member: bool,
         now: Instant,
     ) -> Option<RefusalSummary> {
         self.counts[refusal as usize] += 1;
+        if refusal == Refusal::RateLimited {
+            self.rate_limited_by_kind[delivery_kind(bitmask)] += 1;
+        }
         if member {
             self.members += 1;
         }
@@ -233,6 +258,7 @@ impl RefusalLog {
         self.last_summary = Some(now);
         Some(RefusalSummary {
             counts: std::mem::take(&mut self.counts),
+            rate_limited_by_kind: std::mem::take(&mut self.rate_limited_by_kind),
             members: std::mem::take(&mut self.members),
             latest_peer: std::mem::take(&mut self.latest_peer),
             since_previous,
@@ -241,6 +267,12 @@ impl RefusalLog {
 }
 
 fn log_refusals(summary: &RefusalSummary) {
+    let rate_limited_by_kind = DELIVERY_KINDS
+        .iter()
+        .zip(summary.rate_limited_by_kind)
+        .map(|(kind, count)| format!("{kind}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let counts = Refusal::ALL
         .iter()
         .map(|refusal| format!("{}={}", refusal.name(), summary.counts[*refusal as usize]))
@@ -255,6 +287,7 @@ fn log_refusals(summary: &RefusalSummary) {
         warn!(
             members = summary.members,
             latest_peer = %peer,
+            rate_limited_by_kind = %rate_limited_by_kind,
             "global consensus intake: refused deliveries since {window}: {counts}; some came \
              from committee members, whose votes or blocks are lost: a member_budget refusal \
              means this node's message loop is not keeping up, a too_large or rate_limited \
@@ -263,6 +296,7 @@ fn log_refusals(summary: &RefusalSummary) {
     } else {
         info!(
             latest_peer = %peer,
+            rate_limited_by_kind = %rate_limited_by_kind,
             "global consensus intake: refused deliveries since {window}: {counts}; none came \
              from committee members: callers outside the committee exceeded the delivery \
              limits"
@@ -349,13 +383,13 @@ impl ConsensusIntake {
             .map(|mut rates| rates.allow(&from, now))
             .unwrap_or(true);
         if !allowed {
-            return Err(self.refuse(Refusal::RateLimited, &from, member, now));
+            return Err(self.refuse(Refusal::RateLimited, &from, &bitmask, member, now));
         }
         let Some(limit) = message_limit(&bitmask) else {
-            return Err(self.refuse(Refusal::Topic, &from, member, now));
+            return Err(self.refuse(Refusal::Topic, &from, &bitmask, member, now));
         };
         if data.len() > limit {
-            return Err(self.refuse(Refusal::TooLarge, &from, member, now));
+            return Err(self.refuse(Refusal::TooLarge, &from, &bitmask, member, now));
         }
         let (lane, busy) = if member {
             (&self.members, Refusal::MemberBudget)
@@ -363,7 +397,7 @@ impl ConsensusIntake {
             (&self.others, Refusal::OtherBudget)
         };
         let Some(admission) = lane.reserve(data.len()) else {
-            return Err(self.refuse(busy, &from, member, now));
+            return Err(self.refuse(busy, &from, &bitmask, member, now));
         };
         let delivery = RemoteConsensus {
             message: ReceivedMessage {
@@ -385,17 +419,30 @@ impl ConsensusIntake {
                     mpsc::error::TrySendError::Full(rejected) => (busy, rejected),
                     mpsc::error::TrySendError::Closed(rejected) => (Refusal::Closed, rejected),
                 };
-                Err(self.refuse(refusal, &rejected.message.from, member, now))
+                Err(self.refuse(
+                    refusal,
+                    &rejected.message.from,
+                    &rejected.message.bitmask,
+                    member,
+                    now,
+                ))
             }
         }
     }
 
-    fn refuse(&self, refusal: Refusal, from: &[u8], member: bool, now: Instant) -> Refusal {
+    fn refuse(
+        &self,
+        refusal: Refusal,
+        from: &[u8],
+        bitmask: &[u8],
+        member: bool,
+        now: Instant,
+    ) -> Refusal {
         let summary = self
             .refusals
             .lock()
             .ok()
-            .and_then(|mut log| log.record(refusal, from, member, now));
+            .and_then(|mut log| log.record(refusal, from, bitmask, member, now));
         if let Some(summary) = summary {
             log_refusals(&summary);
         }
@@ -566,5 +613,24 @@ mod tests {
             let _ = send();
         }
         assert_eq!(send(), Err(Refusal::RateLimited));
+        for bitmask in [bitmasks::GLOBAL_CW_RESOLVER, BLOCK] {
+            assert_eq!(
+                intake.try_admit(b"other".to_vec(), bitmask.to_vec(), vec![0; 10], now),
+                Err(Refusal::RateLimited)
+            );
+        }
+        let mut log = intake.refusals.lock().unwrap();
+        let summary = log
+            .record(
+                Refusal::RateLimited,
+                b"other",
+                VOTE,
+                false,
+                now + REFUSAL_LOG_INTERVAL,
+            )
+            .unwrap();
+        assert_eq!(summary.rate_limited_by_kind, [2, 0, 1, 1, 0, 0, 0]);
+        assert_eq!(summary.counts[Refusal::RateLimited as usize], 4);
+        assert_eq!(log.rate_limited_by_kind, [0; DELIVERY_KINDS.len()]);
     }
 }

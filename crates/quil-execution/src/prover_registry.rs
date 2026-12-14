@@ -500,8 +500,11 @@ impl InMemoryProverRegistry {
     /// are checked against the largest row read.
     fn reproduces(&self, capture: &CapturePoint, limits: RegistryLimits) -> bool {
         let usage = self.resource_usage;
-        self.scanned
-            .is_some_and(|scan| capture.sees_watched_keys_of(&scan))
+        !self.diverged
+            && self.from_rows
+            && self
+                .scanned
+                .is_some_and(|scan| capture.sees_watched_keys_of(&scan))
             && usage.vertices <= limits.max_vertices
             && usage.input_bytes <= limits.max_input_bytes
             && usage.cache_entries <= limits.max_cache_entries
@@ -1743,6 +1746,11 @@ pub enum RegistryCatchUp {
 pub struct SharedProverRegistry {
     inner: Arc<RwLock<InMemoryProverRegistry>>,
     execution_binding: Option<(quil_types::store::BackingStoreIdentity, RegistryLimits)>,
+    /// Immutable registry of the captured database rows, shared by descendants.
+    /// Updating a private registry clears its database scan; keep the original
+    /// separately so children can apply their cumulative writes to it instead
+    /// of scanning the whole database again. This holds no database snapshot.
+    captured_base: Option<Arc<InMemoryProverRegistry>>,
     /// The private branch and the revision at which its initial rows were built.
     committee_overlay: Option<(std::sync::Weak<quil_forest::ExecutionOverlay>, u64)>,
     /// Set once a full refresh of the canonical cache from the store has
@@ -1766,6 +1774,9 @@ struct RefreshGate {
     serial: std::sync::Mutex<()>,
     edits: std::sync::atomic::AtomicU64,
     slow: std::sync::Mutex<SlowRefreshes>,
+    /// At most one decoded committed view for retries when the canonical
+    /// registry could not seed an archive capture. No overlay or snapshot.
+    archive_base: std::sync::Mutex<Option<Arc<InMemoryProverRegistry>>>,
 }
 
 impl RefreshGate {
@@ -1967,6 +1978,7 @@ impl SharedProverRegistry {
             inner: Arc::new(RwLock::new(InMemoryProverRegistry::new())),
             committee_overlay: None,
             execution_binding: None,
+            captured_base: None,
             initial_load: initial_load_signal(false),
             refresh: Arc::default(),
         }
@@ -1985,7 +1997,8 @@ impl SharedProverRegistry {
     /// [`Self::for_execution_store`] for a branch captured at `capture`, the
     /// store's own capture point. When `seed` holds a scan no watched write
     /// has changed since, its cache is copied instead of read again: the same
-    /// rows give the same registry. A busy seed is skipped.
+    /// rows give the same registry. A busy mutable seed is skipped; its
+    /// immutable captured base may still be used if it matches this view.
     ///
     /// Those rows are committed state, which every node's canonical registry
     /// already holds in full, so they are read whole; `limits` then bound
@@ -1996,24 +2009,30 @@ impl SharedProverRegistry {
         seed: Option<&SharedProverRegistry>,
         capture: Option<CapturePoint>,
     ) -> QuilResult<Self> {
+        let seeded = seed
+            .zip(capture)
+            .and_then(|(seed, capture)| seed.seed_at(&capture, RegistryLimits::UNBOUNDED));
+        Self::from_capture_base(store, limits, capture, seeded)
+    }
+
+    fn from_capture_base(
+        store: &dyn HypergraphStore,
+        limits: RegistryLimits,
+        capture: Option<CapturePoint>,
+        seeded: Option<Arc<InMemoryProverRegistry>>,
+    ) -> QuilResult<Self> {
         let identity = store.backing_store_identity().ok_or_else(|| {
             QuilError::ExecutionUnavailable("registry requires identifiable execution store".into())
         })?;
-        let committed = capture.is_some();
-        let read_limits = if committed {
+        let read_limits = if capture.is_some() {
             RegistryLimits::UNBOUNDED
         } else {
             limits
         };
-        let seeded = seed.zip(capture).and_then(|(seed, capture)| {
-            let source = seed.inner.try_read().ok()?;
-            source
-                .reproduces(&capture, read_limits)
-                .then(|| source.clone())
-        });
         let read = seeded.is_none();
         let mut registry = Self {
-            inner: Arc::new(RwLock::new(seeded.unwrap_or_default())),
+            inner: Arc::new(RwLock::new(seeded.as_deref().cloned().unwrap_or_default())),
+            captured_base: seeded,
             committee_overlay: None,
             execution_binding: Some((identity.clone(), read_limits)),
             // Read or copied whole before it is returned.
@@ -2023,20 +2042,156 @@ impl SharedProverRegistry {
         if read {
             registry.refresh_from_store(store)?;
         }
-        if committed {
+        if let Some(capture) = capture {
+            if registry.captured_base.is_none() {
+                registry.captured_base = registry.seed_at(&capture, read_limits);
+            }
             let bound = registry.read(|r| limits.above(r.resource_usage(), r.largest_row));
             registry.execution_binding = Some((identity, bound));
         }
         Ok(registry)
     }
 
+    /// Fresh archive proposals capture committed rows independently of each
+    /// other. Retention deletes old physical versions between attempts. Read
+    /// the affected addresses again at this capture, including deletes which
+    /// might expose an older version or the legacy value. Never install the
+    /// resulting view into the live registry.
+    fn archive_capture(
+        &self,
+        store: &dyn HypergraphStore,
+        limits: RegistryLimits,
+        overlay: &Arc<quil_forest::ExecutionOverlay>,
+        capture: CapturePoint,
+        mode: &mut &'static str,
+        changed_rows: &mut Option<usize>,
+    ) -> QuilResult<Self> {
+        if store.backing_store_identity()
+            != Some(quil_types::store::BackingStoreIdentity::of(overlay))
+        {
+            return Err(QuilError::ExecutionUnavailable(
+                "registry capture store mismatch".into(),
+            ));
+        }
+        let target = ScanPoint {
+            database: capture.database,
+            from: capture.sequence,
+            to: capture.sequence,
+        };
+        let eligible = |r: &InMemoryProverRegistry| {
+            r.from_rows
+                && !r.diverged
+                && r.rows.is_some()
+                && r.scanned
+                    .is_some_and(|s| s.database == capture.database && s.to <= capture.sequence)
+        };
+        // Take the last retry base so its rows can be updated in place once
+        // previous branches are gone. A concurrent capture can safely miss.
+        let mut base = self
+            .refresh
+            .archive_base
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|r| eligible(r));
+        let mut canonical_hit = false;
+        if let Ok(source) = self.inner.try_read() {
+            if eligible(&source) && base.as_ref().is_none_or(|b| source.scanned_after(b)) {
+                canonical_hit = source.reproduces(&capture, RegistryLimits::UNBOUNDED);
+                base = Some(Arc::new(source.clone()));
+            }
+        }
+
+        // Start tracking even on a cold scan.
+        let (prefixes, width) = quil_store::encoding::prover_registry_row_watch();
+        let scan = base.as_ref().and_then(|b| b.scanned).unwrap_or(target);
+        let keys = overlay.watched_rows_since(&scan, &prefixes, width);
+        *mode = if base.is_none() {
+            "full-no-base"
+        } else {
+            "full-journal-gap"
+        };
+        let mut seeded = None;
+        if let (Some(mut base), Some(keys)) = (base, keys) {
+            let written = registry_rows::rows_of_keys(keys);
+            *changed_rows = Some(written.len());
+            overlay
+                .depend_on_watched()
+                .map_err(|e| QuilError::ExecutionUnavailable(e.to_string()))?;
+            if base.reproduces(&capture, RegistryLimits::UNBOUNDED) {
+                *mode = "cached";
+                seeded = Some(base);
+            } else {
+                *mode = "full-row-fallback";
+                let snapshot = store.capture_tree_snapshot()?.ok_or_else(|| {
+                    QuilError::ExecutionUnavailable("registry capture requires a snapshot".into())
+                })?;
+                if snapshot.scan_point() != Some(target) {
+                    return Err(QuilError::ExecutionUnavailable(
+                        "registry capture changed during update".into(),
+                    ));
+                }
+                let registry = Arc::make_mut(&mut base);
+                if written.is_empty()
+                    || registry.update_rows_holding(
+                        snapshot.as_ref(),
+                        &written,
+                        RegistryLimits::UNBOUNDED,
+                        None,
+                        None,
+                    )?
+                {
+                    registry.scanned = Some(target);
+                    *mode = "incremental";
+                    seeded = Some(base);
+                }
+            }
+        }
+        let registry = Self::from_capture_base(store, limits, Some(capture), seeded)?;
+        if !canonical_hit {
+            if let Some(base) = &registry.captured_base {
+                if let Ok(mut slot) = self.refresh.archive_base.try_lock() {
+                    if slot.as_ref().is_none_or(|newer| !newer.scanned_after(base)) {
+                        *slot = Some(base.clone());
+                    }
+                }
+            }
+        }
+        Ok(registry)
+    }
+
     /// Whether [`Self::for_execution_capture`] of a view at `capture` would
-    /// copy this registry instead of reading every prover row again. A busy
-    /// registry is skipped there, so it does not seed here either.
+    /// copy this registry or its captured base instead of reading every prover
+    /// row again. A busy mutable registry is skipped there and here.
     pub fn seeds(&self, capture: &CapturePoint) -> bool {
-        self.inner
-            .try_read()
-            .is_ok_and(|source| source.reproduces(capture, RegistryLimits::UNBOUNDED))
+        self.captured_base
+            .as_ref()
+            .is_some_and(|base| base.reproduces(capture, RegistryLimits::UNBOUNDED))
+            || self
+                .inner
+                .try_read()
+                .is_ok_and(|source| source.reproduces(capture, RegistryLimits::UNBOUNDED))
+    }
+
+    /// Only a registry proved to match these database rows may be a base.
+    /// A branch's current cache may include private writes or logical edits;
+    /// those must never be transplanted to another branch over the same base.
+    fn seed_at(
+        &self,
+        capture: &CapturePoint,
+        limits: RegistryLimits,
+    ) -> Option<Arc<InMemoryProverRegistry>> {
+        if let Some(base) = self
+            .captured_base
+            .as_ref()
+            .filter(|base| base.reproduces(capture, limits))
+        {
+            return Some(base.clone());
+        }
+        let source = self.inner.try_read().ok()?;
+        source
+            .reproduces(capture, limits)
+            .then(|| Arc::new(source.clone()))
     }
 
     /// `limits` as headroom above the committed registry this one comes
@@ -2070,15 +2225,12 @@ impl SharedProverRegistry {
             return Self::for_execution_capture(store, limits, seed, Some(capture));
         }
         // The view beneath the fork's writes is committed state; `limits`
-        // bound the writes above it, as in `for_execution_capture`.
+        // bound the writes above it, as in `for_execution_capture`. Use the
+        // retained database base even after the parent's registry was updated:
+        // its current cache then no longer has a database scan to reproduce.
         let seeded = seed
             .zip(overlay.base_capture_point())
-            .and_then(|(seed, base)| {
-                let source = seed.inner.try_read().ok()?;
-                source
-                    .reproduces(&base, RegistryLimits::UNBOUNDED)
-                    .then(|| source.clone())
-            });
+            .and_then(|(seed, base)| seed.seed_at(&base, RegistryLimits::UNBOUNDED));
         let Some(seeded) = seeded else {
             let limits = seed.map_or(limits, |seed| seed.headroom(limits));
             return Self::for_execution_capture(store, limits, None, None);
@@ -2088,7 +2240,8 @@ impl SharedProverRegistry {
         })?;
         let bound = limits.above(seeded.resource_usage(), seeded.largest_row);
         let registry = Self {
-            inner: Arc::new(RwLock::new(seeded)),
+            inner: Arc::new(RwLock::new(seeded.as_ref().clone())),
+            captured_base: Some(seeded),
             committee_overlay: None,
             execution_binding: Some((identity, bound)),
             // Read or copied whole before it is returned.
@@ -2106,8 +2259,41 @@ impl SharedProverRegistry {
         overlay: &Arc<quil_forest::ExecutionOverlay>,
         archive: bool,
     ) -> QuilResult<Self> {
+        let timing = archive.then(|| (std::time::Instant::now(), overlay.stats()));
         let source = archive.then(|| (Arc::downgrade(overlay), overlay.delta_generation()));
-        let mut registry = Self::for_execution_overlay(store, limits, seed, overlay)?;
+        let mut mode = "overlay";
+        let mut changed_rows = None;
+        let result = match (archive, seed, overlay.capture_point()) {
+            (true, Some(seed), Some(capture)) if seed.execution_binding.is_none() => seed
+                .archive_capture(
+                    store,
+                    limits,
+                    overlay,
+                    capture,
+                    &mut mode,
+                    &mut changed_rows,
+                ),
+            _ => Self::for_execution_overlay(store, limits, seed, overlay),
+        };
+        if let Some((started, before)) = timing {
+            let elapsed = started.elapsed();
+            if elapsed >= std::time::Duration::from_secs(1) {
+                let after = overlay.stats();
+                tracing::warn!(
+                    total_ms = elapsed.as_millis() as u64,
+                    read_operations = after.read_operations.saturating_sub(before.read_operations),
+                    read_bytes = after.read_bytes.saturating_sub(before.read_bytes),
+                    delta_entries = after.delta_entries,
+                    delta_bytes = after.delta_bytes,
+                    mode,
+                    changed_rows,
+                    captured_base = result.as_ref().is_ok_and(|r| r.captured_base.is_some()),
+                    succeeded = result.is_ok(),
+                    "slow execution registry capture",
+                );
+            }
+        }
+        let mut registry = result?;
         registry.committee_overlay = source;
         Ok(registry)
     }

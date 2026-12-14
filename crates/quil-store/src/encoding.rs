@@ -822,6 +822,14 @@ pub fn prover_registry_key_prefixes() -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Keep the entire vertex address for every phase and both key layouts.
+/// A suffix beyond this width cannot distinguish two logical registry rows.
+pub fn prover_registry_row_watch() -> (Vec<Vec<u8>>, usize) {
+    let prefixes = prover_registry_key_prefixes();
+    let width = prefixes.iter().map(Vec::len).max().unwrap_or_default() + 32;
+    (prefixes, width)
+}
+
 /// [`prover_registry_key_prefixes`] with each prefix's phase. A row's
 /// 32-byte vertex address follows its prefix (then, versioned, its version).
 pub fn prover_registry_row_prefixes() -> Vec<(&'static str, Vec<u8>)> {

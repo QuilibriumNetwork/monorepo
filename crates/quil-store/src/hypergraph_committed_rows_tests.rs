@@ -252,6 +252,171 @@ fn a_commit_keeps_its_own_rows() {
     assert!(after.cleared > second.cleared && after.misses > second.misses);
 }
 
+#[test]
+fn a_branch_keeps_untouched_rows_across_archive_pruning() {
+    let db = RocksDb::open_in_memory().unwrap();
+    let kept = forkable(&db, true);
+    let policy = quil_hypergraph::RetentionPolicy::for_archive(true);
+    let head = 4 * quil_types::consensus::EPOCH_LENGTH_FRAMES;
+    let cutoff = head - policy.retain_frames;
+    for frame in [1, cutoff - 1, cutoff, cutoff + 1, head] {
+        kept.add_vertex(&location(1), &frame.to_be_bytes()).unwrap();
+        if frame == 1 {
+            for n in 2..66 {
+                kept.add_vertex(&location(n), &[n; 32]).unwrap();
+            }
+        }
+        kept.commit(frame).unwrap();
+    }
+    let plain = forkable(&db, false);
+    assert_reads_match(&kept, &plain, 66, 0);
+    let ours = branch(&kept);
+    let expected = branch(&plain);
+    let pass = kept.prune_retaining_policy(&policy, &mut |_| {}).unwrap();
+    assert!(pass.blobs > 0);
+    let batch: Vec<_> = (2..66).map(address).collect();
+    let before = kept.committed_row_stats().unwrap();
+    for chunk in batch.chunks(quil_types::store::VERTEX_READ_BATCH) {
+        assert_eq!(
+            ours.crdt
+                .get_vertex_data_batch(&PROVER_SHARD, chunk)
+                .unwrap(),
+            expected
+                .crdt
+                .get_vertex_data_batch(&PROVER_SHARD, chunk)
+                .unwrap()
+        );
+    }
+    let after = kept.committed_row_stats().unwrap();
+    eprintln!(
+        "branch after pruning: {} hits, {} misses",
+        after.hits - before.hits,
+        after.misses - before.misses
+    );
+    assert_eq!(after.misses, before.misses);
+    assert_eq!(after.hits - before.hits, 128);
+    assert!(ours.overlay.check_commit_base(&db.inner()).is_err());
+
+    // A later write of a real value must never leak into the old view.
+    kept.add_vertex(&location(2), b"new").unwrap();
+    kept.commit(head + 1).unwrap();
+    assert_branch_reads(&ours.crdt, &expected.crdt, 66, 1);
+    assert_eq!(
+        ours.crdt.get_vertex_data_checked(&location(2)).unwrap(),
+        Some(vec![2; 32])
+    );
+    assert_eq!(
+        kept.get_vertex_data_checked(&location(2)).unwrap(),
+        Some(b"new".to_vec())
+    );
+}
+
+#[test]
+fn archive_retention_preserves_latest_rows_including_the_pruned_vertex() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = RocksDb::open(dir.path()).unwrap();
+    let kept = crdt(&db, true);
+    let policy = quil_hypergraph::RetentionPolicy::for_archive(true);
+    let head = 4 * quil_types::consensus::EPOCH_LENGTH_FRAMES;
+    let cutoff = head - policy.retain_frames;
+    for frame in [1, cutoff - 1, cutoff, cutoff + 1, head] {
+        kept.add_vertex(&location(1), &frame.to_be_bytes()).unwrap();
+        if frame == 1 {
+            kept.add_vertex(&location(2), b"untouched").unwrap();
+        }
+        kept.commit(frame).unwrap();
+    }
+    let plain = crdt(&db, false);
+    assert_reads_match(&kept, &plain, 3, 0);
+    let before = kept.committed_row_stats().unwrap();
+    let pass = kept.prune_retaining_policy(&policy, &mut |_| {}).unwrap();
+    assert!(pass.blobs > 0);
+    assert_eq!(
+        kept.get_vertex_data_checked(&location(2))
+            .unwrap()
+            .as_deref(),
+        Some(&b"untouched"[..])
+    );
+    let after = kept.committed_row_stats().unwrap();
+    assert_eq!(after.cleared, before.cleared);
+    assert_eq!(after.unaccounted, before.unaccounted);
+    assert_eq!(after.misses, before.misses);
+    assert!(after.hits > before.hits);
+    assert_reads_match(&kept, &plain, 3, 1);
+    assert_eq!(kept.committed_row_stats().unwrap().misses, after.misses);
+
+    db.inner()
+        .put(newest_version_key(&db, "adds", 2).unwrap(), b"external")
+        .unwrap();
+    assert_reads_match(&kept, &plain, 3, 2);
+    assert!(kept.committed_row_stats().unwrap().cleared > after.cleared);
+}
+
+#[test]
+fn retention_journals_every_physical_delete_and_falls_back_on_real_writes() {
+    use quil_types::store::{HypergraphStore, RetentionKeyspace};
+    let db = RocksDb::open_in_memory().unwrap();
+    let inner = db.inner();
+    let store = RocksHypergraphStore::new(inner.clone());
+    let (_, width) = crate::encoding::prover_registry_row_watch();
+    let key =
+        |v| crate::encoding::hypergraph_vertex_data_v2_key("vertex", "adds", &shard(), &id(1), v);
+    let prune = || {
+        let txn = store.new_transaction(false).unwrap();
+        let scope = RetentionKeyspace {
+            set: 0,
+            phase: 0,
+            application: PROVER_SHARD,
+            watermark: 3,
+        };
+        let (deleted, _) = store
+            .retention_prune_vertices(txn.as_ref(), &scope, &[id(1)], &mut 1, &|| false)
+            .unwrap();
+        assert_eq!(deleted, 1);
+        txn
+    };
+    for v in 1..=3 {
+        inner.put(key(v), v.to_be_bytes()).unwrap();
+    }
+    let before = inner.latest_sequence_number();
+    inner.enable_watched_journal().unwrap();
+    assert_eq!(
+        inner.watched_rows_since(before, width).unwrap(),
+        Some(vec![])
+    );
+    prune().commit().unwrap();
+    prune().commit().unwrap();
+    assert!(inner.watched_sequence().unwrap() > before);
+    assert_eq!(
+        inner.watched_writes_since(before).unwrap(),
+        Some(vec![key(1), key(2)])
+    );
+    assert_eq!(
+        inner.watched_rows_since(before, width).unwrap(),
+        Some(vec![])
+    );
+
+    // Losing the survivor between planning and commit can make the older
+    // version visible. A reader after that change must see this delete too.
+    inner.put(key(1), b"old").unwrap();
+    let txn = prune();
+    inner.delete(key(3)).unwrap();
+    let exposed = inner.latest_sequence_number();
+    txn.commit().unwrap();
+    let changed = Some(vec![key(1)[..width].to_vec()]);
+    assert_eq!(inner.watched_rows_since(exposed, width).unwrap(), changed);
+
+    // A transaction containing even one ordinary write cannot use the
+    // retention shortcut, including a second delete of the surviving key.
+    inner.put(key(1), b"old").unwrap();
+    inner.put(key(3), b"survivor").unwrap();
+    let before = inner.latest_sequence_number();
+    let txn = prune();
+    txn.delete(&key(3)).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(inner.watched_rows_since(before, width).unwrap(), changed);
+}
+
 /// The registry may read a committed row in place of its snapshot only
 /// while the rows hold exactly that snapshot's watched state.
 #[test]
@@ -567,6 +732,97 @@ fn a_branch_reads_the_kept_rows_and_publishes_its_own() {
     assert_eq!(kept.committed_row_stats().unwrap().misses, after.misses);
     next.overlay.close();
     expected.overlay.close();
+}
+
+#[test]
+fn proposal_child_reuses_only_rows_untouched_by_its_ancestors() {
+    use quil_forest::OverlayMutation;
+    let db = RocksDb::open_in_memory().unwrap();
+    let kept = forkable(&db, true);
+    let plain = forkable(&db, false);
+    for n in 0..16 {
+        kept.add_vertex(&location(n), &[n; 32]).unwrap();
+    }
+    kept.commit(1).unwrap();
+    assert_reads_match(&kept, &plain, 16, 0);
+    let parent = branch(&kept);
+    let reference = branch(&plain);
+    let key = |n| newest_version_key(&db, "adds", n).unwrap();
+    for p in [&parent, &reference] {
+        p.crdt.add_vertex(&location(0), b"parent").unwrap();
+        p.crdt.commit(2).unwrap();
+        p.overlay.apply(&[OverlayMutation::Delete(key(1))]).unwrap();
+    }
+    let child = branch(&parent.crdt);
+    let expected = branch(&reference.crdt);
+    let batch: Vec<_> = (0..16).map(address).collect();
+    let before = kept.committed_row_stats().unwrap();
+    let actual = child
+        .crdt
+        .get_vertex_data_batch(&PROVER_SHARD, &batch)
+        .unwrap();
+    assert_eq!(
+        actual,
+        expected
+            .crdt
+            .get_vertex_data_batch(&PROVER_SHARD, &batch)
+            .unwrap()
+    );
+    let after = kept.committed_row_stats().unwrap();
+    eprintln!(
+        "inherited trial: {} hits for 14 untouched vertices",
+        after.hits - before.hits
+    );
+    assert_eq!(after.hits - before.hits, 28);
+    assert_eq!(after.misses, before.misses);
+    assert_eq!(
+        child.crdt.get_vertex_data_checked(&location(0)).unwrap(),
+        Some(b"parent".to_vec())
+    );
+    assert_branch_reads(&child.crdt, &expected.crdt, 16, 1);
+
+    // After a child write even the untouched rows go through the overlay.
+    for c in [&child, &expected] {
+        c.overlay
+            .apply(&[OverlayMutation::Put(key(2), b"child".to_vec())])
+            .unwrap();
+    }
+    let before = kept.committed_row_stats().unwrap();
+    assert_branch_reads(&child.crdt, &expected.crdt, 16, 2);
+    assert_eq!(kept.committed_row_stats().unwrap().hits, before.hits);
+    let grandchild = branch(&child.crdt);
+    let expected_grandchild = branch(&expected.crdt);
+    assert_branch_reads(&grandchild.crdt, &expected_grandchild.crdt, 16, 3);
+    assert!(kept.committed_row_stats().unwrap().hits > before.hits);
+
+    // No partial index is trusted when a range might hide another row.
+    for c in [&child, &expected] {
+        c.overlay
+            .apply(&[OverlayMutation::DeleteRange(key(3), key(5))])
+            .unwrap();
+    }
+    let ranged = branch(&child.crdt);
+    let ranged_expected = branch(&expected.crdt);
+    let before = kept.committed_row_stats().unwrap();
+    assert_branch_reads(&ranged.crdt, &ranged_expected.crdt, 16, 4);
+    assert_eq!(kept.committed_row_stats().unwrap().hits, before.hits);
+
+    // A watched point with an unknown layout cannot be safely excluded.
+    let mut unknown = key(6);
+    unknown.pop();
+    parent
+        .overlay
+        .apply(&[OverlayMutation::Delete(unknown)])
+        .unwrap();
+    let unclassified = branch(&parent.crdt);
+    let before = kept.committed_row_stats().unwrap();
+    unclassified
+        .crdt
+        .get_vertex_data_checked(&location(9))
+        .unwrap();
+    assert_eq!(kept.committed_row_stats().unwrap().hits, before.hits);
+    assert_eq!(kept.committed_row_stats().unwrap().mismatches, 0);
+    assert_reads_match(&kept, &plain, 16, 5);
 }
 
 /// A branch that commits twice, its second commit rewriting a row its first

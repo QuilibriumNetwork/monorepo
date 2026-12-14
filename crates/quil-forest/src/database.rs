@@ -481,6 +481,9 @@ pub struct WatchedBatch {
     pub before: u64,
     /// The watched sequence after the batch.
     pub after: u64,
+    /// The retention writer deleted only versions below a surviving floor.
+    /// Physical snapshots and publication still observe the write.
+    pub older_versions_only: bool,
     /// Every watched key the batch put, merged or deleted.
     pub keys: Vec<Vec<u8>>,
 }
@@ -545,6 +548,10 @@ struct WriteLedger {
     /// ([`CoordinatedDb::watched_writes_since`]); a database nobody asks
     /// keeps no journal and lists no keys.
     journal: Option<WatchedJournal>,
+    /// Independent history for readers of the latest value of a versioned
+    /// row. A retention pass can delete 100,000 distinct keys for one row.
+    /// Keep the full-key journal and write stamps exact for other readers.
+    row_journal: Option<(usize, WatchedJournal)>,
 }
 
 /// Distinct watched keys the journal keeps (those written since the reader's
@@ -582,6 +589,51 @@ impl WatchedJournal {
                 }
             }
         }
+    }
+
+    fn record_rows(&mut self, sequence: u64, write: &WatchedWrite, width: usize) {
+        match write {
+            WatchedWrite::None => {}
+            WatchedWrite::Unlisted => *self = Self::starting_at(sequence),
+            WatchedWrite::Keys(keys) => {
+                for key in keys {
+                    let row = &key[..width.min(key.len())];
+                    if let Some(last) = self.keys.get_mut(row) {
+                        *last = sequence;
+                    } else {
+                        if self.keys.len() == MAX_JOURNALED_KEYS {
+                            // The live registry and private captures can ask in
+                            // either order. Evict old sequences only under
+                            // pressure, never part of this batch.
+                            let mut old: Vec<_> = self
+                                .keys
+                                .values()
+                                .copied()
+                                .filter(|&last| last < sequence)
+                                .collect();
+                            if old.is_empty() {
+                                *self = Self::starting_at(sequence);
+                                break;
+                            }
+                            let middle = old.len() / 2;
+                            self.floor = *old.select_nth_unstable(middle).1;
+                            self.keys.retain(|_, last| *last > self.floor);
+                        }
+                        self.keys.insert(row.to_vec(), sequence);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rows_since(&self, sequence: u64) -> Option<Vec<Vec<u8>>> {
+        (self.floor <= sequence).then(|| {
+            self.keys
+                .iter()
+                .filter(|(_, &last)| last > sequence)
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
     }
 
     /// Every watched key written after `sequence`; `None` when the journal
@@ -836,6 +888,7 @@ impl CoordinatedDb {
                 // Nothing written before the watch is known to be unwatched.
                 watched: general,
                 journal: None,
+                row_journal: None,
             }),
             projection_namespace: OnceLock::new(),
             state,
@@ -1021,6 +1074,28 @@ impl CoordinatedDb {
         self.lock_writes()?.write_batch(batch, options)
     }
 
+    /// Commit a batch consisting exclusively of retention point deletes.
+    /// The caller observed a strictly newer surviving version of each row
+    /// after reading `before`. Check that evidence under the write barrier.
+    /// If another writer intervened, invalidate latest-value caches normally.
+    #[track_caller]
+    pub fn write_version_prune(
+        &self,
+        batch: WriteBatch,
+        before: u64,
+        row_width: usize,
+    ) -> Result<(), DatabaseCommitError> {
+        let mut guard = self.lock_writes()?;
+        let options = WriteOptions::default();
+        if batch.is_empty() || guard.watched_write_sequence() != Some(before) {
+            return guard.write_batch(batch, &options);
+        }
+        let count = batch.len();
+        guard.write_raw(batch, &options, Some((row_width, count)))?;
+        guard.ledger.general = WriteStamp::at(self.latest_sequence_number());
+        Ok(())
+    }
+
     #[track_caller]
     pub fn put(
         &self,
@@ -1048,7 +1123,7 @@ impl CoordinatedDb {
         options: &WriteOptions,
     ) -> Result<(), DatabaseCommitError> {
         let mut guard = self.lock_writes()?;
-        guard.write_raw(batch.batch, options)?;
+        guard.write_raw(batch.batch, options, None)?;
         let stamp = WriteStamp::at(self.0.db.latest_sequence_number());
         for prefix in batch.touched {
             guard.ledger.disjoint.insert(prefix, stamp);
@@ -1113,6 +1188,38 @@ impl CoordinatedDb {
             .journal
             .get_or_insert_with(|| WatchedJournal::starting_at(last))
             .take_since(sequence))
+    }
+
+    /// List changed row prefixes independently of the physical journal's
+    /// cursor. Switching widths starts a new journal. A gap is never reported
+    /// as an empty list, including on the first request after a write.
+    pub fn watched_rows_since(
+        &self,
+        sequence: u64,
+        width: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>, DatabaseCommitError> {
+        let mut guard = self.lock_writes()?;
+        let ledger = &mut guard.ledger;
+        if self.0.watched.is_none() || sequence > self.latest_sequence_number() {
+            return Ok(None);
+        }
+        if let Some((existing, journal)) = &mut ledger.row_journal {
+            if *existing == width {
+                return Ok(journal.rows_since(sequence));
+            }
+        }
+        let mut rows = WatchedJournal::starting_at(ledger.watched);
+        if let Some(keys) = &ledger.journal {
+            rows.floor = keys.floor;
+            for (key, &last) in &keys.keys {
+                let row = key[..width.min(key.len())].to_vec();
+                let written = rows.keys.entry(row).or_default();
+                *written = (*written).max(last);
+            }
+        }
+        let changed = rows.rows_since(sequence);
+        ledger.row_journal = Some((width, rows));
+        Ok(changed)
     }
 
     pub fn snapshot(&self) -> Snapshot<'_> {
@@ -1293,6 +1400,9 @@ impl CoordinatedDb {
         if let Some(journal) = guard.ledger.journal.as_mut() {
             *journal = WatchedJournal::starting_at(sequence);
         }
+        if let Some((_, rows)) = guard.ledger.row_journal.as_mut() {
+            *rows = WatchedJournal::starting_at(sequence);
+        }
         caught_up?;
         guard.ledger.general = WriteStamp::at(sequence);
         Ok(())
@@ -1327,6 +1437,7 @@ impl DatabaseWriteGuard<'_> {
         &mut self,
         mut batch: WriteBatch,
         options: &WriteOptions,
+        version_prune: Option<(usize, usize)>,
     ) -> Result<(), DatabaseCommitError> {
         if self.database.0.state.is_latched() {
             return Err(self.database.refuse_write());
@@ -1352,7 +1463,7 @@ impl DatabaseWriteGuard<'_> {
         }
         // Keys are listed only for a journal someone reads, or a capture.
         let capturing = capture_armed();
-        let list = self.ledger.journal.is_some() || capturing;
+        let list = self.ledger.journal.is_some() || self.ledger.row_journal.is_some() || capturing;
         let before = self.ledger.watched;
         let watched = self
             .database
@@ -1384,6 +1495,17 @@ impl DatabaseWriteGuard<'_> {
             } else {
                 WatchedWrite::Unlisted
             };
+            // Check the final batch, including any projection. The physical
+            // key journal, sequence and conflict stamp always advance.
+            let unchanged_width = version_prune.and_then(|(width, count)| match &watched {
+                WatchedWrite::Keys(keys)
+                    if keys.len() == count
+                        && keys.iter().all(|key| key.len() == width.saturating_add(8)) =>
+                {
+                    Some(width)
+                }
+                _ => None,
+            });
             if !capturing {
                 let keys = match &watched {
                     WatchedWrite::Keys(keys) if list => Some(keys.len()),
@@ -1397,10 +1519,16 @@ impl DatabaseWriteGuard<'_> {
                         database: self.database.0.instance,
                         before,
                         after: sequence,
+                        older_versions_only: unchanged_width.is_some(),
                         keys: keys.clone(),
                     }),
                     WatchedWrite::None | WatchedWrite::Unlisted => None,
                 });
+            }
+            if let Some((width, rows)) = self.ledger.row_journal.as_mut() {
+                if unchanged_width != Some(*width) {
+                    rows.record_rows(sequence, &watched, *width);
+                }
             }
             if let Some(journal) = self.ledger.journal.as_mut() {
                 journal.record(sequence, watched);
@@ -1432,7 +1560,7 @@ impl DatabaseWriteGuard<'_> {
         options: &WriteOptions,
     ) -> Result<(), DatabaseCommitError> {
         let has_writes = !batch.is_empty();
-        self.write_raw(batch, options)?;
+        self.write_raw(batch, options, None)?;
         // An empty transaction must not relabel a previous disjoint write.
         if has_writes {
             self.ledger.general = WriteStamp::at(self.database.latest_sequence_number());
@@ -1503,7 +1631,7 @@ impl DatabaseWriteGuard<'_> {
         self.check_execution_base(source, expected, touched)?;
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        self.write_raw(batch, &options)?;
+        self.write_raw(batch, &options, None)?;
         // Publication adopts execution metadata even when its storage delta
         // is empty. Keep the publication sequence as a general write fence.
         self.ledger.general = WriteStamp::at(self.database.latest_sequence_number());
@@ -1798,6 +1926,7 @@ mod watched_write_tests {
                 database: db.instance(),
                 before,
                 after,
+                older_versions_only: false,
                 keys: vec![vec![0x21, 0x01, 2], vec![0x20, 0x01, 0xff, 3]],
             })
         );
@@ -1972,6 +2101,7 @@ mod watched_write_tests {
             seen = db.latest_sequence_number();
         }
 
+        assert_eq!(db.watched_rows_since(seen, 3).unwrap(), Some(vec![]));
         let mut batch = WriteBatch::default();
         for version in 0..=MAX_JOURNALED_KEYS as u64 {
             batch.put(versioned(9, version), b"v");
@@ -1984,6 +2114,40 @@ mod watched_write_tests {
         );
         let after = db.latest_sequence_number();
         assert_eq!(db.watched_writes_since(after).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            db.watched_rows_since(seen, 3).unwrap(),
+            Some(vec![vec![0x21, 0x01, 9]])
+        );
+        let mut batch = WriteBatch::default();
+        batch.delete_range(versioned(9, 0), versioned(10, 0));
+        db.write(batch).unwrap();
+        assert_eq!(db.watched_rows_since(after, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn row_journal_supports_independent_readers_and_detects_evicted_history() {
+        let mut journal = WatchedJournal::starting_at(0);
+        let batch = |start: usize, count: usize| {
+            WatchedWrite::Keys(
+                (start..start + count)
+                    .map(|n| n.to_be_bytes().to_vec())
+                    .collect(),
+            )
+        };
+        let width = std::mem::size_of::<usize>();
+        let half = MAX_JOURNALED_KEYS / 2;
+        journal.record_rows(1, &batch(0, half), width);
+        journal.record_rows(2, &batch(half, half), width);
+        assert_eq!(journal.rows_since(2), Some(vec![]));
+        assert_eq!(journal.rows_since(0).unwrap().len(), MAX_JOURNALED_KEYS);
+        journal.record_rows(3, &batch(0, 1), width);
+        journal.record_rows(4, &batch(MAX_JOURNALED_KEYS, 1), width);
+        assert!(journal.rows_since(0).is_none());
+        assert_eq!(journal.rows_since(3).unwrap().len(), 1);
+        assert_eq!(journal.rows_since(2).unwrap().len(), 2);
+        journal.record_rows(5, &batch(0, MAX_JOURNALED_KEYS + 1), width);
+        assert!(journal.rows_since(4).is_none());
+        assert_eq!(journal.rows_since(5), Some(vec![]));
     }
 
     #[test]

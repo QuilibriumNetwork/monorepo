@@ -538,6 +538,138 @@ fn archive_epoch_reuses_unchanged_rows_with_one_read_handle_and_tracks_conflicts
 }
 
 #[test]
+fn archive_capture_after_blob_retention_reads_changed_rows_only() {
+    let f = Fixture::new();
+    // More versions of one allocation than the physical write journal holds.
+    let mut versions = rocksdb::WriteBatch::default();
+    for v in 3..=40_002 {
+        versions.put(physical("adds", 9, Some(v)), b"obsolete");
+    }
+    versions.put(physical("adds", 9, Some(40_003)), allocation(2, FILTER));
+    f.db.write(versions).unwrap();
+    f.db.enable_watched_journal().unwrap();
+    let refresh = || {
+        let mut full = InMemoryProverRegistry::new();
+        let snapshot = f.store.capture_tree_snapshot().unwrap().unwrap();
+        full.refresh_rows(snapshot.as_ref(), RegistryLimits::UNBOUNDED, true, None)
+            .unwrap();
+        full
+    };
+    *f.registry.inner.write().unwrap() = refresh();
+    let before = f.registry.read(InMemoryProverRegistry::content);
+    let (initial, _, _) = f.branch(None);
+    assert_eq!(initial.stats().read_operations, 0);
+    drop(initial);
+
+    let txn = f.store.new_transaction(false).unwrap();
+    let keyspace = quil_types::store::RetentionKeyspace {
+        set: 0,
+        phase: 0,
+        application: [0xff; 32],
+        watermark: 40_003,
+    };
+    let mut budget = 100_000;
+    let (deleted, _) = f
+        .store
+        .retention_prune_vertices(
+            txn.as_ref(),
+            &keyspace,
+            &[make_vertex_key(9)],
+            &mut budget,
+            &|| false,
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(deleted, 40_001);
+    assert_eq!(refresh().content(), before);
+    let (overlay, registry, crdt) = f.branch(None);
+    let reads = overlay.stats().read_operations;
+    assert_eq!(registry.read(InMemoryProverRegistry::content), before);
+    let full_overlay =
+        Arc::new(ExecutionOverlay::capture(f.db.clone(), registry_overlay_limits()).unwrap());
+    let full_store = quil_store::OverlayHypergraphStore::new(full_overlay.clone());
+    SharedProverRegistry::for_execution_overlay(
+        &full_store,
+        RegistryLimits::UNBOUNDED,
+        None,
+        &full_overlay,
+    )
+    .unwrap();
+    let full_reads = full_overlay.stats().read_operations;
+    eprintln!("archive after retention: {reads} reads, full capture {full_reads}");
+    assert_eq!(reads, 0, "retention preserved every latest value");
+    assert!(full_reads > 100);
+    compare(&registry, &crdt, &[1, 2]);
+
+    // Deleting the newest version really does change the allocation. A later
+    // attempt must read the revealed legacy value, without editing the parent.
+    f.db.delete(physical("adds", 9, Some(40_003))).unwrap();
+    assert!(overlay.check_commit_base(&f.db).is_err());
+    let (changed, updated, crdt) = f.branch(None);
+    assert!(changed.stats().read_operations * 8 < full_reads);
+    assert_eq!(
+        updated.read(InMemoryProverRegistry::content),
+        refresh().content()
+    );
+    compare(&updated, &crdt, &[1]);
+    assert_eq!(f.registry.read(InMemoryProverRegistry::content), before);
+    let (retry, registry, crdt) = f.branch(None);
+    assert_eq!(retry.stats().read_operations, 0);
+    compare(&registry, &crdt, &[1]);
+}
+
+#[test]
+fn archive_capture_replays_at_the_pinned_sequence_and_rescans_on_a_gap() {
+    let f = Fixture::new();
+    drop(f.branch(None));
+    let key = physical("adds", 9, Some(2));
+    f.db.delete(&key).unwrap();
+    let pinned =
+        Arc::new(ExecutionOverlay::capture(f.db.clone(), registry_overlay_limits()).unwrap());
+    f.db.put(&key, allocation(2, FILTER)).unwrap();
+    let store = Arc::new(quil_store::OverlayHypergraphStore::new(pinned.clone()));
+    let registry = SharedProverRegistry::for_materialization_overlay(
+        store.as_ref(),
+        RegistryLimits::UNBOUNDED,
+        Some(&f.registry),
+        &pinned,
+        true,
+    )
+    .unwrap();
+    assert!(pinned.stats().read_operations < 30);
+    compare(
+        &registry,
+        &HypergraphCrdt::new(store, Arc::new(NoopInclusionProver)),
+        &[1],
+    );
+    assert!(pinned.check_commit_base(&f.db).is_err());
+    let (latest, registry, crdt) = f.branch(None);
+    assert!(latest.stats().read_operations < 30);
+    compare(&registry, &crdt, &[1, 2]);
+
+    let mut range = rocksdb::WriteBatch::default();
+    range.delete_range(physical("adds", 8, None), physical("adds", 9, None));
+    f.db.write(range).unwrap();
+    let (fallback, registry, _) = f.branch(None);
+    assert!(fallback.stats().read_operations > 100);
+    let mut expected = InMemoryProverRegistry::new();
+    let snapshot = f.store.capture_tree_snapshot().unwrap().unwrap();
+    expected
+        .refresh_rows(snapshot.as_ref(), RegistryLimits::UNBOUNDED, true, None)
+        .unwrap();
+    assert_eq!(
+        registry.read(InMemoryProverRegistry::content),
+        expected.content()
+    );
+    let (retry, registry, _) = f.branch(None);
+    assert_eq!(retry.stats().read_operations, 0);
+    assert_eq!(
+        registry.read(InMemoryProverRegistry::content),
+        expected.content()
+    );
+}
+
+#[test]
 fn archive_epoch_canonical_refresh_requires_a_covered_journal() {
     let f = Fixture::new();
     f.db.enable_watched_journal().unwrap();

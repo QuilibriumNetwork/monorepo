@@ -530,6 +530,19 @@ struct Delta {
 
 impl Delta {
     fn written_keys_under(&self, prefixes: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+        let mut keys = Vec::new();
+        self.visit_written_keys_under(prefixes, |key| {
+            keys.push(key.to_vec());
+            Some(())
+        })?;
+        Some(keys)
+    }
+
+    fn visit_written_keys_under(
+        &self,
+        prefixes: &[Vec<u8>],
+        mut visit: impl FnMut(&[u8]) -> Option<()>,
+    ) -> Option<()> {
         if self
             .ranges
             .iter()
@@ -537,16 +550,16 @@ impl Delta {
         {
             return None;
         }
-        let mut keys = Vec::new();
         for prefix in prefixes {
-            keys.extend(
-                self.points
-                    .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
-                    .take_while(|(key, _)| key.starts_with(prefix))
-                    .map(|(key, _)| key.clone()),
-            );
+            for (key, _) in self
+                .points
+                .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
+                .take_while(|(key, _)| key.starts_with(prefix))
+            {
+                visit(key)?;
+            }
         }
-        Some(keys)
+        Some(())
     }
 
     fn entries(&self) -> usize {
@@ -1051,12 +1064,59 @@ impl ExecutionOverlay {
         })
     }
 
+    /// Prefixes of the watched rows that may differ from `scan` in this
+    /// committed view. The journal can include later writes, so read every
+    /// listed row through this overlay, never through the live database.
+    /// No answer for a different database, an older view, uncovered prefixes,
+    /// private writes or a gap in the bounded journal.
+    pub fn watched_rows_since(
+        &self,
+        scan: &quil_types::store::ScanPoint,
+        prefixes: &[Vec<u8>],
+        width: usize,
+    ) -> Option<Vec<Vec<u8>>> {
+        let (db, unchanged) = {
+            let inner = self.lock_cleanup();
+            let base = inner.base.as_ref()?;
+            if base._db.instance() != scan.database
+                || scan.from > scan.to
+                || scan.to > base.sequence
+                || !base._db.watches_all(prefixes)
+                || inner.delta.writes_under(prefixes)
+            {
+                return None;
+            }
+            (base._db.clone(), base.watched? <= scan.from)
+        };
+        // Start the journal even on a cache hit. A write after this capture
+        // may already have reset it, but cannot change the pinned view.
+        let changed = db.watched_rows_since(scan.from, width).ok()?;
+        if unchanged {
+            Some(Vec::new())
+        } else {
+            changed
+        }
+    }
+
     /// How many applies to this branch, and to its ancestors before it was
     /// forked, wrote a key under its database's watched prefixes. A writer
     /// that reads it before and after its own apply learns whether any
     /// other apply wrote one in between.
     pub fn watched_write_count(&self) -> u64 {
         self.lock_cleanup().watched_writes
+    }
+
+    /// Visit every watched point put or delete in this delta, including
+    /// inherited writes. Return the write count for which the list holds.
+    /// A covering range or a rejected key invalidates the entire list.
+    pub fn visit_watched_writes(&self, visit: impl FnMut(&[u8]) -> Option<()>) -> Option<u64> {
+        let (db, delta, seen) = {
+            let inner = self.lock_cleanup();
+            let base = inner.base.as_ref()?;
+            (base._db.clone(), inner.delta.clone(), inner.watched_writes)
+        };
+        delta.visit_written_keys_under(db.watched_prefixes()?, visit)?;
+        Some(seen)
     }
 
     /// Keep, for publication's conflict check, the dependency a read of

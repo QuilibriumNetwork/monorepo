@@ -916,6 +916,162 @@ fn a_branch_fork_seeds_its_registry_from_the_view_beneath_the_branch_writes() {
     assert_eq!(reads, full_reads);
 }
 
+/// Refreshing a private registry clears its database scan: it now includes
+/// branch writes. Descendants must still reuse the validated base and read
+/// only their cumulative writes, without inheriting a sibling's private rows.
+#[test]
+fn refreshed_branch_registries_seed_descendants_without_full_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = quil_store::RocksDb::open(dir.path()).unwrap();
+    let canonical = RocksHypergraphStore::new(db.inner());
+    let shard = quil_store::encoding::prover_registry_shard();
+    for n in 1..=40 {
+        canonical
+            .save_vertex_underlying(
+                "vertex",
+                "adds",
+                &shard,
+                &make_vertex_key(n),
+                &registry_prover_blob(1),
+            )
+            .unwrap();
+    }
+    let seed = SharedProverRegistry::new();
+    seed.refresh_from_store(&canonical).unwrap();
+    let mut overlay = Arc::new(
+        quil_forest::ExecutionOverlay::capture(db.inner(), registry_overlay_limits()).unwrap(),
+    );
+    let mut store = quil_store::OverlayHypergraphStore::new(overlay.clone());
+    let mut registry = SharedProverRegistry::for_execution_overlay(
+        &store,
+        RegistryLimits::UNBOUNDED,
+        Some(&seed),
+        &overlay,
+    )
+    .unwrap();
+    let sibling = overlay.fork(registry_overlay_limits()).unwrap();
+    let fingerprint = |registry: &SharedProverRegistry| {
+        registry.read(|r| {
+            let statuses: Vec<_> = (1..=46u8)
+                .map(|n| r.get_prover_info(&[n; 32]).map(|p| p.status))
+                .collect();
+            (statuses, r.distinct_provers(), r.resource_usage())
+        })
+    };
+    let fork = |parent: &quil_forest::ExecutionOverlay, seed: Option<&SharedProverRegistry>| {
+        let overlay = Arc::new(parent.fork(registry_overlay_limits()).unwrap());
+        let store = quil_store::OverlayHypergraphStore::new(overlay.clone());
+        let before = overlay.stats().read_operations;
+        let registry = SharedProverRegistry::for_execution_overlay(
+            &store,
+            RegistryLimits::UNBOUNDED,
+            seed,
+            &overlay,
+        )
+        .unwrap();
+        let reads = overlay.stats().read_operations - before;
+        (overlay, store, registry, reads)
+    };
+    for n in 41..=44 {
+        let txn = store.new_transaction(false).unwrap();
+        for (key, phase, data) in [
+            (n, "adds", registry_prover_blob(1)),
+            (1, "adds", registry_prover_blob(2)),
+            (2, "removes", b"removed".to_vec()),
+        ] {
+            store
+                .save_vertex_underlying(
+                    txn.as_ref(),
+                    "vertex",
+                    phase,
+                    &shard,
+                    &make_vertex_key(key),
+                    &data,
+                )
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        registry.update_written_rows_timed(&store, None).unwrap();
+        assert!(registry.read(|r| r.scanned.is_none()));
+        let (_, _, full, full_reads) = fork(&overlay, None);
+        let (child, child_store, copied, copied_reads) = fork(&overlay, Some(&registry));
+        assert_eq!(fingerprint(&copied), fingerprint(&full));
+        assert_eq!(fingerprint(&copied), fingerprint(&registry));
+        eprintln!("generation {n}: {copied_reads} reads, a full read {full_reads}");
+        assert!(
+            copied_reads * 4 < full_reads,
+            "generation {n}: {copied_reads} reads, a full read {full_reads}"
+        );
+
+        // The same database base does not make this branch's changed cache
+        // suitable for a sibling. Rebuild that sibling from the base only.
+        let (_, _, sibling_registry, sibling_reads) = fork(&sibling, Some(&registry));
+        assert_eq!(fingerprint(&sibling_registry), fingerprint(&seed));
+        assert_eq!(sibling_reads, 0);
+        overlay = child;
+        store = child_store;
+        registry = copied;
+    }
+    assert_eq!(seed.read(|r| r.distinct_provers()), 40);
+
+    // Logical cache edits are not committed rows. They cannot contaminate
+    // the immutable base used by a child, even when its parent diverged.
+    registry.write_for_tests(|r| {
+        r.prover_cache.get_mut(&vec![4; 32]).unwrap().status = ProverStatus::Paused;
+        r.diverged = true;
+    });
+    let (_, _, full, full_reads) = fork(&overlay, None);
+    let (_, _, copied, copied_reads) = fork(&overlay, Some(&registry));
+    assert_eq!(fingerprint(&copied), fingerprint(&full));
+    assert!(copied_reads * 4 < full_reads);
+
+    // Ranges cannot be enumerated as changed rows. The full-scan fallback
+    // must still remove them rather than resurrecting the retained base.
+    let ranged = overlay.fork(registry_overlay_limits()).unwrap();
+    let lower = quil_store::encoding::prover_registry_key_prefixes()[0].clone();
+    let mut upper = lower.clone();
+    upper.push(0xff);
+    ranged
+        .apply(&[quil_forest::OverlayMutation::DeleteRange(lower, upper)])
+        .unwrap();
+    let (_, _, full, _) = fork(&ranged, None);
+    let (_, _, copied, _) = fork(&ranged, Some(&registry));
+    assert_eq!(fingerprint(&copied), fingerprint(&full));
+    assert_eq!(copied.read(|r| r.distinct_provers()), 0);
+
+    // A changed canonical base must reject the old retained seed, including
+    // a row outside this branch's private writes.
+    canonical
+        .save_vertex_underlying(
+            "vertex",
+            "adds",
+            &shard,
+            &make_vertex_key(3),
+            &registry_prover_blob(2),
+        )
+        .unwrap();
+    let later =
+        quil_forest::ExecutionOverlay::capture(db.inner(), registry_overlay_limits()).unwrap();
+    let (_, _, full, full_reads) = fork(&later, None);
+    let (_, _, copied, copied_reads) = fork(&later, Some(&registry));
+    assert_eq!(fingerprint(&copied), fingerprint(&full));
+    assert_eq!(copied_reads, full_reads);
+    assert_eq!(
+        copied.read(|r| r.get_prover_info(&[3; 32]).map(|p| p.status)),
+        Some(ProverStatus::Paused)
+    );
+
+    // An edited canonical cache must not become a new immutable base either.
+    seed.refresh_from_store(&canonical).unwrap();
+    seed.write_for_tests(|r| {
+        r.prover_cache.get_mut(&vec![4; 32]).unwrap().status = ProverStatus::Paused;
+        r.diverged = true;
+    });
+    let (_, _, copied, copied_reads) = fork(&later, Some(&seed));
+    assert_eq!(fingerprint(&copied), fingerprint(&full));
+    assert_eq!(copied_reads, full_reads);
+}
+
 /// A canonical registry catches up with the prover rows written since its
 /// scan by re-reading only those, leaving what a full refresh would, with a
 /// scan a capture copies. Writes it cannot list are read again in full.

@@ -7215,7 +7215,11 @@ impl HypergraphCrdt {
                                 break;
                             }
                         }
-                        txn.commit()?;
+                        let kept = self.committed_rows();
+                        match kept.as_ref().and_then(|rows| rows.own()) {
+                            Some(rows) => rows.commit_prune(|| txn.commit())?,
+                            None => txn.commit()?,
+                        }
                         if next < vertices.len() && blob_budget > 0 {
                             queue.push_front(Work::Blobs {
                                 keyspace,

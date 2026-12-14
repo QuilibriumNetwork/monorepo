@@ -1690,6 +1690,10 @@ impl SnapshotReadable for RocksHypergraphStore {
 pub(crate) struct RocksTxn {
     pub(crate) batch: std::sync::Mutex<rocksdb::WriteBatch>,
     db: quil_forest::CoordinatedDb,
+    /// Only retention's deletes strictly below a surviving floor count.
+    /// The watched stamp predates every iterator that established a floor.
+    watched_at_open: Option<u64>,
+    older_version_deletes: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-utils"))]
     fail_commit: bool,
 }
@@ -1709,10 +1713,23 @@ impl Transaction for RocksTxn {
         if self.fail_commit {
             return Err(QuilError::Store("injected final write failure".into()));
         }
-        let batch = self.batch.into_inner().unwrap();
-        self.db
-            .write(batch)
-            .map_err(|e| QuilError::Store(e.to_string()))
+        let Self {
+            batch,
+            db,
+            watched_at_open,
+            older_version_deletes,
+            ..
+        } = *self;
+        let batch = batch.into_inner().unwrap();
+        let older = older_version_deletes.into_inner();
+        let result = match watched_at_open {
+            Some(before) if older != 0 && older == batch.len() => {
+                let (_, width) = crate::encoding::prover_registry_row_watch();
+                db.write_version_prune(batch, before, width)
+            }
+            _ => db.write(batch),
+        };
+        result.map_err(|e| QuilError::Store(e.to_string()))
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
         self.batch.lock().unwrap().delete(key);
@@ -1855,6 +1872,8 @@ impl RocksHypergraphStore {
         Ok(Box::new(RocksTxn {
             batch: std::sync::Mutex::new(rocksdb::WriteBatch::default()),
             db: self.db.clone(),
+            watched_at_open: self.db.watched_sequence(),
+            older_version_deletes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-utils"))]
             fail_commit: self.fail_commit.load(std::sync::atomic::Ordering::Relaxed),
         }))

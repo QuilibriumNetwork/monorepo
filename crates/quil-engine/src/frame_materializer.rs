@@ -66,6 +66,17 @@ enum RowsSetup {
     Unwatched,
 }
 
+/// Both in-place catch-up and proposal retries need every changed address,
+/// even when one retention pass deletes more keys than the full-key journal holds.
+fn archive_registry_rows_since(
+    hypergraph: &quil_hypergraph::HypergraphCrdt,
+    database: u64,
+    sequence: u64,
+) -> Option<Vec<Vec<u8>>> {
+    let (prefixes, width) = quil_store::encoding::prover_registry_row_watch();
+    hypergraph.watched_rows_since_for(database, sequence, &prefixes, width)
+}
+
 /// Keep the prover shard's committed rows across GLOBAL frames, so a frame
 /// reads the seats, allocations and provers the previous frame's commit
 /// wrote without a store read each, and the registry catch-up after a
@@ -528,9 +539,13 @@ impl FrameMaterializer {
         // written since its last scan from this journal; started here, writes
         // between startup and the first frame need no full read. A branch's
         // forest has no database of its own, so this is a no-op there.
-        hypergraph.enable_watched_journal();
         if archive_mode {
+            if let Some(point) = hypergraph.current_capture_point() {
+                let _ = archive_registry_rows_since(&hypergraph, point.database, point.sequence);
+            }
             let _ = keep_committed_prover_rows(&hypergraph);
+        } else {
+            hypergraph.enable_watched_journal();
         }
         Self {
             frame_execution: std::sync::Mutex::new(()),
@@ -2359,11 +2374,7 @@ impl FrameMaterializer {
         }
         let started = std::time::Instant::now();
         let outcome = registry.refresh_archive_epoch(store, |database, sequence| {
-            self.hypergraph.watched_writes_since_for(
-                database,
-                sequence,
-                &quil_store::encoding::prover_registry_key_prefixes(),
-            )
+            archive_registry_rows_since(&self.hypergraph, database, sequence)
         })?;
         use quil_execution::prover_registry::RegistryCatchUp;
         let rows = match outcome {
@@ -2897,7 +2908,13 @@ impl FrameMaterializer {
         };
         let caught_up = registry.catch_up_knowing(
             self.hypergraph_store.as_ref(),
-            |database, sequence| self.hypergraph.watched_writes_since(database, sequence),
+            |database, sequence| {
+                if self.archive_mode {
+                    archive_registry_rows_since(&self.hypergraph, database, sequence)
+                } else {
+                    self.hypergraph.watched_writes_since(database, sequence)
+                }
+            },
             Some(&committed),
         );
         match caught_up {
