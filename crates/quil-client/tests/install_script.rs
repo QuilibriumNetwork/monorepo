@@ -119,3 +119,64 @@ fn root_cron_link_has_what_the_self_check_reads() {
         }
     }
 }
+
+/// Write an executable shell stub `name` into `dir` running `body`.
+fn stub(dir: &Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// On a Linux host with apt-get, the script installs the node's runtime
+/// packages the host lacks, and only those; a dry run installs nothing.
+#[test]
+fn the_script_installs_the_node_runtime_packages_the_host_lacks() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = tmp.path().join("apt.log");
+    // `dpkg-query -W -f=${Status} <package>`: all but libmpfr6 installed.
+    stub(
+        &bin,
+        "dpkg-query",
+        r#"[ "$3" = libmpfr6 ] || printf 'install ok installed'"#,
+    );
+    stub(&bin, "apt-get", r#"echo "$*" >> "$APT_LOG""#);
+    let path = std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let cases: [(bool, &[&str]); 2] = [
+        (true, &[]),
+        (
+            false,
+            &[
+                "update -qq",
+                "install -y -qq --no-install-recommends libmpfr6",
+            ],
+        ),
+    ];
+    for (dry_run, installs) in cases {
+        std::fs::write(&log, "").unwrap();
+        let out = run(
+            &format!("install_runtime_packages {dry_run}"),
+            &[("PATH", Path::new(&path)), ("APT_LOG", &log)],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            logged.lines().collect::<Vec<_>>(),
+            installs,
+            "runtime_packages_wrong: dry run {dry_run}: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("runtime packages: libmpfr6\n"),
+            "runtime_packages_wrong: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

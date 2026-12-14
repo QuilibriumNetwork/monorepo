@@ -628,6 +628,49 @@ mod tests {
         assert!(err.contains("libQ.so.6"), "{err}");
     }
 
+    /// A release refused for a missing shared library stays installed,
+    /// unlinked, and the next run refuses it before fetching it again, so
+    /// the auto-update job does not download it every ten minutes; the
+    /// second source here no longer serves the binary.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_release_refused_for_a_missing_library_is_not_fetched_again() {
+        let (signer, keys) = signers(&[7]);
+        let bin = crate::test_binaries::elf_missing_a_library();
+        let served = served_as(bin, None, " ", &[(1, &signer[0])]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let stored = ReleaseSource::custom("https://releases.example.org", &keys, None).unwrap();
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        store_at(&path, Some(stored), &root_only, &[]).unwrap();
+        let link = root.join("quilibrium-node");
+        let mut without_binary = served.files.clone();
+        without_binary.remove(&served.base);
+        let mut refusals = Vec::new();
+        for files in [served.files.clone(), without_binary] {
+            let source = loopback_source(serve(files).await, &keys, 1);
+            let result = release::download_and_install_in(
+                &source,
+                &root.join("bin"),
+                system::RELEASE_TYPE_NODE,
+                "2.1.0.25",
+                &link,
+                false,
+                &root_only,
+            )
+            .await
+            .map(|installed| installed.path);
+            refusals.push(format!("{:#}", result.unwrap_err()));
+        }
+        assert!(refusals[0].contains("libQ.so.6"), "{}", refusals[0]);
+        assert!(
+            refusals[1].contains("libQ.so.6"),
+            "refused_release_fetched_again: {}",
+            refusals[1]
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err(), "linked");
+    }
+
     /// Signed by a key the source does not name: refused, nothing written.
     #[tokio::test]
     async fn custom_source_release_signed_by_another_key_is_refused() {

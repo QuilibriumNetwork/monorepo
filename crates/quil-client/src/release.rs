@@ -763,7 +763,10 @@ pub struct Installed {
 /// replace a `symlink` naming no release version, unless `allow_downgrade`,
 /// and leaves an already linked, verified release as it is. Links a
 /// release from a custom source only if the node's and qclient's startup
-/// check starts it ([`install_startable`]).
+/// check starts it ([`install_startable`]), and any release only if the
+/// host has each shared library it needs ([`crate::runtime_libs::check`]):
+/// refused, it stays installed, unlinked, and the next run refuses it
+/// without fetching it again until the host has them.
 pub async fn download_and_install(
     source: &ReleaseSource,
     release_type: &str,
@@ -809,6 +812,12 @@ pub async fn download_and_install_in(
         });
     }
 
+    // A release this host cannot start, installed by an earlier run that
+    // refused to link it, is refused again before it is fetched again.
+    if current.exists() && verify_installed_with(&current, &keys, source.quorum()).is_ok() {
+        check_libraries(&current, symlink)?;
+    }
+
     if source.is_custom() {
         println!("Release source: {}", source.describe());
     }
@@ -829,10 +838,24 @@ pub async fn download_and_install_in(
         release.write(&dest_dir).map_err(root_required)?
     };
 
+    check_libraries(&bin_path, symlink)?;
     switch_symlink(&bin_path, symlink)?;
     Ok(Installed {
         path: bin_path,
         fresh: true,
+    })
+}
+
+/// Fail unless the host has each shared library the verified release
+/// `bin` needs ([`runtime_libs::check`]), saying that `symlink` keeps what
+/// it links.
+fn check_libraries(bin: &Path, symlink: &Path) -> anyhow::Result<()> {
+    crate::runtime_libs::check(bin).map_err(|e| {
+        let kept = match std::fs::read_link(symlink) {
+            Ok(target) => format!("{} still links {}", symlink.display(), target.display()),
+            Err(_) => format!("{} is not linked", symlink.display()),
+        };
+        anyhow::anyhow!("{e:#}; {kept}")
     })
 }
 

@@ -156,7 +156,8 @@ pub fn link(version: Option<&str>) -> anyhow::Result<()> {
 /// Point `link` at the installed release `bin_path` (of `version`) only if
 /// the node's and qclient's startup check ([`release::check_starts`])
 /// starts it, reading its install root's stored release source with
-/// `stat`. Both run under the update lock at `lock`, so no install, update
+/// `stat`, and the host has each shared library it needs
+/// ([`crate::runtime_libs::check`]). Both run under the update lock at `lock`, so no install, update
 /// or source change runs between the check and the link: linked, a
 /// release the check refuses stops the node at its next start.
 fn link_startable(
@@ -173,6 +174,7 @@ fn link_startable(
     release::check_starts(bin_path, stat).map_err(|e| {
         anyhow::anyhow!("{e}; or reinstall it with 'qclient node install {version}'")
     })?;
+    crate::runtime_libs::check(bin_path)?;
     release::switch_symlink(bin_path, link)
 }
 
