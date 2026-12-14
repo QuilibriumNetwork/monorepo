@@ -18,6 +18,16 @@ pub struct DbConfig {
     pub warn_percentage: i32,
     #[serde(default = "default_terminate_pct")]
     pub terminate_percentage: i32,
+    /// GiB of free space storage labels leave on their filesystem, in
+    /// place of a tenth of it (`storageLabelsFloorGiB`); unset or 0 keeps
+    /// the tenth, and below 8 GiB counts as 8 GiB. Labels are a cache:
+    /// below the floor they are released and labelling ahead waits.
+    #[serde(
+        default,
+        rename = "storageLabelsFloorGiB",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub storage_labels_floor_gib: Option<u64>,
 }
 
 fn default_worker_path_prefix() -> String {
@@ -40,6 +50,14 @@ impl Default for DbConfig {
 }
 
 impl DbConfig {
+    /// The storage labels' floor the operator set, in bytes; `None` when
+    /// unset or 0.
+    pub fn storage_labels_floor_bytes(&self) -> Option<u64> {
+        self.storage_labels_floor_gib
+            .filter(|&gib| gib > 0)
+            .map(|gib| gib.saturating_mul(1 << 30))
+    }
+
     pub fn apply_defaults(&mut self) {
         if self.worker_path_prefix.is_empty() {
             self.worker_path_prefix = default_worker_path_prefix();
@@ -77,6 +95,25 @@ mod tests {
             assert!(yaml.contains(&format!("coinChangesEnabled: {enabled}")));
             let decoded: DbConfig = serde_yaml::from_str(&yaml).unwrap();
             assert_eq!(decoded.coin_changes_enabled, enabled);
+        }
+    }
+
+    #[test]
+    fn the_storage_labels_floor_is_read_in_gib_and_unset_by_default() {
+        assert_eq!(DbConfig::default().storage_labels_floor_bytes(), None);
+        let yaml = serde_yaml::to_string(&DbConfig::default()).unwrap();
+        assert!(!yaml.contains("storageLabelsFloorGiB"), "{yaml}");
+        for (set, bytes) in [("0", None), ("20", Some(20u64 << 30))] {
+            let config: DbConfig =
+                serde_yaml::from_str(&format!("storageLabelsFloorGiB: {set}\n")).unwrap();
+            assert_eq!(
+                config.storage_labels_floor_bytes(),
+                bytes,
+                "the floor read from storageLabelsFloorGiB, set to {set}"
+            );
+            let yaml = serde_yaml::to_string(&config).unwrap();
+            let decoded: DbConfig = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(decoded.storage_labels_floor_bytes(), bytes);
         }
     }
 }

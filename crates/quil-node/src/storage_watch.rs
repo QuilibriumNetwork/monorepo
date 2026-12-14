@@ -23,8 +23,19 @@ use tracing::{error, info, warn};
 static THRESHOLDS: OnceLock<DiskThresholds> = OnceLock::new();
 
 /// Start this process's storage watch with `db`'s disk usage thresholds,
-/// or the defaults when they are not ordered percentages.
+/// or the defaults when they are not ordered percentages, and set the free
+/// space storage labels leave to `db`'s floor, if set.
 pub(crate) fn start(db: &quil_config::DbConfig) {
+    let floor = db.storage_labels_floor_bytes();
+    storage_health::set_disk_floor(floor);
+    if let Some(floor) = floor.filter(|&floor| floor < storage_health::DISK_FLOOR_MIN_BYTES) {
+        warn!(
+            floor_bytes = floor,
+            min_bytes = storage_health::DISK_FLOOR_MIN_BYTES,
+            "db.storageLabelsFloorGiB is below the least free space storage labels leave; \
+             they leave the least"
+        );
+    }
     let thresholds = DiskThresholds::new(
         db.notice_percentage,
         db.warn_percentage,
