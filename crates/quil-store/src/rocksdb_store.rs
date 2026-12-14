@@ -1965,3 +1965,7 @@ mod first_key_tests {
         assert_eq!(first(b"c", b"b"), None, "an empty range holds no key");
     }
 }
+
+#[cfg(test)]
+#[path = "chunk_move_space_tests.rs"]
+mod chunk_move_space_tests;
