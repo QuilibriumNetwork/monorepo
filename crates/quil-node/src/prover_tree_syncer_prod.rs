@@ -16,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tracing::{info, warn};
 
-use quil_engine::prover_tree_syncer::ProverTreeSyncer;
+use quil_engine::prover_tree_syncer::{ArchivePicker, ProverTreeSyncer};
 use quil_rpc::ArchiveClient;
 use quil_types::error::{QuilError, Result};
 
@@ -105,6 +105,51 @@ fn avoid_source(addr: &str, period: std::time::Duration) {
         .entry(addr.to_string())
         .and_modify(|avoided| *avoided = (*avoided).max(until))
         .or_insert(until);
+}
+
+/// The next of `pool`'s archives, with `any_known` those the GLOBAL poller
+/// passes over too, in the order [`ProdProverTreeSyncer::pick_addr`] names.
+async fn pick_source<T>(
+    pool: &quil_rpc::ArchiveEndpointPool,
+    any_known: bool,
+    take_room: impl Fn(&str) -> Option<T>,
+    take: impl Fn(&str) -> T,
+) -> Option<(String, T)> {
+    let room = |ep: &str| picks(pool, any_known, ep).then(|| take_room(ep)).flatten();
+    if let Some(picked) = pool.pick(room).await {
+        return Some(picked);
+    }
+    let full = |ep: &str| picks(pool, any_known, ep).then(|| take(ep));
+    if let Some(picked) = pool.pick(full).await {
+        return Some(picked);
+    }
+    pool.pick(|ep| (any_known || pool.takes(ep)).then(|| take(ep)))
+        .await
+}
+
+/// Whether [`pick_source`] picks `endpoint` rather than pass it over while
+/// another is left: neither `pool`'s poller, unless `any_known`, nor a
+/// failed or slow sync or shard read has it avoided.
+fn picks(pool: &quil_rpc::ArchiveEndpointPool, any_known: bool, endpoint: &str) -> bool {
+    (any_known || pool.takes(endpoint)) && !recently_failed(endpoint)
+}
+
+/// The archives a syncer's shard recovery reads pick from. A fixed source
+/// outside any pool adds no turns to the least.
+struct PoolArchives(Option<Arc<quil_rpc::ArchiveEndpointPool>>);
+
+impl ArchivePicker for PoolArchives {
+    fn takes(&self, endpoint: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|pool| picks(pool, false, endpoint))
+    }
+
+    /// Its pinned identity, so the reads an archive takes, and a cut of
+    /// them, hold for every address it is reached at.
+    fn archive(&self, endpoint: &str) -> Option<String> {
+        quil_rpc::archive_client::pinned_archive_peer(endpoint).map(|peer| peer.to_string())
+    }
 }
 
 fn recently_failed(addr: &str) -> bool {
@@ -271,14 +316,16 @@ pub(crate) fn read_breaks_connection(error: &quil_rpc::ArchiveClientError) -> bo
 /// timeout), the read counts as failed and its connection is closed.
 struct FrameRead<'a> {
     key: &'a FrameClientKey,
-    finished: bool,
+    /// Its count in the archive's share, until it finishes.
+    share: Option<quil_engine::prover_tree_syncer::ArchiveShardRead>,
 }
 
 impl Drop for FrameRead<'_> {
     fn drop(&mut self) {
-        if !self.finished {
+        if let Some(share) = self.share.take() {
             frame_clients().evict(self.key);
             source_failed(&self.key.1);
+            share.given_up();
         }
     }
 }
@@ -1314,28 +1361,53 @@ impl ProdProverTreeSyncer {
         })
     }
 
+    /// Whom its archives' shares follow.
+    fn picker(&self) -> Arc<dyn ArchivePicker> {
+        Arc::new(PoolArchives(self.archive_pool.clone()))
+    }
+
     /// Resolve a verified archive. Separate workers must discover one through
     /// their master first: the regular master's tree is not an app-state source.
     async fn resolve_addr(&self) -> Result<String> {
-        let addr = self.pick_addr().await?;
+        let picker = self.picker();
+        let has_room =
+            |ep: &str| quil_engine::prover_tree_syncer::archive_has_room(ep, &picker).then_some(());
+        let (addr, ()) = self.pick_addr(has_room, |_| ()).await?;
         quil_engine::worker_execution::recovery_source(&addr);
         Ok(addr)
     }
 
-    /// The next archive in rotation, passing over one that failed a shard
-    /// read recently while another is known.
-    async fn pick_addr(&self) -> Result<String> {
+    /// [`Self::resolve_addr`] for a shard recovery read, with the read
+    /// counted in the archive's share as it is picked
+    /// (`quil_engine::prover_tree_syncer::try_archive_shard_read`).
+    async fn shard_source(
+        &self,
+    ) -> Result<(String, quil_engine::prover_tree_syncer::ArchiveShardRead)> {
+        use quil_engine::prover_tree_syncer::{archive_shard_read, try_archive_shard_read};
+        let picker = self.picker();
+        let (addr, share) = self
+            .pick_addr(
+                |ep| try_archive_shard_read(ep, &picker),
+                |ep| archive_shard_read(ep, &picker),
+            )
+            .await?;
+        quil_engine::worker_execution::recovery_source(&addr);
+        Ok((addr, share))
+    }
+
+    /// The next archive in rotation, with what `take_room` or `take` took
+    /// there. One that failed a shard read recently is passed over while
+    /// another is known, then one `take_room` finds no room at while another
+    /// has some. With room at none, `take` takes one: a read never waits for
+    /// room.
+    async fn pick_addr<T>(
+        &self,
+        take_room: impl Fn(&str) -> Option<T>,
+        take: impl Fn(&str) -> T,
+    ) -> Result<(String, T)> {
         if let Some(pool) = self.archive_pool.as_ref() {
-            let mut failed = None;
-            for _ in 0..pool.len().await.max(1) {
-                let Some(ep) = pool.next().await else { break };
-                if !recently_failed(&ep) {
-                    return Ok(ep);
-                }
-                failed.get_or_insert(ep);
-            }
-            if let Some(ep) = failed {
-                return Ok(ep);
+            if let Some(picked) = pick_source(pool, false, &take_room, &take).await {
+                return Ok(picked);
             }
             if self.discover_archives_from_master {
                 let endpoints = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1350,25 +1422,15 @@ impl ProdProverTreeSyncer {
                 .map_err(|_| QuilError::ExecutionUnavailable("archive discovery timed out".into()))?
                 .map_err(|e| QuilError::ExecutionUnavailable(format!("archive discovery: {e}")))?;
                 add_master_endpoints(pool, endpoints).await;
-                if let Some(ep) = pool.next().await {
-                    return Ok(ep);
+                if let Some(picked) = pick_source(pool, false, &take_room, &take).await {
+                    return Ok(picked);
                 }
             }
             // The GLOBAL poller passes over every archive whose frame poll
             // failed in the last minute; a shard read can still succeed
-            // there. Prefer one no shard read failed at recently.
-            let mut failed = None;
-            for _ in 0..pool.len().await.max(1) {
-                let Some(ep) = pool.any_known().await else {
-                    break;
-                };
-                if !recently_failed(&ep) {
-                    return Ok(ep);
-                }
-                failed.get_or_insert(ep);
-            }
-            if let Some(ep) = failed {
-                return Ok(ep);
+            // there.
+            if let Some(picked) = pick_source(pool, true, &take_room, &take).await {
+                return Ok(picked);
             }
             if self.discover_archives_from_master {
                 return Err(QuilError::ExecutionUnavailable(
@@ -1382,7 +1444,8 @@ impl ProdProverTreeSyncer {
                 "no archive known yet".into(),
             ));
         }
-        Ok(self.master_stream_addr.clone())
+        let taken = take(&self.master_stream_addr);
+        Ok((self.master_stream_addr.clone(), taken))
     }
 
     /// Resolve each committed phase at its retained version, then install its
@@ -1691,7 +1754,8 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         if self.caught_up_to_anchor(filter, expected_roots) {
             return Ok(true);
         }
-        let addr = self.resolve_addr().await?;
+        // Counted in the archive's share, untimed: a tree takes minutes.
+        let (addr, share) = self.shard_source().await?;
         let synced = self
             .sync_shard_tree_from(&addr, filter, expected_roots)
             .await;
@@ -1704,6 +1768,9 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
             // The next attempt starts at another archive when one is known;
             // what this one installed stays.
             source_failed(&addr);
+            share.given_up();
+        } else {
+            share.answered();
         }
         synced
     }
@@ -1713,11 +1780,11 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         filter: &[u8],
         frame_number: u64,
     ) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
-        let addr = self.resolve_addr().await?;
+        let (addr, share) = self.shard_source().await?;
         let key = (std::thread::current().id(), addr);
         let mut read = FrameRead {
             key: &key,
-            finished: false,
+            share: Some(share),
         };
         let fetched = async {
             let cached =
@@ -1740,6 +1807,9 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
                     client
                 }
             };
+            if let Some(share) = read.share.as_mut() {
+                share.asked();
+            }
             client
                 .get_app_shard_frame(filter.to_vec(), frame_number)
                 .await
@@ -1751,12 +1821,21 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
                 })
         }
         .await;
-        read.finished = true;
+        if fetched.is_err() {
+            // Before its read ends: the turns are resized by whom reads
+            // would pick then.
+            source_failed(&key.1);
+        }
+        if let Some(share) = read.share.take() {
+            match &fetched {
+                Ok(_) => share.answered(),
+                Err(_) => share.failed(),
+            }
+        }
         fetched.map_err(|(error, broken)| {
             if broken {
                 frame_clients().evict(&key);
             }
-            source_failed(&key.1);
             error
         })
     }
@@ -1831,7 +1910,8 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
                 .unwrap_or_default();
             (skip, for_now, rechecked, rejected)
         };
-        let addr = self.resolve_addr().await?;
+        // Counted in the archive's share, untimed: it reads many frames.
+        let (addr, share) = self.shard_source().await?;
         let read_before = carried_searched()
             .get(&key)
             .map(|search| search.read_by(&addr))
@@ -1929,6 +2009,9 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
             .is_err();
         if let Some((_, true)) = read_failure {
             source_failed(&addr);
+            share.given_up();
+        } else {
+            drop(share);
         }
         let (filter_hex, elapsed_ms) = (hex::encode(filter), started.elapsed().as_millis() as u64);
         let (from, through) = (globals.iter().min().copied(), globals.iter().max().copied());
@@ -2464,6 +2547,56 @@ mod archive_routing_tests {
         assert!([slow, other].contains(&syncer.resolve_addr().await.unwrap().as_str()));
     }
 
+    /// An archive whose shard frame reads in flight fill its share is
+    /// passed over while another has room; with every archive full,
+    /// recovery still reads one.
+    #[tokio::test]
+    async fn an_archive_at_its_share_is_passed_over_while_another_has_room() {
+        use quil_engine::prover_tree_syncer::archive_shard_read;
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            hg_store.clone(),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
+            std::time::Duration::ZERO,
+        ));
+        let syncer = ProdProverTreeSyncer {
+            master_stream_addr: String::new(),
+            hg_store,
+            crdt,
+            falcon_signing_key: vec![],
+            archive_pool: Some(pool.clone()),
+            discover_archives_from_master: false,
+        };
+        let (busy, other) = ("192.0.2.11:8340", "192.0.2.12:8340");
+        pool.add(busy.into()).await;
+        pool.add(other.into()).await;
+        let picker = syncer.picker();
+        let reads = [busy, busy].map(|addr| archive_shard_read(addr, &picker));
+        for _ in 0..3 {
+            assert_eq!(
+                syncer.resolve_addr().await.unwrap(),
+                other,
+                "TAG-FULL-ARCHIVE-PICKED"
+            );
+        }
+        let more = [other, other].map(|addr| archive_shard_read(addr, &picker));
+        assert!([busy, other].contains(&syncer.resolve_addr().await.unwrap().as_str()));
+        for read in reads.into_iter().chain(more) {
+            read.answered();
+        }
+        let picked = [
+            syncer.resolve_addr().await.unwrap(),
+            syncer.resolve_addr().await.unwrap(),
+        ];
+        assert!(
+            picked.contains(&busy.to_string()) && picked.contains(&other.to_string()),
+            "{picked:?}"
+        );
+    }
+
     /// An in-process worker shares its master's pool: with every archive
     /// passed over by the GLOBAL poller it still reads one, and with none
     /// known it reports that instead of dialing an empty address.
@@ -2582,6 +2715,63 @@ mod archive_routing_tests {
         silent.abort();
     }
 
+    /// A checkpoint install's tree read counts in its archive's share while
+    /// it runs: two fill it, and frame reads go to another archive.
+    #[tokio::test]
+    async fn a_tree_read_counts_in_its_archives_share() {
+        use quil_engine::prover_tree_syncer::archive_has_room;
+        // Accepts the connection and never answers the handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            hg_store.clone(),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let syncer = ProdProverTreeSyncer {
+            master_stream_addr: addr.clone(),
+            hg_store,
+            crdt,
+            falcon_signing_key: quil_p2p::generate_falcon_signing_key(),
+            archive_pool: None,
+            discover_archives_from_master: false,
+        };
+        let roots = vec![vec![7u8; 32]; 4];
+        {
+            let trees = async {
+                tokio::join!(
+                    syncer.sync_shard_tree(&[1; 32], &roots),
+                    syncer.sync_shard_tree(&[2; 32], &roots),
+                )
+            };
+            let filled = async {
+                while archive_has_room(&addr, &syncer.picker()) {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = filled => {}
+                ended = trees => panic!("TAG-TREE-READ-UNCOUNTED: {ended:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                    panic!("TAG-TREE-READ-UNCOUNTED: two tree reads left the archive room")
+                }
+            }
+        }
+        assert!(
+            archive_has_room(&addr, &syncer.picker()),
+            "TAG-ENDED-READ-COUNTED"
+        );
+        silent.abort();
+    }
+
     /// A failed GLOBAL prover-tree sync passes its archive over, as a failed
     /// shard read does, so the next attempt asks another archive.
     #[tokio::test]
@@ -2618,6 +2808,184 @@ mod archive_routing_tests {
         assert!(recently_failed(&dead));
         for _ in 0..3 {
             assert_eq!(syncer.resolve_addr().await.unwrap(), other);
+        }
+    }
+
+    /// A syncer reading from a pool of `archives`.
+    async fn reading_from(
+        blacklist_ttl: std::time::Duration,
+        archives: &[&str],
+    ) -> ProdProverTreeSyncer {
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            hg_store.clone(),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(blacklist_ttl));
+        for archive in archives {
+            pool.add((*archive).into()).await;
+        }
+        ProdProverTreeSyncer {
+            master_stream_addr: String::new(),
+            hg_store,
+            crdt,
+            falcon_signing_key: vec![],
+            archive_pool: Some(pool),
+            discover_archives_from_master: false,
+        }
+    }
+
+    fn archive_peer() -> quil_p2p::PeerId {
+        quil_p2p::Keypair::falcon_from_bytes(&quil_p2p::generate_falcon_signing_key())
+            .unwrap()
+            .public()
+            .to_peer_id()
+    }
+
+    /// The reads `syncer` picks a source for next, `count` of them at once
+    /// in flight, and how many go to one of `archive`'s addresses.
+    async fn reads_at(
+        syncer: &ProdProverTreeSyncer,
+        count: usize,
+        archive: &[&str],
+    ) -> (
+        usize,
+        Vec<(String, quil_engine::prover_tree_syncer::ArchiveShardRead)>,
+    ) {
+        let mut reads = Vec::new();
+        for _ in 0..count {
+            reads.push(syncer.shard_source().await.unwrap());
+        }
+        let there = reads
+            .iter()
+            .filter(|(addr, _)| archive.contains(&addr.as_str()))
+            .count();
+        (there, reads)
+    }
+
+    /// An archive on two addresses, both pinned to its identity, takes one
+    /// share of the reads, and a busy answer on one address cuts it for both.
+    #[tokio::test]
+    async fn an_archive_on_two_addresses_has_one_share() {
+        let (v4, v6, other) = ("192.0.2.41:8340", "[2001:db8::41]:8340", "192.0.2.42:8340");
+        let (peer, another) = (archive_peer(), archive_peer());
+        for (addr, peer) in [(v4, peer), (v6, peer), (other, another)] {
+            quil_rpc::archive_client::pin_archive_peer(addr, peer).unwrap();
+        }
+        let syncer = reading_from(std::time::Duration::ZERO, &[v4, v6, other]).await;
+        let (there, reads) = reads_at(&syncer, 4, &[v4, v6]).await;
+        assert_eq!(there, 2, "TAG-ARCHIVE-COUNTED-TWICE: of 4 reads");
+        let mut cut = false;
+        for (addr, read) in reads {
+            if addr == v4 && !cut {
+                cut = true;
+                read.failed();
+            } else {
+                read.answered();
+            }
+        }
+        assert!(cut, "no read went to the first address");
+        let (there, _reads) = reads_at(&syncer, 3, &[v4, v6]).await;
+        assert_eq!(there, 1, "TAG-CUT-HELD-ON-ONE-ADDRESS: of 3 reads");
+    }
+
+    /// An archive read before its endpoint is pinned keeps its cut share
+    /// once it is.
+    #[tokio::test]
+    async fn a_cut_share_holds_once_its_archive_is_pinned() {
+        let (late, other) = ("192.0.2.43:8340", "192.0.2.44:8340");
+        let syncer = reading_from(std::time::Duration::ZERO, &[late]).await;
+        let (_, read) = syncer.shard_source().await.unwrap();
+        read.failed();
+        quil_rpc::archive_client::pin_archive_peer(late, archive_peer()).unwrap();
+        let pool = syncer.archive_pool.as_ref().unwrap();
+        pool.add(other.into()).await;
+        let (there, _reads) = reads_at(&syncer, 3, &[late]).await;
+        assert_eq!(there, 1, "TAG-CUT-LOST-AT-THE-PIN: of 3 reads");
+    }
+
+    /// Reads begun before their endpoint is pinned still fill the archive's
+    /// share once it is, and end there.
+    #[tokio::test]
+    async fn reads_in_flight_at_the_pin_stay_in_the_archives_share() {
+        let (late, other) = ("192.0.2.56:8340", "192.0.2.57:8340");
+        let syncer = reading_from(std::time::Duration::ZERO, &[late]).await;
+        let (_, before) = reads_at(&syncer, 2, &[late]).await;
+        quil_rpc::archive_client::pin_archive_peer(late, archive_peer()).unwrap();
+        let pool = syncer.archive_pool.as_ref().unwrap();
+        pool.add(other.into()).await;
+        let (there, reads) = reads_at(&syncer, 2, &[late]).await;
+        assert_eq!(there, 0, "TAG-PIN-DOUBLED-THE-SHARE: beside 2 in flight");
+        // With no room anywhere the reads would take turns.
+        drop(before);
+        let (there, _reads) = reads_at(&syncer, 2, &[late]).await;
+        assert_eq!(there, 2, "TAG-END-MISSED-THE-SHARE: both reads ended");
+        drop(reads);
+    }
+
+    /// The turns count the archives the next read would pick, no others:
+    /// not one a GLOBAL sync failed at, one too slow, one the GLOBAL poller
+    /// passes over, or this node.
+    #[tokio::test]
+    async fn the_turns_count_the_archives_reads_pick() {
+        // A bound socket that never listens: a dial is refused.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let failed = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let syncer = reading_from(std::time::Duration::from_secs(600), &[&failed]).await;
+        let picker = syncer.picker();
+        assert!(picker.takes(&failed));
+        assert!(syncer.sync_prover_tree(&[]).await.is_err());
+        let [slow, passed, own, near] = [58, 59, 60, 61].map(|host| format!("192.0.2.{host}:8340"));
+        let pool = syncer.archive_pool.as_ref().unwrap();
+        for addr in [&slow, &passed, &own, &near] {
+            pool.add(addr.clone()).await;
+        }
+        source_slow(&slow);
+        pool.blacklist_for_tests(&passed).await;
+        pool.mark_own(&own).await;
+        for _ in 0..2 {
+            assert_eq!(syncer.resolve_addr().await.unwrap(), near);
+        }
+        let counted: Vec<&String> = [&failed, &slow, &passed, &own, &near]
+            .into_iter()
+            .filter(|addr| picker.takes(addr))
+            .collect();
+        assert_eq!(counted, [&near], "TAG-AVOIDED-ARCHIVE-COUNTED");
+    }
+
+    /// Three workers pick at once while one archive has one place left and
+    /// another two: each place goes to one of them. Likewise when the GLOBAL
+    /// poller passes over both archives. With both full a worker still reads.
+    #[tokio::test]
+    async fn workers_picking_at_once_share_no_archives_last_place() {
+        for (poller_passes, hosts) in [(false, [45, 46]), (true, [47, 48])] {
+            let [near, far] = hosts.map(|host| format!("192.0.2.{host}:8340"));
+            let syncer = reading_from(std::time::Duration::from_secs(600), &[&near, &far]).await;
+            let tag = if poller_passes {
+                for addr in [&near, &far] {
+                    let pool = syncer.archive_pool.as_ref().unwrap();
+                    pool.blacklist_for_tests(addr).await;
+                }
+                "TAG-FALLBACK-IGNORED-ROOM"
+            } else {
+                "TAG-LAST-PLACE-TAKEN-TWICE"
+            };
+            let held = quil_engine::prover_tree_syncer::archive_shard_read(&near, &syncer.picker());
+            let (a, b, c) = tokio::join!(
+                syncer.shard_source(),
+                syncer.shard_source(),
+                syncer.shard_source()
+            );
+            let reads = [a.unwrap(), b.unwrap(), c.unwrap()];
+            let there = reads.iter().filter(|(addr, _)| *addr == near).count();
+            assert_eq!(there, 1, "{tag}: of 3 reads beside one held");
+            assert!(
+                syncer.shard_source().await.is_ok(),
+                "TAG-READ-REFUSED: with every archive full"
+            );
+            drop(held);
         }
     }
 

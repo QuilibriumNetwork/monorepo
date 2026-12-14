@@ -107,7 +107,10 @@ pub enum FrameSyncError {
 /// non-archive peers must NOT be added here — they will reject every
 /// `GetGlobalFrame` call with "not currently syncable".
 pub struct ArchiveEndpointPool {
-    inner: Mutex<ArchiveEndpointPoolInner>,
+    /// Held for a lookup or a change only, never while a pick's `take` runs.
+    inner: std::sync::Mutex<ArchiveEndpointPoolInner>,
+    /// Index into the endpoints for the next pick, held throughout one.
+    cursor: Mutex<usize>,
     notify: Notify,
     /// How long a blacklisted endpoint stays banned before becoming
     /// eligible again. Short enough that transient network blips don't
@@ -138,8 +141,6 @@ struct ArchiveEndpointPoolInner {
     /// archive list names every archive, this one included. They stay in
     /// `endpoints` (the directory names this node too); `next` skips them.
     own: std::collections::HashSet<String>,
-    /// Index into `endpoints` for the next pick.
-    cursor: usize,
 }
 
 /// [`ArchiveEndpointPool::archives`] over `endpoints`.
@@ -181,15 +182,21 @@ impl ArchiveEndpointPool {
     /// not here — every caller passes an explicit TTL.
     pub fn new(blacklist_ttl: Duration) -> Self {
         Self {
-            inner: Mutex::new(ArchiveEndpointPoolInner {
+            inner: std::sync::Mutex::new(ArchiveEndpointPoolInner {
                 endpoints: Vec::new(),
                 blacklist: HashMap::new(),
                 own: std::collections::HashSet::new(),
-                cursor: 0,
             }),
+            cursor: Mutex::new(0),
             notify: Notify::new(),
             blacklist_ttl,
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ArchiveEndpointPoolInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Add an archive endpoint if it isn't already known or currently
@@ -198,7 +205,7 @@ impl ArchiveEndpointPool {
     /// transient outage flows back through `add()` after PeerInfo
     /// re-advertises the same address.
     pub async fn add(&self, endpoint: String) {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock();
         if let Some(ts) = inner.blacklist.get(&endpoint) {
             if ts.elapsed() < self.blacklist_ttl {
                 return;
@@ -215,14 +222,14 @@ impl ArchiveEndpointPool {
     }
 
     pub async fn len(&self) -> usize {
-        self.inner.lock().await.endpoints.len()
+        self.lock().endpoints.len()
     }
 
     /// Every known archive endpoint, each address family of an archive
     /// apart: the set callers check membership in (an endpoint
     /// [`ArchiveEndpointPool::next`] gave, the archive directory).
     pub async fn get_all(&self) -> Vec<String> {
-        self.inner.lock().await.endpoints.clone()
+        self.lock().endpoints.clone()
     }
 
     /// One endpoint per known archive, for callers that fan out to archives
@@ -233,46 +240,20 @@ impl ArchiveEndpointPool {
     /// address only is sent to once, there; when all of them failed, the one
     /// that failed first is offered, so they are retried in turn.
     pub async fn archives(&self) -> Vec<String> {
-        let endpoints = self.inner.lock().await.endpoints.clone();
+        let endpoints = self.lock().endpoints.clone();
         one_per_archive(&endpoints)
     }
 
     /// Pick the next non-blacklisted endpoint round-robin. Returns `None` if
-    /// the pool is empty. Opportunistically restores endpoints whose
-    /// blacklist entry has aged past `blacklist_ttl`, so a temporarily
+    /// the pool is empty. Endpoints whose blacklist entry has aged past
+    /// `blacklist_ttl` are eligible again ([`Self::takes`]), so a temporarily
     /// dead archive can be retried without waiting for PeerInfo
     /// re-discovery. With a zero TTL every entry is immediately eligible,
     /// so a failed endpoint returns to rotation on the next call.
     pub async fn next(&self) -> Option<String> {
-        let mut inner = self.inner.lock().await;
-        let now = Instant::now();
-        let expired: Vec<String> = inner
-            .blacklist
-            .iter()
-            .filter(|(_, ts)| now.duration_since(**ts) >= self.blacklist_ttl)
-            .map(|(e, _)| e.clone())
-            .collect();
-        for e in expired {
-            inner.blacklist.remove(&e);
-            if !inner.endpoints.contains(&e) {
-                debug!(endpoint = %e, "restoring expired-blacklist endpoint");
-                inner.endpoints.push(e);
-            }
-        }
-        if inner.endpoints.is_empty() {
-            return None;
-        }
-        let len = inner.endpoints.len();
-        let start = inner.cursor;
-        for i in 0..len {
-            let idx = (start + i) % len;
-            let candidate = inner.endpoints[idx].clone();
-            if !inner.blacklist.contains_key(&candidate) && !inner.own.contains(&candidate) {
-                inner.cursor = (idx + 1) % len;
-                return Some(candidate);
-            }
-        }
-        None
+        self.pick(|ep| self.takes(ep).then_some(()))
+            .await
+            .map(|(ep, ())| ep)
     }
 
     /// The next known endpoint round-robin, including one the poller has
@@ -280,22 +261,47 @@ impl ArchiveEndpointPool {
     /// `None` only while no other archive is known. A reader that must not
     /// stall for the blacklist TTL takes this once [`Self::next`] has none.
     pub async fn any_known(&self) -> Option<String> {
-        let mut inner = self.inner.lock().await;
-        let len = inner.endpoints.len();
-        let start = inner.cursor;
+        self.pick(|_| Some(())).await.map(|(ep, ())| ep)
+    }
+
+    /// The first endpoint in rotation, this node's own apart, that `take`
+    /// accepts, with what it returned. Picks run one at a time, so every
+    /// endpoint is offered once whoever else picks meanwhile, and what `take`
+    /// reserves is taken with the pick.
+    pub async fn pick<T>(&self, mut take: impl FnMut(&str) -> Option<T>) -> Option<(String, T)> {
+        let mut cursor = self.cursor.lock().await;
+        let endpoints = self.lock().endpoints.clone();
+        let len = endpoints.len();
+        let start = *cursor;
         for i in 0..len {
             let idx = (start + i) % len;
-            if !inner.own.contains(&inner.endpoints[idx]) {
-                inner.cursor = (idx + 1) % len;
-                return Some(inner.endpoints[idx].clone());
+            let candidate = &endpoints[idx];
+            if self.lock().own.contains(candidate) {
+                continue;
+            }
+            if let Some(taken) = take(candidate) {
+                *cursor = (idx + 1) % len;
+                return Some((candidate.clone(), taken));
             }
         }
         None
     }
 
+    /// Whether [`Self::next`] hands out `endpoint` now: known, not this
+    /// node's own, and no failed frame poll within [`Self::blacklist_ttl`].
+    pub fn takes(&self, endpoint: &str) -> bool {
+        let inner = self.lock();
+        inner.endpoints.iter().any(|known| known == endpoint)
+            && !inner.own.contains(endpoint)
+            && inner
+                .blacklist
+                .get(endpoint)
+                .is_none_or(|failed| failed.elapsed() >= self.blacklist_ttl)
+    }
+
     /// `endpoint` is this node: [`Self::next`] never hands it out again.
     pub async fn mark_own(&self, endpoint: &str) {
-        if self.inner.lock().await.own.insert(endpoint.to_string()) {
+        if self.lock().own.insert(endpoint.to_string()) {
             info!(%endpoint, "archive endpoint is this node; the poller skips it");
         }
     }
@@ -308,7 +314,7 @@ impl ArchiveEndpointPool {
     }
 
     async fn blacklist(&self, endpoint: &str) {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock();
         // Record the failure so the poller's `next()` round-robin skips this
         // endpoint for frame-polling until the TTL expires. Do NOT remove it
         // from `endpoints`: it stays in the consensus fan-out set (`get_all`)
@@ -1775,7 +1781,7 @@ mod pool_tests {
         // inner state directly. Real time would take 60s — too long
         // for a unit test.
         {
-            let mut inner = pool.inner.lock().await;
+            let mut inner = pool.lock();
             let past = Instant::now() - (TEST_TTL + Duration::from_secs(1));
             inner.blacklist.insert("a:1".to_string(), past);
         }
@@ -1812,7 +1818,7 @@ mod pool_tests {
 
         // Backdate the blacklist entry past the TTL.
         {
-            let mut inner = pool.inner.lock().await;
+            let mut inner = pool.lock();
             let past = Instant::now() - (TEST_TTL + Duration::from_secs(1));
             inner.blacklist.insert("a:1".to_string(), past);
         }

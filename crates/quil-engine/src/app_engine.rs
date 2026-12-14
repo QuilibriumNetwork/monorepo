@@ -21315,7 +21315,7 @@ pub(crate) const DATA_IMPORT_HOLD_INSTALL: &str =
 
 /// The start of an archive replay's refusal of a frame whose certified
 /// pre-state is not this worker's state.
-const REPLAY_PRE_STATE_MISMATCH: &str = "archive replay pre-state mismatch";
+pub(crate) const REPLAY_PRE_STATE_MISMATCH: &str = "archive replay pre-state mismatch";
 
 /// Whether `error` is an archive replay refusing a frame whose certified
 /// pre-state is not this worker's state.

@@ -8,6 +8,7 @@
 //! lives here and the implementation lives in `quil-node`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -515,6 +516,73 @@ pub fn sync_jitter(max: std::time::Duration) -> std::time::Duration {
     std::time::Duration::from_nanos(rand::thread_rng().gen_range(0..=nanos))
 }
 
+/// A shard recovery read of an archive in flight, counted against the
+/// archive's share of this process's reads until dropped. A failed read and
+/// answers that stay far slower than the archive's mean cut the share; the
+/// archives' shares bound this process's archive recovery turns. Dropped
+/// unmarked, it only counts while it runs.
+pub struct ArchiveShardRead(crate::recovery_turns::ArchiveRead<'static>);
+
+impl ArchiveShardRead {
+    /// Connected, the request goes out now: the archive's answer is timed
+    /// from here. Never called, the read is not timed.
+    pub fn asked(&mut self) {
+        self.0.asked();
+    }
+
+    /// The archive answered.
+    pub fn answered(self) {
+        self.0.answered();
+    }
+
+    /// The archive was busy, refused or could not be read.
+    pub fn failed(self) {
+        self.0.failed();
+    }
+
+    /// The caller gave up on the read or stopped: it counts as slow if it
+    /// ran that long.
+    pub fn given_up(self) {
+        self.0.given_up();
+    }
+}
+
+/// Who picks the archives shard recovery reads go to: asked again whenever
+/// their shares are counted, so the turns follow the archives it picks from
+/// now. Called with the turns locked: it takes no lock held while a read
+/// begins.
+pub trait ArchivePicker: Send + Sync {
+    /// Whether it picks `endpoint` now rather than pass it over.
+    fn takes(&self, endpoint: &str) -> bool;
+    /// The archive at `endpoint`, one name for all its addresses, once its
+    /// identity is known.
+    fn archive(&self, endpoint: &str) -> Option<String>;
+}
+
+/// Begin a shard recovery read of the archive at `endpoint`, which `picker`
+/// picked ([`ArchiveShardRead`]).
+pub fn archive_shard_read(endpoint: &str, picker: &Arc<dyn ArchivePicker>) -> ArchiveShardRead {
+    ArchiveShardRead(crate::recovery_turns::SHARD_RECOVERY_TURNS.archive_read(endpoint, picker))
+}
+
+/// [`archive_shard_read`] if the archive at `endpoint` has room for it,
+/// looked at and counted in one step: fewer in flight than its share, at
+/// most two.
+pub fn try_archive_shard_read(
+    endpoint: &str,
+    picker: &Arc<dyn ArchivePicker>,
+) -> Option<ArchiveShardRead> {
+    crate::recovery_turns::SHARD_RECOVERY_TURNS
+        .try_archive_read(endpoint, picker)
+        .map(ArchiveShardRead)
+}
+
+/// Whether the archive at `endpoint` has room for another shard recovery
+/// read of this process ([`try_archive_shard_read`]).
+pub fn archive_has_room(endpoint: &str, picker: &Arc<dyn ArchivePicker>) -> bool {
+    crate::recovery_turns::SHARD_RECOVERY_TURNS.archive_has_room(endpoint, picker)
+}
+
 /// A random index below `len` (0 when `len` is 0): the archive a pass over
 /// all of them starts at, so nodes that pass together start at different
 /// archives.
@@ -547,6 +615,11 @@ const STOP_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 /// waited for a turn ([`recover_in_turns`]).
 pub(crate) const ENGINE_STOPPED_WHILE_QUEUED: &str =
     "the worker's shard engine stopped while its recovery waited for a turn";
+
+/// Why a turn ended at a tree sync it could not start: tree syncs hold all
+/// the turns they may ([`crate::recovery_turns::Turn::sync_tree`]). Its
+/// recovery queues again in its place until one ends.
+pub(crate) const TREE_SYNCS_FULL: &str = "the recovery waits for another tree sync to end";
 
 /// Why a recovery attempted nothing: this node gives up the worker's seat
 /// (`WorkerAllocator::gives_up`), so nothing needs its shard state.
@@ -995,6 +1068,67 @@ async fn replayed_lineage(
     None
 }
 
+/// The archives as one recovery attempt reads them: every tree sync it
+/// starts, for whatever reason, is counted in its turn first
+/// ([`crate::recovery_turns::Turn::sync_tree`]) or ends the attempt with
+/// [`TREE_SYNCS_FULL`]. Without a turn none is counted. Dropped, the turn
+/// passes on.
+struct CountedSyncs<'a> {
+    syncer: &'a dyn ProverTreeSyncer,
+    turn: Option<crate::recovery_turns::Turn<'a>>,
+}
+
+#[async_trait]
+impl ProverTreeSyncer for CountedSyncs<'_> {
+    async fn sync_prover_tree(&self, expected_roots: &[Vec<u8>]) -> Result<bool> {
+        self.syncer.sync_prover_tree(expected_roots).await
+    }
+    async fn sync_shard_tree(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> Result<bool> {
+        let turn = self.turn.as_ref();
+        if !turn.is_none_or(crate::recovery_turns::Turn::sync_tree) {
+            return Err(quil_types::error::QuilError::ExecutionUnavailable(
+                TREE_SYNCS_FULL.into(),
+            ));
+        }
+        self.syncer.sync_shard_tree(filter, expected_roots).await
+    }
+    async fn get_app_shard_frame(
+        &self,
+        filter: &[u8],
+        frame_number: u64,
+    ) -> Result<Option<AppShardFrame>> {
+        self.syncer.get_app_shard_frame(filter, frame_number).await
+    }
+    async fn carried_shard_headers(
+        &self,
+        filter: &[u8],
+        frame_number: u64,
+        globals: &[u64],
+        named: Option<[u8; 32]>,
+        verify: Option<&CarriedVerifier>,
+    ) -> Result<CarriedHeaders> {
+        self.syncer
+            .carried_shard_headers(filter, frame_number, globals, named, verify)
+            .await
+    }
+    fn cached_carried_shard_headers(
+        &self,
+        filter: &[u8],
+        frame_number: u64,
+        named: Option<[u8; 32]>,
+    ) -> Option<Result<CarriedHeaders>> {
+        self.syncer
+            .cached_carried_shard_headers(filter, frame_number, named)
+    }
+    fn reject_carried_copy(&self, filter: &[u8], frame_number: u64, copy: CopyId) {
+        self.syncer.reject_carried_copy(filter, frame_number, copy);
+    }
+    fn reject_carried_shard_headers(&self, filter: &[u8], frame_number: u64) {
+        self.syncer
+            .reject_carried_shard_headers(filter, frame_number);
+    }
+}
+
 /// Common recovery path for thread and separate-process workers. A saved
 /// lineage replays certified bodies; an empty worker fetches and authenticates
 /// the archive checkpoint before tree writes, then waits for actor installation.
@@ -1019,18 +1153,21 @@ pub(crate) async fn recover_shard_from_latest(
     turn: Option<crate::recovery_turns::Turn<'_>>,
 ) -> Result<ShardRecoveryProgress> {
     use crate::worker_execution::recovery_phase;
+    let syncer = CountedSyncs { syncer, turn };
     // No archive extends a head the fence discarded: the local lineage is
     // not replayed, and the shard is anchored again.
     match target.reanchor_fence().await {
         ReanchorAttempt::Take(fence) => {
             crate::worker_execution::recovery_kind(crate::recovery_turns::RecoveryKind::Reanchor);
-            let result =
-                yielded(reanchor_shard_at_fence(syncer, filter, fence, target, turn).await);
+            let result = handed_back(reanchor_shard_at_fence(syncer, filter, fence, target).await);
             match &result {
                 Ok(ShardRecoveryProgress::NotReady(reason)) => {
                     target.reanchor_failed((*reason).to_string())
                 }
-                Ok(ShardRecoveryProgress::Yielded) => target.reanchor_yielded(),
+                Ok(
+                    ShardRecoveryProgress::Yielded
+                    | ShardRecoveryProgress::Deferred(TREE_SYNCS_FULL),
+                ) => target.reanchor_yielded(),
                 Err(error) => target.reanchor_failed(error.to_string()),
                 Ok(_) => {}
             }
@@ -1046,7 +1183,7 @@ pub(crate) async fn recover_shard_from_latest(
     // successor's start refused the state, every 10 s for good (…091f80 at
     // frame 4693, 2026-10-23).
     if let Some(mismatch) = target.sealed_state_mismatch().await {
-        return yielded(install_sealed_state(syncer, filter, mismatch, target).await);
+        return handed_back(install_sealed_state(&syncer, filter, mismatch, target).await);
     }
     let sync_wait = &GlobalSyncWait::default();
     let local = replayed_lineage(filter, local, target).await;
@@ -1061,13 +1198,14 @@ pub(crate) async fn recover_shard_from_latest(
         let committed_tip = target.committed_tip().await;
         let (started, from, replay_us) =
             (Instant::now(), target.materialized(), &AtomicU64::new(0));
-        let load = turn
+        let load = syncer
+            .turn
             .as_ref()
             .map(crate::recovery_turns::Turn::replay_load)
             .unwrap_or_default();
         let costs_before = target.replay_costs();
         // Replaying reads no archive: the turn serves the queue meanwhile.
-        let (lending, took_back_us) = (turn.as_ref(), &AtomicU64::new(0));
+        let (lending, took_back_us) = (syncer.turn.as_ref(), &AtomicU64::new(0));
         let (mut materialized, mut batches) = (from, 0);
         // A batch short of its target replayed all its frames: each frame
         // advances the replay or fails it.
@@ -1086,7 +1224,7 @@ pub(crate) async fn recover_shard_from_latest(
         };
         let replay = loop {
             let replayed = replay_shard_from(
-                syncer,
+                &syncer,
                 filter,
                 local.clone(),
                 materialized,
@@ -1152,12 +1290,22 @@ pub(crate) async fn recover_shard_from_latest(
         };
         let replay_ms = replay_us.load(Ordering::Relaxed) / 1000;
         let turn_back_ms = took_back_us.load(Ordering::Relaxed) / 1000;
+        let fetch_ms = (started.elapsed().as_millis() as u64)
+            .saturating_sub(replay_ms)
+            .saturating_sub(turn_back_ms);
+        let frames = replay.materialized.saturating_sub(from);
+        // The demand the node's turns follow.
+        if let Some(held) = syncer.turn.as_ref() {
+            held.replayed(
+                frames,
+                std::time::Duration::from_millis(fetch_ms),
+                replay.archive_tip,
+            );
+        }
         let turn = ReplayTurn {
-            frames: replay.materialized.saturating_sub(from),
+            frames,
             batches,
-            fetch_ms: (started.elapsed().as_millis() as u64)
-                .saturating_sub(replay_ms)
-                .saturating_sub(turn_back_ms),
+            fetch_ms,
             replay_ms,
             turn_back_ms,
             behind: replay.materialized < replay.target,
@@ -1210,7 +1358,7 @@ pub(crate) async fn recover_shard_from_latest(
     let committed_tip = target.committed_tip().await;
     recovery_phase("fetching_checkpoint");
     let synced = sync_shard_from_latest_attested(
-        syncer,
+        &syncer,
         filter,
         None,
         &anchors,
@@ -1233,10 +1381,7 @@ pub(crate) async fn recover_shard_from_latest(
     )
     .await;
     match synced {
-        Err(error) if crate::worker_execution::turn_spent(&error) => {
-            Ok(ShardRecoveryProgress::Yielded)
-        }
-        Err(error) => Err(error),
+        Err(error) => handed_back(Err(error)),
         Ok(ShardSyncResult::Anchored {
             anchor,
             predecessor,
@@ -1248,7 +1393,7 @@ pub(crate) async fn recover_shard_from_latest(
             recovery_phase("installing_checkpoint");
             // The trees are in; the engine's installation reads none from an
             // archive, and its own in-flight guard keeps another install out.
-            drop(turn);
+            drop(syncer);
             target.install(anchor, predecessor).await?;
             Ok(ShardRecoveryProgress::Anchored { frame })
         }
@@ -1308,12 +1453,21 @@ async fn install_sealed_state(
     })
 }
 
-/// A tree sync that handed its turn back ([`crate::worker_execution::turn_spent`])
-/// as the outcome it is.
-fn yielded(result: Result<ShardRecoveryProgress>) -> Result<ShardRecoveryProgress> {
+/// Whether `error` is a tree sync that found no room ([`CountedSyncs`]).
+fn tree_syncs_full(error: &quil_types::error::QuilError) -> bool {
+    matches!(error, quil_types::error::QuilError::ExecutionUnavailable(m) if m == TREE_SYNCS_FULL)
+}
+
+/// A tree sync that handed its turn back, at the hold limit
+/// ([`crate::worker_execution::turn_spent`]) or for want of room
+/// ([`CountedSyncs`]), as the outcome it is.
+fn handed_back(result: Result<ShardRecoveryProgress>) -> Result<ShardRecoveryProgress> {
     match result {
         Err(error) if crate::worker_execution::turn_spent(&error) => {
             Ok(ShardRecoveryProgress::Yielded)
+        }
+        Err(error) if tree_syncs_full(&error) => {
+            Ok(ShardRecoveryProgress::Deferred(TREE_SYNCS_FULL))
         }
         other => other,
     }
@@ -1324,7 +1478,8 @@ fn yielded(result: Result<ShardRecoveryProgress>) -> Result<ShardRecoveryProgres
 /// back at the hold limit ([`ShardRecoveryProgress::Yielded`]) queues again
 /// in its first arrival's place, taking at most every other turn while
 /// others wait (`recovery_turns::TurnQueue::next`), and resumes from the
-/// leaves it installed. A replay whose turn ended behind its target keeps
+/// leaves it installed; so does one whose tree sync had no room
+/// ([`TREE_SYNCS_FULL`]). A replay whose turn ended behind its target keeps
 /// that place for the worker's next recovery of the shard
 /// (`SharedWorkerExecution::keep_replay_ticket`), unless its successor is
 /// blocked, which goes first regardless: requeued last instead, a voting
@@ -1368,6 +1523,8 @@ pub(crate) async fn recover_in_turns(
 ) -> Result<ShardRecoveryProgress> {
     use crate::recovery_turns::{Claim, RecoveryKind};
     let mut ticket = execution.take_replay_ticket(filter);
+    // Of an earlier recovery, withdrawn while it waited.
+    execution.set_tree_sync_waits(false);
     loop {
         let installs = match lineage() {
             Ok(None) => true,
@@ -1461,7 +1618,10 @@ pub(crate) async fn recover_in_turns(
                 execution.keep_replay_ticket(filter, ticket);
             }
         }
-        if !matches!(result, Ok(ShardRecoveryProgress::Yielded)) {
+        if !matches!(
+            result,
+            Ok(ShardRecoveryProgress::Yielded | ShardRecoveryProgress::Deferred(TREE_SYNCS_FULL))
+        ) {
             return result;
         }
         if !target.running() {
@@ -1529,11 +1689,10 @@ fn on_this_node(
 /// below it and replays it. Nothing is inherited unpinned: without an
 /// archive that serves the anchor and its state, the shard waits.
 async fn reanchor_shard_at_fence(
-    syncer: &dyn ProverTreeSyncer,
+    syncer: CountedSyncs<'_>,
     filter: &[u8],
     fence: u64,
     target: &dyn ShardRecoveryTarget,
-    turn: Option<crate::recovery_turns::Turn<'_>>,
 ) -> Result<ShardRecoveryProgress> {
     use crate::worker_execution::recovery_phase;
     recovery_phase("fetching_checkpoint");
@@ -1564,7 +1723,7 @@ async fn reanchor_shard_at_fence(
         return Ok(ShardRecoveryProgress::NotReady(REANCHOR_UNAVAILABLE));
     };
     let Some((anchor, predecessor)) =
-        authenticated_anchor(syncer, filter, frame, Some(committed), &mut validate).await?
+        authenticated_anchor(&syncer, filter, frame, Some(committed), &mut validate).await?
     else {
         return Ok(ShardRecoveryProgress::NotReady(REANCHOR_REFUSED));
     };
@@ -1578,7 +1737,7 @@ async fn reanchor_shard_at_fence(
         return Ok(ShardRecoveryProgress::NotReady(REANCHOR_UNAVAILABLE));
     }
     recovery_phase("installing_checkpoint");
-    drop(turn);
+    drop(syncer);
     target
         .install(anchor, predecessor)
         .await
@@ -2417,7 +2576,12 @@ where
                     Ok(false) => {
                         "the archive does not hold it or the synced roots differ".to_string()
                     }
-                    Err(error) if crate::worker_execution::turn_spent(&error) => return Err(error),
+                    Err(error)
+                        if crate::worker_execution::turn_spent(&error)
+                            || tree_syncs_full(&error) =>
+                    {
+                        return Err(error)
+                    }
                     Err(error) => error.to_string(),
                 };
                 unsynced = Some((source, roots, failure));

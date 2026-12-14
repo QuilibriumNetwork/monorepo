@@ -235,6 +235,9 @@ pub struct SharedWorkerExecution {
     lagging_voter: Arc<AtomicBool>,
     /// This worker's seat departs, and its recovery is more than a gap fill.
     departing: Arc<AtomicBool>,
+    /// This worker's last turn came to a tree sync while tree syncs held
+    /// all the turns they may.
+    tree_sync_waits: Arc<AtomicBool>,
     /// The queue place of this worker's last replay, kept while it ended
     /// behind its target: `(filter, ticket)`.
     replay_ticket: Arc<Mutex<Option<(Vec<u8>, u64)>>>,
@@ -344,6 +347,18 @@ impl SharedWorkerExecution {
     /// queue each time it grants a turn.
     pub(crate) fn departing_flag(&self) -> Arc<AtomicBool> {
         self.departing.clone()
+    }
+
+    /// Whether this worker's next turn syncs trees, as its last one found
+    /// (`recovery_turns::Turn::sync_tree`).
+    pub(crate) fn set_tree_sync_waits(&self, waits: bool) {
+        self.tree_sync_waits.store(waits, Ordering::Relaxed);
+    }
+
+    /// The flag behind [`Self::set_tree_sync_waits`], read by the recovery
+    /// turn queue each time it grants a turn.
+    pub(crate) fn tree_sync_waits_flag(&self) -> Arc<AtomicBool> {
+        self.tree_sync_waits.clone()
     }
 
     /// The archive recovery attempts this worker made, deferred ones apart

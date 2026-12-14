@@ -33,13 +33,26 @@
 //! A turn bounds archive reads; a replay spends much of its turn on none, in
 //! its own engine or waiting out this node's GLOBAL state sync. While it does
 //! it lends the turn to the queue ([`lent_during`]) and takes the next one
-//! that ends to fetch its next frame: archive reads stay at [`RECOVERY_TURNS`]
-//! at once and at most [`MAX_LENT_TURNS`] more workers replay beside them. With
+//! that ends to fetch its next frame: archive reads stay at the turns granted
+//! and a few more workers replay beside them ([`State::sizing`]). With
 //! both turns kept through local work, 47 to 52 waiters on a node waited 10
 //! to 80 minutes for batches taking 25 to 58 s (2026-11-03), 61 to 85% of it
 //! local.
+//!
+//! The turns follow the node's replay demand ([`State::sizing`]): enough to
+//! fetch half again the frames its replaying seats' shards produce, at the
+//! archives' measured answer time, from [`RECOVERY_TURNS`] up to
+//! [`ARCHIVE_SHARE`] per archive picked from now that answers without busy
+//! or slow reads ([`ArchiveShare`]), at most [`MAX_RECOVERY_TURNS`]. The
+//! added turns serve replays only: tree syncs of every kind together hold at
+//! most [`RECOVERY_TURNS`], each counted as it starts ([`Turn::sync_tree`]).
+//! Two turns fetched
+//! about 6 frames a second, and on a node holding over 100 seats whose shards
+//! each produce a frame about every 11 s, the queue held 100 or more
+//! waiters and their gaps grew. A node whose demand outgrows the most turns
+//! it may take says so ([`Outgrowth`]).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -47,15 +60,71 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::prover_tree_syncer::ArchivePicker;
 use crate::worker_execution::SharedWorkerExecution;
 
-/// Archive shard recoveries this process runs at once.
+/// Archive shard recoveries this process runs at once, at least.
 pub(crate) const RECOVERY_TURNS: usize = 2;
 
-/// Turns lent out at once ([`lent_during`]): how many more workers than
-/// [`RECOVERY_TURNS`] may be in a replay. Each replays on its own worker
-/// thread and store, on the node's disk. Past this a replay keeps its turn
-/// through its local work, as before lending existed.
+/// Archive shard recoveries this process runs at once, at most, however
+/// many of its seats replay.
+pub(crate) const MAX_RECOVERY_TURNS: usize = 8;
+
+/// The most shard recovery reads this process makes of one archive at once
+/// while another has room ([`ArchiveShare`]): the two turns a node took in
+/// all before turns followed its demand.
+pub(crate) const ARCHIVE_SHARE: usize = 2;
+
+/// Turns kept per turn the replaying seats' frames need: room for their
+/// backlog beside the frames their shards add.
+const TURN_MARGIN: f64 = 1.5;
+
+/// How long a seat counts as replaying after it last waited for or held a
+/// replay turn.
+const DEMAND_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// The least span of a shard frame rate sample: about 27 frames at one per
+/// 11 s.
+const RATE_SPAN: Duration = Duration::from_secs(5 * 60);
+
+/// Weights of the newest sample in the averages of the shard frame rate and
+/// of the archive time per frame: one in four, and one in eight.
+const RATE_WEIGHT: f64 = 4.0;
+const FETCH_WEIGHT: f64 = 8.0;
+
+/// A read is slow past this many times its archive's mean answer time, once
+/// that mean averages [`BASELINE_READS`] reads; each later one weighs one in
+/// [`BASELINE_WEIGHT`], so a run of slow reads hardly moves the mean it is
+/// held against.
+const SLOW_READ: f64 = 2.0;
+const BASELINE_READS: u32 = 8;
+const BASELINE_WEIGHT: f64 = 64.0;
+
+/// Slow reads in a row that cut an archive's share. A lone one is a normal
+/// latency tail: with one read in 20 slow, four in a row come about once in
+/// 160,000 reads, while an overloaded archive answers so within seconds.
+const SLOW_RUN: u32 = 4;
+
+/// How long an archive answers without a cut before its share grows by one.
+const SHARE_REGROWS: Duration = Duration::from_secs(60);
+
+/// How long an archive this process read none of stays known.
+const ARCHIVE_FORGOTTEN: Duration = Duration::from_secs(60 * 60);
+
+/// How often the measured demand is pruned of lapsed seats and archives.
+const PRUNE_EVERY: Duration = Duration::from_secs(1);
+
+/// How long demand past the most turns lasts before it warns, how often it
+/// warns again, and how often a change of the turns is logged at most.
+const OUTGROWN_AFTER: Duration = Duration::from_secs(60);
+const OUTGROWN_REPEAT: Duration = Duration::from_secs(10 * 60);
+const RESIZE_LOGGED_EVERY: Duration = Duration::from_secs(60);
+
+/// Turns lent out at once ([`lent_during`]), at least: how many more
+/// workers than the turns may be in a replay. Each replays on its own
+/// worker thread and store, on the node's disk. Past the turns' lending
+/// limit ([`State::sizing`]) a replay keeps its turn through its local
+/// work, as before lending existed.
 pub(crate) const MAX_LENT_TURNS: usize = 6;
 
 /// Turns in a row that may go past the longest waiter to replays and
@@ -77,7 +146,7 @@ pub(crate) const BLOCKED_TURN_BUDGET: Duration = Duration::from_secs(5 * 60);
 /// 1,024-leaf chunk, held both turns for hours while 89 to 143 workers
 /// waited, the first for 7.5 hours, and blocked successor sessions never
 /// started. A handed-back turn goes to the next waiter: archive reads stay
-/// at [`RECOVERY_TURNS`] at once.
+/// at the turns granted.
 pub(crate) const MAX_TURN_HOLD: Duration = Duration::from_secs(10 * 60);
 
 /// The most frames a worker whose seat departs may trail its known
@@ -180,6 +249,9 @@ struct Priority {
     /// (`SharedWorkerExecution::set_departing`): it waits while any seat
     /// the node keeps waits.
     departing: Arc<AtomicBool>,
+    /// Its last turn came to a tree sync with no room for it
+    /// (`SharedWorkerExecution::tree_sync_waits_flag`).
+    tree_sync: Arc<AtomicBool>,
     /// It holds frames of its shard, so its turn replays at most a few
     /// batches onto them (or re-anchors at a fence) rather than installing a
     /// checkpoint, about half an hour per million leaves.
@@ -207,6 +279,14 @@ impl Priority {
     /// blocked successor's install counts, an owed re-anchor does not.
     fn installs(&self) -> bool {
         self.rank() >= 2
+    }
+
+    /// Its turn syncs a shard's trees: an install, an owed re-anchor, or
+    /// what its last turn had no room for.
+    fn syncs_trees(&self) -> bool {
+        self.installs()
+            || self.reanchor.load(Ordering::Relaxed)
+            || self.tree_sync.load(Ordering::Relaxed)
     }
 }
 
@@ -236,6 +316,11 @@ impl<T> Waiter<T> {
         self.priority.installs()
     }
 
+    /// Its turn would sync trees ([`Priority::syncs_trees`]).
+    fn syncs_trees(&self) -> bool {
+        self.priority.syncs_trees()
+    }
+
     /// Its seat departs and it needs more than a gap fill
     /// ([`DEPARTING_GAP_FILL_FRAMES`]): it waits while any other waits.
     fn departing(&self) -> bool {
@@ -249,10 +334,14 @@ impl<T> Waiter<T> {
 struct TurnQueue<T> {
     /// Turns in all.
     turns: usize,
+    /// The turns it began with; those past it serve replays.
+    least: usize,
     free: usize,
     /// Turns held by checkpoint installs ([`Priority::installs`], as judged
     /// when granted).
     installs: usize,
+    /// Turns not granted as installs that sync trees ([`Self::sync_tree`]).
+    tree_syncs: usize,
     next_id: u64,
     next_ticket: u64,
     /// Turns granted in a row past the longest waiter.
@@ -266,14 +355,21 @@ struct TurnQueue<T> {
     /// before every waiter, or the workers lent to would keep their fetches
     /// from those already part way through a batch.
     returning: VecDeque<(u64, T)>,
+    /// Turns cut while held ([`Self::resize`]): the next that end go to
+    /// nobody.
+    owed: usize,
+    /// The most turns lent out at once.
+    lend: usize,
 }
 
 impl<T> TurnQueue<T> {
     const fn new(turns: usize) -> Self {
         Self {
             turns,
+            least: turns,
             free: turns,
             installs: 0,
+            tree_syncs: 0,
             next_id: 0,
             next_ticket: 0,
             bypassed: 0,
@@ -281,13 +377,76 @@ impl<T> TurnQueue<T> {
             waiters: VecDeque::new(),
             lent: 0,
             returning: VecDeque::new(),
+            owed: 0,
+            lend: MAX_LENT_TURNS,
         }
     }
 
+    /// Grant `turns` in all and lend at most `lend` at once. Added turns go
+    /// to the waiters at once, as ended turns would (returned); a cut takes
+    /// free turns first, then the next turns that end ([`Self::owed`]).
+    fn resize(&mut self, turns: usize, lend: usize) -> Vec<(T, bool)> {
+        self.lend = lend;
+        if turns >= self.turns {
+            let added = turns - self.turns;
+            let paid = added.min(self.owed);
+            self.owed -= paid;
+            self.free += added - paid;
+        } else {
+            let cut = self.turns - turns;
+            let taken = cut.min(self.free);
+            self.free -= taken;
+            self.owed += cut - taken;
+        }
+        self.turns = turns;
+        let mut grants = Vec::new();
+        while self.free > 0 && !(self.waiters.is_empty() && self.returning.is_empty()) {
+            self.free -= 1;
+            // None while only installs past their cap wait: it stays free.
+            let Some(grant) = self.next(false) else {
+                break;
+            };
+            grants.push(grant);
+        }
+        grants
+    }
+
+    /// The most turns installs hold while replays wait, or while the turns
+    /// are past [`Self::least`]: all but one of the least, and at least one.
+    fn install_cap(&self) -> usize {
+        self.least.saturating_sub(1).max(1)
+    }
+
+    /// The turns are past the least, for the node's replays, and installs
+    /// hold all they may of them.
+    fn installs_capped(&self) -> bool {
+        self.turns > self.least && self.installs >= self.install_cap()
+    }
+
+    /// Past the least turns, or before a cut back to them is through, tree
+    /// syncs of every kind hold as many turns as the least. The turns past
+    /// them are there for replays, and a tree sync may hold one for
+    /// [`MAX_TURN_HOLD`]. The bound is the least and not
+    /// [`Self::install_cap`], which is for installs alone: with both, one
+    /// turn stays that no install can take, so an owed re-anchor, or a
+    /// blocked successor's sealed state, never waits behind installs only.
+    fn tree_syncs_full(&self) -> bool {
+        (self.turns > self.least || self.owed > 0) && self.installs + self.tree_syncs >= self.least
+    }
+
+    /// The holder of a turn not granted as an install begins a tree sync;
+    /// false, and nothing counted, while tree syncs hold all they may
+    /// ([`Self::tree_syncs_full`]).
+    fn sync_tree(&mut self) -> bool {
+        let room = !self.tree_syncs_full();
+        self.tree_syncs += usize::from(room);
+        room
+    }
+
     /// Whether a holder may lend its turn now: someone could use it, and
-    /// fewer than [`MAX_LENT_TURNS`] are out.
+    /// fewer than [`Self::lend`] are out.
     fn may_lend(&self) -> bool {
-        self.lent < MAX_LENT_TURNS && !(self.waiters.is_empty() && self.returning.is_empty())
+        self.lent < self.lend && !(self.waiters.is_empty() && self.returning.is_empty())
     }
 
     /// A holder back from local work asks for a turn: taken if one is free,
@@ -333,10 +492,12 @@ impl<T> TurnQueue<T> {
         self.next(false).map(|(grant, _install)| grant)
     }
 
-    /// Take a free turn when nobody waits, and return whether it installs;
-    /// otherwise queue `grant`, at the place of `ticket` when it has one, and
-    /// return its id. Also returns its ticket: `ticket`, or a new one after
-    /// every other.
+    /// Take a free turn when nobody waits, unless it is an install past
+    /// [`Self::installs_capped`] or a tree sync past
+    /// [`Self::tree_syncs_full`], and return whether it installs; otherwise
+    /// queue `grant`, at the place of `ticket` when it has one, and return
+    /// its id. Also returns its ticket: `ticket`, or a new one after every
+    /// other.
     fn take_or_requeue(
         &mut self,
         priority: Priority,
@@ -350,9 +511,11 @@ impl<T> TurnQueue<T> {
             self.next_ticket += 1;
             self.next_ticket - 1
         });
-        if self.free > 0 && self.waiters.is_empty() {
+        let install = priority.installs();
+        let held_back =
+            install && self.installs_capped() || priority.syncs_trees() && self.tree_syncs_full();
+        if self.free > 0 && self.waiters.is_empty() && !held_back {
             self.free -= 1;
-            let install = priority.installs();
             self.installs += usize::from(install);
             return (ticket, Ok(install));
         }
@@ -378,9 +541,10 @@ impl<T> TurnQueue<T> {
         (ticket, Err(id))
     }
 
-    /// A turn ended: the waiter it goes to, or none (the turn is free). The
-    /// first waiter of the lowest [`Waiter::rank`] goes first, unless
-    /// [`PRIORITY_RUN`] turns in a row already went past the longest waiter.
+    /// A turn ended: the waiter it goes to, or none (the turn is free, or
+    /// was cut: [`Self::owed`]). The first waiter of the lowest
+    /// [`Waiter::rank`] goes first, unless [`PRIORITY_RUN`] turns in a row
+    /// already went past the longest waiter.
     /// A departing seat's waiter ([`Waiter::departing`]) goes only once no
     /// other waits, whatever its rank, and the longest waiter is that of
     /// the seats the node keeps: a departing seat still votes until it
@@ -405,10 +569,24 @@ impl<T> TurnQueue<T> {
     /// take it takes it at once. A queue of one turn reserves nothing: its
     /// installs would never run.
     ///
+    /// Turns past [`Self::least`] are there for replays: installs hold at
+    /// most as many of them all as they may of the least
+    /// ([`Self::install_cap`]), even with no replay waiting, or eight
+    /// installs would read trees from the archives at once, and a cut back to
+    /// the least could leave only installs. A turn no other waiter wants
+    /// stays free. Re-anchors and installs of sealed state are tree syncs
+    /// too, of the same length: with installs they hold at most the least
+    /// turns ([`Self::tree_syncs_full`]), and one passed over for that lets
+    /// the others go in their order.
+    ///
     /// `ended_install`: the turn that ended was an install's. Returns the
     /// waiter's grant and whether its turn installs.
     fn next(&mut self, ended_install: bool) -> Option<(T, bool)> {
         self.installs = self.installs.saturating_sub(usize::from(ended_install));
+        if self.owed > 0 {
+            self.owed -= 1;
+            return None;
+        }
         if let Some((_, grant)) = self.returning.pop_front() {
             return Some((grant, false));
         }
@@ -416,18 +594,29 @@ impl<T> TurnQueue<T> {
             self.free += 1;
             return None;
         }
-        let keeps = self.waiters.iter().any(|w| !w.departing());
-        let candidate = |w: &Waiter<T>| !(keeps && w.departing());
-        let reserve = self.turns >= 2
-            && self.installs + 1 >= self.turns
-            && self.waiters.iter().any(|w| candidate(w) && !w.installs());
-        let open = |w: &Waiter<T>| candidate(w) && !(reserve && w.installs());
-        let skip_resumed = self.after_resumed && self.waiters.iter().any(|w| open(w) && !w.resumed);
-        let eligible = |w: &Waiter<T>| open(w) && !(skip_resumed && w.resumed);
-        let longest = self
+        let capped = self.installs_capped();
+        let full = self.tree_syncs_full();
+        let held_back = |w: &Waiter<T>| capped && w.installs() || full && w.syncs_trees();
+        let keeps = self
             .waiters
             .iter()
-            .position(|w| candidate(w) && !(skip_resumed && w.resumed));
+            .any(|w| !(w.departing() || held_back(w)));
+        let candidate = |w: &Waiter<T>| !(keeps && w.departing());
+        let reserve = capped
+            || self.least >= 2
+                && self.installs >= self.install_cap()
+                && self.waiters.iter().any(|w| candidate(w) && !w.installs());
+        let open = |w: &Waiter<T>| candidate(w) && !(reserve && w.installs()) && !held_back(w);
+        if !self.waiters.iter().any(open) {
+            self.free += 1;
+            return None;
+        }
+        let skip_resumed = self.after_resumed && self.waiters.iter().any(|w| open(w) && !w.resumed);
+        let eligible = |w: &Waiter<T>| open(w) && !(skip_resumed && w.resumed);
+        let longest = self.waiters.iter().position(|w| {
+            let sync_waits = full && w.syncs_trees() && !w.installs();
+            candidate(w) && !sync_waits && !(skip_resumed && w.resumed)
+        });
         let first = self.waiters.iter().position(eligible).unwrap_or(0);
         let pick = if self.bypassed < PRIORITY_RUN {
             self.waiters
@@ -635,12 +824,318 @@ impl std::fmt::Display for HolderView {
     }
 }
 
+/// The replay demand the turns follow ([`State::sizing`]), as measured.
+#[derive(Debug)]
+struct Demand {
+    /// Seats replaying, by core (a core works one shard at a time), and when
+    /// each last waited for or held a replay turn.
+    seats: BTreeMap<u32, Instant>,
+    /// Each shard's archive tip as its frame rate sample started.
+    tips: BTreeMap<Vec<u8>, (u64, Instant)>,
+    /// Frames a shard produces per second, averaged over shards' samples.
+    rate: Option<f64>,
+    /// Seconds of archive reads a replay's turn spends per frame.
+    fetch: Option<f64>,
+    pruned: Option<Instant>,
+}
+
+impl Demand {
+    const fn new() -> Self {
+        Self {
+            seats: BTreeMap::new(),
+            tips: BTreeMap::new(),
+            rate: None,
+            fetch: None,
+            pruned: None,
+        }
+    }
+
+    /// `core`'s seat waits for or holds a replay turn at `now`.
+    fn replaying(&mut self, core: u32, now: Instant) {
+        self.seats.insert(core, now);
+    }
+
+    /// Whether the seats and archives are due a prune at `now`.
+    fn prune_due(&self, now: Instant) -> bool {
+        self.pruned
+            .is_none_or(|at| now.saturating_duration_since(at) >= PRUNE_EVERY)
+    }
+
+    /// Drop the seats that replayed last before [`DEMAND_WINDOW`], and the
+    /// lapsed frame rate samples.
+    fn prune(&mut self, now: Instant) {
+        self.seats
+            .retain(|_, at| now.saturating_duration_since(*at) < DEMAND_WINDOW);
+        self.tips
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < ARCHIVE_FORGOTTEN);
+        self.pruned = Some(now);
+    }
+
+    /// A replay of `filter` fetched `frames` frames in `fetch` of its turn
+    /// and found the shard's archive tip at `tip`: a shard's frame rate is
+    /// sampled over at least [`RATE_SPAN`] of its tips.
+    fn replayed(
+        &mut self,
+        filter: &[u8],
+        frames: u64,
+        fetch: Duration,
+        tip: Option<u64>,
+        now: Instant,
+    ) {
+        if frames > 0 {
+            let sample = fetch.as_secs_f64() / frames as f64;
+            self.fetch = Some(averaged(self.fetch, sample, FETCH_WEIGHT));
+        }
+        let Some(tip) = tip else {
+            return;
+        };
+        match self.tips.get(filter) {
+            Some(&(from, since)) if tip >= from => {
+                let span = now.saturating_duration_since(since);
+                if span >= RATE_SPAN {
+                    let sample = (tip - from) as f64 / span.as_secs_f64();
+                    self.rate = Some(averaged(self.rate, sample, RATE_WEIGHT));
+                    self.tips.insert(filter.to_vec(), (tip, now));
+                }
+            }
+            _ => {
+                self.tips.insert(filter.to_vec(), (tip, now));
+            }
+        }
+    }
+}
+
+/// `old` moved one `weight`th of the way to `sample`; `sample` without one.
+fn averaged(old: Option<f64>, sample: f64, weight: f64) -> f64 {
+    old.map_or(sample, |old| old + (sample - old) / weight)
+}
+
+/// An archive's share of this process's shard recovery reads: at most
+/// [`ARCHIVE_SHARE`] at once while another archive has room, halved by a
+/// failed read (a busy answer, a refusal) or [`SLOW_RUN`] reads in a row
+/// slower than [`SLOW_READ`] times its mean, never below one, and grown by
+/// one per [`SHARE_REGROWS`] without a cut. The turns stay within the sum of
+/// the shares of the archives picked from now ([`ArchivePicker::takes`]): a
+/// turn added for one passed over would read from the others.
+#[derive(Debug)]
+struct ArchiveShare {
+    share: usize,
+    /// Its reads in flight.
+    reading: usize,
+    /// Its answered reads' mean time in seconds, and how many it averages.
+    mean: Option<(f64, u32)>,
+    /// Its slow reads in a row.
+    slow: u32,
+    /// Its last cut or growth.
+    steady_since: Instant,
+    last_read: Instant,
+}
+
+/// How a read of an archive ended ([`ArchiveRead`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadEnd {
+    Answered,
+    /// A busy answer, a refusal, an error.
+    Failed,
+    /// The read's caller gave up on it or stopped.
+    GivenUp,
+    /// Over, with nothing to tell about the archive.
+    Released,
+}
+
+impl ArchiveShare {
+    fn new(now: Instant) -> Self {
+        Self {
+            share: ARCHIVE_SHARE,
+            reading: 0,
+            mean: None,
+            slow: 0,
+            steady_since: now,
+            last_read: now,
+        }
+    }
+
+    /// Its share at `now`, grown by one per [`SHARE_REGROWS`] since its
+    /// last cut or growth.
+    fn share(&mut self, now: Instant) -> usize {
+        if self.share < ARCHIVE_SHARE {
+            let grown = (now.saturating_duration_since(self.steady_since).as_secs()
+                / SHARE_REGROWS.as_secs())
+            .min(ARCHIVE_SHARE as u64) as u32;
+            if grown > 0 {
+                self.share = (self.share + grown as usize).min(ARCHIVE_SHARE);
+                self.steady_since += SHARE_REGROWS * grown;
+            }
+        }
+        self.share
+    }
+
+    fn cut(&mut self, now: Instant) {
+        self.share = (self.share(now) / 2).max(1);
+        self.steady_since = now;
+        self.slow = 0;
+    }
+
+    /// `other` is the same archive under another name: both's reads, and
+    /// the smaller share, or a cut would end with the first handshake.
+    fn merge(&mut self, mut other: Self, now: Instant) {
+        if other.share(now) < self.share(now) {
+            self.share = other.share;
+            self.steady_since = other.steady_since;
+        }
+        self.reading += other.reading;
+        self.slow = self.slow.max(other.slow);
+        self.last_read = self.last_read.max(other.last_read);
+        let reads = |mean: Option<(f64, u32)>| mean.map_or(0, |(_, reads)| reads);
+        if reads(other.mean) > reads(self.mean) {
+            self.mean = other.mean;
+        }
+    }
+
+    /// A read whose request was sent at `asked`, once connected, ended at
+    /// `now`.
+    fn ended(&mut self, end: ReadEnd, asked: Option<Instant>, now: Instant) {
+        self.reading = self.reading.saturating_sub(1);
+        self.last_read = now;
+        match end {
+            ReadEnd::Released => return,
+            ReadEnd::Failed => {
+                self.cut(now);
+                return;
+            }
+            ReadEnd::GivenUp | ReadEnd::Answered => {}
+        }
+        let Some(asked) = asked else {
+            return;
+        };
+        let secs = now.saturating_duration_since(asked).as_secs_f64();
+        let slow = self
+            .mean
+            .is_some_and(|(mean, reads)| reads >= BASELINE_READS && secs > SLOW_READ * mean);
+        if end == ReadEnd::Answered {
+            let (mean, reads) = self.mean.unwrap_or((secs, 0));
+            let reads = reads.saturating_add(1);
+            let weight = if reads <= BASELINE_READS {
+                f64::from(reads)
+            } else {
+                BASELINE_WEIGHT
+            };
+            self.mean = Some((averaged(Some(mean), secs, weight), reads));
+            if !slow {
+                self.slow = 0;
+            }
+        }
+        if slow {
+            self.slow += 1;
+            if self.slow >= SLOW_RUN {
+                self.cut(now);
+            }
+        }
+    }
+}
+
+/// The turns the measured demand asks for ([`State::sizing`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sizing {
+    turns: usize,
+    /// The most turns the archives' shares allow.
+    most: usize,
+    /// Turns lent out at once, at most.
+    lend: usize,
+    seats: usize,
+    archives: usize,
+    shares: usize,
+    rate: Option<f64>,
+    fetch: Option<f64>,
+}
+
+impl Sizing {
+    /// The replaying seats' shards produce more frames per second than the
+    /// turns fetch at the archives' measured answer time: the queue cannot
+    /// drain.
+    fn outgrown(&self) -> bool {
+        match (self.rate, self.fetch) {
+            (Some(rate), Some(fetch)) if fetch > 0.0 => {
+                self.seats as f64 * rate > self.turns as f64 / fetch
+            }
+            _ => false,
+        }
+    }
+
+    /// Frames per second the turns fetch at the measured answer time.
+    fn throughput(&self) -> f64 {
+        self.fetch
+            .filter(|fetch| *fetch > 0.0)
+            .map_or(0.0, |fetch| self.turns as f64 / fetch)
+    }
+}
+
+/// What an [`Outgrowth`] change logs.
+#[derive(Debug, PartialEq, Eq)]
+enum OutgrowthLog {
+    /// Demand past the turns for `duration`: at [`OUTGROWN_AFTER`], then at
+    /// most every [`OUTGROWN_REPEAT`].
+    Outgrown { duration: Duration },
+    /// The turns keep up again after a warned period of `duration`.
+    Ended { duration: Duration },
+}
+
+/// A period whose replay demand the turns cannot serve
+/// ([`Sizing::outgrown`]).
+#[derive(Debug)]
+struct Outgrowth {
+    since: Option<Instant>,
+    warned: Option<Instant>,
+}
+
+impl Outgrowth {
+    const fn new() -> Self {
+        Self {
+            since: None,
+            warned: None,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, outgrown: bool) -> Option<OutgrowthLog> {
+        if !outgrown {
+            let since = self.since.take();
+            return self.warned.take().map(|_| OutgrowthLog::Ended {
+                duration: since
+                    .map_or(Duration::ZERO, |since| now.saturating_duration_since(since)),
+            });
+        }
+        let since = *self.since.get_or_insert(now);
+        let duration = now.saturating_duration_since(since);
+        if duration < OUTGROWN_AFTER
+            || self
+                .warned
+                .is_some_and(|at| now.saturating_duration_since(at) < OUTGROWN_REPEAT)
+        {
+            return None;
+        }
+        self.warned = Some(now);
+        Some(OutgrowthLog::Outgrown { duration })
+    }
+}
+
+/// The cores this process may use, which lent replays run on.
+fn cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
 /// What a queue change logs.
 #[derive(Debug, Default)]
 struct Logged {
+    /// The turns now.
+    turns: usize,
     saturation: Option<(SaturationLog, QueueLoad, Vec<HolderView>)>,
     /// Holders that just passed [`overdue_after`] while workers wait.
     overruns: Vec<(HolderView, usize)>,
+    /// The turns changed since last logged ([`RESIZE_LOGGED_EVERY`]), from
+    /// the count given.
+    resized: Option<(usize, Sizing)>,
+    outgrowth: Option<(OutgrowthLog, Sizing)>,
 }
 
 /// The place of a claim withdrawn while it waited ([`Queued`]), kept for
@@ -654,6 +1149,15 @@ struct KeptPlace {
     since: Instant,
 }
 
+/// An endpoint archives are read at.
+struct Endpoint {
+    /// Its archive's key in [`State::archives`]: the endpoint itself until
+    /// the archive's identity is known ([`State::name_archives`]).
+    archive: String,
+    /// Who picked it last.
+    picker: Arc<dyn ArchivePicker>,
+}
+
 struct State {
     queue: TurnQueue<oneshot::Sender<bool>>,
     saturation: Saturation,
@@ -661,9 +1165,166 @@ struct State {
     next_holder: u64,
     /// Places of withdrawn claims, at most one per core and shard.
     kept: Vec<KeptPlace>,
+    /// The fewest turns.
+    least: usize,
+    demand: Demand,
+    /// The archives read, by [`Endpoint::archive`].
+    archives: BTreeMap<String, ArchiveShare>,
+    /// The endpoints they were read at.
+    endpoints: BTreeMap<String, Endpoint>,
+    outgrowth: Outgrowth,
+    /// The turns last logged, and when.
+    resize_logged: (usize, Option<Instant>),
+    /// The cores lent replays may use, when not this process's own.
+    cores: Option<usize>,
 }
 
 impl State {
+    /// The turns the demand asks for at `now`: enough to fetch
+    /// [`TURN_MARGIN`] times the frames the seats that wait for or hold a
+    /// replay turn, or did within [`DEMAND_WINDOW`], need, at their shards' measured frame rate and the
+    /// archives' measured time per frame; at least [`Self::least`], at most
+    /// the sum of the shares of the archives picked from now
+    /// ([`ArchiveShare`]) and [`MAX_RECOVERY_TURNS`]. Unmeasured, the least. Lent out at once: up
+    /// to twice the turns on this process's cores, at least
+    /// [`MAX_LENT_TURNS`].
+    ///
+    /// Sized by the seats that replay, not by those waiting now: each seat
+    /// caught up falls behind again as its shard goes on, and turns sized to
+    /// the waiters alone keep most seats of a many-seat node waiting for
+    /// good.
+    fn sizing(&mut self, now: Instant) -> Sizing {
+        if self.demand.prune_due(now) {
+            for waiter in self.queue.waiters.iter().filter(|w| w.priority.replay) {
+                self.demand.replaying(waiter.core, now);
+            }
+            for holder in &self.holders {
+                if holder.execution.turn().kind == RecoveryKind::Replay {
+                    self.demand.replaying(holder.core, now);
+                }
+            }
+            self.demand.prune(now);
+        }
+        let seats = self.demand.seats.len();
+        self.archives.retain(|_, archive| {
+            archive.reading > 0
+                || now.saturating_duration_since(archive.last_read) < ARCHIVE_FORGOTTEN
+        });
+        self.endpoints
+            .retain(|_, at| self.archives.contains_key(&at.archive));
+        self.name_archives(now);
+        let picked: BTreeSet<&str> = self
+            .endpoints
+            .iter()
+            .filter(|(endpoint, at)| at.picker.takes(endpoint))
+            .map(|(_, at)| at.archive.as_str())
+            .collect();
+        let shares = self
+            .archives
+            .iter_mut()
+            .filter(|(archive, _)| picked.contains(archive.as_str()))
+            .map(|(_, share)| share.share(now))
+            .sum::<usize>();
+        let most = self.least.max(MAX_RECOVERY_TURNS.min(shares));
+        let (rate, fetch) = (self.demand.rate, self.demand.fetch);
+        let wanted = match (rate, fetch) {
+            (Some(rate), Some(fetch)) => {
+                (TURN_MARGIN * seats as f64 * rate * fetch).ceil() as usize
+            }
+            _ => 0,
+        };
+        let turns = wanted.clamp(self.least, most);
+        let cores = self.cores.unwrap_or_else(cores);
+        Sizing {
+            turns,
+            most,
+            lend: MAX_LENT_TURNS.max((2 * turns).min(cores)),
+            seats,
+            archives: self.archives.len(),
+            shares,
+            rate,
+            fetch,
+        }
+    }
+
+    /// Send `grant`'s turn; a grant whose waiter has gone ends a turn of the
+    /// class it was granted as, which passes on.
+    fn hand(&mut self, mut grant: Option<(oneshot::Sender<bool>, bool)>) {
+        while let Some((sender, install)) = grant {
+            if sender.send(install).is_ok() {
+                return;
+            }
+            grant = self.queue.next(install);
+        }
+    }
+
+    /// Give each endpoint whose archive's identity became known since the
+    /// archive's name: what was counted for the endpoint, its reads in
+    /// flight included, goes on as the archive's, and reads begun under
+    /// either name end there.
+    fn name_archives(&mut self, now: Instant) {
+        for (endpoint, at) in &mut self.endpoints {
+            if at.archive != *endpoint {
+                continue;
+            }
+            let Some(archive) = at.picker.archive(endpoint) else {
+                continue;
+            };
+            if let Some(before) = self.archives.remove(endpoint) {
+                self.archives
+                    .entry(archive.clone())
+                    .or_insert_with(|| ArchiveShare::new(now))
+                    .merge(before, now);
+            }
+            at.archive = archive;
+        }
+    }
+
+    /// The key in [`Self::archives`] of the archive `picker` reads at
+    /// `endpoint`.
+    fn archive_at(
+        &mut self,
+        endpoint: &str,
+        picker: &Arc<dyn ArchivePicker>,
+        now: Instant,
+    ) -> String {
+        self.name_archives(now);
+        match self.endpoints.get(endpoint) {
+            Some(at) => at.archive.clone(),
+            None => picker
+                .archive(endpoint)
+                .unwrap_or_else(|| endpoint.to_string()),
+        }
+    }
+
+    /// Whether the archive at `endpoint` has room for another shard recovery
+    /// read ([`ArchiveShare`]); an archive not read yet has.
+    fn archive_has_room(
+        &mut self,
+        endpoint: &str,
+        picker: &Arc<dyn ArchivePicker>,
+        now: Instant,
+    ) -> bool {
+        let archive = self.archive_at(endpoint, picker, now);
+        self.archives
+            .get_mut(&archive)
+            .is_none_or(|archive| archive.reading < archive.share(now))
+    }
+
+    /// Count a read of the archive at `endpoint` begun at `now`.
+    fn begin_read(&mut self, endpoint: &str, picker: &Arc<dyn ArchivePicker>, now: Instant) {
+        let archive = self.archive_at(endpoint, picker, now);
+        let share = self
+            .archives
+            .entry(archive.clone())
+            .or_insert_with(|| ArchiveShare::new(now));
+        share.reading += 1;
+        share.last_read = now;
+        let picker = picker.clone();
+        self.endpoints
+            .insert(endpoint.to_string(), Endpoint { archive, picker });
+    }
+
     /// Keep `ticket`, the place of `core`'s withdrawn claim of `filter`,
     /// first withdrawn at `since`, for the core's next claim of the shard
     /// ([`Self::take_place`]), unless [`place_kept_for`] has passed since
@@ -716,6 +1377,21 @@ impl State {
     /// at `now`. A turn held past [`overdue_after`] is warned about once,
     /// while workers wait for it.
     fn observe(&mut self, now: Instant) -> Logged {
+        let sizing = self.sizing(now);
+        for grant in self.queue.resize(sizing.turns, sizing.lend) {
+            self.hand(Some(grant));
+        }
+        let (logged_turns, logged_at) = self.resize_logged;
+        let resized = (logged_turns != sizing.turns
+            && logged_at.is_none_or(|at| now.saturating_duration_since(at) >= RESIZE_LOGGED_EVERY))
+        .then(|| {
+            self.resize_logged = (sizing.turns, Some(now));
+            (logged_turns, sizing)
+        });
+        let outgrowth = self
+            .outgrowth
+            .observe(now, sizing.outgrown())
+            .map(|logged| (logged, sizing));
         let load = self.queue.load(now);
         let mut overruns = Vec::new();
         if load.waiting > 0 {
@@ -736,15 +1412,18 @@ impl State {
             )
         });
         Logged {
+            turns: sizing.turns,
             saturation,
             overruns,
+            resized,
+            outgrowth,
         }
     }
 }
 
-/// A fixed number of turns, granted in [`TurnQueue`] order.
+/// Turns as the demand asks ([`State::sizing`]), granted in [`TurnQueue`]
+/// order.
 pub(crate) struct RecoveryTurns {
-    turns: usize,
     state: Mutex<State>,
 }
 
@@ -755,6 +1434,8 @@ pub(crate) struct Turn<'a> {
     ticket: u64,
     /// It counts as an install's turn ([`TurnQueue::installs`]).
     install: bool,
+    /// It counts as a tree sync's ([`TurnQueue::tree_syncs`]).
+    tree_sync: AtomicBool,
     /// Where its turn is: held, lent out, or being taken back.
     lending: AtomicU8,
 }
@@ -801,6 +1482,25 @@ pub(crate) struct ReplayLoad {
 }
 
 impl Turn<'_> {
+    /// Count this turn, once, as a tree sync's until it ends; one granted as
+    /// an install's is. False while tree syncs hold all the turns they may
+    /// ([`TurnQueue::tree_syncs_full`]): the holder then hands the turn back
+    /// and queues again, and the queue passes it over until one ends.
+    pub(crate) fn sync_tree(&self) -> bool {
+        if self.install || self.tree_sync.load(Ordering::Relaxed) {
+            return true;
+        }
+        let mut state = self.turns.lock();
+        let room = state.queue.sync_tree();
+        self.tree_sync.store(room, Ordering::Relaxed);
+        if !room {
+            if let Some(holder) = state.holders.iter().find(|holder| holder.id == self.id) {
+                holder.execution.set_tree_sync_waits(true);
+            }
+        }
+        room
+    }
+
     /// The queue now. A lent turn's holder stays a holder, so holders count
     /// each replay once.
     pub(crate) fn replay_load(&self) -> ReplayLoad {
@@ -820,7 +1520,8 @@ impl Turn<'_> {
     /// Lend this turn out, if it may be: an install's never is, since it
     /// holds its archive reads across its local work.
     fn lend(&self) -> bool {
-        if self.install || self.lending.load(Ordering::Relaxed) != TURN_HELD {
+        let syncs_trees = self.install || self.tree_sync.load(Ordering::Relaxed);
+        if syncs_trees || self.lending.load(Ordering::Relaxed) != TURN_HELD {
             return false;
         }
         {
@@ -859,6 +1560,87 @@ impl Turn<'_> {
     pub(crate) fn ticket(&self) -> u64 {
         self.ticket
     }
+
+    /// Its replay fetched `frames` frames in `fetch` of archive reads and
+    /// found its shard's archive tip at `archive_tip`: the demand the turns
+    /// follow ([`State::sizing`]).
+    pub(crate) fn replayed(&self, frames: u64, fetch: Duration, archive_tip: Option<u64>) {
+        let logged = {
+            let mut state = self.turns.lock();
+            let now = Instant::now();
+            let filter = state
+                .holders
+                .iter()
+                .find(|holder| holder.id == self.id)
+                .map(|holder| holder.filter.clone())
+                .unwrap_or_default();
+            state
+                .demand
+                .replayed(&filter, frames, fetch, archive_tip, now);
+            state.observe(now)
+        };
+        self.turns.log(logged);
+    }
+}
+
+/// A shard recovery read of an archive in flight
+/// ([`RecoveryTurns::archive_read`]), counted in the archive's share
+/// ([`ArchiveShare`]) until it ends; dropped unmarked, it tells nothing
+/// about the archive.
+pub(crate) struct ArchiveRead<'a> {
+    turns: &'a RecoveryTurns,
+    /// Its key in [`State::endpoints`].
+    endpoint: String,
+    /// When its request went out on a connection.
+    asked: Option<Instant>,
+    end: ReadEnd,
+}
+
+impl ArchiveRead<'_> {
+    /// Connected, its request goes out now: only the archive's answer is
+    /// timed, as a handshake costs several round trips and would pass for a
+    /// slow read.
+    pub(crate) fn asked(&mut self) {
+        self.asked = Some(Instant::now());
+    }
+
+    /// The archive answered.
+    pub(crate) fn answered(mut self) {
+        self.end = ReadEnd::Answered;
+    }
+
+    /// The archive was busy, refused or could not be read.
+    pub(crate) fn failed(mut self) {
+        self.end = ReadEnd::Failed;
+    }
+
+    /// Its caller gave up on it or stopped: it counts as slow if it ran
+    /// that long.
+    pub(crate) fn given_up(mut self) {
+        self.end = ReadEnd::GivenUp;
+    }
+}
+
+impl Drop for ArchiveRead<'_> {
+    fn drop(&mut self) {
+        let logged = {
+            let mut state = self.turns.lock();
+            let now = Instant::now();
+            let State {
+                archives,
+                endpoints,
+                ..
+            } = &mut *state;
+            if let Some(share) = endpoints
+                .get(&self.endpoint)
+                .and_then(|at| archives.get_mut(&at.archive))
+            {
+                share.ended(self.end, self.asked, now);
+            }
+            state.observe(now)
+        };
+        self.turns.log(logged);
+    }
 }
 
 impl Drop for Turn<'_> {
@@ -887,7 +1669,13 @@ impl Drop for Turn<'_> {
             }
         }
         match self.lending.load(Ordering::Relaxed) {
-            TURN_HELD => self.turns.release(self.install),
+            TURN_HELD => {
+                if self.tree_sync.load(Ordering::Relaxed) {
+                    let mut state = self.turns.lock();
+                    state.queue.tree_syncs = state.queue.tree_syncs.saturating_sub(1);
+                }
+                self.turns.release(self.install);
+            }
             TURN_LENT => {
                 let mut state = self.turns.lock();
                 state.queue.lent = state.queue.lent.saturating_sub(1);
@@ -963,15 +1751,22 @@ impl Drop for Queued<'_> {
 }
 
 impl RecoveryTurns {
+    /// At least `turns` turns.
     pub(crate) const fn new(turns: usize) -> Self {
         Self {
-            turns,
             state: Mutex::new(State {
                 queue: TurnQueue::new(turns),
                 saturation: Saturation::new(),
                 holders: Vec::new(),
                 next_holder: 0,
                 kept: Vec::new(),
+                least: turns,
+                demand: Demand::new(),
+                archives: BTreeMap::new(),
+                endpoints: BTreeMap::new(),
+                outgrowth: Outgrowth::new(),
+                resize_logged: (turns, None),
+                cores: None,
             }),
         }
     }
@@ -991,6 +1786,58 @@ impl RecoveryTurns {
         self.lock().queue.waiters.len()
     }
 
+    /// The turns granted now.
+    #[cfg(test)]
+    fn turns_now(&self) -> usize {
+        self.lock().queue.turns
+    }
+
+    /// Begin a shard recovery read of the archive `picker` picked at
+    /// `endpoint`; it ends as the returned guard drops, as marked
+    /// ([`ArchiveRead`]).
+    pub(crate) fn archive_read(
+        &self,
+        endpoint: &str,
+        picker: &Arc<dyn ArchivePicker>,
+    ) -> ArchiveRead<'_> {
+        self.lock().begin_read(endpoint, picker, Instant::now());
+        self.reading(endpoint)
+    }
+
+    /// [`Self::archive_read`] if the archive has room for it
+    /// ([`ArchiveShare`]), looked at and counted in one step: of several
+    /// readers picking at once, no two take its last place.
+    pub(crate) fn try_archive_read(
+        &self,
+        endpoint: &str,
+        picker: &Arc<dyn ArchivePicker>,
+    ) -> Option<ArchiveRead<'_>> {
+        let now = Instant::now();
+        let mut state = self.lock();
+        if !state.archive_has_room(endpoint, picker, now) {
+            return None;
+        }
+        state.begin_read(endpoint, picker, now);
+        drop(state);
+        Some(self.reading(endpoint))
+    }
+
+    fn reading(&self, endpoint: &str) -> ArchiveRead<'_> {
+        ArchiveRead {
+            turns: self,
+            endpoint: endpoint.to_string(),
+            asked: None,
+            end: ReadEnd::Released,
+        }
+    }
+
+    /// Whether the archive at `endpoint` has room for another shard recovery
+    /// read ([`ArchiveShare`]).
+    pub(crate) fn archive_has_room(&self, endpoint: &str, picker: &Arc<dyn ArchivePicker>) -> bool {
+        self.lock()
+            .archive_has_room(endpoint, picker, Instant::now())
+    }
+
     /// Wait for a turn. Replays go before checkpoint installs, and a worker
     /// whose successor-blocked, re-anchor or lagging-voter flag is set when
     /// a turn frees up before others of its kind ([`Waiter::rank`]). A new
@@ -1002,6 +1849,7 @@ impl RecoveryTurns {
             reanchor: claim.execution.reanchor_armed_flag(),
             lagging: claim.execution.lagging_voter_flag(),
             departing: claim.execution.departing_flag(),
+            tree_sync: claim.execution.tree_sync_waits_flag(),
             replay: claim.kind == RecoveryKind::Replay,
         };
         let (grant, granted) = oneshot::channel();
@@ -1009,6 +1857,9 @@ impl RecoveryTurns {
         let (mut queued, logged, ticket, kept) = {
             let mut state = self.lock();
             let now = Instant::now();
+            if claim.kind == RecoveryKind::Replay {
+                state.demand.replaying(core, now);
+            }
             let kept = match claim.ticket {
                 Some(_) => None,
                 None => state.take_place(core, &filter, now),
@@ -1075,6 +1926,8 @@ impl RecoveryTurns {
             ..
         } = claim;
         execution.hold_turn(kind, now);
+        // Its turn looks again for what it needs ([`Turn::sync_tree`]).
+        execution.set_tree_sync_waits(false);
         let id = state.next_holder;
         state.next_holder += 1;
         state.holders.push(Holder {
@@ -1090,6 +1943,7 @@ impl RecoveryTurns {
             id,
             ticket,
             install,
+            tree_sync: AtomicBool::new(false),
             lending: AtomicU8::new(TURN_HELD),
         }
     }
@@ -1107,13 +1961,8 @@ impl RecoveryTurns {
     fn release(&self, install: bool) {
         let logged = {
             let mut state = self.lock();
-            let mut ended = install;
-            while let Some((grant, granted)) = state.queue.next(ended) {
-                if grant.send(granted).is_ok() {
-                    break;
-                }
-                ended = granted;
-            }
+            let grant = state.queue.next(install);
+            state.hand(grant);
             state.observe(Instant::now())
         };
         self.log(logged);
@@ -1140,7 +1989,7 @@ impl RecoveryTurns {
                 install_turns = load.install_turns, lent_turns = load.lent_turns,
                 longest_replay_wait_secs = load.longest_replay_wait.as_secs(),
                 longest_waiting_core = %load.front_core.map_or_else(|| "none".to_string(), |core| core.to_string()),
-                permits = self.turns, saturated_secs = duration.as_secs(),
+                permits = logged.turns, saturated_secs = duration.as_secs(),
                 holders = %holders.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "),
                 scope = "this node",
                 action = "this node reads for at most this many shard recoveries from archives at once to bound their load, \
@@ -1148,15 +1997,52 @@ impl RecoveryTurns {
                     workers wait their turn, frame replays before checkpoint installs and owed re-anchors, blocked \
                     successor sessions and voting members trailing their committee first, seats whose leave GLOBAL \
                     confirmed after every other unless they fill a gap of at most 32 frames, and no recovery holds a \
-                    turn much past 10 minutes; with replays waiting, installs hold at most permits-1 turns once one \
-                    hands back, so if install_turns equals permits and longest_replay_wait_secs is past 1200, installs \
+                    turn much past 10 minutes; with permits past 2, installs, owed re-anchors and every other sync \
+                    of shard state hold at most two turns together; \
+                    with replays waiting or permits past 2, installs hold at most one turn once \
+                    one hands back, so if install_turns is 2 and longest_replay_wait_secs is past 1200, installs \
                     are crowding out replays: report it; holders names what the turns do now; with 'archive recovery \
                     failing' warnings check those first, otherwise it ends as the queue drains",
                 "archive recovery turns saturated"),
             Some((SaturationLog::Cleared { duration }, _, _)) => tracing::info!(
-                permits = self.turns,
+                permits = logged.turns,
                 saturated_secs = duration.as_secs(),
                 "archive recovery turns no longer saturated"
+            ),
+            None => {}
+        }
+        let rate = |value: Option<f64>| {
+            value.map_or_else(|| "unmeasured".to_string(), |v| format!("{v:.3}"))
+        };
+        if let Some((from, sizing)) = logged.resized {
+            tracing::info!(turns = sizing.turns, previous_turns = from, most_turns = sizing.most,
+                lent_turns_most = sizing.lend, replaying_seats = sizing.seats,
+                shard_frames_per_sec = %rate(sizing.rate), archive_secs_per_frame = %rate(sizing.fetch),
+                archives_known = sizing.archives, archive_shares = sizing.shares, scope = "this node",
+                "archive recovery turns resized to the seats replaying: half again the frames their shards \
+                produce, at the archives' answer time, two per archive picked from now that answers without busy \
+                or slow reads, at most 8");
+        }
+        match logged.outgrowth {
+            Some((OutgrowthLog::Outgrown { duration }, sizing)) => tracing::warn!(
+                replaying_seats = sizing.seats, shard_frames_per_sec = %rate(sizing.rate),
+                archive_secs_per_frame = %rate(sizing.fetch), turns = sizing.turns, most_turns = sizing.most,
+                frames_per_sec_fetched = %format!("{:.2}", sizing.throughput()),
+                archives_known = sizing.archives, archive_shares = sizing.shares,
+                outgrown_secs = duration.as_secs(), scope = "this node",
+                action = "this node's replaying seats need more frames a second than its archive recovery turns \
+                    fetch at the archives' answer time, so its replay queue cannot drain and their gaps grow; \
+                    turns take two per archive picked from now that answers without busy or slow reads, at \
+                    most 8: with archive_shares below twice archives_known, check this node's 'archive \
+                    recovery failing' lines for the archives that fail, answer busy or are slow; with archives_known below 4, more archives raise the \
+                    turns; otherwise this node holds more replaying seats than archive replay serves: report it \
+                    with this line",
+                "archive recovery turns outgrown by replay demand"),
+            Some((OutgrowthLog::Ended { duration }, sizing)) => tracing::info!(
+                replaying_seats = sizing.seats,
+                turns = sizing.turns,
+                outgrown_secs = duration.as_secs(),
+                "archive recovery turns keep up with replay demand again"
             ),
             None => {}
         }
@@ -1173,6 +2059,9 @@ fn log_kept_place(core: u32, filter: &[u8], kept: Option<(u64, Instant)>) {
             the shard engine restarted on this core");
     }
 }
+
+#[cfg(test)]
+mod scale_tests;
 
 #[cfg(test)]
 mod lending_tests {
@@ -1529,6 +2418,7 @@ mod tests {
             reanchor: Arc::default(),
             lagging: Arc::default(),
             departing: Arc::default(),
+            tree_sync: Arc::default(),
             replay,
         }
     }
