@@ -27,16 +27,19 @@
 //!
 //! An execution branch ([`BranchRows`]) reads the rows too, while its own
 //! view of them is theirs. The watched sequence can advance across proven
-//! old-version deletes without changing any latest value. A child excludes
-//! every address its ancestors wrote and stops using the rows at its own
-//! first watched write. A publication of the branch gives
+//! old-version deletes without changing any latest value. A child forked over
+//! an executed parent reads each row its ancestors wrote from the blob their
+//! commits staged, when those commits account for every watched write it
+//! inherits, and stops using either at its own first watched write. A
+//! publication of the branch gives
 //! the rows the ones its commits wrote, as an in-place commit would
 //! ([`RowsPublication`]), when every watched write the branch holds is one
 //! of those commits'.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use quil_forest::{CoordinatedDb, ExecutionOverlay, UncapturedWatchedWrite, WatchedCapture};
 
@@ -57,6 +60,9 @@ pub struct CommittedRowStats {
     pub hits: u64,
     /// Reads it could not answer, which read the store.
     pub misses: u64,
+    /// Reads of execution branches no kept row was looked up for, which read
+    /// the store: the branch, or an ancestor, wrote the row.
+    pub bypassed: u64,
     /// Rows a store read added.
     pub fills: u64,
     /// Rows a commit of this CRDT set.
@@ -68,11 +74,8 @@ pub struct CommittedRowStats {
     pub verified: u64,
     pub mismatches: u64,
     /// Times rows were dropped because a watched write no commit of this CRDT
-    /// made had landed ([`CommittedRows::emptied_by`] names the last), and
-    /// times a read found this CRDT's own write landed before its commit had
-    /// applied it to the rows, which drops them too.
+    /// made had landed ([`CommittedRows::emptied_by`] names the last).
     pub emptied: u64,
-    pub emptied_in_commit: u64,
     /// Sampled answers a store read contradicted once a watched write had
     /// landed since the answer, which the read may have seen: every row
     /// was dropped.
@@ -92,6 +95,66 @@ pub struct CommittedRowStats {
     /// Rows and their bytes now.
     pub rows: usize,
     pub bytes: usize,
+}
+
+/// What this thread's reads of GLOBAL prover rows did, ever: the difference
+/// between two calls of [`thread_row_reads`] is what it read in between.
+/// [`CommittedRowStats`] counts every thread's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadRowReads {
+    /// Rows the kept rows answered.
+    pub answered: u64,
+    /// Rows read from the store, or a branch's overlay of it: not kept,
+    /// bypassed, or sampled to check an answer.
+    pub stored: u64,
+    /// Of these, rows a branch or its ancestor wrote, never looked up.
+    pub bypassed: u64,
+    pub store_time: Duration,
+}
+
+impl ThreadRowReads {
+    /// What this thread read after `earlier`.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            answered: self.answered.wrapping_sub(earlier.answered),
+            stored: self.stored.wrapping_sub(earlier.stored),
+            bypassed: self.bypassed.wrapping_sub(earlier.bypassed),
+            store_time: self.store_time.saturating_sub(earlier.store_time),
+        }
+    }
+}
+
+thread_local! {
+    static ROW_READS: std::cell::Cell<ThreadRowReads> = const {
+        std::cell::Cell::new(ThreadRowReads {
+            answered: 0,
+            stored: 0,
+            bypassed: 0,
+            store_time: Duration::ZERO,
+        })
+    };
+}
+
+pub fn thread_row_reads() -> ThreadRowReads {
+    ROW_READS.get()
+}
+
+fn note_row_reads(note: impl FnOnce(&mut ThreadRowReads)) {
+    let mut reads = ROW_READS.get();
+    note(&mut reads);
+    ROW_READS.set(reads);
+}
+
+/// Run `read`, which reads `rows` prover rows from the store, and count it
+/// for this thread.
+pub(crate) fn store_read<T>(rows: usize, read: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = read();
+    note_row_reads(|reads| {
+        reads.stored += rows as u64;
+        reads.store_time += started.elapsed();
+    });
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -229,6 +292,13 @@ impl CommittedRows {
 
     /// The state, its rows dropped when a watched write they do not hold
     /// has landed since; `None` once disabled.
+    ///
+    /// While a commit of this CRDT writes, that write is most likely its
+    /// own, landed before the commit applied it. Dropping the rows then would
+    /// leave the next frame to read nearly every row from the store, so only
+    /// the commit's end drops them, if another write landed too. Until then
+    /// they still hold at the sequences they did, for a reader whose view is
+    /// one of those (`at`); any other reads the store (`None`).
     fn current(&self, at: Option<u64>) -> Option<std::sync::MutexGuard<'_, State>> {
         if self.disabled.load(Ordering::Acquire) {
             return None;
@@ -236,7 +306,7 @@ impl CommittedRows {
         let mut state = self.lock();
         let now = self.db.watched_sequence()?;
         if now != state.valid_at {
-            if state.pruning {
+            if state.committing {
                 return at.is_some_and(|at| state.covers(at)).then_some(state);
             }
             self.note_emptied(&mut state);
@@ -248,8 +318,7 @@ impl CommittedRows {
 
     /// Rows about to be dropped for a watched write landed since `valid_at`:
     /// counted, with the last write no commit of this CRDT made when it
-    /// landed since; else, while a commit of this CRDT writes, as its own
-    /// write read before the commit applied it to the rows.
+    /// landed since.
     fn note_emptied(&self, state: &mut State) {
         if state.rows.is_empty() {
             return;
@@ -259,7 +328,6 @@ impl CommittedRows {
                 state.stats.emptied += 1;
                 state.emptied_by = Some(write);
             }
-            _ if state.committing => state.stats.emptied_in_commit += 1,
             _ => {
                 state.stats.emptied += 1;
                 state.emptied_by = None;
@@ -281,6 +349,9 @@ impl CommittedRows {
     /// `at`: unanswered, with no ticket, unless the rows hold there too.
     fn lookup_at(&self, at: Option<u64>, phase: usize, address: &[u8; 32]) -> Lookup {
         let Some(mut state) = self.current(at) else {
+            if !self.disabled.load(Ordering::Acquire) {
+                self.lock().stats.misses += 1;
+            }
             return Lookup::Miss(None);
         };
         if at.is_some_and(|at| !state.covers(at)) {
@@ -363,6 +434,21 @@ impl CommittedRows {
         }
         state.stats.mismatches += 1;
         drop(state);
+        self.disable(phase, address);
+    }
+
+    /// A sampled row a branch answered from its ancestors' commits differs
+    /// from the branch's overlay, which nothing has written since.
+    fn mismatch_inherited(&self, phase: usize, address: &[u8; 32]) {
+        let mut state = self.lock();
+        state.stats.verified += 1;
+        state.stats.mismatches += 1;
+        state.clear();
+        drop(state);
+        self.disable(phase, address);
+    }
+
+    fn disable(&self, phase: usize, address: &[u8; 32]) {
         if !self.disabled.swap(true, Ordering::AcqRel) {
             tracing::error!(
                 phase,
@@ -556,7 +642,7 @@ impl KeptBatch {
         if needed.is_empty() {
             return Ok(out);
         }
-        let values = read(&needed)?;
+        let values = store_read(needed.len(), || read(&needed))?;
         if values.len() != needed.len() {
             return Err(quil_types::error::QuilError::Store(
                 "incomplete vertex read batch".into(),
@@ -718,7 +804,12 @@ impl KeptRows {
             Self::Own(kept) => kept,
             Self::Branch(branch) => &branch.kept,
         };
-        Self::Branch(Arc::new(BranchRows::new(kept.clone(), overlay.clone())))
+        let parent = self.branch().map(Arc::as_ref);
+        Self::Branch(Arc::new(BranchRows::new(
+            kept.clone(),
+            overlay.clone(),
+            parent,
+        )))
     }
 
     /// This CRDT's own rows, which its commits keep.
@@ -744,10 +835,14 @@ impl KeptRows {
     }
 
     pub(crate) fn lookup(&self, phase: usize, address: &[u8; 32]) -> Lookup {
-        match self {
+        let found = match self {
             Self::Own(kept) => kept.lookup(phase, address),
             Self::Branch(branch) => branch.lookup(phase, address),
+        };
+        if matches!(found, Lookup::Hit(..)) {
+            note_row_reads(|reads| reads.answered += 1);
         }
+        found
     }
 
     pub(crate) fn sample(&self) -> bool {
@@ -764,7 +859,7 @@ impl KeptRows {
         match self {
             Self::Own(kept) => kept.fill(ticket, phase, address, value),
             Self::Branch(branch) => {
-                if branch.answers(address) == Some(ticket.valid_at) {
+                if branch.answers(phase, address) == Some(ticket.valid_at) {
                     branch.kept.fill(ticket, phase, address, value);
                 }
             }
@@ -777,7 +872,9 @@ impl KeptRows {
             // A branch that has written watched rows since reads its own
             // writes: no sign the rows are wrong.
             Self::Branch(branch) => {
-                if branch.answers(address) == Some(answered.valid_at) {
+                if branch.inherited_blob(phase, address).is_some() {
+                    branch.kept.mismatch_inherited(phase, address);
+                } else if branch.answers(phase, address) == Some(answered.valid_at) {
                     branch.kept.mismatch(answered, phase, address);
                 }
             }
@@ -818,7 +915,8 @@ pub(crate) struct BranchRows {
     /// no watched write then.
     base: Option<u64>,
     /// A proposal trial can fork over an executed parent. Its untouched
-    /// rows still read the pinned database. Only reads use this evidence,
+    /// rows still read the pinned database, and the rows its ancestors wrote
+    /// read as their commits staged them. Only reads use this evidence,
     /// never publication or the registry's staged blobs.
     inherited: Option<InheritedWrites>,
     depends: AtomicBool,
@@ -827,23 +925,34 @@ pub(crate) struct BranchRows {
 
 struct InheritedWrites {
     seen: u64,
-    addresses: HashSet<[u8; 32]>,
+    /// Every row an ancestor wrote: its newest version's blob when the
+    /// ancestors' commits vouch for it, else `None`, which only the overlay
+    /// answers.
+    rows: HashMap<RowKey, Option<Arc<[u8]>>>,
 }
 
 impl InheritedWrites {
-    fn capture(kept: &CommittedRows, overlay: &ExecutionOverlay) -> Option<Self> {
+    fn capture(
+        kept: &CommittedRows,
+        overlay: &ExecutionOverlay,
+        parent: Option<&BranchRows>,
+    ) -> Option<Self> {
         if overlay.base_capture_point()?.database != kept.db.instance() {
             return None;
         }
-        let mut addresses = HashSet::new();
+        let mut rows = HashMap::new();
         let seen = overlay.visit_watched_writes(|key| {
-            let (_, address) = (kept.row_of_key)(key)?;
-            // Exclude both phases and bound the per-child index. An
-            // incomplete index must fall back to the overlay for all rows.
-            addresses.insert(address);
-            (addresses.len() <= 32_768).then_some(())
+            let (phase, address) = (kept.row_of_key)(key)?;
+            let phase = phase as u8;
+            // Bound the per-child index. An incomplete index must fall back
+            // to the overlay for all rows.
+            rows.insert(RowKey { phase, address }, None);
+            (rows.len() <= 32_768).then_some(())
         })?;
-        Some(Self { seen, addresses })
+        if let Some(parent) = parent {
+            parent.vouch(seen, &mut rows);
+        }
+        Some(Self { seen, rows })
     }
 }
 
@@ -853,22 +962,30 @@ struct BranchWrites {
     seen: u64,
     /// The overlay holds a watched write not accounted for below.
     tainted: bool,
+    /// The overlay holds a watched write accounted for neither below nor by
+    /// the index of what it inherited.
+    unaccounted: bool,
     /// Each row the commits staged, how many times, and the last blob.
-    rows: HashMap<RowKey, (u32, Vec<u8>)>,
+    rows: HashMap<RowKey, (u32, Arc<[u8]>)>,
 }
 
 impl BranchRows {
-    fn new(kept: Arc<CommittedRows>, overlay: Arc<ExecutionOverlay>) -> Self {
+    fn new(
+        kept: Arc<CommittedRows>,
+        overlay: Arc<ExecutionOverlay>,
+        parent: Option<&Self>,
+    ) -> Self {
         let base = overlay
             .capture_point()
             .filter(|point| point.database == kept.db.instance())
             .map(|point| point.watched);
         let seen = overlay.watched_write_count();
         let inherited = if base.is_none() && seen != 0 {
-            InheritedWrites::capture(&kept, &overlay)
+            InheritedWrites::capture(&kept, &overlay, parent)
         } else {
             None
         };
+        let indexed = inherited.as_ref().is_some_and(|i| i.seen == seen);
         Self {
             kept,
             overlay,
@@ -878,6 +995,7 @@ impl BranchRows {
             written: Mutex::new(BranchWrites {
                 seen,
                 tainted: base.is_none(),
+                unaccounted: base.is_none() && !indexed,
                 rows: HashMap::new(),
             }),
         }
@@ -885,20 +1003,72 @@ impl BranchRows {
 
     /// Check this on hits and again after a store read before a fill. Once
     /// a child writes any watched key its inherited index no longer suffices.
-    fn answers(&self, address: &[u8; 32]) -> Option<u64> {
+    fn answers(&self, phase: usize, address: &[u8; 32]) -> Option<u64> {
         if let Some(base) = self.base {
             return (self.overlay.capture_point()?.watched == base).then_some(base);
         }
         let inherited = self.inherited.as_ref()?;
-        if inherited.addresses.contains(address) {
+        let phase = phase as u8;
+        let address = *address;
+        if inherited.rows.contains_key(&RowKey { phase, address }) {
             return None;
         }
         let point = self.overlay.base_capture_point()?;
         (self.overlay.watched_write_count() == inherited.seen).then_some(point.watched)
     }
 
+    /// The blob an ancestor's commit staged as the row's newest version, and
+    /// the watched sequence beneath it, while this branch has written no
+    /// watched row.
+    fn inherited_blob(&self, phase: usize, address: &[u8; 32]) -> Option<(Arc<[u8]>, u64)> {
+        let inherited = self.inherited.as_ref()?;
+        let phase = phase as u8;
+        let address = *address;
+        let blob = inherited.rows.get(&RowKey { phase, address })?.clone()?;
+        if self.kept.disabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let point = self.overlay.base_capture_point()?;
+        (self.overlay.watched_write_count() == inherited.seen).then_some((blob, point.watched))
+    }
+
+    /// Give a child that inherits `seen` watched writes the blob of each of
+    /// `rows` this branch's commits, or its ancestors', staged: as for
+    /// [`Self::written_row`], only when they account for every one of those
+    /// writes, and only a row no second commit of one branch staged.
+    fn vouch(&self, seen: u64, rows: &mut HashMap<RowKey, Option<Arc<[u8]>>>) {
+        let written = self.lock();
+        if written.unaccounted || written.seen != seen {
+            return;
+        }
+        for (key, blob) in rows {
+            *blob = match written.rows.get(key) {
+                Some((1, staged)) => Some(staged.clone()),
+                Some(_) => None,
+                None => self
+                    .inherited
+                    .as_ref()
+                    .and_then(|inherited| inherited.rows.get(key)?.clone()),
+            };
+        }
+    }
+
     fn lookup(&self, phase: usize, address: &[u8; 32]) -> Lookup {
-        let Some(at) = self.answers(address) else {
+        if let Some((blob, valid_at)) = self.inherited_blob(phase, address) {
+            if self.depend() {
+                let mut state = self.kept.lock();
+                state.stats.hits += 1;
+                let generation = state.generation;
+                let ticket = Ticket {
+                    generation,
+                    valid_at,
+                };
+                return Lookup::Hit(Some(blob.to_vec()), ticket);
+            }
+        }
+        let Some(at) = self.answers(phase, address) else {
+            self.kept.lock().stats.bypassed += 1;
+            note_row_reads(|reads| reads.bypassed += 1);
             return Lookup::Miss(None);
         };
         match self.kept.lookup_at(Some(at), phase, address) {
@@ -950,9 +1120,9 @@ impl BranchRows {
                     phase: phase as u8,
                     address,
                 })
-                .or_insert_with(|| (0, Vec::new()));
+                .or_insert_with(|| (0, Arc::default()));
             row.0 += 1;
-            row.1 = blob.to_vec();
+            row.1 = blob.into();
         }
         let own = if staged == 0 {
             after == before
@@ -961,13 +1131,16 @@ impl BranchRows {
         };
         if before != written.seen || !own {
             written.tainted = true;
+            written.unaccounted = true;
         }
         written.seen = after;
     }
 
     /// A commit of this branch's CRDT failed: what it wrote is unknown.
     pub(crate) fn taint(&self) {
-        self.lock().tainted = true;
+        let mut written = self.lock();
+        written.tainted = true;
+        written.unaccounted = true;
     }
 
     /// The blob one commit of this branch's CRDT staged for a row, which
@@ -993,7 +1166,7 @@ impl BranchRows {
             phase: phase as u8,
             address: *address,
         }) {
-            Some((1, blob)) => Some(blob.clone()),
+            Some((1, blob)) => Some(blob.to_vec()),
             _ => None,
         }
     }
@@ -1026,7 +1199,7 @@ pub(crate) struct RowsPublication {
     /// The watched sequence the branch was captured at.
     base: u64,
     /// Each row the branch's commits staged once, and its blob.
-    staged: HashMap<RowKey, Vec<u8>>,
+    staged: HashMap<RowKey, Arc<[u8]>>,
 }
 
 impl RowsPublication {
@@ -1051,7 +1224,7 @@ impl RowsPublication {
                         phase: phase as u8,
                         address: *address,
                     })
-                    .cloned()
+                    .map(|blob| blob.to_vec())
             });
         }
         written
@@ -1266,7 +1439,7 @@ mod tests {
             RowsPublication {
                 kept: rows.clone(),
                 base,
-                staged: HashMap::from([(row, b"new".to_vec())]),
+                staged: HashMap::from([(row, b"new"[..].into())]),
             }
             .commit(|| -> Result<(), ()> {
                 write();
@@ -1310,27 +1483,21 @@ mod tests {
     }
 
     /// Rows dropped for a write no commit of this CRDT made are counted with
-    /// that writer, whether a read or the next commit finds them stale; rows
-    /// a read drops for this CRDT's own write, landed before its commit
-    /// applied it, are counted apart. Dropping no rows counts nothing.
+    /// that writer, whether a read or the next commit finds them stale.
+    /// Dropping no rows counts nothing.
     #[test]
     fn what_empties_the_rows_is_counted_and_named() {
         let (_dir, db, rows) = rows();
         let fill = |rows: &CommittedRows| rows.fill(ticket(rows, 0, &A), 0, &A, Some(b"a"));
-        let counts = |rows: &CommittedRows| {
-            let stats = rows.stats();
-            (stats.emptied, stats.emptied_in_commit)
-        };
-
         db.put(key(0, &C), b"theirs").unwrap();
         assert_eq!(answer(&rows, 0, &A), None);
-        assert_eq!(counts(&rows), (0, 0), "no rows were dropped");
+        assert_eq!(rows.stats().emptied, 0, "no rows were dropped");
 
         fill(&rows);
         db.put(key(0, &C), b"theirs again").unwrap();
         let theirs = db.last_uncaptured_watched_write().unwrap();
         assert_eq!(answer(&rows, 0, &A), None);
-        assert_eq!(counts(&rows), (1, 0));
+        assert_eq!(rows.stats().emptied, 1);
         assert_eq!(rows.emptied_by().unwrap().sequence, theirs.sequence);
 
         // Found by the next commit rather than a read.
@@ -1339,20 +1506,78 @@ mod tests {
         let window = rows.begin_commit();
         let ((), captured) = capture_watched_write(|| db.put(key(0, &B), b"new").unwrap());
         window.finish(&captured, |_, _| Some(b"new".to_vec()));
-        assert_eq!(counts(&rows), (2, 0));
+        assert_eq!(rows.stats().emptied, 2);
         assert_eq!(
             rows.emptied_by().unwrap().sequence,
             db.last_uncaptured_watched_write().unwrap().sequence
         );
+    }
 
-        // This CRDT's own write, read before its commit applied it.
-        fill(&rows);
+    /// Readers between a commit's write and its end leave the rows kept:
+    /// one at the state before the write is answered, any other reads the
+    /// store and keeps nothing. Another's write in that time still drops
+    /// every row, at the commit's end or by the first read after it.
+    #[test]
+    fn a_read_during_a_commit_drops_no_row() {
+        let (_dir, db, rows) = rows();
+        rows.fill(ticket(&rows, 0, &A), 0, &A, Some(b"a"));
+        rows.fill(ticket(&rows, 0, &B), 0, &B, Some(b"b"));
+        let before = db.watched_sequence().unwrap();
+        let emptied = rows.stats().emptied;
+        let at = |rows: &CommittedRows, at, address: &[u8; 32]| match rows.lookup_at(
+            Some(at),
+            0,
+            address,
+        ) {
+            Lookup::Hit(value, _) => Some(value),
+            Lookup::Miss(ticket) => {
+                assert!(ticket.is_none(), "nothing is kept during a commit");
+                None
+            }
+        };
         let window = rows.begin_commit();
-        let ((), captured) = capture_watched_write(|| db.put(key(0, &B), b"newer").unwrap());
-        assert_eq!(answer(&rows, 0, &A), None);
-        window.finish(&captured, |_, _| Some(b"newer".to_vec()));
-        assert_eq!(counts(&rows), (2, 1));
-        assert_eq!(answer(&rows, 0, &B), Some(Some(b"newer".to_vec())));
+        let ((), captured) = capture_watched_write(|| db.put(key(0, &B), b"new").unwrap());
+        let after = db.watched_sequence().unwrap();
+        assert!(after > before);
+        assert!(matches!(rows.lookup(0, &A), Lookup::Miss(None)));
+        assert_eq!(at(&rows, after, &A), None);
+        assert_eq!(at(&rows, after, &B), None);
+        assert_eq!(
+            (at(&rows, before, &A), at(&rows, before, &B)),
+            (Some(Some(b"a".to_vec())), Some(Some(b"b".to_vec()))),
+            "READ-DURING-COMMIT: the state before the write still answers"
+        );
+        window.finish(&captured, |_, _| Some(b"new".to_vec()));
+        assert_eq!(
+            (answer(&rows, 0, &A), answer(&rows, 0, &B)),
+            (Some(Some(b"a".to_vec())), Some(Some(b"new".to_vec()))),
+            "READ-DURING-COMMIT: the rows are kept"
+        );
+        assert_eq!(at(&rows, before, &A), None);
+        assert_eq!(rows.stats().emptied, emptied);
+
+        // Another's write lands before the commit's, then after it.
+        for (round, theirs_first) in [(1, true), (2, false)] {
+            rows.fill(ticket(&rows, 0, &C), 0, &C, Some(b"c"));
+            let theirs = || db.put(key(0, &C), b"theirs").unwrap();
+            let window = rows.begin_commit();
+            if theirs_first {
+                theirs();
+                assert!(matches!(rows.lookup(0, &C), Lookup::Miss(None)));
+            }
+            let ((), captured) = capture_watched_write(|| db.put(key(0, &B), b"newer").unwrap());
+            if !theirs_first {
+                theirs();
+            }
+            assert!(matches!(rows.lookup(0, &C), Lookup::Miss(None)));
+            window.finish(&captured, |_, _| Some(b"newer".to_vec()));
+            assert_eq!(
+                answer(&rows, 0, &C),
+                None,
+                "FOREIGN-DURING-COMMIT: theirs first: {theirs_first}"
+            );
+            assert_eq!(rows.stats().emptied, emptied + round);
+        }
     }
 
     /// A sampled answer the store contradicts disables the rows for good.

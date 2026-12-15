@@ -590,6 +590,17 @@ fn publish(
     crdt: &HypergraphCrdt,
     branch: &quil_hypergraph::ExecutionFork,
 ) -> std::result::Result<(), String> {
+    publish_while(db, crdt, branch, || {})
+}
+
+/// [`publish`], running `reading` once the publication's batch has landed
+/// and before the CRDT has adopted it, as another thread's reads may.
+fn publish_while(
+    db: &RocksDb,
+    crdt: &HypergraphCrdt,
+    branch: &quil_hypergraph::ExecutionFork,
+    reading: impl FnOnce(),
+) -> std::result::Result<(), String> {
     let capture = crdt.lock_execution_capture().unwrap();
     let mut adoption = capture
         .prepare_adoption(&branch.crdt, &branch.overlay, branch_limits(), record_store)
@@ -598,7 +609,11 @@ fn publish(
     let inner = db.inner();
     let mut write = inner.lock_writes().map_err(|e| e.to_string())?;
     adoption
-        .commit_storage(|| plan.commit_locked(&mut write))
+        .commit_storage(|| {
+            let written = plan.commit_locked(&mut write);
+            reading();
+            written
+        })
         .map_err(|e| e.to_string())?;
     adoption.adopt();
     Ok(())
@@ -734,6 +749,53 @@ fn a_branch_reads_the_kept_rows_and_publishes_its_own() {
     expected.overlay.close();
 }
 
+/// A private execution reading while another branch publishes neither drops
+/// the kept rows nor reads the publication's: the next frame finds every row
+/// the publication left untouched, and its own, with no store read.
+#[test]
+fn a_private_execution_reading_during_a_publication_drops_no_row() {
+    const ROWS: u8 = 32;
+    let db = RocksDb::open_in_memory().unwrap();
+    let kept = forkable(&db, true);
+    let plain = forkable(&db, false);
+    for n in 0..ROWS {
+        kept.add_vertex(&location(n), &[n; 40]).unwrap();
+    }
+    kept.commit(1).unwrap();
+    assert_reads_match(&kept, &plain, ROWS, 0);
+
+    for frame in 2..6u64 {
+        let (ours, private) = (branch(&kept), branch(&kept));
+        let expected = branch(&plain);
+        ours.crdt
+            .add_vertex(&location(frame as u8), &[0xf0 | frame as u8; 40])
+            .unwrap();
+        ours.crdt.commit(frame).unwrap();
+        publish_while(&db, &kept, &ours, || {
+            assert_branch_reads(&private.crdt, &expected.crdt, ROWS, frame as usize);
+            // A reader of the canonical store, as an RPC is.
+            kept.get_vertex_data_checked(&location(0)).unwrap();
+        })
+        .unwrap();
+        assert_branch_reads(&private.crdt, &expected.crdt, ROWS, frame as usize);
+        private.overlay.close();
+        expected.overlay.close();
+
+        let published = kept.committed_row_stats().unwrap();
+        let (next, expected) = (branch(&kept), branch(&plain));
+        assert_branch_reads(&next.crdt, &expected.crdt, ROWS, 10 + frame as usize);
+        let after = kept.committed_row_stats().unwrap();
+        assert_eq!(
+            after.misses - published.misses,
+            0,
+            "PUBLICATION-WINDOW: rows read from the store after frame {frame}: {after:?}"
+        );
+        assert_eq!(after.mismatches, 0);
+        next.overlay.close();
+        expected.overlay.close();
+    }
+}
+
 #[test]
 fn proposal_child_reuses_only_rows_untouched_by_its_ancestors() {
     use quil_forest::OverlayMutation;
@@ -773,13 +835,18 @@ fn proposal_child_reuses_only_rows_untouched_by_its_ancestors() {
         "inherited trial: {} hits for 14 untouched vertices",
         after.hits - before.hits
     );
-    assert_eq!(after.hits - before.hits, 28);
+    // And the removal rows of the two vertices the parent wrote: it touched
+    // their added rows only.
+    assert_eq!(after.hits - before.hits, 30);
     assert_eq!(after.misses, before.misses);
     assert_eq!(
         child.crdt.get_vertex_data_checked(&location(0)).unwrap(),
         Some(b"parent".to_vec())
     );
     assert_branch_reads(&child.crdt, &expected.crdt, 16, 1);
+    // Nothing vouches for the rows of a parent holding a write no commit
+    // made: each such read is counted.
+    assert!(kept.committed_row_stats().unwrap().bypassed > after.bypassed);
 
     // After a child write even the untouched rows go through the overlay.
     for c in [&child, &expected] {
@@ -1109,4 +1176,131 @@ fn kept_rows_read_as_the_store_does_through_branches() {
     assert!(published > 20, "{published} published");
     assert!(held > 50, "{held} rows held for registries");
     assert!(stats.hits > stats.misses, "{stats:?}");
+}
+
+/// A frame executed over unpublished ones reads every row they wrote, and
+/// every row they did not, without the store, whichever of them wrote it.
+#[test]
+fn a_descendant_reads_its_ancestors_rows_without_the_store() {
+    const ROWS: u8 = 12;
+    let db = RocksDb::open_in_memory().unwrap();
+    let kept = forkable(&db, true);
+    let plain = forkable(&db, false);
+    for n in 0..ROWS {
+        kept.add_vertex(&location(n), &[n; 40]).unwrap();
+    }
+    kept.commit(1).unwrap();
+    assert_reads_match(&kept, &plain, ROWS, 0);
+    let mut ours = vec![branch(&kept)];
+    let mut theirs = vec![branch(&plain)];
+    for generation in 1..=4u8 {
+        for fork in [ours.last().unwrap(), theirs.last().unwrap()] {
+            // Row 0 is written by every frame, the others by one, and one is
+            // removed by each.
+            for n in [0, generation] {
+                fork.crdt
+                    .add_vertex(&location(n), &[0xA0 | generation, n])
+                    .unwrap();
+            }
+            fork.crdt.remove_vertex(&location(4 + generation)).unwrap();
+            fork.crdt.commit(u64::from(generation) + 1).unwrap();
+        }
+        let child = branch(&ours.last().unwrap().crdt);
+        let expected = branch(&theirs.last().unwrap().crdt);
+        let batch: Vec<_> = (0..ROWS).map(address).collect();
+        let before = kept.committed_row_stats().unwrap();
+        child
+            .crdt
+            .get_vertex_data_batch(&PROVER_SHARD, &batch)
+            .unwrap();
+        let after = kept.committed_row_stats().unwrap();
+        // A removal row each, and an added row each not removed.
+        assert_eq!(
+            after.hits - before.hits,
+            u64::from(2 * ROWS - generation),
+            "rows_not_answered_over_generation_{generation}"
+        );
+        assert_branch_reads(&child.crdt, &expected.crdt, ROWS, usize::from(generation));
+        let after = kept.committed_row_stats().unwrap();
+        assert_eq!((after.misses, after.mismatches), (before.misses, 0));
+        ours.push(child);
+        theirs.push(expected);
+    }
+    for fork in ours.iter().chain(&theirs).rev() {
+        fork.overlay.close();
+    }
+    assert!(ours[4].crdt.get_vertex_data_checked(&location(0)).is_err());
+}
+
+/// Chains of unpublished frames, some committing twice and some holding
+/// writes no commit made, while the store moves on beneath them: each
+/// descendant reads what its view holds, before and after its own writes.
+#[test]
+fn descendants_read_as_their_overlays_do_whoever_writes() {
+    const ROWS: u8 = 24;
+    let db = RocksDb::open_in_memory().unwrap();
+    let kept = forkable(&db, true);
+    let plain = forkable(&db, false);
+    for n in 0..ROWS {
+        kept.add_vertex(&location(n), &[n; 40]).unwrap();
+    }
+    kept.commit(1).unwrap();
+    let mut choices = Choices(0x9e37_79b9_7f4a_7c15);
+    for step in 0..40usize {
+        let mut ours = vec![branch(&kept)];
+        let mut theirs = vec![branch(&plain)];
+        for generation in 0..4u64 {
+            let (child, expected) = (ours.last().unwrap(), theirs.last().unwrap());
+            assert_branch_reads(&child.crdt, &expected.crdt, ROWS, step);
+            let version = 2 + step as u64 + generation;
+            for commit in 0..1 + u64::from(choices.next(4) == 0) {
+                for _ in 0..choices.next(8) + 1 {
+                    let n = choices.next(u64::from(ROWS)) as u8;
+                    let choice = choices.next(6);
+                    let blob = [step as u8, generation as u8, commit as u8, n];
+                    for fork in [child, expected] {
+                        match choice {
+                            0 => fork.crdt.remove_vertex(&location(n)).unwrap(),
+                            1 => fork.crdt.add_vertex(&location(n), &[]).unwrap(),
+                            _ => fork.crdt.add_vertex(&location(n), &blob).unwrap(),
+                        }
+                    }
+                }
+                for fork in [child, expected] {
+                    fork.crdt.commit(version).unwrap();
+                }
+                assert_branch_reads(&child.crdt, &expected.crdt, ROWS, step);
+            }
+            if choices.next(4) == 0 {
+                let written = child
+                    .overlay
+                    .written_keys_under(&crate::encoding::prover_registry_key_prefixes())
+                    .unwrap();
+                let key = written[choices.next(written.len() as u64) as usize].clone();
+                let write = [if choices.next(2) == 0 {
+                    quil_forest::OverlayMutation::Put(key, b"foreign".to_vec())
+                } else {
+                    quil_forest::OverlayMutation::Delete(key)
+                }];
+                child.overlay.apply(&write).unwrap();
+                expected.overlay.apply(&write).unwrap();
+            }
+            if choices.next(3) == 0 {
+                write_as_another(&db, &mut choices, ROWS, version);
+            }
+            let next = (branch(&child.crdt), branch(&expected.crdt));
+            ours.push(next.0);
+            theirs.push(next.1);
+        }
+        assert_branch_reads(
+            &ours.last().unwrap().crdt,
+            &theirs.last().unwrap().crdt,
+            ROWS,
+            step,
+        );
+        for fork in ours.iter().chain(&theirs).rev() {
+            fork.overlay.close();
+        }
+        assert_eq!(kept.committed_row_stats().unwrap().mismatches, 0);
+    }
 }

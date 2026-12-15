@@ -1115,6 +1115,19 @@ pub fn with_perf_level<T>(level: rocksdb::perf::PerfStatsLevel, work: impl FnOnc
     work()
 }
 
+/// Blocks this thread read from table files and found in the block cache,
+/// since its counts last restarted ([`count_thread_reads`] restarts them):
+/// compare two calls around some work. Costs the work nothing, as a thread
+/// counts by default; block read times need [`count_thread_reads`].
+pub fn thread_block_counts() -> (u64, u64) {
+    use rocksdb::perf::{PerfContext, PerfMetric};
+    let context = PerfContext::default();
+    (
+        context.metric(PerfMetric::BlockReadCount),
+        context.metric(PerfMetric::BlockCacheHitCount),
+    )
+}
+
 /// Run `work` and count its reads on this thread. Timing each block read
 /// costs a clock read; use it where the work is measured anyway.
 pub fn count_thread_reads<T>(work: impl FnOnce() -> T) -> (T, ThreadReads) {

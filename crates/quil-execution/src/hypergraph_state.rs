@@ -179,6 +179,7 @@ impl HypergraphState {
         discriminator: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         // Check changeset (most recent first)
+        let step = crate::step_timing::section("state get: message");
         let changeset = self.changeset.lock().unwrap();
         for change in changeset.iter().rev() {
             let ExecutionChange::State(change) = change else {
@@ -192,8 +193,10 @@ impl HypergraphState {
             }
         }
         drop(changeset);
+        drop(step);
 
         // Fall back to CRDT lookup — returns actual vertex/hyperedge data bytes.
+        let _step = crate::step_timing::section("state get: crdt");
         let va_disc = vertex_adds_discriminator()?;
         let ha_disc = hyperedge_adds_discriminator()?;
 
@@ -223,6 +226,7 @@ impl HypergraphState {
         let add = vertex_adds_discriminator()?;
         let mut needed: BTreeSet<_> = addresses.iter().copied().collect();
         let mut rows = BTreeMap::new();
+        let step = crate::step_timing::section("state batch: message");
         for change in self.changeset.lock().unwrap().iter().rev() {
             if needed.is_empty() {
                 break;
@@ -240,6 +244,8 @@ impl HypergraphState {
                 rows.insert(address, change.value.clone());
             }
         }
+        drop(step);
+        let _step = crate::step_timing::section("state batch: crdt");
         rows.extend(
             self.crdt
                 .get_vertex_data_batch(&DOMAIN, &needed.into_iter().collect::<Vec<_>>())?,
