@@ -100,6 +100,8 @@ mod macos_memory;
 
 #[cfg(test)]
 mod frame_verifier_tests;
+#[cfg(test)]
+pub(crate) use frame_verifier_tests::VerifierLines;
 
 #[cfg(test)]
 mod due_near_tests;
@@ -1735,6 +1737,9 @@ pub struct Admission {
 #[derive(Default)]
 struct State {
     verifier_bytes: u64,
+    /// [`Self::verifier_starved`]'s span logged as the proof verifier's
+    /// wait for memory ([`crate::verifier_memory_wait`]).
+    verifier_wait: crate::verifier_memory_wait::Waits,
     /// What the host's other processes' jobs hold, read at each pass
     /// ([`Admission::admit_waiting`]).
     others: crate::storage_ledger::Held,
@@ -1907,6 +1912,19 @@ struct Look {
     idle_available: u64,
     window_low: u64,
     share: u64,
+}
+
+/// Log the proof verifier's wait `lines`, naming the oldest frame they hold
+/// back ([`crate::verifier_memory_wait::log`]).
+fn log_verifier_wait(lines: impl IntoIterator<Item = crate::verifier_memory_wait::Line>) {
+    let mut lines = lines.into_iter().peekable();
+    if lines.peek().is_none() {
+        return;
+    }
+    let frame = crate::app_engine::oldest_proof_deferral();
+    for line in lines {
+        crate::verifier_memory_wait::log(line, frame.as_ref());
+    }
 }
 
 /// Whether a check a finalized frame waits on waits for memory, in this
@@ -2179,6 +2197,31 @@ impl Admission {
         self.reserve_classed(bytes, urgency, None, true, false, expired, near)
     }
 
+    /// What a verifier reservation of `bytes` waiting now sees.
+    fn verifier_sample(&self, state: &State, bytes: u64) -> crate::verifier_memory_wait::Sample {
+        let look = state.last_look;
+        let memory = (self.memory)();
+        crate::verifier_memory_wait::Sample {
+            bytes,
+            limit: binding_limit(
+                state.holders,
+                self.slots,
+                state.reserved.saturating_add(state.others.bytes),
+                bytes,
+                look.map(|look| look.share),
+            ),
+            available: look.map(|look| look.available),
+            idle_available: look.map(|look| look.idle_available),
+            share: look.map(|look| look.share),
+            reserved: state.reserved,
+            other_processes_bytes: state.others.bytes,
+            jobs: state.holders,
+            slots: self.slots,
+            pressure: memory.pressure,
+            capacity: memory.capacity,
+        }
+    }
+
     /// [`reserve_verifier_until`] on this admission.
     pub fn reserve_verifier(
         &'static self,
@@ -2273,6 +2316,7 @@ impl Admission {
         // Not under the lock, as `expired`.
         let mut is_near = urgency == Urgency::Due && near();
         let mut state = self.state();
+        self.verifier_wait_lapsed(&mut state, Instant::now());
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         // Work due now goes before every reservation for work ahead, and
@@ -2319,7 +2363,12 @@ impl Admission {
         let mut waited = false;
         while !self.take_grant(&mut state, ticket) {
             if urgency.verification() {
-                self.verifier_starved(&mut state, bytes, urgency);
+                // The proof verifier's own lines, not a storage job's: its
+                // checks' starvation, over the reservations its callers
+                // retry ([`Self::verifier_starved`]).
+                let first = !waited;
+                waited = true;
+                self.verifier_starved(&mut state, bytes, urgency, first);
                 // A zero admission wait means try once, then refuse promptly.
                 drop(state);
                 let gone = expired();
@@ -2413,6 +2462,9 @@ impl Admission {
                 // A different process may have yielded since the last look.
                 state.stale = true;
             }
+            // The verifier's wait ends on time, not only at its next
+            // reservation.
+            self.verifier_wait_lapsed(&mut state, Instant::now());
             if gone {
                 self.leave(state, ticket, urgency, bytes, started);
                 return None;
@@ -2424,9 +2476,10 @@ impl Admission {
             state
                 .verifier_starved
                 .admitted(urgency == Urgency::FrameVerification);
+            log_verifier_wait(state.verifier_wait.admitted(Instant::now()));
         }
         drop(state);
-        if waited {
+        if waited && !urgency.verification() {
             info!(
                 bytes,
                 jobs,
@@ -2633,7 +2686,8 @@ impl Admission {
     /// waiting no longer. Only work that fits once no job holds memory:
     /// the checks wait for it, and one that never would fit would keep
     /// every frame from executing. Forgets what no longer waits; logged
-    /// once per reservation.
+    /// once per reservation, but a verification not at all: its wait is
+    /// the proof verifier's.
     ///
     /// The bound counts from when it was first held back, not restarted
     /// while no check waits: checks running one after another leave such
@@ -2669,7 +2723,9 @@ impl Admission {
                 continue;
             }
             if let Some(held) = state.frame_held.get_mut(&w.ticket) {
-                if !held.logged {
+                // A verification's wait is the proof verifier's, logged as
+                // its checks' starvation ([`Self::verifier_starved`]).
+                if !held.logged && !w.urgency.verification() {
                     held.logged = true;
                     info!(
                         bytes = w.bytes,
@@ -2991,17 +3047,21 @@ impl Admission {
         }
         if !passed.holding {
             passed.holding = true;
-            info!(
-                bytes,
-                due = urgency != Urgency::Ahead,
-                passed = passed.times,
-                seconds = since.as_secs_f64(),
-                reserved,
-                jobs,
-                "storage job holds its place for memory: smaller jobs that fit passed it while it \
-                 did not; none passes it now until it fits beside the jobs holding memory, at the \
-                 latest once they end and it runs alone: an expected wait"
-            );
+            // A verification's wait is the proof verifier's, logged as its
+            // checks' starvation ([`Self::verifier_starved`]).
+            if !urgency.verification() {
+                info!(
+                    bytes,
+                    due = urgency != Urgency::Ahead,
+                    passed = passed.times,
+                    seconds = since.as_secs_f64(),
+                    reserved,
+                    jobs,
+                    "storage job holds its place for memory: smaller jobs that fit passed it \
+                     while it did not; none passes it now until it fits beside the jobs holding \
+                     memory, at the latest once they end and it runs alone: an expected wait"
+                );
+            }
         }
         true
     }
@@ -3052,6 +3112,12 @@ impl Admission {
             );
         }
         let (waiting, jobs) = (state.waiting.len(), state.holders);
+        if urgency.verification() {
+            state.verifier_wait.gave_up();
+            drop(state);
+            self.changed.notify_all();
+            return;
+        }
         drop(state);
         info!(
             bytes,
@@ -3188,18 +3254,27 @@ impl Admission {
         })
     }
 
-    /// Note a proof check of `bytes` waiting now ([`Starved::note`]), and
+    /// Note a proof check of `bytes` waiting now ([`Starved::note`]), its
+    /// reservation's `first` look if so, logging the span as the proof
+    /// verifier's wait ([`State::verifier_wait`]), and
     /// warn once checks have been starved past [`VERIFIER_STARVED_WARN`]
     /// (for a frame's check, its frame's starvation counts however far apart
     /// it is asked: [`Starved::frames_for`]), at most once per it within a
     /// starvation; a new one warns afresh.
-    fn verifier_starved(&self, state: &mut State, bytes: u64, urgency: Urgency) {
+    fn verifier_starved(&self, state: &mut State, bytes: u64, urgency: Urgency, first: bool) {
         let now = Instant::now();
         let gap = self.verifier_starved_gap;
         let forget = self.verifier_frame_forget;
         let frame = urgency == Urgency::FrameVerification;
         if state.verifier_starved.note(now, gap, forget, frame) {
             state.verifier_starved_line = LineEvery::default();
+        }
+        if let Some(span) = state.verifier_starved.span {
+            // `first`'s look and a new span read what the reservation sees.
+            let mut waits = std::mem::take(&mut state.verifier_wait);
+            let lines = waits.waiting(span, first, || self.verifier_sample(state, bytes));
+            state.verifier_wait = waits;
+            log_verifier_wait(lines);
         }
         let starved = if frame {
             state.verifier_starved.frames_for(now, gap, forget)
@@ -3250,6 +3325,29 @@ impl Admission {
             "proof checks starved: none admitted in this process while one waits for memory or \
              a slot; logged once per 10 minutes while it lasts"
         );
+    }
+
+    /// End the proof verifier's logged wait once its starvation lapsed:
+    /// no verification waits in the queue, and none waited within the gap
+    /// ([`Starved::span`]) up to `now`. Any reservation's look calls this,
+    /// so the end is logged without waiting for the next verification.
+    fn verifier_wait_lapsed(&self, state: &mut State, now: Instant) {
+        if state
+            .waiting
+            .iter()
+            .any(|waiting| waiting.urgency.verification())
+        {
+            return;
+        }
+        let gap = self.verifier_starved_gap;
+        if state
+            .verifier_starved
+            .span
+            .is_some_and(|(_, seen)| now.saturating_duration_since(seen) <= gap)
+        {
+            return;
+        }
+        log_verifier_wait(state.verifier_wait.lapsed());
     }
 
     /// Whether a verification a finalized frame waits on, not fitting the
@@ -3437,11 +3535,13 @@ impl Admission {
 
 #[cfg(test)]
 mod tests {
+    use super::frame_verifier_tests::carried;
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc};
 
     const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
     const SOON: Duration = Duration::from_secs(10);
     const NOT_YET: Duration = Duration::from_millis(300);
 
@@ -3777,6 +3877,9 @@ mod tests {
 
     #[test]
     fn six_workers_and_a_verifier_complete_within_a_small_hosts_budget() {
+        // The verifier's size is its own, so its lines are told apart.
+        let check = 3 * GIB - MIB;
+        let _lines = VerifierLines::watch(check);
         // A 16 GiB host with 8 GiB available gives heavy jobs a 6 GiB share.
         let mut scheduler = Admission::new(7, Box::new(|| Some(8 * GIB)));
         scheduler.strict_due = true;
@@ -3785,19 +3888,19 @@ mod tests {
         std::thread::scope(|scope| {
             for worker in 0..7 {
                 let completed = &completed;
-                scope.spawn(move || {
-                    let urgency = if worker == 6 {
-                        Urgency::Verification
+                scope.spawn(carried(move || {
+                    let (urgency, bytes) = if worker == 6 {
+                        (Urgency::Verification, check)
                     } else {
-                        Urgency::Due
+                        (Urgency::Due, 3 * GIB)
                     };
                     for _ in 0..3 {
-                        let _held = scheduler.reserve_with(3 * GIB, urgency);
+                        let _held = scheduler.reserve_with(bytes, urgency);
                         assert!(scheduler.held_bytes() <= 6 * GIB);
                         std::thread::sleep(Duration::from_millis(2));
                         completed.fetch_add(1, Ordering::SeqCst);
                     }
-                });
+                }));
             }
         });
         assert_eq!(completed.load(Ordering::SeqCst), 21);
@@ -3822,6 +3925,7 @@ mod tests {
 
     #[test]
     fn verifier_memory_wait_respects_its_short_deadline_and_can_retry() {
+        let _lines = VerifierLines::watch(3 * GIB);
         let (scheduler, _) = admission(6, 8 * GIB);
         let storage = scheduler.reserve(6 * GIB);
         let start = Instant::now();
@@ -3843,6 +3947,7 @@ mod tests {
 
     #[test]
     fn a_verifier_with_no_wait_budget_can_take_free_memory_but_never_waits() {
+        let _lines = VerifierLines::watch(3 * GIB);
         let (scheduler, _) = admission(6, 8 * GIB);
         let child = scheduler.reserve_until(3 * GIB, Urgency::Verification, &|| true);
         assert!(child.is_some(), "an immediate grant needs no wait budget");
@@ -3857,6 +3962,7 @@ mod tests {
 
     #[test]
     fn verifier_reservations_count_against_other_processes_storage() {
+        let _lines = VerifierLines::watch(3 * GIB);
         let dir = tempfile::tempdir().unwrap();
         let make = |id| {
             let mut a = Admission::new(6, Box::new(|| Some(8 * GIB)));
@@ -3882,6 +3988,7 @@ mod tests {
 
     #[test]
     fn a_verifier_can_reclaim_another_processs_ahead_memory_before_its_deadline() {
+        let _lines = VerifierLines::watch(3 * GIB);
         let dir = tempfile::tempdir().unwrap();
         let make = |id| {
             let mut a = Admission::new(6, Box::new(|| Some(8 * GIB)));
@@ -3894,7 +4001,7 @@ mod tests {
         let held = storage
             .reserve_ahead_in(5 * GIB, None, true, false, &|| false)
             .unwrap();
-        let worker = std::thread::spawn(move || {
+        let worker = std::thread::spawn(carried(move || {
             let stop = Instant::now() + Duration::from_secs(3);
             while !held.yield_requested() {
                 if Instant::now() >= stop {
@@ -3903,7 +4010,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             true
-        });
+        }));
         let deadline = Instant::now() + Duration::from_millis(1500);
         let child = verifier.reserve_until(3 * GIB, Urgency::Verification, &|| {
             Instant::now() >= deadline
@@ -4745,6 +4852,295 @@ mod tests {
         for field in ["limit=\"memory\"", "slots=8", "jobs=1"] {
             assert!(lines[1].contains(field), "{field}: {}", lines[1]);
         }
+    }
+
+    /// `count` verifications of `bytes`, each on a thread of its own logging
+    /// to `logs`: the receiver hears each grant, and dropping a sender gives
+    /// that verification's memory back.
+    fn verifications(
+        admission: &'static Admission,
+        bytes: u64,
+        count: usize,
+        logs: &crate::outage::test_logs::CapturedLogs,
+    ) -> (mpsc::Receiver<()>, Vec<mpsc::Sender<()>>) {
+        let (granted_tx, granted) = mpsc::channel();
+        let releases = (0..count)
+            .map(|_| {
+                let (logs, granted_tx) = (logs.clone(), granted_tx.clone());
+                let (release, released) = mpsc::channel::<()>();
+                std::thread::spawn(move || {
+                    let _logging = logs.install();
+                    let _reservation = admission.reserve_with(bytes, Urgency::Verification);
+                    granted_tx.send(()).unwrap();
+                    let _ = released.recv();
+                });
+                release
+            })
+            .collect();
+        (granted, releases)
+    }
+
+    /// Verifications waiting for memory log their checks' starvation as the
+    /// proof verifier's wait, never as a storage job's: one tracker
+    /// ([`Starved::span`]) gives its edges. It starts with the first to
+    /// wait, counts one that gives up at its deadline and ends with a grant;
+    /// one still waiting then starts the next.
+    #[test]
+    fn a_verifier_wait_is_its_checks_starvation_not_a_storage_job() {
+        let lines = VerifierLines::watch(3 * GIB);
+        let logs = lines.logs();
+        let (admission, _) = admission(6, 8 * GIB);
+        let one_tracker = |context: &str| {
+            let state = admission.state();
+            assert_eq!(
+                state.verifier_wait.since(),
+                state.verifier_starved.span.map(|(since, _)| since),
+                "two_trackers {context}"
+            );
+        };
+        let first = hold(admission, 3 * GIB);
+        let second = hold(admission, 3 * GIB);
+        assert!(
+            granted(&first) && granted(&second),
+            "the jobs hold the share"
+        );
+        let deadline = Instant::now() + Duration::from_millis(40);
+        assert!(admission
+            .reserve_until(3 * GIB, Urgency::Verification, &|| Instant::now()
+                >= deadline)
+            .is_none());
+        let started = || logs.lines_with("proof verifier waits for memory to start a verification");
+        let ended = || logs.lines_with("proof verifier's wait for memory ended");
+        assert_eq!(
+            started().len(),
+            1,
+            "verifier_wait_logged_no_start: {:?}",
+            started()
+        );
+        one_tracker("after one gave up");
+        let (verified, releases) = verifications(admission, 3 * GIB, 2, logs);
+        until_waiting(admission, 2);
+        // Both verifications have looked once in the same span.
+        let until = Instant::now() + SOON;
+        while admission.state().verifier_wait.counts() != Some((3, 1)) {
+            assert!(Instant::now() < until, "both verifications look");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(started().len(), 1, "one_span_logged_twice: {:?}", started());
+        one_tracker("while two wait");
+        lines.no_storage_job_line();
+        // One fits once a job ends: the grant ends the starvation and its
+        // wait; the other still waiting starts the next.
+        drop(first.release);
+        verified.recv_timeout(SOON).unwrap();
+        let until = Instant::now() + SOON;
+        while started().len() < 2 {
+            assert!(Instant::now() < until, "the next wait starts");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ends = ended();
+        assert!(
+            ends.len() == 1 && ends[0].contains("ended=\"granted\""),
+            "grant_ended_no_wait: {ends:?}"
+        );
+        for field in ["waits=3", "gave_up=1"] {
+            assert!(ends[0].contains(field), "{field}: {}", ends[0]);
+        }
+        one_tracker("after a grant");
+        drop(second.release);
+        verified.recv_timeout(SOON).unwrap();
+        let ends = ended();
+        assert!(
+            ends.len() == 2 && ends[1].contains("ended=\"granted\""),
+            "grant_ended_no_wait: {ends:?}"
+        );
+        one_tracker("after the last grant");
+        assert_eq!(admission.state().verifier_wait.since(), None);
+        lines.no_storage_job_line();
+        drop(releases);
+    }
+
+    /// A verification passed too often holds its place as work due now
+    /// does, but logs no storage job's line: its wait is the proof
+    /// verifier's.
+    #[test]
+    fn a_verification_holding_its_place_logs_no_storage_job_line() {
+        let lines = VerifierLines::watch(3 * GIB);
+        let (admission, _) = admission(6, 8 * GIB);
+        let mut state = admission.state();
+        let urgencies = [
+            (Urgency::Verification, 3 * GIB),
+            (Urgency::FrameVerification, 3 * GIB),
+            (Urgency::Due, 2 * GIB),
+        ];
+        for (ticket, (urgency, bytes)) in (1..).zip(urgencies) {
+            let passed = Passed {
+                times: PASS_LIMIT,
+                first: Instant::now(),
+                holding: false,
+            };
+            state.passed.insert(ticket, passed);
+            assert!(
+                admission.holds_place(&mut state, ticket, urgency, bytes),
+                "{urgency:?} holds its place"
+            );
+        }
+        drop(state);
+        lines.no_storage_job_line();
+        let due = lines.logs().lines_with("storage job");
+        assert!(
+            due.len() == 1 && due[0].contains("due=true"),
+            "setup: work due now logs its line: {due:?}"
+        );
+    }
+
+    /// A verification held back by frames' checks past the bound takes its
+    /// place as work due now does, but logs no storage job's line: its wait
+    /// is the proof verifier's.
+    #[test]
+    fn a_verification_held_over_by_frames_checks_logs_no_storage_job_line() {
+        let lines = VerifierLines::watch(3 * GIB);
+        let (admission, _) = admission(6, 8 * GIB);
+        let mut state = admission.state();
+        let held = [(Urgency::Verification, 3 * GIB), (Urgency::Due, 2 * GIB)];
+        for (ticket, (urgency, bytes)) in (1..).zip(held) {
+            state.waiting.push_back(Waiting {
+                ticket,
+                urgency,
+                bytes,
+                place: (0, bytes, ticket, 0, 0),
+                yields: false,
+                parallel: false,
+                near: false,
+            });
+            let held = FrameHeld {
+                first: Instant::now(),
+                grants: PASS_LIMIT,
+                logged: false,
+            };
+            state.frame_held.insert(ticket, held);
+        }
+        assert_eq!(
+            admission.frame_held_over(&mut state),
+            [1, 2],
+            "setup: both take their place past the bound"
+        );
+        drop(state);
+        lines.no_storage_job_line();
+        let due = lines.logs().lines_with("storage job");
+        assert!(
+            due.len() == 1 && due[0].contains("bytes=2147483648"),
+            "setup: work due now logs its line: {due:?}"
+        );
+    }
+
+    /// A verifier's wait whose starvation lapsed ends at another
+    /// reservation's look, idle, once no verification waits in the queue:
+    /// the queue says whether one still asks, not the reservation looking.
+    #[test]
+    fn a_lapsed_verifier_wait_ends_at_a_look_once_none_waits() {
+        let lines = VerifierLines::watch(3 * GIB);
+        let logs = lines.logs();
+        let ended = || logs.lines_with("proof verifier's wait for memory ended");
+        let gap = Duration::from_millis(5);
+        let mut admission = Admission::new(6, Box::new(|| Some(8 * GIB)));
+        admission.ahead_jobs = usize::MAX;
+        admission.verifier_starved_gap = gap;
+        let admission: &'static Admission = Box::leak(Box::new(admission));
+        let since = Instant::now();
+        let asking = Waiting {
+            ticket: u64::MAX,
+            urgency: Urgency::Verification,
+            bytes: 3 * GIB,
+            place: (0, 3 * GIB, u64::MAX, 0, 0),
+            yields: false,
+            parallel: false,
+            near: false,
+        };
+        {
+            let mut state = admission.state();
+            state.verifier_starved.span = Some((since, since));
+            let _ = state.verifier_wait.waiting(
+                (since, since),
+                true,
+                crate::verifier_memory_wait::Sample::default,
+            );
+            state.waiting.push_back(asking);
+        }
+        std::thread::sleep(gap * 4);
+        admission.verifier_wait_lapsed(&mut admission.state(), Instant::now());
+        assert!(
+            ended().is_empty() && admission.state().verifier_wait.since() == Some(since),
+            "ended_while_one_waits: {:?}",
+            ended()
+        );
+        admission.state().waiting.clear();
+        // Within the gap, to its edge, none ends: a caller's next retry
+        // may come yet, in the same span.
+        admission.verifier_wait_lapsed(&mut admission.state(), since + gap);
+        assert!(ended().is_empty(), "ended_within_the_gap: {:?}", ended());
+        drop(admission.reserve_with(GIB, Urgency::Due));
+        let ends = ended();
+        assert_eq!(ends.len(), 1, "lapse_not_logged_at_a_look: {ends:?}");
+        assert!(
+            ends[0].contains("ended=\"no verification asked for memory\""),
+            "{}",
+            ends[0]
+        );
+        admission.verifier_wait_lapsed(&mut admission.state(), Instant::now());
+        assert_eq!(ended().len(), 1, "a lapse ends once");
+    }
+
+    /// Other work waiting for memory ends a lapsed verifier's wait at its
+    /// own looks, while it waits: the end comes on time.
+    #[test]
+    fn a_lapsed_verifier_wait_ends_while_other_work_waits() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let ended = || logs.lines_with("proof verifier's wait for memory ended");
+        let mut admission = Admission::new(6, Box::new(|| Some(8 * GIB)));
+        admission.window = Duration::from_secs(1);
+        admission.ahead_jobs = usize::MAX;
+        admission.verifier_starved_gap = Duration::from_millis(50);
+        let admission: &'static Admission = Box::leak(Box::new(admission));
+        let first = hold(admission, 3 * GIB);
+        let second = hold(admission, 3 * GIB);
+        assert!(
+            granted(&first) && granted(&second),
+            "the jobs hold the share"
+        );
+        let (granted_tx, waiter_granted) = mpsc::channel();
+        let waiter = {
+            let logs = logs.clone();
+            std::thread::spawn(move || {
+                let _logging = logs.install();
+                drop(admission.reserve_with(3 * GIB, Urgency::Due));
+                granted_tx.send(()).unwrap();
+            })
+        };
+        until_waiting(admission, 1);
+        // The wait starts after the work asked: only its looks can end it.
+        {
+            let mut state = admission.state();
+            let since = Instant::now();
+            state.verifier_starved.span = Some((since, since));
+            let _ = state.verifier_wait.waiting(
+                (since, since),
+                true,
+                crate::verifier_memory_wait::Sample::default,
+            );
+        }
+        let until = Instant::now() + SOON;
+        while ended().is_empty() {
+            assert!(
+                Instant::now() < until && waiter_granted.try_recv().is_err(),
+                "lapse_not_logged_while_work_waits"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(waiter_granted.try_recv().is_err(), "the work still waits");
+        drop(first.release);
+        waiter.join().unwrap();
+        drop(second.release);
     }
 
     /// Before persistent storage holds, a host of many slots and ample
