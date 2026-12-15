@@ -1866,7 +1866,7 @@ impl WorkerAllocator {
     /// The frame GLOBAL committed for each of `filters` that has one
     /// ([`crate::app_handoff::committed_tips`]); none without authenticated
     /// GLOBAL state or when it is unreadable.
-    fn committed_tips(&self, filters: &[Vec<u8>]) -> HashMap<Vec<u8>, u64> {
+    pub(crate) fn committed_tips(&self, filters: &[Vec<u8>]) -> HashMap<Vec<u8>, u64> {
         let Some(global) = self
             .session_authority
             .read()

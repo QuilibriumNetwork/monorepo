@@ -3650,6 +3650,9 @@ impl ProverLifecycle {
                 &bound,
             );
             let unanswered = worker_read(|| worker_manager.unanswered_workers());
+            // Seats whose worker reports an archive replay while it cannot
+            // host them, for `observe_replay` below.
+            let mut replays = Vec::new();
             let now = crate::worker_execution::now_ms();
             let mut hosting = self
                 .session_hosting
@@ -3730,21 +3733,70 @@ impl ProverLifecycle {
                              no vote"),
                     }
                 }
-                if let Some(run) =
-                    hosting.observe(frame_number, epoch_frames, filter, *core_id, seat, observed)
-                {
-                    tracing::info!(
+                let ended =
+                    hosting.observe(frame_number, epoch_frames, filter, *core_id, seat, observed);
+                let able = if hosts {
+                    "hosts its committee session"
+                } else {
+                    "passed its shard state checks; only its seat keeps it out of the session"
+                };
+                match ended {
+                    Some(run) if run.core_id != *core_id => {
+                        log_unhosted_left(frame_number, filter, &run, Some(*core_id));
+                    }
+                    Some(run) if run.was_withheld() => tracing::info!(
                         frame = frame_number,
                         filter = hex::encode(filter),
                         core_id,
                         withheld_since = run.since,
                         scope = "local",
-                        able = if hosts {
-                            "hosts its committee session"
-                        } else {
-                            "passed its shard state checks; only its seat keeps it out of the session"
-                        },
+                        able,
                         "seat renewal resumes: its worker can host the committee session again"
+                    ),
+                    Some(run) => tracing::info!(
+                        frame = frame_number,
+                        filter = hex::encode(filter),
+                        core_id,
+                        unhosted_since = run.since,
+                        deferred_since = run.deferred,
+                        able,
+                        outcome = "its worker recovered; the seat renews as usual",
+                        scope = "local",
+                        "seat renewal deferral ends: its worker can host the committee session"
+                    ),
+                    None => {}
+                }
+                let replayed = report
+                    .and_then(|report| report.recovery.as_ref())
+                    .is_some_and(|recovery| {
+                        crate::prover_tree_syncer::replayed_to(&recovery.last_outcome).is_some()
+                    });
+                if replayed && hosting.counts_replay(filter, *core_id) {
+                    replays.push((*core_id, filter, report));
+                }
+            }
+            // The frame this node's GLOBAL state committed each of those
+            // shards to: the head its replay gains on, even when the worker's
+            // own view lags. Read only for them, outside the lock: a worker's
+            // last outcome names its replay long after the replay ended.
+            if !replays.is_empty() {
+                drop(hosting);
+                let filters: Vec<Vec<u8>> = replays
+                    .iter()
+                    .map(|(_, filter, _)| (*filter).clone())
+                    .collect();
+                let committed_tips = self.allocator.committed_tips(&filters);
+                hosting = self
+                    .session_hosting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (core_id, filter, report) in replays {
+                    hosting.observe_replay(
+                        frame_number,
+                        filter,
+                        core_id,
+                        report,
+                        committed_tips.get(filter).copied(),
                     );
                 }
             }
@@ -3757,7 +3809,9 @@ impl ProverLifecycle {
                      and the seat is withheld only if its worker cannot host for an epoch from the frame \
                      named, as without the restart");
             }
-            hosting.retain_bound(&worker_bound_filters);
+            for (filter, run) in hosting.retain_bound(&worker_bound_filters) {
+                log_unhosted_left(frame_number, &filter, &run, None);
+            }
             hosting.expire_restored(frame_number, epoch_frames);
             drop(hosting);
             if membership_known {
@@ -4100,13 +4154,48 @@ impl ProverLifecycle {
                         self.report_silence_shield(frame_number, f, &run, why);
                         true
                     }
+                    Some(Hold::Deferred(deferred)) => {
+                        if deferred.first {
+                            let replay = deferred.run.replay.as_ref();
+                            tracing::info!(frame = frame_number, filter = hex::encode(f), core_id = deferred.run.core_id,
+                                unhosted_since = deferred.run.since, state = %deferred.run.state,
+                                blocker = %deferred.run.blocker, replayed_to = replay.map(|r| r.reached),
+                                shard_head = replay.map(|r| r.head), behind_frames = replay.map(|r| r.behind()),
+                                gained_at = replay.and_then(|r| r.gained_at),
+                                reaches_head_at = replay.and_then(|r| r.reaches_head_at(frame_number)), withheld_from = deferred.until,
+                                scope = "local",
+                                "seat renewal deferred: its worker cannot host the committee session yet, but its \
+                                 archive replay is gaining on the shard's head at a pace that reaches it before the \
+                                 frame named; the seat renews and its committee \
+                                 counts a member that does not vote until the worker hosts; it is withheld if the \
+                                 replay stalls (no gain within the pace window, then a counted recovery failure or \
+                                 a replay reaching no further than the one before) or the worker still cannot host at the frame named \
+                                 ('seat renewal deferral ends' names the outcome)");
+                        }
+                        true
+                    }
                     Some(Hold::Withheld(withheld)) => {
-                        if withheld.first {
+                        if let (true, Some(end)) = (withheld.first, withheld.deferral) {
+                            let replay = withheld.run.replay.as_ref();
+                            tracing::warn!(frame = frame_number, filter = hex::encode(f), core_id = withheld.run.core_id,
+                                unhosted_since = withheld.run.since, deferred_since = withheld.run.deferred,
+                                state = %withheld.run.state, blocker = %withheld.run.blocker,
+                                replayed_to = replay.map(|r| r.reached), shard_head = replay.map(|r| r.head),
+                                behind_frames = replay.map(|r| r.behind()), gained_at = replay.and_then(|r| r.gained_at),
+                                recovery_failing = replay.map(|r| r.failing), replay_idle = replay.map(|r| r.idle),
+                                outcome = end.describe(), scope = "local", action = "check",
+                                "seat renewal deferral ends: its worker still cannot host the committee session, so \
+                                 the renewal is withheld; renewed once the worker hosts or, if the seat lapsed, passes \
+                                 its shard state checks; otherwise the seat stays lapsed and is left");
+                        } else if withheld.first {
                             let basis = if withheld.run.from_start { "not seen hosting since this node started" }
                                 else { "an epoch without hosting the session that counts it" };
+                            let replay = withheld.run.replay.as_ref();
                             tracing::warn!(frame = frame_number, filter = hex::encode(f), core_id = withheld.run.core_id,
                                 unhosted_since = withheld.run.since, basis, state = %withheld.run.state,
-                                blocker = %withheld.run.blocker, scope = "local", action = "check",
+                                blocker = %withheld.run.blocker, replayed_to = replay.map(|r| r.reached),
+                                behind_frames = replay.map(|r| r.behind()), gained_at = replay.and_then(|r| r.gained_at),
+                                reaches_head_at = replay.and_then(|r| r.reaches_head_at(frame_number)), scope = "local", action = "check",
                                 "seat renewal withheld: its worker cannot host the committee session; renewed once \
                                  the worker hosts or, if the seat lapsed, passes its shard state checks; otherwise \
                                  the seat stays lapsed and is left");
@@ -5907,6 +5996,35 @@ fn log_leave_rejections(
         info!(frame = frame_number, filter = %hex::encode(filter), leave_frame, reason, action,
             scope = "local",
             "lifecycle: rejecting a leave, not a manual worker's; the seat returns to Active");
+    }
+}
+
+/// Report the end of `run`, a seat's run without hosting that withheld its
+/// renewal or deferred withholding it, as its worker no longer holds the
+/// seat: worker `bound` holds it now, or none does. A worker bound to it
+/// later is counted afresh.
+fn log_unhosted_left(
+    frame: u64,
+    filter: &[u8],
+    run: &super::session_hosting::Unhosted,
+    bound: Option<u32>,
+) {
+    let how = if bound.is_some() {
+        "another worker is bound to the seat; its hosting is counted afresh"
+    } else {
+        "no worker is bound to the seat; one bound to it later is counted afresh"
+    };
+    if run.was_withheld() {
+        info!(frame, filter = %hex::encode(filter), core_id = run.core_id, bound_core_id = bound,
+            withheld_since = run.since, how, scope = "local",
+            "seat renewal no longer withheld: the worker that could not host its committee session \
+             left the seat");
+    } else {
+        info!(frame, filter = %hex::encode(filter), core_id = run.core_id, bound_core_id = bound,
+            unhosted_since = run.since, deferred_since = run.deferred, how,
+            outcome = "the deferral and its cap end with the run", scope = "local",
+            "seat renewal deferral ends: the worker that could not host its committee session left \
+             the seat");
     }
 }
 
@@ -8755,6 +8873,298 @@ mod proposal_loop_tests {
                 assert!(renews(&late, &held), "{late:?}");
             }
         }
+    }
+
+    /// A member seat whose worker cannot host its committee session while
+    /// it replays its shard from an archive and gains on the shard's head
+    /// renews rather than lapsing, for one more epoch (decided 2026-11-14):
+    /// renewed once more, it is withheld when the next renewal falls due. A
+    /// replay that stalls, falls behind or would not reach the head within
+    /// that epoch, or a start refused on anything but the shard state, is
+    /// withheld when due as before.
+    #[test]
+    fn a_member_seat_whose_replay_catches_up_renews_for_one_more_epoch() {
+        use quil_cw_consensus::handoff::Session;
+        use quil_execution::global_intrinsic::handoff;
+        use quil_execution::hypergraph_state::HypergraphState;
+        use quil_types::crypto::Signer as _;
+        use quil_types::proto::node::{ShardRecovery, WorkerExecution};
+
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let epoch = quil_types::consensus::epoch_length_frames();
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let global = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        global.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        let state = HypergraphState::new(global.clone());
+        let commit = |frame: u64| {
+            state.commit().unwrap();
+            state.abort();
+            global
+                .commit_with_global_cursor(
+                    frame,
+                    &quil_store::encoding::global_materialized_cursor_key(),
+                )
+                .unwrap();
+        };
+        let signers: Vec<_> = (0..2)
+            .map(|_| quil_crypto::FalconSigner::generate())
+            .collect();
+        let local_key = signers[0].public_key().to_vec();
+        let mut members: Vec<Vec<u8>> = signers.iter().map(|s| s.public_key().to_vec()).collect();
+        members.sort();
+        let address = vec![0xCD; 32];
+        let held = vec![0xA1; 32];
+        commit(1);
+        handoff::initialize(
+            &state,
+            2,
+            &Session {
+                chain_id: [7; 32],
+                filter: held.clone(),
+                generation: 1,
+                genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
+                base_frame: 0,
+                authorization: [0; 32],
+                members,
+            },
+        )
+        .unwrap();
+        commit(2);
+
+        // The worker's report: its start refused on `blocker`, its last
+        // archive replay at shard frame `reached` with the archive tip `tip`.
+        let replaying = |blocker: &str, (reached, tip): (u64, u64)| {
+            let now = crate::worker_execution::now_ms();
+            WorkerExecution {
+                state: "blocked".into(),
+                blocker: blocker.into(),
+                observed_unix_ms: now,
+                recovery: Some(ShardRecovery {
+                    last_outcome: format!(
+                        "replayed to frame {reached} (archive tip {tip}, committed tip none)"
+                    ),
+                    last_outcome_unix_ms: now,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+        let renews = |actions: &[LifecycleAction]| {
+            actions.iter().any(|a|
+            matches!(a, LifecycleAction::ReconfirmEpoch { filters, .. } if filters.contains(&held)))
+        };
+        let unrecovered = "predecessor state unrecovered";
+        // Shard frames replayed and the archive tip at each GLOBAL frame.
+        // Gaining half a frame a GLOBAL frame until the renewal falls due,
+        // about 140 frames behind then, it would reach the head about 280
+        // frames later, within the epoch the deferral may last; then it
+        // creeps, still behind when the next renewal falls due.
+        let due = epoch + 5;
+        let tip = |frame: u64| 10_000 + epoch / 2 + 140 + frame / 2;
+        let gaining = |frame: u64| match frame.checked_sub(due) {
+            None | Some(0) => (10_000 + frame, tip(frame)),
+            Some(since) => (10_000 + due + since / 10, tip(due) + since / 20),
+        };
+        let slow = |frame: u64| (10_000 + frame, 11_000 + frame / 2);
+        let stalled = |_: u64| (10_000, 11_000);
+        let falling = |frame: u64| (10_000 + frame, 11_000 + 2 * frame);
+        type Pace<'a> = &'a dyn Fn(u64) -> (u64, u64);
+        let cases: [(&str, &str, Pace, bool); 6] = [
+            ("gaining", unrecovered, &gaining, true),
+            ("too slow for the cap", unrecovered, &slow, false),
+            ("stalled", unrecovered, &stalled, false),
+            ("falling", unrecovered, &falling, false),
+            (
+                "refused otherwise",
+                crate::worker_execution::STORAGE_WRITE_FAILED,
+                &gaining,
+                false,
+            ),
+            (
+                "refused on no named wait",
+                "consensus startup unavailable",
+                &gaining,
+                false,
+            ),
+        ];
+        for (case, blocker, pace, deferred) in cases {
+            let wm = Arc::new(ConfigurableWorkerManager::new());
+            wm.add(allocated_worker(1, held.clone()));
+            let reg = Arc::new(ConfigurableRegistry::new());
+            // Confirmed for `confirmed`: the next renewal is due from the
+            // first frame of that epoch.
+            let confirm = |confirmed: u64| {
+                let mut allocation = alloc(held.clone(), ProverStatus::Active, 10);
+                allocation.epoch = confirmed;
+                reg.set_prover(ProverInfo {
+                    public_key: local_key.clone(),
+                    ..prover(address.clone(), vec![allocation])
+                });
+            };
+            confirm(1);
+            reg.set_summaries(vec![shard_summary(held.clone(), 50)]);
+            let lc = make_lifecycle(address.clone(), wm.clone(), reg.clone());
+            lc.allocator.set_session_authority(global.clone());
+            let evaluate = |frame: u64| {
+                wm.set_execution(1, &held, replaying(blocker, pace(frame)));
+                lc.set_prover_root_verified_frame(frame);
+                lc.evaluate(frame, 50_000, reg.as_ref(), wm.as_ref())
+                    .unwrap()
+            };
+            // Observed from frame 5 every settle period; renewal is due from
+            // frame `epoch`.
+            for frame in (5..epoch).step_by(60) {
+                evaluate(frame);
+            }
+            let at_due = evaluate(due);
+            // The panic's first word names the expected outcome.
+            let missed = if deferred {
+                "deferral_not_applied"
+            } else {
+                "deferred_when_not_catching_up"
+            };
+            assert_eq!(renews(&at_due), deferred, "{missed}: {case}: {at_due:?}");
+            assert_eq!(count_proposed_leaves(&at_due), 0, "{case}: {at_due:?}");
+            if !deferred {
+                continue;
+            }
+            // The renewal lands; the next falls due an epoch later.
+            for frame in (epoch + 65..2 * epoch).step_by(60) {
+                evaluate(frame);
+            }
+            confirm(2);
+            let next = evaluate(2 * epoch + 5);
+            assert!(
+                !renews(&next),
+                "cap_not_applied: {case}: renewed a second epoch: {next:?}"
+            );
+        }
+    }
+
+    /// The head a replay gains on is also the frame this node's GLOBAL
+    /// state committed the shard to: a worker whose own view stopped at an
+    /// old committed tip reports its replay gaining on a head that does not
+    /// move, while the shard grows as fast as it replays. Its member seat
+    /// is withheld when due, not deferred.
+    #[test]
+    fn a_member_seat_whose_worker_view_lags_is_withheld() {
+        use quil_cw_consensus::handoff::{Checkpoint, Session};
+        use quil_execution::global_intrinsic::handoff;
+        use quil_execution::hypergraph_state::HypergraphState;
+        use quil_types::crypto::Signer as _;
+        use quil_types::proto::node::{ShardRecovery, WorkerExecution};
+
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let epoch = quil_types::consensus::epoch_length_frames();
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let global = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        global.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        let state = HypergraphState::new(global.clone());
+        let commit = |frame: u64| {
+            state.commit().unwrap();
+            state.abort();
+            global
+                .commit_with_global_cursor(
+                    frame,
+                    &quil_store::encoding::global_materialized_cursor_key(),
+                )
+                .unwrap();
+        };
+        let signers: Vec<_> = (0..2)
+            .map(|_| quil_crypto::FalconSigner::generate())
+            .collect();
+        let local_key = signers[0].public_key().to_vec();
+        let mut members: Vec<Vec<u8>> = signers.iter().map(|s| s.public_key().to_vec()).collect();
+        members.sort();
+        let address = vec![0xCD; 32];
+        let held = vec![0xA1; 32];
+        commit(1);
+        let session = Session {
+            chain_id: [7; 32],
+            filter: held.clone(),
+            generation: 1,
+            genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
+            base_frame: 0,
+            authorization: [0; 32],
+            members,
+        };
+        handoff::initialize(&state, 2, &session).unwrap();
+        commit(2);
+        let id = session.id().unwrap();
+
+        // Due at `due`, the replay would reach the worker's frozen head
+        // half an epoch later, before the cap; this node's committed tip
+        // stays as far ahead of the replay as at the first report.
+        let due = epoch + 5;
+        let reached = |frame: u64| 10_000 + frame;
+        let frozen = 10_000 + due + epoch / 2;
+        let committed = |frame: u64| frozen + frame;
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        wm.add(allocated_worker(1, held.clone()));
+        let reg = Arc::new(ConfigurableRegistry::new());
+        let mut allocation = alloc(held.clone(), ProverStatus::Active, 10);
+        allocation.epoch = 1;
+        reg.set_prover(ProverInfo {
+            public_key: local_key,
+            ..prover(address.clone(), vec![allocation])
+        });
+        reg.set_summaries(vec![shard_summary(held.clone(), 50)]);
+        let lc = make_lifecycle(address, wm.clone(), reg.clone());
+        lc.allocator.set_session_authority(global.clone());
+        let evaluate = |frame: u64| {
+            let tip = Checkpoint {
+                frame: committed(frame),
+                view: committed(frame),
+                digest: [0; 32],
+                state_roots: [[0; 32]; 4],
+                history_root: [0; 32],
+            };
+            handoff::record_session_tip(&state, frame, &id, &tip).unwrap();
+            commit(frame);
+            let now = crate::worker_execution::now_ms();
+            wm.set_execution(
+                1,
+                &held,
+                WorkerExecution {
+                    state: "blocked".into(),
+                    blocker: "predecessor state unrecovered".into(),
+                    observed_unix_ms: now,
+                    recovery: Some(ShardRecovery {
+                        last_outcome: format!(
+                            "replayed to frame {} (archive tip none, committed tip {frozen})",
+                            reached(frame)
+                        ),
+                        last_outcome_unix_ms: now,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            lc.set_prover_root_verified_frame(frame);
+            lc.evaluate(frame, 50_000, reg.as_ref(), wm.as_ref())
+                .unwrap()
+        };
+        for frame in (5..epoch).step_by(60) {
+            evaluate(frame);
+        }
+        let at_due = evaluate(due);
+        assert!(
+            !at_due.iter().any(|a| matches!(a,
+                LifecycleAction::ReconfirmEpoch { filters, .. } if filters.contains(&held))),
+            "lagging_view_gain: deferred on a worker's lagging view: {at_due:?}"
+        );
     }
 
     /// While a GLOBAL state sync withholds the committed view, a seat's

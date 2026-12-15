@@ -858,6 +858,25 @@ impl std::fmt::Display for ShardRecoveryProgress {
     }
 }
 
+/// The shard frame a replay reached and the highest head it named, its
+/// archive tip or committed tip, read back from the outcome a worker
+/// reports for it (`ShardRecovery.last_outcome`, written by
+/// [`ShardRecoveryProgress::Replayed`]'s `Display`). `None` for any other
+/// outcome, for a replay stopped at its session's terminal checkpoint, and
+/// for one that named no head.
+pub(crate) fn replayed_to(outcome: &str) -> Option<(u64, u64)> {
+    let rest = outcome.strip_prefix("replayed to frame ")?;
+    let (reached, rest) = rest.split_once(" (archive tip ")?;
+    let (archive_tip, rest) = rest.split_once(", committed tip ")?;
+    let committed_tip = rest.strip_suffix(')')?;
+    let tip = |text: &str| match text {
+        "none" => Some(None),
+        text => text.parse::<u64>().ok().map(Some),
+    };
+    let head = tip(archive_tip)?.max(tip(committed_tip)?)?;
+    Some((reached.parse().ok()?, head))
+}
+
 /// How often a recovery waiting out a GLOBAL state sync install asks again
 /// ([`waiting_out_global_sync`]).
 const GLOBAL_SYNC_POLL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -7492,6 +7511,45 @@ mod tests {
             REANCHOR_UNAVAILABLE,
         ] {
             assert_eq!(archive_gap(other), None, "{other}");
+        }
+    }
+
+    /// A replay's reached frame and its highest named head read back from
+    /// the outcome it reports, either tip unknown; only a replay naming a
+    /// head reads back.
+    #[test]
+    fn a_replay_outcome_reads_back_its_frame_and_head() {
+        let replayed = |archive_tip, committed_tip, discarded_tip| {
+            ShardRecoveryProgress::Replayed {
+                materialized: 26975,
+                archive_tip,
+                committed_tip,
+                discarded_tip,
+                turn: ReplayTurn::default(),
+            }
+            .to_string()
+        };
+        for (archive, committed, head) in [
+            (Some(28396), Some(28181), Some(28396)),
+            (Some(28181), Some(28396), Some(28396)),
+            (None, Some(28181), Some(28181)),
+            (Some(28396), None, Some(28396)),
+            (None, None, None),
+        ] {
+            let outcome = replayed(archive, committed, None);
+            assert_eq!(
+                replayed_to(&outcome),
+                head.map(|head| (26975, head)),
+                "replay_head_read_back: {outcome}"
+            );
+        }
+        for other in [
+            replayed(None, Some(28181), Some(28200)),
+            ShardRecoveryProgress::Anchored { frame: 9 }.to_string(),
+            "replayed to frame 9 (archive tip 10, committed tip 11) and more".into(),
+            "replayed to frame x (archive tip 10, committed tip 11)".into(),
+        ] {
+            assert_eq!(replayed_to(&other), None, "{other}");
         }
     }
 }
