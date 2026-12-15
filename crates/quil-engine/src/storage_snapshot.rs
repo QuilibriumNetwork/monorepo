@@ -631,6 +631,29 @@ fn label_estimate_from(nodes: u64, kept: usize) -> std::time::Duration {
     label_estimate(nodes) * left / u32::try_from(layers).unwrap_or(u32::MAX).max(1)
 }
 
+/// A seat's encode is near its renewal's grace frame within this share of
+/// the grace, one in this many: 40 of mainnet's 320 frames. Encoding from
+/// labels kept ahead took 8 to 10 s once it had its memory (3 of 3 seats on
+/// a macOS node, 2026-11-29, at about 23 s a frame: under one frame), so
+/// these frames leave room for the node's seats to start one at a time
+/// alone and their renewals to land, while the first seven eighths of the
+/// grace wait for the memory to return ([`near_grace`]).
+const NEAR_GRACE_SHARE: u64 = 8;
+
+/// Whether `epoch`'s renewal's grace frame is near
+/// ([`NEAR_GRACE_SHARE`]), so its seat's encode may start alone on the
+/// host within its room (`crate::storage_jobs::reserve_until_near`).
+fn near_grace(epoch: u64) -> bool {
+    global_frame().is_some_and(|frame| near_grace_at(epoch, frame))
+}
+
+/// [`near_grace`] at GLOBAL frame `frame`.
+fn near_grace_at(epoch: u64, frame: u64) -> bool {
+    let grace = crate::app_shard_metadata::storage_snapshot_grace();
+    let end = quil_types::consensus::storage_snapshot_frame(epoch).saturating_add(grace);
+    end.saturating_sub(frame) <= (grace / NEAR_GRACE_SHARE).max(1)
+}
+
 /// The frames left at GLOBAL frame `frame` to the renewal's grace frame for
 /// `epoch` (`crate::app_shard_metadata::storage_snapshot_grace`) when
 /// labelling a leaf of `nodes` nodes now, `kept` of its layers kept on disk,
@@ -1271,8 +1294,11 @@ fn encode_member_until(
         // the largest allowed count, so finding them never enlarges a held
         // reservation after the payload has already been allocated.
         let planned_nodes = quil_crypto::storage_proof::max_padded_nodes(layout_nodes);
-        let memory =
-            crate::storage_jobs::reserve_until(encoding_bytes(planned_nodes), &|| stop() || late());
+        let memory = crate::storage_jobs::reserve_until_near(
+            encoding_bytes(planned_nodes),
+            &|| stop() || late(),
+            &|| near_grace(captured.epoch),
+        );
         let Some(mut memory) = memory.filter(|_| !stop()) else {
             return Err(stopped());
         };
@@ -5303,6 +5329,26 @@ pub(crate) mod tests {
     /// though alone it fit the grace, leaving its shard no sealed member
     /// (2026-11-03). Test builds label far slower than the estimates, so the
     /// GLOBAL frame moves only on events, never on time.
+    /// A seat's encode is near its renewal's grace frame in the grace's
+    /// last 40 of mainnet's 320 frames ([`NEAR_GRACE_SHARE`]), and past it.
+    #[test]
+    fn an_encode_is_near_its_grace_in_the_graces_last_eighth() {
+        let epoch = 6;
+        let snapshot_frame = quil_types::consensus::storage_snapshot_frame(epoch);
+        assert_eq!(
+            crate::app_shard_metadata::storage_snapshot_grace(),
+            320,
+            "setup: mainnet's grace"
+        );
+        let end = snapshot_frame + 320;
+        println!("NEAR-REACH");
+        assert!(!near_grace_at(epoch, snapshot_frame), "TAG-WINDOW");
+        assert!(!near_grace_at(epoch, end - 41), "TAG-WINDOW");
+        assert!(near_grace_at(epoch, end - 40), "TAG-WINDOW");
+        assert!(near_grace_at(epoch, end), "TAG-WINDOW");
+        assert!(near_grace_at(epoch, end + 1), "TAG-WINDOW");
+    }
+
     #[test]
     fn each_shard_a_split_creates_encodes_in_a_lane_of_its_own() {
         use std::time::{Duration, Instant};
