@@ -16,6 +16,11 @@ pub struct ArchiveActivity {
     pub seat_misses: u64,
     pub seat_lookup: Duration,
     pub seat_decode: Duration,
+    /// Participants the shard headers' rewards and activity ran for.
+    pub reward_participants: u64,
+    /// GLOBAL addresses hashed for want of a remembered one, and the time.
+    pub address_hashes: u64,
+    pub address_hash: Duration,
 }
 
 thread_local! {
@@ -98,6 +103,27 @@ pub(crate) fn participant_batch_done(start: Instant, reads: usize, missing: usiz
             a.seat_lookups += reads as u64;
             a.seat_misses += missing as u64;
             a.seat_lookup += start.elapsed();
+        }
+    });
+}
+
+pub(crate) fn note_reward_participants(count: usize) {
+    ACTIVITY.with_borrow_mut(|activity| {
+        if let Some(a) = activity {
+            a.reward_participants += count as u64;
+        }
+    });
+}
+
+pub(crate) fn address_hash_start() -> Option<Instant> {
+    participant_lookup_start()
+}
+
+pub(crate) fn address_hash_done(start: Instant) {
+    ACTIVITY.with_borrow_mut(|activity| {
+        if let Some(a) = activity {
+            a.address_hashes += 1;
+            a.address_hash += start.elapsed();
         }
     });
 }

@@ -637,11 +637,14 @@ impl ParticipantSeats {
         filter: &[u8],
         members: impl Iterator<Item = &'a [u8; 32]>,
     ) -> Result<()> {
+        let step = crate::step_timing::section("seat lookup: address");
         let mut addresses = std::collections::BTreeSet::new();
         for member in members {
             addresses.insert(self.address(member, filter)?);
         }
         let addresses: Vec<_> = addresses.into_iter().collect();
+        drop(step);
+        let _step = crate::step_timing::section("seat lookup: read");
         let started = crate::step_timing::participant_lookup_start();
         let mut rows = state.global_vertex_batch(&addresses)?;
         if let Some(start) = started {
@@ -702,6 +705,7 @@ fn read_address_sized(
     participant: bool,
 ) -> Result<Option<(Seat, usize)>> {
     let va_disc = crate::hypergraph_state::vertex_adds_discriminator()?;
+    let _step = participant.then(|| crate::step_timing::section("seat lookup: read"));
     let lookup = participant
         .then(crate::step_timing::participant_lookup_start)
         .flatten();

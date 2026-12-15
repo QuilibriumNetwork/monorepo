@@ -544,8 +544,21 @@ fn measure_in_place_frames_with_kept_rows() {
 #[test]
 #[ignore = "measurement"]
 fn measure_branch_frames_with_kept_rows() {
-    const HEADERS: usize = 165;
-    const PARTICIPANTS: usize = 22;
+    branch_frames(165, 22, 0, &[false, true]);
+}
+
+/// A publication-sized frame against a GLOBAL store sized like an
+/// archive's: where the shard headers' rewards and activity spend.
+#[test]
+#[ignore = "measurement"]
+fn measure_reward_activity_split() {
+    branch_frames(150, 18, 60_000, &[true]);
+}
+
+/// Executes four GLOBAL frames of `headers` shard headers of
+/// `participants` members each on a branch, as an archive master does,
+/// over a store holding `filler` further GLOBAL vertices.
+fn branch_frames(headers: usize, participants: usize, filler: usize, keeps: &[bool]) {
     const FRAMES: u64 = 4;
     quil_crypto::init();
     let limits = quil_hypergraph::ExecutionForkLimits {
@@ -566,7 +579,7 @@ fn measure_branch_frames_with_kept_rows() {
     };
     // As an archive master does.
     crate::global_intrinsic::storage_seat::enable_archive_seat_address_cache();
-    for keep in [false, true] {
+    for &keep in keeps {
         let directory = tempfile::tempdir().unwrap();
         let db = quil_store::RocksDb::open(directory.path()).unwrap();
         let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
@@ -589,8 +602,8 @@ fn measure_branch_frames_with_kept_rows() {
         let state = HypergraphState::new(crdt.clone());
         let va_disc = vertex_adds_discriminator().unwrap();
         let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
-        let seats: Vec<Vec<Seat>> = (0..HEADERS)
-            .map(|h| (0..PARTICIPANTS).map(|m| seat(h, m)).collect())
+        let seats: Vec<Vec<Seat>> = (0..headers)
+            .map(|h| (0..participants).map(|m| seat(h, m)).collect())
             .collect();
         for (h, members) in seats.iter().enumerate() {
             let filter = shard_filter(h);
@@ -618,6 +631,25 @@ fn measure_branch_frames_with_kept_rows() {
                 }
             }
         }
+        // Other GLOBAL vertices, allocation-sized, at spread addresses.
+        let filler_blob = {
+            let join = materialize::materialize_prover_join(
+                &seats[0][0].public_key,
+                &[shard_filter(0)],
+                1,
+                1_000,
+            )
+            .unwrap();
+            vertex_tree_to_blob(&join.allocations[0].1)
+        };
+        for i in 0..filler {
+            let mut preimage = b"filler".to_vec();
+            preimage.extend_from_slice(&(i as u64).to_be_bytes());
+            let address = quil_crypto::poseidon::hash_bytes_to_32(&preimage).unwrap();
+            state
+                .set(domain, &address, &va_disc, 1, filler_blob.clone())
+                .unwrap();
+        }
         state.commit().unwrap();
         state.abort();
         crdt.commit(1).unwrap();
@@ -628,8 +660,8 @@ fn measure_branch_frames_with_kept_rows() {
         let frame_prover: Arc<dyn quil_types::crypto::FrameProver> =
             Arc::new(quil_crypto::WesolowskiFrameProver::new(2048));
         let issuance: Arc<dyn RewardIssuance> = Arc::new(PomwIssuance);
-        let participants: Vec<usize> = (0..PARTICIPANTS).collect();
-        let provers: Vec<Vec<ProverInfo>> = (0..HEADERS)
+        let members: Vec<usize> = (0..participants).collect();
+        let provers: Vec<Vec<ProverInfo>> = (0..headers)
             .map(|h| {
                 seats[h]
                     .iter()
@@ -658,7 +690,7 @@ fn measure_branch_frames_with_kept_rows() {
             let started = Instant::now();
             let archive = crate::archive_frame::ArchiveFrame::begin(frame);
             let sections = crate::step_timing::collect_for_archive(true);
-            for h in 0..HEADERS {
+            for h in 0..headers {
                 let op = FrameHeader {
                     address: shard_filter(h),
                     frame_number: frame,
@@ -677,7 +709,7 @@ fn measure_branch_frames_with_kept_rows() {
                     &issuance,
                     WORLD_SIZE,
                     provers[h].clone(),
-                    &participants,
+                    &members,
                     ShardMetadata {
                         state_size: SHARD_SIZE,
                         shard_count: 1,

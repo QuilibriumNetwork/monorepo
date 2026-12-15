@@ -711,7 +711,11 @@ fn remembered_poseidon(preimage: Vec<u8>) -> Result<[u8; 32]> {
     {
         return Ok(address);
     }
+    let started = crate::step_timing::address_hash_start();
     let address = quil_crypto::poseidon::hash_bytes_to_32(&preimage)?;
+    if let Some(started) = started {
+        crate::step_timing::address_hash_done(started);
+    }
     if let Ok(mut cache) = REMEMBERED.lock() {
         if cache.len() >= MAX_ENTRIES {
             cache.clear();

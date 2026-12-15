@@ -1250,6 +1250,7 @@ fn materialize_shard_update_timed(
     };
 
     // Apply per-participant rewards + activity updates.
+    crate::step_timing::note_reward_participants(participant_count);
     let mut credited_provers = 0usize;
     let mut total_reward = BigInt::from(0);
     let mut unsealed_paid = 0usize;
@@ -1930,16 +1931,24 @@ fn update_allocation_activity_from(
     filter: &[u8],
     signed_frame_activation: u64,
 ) -> Result<()> {
+    use crate::step_timing::section;
+    let step = section("activity: address");
     let alloc_addr = allocation_address(&prover.public_key, filter)?;
     let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
     let va_disc = vertex_adds_discriminator()?;
 
+    drop(step);
+    let step = section("activity: get");
     let existing = match state.get(domain, &alloc_addr, &va_disc)? {
         Some(blob) if !blob.is_empty() => blob,
         _ => return Ok(()),
     };
+    drop(step);
+    let step = section("activity: decode");
     let mut alloc_tree = rebuild_vertex_tree_from_blob(&existing);
 
+    drop(step);
+    let step = section("activity: fields");
     materialize_frame_header_activity(&mut alloc_tree, frame_number)?;
     if frame_number >= signed_frame_activation {
         write_field(
@@ -1950,8 +1959,14 @@ fn update_allocation_activity_from(
         )?;
     }
 
+    drop(step);
+    let step = section("activity: encode");
     let blob = vertex_tree_to_blob(&alloc_tree);
+    drop(step);
+    let step = section("activity: set");
     state.set(domain, &alloc_addr, &va_disc, frame_number, blob)?;
+    drop(step);
+    let _step = section("activity: seniority");
 
     // Accrue seniority for this active frame. Called for every participating
     // prover in every ring each frame (right beside `apply_reward`), so an
@@ -2129,10 +2144,13 @@ fn accrue_active_seniority(
     public_key: &[u8],
     frame_number: u64,
 ) -> Result<()> {
+    let step = crate::step_timing::section("seniority: credited check");
     if crate::archive_frame::already_credited(state, public_key, frame_number) {
         crate::step_timing::note_cached_seniority(frame_number);
         return Ok(());
     }
+    drop(step);
+    let step = crate::step_timing::section("seniority: get");
     let prover_addr = prover_address_from_pubkey(public_key)?;
     let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
     let va_disc = vertex_adds_discriminator()?;
@@ -2145,6 +2163,7 @@ fn accrue_active_seniority(
             return Ok(());
         }
     };
+    drop(step);
     let mut prover_tree = rebuild_vertex_tree_from_blob(&existing);
     let cls = "prover:Prover";
 

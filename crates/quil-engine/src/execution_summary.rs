@@ -688,6 +688,9 @@ fn log(frame: u64, role: ExecutionRole, summary: &ExecutionSummary, report: Repo
             seat_misses = summary.activity.as_ref().map(|a| a.seat_misses),
             seat_lookup_ms = summary.activity.as_ref().map(|a| a.seat_lookup.as_millis() as u64),
             seat_decode_ms = summary.activity.as_ref().map(|a| a.seat_decode.as_millis() as u64),
+            reward_participants = summary.activity.as_ref().map(|a| a.reward_participants),
+            address_hashes = summary.activity.as_ref().map(|a| a.address_hashes),
+            address_hash_ms = summary.activity.as_ref().map(|a| a.address_hash.as_millis() as u64),
             "GLOBAL frame execution overran its pacing budget: the next proposal waits on it, so \
              the frame interval grows by the excess; top_kind took the most time. Nodes executing \
              GLOBAL frames run the same messages: a total far above other such nodes' points at \
@@ -714,6 +717,9 @@ fn log(frame: u64, role: ExecutionRole, summary: &ExecutionSummary, report: Repo
             seat_misses = summary.activity.as_ref().map(|a| a.seat_misses),
             seat_lookup_ms = summary.activity.as_ref().map(|a| a.seat_lookup.as_millis() as u64),
             seat_decode_ms = summary.activity.as_ref().map(|a| a.seat_decode.as_millis() as u64),
+            reward_participants = summary.activity.as_ref().map(|a| a.reward_participants),
+            address_hashes = summary.activity.as_ref().map(|a| a.address_hashes),
+            address_hash_ms = summary.activity.as_ref().map(|a| a.address_hash.as_millis() as u64),
             since_frame = episode.first_frame,
             overruns = episode.overruns,
             executions = episode.executions,
