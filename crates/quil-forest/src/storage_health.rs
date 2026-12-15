@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -255,17 +255,45 @@ fn corruption_next_step_as(role: Option<StoreRole>, archive: bool) -> String {
 pub const FLOOR_FREE_BYTES: u64 = 2 << 30;
 pub const FLOOR_FREE_INODES: u64 = 10_000;
 
-/// Percent of a filesystem that storage labels leave free, unless
-/// [`DISK_FLOOR_MIN_BYTES`] is more ([`disk_floor`]). The stores sharing
-/// the filesystem stop writing far below it ([`FLOOR_FREE_BYTES`]).
+/// Percent of a filesystem that storage labels leave free, unless the
+/// operator sets the floor ([`set_disk_floor`]) or [`DISK_FLOOR_MIN_BYTES`]
+/// is more ([`disk_floor`]). The stores sharing the filesystem stop writing
+/// far below it ([`FLOOR_FREE_BYTES`]).
 pub const DISK_FLOOR_PERCENT: u64 = 10;
 
-/// The least free space labels leave on their filesystem, however small it is.
+/// The least free space labels leave on their filesystem, however small it
+/// is, and whatever floor the operator sets.
 pub const DISK_FLOOR_MIN_BYTES: u64 = 8 << 30;
 
-/// The free space storage labels leave on a filesystem of `total_bytes`.
+/// The floor the operator set for this process ([`set_disk_floor`]); 0
+/// when unset.
+static DISK_FLOOR_SET: AtomicU64 = AtomicU64::new(0);
+
+/// Set the free space storage labels leave on their filesystem to `bytes`
+/// in place of [`DISK_FLOOR_PERCENT`] of it (`db.storageLabelsFloorGiB`):
+/// a large disk's tenth is more than its stores need. `None` or 0 keeps
+/// the percentage. Every reader of [`disk_floor`] in this process follows:
+/// the labels kept, the seats the disk allows and the stores' compaction.
+pub fn set_disk_floor(bytes: Option<u64>) {
+    DISK_FLOOR_SET.store(bytes.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The free space storage labels leave on a filesystem of `total_bytes`:
+/// [`disk_floor_with`] the operator's floor, if set.
 pub fn disk_floor(total_bytes: u64) -> u64 {
-    (total_bytes / 100 * DISK_FLOOR_PERCENT).max(DISK_FLOOR_MIN_BYTES)
+    disk_floor_with(total_bytes, DISK_FLOOR_SET.load(Ordering::Relaxed))
+}
+
+/// The free space storage labels leave on a filesystem of `total_bytes`
+/// with `set_bytes` set by the operator (0: unset): those bytes, else
+/// [`DISK_FLOOR_PERCENT`] of the filesystem, and never less than
+/// [`DISK_FLOOR_MIN_BYTES`].
+pub fn disk_floor_with(total_bytes: u64, set_bytes: u64) -> u64 {
+    let floor = match set_bytes {
+        0 => total_bytes / 100 * DISK_FLOOR_PERCENT,
+        set => set,
+    };
+    floor.max(DISK_FLOOR_MIN_BYTES)
 }
 
 /// Free space a release of storage labels restores above a `floor`
@@ -1773,5 +1801,40 @@ mod tests {
             "latched_without_failure: the flag was readable before the record"
         );
         assert!(state.is_latched() && state.failure.lock().unwrap().is_some());
+    }
+
+    /// An operator's floor replaces the tenth of the filesystem, above
+    /// [`DISK_FLOOR_MIN_BYTES`]; unset (0), the tenth stays.
+    #[test]
+    fn an_operator_floor_replaces_the_tenth_of_the_disk() {
+        const TOTAL: u64 = 2 << 40;
+        const GIB: u64 = 1 << 30;
+        let tenth = TOTAL / 100 * DISK_FLOOR_PERCENT;
+        let floor = disk_floor_with(TOTAL, 0);
+        assert_eq!(floor, tenth, "the floor with none set: a tenth");
+        let floor = disk_floor_with(TOTAL, 20 * GIB);
+        assert_eq!(floor, 20 * GIB, "the floor with 20 GiB set: 20 GiB");
+        let floor = disk_floor_with(TOTAL, 300 * GIB);
+        assert_eq!(floor, 300 * GIB, "the floor with 300 GiB set: 300 GiB");
+        let floor = disk_floor_with(TOTAL, 4 * GIB);
+        let least = DISK_FLOOR_MIN_BYTES;
+        assert_eq!(floor, least, "the floor with 4 GiB set: the least");
+        let floor = disk_floor_with(20 * GIB, 0);
+        assert_eq!(floor, least, "a small disk's floor: the least");
+    }
+
+    /// The floor set for this process is the one [`disk_floor`] gives its
+    /// readers, and unsetting it restores the tenth. No other test of this
+    /// crate reads the floor.
+    #[test]
+    fn the_floor_set_for_the_process_is_the_one_read() {
+        const TOTAL: u64 = 2 << 40;
+        let tenth = TOTAL / 100 * DISK_FLOOR_PERCENT;
+        assert_eq!(disk_floor(TOTAL), tenth, "the floor with none set");
+        set_disk_floor(Some(20 << 30));
+        let set = disk_floor(TOTAL);
+        set_disk_floor(None);
+        assert_eq!(set, 20 << 30, "the floor with 20 GiB set for the process");
+        assert_eq!(disk_floor(TOTAL), tenth, "the floor once unset");
     }
 }

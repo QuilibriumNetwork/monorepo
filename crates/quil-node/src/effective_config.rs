@@ -133,6 +133,9 @@ pub(crate) struct EffectiveConfig {
     pub disk_notice_pct: i32,
     pub disk_warn_pct: i32,
     pub disk_terminate_pct: i32,
+    /// The free space storage labels leave, in GiB; 0 for a tenth of
+    /// their filesystem.
+    pub storage_labels_floor_gib: u64,
     pub log_files: bool,
     pub stderr_level: &'static str,
     pub log_max_size_mb: i32,
@@ -280,6 +283,7 @@ impl EffectiveConfig {
             disk_notice_pct: config.db.notice_percentage,
             disk_warn_pct: config.db.warn_percentage,
             disk_terminate_pct: config.db.terminate_percentage,
+            storage_labels_floor_gib: config.db.storage_labels_floor_gib.unwrap_or(0),
             log_files,
             stderr_level: config.logger.stderr_level(),
             log_max_size_mb: log_max_size,
@@ -356,6 +360,7 @@ impl EffectiveConfig {
             disk_notice_pct = self.disk_notice_pct,
             disk_warn_pct = self.disk_warn_pct,
             disk_terminate_pct = self.disk_terminate_pct,
+            storage_labels_floor_gib = self.storage_labels_floor_gib,
             log_files = self.log_files,
             stderr_level = self.stderr_level,
             log_max_size_mb = self.log_max_size_mb,
