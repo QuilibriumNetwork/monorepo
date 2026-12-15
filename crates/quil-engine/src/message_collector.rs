@@ -9690,6 +9690,29 @@ mod tests {
         );
     }
 
+    /// A rebase files every held message anew at rank 0, in rank order: a
+    /// certificate held at a later rank than those that arrived after it
+    /// stays the oldest, and rides first.
+    #[test]
+    fn a_rebase_keeps_the_oldest_capacity_certificate_first() {
+        let mc = global_collector();
+        let certificates: Vec<Vec<u8>> = (1..=3u8)
+            .map(|member| capacity_bundle(member, 1, 0, 800_000))
+            .collect();
+        for (rank, certificate) in [5, 2, 2].into_iter().zip(&certificates) {
+            assert_eq!(
+                mc.add_message_outcome(rank, certificate.clone()),
+                SubmitOutcome::Accepted
+            );
+        }
+        mc.rebase_ranks();
+        assert_eq!(
+            certificates_taken(&mc, 0, 12 << 20, &certificates),
+            [0, 1],
+            "CAPACITY REBASED BEHIND LATER: the rebase made the oldest certificate the newest"
+        );
+    }
+
     /// A storage epoch proof of `len` proof bytes, distinct for each `id`.
     fn numbered_epoch_proof(id: u32, len: usize) -> Vec<u8> {
         use quil_execution::global_intrinsic::storage_epoch_proof::{

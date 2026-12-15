@@ -289,3 +289,38 @@ fn a_proof_under_the_minimum_size_rides_in_arrival_order() {
         "under_minimum_order: a proof under the minimum size rode ahead by its seats per byte"
     );
 }
+
+/// A member's first proof is the one the collector took first: a rebase,
+/// which files every held proof anew in rank order, leaves a proof held at
+/// a later rank than the member's second its first, and the second still
+/// rides in arrival order however dense.
+#[test]
+fn a_rebase_keeps_a_members_first_proof() {
+    let mc = collector();
+    let per_frame = SEAL_BYTES_PER_PROPOSAL / LEN;
+    let by = |rank: u64, sender: u32, bytes: &[u8]| {
+        mc.add_message_outcome_by(rank, bytes.to_vec(), Provenance::Prover, &peer(sender))
+    };
+    let first = settling(1, 1);
+    assert_eq!(by(5, 1, &first), SubmitOutcome::Accepted);
+    for id in 2..=per_frame as u32 {
+        assert_eq!(by(2, id, &settling(id, 1)), SubmitOutcome::Accepted);
+    }
+    let second = sized(1, five(), LEN);
+    assert_eq!(by(2, 1, &second), SubmitOutcome::Accepted);
+    mc.rebase_ranks();
+    let taken: HashSet<[u8; 32]> = mc
+        .snapshot_for_proposal(0, SEAL_BYTES_PER_PROPOSAL, 10_000, None, &[])
+        .unwrap()
+        .iter()
+        .map(|(data, _)| message_key(data))
+        .collect();
+    eprintln!(
+        "REACH seat-density rebase per_frame={per_frame} taken={}",
+        taken.len()
+    );
+    assert!(
+        taken.contains(&message_key(&first)) && !taken.contains(&message_key(&second)),
+        "REBASED FIRST PROOF SWAPPED: the rebase made member 1's second proof its first; it rode ahead and the first waited"
+    );
+}

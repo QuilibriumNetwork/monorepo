@@ -1043,3 +1043,91 @@ fn settlements_ride_before_their_window_ends_under_110_percent_demand() {
         settles - in_time
     );
 }
+
+/// A rebase files every held proof anew at rank 0, in rank order: a proof
+/// held at a later rank than proofs that arrived after it is no newer for
+/// it. A full share makes room from the proof taken last, not the one the
+/// rebase filed last.
+#[test]
+fn a_rebased_proof_keeps_its_age_for_room() {
+    let mc = knowing(now());
+    let oldest = late(1);
+    assert_eq!(
+        mc.add_message_outcome(5, oldest.clone()),
+        SubmitOutcome::Accepted
+    );
+    let held = 1 + fill(&mc, 2, Provenance::Prover, 2, late);
+    let newest = late(held as u32);
+    assert!(holds(&mc, &newest), "the share filled through {held}");
+    mc.rebase_ranks();
+    let outcome = mc.add_message_outcome(0, soon(101));
+    eprintln!("REACH seal-age rebase evict outcome={outcome:?}");
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Accepted,
+        "a settlement due sooner takes room"
+    );
+    assert!(
+        holds(&mc, &oldest) && !holds(&mc, &newest),
+        "REBASED SEAL EVICTED: the rebase made the oldest seal the newest; it left before seal {held}"
+    );
+}
+
+/// A carry moves a held proof to a later rank: the proofs taken after it
+/// at earlier ranks stay the newer. A full share makes room from the
+/// proof taken last.
+#[test]
+fn a_carried_proof_keeps_its_age_for_room() {
+    let mc = knowing(now());
+    let oldest = late(1);
+    assert_eq!(
+        mc.add_message_outcome(1, oldest.clone()),
+        SubmitOutcome::Accepted
+    );
+    let held = 1 + fill(&mc, 2, Provenance::Prover, 2, late);
+    let newest = late(held as u32);
+    assert!(holds(&mc, &newest), "the share filled through {held}");
+    mc.carry_forward(3, std::slice::from_ref(&oldest));
+    assert!(holds(&mc, &oldest), "the carry keeps the seal");
+    let outcome = mc.add_message_outcome(3, soon(101));
+    eprintln!("REACH seal-age carry evict outcome={outcome:?}");
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Accepted,
+        "a settlement due sooner takes room"
+    );
+    assert!(
+        holds(&mc, &oldest) && !holds(&mc, &newest),
+        "CARRIED SEAL EVICTED: the carry made the oldest seal the newest; it left before seal {held}"
+    );
+}
+
+/// Proofs due together ride oldest first: a rebase, which files them anew
+/// in rank order, leaves a proof held at a later rank than proofs that
+/// arrived after it; a full budget still takes it and leaves the newest.
+/// (A frame carries what it takes in filing order.)
+#[test]
+fn a_rebased_proof_rides_before_later_ones() {
+    let mc = global_collector();
+    let per_frame = SEAL_BYTES_PER_PROPOSAL / late(0).len();
+    let mut of = HashMap::new();
+    of.insert(sha256(&late(1)), 1);
+    assert_eq!(mc.add_message_outcome(5, late(1)), SubmitOutcome::Accepted);
+    for id in 2..=per_frame as u32 + 1 {
+        let bytes = late(id);
+        of.insert(sha256(&bytes), id);
+        assert_eq!(mc.add_message_outcome(2, bytes), SubmitOutcome::Accepted);
+    }
+    mc.rebase_ranks();
+    let taken = mc
+        .snapshot_for_proposal(0, SEAL_BYTES_PER_PROPOSAL, 10_000, None, &[])
+        .unwrap();
+    let taken = ids(&taken, &of);
+    eprintln!("REACH seal-age rebase order taken={taken:?}");
+    assert_eq!(taken.len(), per_frame, "the budget still fills");
+    let newest = per_frame as u32 + 1;
+    assert!(
+        taken.contains(&1) && !taken.contains(&newest),
+        "REBASED SEAL BEHIND LATER: the frame took {taken:?}; the oldest seal 1 should ride before seal {newest}"
+    );
+}
