@@ -628,6 +628,37 @@ fn recent_record_gaps(clock: &quil_store::RocksClockStore) -> Vec<(u64, u64)> {
     clock.find_global_frame_record_gaps_from(head.saturating_sub(archive_gap_window()))
 }
 
+/// The holes between the execution cursor and the background window, lowest
+/// first: execution runs in order and needs each, however far back. Records
+/// at or below the cursor are executed history, and missing frozen-era
+/// records are skipped by the materializer, so neither is reported, nor is
+/// anything below `floor_frame`. The scan ends at the window, or once the
+/// holes found fill one pass.
+fn execution_record_gaps(clock: &quil_store::RocksClockStore, floor_frame: u64) -> Vec<(u64, u64)> {
+    use quil_engine::frame_materializer::{FROZEN_ERA_RECOVERY_CUTOFF, FROZEN_ERA_RECOVERY_START};
+    let head = clock.get_latest_frame_number().unwrap_or(0);
+    let window = head.saturating_sub(archive_gap_window());
+    let mut next = clock.get_global_materialized_cursor().unwrap_or(0) + 1;
+    if (FROZEN_ERA_RECOVERY_START..FROZEN_ERA_RECOVERY_CUTOFF).contains(&next) {
+        next = FROZEN_ERA_RECOVERY_CUTOFF;
+    }
+    clock.find_global_frame_record_gaps_within(next.max(floor_frame), window, EXECUTION_GAP_PASS)
+}
+
+/// Records below the window one pass asks for; the next pass continues.
+const EXECUTION_GAP_PASS: u64 = 4 * MAX_BACKFILL_CHUNK;
+
+/// Longest wait between two requests for a record no archive served.
+const EXECUTION_GAP_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// A record execution needs that the last pass could not obtain, and when to
+/// ask for it again: the wait doubles while the same record stays missing.
+struct UnservedRecord {
+    frame: u64,
+    wait: std::time::Duration,
+    retry_at: tokio::time::Instant,
+}
+
 /// Passes a regular spends on one hole before leaving it to retention.
 const REGULAR_GAP_ATTEMPTS: u32 = 5;
 
@@ -1383,7 +1414,146 @@ fn backfill_chunks(lo: u64, hi: u64) -> Vec<(u64, u64)> {
     chunks
 }
 
-/// Scan the last two epochs of frame records for internal gaps left
+/// Wake the GLOBAL materializer once the record it executes next is stored.
+/// Its worker waits for a signal after a missing record, and otherwise only a
+/// new GLOBAL frame sends one, which may itself wait for this archive.
+fn resume_execution(
+    clock: &quil_store::RocksClockStore,
+    materializer: &quil_engine::frame_materializer::FrameMaterializer,
+) {
+    if clock
+        .get_global_frame(materializer.last_materialized_frame() + 1)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(head) = clock.get_latest_global_frame() {
+        let number = head.header.as_ref().map_or(0, |h| h.frame_number);
+        materializer.enqueue_catchup(head, number);
+    }
+}
+
+/// Backfill the records execution needs below the window, at most
+/// [`EXECUTION_GAP_PASS`] a pass, lowest hole first. A hole is filled from its
+/// top down, so one unserved record holds up the rest: the pass stops there
+/// and `unserved` says when to ask again.
+async fn backfill_execution_gaps(
+    pool: &Arc<quil_rpc::ArchiveEndpointPool>,
+    clock_store: &Arc<quil_store::RocksClockStore>,
+    frame_validate: &quil_rpc::frame_sync::FrameValidator,
+    seed: &[u8],
+    floor_frame: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+    unserved: &mut Option<UnservedRecord>,
+) {
+    if unserved.as_ref().is_some_and(|record| {
+        tokio::time::Instant::now() < record.retry_at
+            && clock_store.get_global_frame(record.frame).is_err()
+    }) {
+        return;
+    }
+    let scan = clock_store.clone();
+    let gaps = match tokio::task::spawn_blocking(move || execution_record_gaps(&scan, floor_frame))
+        .await
+    {
+        Ok(gaps) => gaps,
+        Err(e) => {
+            warn!(error = %e, "execution gap scan: scan task failed");
+            return;
+        }
+    };
+    let mut budget = EXECUTION_GAP_PASS;
+    for (lo, hi) in gaps {
+        if budget == 0 {
+            return;
+        }
+        let from = lo.max(hi.saturating_sub(budget - 1));
+        budget -= hi - from + 1;
+        info!(
+            first_missing = lo,
+            last_missing = hi,
+            from,
+            "GLOBAL execution needs frame records older than the background window; \
+             backfilling them from the top down"
+        );
+        backfill_record_gaps(
+            pool.clone(),
+            clock_store.clone(),
+            frame_validate.clone(),
+            seed.to_vec(),
+            cancel.clone(),
+            vec![(from, hi)],
+            floor_frame,
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        // Key-only, on a blocking thread: the range holds up to a pass of
+        // full frames. The record above `hi` bounds the highest hole left.
+        let scan = clock_store.clone();
+        let left = tokio::task::spawn_blocking(move || {
+            scan.find_global_frame_record_gaps_within(from, hi + 1, u64::MAX)
+        })
+        .await;
+        let frame = match left {
+            Ok(left) => left.last().map(|(_, top)| *top),
+            Err(e) => {
+                warn!(error = %e, "execution gap scan: check of the filled range failed");
+                return;
+            }
+        };
+        let Some(frame) = frame else {
+            *unserved = None;
+            continue;
+        };
+        let wait = unserved
+            .as_ref()
+            .filter(|record| record.frame == frame)
+            .map_or(2 * RUNTIME_GAP_CHECK, |record| {
+                (2 * record.wait).min(EXECUTION_GAP_RETRY_MAX)
+            });
+        warn!(
+            first_missing = lo,
+            unserved = frame,
+            retry_secs = wait.as_secs(),
+            scope = "this node",
+            action = "check that this archive reaches an archive holding the unserved frame; \
+                      if none holds it, restore this store from an archive that executed past it",
+            "GLOBAL execution waits for a frame record no known archive served"
+        );
+        *unserved = Some(UnservedRecord {
+            frame,
+            wait,
+            retry_at: tokio::time::Instant::now() + wait,
+        });
+        return;
+    }
+}
+
+/// [`gap_backfill_pass`] with nothing known to be unserved, as at startup.
+async fn run_all_gap_backfill(
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    clock_store: Arc<quil_store::RocksClockStore>,
+    frame_validate: quil_rpc::frame_sync::FrameValidator,
+    seed: Vec<u8>,
+    floor_frame: u64,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    gap_backfill_pass(
+        pool,
+        clock_store,
+        frame_validate,
+        seed,
+        floor_frame,
+        cancel,
+        &mut None,
+    )
+    .await;
+}
+
+/// Backfill the records execution needs below the window, then
+/// scan the last two epochs of frame records for internal gaps left
 /// by prior restarts and backfill each one. The reseed-anchored backfill
 /// (`run_record_only_backfill` called from bootstrap) only covers the single
 /// open range ABOVE the head (`[canonical_head+1, reseed-1]`); it does not see
@@ -1393,14 +1563,25 @@ fn backfill_chunks(lo: u64, hi: u64) -> Vec<(u64, u64)> {
 /// which promotes the locally-stashed candidate frames FIRST (the common case:
 /// the frames are present as candidates on this very node) and only falls back
 /// to peers for anything genuinely absent locally.
-async fn run_all_gap_backfill(
+async fn gap_backfill_pass(
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
     clock_store: Arc<quil_store::RocksClockStore>,
     frame_validate: quil_rpc::frame_sync::FrameValidator,
     seed: Vec<u8>,
     floor_frame: u64,
     cancel: tokio_util::sync::CancellationToken,
+    unserved: &mut Option<UnservedRecord>,
 ) {
+    backfill_execution_gaps(
+        &pool,
+        &clock_store,
+        &frame_validate,
+        &seed,
+        floor_frame,
+        &cancel,
+        unserved,
+    )
+    .await;
     // Key-only and windowed, but still a keyspace walk: run it on a blocking
     // thread so it never stalls the async runtime.
     let scan_cs = clock_store.clone();
@@ -1412,7 +1593,7 @@ async fn run_all_gap_backfill(
         }
     };
     if gaps.is_empty() {
-        info!("restart gap scan: no internal frame-record gaps");
+        info!("restart gap scan: no internal frame-record gaps in the last two epochs");
         return;
     }
     let total: u64 = gaps.iter().map(|(lo, hi)| hi - lo + 1).sum();
@@ -3815,7 +3996,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 frame = n,
                                                 error = %e,
                                                 "startup re-materialize: missing clock \
-                                                 frame record — stopping (restart to resume)"
+                                                 frame record — stopping; execution resumes here \
+                                                 once the gap backfill stores it"
                                             );
                                             break;
                                         }
@@ -4156,9 +4338,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         let gap_validate = sync_frame_validate.clone();
                         let gap_cancel = sync_token.clone();
                         let seed = seed.clone();
+                        let gap_materializer = frame_materializer.clone();
                         spawner.detach("restart-gap-backfill", async move {
-                            run_all_gap_backfill(gap_pool, gap_cs, gap_validate, (*seed).clone(), gap_backfill_floor(network as u32), gap_cancel)
+                            run_all_gap_backfill(gap_pool, gap_cs.clone(), gap_validate, (*seed).clone(), gap_backfill_floor(network as u32), gap_cancel)
                                 .await;
+                            if let Some(m) = gap_materializer {
+                                resume_execution(&gap_cs, &m);
+                            }
                             Ok(())
                         });
                     }
@@ -4177,6 +4363,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             let seed = seed.clone();
                             spawner.detach("runtime-gap-backfill", async move {
                                 let mut previous = m.last_materialized_frame();
+                                let mut unserved = None;
                                 loop {
                                     tokio::select! {
                                         _ = gap_cancel.cancelled() => return Ok(()),
@@ -4187,8 +4374,10 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     if execution_stalled_behind(previous, executed, canonical) {
                                         warn!(executed, canonical,
                                             "GLOBAL execution stalled behind the canonical head; backfilling frame-record holes");
-                                        run_all_gap_backfill(gap_pool.clone(), gap_cs.clone(), gap_validate.clone(),
-                                            (*seed).clone(), gap_backfill_floor(network as u32), gap_cancel.clone()).await;
+                                        gap_backfill_pass(gap_pool.clone(), gap_cs.clone(), gap_validate.clone(),
+                                            (*seed).clone(), gap_backfill_floor(network as u32), gap_cancel.clone(),
+                                            &mut unserved).await;
+                                        resume_execution(&gap_cs, &m);
                                     } else if executed == previous {
                                         // Stalled at the canonical head: the application
                                         // frames the next GLOBAL frame needs can be anchored

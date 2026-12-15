@@ -10,7 +10,10 @@ use quil_types::proto::global::{
     global_service_server::GlobalServiceServer, GlobalFrame, GlobalFrameHeader,
 };
 
-use super::{archive_gap_window, run_all_gap_backfill};
+use super::{
+    archive_gap_window, execution_record_gaps, fh_r1_tests::Rig, gap_backfill_pass,
+    resume_execution, run_all_gap_backfill, UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK,
+};
 
 fn output(number: u64) -> Vec<u8> {
     let mut output = vec![0; 516];
@@ -126,6 +129,19 @@ impl Archive {
         )
         .await;
     }
+
+    async fn runtime_pass(&self, unserved: &mut Option<UnservedRecord>) {
+        gap_backfill_pass(
+            self.pool.clone(),
+            self.clock.clone(),
+            Arc::new(|_: &GlobalFrame| true),
+            vec![0; 32],
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            unserved,
+        )
+        .await;
+    }
 }
 
 // A devnet archive executed 631 of 826 frames and lacked 632-745; its scan
@@ -170,4 +186,137 @@ async fn a_hole_below_the_execution_cursor_is_not_asked_for() {
         (2..10).all(|n| !archive.holds(n)),
         "executed_history_asked_for"
     );
+}
+
+#[tokio::test]
+async fn a_pass_asks_for_a_bounded_number_of_records() {
+    let top = EXECUTION_GAP_PASS + 100;
+    let head = top + 100 + archive_gap_window();
+    let archive = Archive::new(1, [1, top + 1, head]);
+    archive.obtainable(2..=top);
+    let mut unserved = None;
+    archive.runtime_pass(&mut unserved).await;
+    let filled = (2..=top).filter(|n| archive.holds(*n)).count() as u64;
+    assert_eq!(filled, EXECUTION_GAP_PASS, "pass_not_bounded");
+    assert!(unserved.is_none(), "a pass that filled its share waits");
+    archive.runtime_pass(&mut unserved).await;
+    assert!((2..=top).all(|n| archive.holds(n)), "the next continues");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_no_archive_serves_is_asked_for_ever_less_often() {
+    let head = 100 + archive_gap_window();
+    let archive = Archive::new(1, [1, 10, head]);
+    let mut unserved = None;
+    archive.runtime_pass(&mut unserved).await;
+    let first = unserved.as_ref().expect("the record is unserved");
+    assert_eq!((first.frame, first.wait), (9, 2 * RUNTIME_GAP_CHECK));
+
+    tokio::time::advance(2 * RUNTIME_GAP_CHECK).await;
+    archive.runtime_pass(&mut unserved).await;
+    let second = unserved.as_ref().expect("the record is unserved");
+    assert_eq!((second.frame, second.wait), (9, 4 * RUNTIME_GAP_CHECK));
+
+    // Obtainable now, but not asked for before its time; then it is.
+    archive.obtainable(2..10);
+    tokio::time::advance(3 * RUNTIME_GAP_CHECK).await;
+    archive.runtime_pass(&mut unserved).await;
+    assert!(!archive.holds(9), "unserved_record_asked_for_early");
+    tokio::time::advance(RUNTIME_GAP_CHECK).await;
+    archive.runtime_pass(&mut unserved).await;
+    assert!((2..10).all(|n| archive.holds(n)), "asked for again");
+    assert!(unserved.is_some_and(|record| record.frame > 10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_an_unserved_record_stops_growing_at_fifteen_minutes() {
+    let archive = Archive::new(1, [1, 10, 100 + archive_gap_window()]);
+    let mut unserved = None;
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        archive.runtime_pass(&mut unserved).await;
+        let wait = unserved.as_ref().expect("the record is unserved").wait;
+        waits.push(wait.as_secs() / 60);
+        tokio::time::advance(wait).await;
+    }
+    assert_eq!(waits, [2, 4, 8, 15, 15], "unserved_wait_not_capped");
+}
+
+// Every stalled minute repeats the scan, so it stays between the floor and
+// the window; a hole below the floor must not use up the pass either.
+#[test]
+fn the_scan_stays_between_the_floor_and_the_window() {
+    let floor = EXECUTION_GAP_PASS + 100;
+    let start = floor + 20;
+    let head = start + archive_gap_window();
+    let archive = Archive::new(1, [1, floor + 10, start, head]);
+    assert_eq!(
+        execution_record_gaps(&archive.clock, floor),
+        [(floor, floor + 9), (floor + 11, start - 1)],
+        "scan_out_of_bounds"
+    );
+}
+
+#[test]
+fn the_scan_ends_once_the_holes_fill_a_pass() {
+    let top = EXECUTION_GAP_PASS + 1;
+    let head = top + 100 + archive_gap_window();
+    let archive = Archive::new(1, [1, top + 1, top + 10, head]);
+    assert_eq!(
+        execution_record_gaps(&archive.clock, 1),
+        [(2, top)],
+        "scan_past_a_full_pass"
+    );
+}
+
+// Execution passes the filled hole on the signal alone: no new GLOBAL frame
+// arrives and nothing restarts.
+#[tokio::test]
+async fn execution_passes_a_filled_hole_without_a_restart() {
+    use quil_types::store::ClockStore as _;
+    let rig = Rig::new();
+    let mut parent = rig.next_frame(&rig.genesis, Vec::new());
+    let txn = rig.clock.new_transaction(false).unwrap();
+    for _ in 1..4 {
+        rig.clock
+            .put_global_clock_frame_candidate(&parent, txn.as_ref())
+            .unwrap();
+        parent = rig.next_frame(&parent, Vec::new());
+    }
+    txn.commit().unwrap();
+    rig.clock.put_global_frame(&parent, None).unwrap();
+    rig.hold(100 + archive_gap_window());
+
+    // The signals the materializer's worker waits on.
+    let (signal, mut signals) = tokio::sync::mpsc::unbounded_channel();
+    rig.source.set_catchup_sender(signal);
+    resume_execution(&rig.clock, &rig.source);
+    assert!(signals.try_recv().is_err(), "signalled with nothing to run");
+
+    run_all_gap_backfill(
+        Arc::new(quil_rpc::ArchiveEndpointPool::new(
+            std::time::Duration::from_secs(60),
+        )),
+        rig.clock.clone(),
+        Arc::new(|_: &GlobalFrame| true),
+        vec![0; 32],
+        1,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        rig.clock.get_global_frame(1).is_ok(),
+        "execution_hole_not_filled"
+    );
+    resume_execution(&rig.clock, &rig.source);
+    let (_, target) = signals.try_recv().expect("execution_not_signalled");
+    while rig.source.last_materialized_frame() < target {
+        let next = rig.source.last_materialized_frame() + 1;
+        let Ok(frame) = rig.clock.get_global_frame(next) else {
+            break;
+        };
+        rig.source.materialize(&frame).unwrap();
+        assert_eq!(rig.source.last_materialized_frame(), next);
+    }
+    assert_eq!(rig.source.last_materialized_frame(), 4);
 }
