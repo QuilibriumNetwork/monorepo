@@ -2399,7 +2399,7 @@ mod old_keystore_tests {
             layout.old_public
         );
         let mut now = keys_of(&layout.old.join("keys.yml"));
-        let created = now.iter().position(|(id, _)| id == "q-onion-key").unwrap();
+        let created = now.iter().position(|(id, _)| id == "q-wallet-key").unwrap();
         now.remove(created);
         assert_eq!(now, old_keys, "existing keys are kept as they were");
         assert_eq!(

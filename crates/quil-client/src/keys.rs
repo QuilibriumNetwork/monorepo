@@ -174,7 +174,7 @@ pub fn require_keys(
 /// Build a `FileKeyManager` for the given node config + directory.
 ///
 /// Does NOT auto-create the standard keys — the client reads existing
-/// keys and creates specific ones on demand (e.g. the `q-onion-key`
+/// keys and creates specific ones on demand (e.g. the `q-wallet-key`
 /// wallet key, or via `qclient key create`).
 ///
 /// Refuses a keystore none of whose keys decrypts with the config's

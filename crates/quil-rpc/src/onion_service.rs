@@ -43,6 +43,20 @@ pub const PROTOCOL_ROUTING: u32 = 0x0000_0301;
 /// `validatePeer` (capability check) + the multiaddr lookup in `ConnectToPeer`.
 pub type PeerRoutingLookup = Arc<dyn Fn(&[u8]) -> Option<Vec<String>> + Send + Sync>;
 
+/// The [`PROTOCOL_ROUTING`] capability a node publishes in its signed
+/// PeerInfo: the PUBLIC half of its keystore's `q-onion-key` (empty when the
+/// keystore holds none), the key [`onion_public_key_from_peer_info`] reads.
+pub fn routing_capability(
+    key_manager: &quil_keys::FileKeyManager,
+) -> quil_p2p::CanonicalCapability {
+    quil_p2p::CanonicalCapability {
+        protocol_identifier: PROTOCOL_ROUTING,
+        additional_metadata: key_manager
+            .get_public_key_bytes_by_id("q-onion-key")
+            .unwrap_or_default(),
+    }
+}
+
 /// Extract the sntrup761 onion PUBLIC key a peer published in the metadata of its
 /// [`PROTOCOL_ROUTING`] capability. Because PeerInfo is Ed448-signed, a key read
 /// from a VERIFIED `CanonicalPeerInfo` is authenticated as that peer's onion key

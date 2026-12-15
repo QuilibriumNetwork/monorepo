@@ -8,16 +8,191 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Create `dir` and its missing parents, a new directory accessible by its
-/// owner only (mode 0700). An existing directory keeps its mode.
+/// owner only (mode 0700). An existing directory keeps its mode and owner.
+/// A directory it creates while running as root in another user's
+/// directory is given that directory's owner ([`new_entry_owner`]), so
+/// `sudo qclient` on the node directory of the user the node runs as
+/// leaves a directory that user can still write. Each new directory is
+/// made in the one before it, opened without following a link, so a link
+/// planted on the way after the first one it creates is not followed.
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        create_private_dirs(dir)
     }
-    builder.create(dir)
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().recursive(true).create(dir)
+    }
+}
+
+/// [`create_private_dir_all`] on Unix: the missing names below the deepest
+/// existing directory on `dir`, each made with `mkdirat` in the directory
+/// opened before it.
+#[cfg(unix)]
+fn create_private_dirs(dir: &Path) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut missing = Vec::new();
+    let mut base = dir;
+    loop {
+        if base.as_os_str().is_empty() {
+            base = Path::new(".");
+        }
+        match std::fs::metadata(base) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match (base.file_name(), base.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                base = parent;
+            }
+            // A missing path ending in `..` or a missing root: as before.
+            _ => {
+                use std::os::unix::fs::DirBuilderExt;
+                return std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir);
+            }
+        }
+    }
+    if missing.is_empty() {
+        // `dir` exists: an existing directory is kept, anything else refused.
+        return match std::fs::metadata(dir)?.is_dir() {
+            true => Ok(()),
+            false => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", dir.display()),
+            )),
+        };
+    }
+    let open_dir = |at: Option<&File>, name: &std::ffi::CStr, follow: bool| {
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_CLOEXEC
+            | if follow { 0 } else { libc::O_NOFOLLOW };
+        let at = at.map_or(libc::AT_FDCWD, |fd| fd.as_raw_fd());
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        let fd = unsafe { libc::openat(at, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    };
+    let c_name = |name: &[u8]| {
+        std::ffi::CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the path"))
+    };
+    // Links to the existing directory on the way are followed, as before.
+    let mut at = open_dir(None, &c_name(base.as_os_str().as_bytes())?, true)?;
+    let mut made_path = base.to_path_buf();
+    for name in missing.into_iter().rev() {
+        made_path.push(name);
+        let name = c_name(name.as_bytes())?;
+        let owner = new_entry_owner(&at.metadata()?);
+        // SAFETY: `at` is an open directory and `name` NUL-terminated.
+        let made = unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), 0o700) } == 0;
+        if !made {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        let next = open_dir(Some(&at), &name, false)?;
+        if made {
+            if let Some((uid, gid)) = owner {
+                give_new_entry_owner(&next, &made_path, (uid, gid), NO_REPLACE).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "give the new directory {} its parent's owner (uid {uid} gid \
+                             {gid}): {e}",
+                            dir.display()
+                        ),
+                    )
+                })?;
+            }
+        }
+        at = next;
+    }
+    Ok(())
+}
+
+/// The owner and group a new file or directory in a directory with the
+/// metadata `dir` is given: the directory's, when this runs as root and
+/// the directory is another user's (a root run on the node directory of
+/// the user the node runs as would otherwise leave entries that user
+/// cannot open or replace), else `None`: the creator's, as the system
+/// gives it. The one rule every private create here applies.
+#[cfg(unix)]
+fn new_entry_owner(dir: &std::fs::Metadata) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if euid != 0 || (dir.uid(), dir.gid()) == (euid, egid) {
+        return None;
+    }
+    Some((dir.uid(), dir.gid()))
+}
+
+/// What the user owning the directory may be refused on an entry of
+/// root's: replacing a file or directory, appending to a log.
+#[cfg(unix)]
+const NO_REPLACE: &str = "that user may be refused replacing it";
+#[cfg(unix)]
+const NO_APPEND: &str =
+    "that user cannot append to it, so a qclient run as that user records no action in it";
+
+/// Give `entry`, just created at `path` in another user's directory,
+/// that owner (`uid`, `gid`; [`new_entry_owner`]). A root run that may not
+/// (no CAP_CHOWN, or an owner its user namespace does not map) leaves the
+/// entry its own, as earlier releases did, and warns with `effect`, what
+/// that user is then refused: the write goes ahead.
+#[cfg(unix)]
+fn give_new_entry_owner(
+    entry: &File,
+    path: &Path,
+    (uid, gid): (u32, u32),
+    effect: &str,
+) -> io::Result<()> {
+    match set_owner(entry, path, (uid, gid)) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) => {
+            tracing::warn!(
+                path = %path.display(),
+                uid,
+                gid,
+                error = %e,
+                "created this in another user's directory but may not give it that user's owner \
+                 (no right to change owners, or that owner is not mapped here); it stays this \
+                 user's, so {effect}: chown it to uid:gid, or run as that user"
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Change the owner of `file`, just created at `path`, to `uid` and `gid`.
+#[cfg(unix)]
+// `path` is read by the test hook only.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn set_owner(file: &File, path: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
+    #[cfg(test)]
+    tests::before_owner_given(path)?;
+    std::os::unix::fs::fchown(file, Some(uid), Some(gid))
+}
+
+/// The metadata of the directory holding `path`.
+#[cfg(unix)]
+fn parent_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => std::fs::metadata(dir),
+        _ => std::fs::metadata("."),
+    }
 }
 
 /// Replace `path` with `contents` readable by its owner only (mode 0600,
@@ -31,10 +206,10 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// previous or its new contents whatever fails (a full disk, an I/O error,
 /// a crash or a power loss): the contents go to a new temporary file in
 /// the same directory, which is flushed to disk and renamed over `path`,
-/// and the directory is flushed. A new file gets `mode` less the umask; an
-/// existing one keeps its mode within `mode`, and its owner and group, so
-/// `sudo qclient` leaves a node directory readable by the user the node
-/// runs as. A user who may not give the replacement that owner gets a
+/// and the directory is flushed. A new file gets `mode` less the umask,
+/// and the owner [`new_entry_owner`] gives it; an existing one keeps its
+/// mode within `mode`, and its owner and group, so `sudo qclient` leaves a
+/// node directory readable by the user the node runs as. A user who may not give the replacement that owner gets a
 /// `PermissionDenied` error naming the file and its owner, and the file
 /// is left as it was. A symbolic link at `path` is followed, so its target
 /// is replaced and the link kept, when root, the user this runs as or the
@@ -143,10 +318,26 @@ fn write_new_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(existing) = existing {
-            let kept = existing.permissions().mode() & mode & 0o7777;
-            keep_owner(&file, target, existing, kept)?;
-            file.set_permissions(std::fs::Permissions::from_mode(kept))?;
+        match existing {
+            Some(existing) => {
+                let kept = existing.permissions().mode() & mode & 0o7777;
+                keep_owner(&file, target, existing, kept)?;
+                file.set_permissions(std::fs::Permissions::from_mode(kept))?;
+            }
+            None => {
+                if let Some((uid, gid)) = new_entry_owner(&parent_metadata(target)?) {
+                    give_new_entry_owner(&file, target, (uid, gid), NO_REPLACE).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!(
+                                "give the new file {} its directory's owner (uid {uid} gid \
+                                 {gid}): {e}; nothing was written",
+                                target.display()
+                            ),
+                        )
+                    })?;
+                }
+            }
         }
     }
     #[cfg(not(unix))]
@@ -258,30 +449,48 @@ pub enum PrivateCreate {
 /// one naming nothing yet, gets a refusal, and nothing is created or
 /// opened where it points. A FIFO or other special file there is refused
 /// without waiting on it, and so is a file swapped in while it was
-/// opened. Links to the directory on the way are followed. The file
-/// closes on exec. Errors name no path; the caller names the file.
+/// opened. Links to the directory on the way are followed. A file it
+/// creates while running as root in another user's directory is given
+/// that directory's owner and group ([`new_entry_owner`]) before it
+/// appears at `path`, so `sudo qclient` on the node directory of the user
+/// the node runs as leaves a lock or log that user can always open (the
+/// rule [`atomic_write`] applies to the files it replaces). A root run
+/// that may not give that owner writes a log as its own, with one warning,
+/// and refuses a lock. An existing file keeps its owner, and is never
+/// removed. The file closes on exec. Errors name no path; the caller names
+/// the file.
 pub fn open_private_create(path: &Path, how: PrivateCreate) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     match how {
         PrivateCreate::Append => options.append(true),
         PrivateCreate::Lock => options.write(true),
     };
-    options.create(true).truncate(false);
+    options.truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         options
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-        let file = options
-            .open(path)
-            .map_err(|e| match std::fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_symlink() => io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "a link stands in its place, which is not followed; nothing was created",
-                ),
-                _ => e,
-            })?;
+        // A file created while running as root in another user's
+        // directory is given that owner under a name of its own first,
+        // then linked into place; see `create_owned`. A link in its place
+        // fails either create.
+        let created = match new_entry_owner(&parent_metadata(path)?) {
+            None => options.clone().create_new(true).open(path),
+            Some(owner) => create_owned(path, &options, how, owner),
+        };
+        let file = match created {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => options.open(path),
+            created => created,
+        };
+        let file = file.map_err(|e| match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a link stands in its place, which is not followed; nothing was created",
+            ),
+            _ => e,
+        })?;
         let opened = file.metadata()?;
         let named = std::fs::symlink_metadata(path)?;
         if !opened.is_file() || opened.dev() != named.dev() || opened.ino() != named.ino() {
@@ -294,8 +503,49 @@ pub fn open_private_create(path: &Path, how: PrivateCreate) -> io::Result<File> 
     }
     #[cfg(not(unix))]
     {
-        options.open(path)
+        options.create(true).open(path)
     }
+}
+
+/// Create the file at `path` (it must not exist), opened with `options`
+/// for `how`, owned by `uid` and `gid`: it is created under a temporary
+/// name in the same directory, given that owner and only then linked into
+/// place, so no other process ever finds it there with another owner (a
+/// node process opening a lock a root run is creating would be refused),
+/// and a failure removes only the temporary name, never a file another
+/// process may already have opened and locked. An entry already at `path`
+/// fails it with `AlreadyExists`.
+#[cfg(unix)]
+fn create_owned(
+    path: &Path,
+    options: &std::fs::OpenOptions,
+    how: PrivateCreate,
+    (uid, gid): (u32, u32),
+) -> io::Result<File> {
+    let tmp = temporary_path(path);
+    let file = options.clone().create_new(true).open(&tmp)?;
+    // A log a root run may not give its owner stays root's and is written,
+    // as a file or directory is ([`give_new_entry_owner`]); a lock is
+    // refused without its owner: the node user could not open a lock of
+    // root's.
+    let placed = (|| {
+        match how {
+            PrivateCreate::Append => give_new_entry_owner(&file, path, (uid, gid), NO_APPEND),
+            PrivateCreate::Lock => set_owner(&file, path, (uid, gid)),
+        }
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "give the new file its directory's owner (uid {uid} gid {gid}): {e}; \
+                     nothing was created"
+                ),
+            )
+        })?;
+        std::fs::hard_link(&tmp, path)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    placed.map(|()| file)
 }
 
 #[cfg(all(test, unix))]
@@ -306,6 +556,24 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    type OwnerHook = Box<dyn FnMut(&Path) -> io::Result<()>>;
+
+    thread_local! {
+        /// Runs where a private create gives a new file its directory's
+        /// owner, just before it does; an error it returns fails that.
+        static OWNER_HOOK: std::cell::RefCell<Option<OwnerHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The point where a private create of `path` gives the new file its
+    /// directory's owner, just before it does ([`OWNER_HOOK`]).
+    pub(super) fn before_owner_given(path: &Path) -> io::Result<()> {
+        OWNER_HOOK.with(|hook| match hook.borrow_mut().as_mut() {
+            Some(hook) => hook(path),
+            None => Ok(()),
+        })
+    }
 
     fn tempdir(name: &str) -> PathBuf {
         let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -467,6 +735,261 @@ mod tests {
         let fresh = dir.join("keys.yml");
         write_private_file(&fresh, b"null:\n").unwrap();
         assert_eq!(owner(&fresh).0, 0, "a new file is root's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run as root on the node directory of the user the node runs as, a
+    /// lock or log a private create makes there is that user's, so the
+    /// node can still open it; a file there already keeps its owner, and a
+    /// new one in root's own directory stays root's.
+    #[test]
+    fn a_root_private_create_gives_the_file_its_directorys_owner() {
+        let dir = tempdir("create-owner");
+        if !running_as_root(&dir) {
+            println!("skipped: only root can give a file another owner");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        println!("REACH root-owner private-create");
+        let node = dir.join("node");
+        std::fs::create_dir(&node).unwrap();
+        std::os::unix::fs::chown(&node, Some(NOBODY), Some(NOBODY)).unwrap();
+        for (name, how) in [
+            ("keys.yml.lock", PrivateCreate::Lock),
+            ("actions.jsonl", PrivateCreate::Append),
+        ] {
+            let path = node.join(name);
+            drop(open_private_create(&path, how).unwrap());
+            assert_eq!(
+                owner(&path),
+                (NOBODY, NOBODY),
+                "OWNER: {name} a root run created is root's, refusing the node user"
+            );
+            assert_eq!(mode(&path), 0o600);
+            drop(open_private_create(&path, how).unwrap());
+            assert_eq!(owner(&path), (NOBODY, NOBODY));
+        }
+        let roots = node.join("roots.lock");
+        std::fs::write(&roots, b"").unwrap();
+        drop(open_private_create(&roots, PrivateCreate::Lock).unwrap());
+        assert_eq!(owner(&roots).0, 0, "an existing file keeps its owner");
+        let own = dir.join("batch.lock");
+        drop(open_private_create(&own, PrivateCreate::Lock).unwrap());
+        assert_eq!(owner(&own), owner(&dir), "a new file in root's directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run as root on the node directory of the user the node runs as, a
+    /// new file or directory made there is that user's, parents included,
+    /// so the node can still open, replace and write in it; in root's own
+    /// directory a new one stays root's.
+    #[test]
+    fn a_root_run_gives_new_files_and_directories_their_directorys_owner() {
+        let dir = tempdir("new-owner");
+        if !running_as_root(&dir) {
+            println!("skipped: only root can give a file another owner");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        println!("REACH root-owner new-entries");
+        let node = dir.join("node");
+        std::fs::create_dir(&node).unwrap();
+        std::os::unix::fs::chown(&node, Some(NOBODY), Some(NOBODY)).unwrap();
+        let journal = node.join("pending-spends");
+        atomic_write(&journal, b"spend\n", 0o600).unwrap();
+        assert_eq!(
+            owner(&journal),
+            (NOBODY, NOBODY),
+            "OWNER: a new file a root run wrote in the node directory is root's, refusing \
+             the node user"
+        );
+        assert_eq!(mode(&journal), 0o600);
+        let store = node.join("store");
+        let nested = store.join("keys");
+        create_private_dir_all(&nested).unwrap();
+        for made in [&store, &nested] {
+            assert_eq!(
+                owner(made),
+                (NOBODY, NOBODY),
+                "OWNER: {} a root run created in the node directory is root's, refusing \
+                 the node user",
+                made.display()
+            );
+            assert_eq!(mode(made), 0o700);
+        }
+        let keys = nested.join("keys.yml");
+        write_private_file(&keys, b"null:\n").unwrap();
+        assert_eq!(
+            owner(&keys),
+            (NOBODY, NOBODY),
+            "OWNER: a new file in a new directory"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&node)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["pending-spends", "store"],
+            "nothing else is left behind"
+        );
+        let own = dir.join("own").join("deeper");
+        create_private_dir_all(&own).unwrap();
+        assert_eq!(owner(&own), owner(&dir), "a new directory in root's own");
+        let fresh = dir.join("fresh");
+        write_private_file(&fresh, b"x").unwrap();
+        assert_eq!(
+            owner(&fresh),
+            owner(&dir),
+            "a new file in root's own directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run as root on the node directory of another user, a lock a private
+    /// create makes appears at its path only once it is that user's (the
+    /// node opening it before would be refused), and a create that cannot
+    /// give it that owner removes no lock another process may hold.
+    #[test]
+    fn a_root_lock_create_shows_no_lock_without_its_owner_and_removes_none() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir("create-race");
+        if !running_as_root(&dir) {
+            println!("skipped: only root can give a file another owner");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        println!("REACH root-owner lock-create");
+        let node = dir.join("node");
+        std::fs::create_dir(&node).unwrap();
+        std::os::unix::fs::chown(&node, Some(NOBODY), Some(NOBODY)).unwrap();
+        let path = node.join("keys.yml.lock");
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (ran, seen, path) = (ran.clone(), seen.clone(), path.clone());
+            OWNER_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |at: &Path| {
+                    assert_eq!(at, path);
+                    ran.set(true);
+                    // Another process (the node) opens and locks the lock
+                    // the moment it is there.
+                    if let Ok(meta) = std::fs::symlink_metadata(at) {
+                        let held = File::open(at).unwrap();
+                        held.lock().unwrap();
+                        *seen.borrow_mut() = Some((meta.uid(), held));
+                    }
+                    Err(io::Error::other("the owner change failed (injected)"))
+                }))
+            });
+        }
+        let result = open_private_create(&path, PrivateCreate::Lock);
+        OWNER_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(ran.get(), "premise: the create gives the lock an owner");
+        assert!(result.is_err(), "premise: the injected failure fails it");
+        if let Some((uid, held)) = seen.borrow_mut().take() {
+            let now = std::fs::metadata(&path).map(|meta| meta.ino()).ok();
+            panic!(
+                "EXPOSED: the lock was at its path, uid {uid}'s, before it had its \
+                 directory's owner (a node opening it then is refused), and the failed \
+                 create {} it while another process held it",
+                if now == Some(held.metadata().unwrap().ino()) {
+                    "kept"
+                } else {
+                    "removed"
+                }
+            );
+        }
+        let left: Vec<_> = std::fs::read_dir(&node).unwrap().collect();
+        assert!(left.is_empty(), "a failed create left {left:?}");
+        drop(open_private_create(&path, PrivateCreate::Lock).unwrap());
+        assert_eq!(owner(&path), (NOBODY, NOBODY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run as root where it may not give a new entry its directory's owner
+    /// (no CAP_CHOWN, or an owner its user namespace does not map), a file
+    /// or directory it writes in another user's directory stays its own,
+    /// as earlier releases left it, and the write goes ahead, a log's too;
+    /// only a lock, which the node user could not open as root's, is
+    /// refused.
+    #[test]
+    fn a_root_run_that_may_not_give_an_owner_still_writes() {
+        let dir = tempdir("owner-refused");
+        if !running_as_root(&dir) {
+            println!("skipped: only root can give a file another owner");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        println!("REACH root-owner owner-refused");
+        let node = dir.join("node");
+        std::fs::create_dir(&node).unwrap();
+        std::os::unix::fs::chown(&node, Some(NOBODY), Some(NOBODY)).unwrap();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        {
+            let asked = asked.clone();
+            OWNER_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |at: &Path| {
+                    asked.borrow_mut().push(at.to_path_buf());
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                }))
+            });
+        }
+        let journal = node.join("pending-spends");
+        let written = atomic_write(&journal, b"spend\n", 0o600);
+        let store = node.join("store");
+        let nested = store.join("keys");
+        let made = create_private_dir_all(&nested);
+        let lock_path = node.join("keys.yml.lock");
+        let lock = open_private_create(&lock_path, PrivateCreate::Lock);
+        let log_path = node.join("actions.jsonl");
+        let log = open_private_create(&log_path, PrivateCreate::Append);
+        OWNER_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let asked = asked.borrow().clone();
+        assert!(
+            [&journal, &store, &lock_path, &log_path]
+                .iter()
+                .all(|path| asked.contains(path)),
+            "premise: each create was refused the owner change: {asked:?}"
+        );
+        for (what, result) in [("a new file", written), ("new directories", made)] {
+            if let Err(e) = result {
+                panic!(
+                    "BLOCKED: {what} a root run may not give the node user failed the write: {e}"
+                );
+            }
+        }
+        match log {
+            Ok(mut log) => std::io::Write::write_all(&mut log, b"record\n").unwrap(),
+            Err(e) => {
+                panic!("BLOCKED: a log a root run may not give the node user was not created: {e}")
+            }
+        }
+        assert_eq!(std::fs::read(&log_path).unwrap(), b"record\n");
+        assert_eq!(owner(&log_path), owner(&dir), "the log stays root's");
+        assert_eq!(mode(&log_path), 0o600);
+        let names: Vec<_> = std::fs::read_dir(&node)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 3, "no temporary name is left: {names:?}");
+        assert_eq!(std::fs::read(&journal).unwrap(), b"spend\n");
+        assert_eq!(owner(&journal), owner(&dir), "the file stays root's");
+        assert_eq!(mode(&journal), 0o600);
+        for made in [&store, &nested] {
+            assert!(made.is_dir(), "{} was made", made.display());
+            assert_eq!(owner(made), owner(&dir), "{} stays root's", made.display());
+            assert_eq!(mode(made), 0o700);
+        }
+        assert!(
+            lock.is_err(),
+            "a lock without the node user's owner is refused"
+        );
+        assert!(
+            std::fs::symlink_metadata(&lock_path).is_err(),
+            "no lock is left"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

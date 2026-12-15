@@ -373,17 +373,14 @@ pub(super) fn notice_lines(m: &mut Model, width: u16) -> Vec<Line<'static>> {
 /// address runs to thousands of characters, so the dialog names it by its
 /// ends and length; `qclient token confidential-address` prints it whole.
 fn recipient_text(address: &str) -> String {
-    let hex = address.strip_prefix("0x").unwrap_or(address);
-    if hex.len() <= 40 {
-        return format!("this node's wallet, {address}");
+    // A wallet that prints no address is named by its fingerprint.
+    match hex_ends(address) {
+        Some((head, tail, bytes)) => format!(
+            "this node's wallet, 0x{head}…{tail} ({bytes} bytes; `qclient token \
+             confidential-address` prints it in full)"
+        ),
+        None => format!("this node's wallet, {address}"),
     }
-    format!(
-        "this node's wallet, 0x{}…{} ({} bytes; `qclient token confidential-address` prints it \
-         in full)",
-        &hex[..12],
-        &hex[hex.len() - 12..],
-        hex.len() / 2
-    )
 }
 
 /// The amount with five decimals, so a column of amounts aligns.
@@ -1106,19 +1103,26 @@ fn transfer_lines(m: &Model, width: u16, height: u16) -> Body {
     pinned_under(lines, footer, width, height, 2)
 }
 
-/// A long address by its ends and length; the form and confirmation keep
-/// it whole for the action.
+/// A long hex address by its ends and length; the form and confirmation
+/// keep it whole for the action. Text that is no hex address (a wallet
+/// that prints none is recorded by fingerprint) shows as given.
 fn address_text(address: &str) -> String {
-    let hex = address.strip_prefix("0x").unwrap_or(address);
-    if hex.len() <= 40 {
-        return address.to_string();
+    match hex_ends(address) {
+        Some((head, tail, bytes)) => format!("0x{head}…{tail} ({bytes} bytes)"),
+        None => address.to_string(),
     }
-    format!(
-        "0x{}…{} ({} bytes)",
-        &hex[..12],
-        &hex[hex.len() - 12..],
-        hex.len() / 2
-    )
+}
+
+/// The first and last 12 hex digits of a hex address over 20 bytes
+/// (`0x` optional), and its length in bytes; `None` for a shorter one,
+/// and for any text that is no hex address, which every address shown
+/// here then shows as given.
+fn hex_ends(address: &str) -> Option<(&str, &str, usize)> {
+    let hex = address.strip_prefix("0x").unwrap_or(address);
+    if hex.len() <= 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((&hex[..12], &hex[hex.len() - 12..], hex.len() / 2))
 }
 
 /// The transfer form: one line per field, the cursor field marked; `mask`
@@ -2077,6 +2081,60 @@ mod coins_render_tests {
             ),
             "{text}"
         );
+    }
+
+    /// Text that is no hex address, recorded or typed where an address
+    /// goes, shows as given: never as `0x…` ends, never cut inside a
+    /// character; a hex address shows by its ends and length.
+    #[test]
+    fn an_address_field_shows_text_that_is_no_address_as_given() {
+        let long = format!("0x{}", "ab".repeat(40));
+        assert_eq!(
+            address_text(&long),
+            format!("0x{}…{} (40 bytes)", "ab".repeat(6), "ab".repeat(6))
+        );
+        for text in [
+            "fingerprint 0123456789ab (its address names this node, so none is printed)".into(),
+            format!("a{}", "€".repeat(20)),
+            format!("0x{}zz", "ab".repeat(30)),
+        ] {
+            let shown = std::panic::catch_unwind(|| address_text(&text));
+            assert_eq!(
+                shown.as_deref().ok(),
+                Some(text.as_str()),
+                "MISREAD: {text:?} shown as an address"
+            );
+        }
+    }
+
+    /// A shield's recipient follows the same rule as every other address
+    /// shown: a hex address by its ends and length, any other text (a
+    /// fingerprint, or `0x` before text that is no hex) as given and never
+    /// cut inside a character.
+    #[test]
+    fn a_shield_recipient_shows_text_that_is_no_address_as_given() {
+        let long = format!("0x{}", "ab".repeat(40));
+        assert_eq!(
+            recipient_text(&long),
+            format!(
+                "this node's wallet, 0x{}…{} (40 bytes; `qclient token confidential-address` \
+                 prints it in full)",
+                "ab".repeat(6),
+                "ab".repeat(6)
+            )
+        );
+        for text in [
+            "fingerprint 0123456789ab (its address names this node, so none is printed)".into(),
+            format!("0x{}zz", "ab".repeat(30)),
+            format!("0xa{}", "€".repeat(20)),
+        ] {
+            let shown = std::panic::catch_unwind(|| recipient_text(&text));
+            assert_eq!(
+                shown.ok(),
+                Some(format!("this node's wallet, {text}")),
+                "MISREAD: {text:?} shown as an address"
+            );
+        }
     }
 
     /// Without --reveal a render hides the confirmation's amount and the
