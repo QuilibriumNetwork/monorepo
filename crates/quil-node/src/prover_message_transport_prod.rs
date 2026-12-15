@@ -1168,6 +1168,22 @@ impl Delivery {
     fn refused_for_room(&self) -> bool {
         self.room > 0 && self.room == self.refusals.len() && self.accepted == 0
     }
+
+    /// No archive took it, and one refused it as a finalized GLOBAL frame
+    /// already applied a seal or settlement it carries ([`applied_part`]):
+    /// GLOBAL refuses it whole on every branch, as an earlier send or
+    /// another proof of its member landed that part. A settled outcome,
+    /// not a failed duty.
+    fn refused_as_applied(&self) -> bool {
+        self.accepted == 0 && self.refusals.iter().any(|refusal| applied_part(refusal))
+    }
+}
+
+/// An archive's refusal for a seat part a finalized GLOBAL frame applied
+/// ([`Refusal::AppliedSeatPart`](quil_engine::message_collector::Refusal::AppliedSeatPart)),
+/// whose reason its reply keeps.
+fn applied_part(reason: &str) -> bool {
+    reason.contains(quil_engine::message_collector::Refusal::AppliedSeatPart.reason())
 }
 
 /// What `delivery` tells the node's storage epoch proof batching
@@ -1450,6 +1466,15 @@ fn resent(
         return Resent::Done;
     };
     let (member, shards, epochs) = proof.fields();
+    if delivery.refused_as_applied() {
+        info!(member, ?shards, ?epochs, bytes = queued.bytes.len(), attempts = queued.attempts + 1,
+            refusals = %refusals(delivery),
+            "storage epoch proof already applied: a finalized GLOBAL frame applied a seal or settlement it carries \
+             (an earlier send or another proof of its member landed it), so GLOBAL refuses it whole; nothing to \
+             fix, not sent again");
+        abandoned(proof, "settled");
+        return Resent::Done;
+    }
     if delivery.accepted == 0 {
         // A send that timed out may have landed after all.
         warn!(member, ?shards, ?epochs, bytes = queued.bytes.len(), attempts = queued.attempts + 1,
@@ -1996,6 +2021,12 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                     "capacity message not delivered: every archive refused it for now; the engine sends it again \
                      (a precommit every few frames, a certificate at widening intervals) until GLOBAL takes it or \
                      global_until passes");
+            } else if outcome.is_err() && delivery.refused_as_applied() {
+                info!(member, ?shards, ?epochs, bytes, archives = archive_count, refusals = %refusals(&delivery),
+                    "storage epoch proof already applied: a finalized GLOBAL frame applied a seal or settlement it \
+                     carries (an earlier send or another proof of its member landed it), so GLOBAL refuses it \
+                     whole; nothing to fix, not sent again");
+                abandoned(proof, "settled");
             } else if outcome.is_err() {
                 warn!(member, ?shards, ?epochs, bytes, archives = archive_count, refusals = %refusals(&delivery),
                     "storage epoch proof refused by every archive — not sent again");
@@ -2251,12 +2282,12 @@ where
     // such archive at most every ARCHIVE_REFUSAL_EVERY, its reason naming
     // its state (a stale archive reports its executed frame against its
     // head). Without any acceptance, each refusal is a warning naming the
-    // request.
+    // request, unless a seat part it carries was applied ([`applied_part`]).
     if !refused.is_empty() {
         let request = describe_bundle(&bundle_bytes);
         for (addr, reason, retry) in refused {
             if delivery.accepted == 0 {
-                if resending_proof {
+                if resending_proof || applied_part(&reason) {
                     debug!(%addr, %reason, retry, %request, "gRPC submit failed");
                 } else {
                     warn!(%addr, %reason, retry, %request, "gRPC submit failed");
@@ -6295,6 +6326,298 @@ mod tests {
         assert!(
             given,
             "KEPT-REFUSED: a proof every archive refused for good was not given up"
+        );
+    }
+
+    /// An archive's reply refusing a storage epoch proof as a finalized
+    /// GLOBAL frame applied a seat part it carries, worded as an archive
+    /// words it (`master_node::grpc`).
+    fn applied_reply() -> String {
+        format!(
+            "message collector rejected: {} (rank 0, executed 1495, head 1495)",
+            quil_engine::message_collector::Refusal::AppliedSeatPart.reason()
+        )
+    }
+
+    /// A proof every archive refuses as a finalized GLOBAL frame applied a
+    /// seat part it carries is settled, not a failed duty: given up as
+    /// settled in one info line, no archive's refusal of it warning. Until
+    /// 2026-12 the proof and each archive's refusal of it warned.
+    #[tokio::test]
+    async fn a_proof_refused_as_already_applied_is_given_up_at_info() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let logs = Logs::capture();
+        let handler: quil_rpc::SubmitHandler = Arc::new(|_request| {
+            Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid(applied_reply())) })
+        });
+        let (_, view) = settled_view();
+        let transport = transport_to(Some(archive_answering(handler).await), view).await;
+        let proof = storage_proof_bundle(1, &[(15, 1495, false, true)], 64);
+        let _ = transport.publish_prover_bundle(proof.clone()).await;
+        assert_eq!(transport.retry_queue.len(), 0, "premise: not queued");
+        let settled = logs.lines("storage epoch proof already applied");
+        let refused = logs.lines("refused by every archive");
+        let archive_warned: Vec<String> = logs
+            .lines("gRPC submit failed")
+            .into_iter()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        let given = given_up("settled", &proof);
+        eprintln!(
+            "REACH applied-first settled={} refused={} archive_warned={} given={given}",
+            settled.len(),
+            refused.len(),
+            archive_warned.len()
+        );
+        assert!(
+            settled.len() == 1 && settled[0].contains("INFO") && refused.is_empty(),
+            "APPLIED-NOT-INFO: a proof refused as already applied did not log one info line: \
+             {settled:?} {refused:?}"
+        );
+        assert!(
+            archive_warned.is_empty(),
+            "APPLIED-ARCHIVE-WARNED: an archive's refusal of an applied proof warned: {archive_warned:?}"
+        );
+        assert!(
+            given,
+            "APPLIED-NOT-GIVEN-UP: a proof refused as already applied was not given up as settled"
+        );
+    }
+
+    /// A proof sent again from the queue and refused as already applied is
+    /// given up as settled in one info line, as on its first send.
+    #[tokio::test]
+    async fn a_resent_proof_refused_as_already_applied_is_given_up_at_info() {
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let proof = storage_proof_bundle(1, &[(16, 1495, false, true)], 8);
+        queue.push(proof.clone());
+        run_retries(
+            queue.clone(),
+            FAST,
+            |_| async {
+                Delivery {
+                    refusals: vec![format!("unpinned#1: InvalidArgument: {}", applied_reply())],
+                    ..Delivery::default()
+                }
+            },
+            || Some(1),
+        )
+        .await;
+        assert_eq!(queue.len(), 0, "premise: it was dropped");
+        let settled = logs.lines("storage epoch proof already applied");
+        let refused = logs.lines("refused by every archive");
+        let given = given_up("settled", &proof);
+        eprintln!(
+            "REACH applied-resent settled={} refused={} given={given}",
+            settled.len(),
+            refused.len()
+        );
+        assert!(
+            settled.len() == 1 && settled[0].contains("INFO") && refused.is_empty(),
+            "APPLIED-NOT-INFO: a resent proof refused as already applied did not log one info line: \
+             {settled:?} {refused:?}"
+        );
+        assert!(
+            given,
+            "APPLIED-NOT-GIVEN-UP: a resent proof refused as already applied was not given up as settled"
+        );
+    }
+
+    /// A proof every archive refuses for good for another reason still
+    /// warns, given up as refused.
+    #[tokio::test]
+    async fn a_proof_refused_for_good_otherwise_still_warns() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let logs = Logs::capture();
+        let handler: quil_rpc::SubmitHandler = Arc::new(|_request| {
+            Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid("invalid proof")) })
+        });
+        let (_, view) = settled_view();
+        let transport = transport_to(Some(archive_answering(handler).await), view).await;
+        let proof = storage_proof_bundle(1, &[(17, 1495, false, true)], 64);
+        let _ = transport.publish_prover_bundle(proof.clone()).await;
+        assert_eq!(transport.retry_queue.len(), 0, "premise: not queued");
+        let refused = logs.lines("refused by every archive");
+        let settled = logs.lines("storage epoch proof already applied");
+        let given = given_up("refused", &proof);
+        eprintln!(
+            "REACH applied-other refused={} settled={} given={given}",
+            refused.len(),
+            settled.len()
+        );
+        assert!(
+            refused.len() == 1 && refused[0].contains("WARN") && settled.is_empty() && given,
+            "REFUSED-NOT-WARNED: a proof refused for good as invalid did not warn and give up as refused: \
+             {refused:?} {settled:?} given={given}"
+        );
+    }
+
+    /// One archive refusing a proof as already applied settles it, though
+    /// another refuses it for good for another reason: GLOBAL refuses it
+    /// whole, so it is given up as settled in one info line.
+    #[tokio::test]
+    async fn a_proof_one_archive_refuses_as_applied_and_another_as_invalid_is_settled() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let logs = Logs::capture();
+        let applied: quil_rpc::SubmitHandler = Arc::new(|_request| {
+            Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid(applied_reply())) })
+        });
+        let invalid: quil_rpc::SubmitHandler = Arc::new(|_request| {
+            Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid("invalid proof")) })
+        });
+        let (_, view) = settled_view();
+        let transport = transport_to(Some(archive_answering(applied).await), view).await;
+        transport
+            .archive_pool
+            .add(archive_answering(invalid).await)
+            .await;
+        let proof = storage_proof_bundle(1, &[(18, 1495, false, true)], 64);
+        let _ = transport.publish_prover_bundle(proof.clone()).await;
+        assert_eq!(transport.retry_queue.len(), 0, "premise: not queued");
+        let settled = logs.lines("storage epoch proof already applied");
+        let refused = logs.lines("refused by every archive");
+        let given = given_up("settled", &proof);
+        eprintln!(
+            "REACH applied-mixed-first settled={} refused={} given={given}",
+            settled.len(),
+            refused.len()
+        );
+        assert!(
+            settled.len() == 1 && settled[0].contains("INFO") && refused.is_empty() && given,
+            "MIXED-NOT-SETTLED: a proof one archive refused as applied and another as invalid was not \
+             given up as settled at info: {settled:?} {refused:?} given={given}"
+        );
+    }
+
+    /// A proof sent again from the queue, one archive refusing it as
+    /// already applied and another for good otherwise, is given up as
+    /// settled in one info line, as on its first send.
+    #[tokio::test]
+    async fn a_resent_proof_one_archive_refuses_as_applied_and_another_as_invalid_is_settled() {
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let proof = storage_proof_bundle(1, &[(19, 1495, false, true)], 8);
+        queue.push(proof.clone());
+        run_retries(
+            queue.clone(),
+            FAST,
+            |_| async {
+                Delivery {
+                    refusals: vec![
+                        format!("unpinned#1: InvalidArgument: {}", applied_reply()),
+                        "unpinned#2: InvalidArgument: invalid proof".into(),
+                    ],
+                    ..Delivery::default()
+                }
+            },
+            || Some(1),
+        )
+        .await;
+        assert_eq!(queue.len(), 0, "premise: it was dropped");
+        let settled = logs.lines("storage epoch proof already applied");
+        let refused = logs.lines("refused by every archive");
+        let given = given_up("settled", &proof);
+        eprintln!(
+            "REACH applied-mixed-resent settled={} refused={} given={given}",
+            settled.len(),
+            refused.len()
+        );
+        assert!(
+            settled.len() == 1 && settled[0].contains("INFO") && refused.is_empty() && given,
+            "MIXED-NOT-SETTLED: a resent proof one archive refused as applied and another as invalid \
+             was not given up as settled at info: {settled:?} {refused:?} given={given}"
+        );
+    }
+
+    /// One archive refusing a proof as already applied while another
+    /// refuses it for room leaves it queued: an archive asking for a retry
+    /// outranks the refusal as applied, as before.
+    #[tokio::test]
+    async fn a_proof_one_archive_refuses_as_applied_and_another_for_room_stays_queued() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let logs = Logs::capture();
+        let applied: quil_rpc::SubmitHandler = Arc::new(|_request| {
+            Box::pin(async { Err(quil_rpc::SubmitRefusal::invalid(applied_reply())) })
+        });
+        let (_, view) = settled_view();
+        let transport = transport_to(Some(archive_answering(applied).await), view).await;
+        let (full, seen) = full_archive().await;
+        transport.archive_pool.add(full).await;
+        let proof = storage_proof_bundle(1, &[(20, 1495, false, true)], 64);
+        let _ = transport.publish_prover_bundle(proof.clone()).await;
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "premise: the full archive was sent to"
+        );
+        let queued = transport.retry_queue.len();
+        let settled = logs.lines("storage epoch proof already applied");
+        let given = given_up("settled", &proof);
+        eprintln!(
+            "REACH applied-room-first queued={queued} settled={} given={given}",
+            settled.len()
+        );
+        assert!(
+            queued == 1 && settled.is_empty() && !given,
+            "MIXED-ROOM-NOT-QUEUED: a proof one archive refused as applied and another for room was \
+             not kept queued: queued={queued} {settled:?} given={given}"
+        );
+    }
+
+    /// A proof sent again from the queue, one archive refusing it as
+    /// already applied while another refuses it for room, stays queued and
+    /// goes at the next round.
+    #[tokio::test]
+    async fn a_resent_proof_one_archive_refuses_as_applied_and_another_for_room_stays_queued() {
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let proof = storage_proof_bundle(1, &[(21, 1495, false, true)], 8);
+        queue.push(proof.clone());
+        let sends = Arc::new(AtomicUsize::new(0));
+        // The first round's answer is mixed; the next round's takes it.
+        let submit = {
+            let sends = sends.clone();
+            move |_bytes: Vec<u8>| {
+                let first = sends.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        Delivery {
+                            retry: 1,
+                            room: 1,
+                            refusals: vec![
+                                format!("unpinned#1: InvalidArgument: {}", applied_reply()),
+                                "unpinned#2: ResourceExhausted: message collector rejected: rank buffer full"
+                                    .into(),
+                            ],
+                            ..Delivery::default()
+                        }
+                    } else {
+                        Delivery {
+                            accepted: 1,
+                            ..Delivery::default()
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_retries(queue.clone(), FAST, submit, || Some(1)),
+        )
+        .await
+        .expect("premise: the worker stops once the queue empties");
+        let sends = sends.load(Ordering::SeqCst);
+        let settled = logs.lines("storage epoch proof already applied");
+        let given = given_up("settled", &proof);
+        eprintln!(
+            "REACH applied-room-resent sends={sends} settled={} given={given}",
+            settled.len()
+        );
+        assert!(
+            sends == 2 && settled.is_empty() && !given,
+            "MIXED-ROOM-NOT-QUEUED: a resent proof one archive refused as applied and another for room \
+             was not kept queued for the next round: sends={sends} {settled:?} given={given}"
         );
     }
 
