@@ -1044,6 +1044,23 @@ impl CoordinatedDb {
         self.0.state.is_latched()
     }
 
+    /// Whether `error`, from an operation on this database, is a damaged
+    /// block that stopped no write: once a write stopped for one, the
+    /// database refuses every later write with it and has reported it.
+    pub fn read_damage(&self, error: &str) -> bool {
+        crate::storage_health::error_class(error) == "CORRUPTION"
+            && !self.0.state.latched_for("CORRUPTION")
+    }
+
+    /// Whether a background pass over this database met a damaged block and
+    /// has not finished without one since. A compaction would read that block
+    /// too, and its failure, unlike a read's, stops every later write: a pass
+    /// starts none meanwhile.
+    pub fn damage_known(&self) -> bool {
+        self.store_role()
+            .is_some_and(crate::storage_health::store_damaged)
+    }
+
     /// Latch the database as if a write had failed with `cause`: report it
     /// once and refuse every later write until it is reopened. For fault
     /// injection in tests of what owns the store. Takes the write barrier,

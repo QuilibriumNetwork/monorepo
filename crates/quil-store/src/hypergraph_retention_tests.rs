@@ -1225,3 +1225,83 @@ fn a_pass_holding_the_lock_one_record_at_a_time_deletes_what_one_hold_does() {
         "a hold ended at its budget only after a whole unit of work: {paced:?}"
     );
 }
+
+/// A damaged block among one application's blobs keeps its versions and is
+/// named; the pass still prunes the trees.
+#[test]
+fn a_damaged_blob_keyspace_is_kept_and_the_pass_goes_on() {
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    let value = |frame: u64| crate::test_damage::noise(40_000 + frame, 8_192);
+    for frame in 1..=10 {
+        crdt.add_vertex(&record(), &value(frame)).unwrap();
+        crdt.commit(frame).unwrap();
+    }
+    fixture.db.flush().unwrap();
+    crate::test_damage::flip_in_table(fixture._dir.path(), &value(5));
+    let pass = crdt
+        .prune_retaining_paced(
+            3,
+            usize::MAX,
+            None,
+            quil_hypergraph::RetentionPacing::default(),
+            &mut |_| {},
+        )
+        .expect("a damaged keyspace does not end the pass");
+    assert!(
+        pass.damage
+            .as_ref()
+            .is_some_and(|error| error.starts_with("blobs of 0909") && error.contains("Corruption")),
+        "{pass:?}"
+    );
+    assert_eq!((pass.failures, pass.blobs), (1, 0), "{pass:?}");
+    assert!(pass.nodes > 0, "the trees are pruned: {pass:?}");
+    crate::test_damage::flip_in_table(fixture._dir.path(), &value(5));
+    assert_eq!(
+        fixture.blob_versions(&record()).len(),
+        10,
+        "all versions stay"
+    );
+}
+
+/// A blob scan that fails keeps no candidates, so it takes none of the
+/// budget the keyspaces after it share.
+#[test]
+fn a_failed_blob_scan_spends_none_of_the_budget() {
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    let value = |vertex: u8, frame: u64| {
+        crate::test_damage::noise(50_000 + u64::from(vertex) * 1_000 + frame, 8_192)
+    };
+    for frame in 1..=10 {
+        for vertex in 1..=2u8 {
+            let location = Location {
+                app_address: APP,
+                data_address: [vertex; 32],
+            };
+            crdt.add_vertex(&location, &value(vertex, frame)).unwrap();
+        }
+        crdt.commit(frame).unwrap();
+    }
+    fixture.db.flush().unwrap();
+    let keyspace = quil_types::store::RetentionKeyspace {
+        set: 0,
+        phase: 0,
+        application: APP,
+        watermark: 7,
+    };
+    let mut budget = 100;
+    let (vertices, _) = fixture
+        .store
+        .retention_blob_candidates(&keyspace, &mut budget)
+        .unwrap();
+    assert_eq!((vertices.len(), budget), (2, 100 - 2 * 7));
+    // The second vertex: the first is judged before the scan fails.
+    crate::test_damage::flip_in_table(fixture._dir.path(), &value(2, 5));
+    let mut budget = 100;
+    assert!(fixture
+        .store
+        .retention_blob_candidates(&keyspace, &mut budget)
+        .is_err());
+    assert_eq!(budget, 100, "a failed scan spends nothing");
+}

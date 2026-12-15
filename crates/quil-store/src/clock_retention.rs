@@ -63,6 +63,10 @@ pub struct RequestPrune {
     /// reached [`RocksClockStore::REQUEST_RECLAIM_BYTES`]; otherwise the
     /// space is left to RocksDB's own compaction.
     pub compacted: bool,
+    /// `dead_bytes` reached that, but the store is known to be damaged
+    /// ([`damage_known`](quil_forest::CoordinatedDb::damage_known)), so the
+    /// pass did not compact.
+    pub withheld: bool,
 }
 
 fn store(error: impl std::fmt::Display) -> QuilError {
@@ -311,7 +315,9 @@ impl RocksClockStore {
         // `limit` is in it, and a body written back below it goes next pass.
         drop(writes);
         let dead_bytes = self.dead_request_bytes(&start, &end)?;
-        let compacted = dead_bytes >= reclaim_at;
+        let due = dead_bytes >= reclaim_at;
+        let withheld = due && self.db.damage_known();
+        let compacted = due && !withheld;
         if compacted {
             // Bottommost files too: there the bodies usually sit.
             let mut options = rocksdb::CompactOptions::default();
@@ -326,6 +332,7 @@ impl RocksClockStore {
             frames: limit - previous,
             dead_bytes,
             compacted,
+            withheld,
         })
     }
 
@@ -664,6 +671,42 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A pass over a store another cleanup found damaged does not compact,
+    /// which would read the damaged block and stop the store's writes.
+    #[test]
+    fn a_request_prune_does_not_compact_a_store_known_to_be_damaged() {
+        use crate::test_damage::{flip_in_table, noise};
+        use quil_forest::{storage_health::DamageWatch, StoreRole};
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        assert!(s.db.register_store(StoreRole::Worker(7_401)));
+        for n in 1..=20 {
+            s.put_global_frame(&frame_with_bodies(n, 1, 64), None)
+                .unwrap();
+        }
+        let staged = encoding::clock_shard_staged_key(&[1; 32], 1);
+        s.db.put(&staged, noise(500, 8_192)).unwrap();
+        s.db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(500, 8_192));
+        let error = s.db.get(&staged).unwrap_err().to_string();
+        let mut watch = DamageWatch::new("test prune");
+        assert!(watch.failed(Some(&s.db), &error, std::time::Instant::now()));
+
+        let pass = s.prune_global_frame_requests_reclaiming_at(5, 0).unwrap();
+
+        s.db.put(b"probe", b"1")
+            .expect("the pass leaves the damaged store writing");
+        assert!(pass.withheld && !pass.compacted, "{pass:?}");
+        // Repaired, the next pass compacts again.
+        flip_in_table(dir.path(), &noise(500, 8_192));
+        watch.succeeded(std::time::Instant::now());
+        s.put_global_frame(&frame_with_bodies(21, 1, 64), None)
+            .unwrap();
+        let pass = s.prune_global_frame_requests_reclaiming_at(5, 0).unwrap();
+        assert!(pass.compacted && !pass.withheld, "{pass:?}");
+        s.db.put(b"probe", b"2").unwrap();
     }
 
     const BODY: usize = 16 << 10;

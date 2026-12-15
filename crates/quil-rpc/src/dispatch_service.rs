@@ -372,6 +372,7 @@ struct InboxState {
     admitted_during_prune: u64,
     pruning: bool,
     last_prune: Option<Instant>,
+    damage: quil_forest::storage_health::DamageWatch,
     node: QuotaWindow,
     /// Quota windows by authenticated sender (`None`: no identity).
     /// Entries are only added on admission and dropped when the node
@@ -400,6 +401,7 @@ impl InboxGuard {
                 admitted_during_prune: 0,
                 pruning: false,
                 last_prune: None,
+                damage: quil_forest::storage_health::DamageWatch::new("inbox prune"),
                 node: QuotaWindow::new(Instant::now()),
                 senders: HashMap::new(),
                 rejections: RejectionLog::default(),
@@ -452,6 +454,7 @@ impl InboxGuard {
                 let first = state.stored_bytes.is_none();
                 let stored = usage.bytes.saturating_add(state.admitted_during_prune);
                 state.stored_bytes = Some(stored);
+                state.damage.succeeded(Instant::now());
                 drop(state);
                 if first || usage.removed_entries > 0 {
                     info!(
@@ -466,8 +469,14 @@ impl InboxGuard {
             }
             Err(e) => {
                 let measured = state.stored_bytes.is_some();
+                let db = self.store.database();
+                let damaged = state
+                    .damage
+                    .failed(Some(db), &e.to_string(), Instant::now());
                 drop(state);
-                if measured {
+                if measured && damaged {
+                    // Reported by the watch.
+                } else if measured {
                     warn!("inbox: prune pass failed, retrying next interval: {e}");
                 } else {
                     warn!(
@@ -1588,5 +1597,62 @@ mod tests {
         assert_eq!(summary.counts.iter().sum::<u64>(), 99);
         assert_eq!(summary.since_previous, Some(REJECTION_LOG_INTERVAL));
         assert!(log.take_due(later + REJECTION_LOG_INTERVAL).is_none());
+    }
+
+    /// An inbox prune that meets a damaged block has it reported until a
+    /// later pass no longer does; another error is not damage.
+    #[test]
+    fn an_inbox_prune_reports_a_damaged_block() {
+        use quil_forest::{storage_health::store_damaged, StoreRole};
+        let dir = tempfile::tempdir().unwrap();
+        let db = quil_store::RocksDb::open(dir.path()).unwrap();
+        let store = Arc::new(RocksInboxStore::new(db.inner()));
+        let role = StoreRole::Worker(7_301);
+        assert!(store.database().register_store(role));
+        let guard = InboxGuard::new(store.clone(), InboxLimits::default());
+        // A body of its own block, by a small generator: it must not compress.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let body: Vec<u8> = (0..40_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        store
+            .put_inbox_message(&[1, 2, 3], unix_millis(), &body)
+            .unwrap();
+        store.database().flush().unwrap();
+        let flip = || {
+            let table = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "sst"))
+                .expect("the flushed table file");
+            let mut bytes = std::fs::read(&table).unwrap();
+            let at = bytes
+                .windows(64)
+                .position(|window| window == &body[..64])
+                .expect("the stored body");
+            bytes[at + 20_000] ^= 0xff;
+            // In place: the store holds the file open.
+            let mut file = std::fs::OpenOptions::new().write(true).open(table).unwrap();
+            std::io::Write::write_all(&mut file, &bytes).unwrap();
+        };
+        flip();
+        guard.prune_pass();
+        assert!(store_damaged(role), "the damage is reported");
+        assert!(!guard.is_measured(), "the pass failed");
+        flip();
+        guard.prune_pass();
+        assert!(!store_damaged(role), "the report ends");
+        assert!(guard.is_measured());
+        store.put_inbox_message(&[1, 2, 3], 1, b"expired").unwrap();
+        store
+            .database()
+            .refuse_writes("IO error: No space left on device");
+        guard.prune_pass();
+        assert!(!store_damaged(role), "another error is not damage");
     }
 }

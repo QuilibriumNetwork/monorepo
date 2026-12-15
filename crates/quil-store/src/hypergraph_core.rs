@@ -1158,6 +1158,8 @@ macro_rules! impl_hypergraph_storage {
                 let watermark = keyspace.watermark;
                 let mut vertices: Vec<Vec<u8>> = Vec::new();
                 let mut read = 0usize;
+                // A failed scan's candidates are lost, so it spends nothing.
+                let mut left = *budget;
                 // One vertex's versions at a time: they are adjacent, ascending.
                 let mut current: Option<Vec<u8>> = None;
                 let mut versions: Vec<u64> = Vec::new();
@@ -1172,7 +1174,7 @@ macro_rules! impl_hypergraph_storage {
                 };
                 let mut it = self.db.raw_iterator_opt(sweep_read_options());
                 it.seek(&sprefix);
-                while *budget > 0 {
+                while left > 0 {
                     let Some(k) = it.key() else { break };
                     if !k.starts_with(&sprefix) {
                         break;
@@ -1181,7 +1183,7 @@ macro_rules! impl_hypergraph_storage {
                     if k.len() == sprefix.len() + VERTEX_KEY + 8 {
                         let vk = &k[sprefix.len()..k.len() - 8];
                         if current.as_deref() != Some(vk) {
-                            judge(current.take(), &mut versions, budget);
+                            judge(current.take(), &mut versions, &mut left);
                             current = Some(vk.to_vec());
                         }
                         versions.push(u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap()));
@@ -1189,7 +1191,8 @@ macro_rules! impl_hypergraph_storage {
                     it.next();
                 }
                 it.status().map_err(|e| QuilError::Store(e.to_string()))?;
-                judge(current.take(), &mut versions, budget);
+                judge(current.take(), &mut versions, &mut left);
+                *budget = left;
                 Ok((vertices, read))
             }
 

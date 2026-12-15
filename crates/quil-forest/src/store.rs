@@ -1051,6 +1051,8 @@ impl RocksTreeStore {
         budget: &mut usize,
     ) -> Result<(Vec<[u8; 32]>, usize)> {
         let khs = self.prefix.len() + 1;
+        // A failed scan's candidates are lost, so it spends nothing.
+        let mut left = *budget;
         let mut candidates: Vec<[u8; 32]> = Vec::new();
         let mut read = 0usize;
         let judge = |group: Option<[u8; 32]>,
@@ -1072,7 +1074,7 @@ impl RocksTreeStore {
         let (mut it, hi) = self.seq_iter(TAG_VALUE)?;
         let mut group: Option<[u8; 32]> = None;
         let mut versions: Vec<Version> = Vec::new();
-        while it.valid() && *budget > 0 {
+        while it.valid() && left > 0 {
             let k = match it.key() {
                 Some(k) if k < hi.as_slice() => k,
                 _ => break,
@@ -1081,7 +1083,7 @@ impl RocksTreeStore {
             if k.len() == khs + 40 {
                 let key_hash: [u8; 32] = k[khs..khs + 32].try_into().unwrap();
                 if group != Some(key_hash) {
-                    judge(group, &mut versions, &mut candidates, budget);
+                    judge(group, &mut versions, &mut candidates, &mut left);
                     group = Some(key_hash);
                 }
                 versions.push(Version::from_be_bytes(k[khs + 32..].try_into().unwrap()));
@@ -1091,8 +1093,9 @@ impl RocksTreeStore {
         // Only a complete group may be judged: a pass stopped by its budget
         // leaves the partial one for the next.
         if !it.valid() || it.key().is_none_or(|k| k >= hi.as_slice()) {
-            judge(group, &mut versions, &mut candidates, budget);
+            judge(group, &mut versions, &mut candidates, &mut left);
         }
+        *budget = left;
         Ok((candidates, read))
     }
 

@@ -45,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use quil_forest::storage_health::DamageWatch;
 use tracing::{info, warn};
 
 /// Staged keys examined per step of the startup cleanup.
@@ -127,10 +128,14 @@ pub(crate) fn spawn_candidate_pruner(clock: &Arc<quil_store::RocksClockStore>, l
         .name(format!("candidate-prune-{label}"))
         .spawn(move || {
             info!(store = %label, margin, "GLOBAL candidate pruning enabled");
+            let mut damage = DamageWatch::new("GLOBAL candidate prune");
             loop {
                 std::thread::sleep(interval);
-                let Some(store) = clock.upgrade() else { return };
-                prune_candidates(&store, margin, &label);
+                let Some(store) = clock.upgrade() else {
+                    damage.closed(std::time::Instant::now());
+                    return;
+                };
+                prune_candidates(&store, margin, &label, &mut damage);
             }
         });
     if let Err(error) = spawned {
@@ -169,29 +174,71 @@ pub(crate) fn spawn_request_pruner_for_core(
         .max(MIN_REQUEST_KEEP);
     let interval = Duration::from_secs(setting("QUIL_PRUNE_INTERVAL_SECS").unwrap_or(600).max(10));
     let first = first_request_prune(interval, core_id);
-    let spawned = std::thread::Builder::new().name(format!("request-prune-{label}")).spawn(move || {
-        info!(store = %label, keep, first_pass_secs = first.as_secs(),
+    let spawned = std::thread::Builder::new()
+        .name(format!("request-prune-{label}"))
+        .spawn(move || {
+            info!(store = %label, keep, first_pass_secs = first.as_secs(),
             "GLOBAL request body pruning enabled");
-        let mut wait = first;
-        loop {
-            std::thread::sleep(wait);
-            wait = interval;
-            let Some(store) = clock.upgrade() else { return };
-            let started = std::time::Instant::now();
-            match store.prune_global_frame_requests(keep) {
-                // `deferred`: RocksDB's own compaction reclaims the space.
-                Ok(pass) if pass.frames > 0 => info!(store = %label, frames = pass.frames,
-                    retained_from = pass.retained_from, dead_mib = pass.dead_bytes >> 20,
-                    reclaim = if pass.compacted { "compacted" } else { "deferred" },
-                    reclaim_at_mib = quil_store::RocksClockStore::REQUEST_RECLAIM_BYTES >> 20,
-                    secs = started.elapsed().as_secs(), "pruned GLOBAL request bodies"),
-                Ok(_) => {}
-                Err(error) => warn!(store = %label, %error, "GLOBAL request prune failed; retrying next pass"),
+            let mut wait = first;
+            let mut damage = DamageWatch::new("GLOBAL request prune");
+            loop {
+                std::thread::sleep(wait);
+                wait = interval;
+                let Some(store) = clock.upgrade() else {
+                    damage.closed(std::time::Instant::now());
+                    return;
+                };
+                let started = std::time::Instant::now();
+                let outcome = store.prune_global_frame_requests(keep);
+                report_request_prune(&store, outcome, started, &label, &mut damage);
             }
-        }
-    });
+        });
     if let Err(error) = spawned {
         warn!(%error, "GLOBAL request pruning not started");
+    }
+}
+
+/// Log, once per pass, that `pass` deleted records whose `bytes` on disk it
+/// would compact away but for the damage or failure it or another cleanup
+/// met ([`quil_forest::CoordinatedDb::damage_known`]).
+fn report_withheld(label: &str, pass: &str, bytes: u64) {
+    info!(store = %label, mib = bytes >> 20,
+        "disk space not reclaimed: the {pass} deleted records but does not compact a damaged or failed store, \
+         since reading a damaged block there would stop its writes; follow the `store block damaged` line");
+}
+
+/// Log what a request prune started at `started` did.
+fn report_request_prune(
+    store: &quil_store::RocksClockStore,
+    outcome: quil_types::error::Result<quil_store::RequestPrune>,
+    started: std::time::Instant,
+    label: &str,
+    damage: &mut DamageWatch,
+) {
+    let now = std::time::Instant::now();
+    let pass = match outcome {
+        Ok(pass) => pass,
+        Err(error) => {
+            if !damage.failed(Some(store.database()), &error.to_string(), now) {
+                warn!(store = %label, %error, "GLOBAL request prune failed; retrying next pass");
+            }
+            return;
+        }
+    };
+    // Without a boundary the pass read no head and wrote nothing.
+    if pass.retained_from.is_some() {
+        damage.succeeded(now);
+    }
+    if pass.withheld {
+        report_withheld(label, "GLOBAL request prune", pass.dead_bytes);
+    }
+    if pass.frames > 0 {
+        // `deferred`: RocksDB's own compaction reclaims the space.
+        info!(store = %label, frames = pass.frames,
+            retained_from = pass.retained_from, dead_mib = pass.dead_bytes >> 20,
+            reclaim = if pass.compacted { "compacted" } else if pass.withheld { "withheld" } else { "deferred" },
+            reclaim_at_mib = quil_store::RocksClockStore::REQUEST_RECLAIM_BYTES >> 20,
+            secs = started.elapsed().as_secs(), "pruned GLOBAL request bodies");
     }
 }
 
@@ -471,6 +518,7 @@ fn spawn_frame_pruner(
                     }),
                     step: UNSERVED_STEP,
                     max: UNSERVED_PASS_MAX,
+                    reclaim_at: quil_store::RocksClockStore::SHARD_FRAME_RECLAIM_BYTES,
                     overrun: UNSERVED_PASS_OVERRUN,
                     pause: Duration::from_millis(50),
                     copy,
@@ -481,6 +529,7 @@ fn spawn_frame_pruner(
                 resume: None,
                 lagging: HashSet::new(),
                 held_all: HashMap::new(),
+                damage: DamageWatch::new("shard frame prune"),
             };
             let mut wait = first;
             loop {
@@ -509,6 +558,7 @@ struct FramePrunerRun {
     lagging: HashSet<Vec<u8>>,
     /// [`report_held_all`]'s shards.
     held_all: HashMap<Vec<u8>, HeldAll>,
+    damage: DamageWatch,
 }
 
 impl FramePrunerRun {
@@ -529,16 +579,27 @@ impl FramePrunerRun {
             &mut self.resume,
             &self.label,
         );
+        for error in totals.error.iter().chain(&totals.damage) {
+            if self.damage.failed(Some(store.database()), error, now) {
+                break;
+            }
+            warn!(store = %self.label, %error, "shard frame prune failed; retrying next pass");
+        }
         // Only a pass that went over every shard tells which no longer lag.
         if round && self.resume.is_none() && totals.shards > 0 {
             report_tip_lag(&mut self.lagging, &totals, self.keep, &self.label);
             report_held_all(&mut self.held_all, &totals, now, &self.label);
+            // Without the committed frames no shard's older frames are read.
+            if totals.damage.is_none() && totals.error.is_none() && !totals.tips_unreadable {
+                self.damage.succeeded(now);
+            }
         }
         true
     }
 
     /// The store is gone: each warning still open ends with it.
     fn closed(&mut self, now: std::time::Instant) {
+        self.damage.closed(now);
         let label = &self.label;
         for filter in self.lagging.drain() {
             info!(store = %label, shard = %hex::encode(&filter), ended = "store_closed",
@@ -757,6 +818,9 @@ struct UnservedPass {
     served: Option<ServedPass>,
     step: usize,
     max: u64,
+    /// A shard's deleted frames are compacted once they reach this many
+    /// bytes.
+    reclaim_at: u64,
     overrun: Duration,
     pause: Duration,
     /// Names the frames in its logs.
@@ -817,6 +881,12 @@ struct UnservedTotals {
     lowered: u64,
     /// Nothing below the store's own hold left to go ([`LocalHold`]).
     held: u64,
+    /// Not pruned further: a read of them met a damaged block.
+    damaged: u64,
+    /// The first such error.
+    damage: Option<String>,
+    /// The error that ended the pass early.
+    error: Option<String>,
     /// Of those, the shards held from frame 0: a host holds every frame (a
     /// start not done or refused, or its session's origins unreadable).
     held_all: HashSet<Vec<u8>>,
@@ -876,6 +946,7 @@ impl UnservedTotals {
                 KeptShard::Unlisted => self.unlisted += 1,
                 KeptShard::Lowered => self.lowered += 1,
                 KeptShard::Held => self.held += 1,
+                KeptShard::Damaged => self.damaged += 1,
             }
         }
         self.shards = self.pruned
@@ -890,7 +961,8 @@ impl UnservedTotals {
             + self.left
             + self.unlisted
             + self.lowered
-            + self.held;
+            + self.held
+            + self.damaged;
     }
 }
 
@@ -934,7 +1006,8 @@ fn fold_step(
 /// per pass, for every shard with an index; a shard without one keeps all
 /// its frames. Every pass that reads it ends with one summary line: what
 /// went (or, for served shards when estimating, would go) and why each other
-/// shard from `resume` on stayed.
+/// shard from `resume` on stayed. What failed is left to the caller to
+/// report (`damage`, `error`).
 fn prune_unserved(
     store: &quil_store::RocksClockStore,
     served: &(dyn Fn() -> Option<HashSet<Vec<u8>>> + Send + Sync),
@@ -1020,7 +1093,8 @@ fn prune_unserved(
                 step,
                 true,
             ) {
-                Ok(dry) if dry.pruned.iter().all(|p| p.estimated) && dry.next.is_none() => {
+                Ok(mut dry) if dry.pruned.iter().all(|p| p.estimated) && dry.next.is_none() => {
+                    totals.damage = dry.damage.take();
                     fold_step(dry, &mut shards, &mut kept, &mut lagging, &mut above_tip);
                     *resume = None;
                     break;
@@ -1029,13 +1103,13 @@ fn prune_unserved(
                     idle_secs = pass.idle.map_or(0, |idle| idle.as_secs()), max_frames = pass.max,
                     "pruning {}", pass.copy),
                 Err(error) => {
-                    warn!(store = %label, %error, "shard frame prune failed; retrying next pass");
+                    totals.error = Some(error.to_string());
                     break;
                 }
             }
             announced = true;
         }
-        let step = match store.prune_shard_frames(
+        let mut step = match store.prune_shard_frames(
             &view,
             idle_before_ms,
             window.as_ref(),
@@ -1045,10 +1119,13 @@ fn prune_unserved(
         ) {
             Ok(step) => step,
             Err(error) => {
-                warn!(store = %label, %error, "shard frame prune failed; retrying next pass");
+                totals.error = Some(error.to_string());
                 break;
             }
         };
+        if let Some(error) = step.damage.take() {
+            totals.damage.get_or_insert(error);
+        }
         examined += step.examined.max(1);
         *resume = step.next.clone();
         fold_step(step, &mut shards, &mut kept, &mut lagging, &mut above_tip);
@@ -1095,12 +1172,25 @@ fn prune_unserved(
     totals.tips = committed.as_ref().map_or(0, |tips| tips.len() as u64);
     totals.committed = committed.unwrap_or_default();
     totals.served_listed = served_listed;
+    // A table file holds frames of several shards, so compacting a healthy
+    // shard's range can read the block that damaged another's, which stops
+    // the store's writes.
+    let damaged =
+        totals.damage.is_some() || totals.error.is_some() || store.database().damage_known();
+    let mut withheld = 0;
     for (filter, shard) in &shards {
-        if !shard.estimated && shard.bytes >= quil_store::RocksClockStore::SHARD_FRAME_RECLAIM_BYTES
-        {
-            store.compact_pruned_shard_frames(filter, shard.below);
-            totals.compacted += 1;
+        if shard.estimated || shard.bytes < pass.reclaim_at {
+            continue;
         }
+        if damaged {
+            withheld += shard.bytes;
+            continue;
+        }
+        store.compact_pruned_shard_frames(filter, shard.below);
+        totals.compacted += 1;
+    }
+    if withheld > 0 {
+        report_withheld(label, "shard frame prune", withheld);
     }
     // A pass over served shards only logs a summary when it pruned, or
     // estimated, something, an engine pins one of its shards, or it
@@ -1127,7 +1217,7 @@ fn prune_unserved(
             above_tip_frames = totals.above_tip_frames, tips = totals.tips,
             tips_unreadable = totals.tips_unreadable, kept_window = totals.window,
             kept_left = totals.left, kept_unlisted = totals.unlisted,
-            kept_lowered = totals.lowered, kept_held = totals.held,
+            kept_lowered = totals.lowered, kept_held = totals.held, kept_damaged = totals.damaged,
             kept_held_all = totals.held_all.len(), held_shards = totals.held_floors.len(),
             held_floors = %held_floors_text(&totals.held_floors),
             tip_lagging = totals.tip_lagging.len(),
@@ -1175,7 +1265,14 @@ fn prune_staged(db: &quil_forest::WeakCoordinatedDb, label: &str) {
                 after = pass.next;
             }
             Err(error) => {
-                warn!(store = %label, %error, "staged shard frame cleanup stopped; a restart resumes it");
+                let mut damage = DamageWatch::once("staged shard frame cleanup");
+                if !damage.failed(
+                    Some(store.database()),
+                    &error.to_string(),
+                    std::time::Instant::now(),
+                ) {
+                    warn!(store = %label, %error, "staged shard frame cleanup stopped; a restart resumes it");
+                }
                 return;
             }
         }
@@ -1188,7 +1285,12 @@ fn prune_staged(db: &quil_forest::WeakCoordinatedDb, label: &str) {
     info!(store = %label, scanned, deleted, bytes, kept, "staged shard frame cleanup complete");
 }
 
-fn prune_candidates(store: &quil_store::RocksClockStore, margin: u64, label: &str) {
+fn prune_candidates(
+    store: &quil_store::RocksClockStore,
+    margin: u64,
+    label: &str,
+    damage: &mut DamageWatch,
+) {
     let (mut from, mut pruned, mut bytes) = (0u64, 0u64, 0u64);
     loop {
         match store.prune_global_candidates(margin, from, CANDIDATE_STEP, false) {
@@ -1197,11 +1299,23 @@ fn prune_candidates(store: &quil_store::RocksClockStore, margin: u64, label: &st
                 bytes += pass.pruned_bytes;
                 match pass.next_from {
                     Some(next) => from = next,
-                    None => break,
+                    None => {
+                        // Without a limit the pass went over no candidate.
+                        if pass.limit.is_some() {
+                            damage.succeeded(std::time::Instant::now());
+                        }
+                        break;
+                    }
                 }
             }
             Err(error) => {
-                warn!(store = %label, %error, "GLOBAL candidate prune failed; retrying next pass");
+                if !damage.failed(
+                    Some(store.database()),
+                    &error.to_string(),
+                    std::time::Instant::now(),
+                ) {
+                    warn!(store = %label, %error, "GLOBAL candidate prune failed; retrying next pass");
+                }
                 return;
             }
         }
@@ -1292,6 +1406,7 @@ mod unserved_tests {
             served: None,
             step: 4,
             max,
+            reclaim_at: quil_store::RocksClockStore::SHARD_FRAME_RECLAIM_BYTES,
             overrun: Duration::ZERO,
             pause: Duration::ZERO,
             copy: "test frames",
@@ -1802,6 +1917,7 @@ mod unserved_tests {
                 served: None,
                 step: UNSERVED_STEP,
                 max: UNSERVED_PASS_MAX,
+                reclaim_at: quil_store::RocksClockStore::SHARD_FRAME_RECLAIM_BYTES,
                 overrun: UNSERVED_PASS_OVERRUN,
                 pause: Duration::from_millis(50),
                 copy: "measured frames",
@@ -2651,6 +2767,7 @@ mod unserved_tests {
             resume: None,
             lagging: HashSet::new(),
             held_all: HashMap::new(),
+            damage: DamageWatch::new("shard frame prune"),
         };
         let t0 = std::time::Instant::now();
         let first = captured(|| assert!(run.wake(t0)));
@@ -2691,5 +2808,358 @@ mod unserved_tests {
         );
         assert!(run.held_all.is_empty() && run.lagging.is_empty());
         drop((held, lag));
+    }
+
+    use quil_forest::{storage_health, StoreRole};
+
+    /// Flip a byte of `needle`, stored once in the table files of the store at
+    /// `dir`, so reads of its block fail their checksum; again repairs it.
+    fn flip_in_table(dir: &std::path::Path, needle: &[u8]) {
+        let mut flipped = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "sst") {
+                continue;
+            }
+            let mut bytes = std::fs::read(&path).unwrap();
+            // The byte flipped is the last, so the search for the rest still
+            // finds it damaged.
+            let rest = &needle[..needle.len() - 1];
+            let found: Vec<usize> = bytes
+                .windows(rest.len())
+                .enumerate()
+                .filter_map(|(at, window)| (window == rest).then_some(at + rest.len()))
+                .collect();
+            for at in &found {
+                bytes[*at] ^= 0xff;
+            }
+            if !found.is_empty() {
+                flipped += found.len();
+                // In place: the store holds the file open.
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                std::io::Write::write_all(&mut file, &bytes).unwrap();
+            }
+        }
+        assert_eq!(flipped, 1, "the value is in one table file, once");
+    }
+
+    /// `len` bytes that do not compress.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// Every line a damaged block of `role`'s store gets: what it is, the
+    /// cause and the next step, not a bare retry.
+    fn assert_damage_reported(lines: &str, role: StoreRole) {
+        assert!(
+            lines.matches("store block damaged").count() == 1
+                && lines.contains(storage_health::CORRUPTION_CAUSE)
+                && lines.contains(&storage_health::corruption_next_step(Some(role)))
+                && !lines.contains("retrying next pass")
+                && !lines.contains("a restart resumes it"),
+            "the damage is reported with its cause and next step: {lines}"
+        );
+        assert!(storage_health::store_damaged(role), "the notice is on");
+    }
+
+    fn frame_runner(clock: &Arc<quil_store::RocksClockStore>) -> FramePrunerRun {
+        FramePrunerRun {
+            clock: Arc::downgrade(clock),
+            served: Arc::new(|| Some(HashSet::new())),
+            tips: Arc::new(all_committed),
+            pass: pass(u64::MAX),
+            keep: Duration::from_secs(SERVED_KEEP_MIN_SECS),
+            label: "test".to_string(),
+            resume: None,
+            lagging: HashSet::new(),
+            held_all: HashMap::new(),
+            damage: DamageWatch::new("shard frame prune"),
+        }
+    }
+
+    /// A frame prune that meets a damaged block reports it once with its
+    /// cause and next step, prunes the other shards, and says when a later
+    /// pass no longer meets it.
+    #[test]
+    fn a_frame_prune_reports_a_damaged_block_and_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let s = Arc::new(s);
+        let role = StoreRole::Worker(7_201);
+        assert!(s.database().register_store(role));
+        let (damaged, healthy) = (vec![15u8; 35], vec![16u8; 35]);
+        let stamp = now_ms() - 3 * DAY.as_millis() as i64;
+        for (filter, seed) in [(&damaged, 100), (&healthy, 200)] {
+            for n in 1..=6 {
+                let frame = global::AppShardFrame {
+                    header: Some(global::FrameHeader {
+                        address: filter.clone(),
+                        frame_number: n,
+                        timestamp: stamp,
+                        output: noise(seed + n, 40_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                s.store_shard_clock_frame_for_serving(&[n as u8; 32], &frame)
+                    .unwrap();
+            }
+        }
+        s.database().flush().unwrap();
+        flip_in_table(dir.path(), &noise(103, 40_000));
+        let mut run = frame_runner(&s);
+        let t0 = std::time::Instant::now();
+        let first = captured(|| assert!(run.wake(t0)));
+        assert_damage_reported(&first, role);
+        assert!(first.contains("kept_damaged=1"), "{first}");
+        assert_eq!(frames(&s, &healthy, 6), 1, "the other shard is pruned");
+        let second = captured(|| assert!(run.wake(t0 + Duration::from_secs(600))));
+        assert!(
+            !second.contains("store block damaged") && !second.contains("retrying next pass"),
+            "bounded: {second}"
+        );
+        flip_in_table(dir.path(), &noise(103, 40_000));
+        let end = captured(|| assert!(run.wake(t0 + Duration::from_secs(1_200))));
+        assert_eq!(
+            end.matches("store block damage no longer met").count(),
+            1,
+            "the end is told: {end}"
+        );
+        assert!(!storage_health::store_damaged(role), "the notice ends");
+    }
+
+    /// Another error of a frame prune keeps the plain warning.
+    #[test]
+    fn a_frame_prune_warns_plainly_of_another_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let s = Arc::new(s);
+        let role = StoreRole::Worker(7_202);
+        assert!(s.database().register_store(role));
+        serve(&s, &[15u8; 35], 6, 3 * DAY);
+        s.database()
+            .refuse_writes("IO error: No space left on device");
+        let mut run = frame_runner(&s);
+        let lines = captured(|| assert!(run.wake(std::time::Instant::now())));
+        assert!(
+            lines.contains("shard frame prune failed; retrying next pass")
+                && !lines.contains("store block damaged"),
+            "the plain warning: {lines}"
+        );
+        assert!(!storage_health::store_damaged(role));
+    }
+
+    /// A GLOBAL candidate prune that meets a damaged block reports it, and
+    /// the pass after its repair ends the report.
+    #[test]
+    fn a_candidate_prune_reports_a_damaged_block() {
+        use quil_store::encoding;
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let db = s.database();
+        let role = StoreRole::Worker(7_203);
+        assert!(db.register_store(role));
+        for index in [
+            encoding::clock_global_latest_index(),
+            encoding::global_materialized_cursor_key(),
+        ] {
+            db.put(index, 1_000u64.to_be_bytes()).unwrap();
+        }
+        for n in 1..=3 {
+            db.put(encoding::clock_global_frame_key(n), b"frame")
+                .unwrap();
+            db.put(
+                encoding::clock_global_frame_candidate_key(n, &[7; 32]),
+                noise(300 + n, 40_000),
+            )
+            .unwrap();
+        }
+        db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(302, 40_000));
+        let mut damage = DamageWatch::new("GLOBAL candidate prune");
+        let lines = captured(|| prune_candidates(&s, 10, "test", &mut damage));
+        assert_damage_reported(&lines, role);
+        flip_in_table(dir.path(), &noise(302, 40_000));
+        let end = captured(|| prune_candidates(&s, 10, "test", &mut damage));
+        assert!(
+            end.contains("store block damage no longer met") && end.contains("pruned=3"),
+            "{end}"
+        );
+        db.put(
+            encoding::clock_global_frame_candidate_key(1, &[7; 32]),
+            b"candidate",
+        )
+        .unwrap();
+        db.refuse_writes("IO error: No space left on device");
+        let other = captured(|| prune_candidates(&s, 10, "test", &mut damage));
+        assert!(
+            other.contains("GLOBAL candidate prune failed; retrying next pass")
+                && !other.contains("store block damaged"),
+            "the plain warning: {other}"
+        );
+    }
+
+    /// A GLOBAL request prune reports damage, warns plainly of another
+    /// error, and ends the report when it succeeds.
+    #[test]
+    fn a_request_prune_reports_a_damaged_block() {
+        use quil_types::error::QuilError;
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let role = StoreRole::Worker(7_204);
+        assert!(s.database().register_store(role));
+        let mut damage = DamageWatch::new("GLOBAL request prune");
+        let started = std::time::Instant::now();
+        let mut report =
+            |outcome| captured(|| report_request_prune(&s, outcome, started, "test", &mut damage));
+        let other = report(Err(QuilError::Store("IO error: gone".into())));
+        assert!(
+            other.contains("GLOBAL request prune failed; retrying next pass")
+                && !storage_health::store_damaged(role),
+            "the plain warning: {other}"
+        );
+        let lines = report(Err(QuilError::Store("Corruption: bad block".into())));
+        assert_damage_reported(&lines, role);
+        let withheld = report(Ok(quil_store::RequestPrune {
+            frames: 1,
+            withheld: true,
+            ..Default::default()
+        }));
+        assert!(
+            withheld.matches("disk space not reclaimed").count() == 1
+                && withheld.contains("reclaim=\"withheld\""),
+            "{withheld}"
+        );
+        report(Ok(quil_store::RequestPrune::default()));
+        assert!(
+            storage_health::store_damaged(role),
+            "a pass that read no head does not end the report"
+        );
+        let end = report(Ok(quil_store::RequestPrune {
+            retained_from: Some(5),
+            ..Default::default()
+        }));
+        assert!(end.contains("store block damage no longer met"), "{end}");
+        assert!(!storage_health::store_damaged(role));
+    }
+
+    /// The one staged cleanup of a run that meets a damaged block reports
+    /// it, and it stays reported: nothing retries it before a restart.
+    #[test]
+    fn a_staged_cleanup_reports_a_damaged_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let db = s.database();
+        let role = StoreRole::Worker(7_205);
+        assert!(db.register_store(role));
+        for n in 1..=3 {
+            let key = quil_store::encoding::clock_shard_staged_key(&[n as u8; 32], n);
+            db.put(key, noise(400 + n, 40_000)).unwrap();
+        }
+        db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(402, 40_000));
+        let lines = captured(|| prune_staged(&db.downgrade(), "test"));
+        assert_damage_reported(&lines, role);
+        assert!(
+            lines.contains("not tried again before a restart") && !lines.contains("next pass"),
+            "the one line promises no other: {lines}"
+        );
+    }
+
+    /// Frames 1..=6 of `filter`, three days old, with bodies of their own.
+    fn serve_bodies(s: &quil_store::RocksClockStore, filter: &[u8], seed: u64) {
+        let stamp = now_ms() - 3 * DAY.as_millis() as i64;
+        for n in 1..=6 {
+            let frame = global::AppShardFrame {
+                header: Some(global::FrameHeader {
+                    address: filter.to_vec(),
+                    frame_number: n,
+                    timestamp: stamp,
+                    output: noise(seed + n, 40_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            s.store_shard_clock_frame_for_serving(&[n as u8; 32], &frame)
+                .unwrap();
+        }
+    }
+
+    /// Two shards share a table file and one has a damaged block: the pass
+    /// that meets it prunes the other without compacting, so the store still
+    /// writes, and says once that the space stays taken.
+    #[test]
+    fn a_frame_prune_that_meets_damage_does_not_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let s = Arc::new(s);
+        assert!(s.database().register_store(StoreRole::Worker(7_206)));
+        // The healthy shard sorts first: it is pruned before the damage.
+        serve_bodies(&s, &[15u8; 35], 600);
+        serve_bodies(&s, &[16u8; 35], 700);
+        s.database().flush().unwrap();
+        flip_in_table(dir.path(), &noise(703, 40_000));
+        let mut run = frame_runner(&s);
+        run.pass.reclaim_at = 1;
+
+        let lines = captured(|| assert!(run.wake(std::time::Instant::now())));
+
+        assert_eq!(frames(&s, &[15u8; 35], 6), 1, "the healthy shard is pruned");
+        s.database()
+            .put(b"probe", b"1")
+            .expect("the pass leaves the damaged store writing");
+        assert!(
+            lines.matches("disk space not reclaimed").count() == 1 && lines.contains("compacted=0"),
+            "the space left taken is told once: {lines}"
+        );
+    }
+
+    /// The same when the pass itself meets no damage, but an earlier cleanup
+    /// did; once that report ends, a pass compacts again.
+    #[test]
+    fn a_frame_prune_does_not_compact_a_store_known_to_be_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let s = Arc::new(s);
+        let db = s.database();
+        assert!(db.register_store(StoreRole::Worker(7_207)));
+        serve_bodies(&s, &[15u8; 35], 800);
+        let staged = quil_store::encoding::clock_shard_staged_key(&[1; 32], 1);
+        db.put(&staged, noise(900, 40_000)).unwrap();
+        db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(900, 40_000));
+        let error = db.get(&staged).unwrap_err().to_string();
+        let mut other = DamageWatch::new("test cleanup");
+        let now = std::time::Instant::now();
+        assert!(other.failed(Some(db), &error, now));
+        let mut run = frame_runner(&s);
+        run.pass.reclaim_at = 1;
+
+        let lines = captured(|| assert!(run.wake(now)));
+
+        assert_eq!(frames(&s, &[15u8; 35], 6), 1);
+        db.put(b"probe", b"1")
+            .expect("the pass leaves the damaged store writing");
+        assert!(
+            lines.matches("disk space not reclaimed").count() == 1 && lines.contains("compacted=0"),
+            "the space left taken is told once: {lines}"
+        );
+        flip_in_table(dir.path(), &noise(900, 40_000));
+        other.succeeded(now);
+        serve_bodies(&s, &[17u8; 35], 850);
+        let lines = captured(|| assert!(run.wake(now)));
+        assert!(
+            lines.contains("compacted=1") && !lines.contains("disk space not reclaimed"),
+            "{lines}"
+        );
+        db.put(b"probe", b"2").unwrap();
     }
 }

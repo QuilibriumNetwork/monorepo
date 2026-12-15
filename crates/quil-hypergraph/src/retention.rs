@@ -9,6 +9,8 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use quil_forest::storage_health::DamageWatch;
+
 use crate::HypergraphCrdt;
 
 /// An archive serves application checkpoints that can outlive the usual
@@ -43,7 +45,7 @@ pub struct RetentionPolicy {
 }
 
 /// What one retention pass reclaimed, read and held.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionPass {
     /// Trees whose superseded nodes were all reclaimed.
     pub trees: usize,
@@ -76,6 +78,8 @@ pub struct RetentionPass {
     /// Forest scans or prune batches that failed. Offline maintenance must
     /// not mistake an empty result after an error for exhausted history.
     pub failures: usize,
+    /// The first of those that met a damaged block of the store's files.
+    pub damage: Option<String>,
     /// A tree was wiped or its head dropped during the pass, which ended it;
     /// the next pass plans afresh.
     pub abandoned: bool,
@@ -94,6 +98,53 @@ impl RetentionPass {
             || self.scan >= SLOW_SCAN
             || self.long_holds > 0
             || self.abandoned
+    }
+
+    /// Count the failed `work` of one tree or keyspace, which the pass goes
+    /// on past. False when it met a damaged block of `db`, kept in `damage`
+    /// for the caller to report; true leaves the line to the failing site.
+    pub(crate) fn tree_failed(
+        &mut self,
+        db: Option<&quil_forest::CoordinatedDb>,
+        work: impl FnOnce() -> String,
+        error: &str,
+    ) -> bool {
+        self.failures += 1;
+        if !db.is_some_and(|db| db.read_damage(error)) {
+            return true;
+        }
+        self.damage
+            .get_or_insert_with(|| format!("{}: {error}", work()));
+        false
+    }
+}
+
+/// Report what `outcome`, a pass under `policy` over `db`, says of damaged
+/// blocks, or that the pass failed for another cause.
+fn report_damage(
+    watch: &mut DamageWatch,
+    policy: &RetentionPolicy,
+    db: Option<&quil_forest::CoordinatedDb>,
+    outcome: &quil_types::error::Result<RetentionPass>,
+    label: &str,
+    now: std::time::Instant,
+) {
+    match outcome {
+        Ok(pass) => match &pass.damage {
+            Some(error) => {
+                watch.failed(db, error, now);
+            }
+            // Only a pass that went over every tree tells the damage is gone.
+            None if pass.failures == 0 && !pass.abandoned && !policy.exhausted(pass) => {
+                watch.succeeded(now)
+            }
+            None => {}
+        },
+        Err(error) => {
+            if !watch.failed(db, &error.to_string(), now) {
+                tracing::warn!(store = %label, %error, "retained-version prune failed; retrying next pass");
+            }
+        }
     }
 }
 
@@ -217,22 +268,21 @@ impl RetentionPolicy {
     /// sleeping a full interval after every deletion budget is exhausted.
     /// Failed or abandoned passes keep the normal retry interval.
     fn wait_after(&self, pass: Option<&RetentionPass>) -> Duration {
-        let exhausted = self.scope == RetentionScope::Global
-            && pass.is_some_and(|pass| {
-                !pass.abandoned
-                    && ((self.max_blob_deletes > 0 && pass.blobs >= self.max_blob_deletes)
-                        || self
-                            .max_node_deletes
-                            .is_some_and(|limit| limit > 0 && pass.nodes >= limit)
-                        || self
-                            .max_value_deletes
-                            .is_some_and(|limit| limit > 0 && pass.values >= limit))
-            });
-        if exhausted {
+        let more = self.scope == RetentionScope::Global
+            && pass.is_some_and(|pass| !pass.abandoned && self.exhausted(pass));
+        if more {
             self.interval.min(Duration::from_secs(10))
         } else {
             self.interval
         }
+    }
+
+    /// Whether `pass` spent one of its deletion budgets, so work may be left.
+    fn exhausted(&self, pass: &RetentionPass) -> bool {
+        let spent = |limit: usize, deleted: usize| limit > 0 && deleted >= limit;
+        spent(self.max_blob_deletes, pass.blobs)
+            || spent(self.max_node_deletes.unwrap_or(0), pass.nodes)
+            || spent(self.max_value_deletes.unwrap_or(0), pass.values)
     }
 }
 
@@ -361,10 +411,14 @@ pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolic
     let crdt: Weak<HypergraphCrdt> = Arc::downgrade(crdt);
     let mut summary = PassSummary::new(std::time::Instant::now());
     let mut wait = first_wait(policy.interval, &label);
+    let mut damage = DamageWatch::new("retained-version prune");
     let spawned = std::thread::Builder::new().name(format!("prune-{label}")).spawn(move || loop {
         std::thread::sleep(wait);
-        let Some(crdt) = crdt.upgrade() else { return };
         let started = std::time::Instant::now();
+        let Some(crdt) = crdt.upgrade() else {
+            damage.closed(started);
+            return;
+        };
         let mut announced = false;
         let outcome = crdt.prune_retaining_policy(
             &policy,
@@ -381,6 +435,14 @@ pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolic
                     }
                 }
             },
+        );
+        report_damage(
+            &mut damage,
+            &policy,
+            crdt.forest_store().as_ref(),
+            &outcome,
+            &label,
+            std::time::Instant::now(),
         );
         let pass = match outcome {
             Ok(pass) => {
@@ -402,10 +464,7 @@ pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolic
                 }
                 Some(pass)
             }
-            Err(error) => {
-                tracing::warn!(store = %label, %error, "retained-version prune failed; retrying next pass");
-                None
-            }
+            Err(_) => None,
         };
         wait = policy.wait_after(pass.as_ref());
         if let Some((tally, window)) = summary.record(pass, std::time::Instant::now()) {
@@ -596,5 +655,95 @@ mod tests {
         assert_eq!(snapshot_pin_limit(Some("off")), None);
         assert_eq!(snapshot_pin_limit(Some("4")), Some(MIN_PINNED_GENERATIONS));
         assert_eq!(snapshot_pin_limit(Some("200")), Some(200));
+    }
+
+    /// A pass that met a damaged block is reported as that, another failure
+    /// is the plain warning, and only a whole clean pass ends the report.
+    #[test]
+    fn a_damaged_pass_is_reported_until_a_whole_pass_is_clean() {
+        use quil_forest::{storage_health::store_damaged, StoreRole};
+        use quil_types::error::QuilError;
+        let dir = tempfile::tempdir().unwrap();
+        let db = quil_forest::CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+        let role = StoreRole::Worker(7_101);
+        assert!(db.register_store(role));
+        let policy = RetentionPolicy {
+            max_blob_deletes: 2,
+            ..RetentionPolicy::for_archive(false)
+        };
+        let mut watch = DamageWatch::new("retained-version prune");
+        let now = std::time::Instant::now();
+        let mut report = |outcome: quil_types::error::Result<RetentionPass>| {
+            let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = Lines(lines.clone());
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                report_damage(&mut watch, &policy, Some(&db), &outcome, "test", now)
+            });
+            let bytes = lines.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        let other = report(Err(QuilError::Store("IO error: gone".into())));
+        assert!(
+            other.contains("retained-version prune failed; retrying next pass")
+                && !store_damaged(role),
+            "another error is the plain warning: {other}"
+        );
+        let mut pass = RetentionPass::default();
+        assert!(pass.tree_failed(Some(&db), || "tree".into(), "IO error: gone"));
+        assert!(!pass.tree_failed(Some(&db), || "tree a".into(), "Corruption: bad block"));
+        assert!(!pass.tree_failed(Some(&db), || "tree b".into(), "Corruption: bad block"));
+        assert_eq!(pass.failures, 3);
+        let tree = report(Ok(pass));
+        assert!(
+            tree.contains("store block damaged")
+                && !tree.contains("retrying next pass")
+                && store_damaged(role),
+            "a damaged tree is reported: {tree}"
+        );
+        for partial in [
+            RetentionPass {
+                blobs: 2,
+                ..Default::default()
+            },
+            RetentionPass {
+                failures: 1,
+                ..Default::default()
+            },
+            RetentionPass {
+                abandoned: true,
+                ..Default::default()
+            },
+        ] {
+            report(Ok(partial));
+            assert!(store_damaged(role), "a partial pass does not end it");
+        }
+        let whole = report(Ok(RetentionPass::default()));
+        assert!(
+            whole.contains("store block damage no longer met") && !store_damaged(role),
+            "a whole pass ends it: {whole}"
+        );
+        let failed = report(Err(QuilError::Store("Corruption: bad block".into())));
+        assert!(
+            failed.contains("store block damaged") && !failed.contains("retrying next pass"),
+            "a pass that damage ended is reported: {failed}"
+        );
+    }
+
+    #[derive(Clone)]
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }
