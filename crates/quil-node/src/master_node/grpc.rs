@@ -2129,7 +2129,30 @@ fn submission_undelivered(domain: &[u8], reason: String) -> quil_rpc::SubmitRefu
 /// only prover finds no peer: its own engines are then the only ones that can
 /// take the submission, and they do. With no engine of the application here
 /// either, the refusal says to retry.
+///
+/// Every node ignores one publisher's submissions to an application past its
+/// budget, so a submission past it is refused to retry here
+/// (`networking::own_submission_counted`); one this node did not send is
+/// uncounted.
 async fn deliver_shard_submission<H>(
+    p2p: &quil_p2p::node::P2PHandle,
+    loopback: &tokio::sync::mpsc::Sender<quil_p2p::node::ReceivedMessage>,
+    engines: &Arc<parking_lot::RwLock<std::collections::HashMap<Vec<u8>, H>>>,
+    domain: &[u8],
+    payload: Vec<u8>,
+) -> Result<(), quil_rpc::SubmitRefusal> {
+    let bitmask = quil_engine::bitmasks::app_prover_bitmask(domain);
+    let len = payload.len();
+    let counted = super::networking::own_submission_counted(&bitmask, len)?;
+    let delivered = publish_shard_submission(p2p, loopback, engines, domain, payload).await;
+    if delivered.is_err() {
+        super::networking::own_submission_unsent(counted, &bitmask, len);
+    }
+    delivered
+}
+
+/// [`deliver_shard_submission`] past the budget check.
+async fn publish_shard_submission<H>(
     p2p: &quil_p2p::node::P2PHandle,
     loopback: &tokio::sync::mpsc::Sender<quil_p2p::node::ReceivedMessage>,
     engines: &Arc<parking_lot::RwLock<std::collections::HashMap<Vec<u8>, H>>>,
@@ -8694,6 +8717,29 @@ mod shard_submission_tests {
             .collect();
         assert_eq!(warned.len(), 1, "one warn for two sends in a row:\n{text}");
         assert!(warned[0].contains(&hex::encode(app)), "{}", warned[0]);
+    }
+
+    /// Every node takes at most a budget of one publisher's submissions to an
+    /// application in a window (`networking::PUBLISHER_BYTES`) and ignores the
+    /// rest. A submission of this node's past it is refused to retry, not
+    /// answered as sent while every other node drops it.
+    #[tokio::test]
+    async fn an_own_submission_past_the_mesh_budget_is_refused_to_retry() {
+        let app = [0x48u8; 32];
+        let node = lone_node().await;
+        let (loopback, _own_engines) = mpsc::channel(4);
+        let engines = engines_of(&[app]);
+        let big = vec![1u8; 700 << 10];
+        deliver_shard_submission(&node.p2p, &loopback, &engines, &app, big.clone())
+            .await
+            .expect("a window's first submission goes whatever its size");
+        let second = deliver_shard_submission(&node.p2p, &loopback, &engines, &app, big).await;
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|refusal| refusal.retry && refusal.reason.contains("budget")),
+            "OWN SUBMISSION PAST THE MESH BUDGET ANSWERED AS SENT: {second:?}"
+        );
     }
 
     /// A message over the gossip limit fails the same on every resend, peers or

@@ -758,6 +758,37 @@ async fn a_replayed_shield_a_proposal_dropped_takes_no_coin_again() {
     );
 }
 
+/// A frame carrying a shield bundle twice takes the first copy and refuses
+/// the repeat as already applied. Consuming the refused repeat must not free
+/// the coin the taken copy claims: until the global commit decides the taken
+/// shield, a shield of another statement of the coin is refused. Fails with
+/// "COIN FREED" while consuming the repeat forgets the taken copy's claim.
+#[tokio::test]
+async fn a_refused_repeat_of_a_taken_shield_keeps_its_coin() {
+    let mut rig = rig(half(false), Proofs::Refuting);
+    rig.engine
+        .handle_prover_message(&bundle(vec![formed_shield_with(&rig, 1, &[])]));
+    let held = rig
+        .collector
+        .snapshot_for_execution(u64::MAX, usize::MAX, usize::MAX)
+        .unwrap();
+    assert_eq!(held.len(), 1, "setup: the shield is collected");
+    super::consume_materialized(&rig.collector, &held, &held, &[]);
+    assert_eq!(
+        rig.collector.total_pending(),
+        0,
+        "setup: the frame consumed the shield and its repeat"
+    );
+    rig.engine
+        .handle_prover_message(&bundle(vec![formed_shield_with(&rig, 2, &[])]));
+    let pending = rig.collector.total_pending();
+    assert!(
+        pending == 0,
+        "COIN FREED: a shield of another statement of the coin was collected ({pending} \
+         held) after a frame took a shield of it and refused that shield's repeat"
+    );
+}
+
 /// A fresh copy of a replayed shield's statement submitted while a proposal
 /// drops the replayed shield (between the drop's steps, so not reachable
 /// from a test but by a hook) must not take the coin: the statement is

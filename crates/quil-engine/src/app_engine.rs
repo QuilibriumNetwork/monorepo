@@ -85,12 +85,15 @@ impl std::fmt::Debug for ValidatorReply {
 pub enum AppEngineMessage {
     /// A consensus message (proposal/vote/timeout) for this shard.
     Consensus(Vec<u8>),
-    /// A prover message (join/leave/confirm) for this shard.
-    Prover(Vec<u8>),
+    /// A prover message (join/leave/confirm) for this shard, and the
+    /// connected peer it arrived from (gossip's propagation source; empty
+    /// when it came from this node).
+    Prover { data: Vec<u8>, via: Vec<u8> },
     /// An app shard frame from another prover.
     Frame(Vec<u8>),
-    /// A dispatch message (token/compute/hypergraph op) for this shard.
-    Dispatch(Vec<u8>),
+    /// A dispatch message (token/compute/hypergraph op) for this shard, and
+    /// the connected peer it arrived from, as for [`Self::Prover`].
+    Dispatch { data: Vec<u8>, via: Vec<u8> },
     /// A global frame for time synchronization.
     GlobalFrame(Vec<u8>),
     /// A peer info message.
@@ -1360,14 +1363,11 @@ impl AppLeaderProvider {
     /// window). A frame proposed without existing replicas carries no storage
     /// attestation; this leader never seals.
     fn for_parent(&self, parent: &PrivateAppParent, rank: u64) -> Result<Self> {
-        let collector = Arc::new(MessageCollector::new());
-        for bytes in self.message_collector.snapshot_for_execution(
+        let collector = Arc::new(self.message_collector.copy_for_proposal(
             rank,
             PRIVATE_PARENT_MESSAGE_BYTES,
             PRIVATE_PARENT_MESSAGE_ITEMS,
-        )? {
-            collector.add_message(rank, bytes);
-        }
+        )?);
         Ok(Self {
             filter: self.filter.clone(),
             clock_store: parent.clock.clone(),
@@ -5420,6 +5420,8 @@ impl AppConsensusEngine {
                 materialized.processed,
                 materialized.skipped,
                 materialized.taken,
+                materialized.refused,
+                materialized.kept,
             );
             if let Some(application) = application_of_filter(&app_address) {
                 *fee_snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -5439,10 +5441,8 @@ impl AppConsensusEngine {
         if result.is_ok() {
             self.check_report_after_sync(frame_number);
         }
-        // The bundles that took effect, in the canonical encoding the
-        // collector holds them in (`canonical_app_message`), are consumed.
-        result.map(|(processed, skipped, taken)| {
-            collector.mark_finalized(&taken);
+        result.map(|(processed, skipped, taken, refused, kept)| {
+            consume_materialized(&collector, &taken, &refused, &kept);
             (processed, skipped)
         })
     }
@@ -8695,14 +8695,14 @@ impl AppConsensusEngine {
                             // longer processed — the commonware-simplex path
                             // carries consensus over `CwIn`. Drop.
                         }
-                        Some(AppEngineMessage::Prover(data)) => {
-                            self.handle_prover_message(&data);
+                        Some(AppEngineMessage::Prover { data, via }) => {
+                            self.handle_prover_message_by(&data, &via);
                         }
                         Some(AppEngineMessage::Frame(data)) => {
                             self.handle_frame_message(&data).await;
                         }
-                        Some(AppEngineMessage::Dispatch(data)) => {
-                            self.handle_dispatch_message(&data);
+                        Some(AppEngineMessage::Dispatch { data, via }) => {
+                            self.handle_dispatch_message_by(&data, &via);
                         }
                         Some(AppEngineMessage::GlobalFrame(data)) => {
                             self.handle_global_frame_message(&data);
@@ -12258,12 +12258,19 @@ impl AppConsensusEngine {
     // ---------------------------------------------------------------
 
     /// Handle a prover message (MessageBundle containing prover ops).
+    #[cfg(test)]
     fn handle_prover_message(&mut self, data: &[u8]) {
+        self.handle_prover_message_by(data, &[]);
+    }
+
+    /// [`Self::handle_prover_message`] for one the connected peer `via`
+    /// relayed (empty: this node's own).
+    fn handle_prover_message_by(&mut self, data: &[u8], via: &[u8]) {
         if self.halted.load(std::sync::atomic::Ordering::Relaxed) || data.len() < 4 {
             return;
         }
         // Add to message collector for inclusion in next frame
-        self.add_app_message(data);
+        self.add_app_message_by(data, via);
     }
 
     /// Handle a frame message (AppShardFrame from another prover).
@@ -13576,12 +13583,19 @@ impl AppConsensusEngine {
     }
 
     /// Handle a dispatch message (token/compute/hypergraph operation).
+    #[cfg(test)]
     fn handle_dispatch_message(&mut self, data: &[u8]) {
+        self.handle_dispatch_message_by(data, &[]);
+    }
+
+    /// [`Self::handle_dispatch_message`] for one the connected peer `via`
+    /// relayed (empty: this node's own).
+    fn handle_dispatch_message_by(&mut self, data: &[u8], via: &[u8]) {
         if self.halted.load(std::sync::atomic::Ordering::Relaxed) || data.len() < 4 {
             return;
         }
         // Dispatch messages are collected for inclusion in frames
-        self.add_app_message(data);
+        self.add_app_message_by(data, via);
     }
 
     /// Handle a global frame message (for time sync).
@@ -13736,7 +13750,15 @@ impl AppConsensusEngine {
     /// ([`shield_proposed_elsewhere`]): no other shard can execute it, and
     /// 64 MiB of such copies refused the shards' own (2026-11-02: 383 bundles
     /// on each of one node's 15 workers, 200-266 refusals each in 37 min).
+    #[cfg(test)]
     fn add_app_message(&mut self, data: &[u8]) {
+        self.add_app_message_by(data, &[]);
+    }
+
+    /// [`Self::add_app_message`] for a message the connected peer `via`
+    /// relayed (empty: this node's own), collected within that peer's share
+    /// of the rank ([`MessageCollector::add_message_newest_by`]).
+    fn add_app_message_by(&mut self, data: &[u8], via: &[u8]) {
         let data = canonical_app_message(data);
         let operations = quil_execution::ExecutionEngineManager::confidential_operation_count(
             &self.app_address,
@@ -13789,7 +13811,9 @@ impl AppConsensusEngine {
             }
         }
         let now = std::time::Instant::now();
-        let collected = self.message_collector.add_message_newest(data.clone());
+        let collected = self
+            .message_collector
+            .add_message_newest_by(data.clone(), via);
         // Only a confidential bundle the mempool holds waits for its routing
         // fallback, and only a turn holding one prunes the stamps: any other
         // arrival's stamp, bytes no proposal decodes or a copy a full rank
@@ -17249,13 +17273,41 @@ pub(crate) fn adopt_certified_spends(
     }
 }
 
+/// Settle in `collector` the bundles a finalized frame carried, in the
+/// canonical encoding it holds them in (`canonical_app_message`): those that
+/// took effect (`taken`) or were refused (`refused`) are consumed. Those
+/// refused only at the frame's anchor (`kept`) stay, behind every other
+/// message ([`MessageCollector::mark_deferred`]), and so do those only over a
+/// per-frame cap. A refused repeat of a taken bundle keeps the shield claims
+/// of the taken copy: `mark_finalized` moves them out of the claims
+/// `mark_skipped` forgets.
+fn consume_materialized(
+    collector: &MessageCollector,
+    taken: &[Vec<u8>],
+    refused: &[Vec<u8>],
+    kept: &[Vec<u8>],
+) {
+    collector.mark_finalized(taken);
+    collector.mark_skipped(refused);
+    collector.mark_deferred(kept);
+}
+
 pub(crate) struct MaterializedAppFrame {
     pub(crate) processed: usize,
     pub(crate) skipped: usize,
-    /// Canonical bytes of the bundles that took effect. Only these leave the
-    /// collector: a skipped bundle may be valid later (a refund before its
-    /// deadline at this frame's anchor) or was only over a per-frame cap.
+    /// Canonical bytes of the bundles that took effect, consumed by the
+    /// collector (`mark_finalized`).
     pub(crate) taken: Vec<Vec<u8>>,
+    /// Canonical bytes of the bundles execution or pricing refused. Consumed
+    /// too (`mark_skipped`), as GLOBAL consumes its skipped bundles: kept,
+    /// every leader would carry them again, fee-free, ahead of bundles that
+    /// can take effect. A bundle only over a per-frame cap is neither: it
+    /// stays for a later frame.
+    pub(crate) refused: Vec<Vec<u8>>,
+    /// Canonical bytes of the bundles refused only at this frame's anchor
+    /// (`is_refused_only_at_this_anchor`). They stay for a later frame, behind
+    /// every other bundle (`mark_deferred`).
+    pub(crate) kept: Vec<Vec<u8>>,
     fee_total: u128,
     settlements: Vec<quil_execution::token_intrinsic::settlement_record::SettlementEntry>,
     spends: Vec<Vec<u8>>,
@@ -17407,6 +17459,8 @@ pub(crate) fn materialize_app_shard_requests(
     let mut processed = 0usize;
     let mut skipped = 0usize;
     let mut taken: Vec<Vec<u8>> = Vec::new();
+    let mut refused: Vec<Vec<u8>> = Vec::new();
+    let mut kept: Vec<Vec<u8>> = Vec::new();
     // Proof-bound QUIL fees of every admitted operation; the next frame
     // header carries the total for the shard's provers.
     let mut fee_total: u128 = 0;
@@ -17512,6 +17566,7 @@ pub(crate) fn materialize_app_shard_requests(
             Err(e) => {
                 info!(frame = frame_number, error = %e, "app-shard materialize: skipping bundle with invalid fee cost");
                 skipped += 1;
+                refused.push(bundle_bytes);
                 continue;
             }
         };
@@ -17581,6 +17636,17 @@ pub(crate) fn materialize_app_shard_requests(
                 }
                 info!(frame = frame_number, error = %e, "app-shard materialize: skipping bundle that failed deterministic validation (all replicas skip identically)");
                 skipped += 1;
+                // A refusal only at this frame's anchor (a refund before its
+                // deadline, a citation past the anchor, an activation not
+                // yet reached, no anchor) stays, as a capped bundle does, for
+                // a frame with a later anchor, but behind every other bundle.
+                // Consumed, its sender's resubmission would be refused as a
+                // duplicate.
+                if quil_execution::token_intrinsic::is_refused_only_at_this_anchor(&e) {
+                    kept.push(bundle_bytes);
+                } else {
+                    refused.push(bundle_bytes);
+                }
             }
         }
     }
@@ -17604,6 +17670,8 @@ pub(crate) fn materialize_app_shard_requests(
         processed,
         skipped,
         taken,
+        refused,
+        kept,
         fee_total,
         settlements,
         spends,
@@ -27193,6 +27261,38 @@ mod tests {
         assert_eq!(handle.sizes().routing_seen, 1);
     }
 
+    /// A submission or dispatch a connected peer relayed is charged to that
+    /// peer's share of the mempool's rank, on both topics, and this node's
+    /// own is not: one peer's flood leaves room for every other peer's.
+    #[tokio::test]
+    async fn a_relayed_bundle_is_charged_to_its_peers_share() {
+        let (mut engine, _handle, _events) =
+            test_engine(Arc::new(crate::test_support::TestProverRegistry::new()));
+        let mib = |i: u32| {
+            let mut data = b"application message".to_vec();
+            data.resize(1 << 20, 0);
+            data[(1 << 20) - 4..].copy_from_slice(&i.to_be_bytes());
+            data
+        };
+        let pending = |engine: &AppConsensusEngine| engine.message_collector.total_pending();
+        for i in 0..9 {
+            engine.handle_prover_message_by(&mib(i), b"submitting peer");
+        }
+        let submitted = pending(&engine);
+        for i in 9..18 {
+            engine.handle_dispatch_message_by(&mib(i), b"dispatching peer");
+        }
+        let dispatched = pending(&engine) - submitted;
+        for i in 18..27 {
+            engine.handle_dispatch_message_by(&mib(i), &[]);
+        }
+        let own = pending(&engine) - submitted - dispatched;
+        assert!(
+            submitted == 8 && dispatched == 8 && own == 9,
+            "RELAYED BUNDLE UNCHARGED: of 9 MiB each the submitting peer held {submitted}, the dispatching peer {dispatched} (8 each expected), this node {own} (9 expected)"
+        );
+    }
+
     /// Consensus blocks are stored only from members of the running host's
     /// committee; with no host there are none.
     #[tokio::test]
@@ -33026,8 +33126,11 @@ mod tests {
         );
     }
 
-    /// Only the bundles that took effect are reported taken, and so consumed
-    /// from the collector; a skipped one stays to be proposed again.
+    /// Only the bundles that took effect are reported taken. One that does
+    /// not re-encode is skipped before pricing and reported neither taken nor
+    /// refused: it has no canonical bytes to consume, and no proposal carries
+    /// it. Bundles execution refused are covered by
+    /// `a_refused_bundle_leaves_the_collector_and_a_capped_one_stays`.
     #[test]
     fn a_skipped_bundle_is_not_taken() {
         use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
@@ -33041,6 +33144,10 @@ mod tests {
             }],
             timestamp: 1,
         };
+        assert!(
+            crate::consensus_wire::app_bundle_to_canonical_bytes(&rejected).is_err(),
+            "premise: the handoff bundle does not re-encode"
+        );
         let bundles = vec![MessageBundle::default(), rejected];
         let materialized = materialize_app_shard_requests(
             mgr.as_ref(),
@@ -33060,6 +33167,10 @@ mod tests {
                 crate::consensus_wire::proto_message_bundle_to_canonical_bytes(&bundles[0])
                     .unwrap()
             ]
+        );
+        assert!(
+            materialized.refused.is_empty(),
+            "an un-encodable bundle is not reported refused"
         );
     }
 
@@ -33522,6 +33633,76 @@ mod tests {
                 context.frame_number
             );
         }
+    }
+
+    /// A bundle whose fee cost cannot be found (a vertex write whose data
+    /// names no proof) is refused at pricing, before execution, the same on
+    /// every replica, and the frame reports it refused so the collector
+    /// consumes it. Fails with "FEE REFUSAL KEPT" while it stays collectable.
+    #[test]
+    fn a_bundle_refused_at_pricing_is_consumed() {
+        use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
+        use quil_types::proto::hypergraph::VertexAdd;
+        use std::sync::Arc;
+
+        struct NoKey;
+        impl quil_execution::hypergraph_intrinsic::HypergraphConfigResolver for NoKey {
+            fn write_public_key(&self, _domain: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let crypto = quil_execution::testing::NoopExecutionCrypto::new();
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_hypergraph::testing::MemStore::new()),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let mgr = quil_execution::ExecutionEngineManager::new(
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+            Arc::new(crate::test_support::AcceptAllKeyManager),
+            crdt,
+            crypto.circuit_compiler.clone(),
+            crypto.clock_store.clone(),
+            Arc::new(NoKey),
+            false, // application mode
+        );
+        let domain = quil_execution::hypergraph_intrinsic::hypergraph_base_domain().to_vec();
+        let bundle = MessageBundle {
+            requests: vec![MessageRequest {
+                timestamp: 1,
+                request: Some(Request::VertexAdd(VertexAdd {
+                    domain: domain.clone(),
+                    data_address: vec![0x23u8; 32],
+                    // A proof count of zero.
+                    data: vec![0; 4],
+                    signature: vec![],
+                })),
+            }],
+            timestamp: 1,
+        };
+        let canonical = crate::consensus_wire::app_bundle_to_canonical_bytes(&bundle).unwrap();
+
+        let frame = materialize_app_shard_requests(
+            &mgr,
+            std::slice::from_ref(&bundle),
+            1,
+            50_000,
+            0,
+            0,
+            &domain,
+            0,
+        )
+        .unwrap();
+        assert!(
+            !bundle_executed(&canonical),
+            "setup: pricing must refuse the bundle before execution"
+        );
+        assert_eq!((frame.processed, frame.skipped), (0, 1), "setup");
+        assert_eq!(
+            frame.refused,
+            vec![canonical],
+            "FEE REFUSAL KEPT: a bundle refused at pricing is not reported refused, so it stays \
+             collectable"
+        );
     }
 
     #[test]
