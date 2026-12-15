@@ -156,6 +156,9 @@ struct Warm {
     shard: Vec<u8>,
     frame: u64,
     expires: Instant,
+    /// The seat prewarm run that queued it ([`AdmissionQueue::begin_seat_prewarm`]);
+    /// `None` for a warm-up.
+    run: Option<u64>,
 }
 
 struct Item {
@@ -240,6 +243,9 @@ struct State {
     /// longer matches was carried, or queued again later).
     undesignated: HashMap<[u8; 32], (Instant, f64)>,
     undesignated_order: VecDeque<([u8; 32], Instant)>,
+    /// Shard filter → its running seat prewarm, and the last run begun.
+    seat_runs: HashMap<Vec<u8>, u64>,
+    last_seat_run: u64,
 }
 
 impl State {
@@ -390,13 +396,17 @@ impl State {
         }
     }
 
-    /// Whether warm-up `warm` is still worth verifying at `now`.
+    /// Whether warm-up or seat prewarm `warm` is still worth verifying at
+    /// `now`: a seat prewarm only while its run goes on.
     fn warm_live(&self, warm: &Warm, now: Instant) -> bool {
         now < warm.expires
             && self
                 .ended
                 .get(&warm.shard)
                 .is_none_or(|ended| *ended < warm.frame)
+            && warm
+                .run
+                .is_none_or(|run| self.seat_runs.get(&warm.shard) == Some(&run))
     }
 
     /// Remove the queued item at `index` (dropped, not verified).
@@ -661,6 +671,7 @@ impl AdmissionQueue {
             shard: shard.to_vec(),
             frame,
             expires: Instant::now() + self.warmup_ttl,
+            run: None,
         };
         self.offer_in(digest, bytes, operations, job, Lane::Warm, Some(warm))
     }
@@ -673,20 +684,23 @@ impl AdmissionQueue {
     /// ([`Self::end_warmups`]) or once the prewarm ends
     /// ([`Self::end_seat_prewarm`]), and retried [`MAX_ATTEMPTS`] times while
     /// the worker is busy. A queued arrival moves up to it; a warm-up or a
-    /// submission a frame waits on stays where it is.
+    /// submission a frame waits on stays where it is. Refused once `run`
+    /// ([`Self::begin_seat_prewarm`]) ended, checked under the queue's lock:
+    /// a fetch still offering after its prewarm ended queues nothing.
     pub fn offer_seat(
         self: &Arc<Self>,
         digest: [u8; 32],
         bytes: usize,
         operations: usize,
         job: AdmissionJob,
-        shard: &[u8],
+        run: &SeatRun,
         frame: u64,
     ) -> SeatOffer {
         let warm = Warm {
-            shard: shard.to_vec(),
+            shard: run.shard.clone(),
             frame,
             expires: Instant::now() + SEAT_PREWARM_TTL,
+            run: Some(run.id),
         };
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -709,19 +723,36 @@ impl AdmissionQueue {
         }
     }
 
-    /// The seat prewarm of `shard` ended: its queued submissions are
-    /// dropped. Their count.
-    pub fn end_seat_prewarm(&self, shard: &[u8]) -> usize {
+    /// A seat prewarm of `shard` begins, ending any earlier one: the run
+    /// its offers name ([`Self::offer_seat`]).
+    pub fn begin_seat_prewarm(&self, shard: &[u8]) -> SeatRun {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.last_seat_run += 1;
+        let id = state.last_seat_run;
+        state.seat_runs.insert(shard.to_vec(), id);
+        state.prune_warm(Instant::now());
+        SeatRun {
+            shard: shard.to_vec(),
+            id,
+        }
+    }
+
+    /// Seat prewarm `run` ended: later offers of it are refused and its
+    /// queued submissions dropped. Their count.
+    pub fn end_seat_prewarm(&self, run: &SeatRun) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.seat_runs.get(&run.shard) == Some(&run.id) {
+            state.seat_runs.remove(&run.shard);
+        }
         let start = state.wanted_queued() + state.warm_queued();
         let mut index = start;
         let mut dropped = 0;
         while index < start + state.seat_queued() {
-            let of_shard = state.queue[index]
+            let of_run = state.queue[index]
                 .warm
                 .as_ref()
-                .is_some_and(|warm| warm.shard == shard);
-            if of_shard {
+                .is_some_and(|warm| warm.shard == run.shard && warm.run == Some(run.id));
+            if of_run {
                 state.drop_at(index);
                 dropped += 1;
             } else {
@@ -1491,6 +1522,13 @@ pub fn offer_frame_submission(
     queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
 }
 
+/// A running seat prewarm of a shard ([`AdmissionQueue::begin_seat_prewarm`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatRun {
+    shard: Vec<u8>,
+    id: u64,
+}
+
 /// What became of a seat prewarm offer ([`AdmissionQueue::offer_seat`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatOffer {
@@ -1505,9 +1543,9 @@ pub enum SeatOffer {
     Refused,
 }
 
-/// [`offer_frame_submission`] for a joining worker's seat prewarm of `frame`
-/// of `shard`, anchored at GLOBAL frame `anchor`, as its replay will execute
-/// it ([`AdmissionQueue::offer_seat`]). The offer and the submission's
+/// [`offer_frame_submission`] for seat prewarm `run` of `frame` of its
+/// shard, anchored at GLOBAL frame `anchor`, as its replay will execute it
+/// ([`AdmissionQueue::offer_seat`]). The offer and the submission's
 /// confidential operations; `None` without any.
 pub fn offer_seat_submission(
     queue: &Arc<AdmissionQueue>,
@@ -1515,12 +1553,12 @@ pub fn offer_seat_submission(
     application: &[u8],
     canonical: &[u8],
     anchor: Option<u64>,
-    shard: &[u8],
+    run: &SeatRun,
     frame: u64,
 ) -> Option<(SeatOffer, usize)> {
     let executing = quil_execution::manager::ExecutingFrame::App(anchor);
     let (operations, digest, job) = submission_job(exec, application, canonical, executing)?;
-    let offer = queue.offer_seat(digest, canonical.len(), operations, job, shard, frame);
+    let offer = queue.offer_seat(digest, canonical.len(), operations, job, run, frame);
     Some((offer, operations))
 }
 
@@ -2337,11 +2375,12 @@ mod tests {
         let queue = warm_queue(4, 1 << 20, 8);
         let runs = Arc::new(AtomicUsize::new(0));
         let ok = || job(&runs, verified());
-        let seat = |queue: &Arc<AdmissionQueue>, digest: [u8; 32], frame: u64| {
-            queue.offer_seat(digest, 10, 1, ok(), b"shard", frame)
+        let seat = |queue: &Arc<AdmissionQueue>, run: &SeatRun, digest: [u8; 32], frame: u64| {
+            queue.offer_seat(digest, 10, 1, ok(), run, frame)
         };
+        let run = queue.begin_seat_prewarm(b"shard");
         assert!(queue.offer([0xa1; 32], 10, 1, ok(), false));
-        assert_eq!(seat(&queue, [0x51; 32], 211), SeatOffer::Queued);
+        assert_eq!(seat(&queue, &run, [0x51; 32], 211), SeatOffer::Queued);
         assert!(queue.offer_warmup([1; 32], 10, 1, ok(), b"live", 5));
         assert!(queue.offer([0xf1; 32], 10, 1, ok(), true));
         assert_eq!(
@@ -2350,12 +2389,12 @@ mod tests {
             "TAG-SEAT-AHEAD: a seat prewarm goes behind frames and warm-ups, ahead of arrivals"
         );
         assert_eq!(
-            seat(&queue, [0x52; 32], 212),
+            seat(&queue, &run, [0x52; 32], 212),
             SeatOffer::Queued,
             "a seat prewarm takes an arrival's room"
         );
         assert_eq!(
-            seat(&queue, [0x53; 32], 213),
+            seat(&queue, &run, [0x53; 32], 213),
             SeatOffer::Full,
             "TAG-WARM-PUSHED: a seat prewarm took a warm-up's room"
         );
@@ -2363,7 +2402,7 @@ mod tests {
             queue.pending(&[1; 32]) && queue.pending(&[0xf1; 32]),
             "TAG-WARM-PUSHED: a seat prewarm pushed out a warm-up or a frame's submission"
         );
-        assert_eq!(seat(&queue, [0x52; 32], 212), SeatOffer::Pending);
+        assert_eq!(seat(&queue, &run, [0x52; 32], 212), SeatOffer::Pending);
         assert!(queue.offer_warmup([2; 32], 10, 1, ok(), b"live", 5));
         assert_eq!(
             order(&queue),
@@ -2379,11 +2418,15 @@ mod tests {
         while queue.run_one() {}
 
         let queue = warm_queue(256, 1 << 20, 8);
+        let run = queue.begin_seat_prewarm(b"shard");
         for n in 0..MAX_SEAT_PREWARMS {
-            assert_eq!(seat(&queue, [n as u8; 32], n as u64 + 1), SeatOffer::Queued);
+            assert_eq!(
+                seat(&queue, &run, [n as u8; 32], n as u64 + 1),
+                SeatOffer::Queued
+            );
         }
         assert_eq!(
-            seat(&queue, [0xee; 32], 999),
+            seat(&queue, &run, [0xee; 32], 999),
             SeatOffer::Full,
             "TAG-SEAT-UNBOUNDED: {} seat prewarms queued past the seat bound",
             MAX_SEAT_PREWARMS + 1
@@ -2392,7 +2435,7 @@ mod tests {
         assert!(queue.offer([0xa1; 32], 10, 1, ok(), false));
         assert!(queue.offer([0xa2; 32], 10, 1, ok(), false));
         assert!(queue.run_one() && queue.run_one());
-        assert_eq!(seat(&queue, [0xa2; 32], 999), SeatOffer::Pending);
+        assert_eq!(seat(&queue, &run, [0xa2; 32], 999), SeatOffer::Pending);
         assert_eq!(
             queue.queued_ahead(&[0xa2; 32]),
             queue.queued_ahead(&[0xa1; 32]).map(|ahead| ahead - 1),
@@ -2409,14 +2452,18 @@ mod tests {
         let queue = warm_queue(16, 1 << 20, 8);
         let runs = Arc::new(AtomicUsize::new(0));
         let ok = || job(&runs, verified());
-        for (digest, shard, frame) in [
-            ([5; 32], b"a", 5),
-            ([6; 32], b"a", 6),
-            ([7; 32], b"a", 7),
-            ([0xb5; 32], b"b", 5),
+        let (a, b) = (
+            queue.begin_seat_prewarm(b"a"),
+            queue.begin_seat_prewarm(b"b"),
+        );
+        for (digest, run, frame) in [
+            ([5; 32], &a, 5),
+            ([6; 32], &a, 6),
+            ([7; 32], &a, 7),
+            ([0xb5; 32], &b, 5),
         ] {
             assert_eq!(
-                queue.offer_seat(digest, 10, 1, ok(), shard, frame),
+                queue.offer_seat(digest, 10, 1, ok(), run, frame),
                 SeatOffer::Queued
             );
         }
@@ -2427,20 +2474,80 @@ mod tests {
             "TAG-MATERIALIZED-KEPT: seat prewarms of frames their shard materialized stayed queued"
         );
         assert_eq!(
-            queue.offer_seat([8; 32], 10, 1, ok(), b"a", 6),
+            queue.offer_seat([8; 32], 10, 1, ok(), &a, 6),
             SeatOffer::Refused
         );
         assert!(!queue.offer([0xb5; 32], 10, 1, ok(), true));
         assert_eq!(
-            queue.end_seat_prewarm(b"a"),
+            queue.end_seat_prewarm(&a),
             1,
             "TAG-NOT-ENDED-QUEUE: an ended seat prewarm left its submissions queued"
         );
-        assert_eq!(queue.end_seat_prewarm(b"b"), 0);
+        assert_eq!(queue.end_seat_prewarm(&b), 0);
         assert_eq!(order(&queue), vec![[0xb5; 32]]);
         while queue.run_one() {}
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(queue.stats().seat_prewarms_dropped, 3);
+    }
+
+    /// A fetch caught between its prewarm's end and its abort, mid offer
+    /// loop or mid held retry, offers on: from the end its offers are
+    /// refused, checked under the queue's lock, and one of its submissions
+    /// verifying at the end, its worker busy, does not go back to the queue.
+    /// The shard's next prewarm queues again.
+    #[test]
+    fn an_ended_seat_prewarm_queues_nothing_more() {
+        let queue = warm_queue(16, 1 << 20, 8);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ok = || job(&runs, verified());
+        let run = queue.begin_seat_prewarm(b"a");
+        assert_eq!(
+            queue.offer_seat([1; 32], 10, 1, ok(), &run, 5),
+            SeatOffer::Queued
+        );
+        assert_eq!(queue.end_seat_prewarm(&run), 1);
+        assert_eq!(
+            queue.offer_seat([2; 32], 10, 1, ok(), &run, 6),
+            SeatOffer::Refused,
+            "TAG-QUEUED-AFTER-END: a seat prewarm's offer after its end was not refused"
+        );
+        assert!(
+            order(&queue).is_empty(),
+            "TAG-QUEUED-AFTER-END: an ended seat prewarm queued {} submissions",
+            order(&queue).len()
+        );
+
+        let busy_run = queue.begin_seat_prewarm(b"a");
+        let (ending, ended) = (Arc::downgrade(&queue), busy_run.clone());
+        let ends: AdmissionJob = Arc::new(move || {
+            if let Some(queue) = ending.upgrade() {
+                queue.end_seat_prewarm(&ended);
+            }
+            busy()
+        });
+        assert_eq!(
+            queue.offer_seat([3; 32], 10, 1, ends, &busy_run, 5),
+            SeatOffer::Queued
+        );
+        assert!(queue.run_one());
+        assert!(
+            order(&queue).is_empty() && !queue.pending(&[3; 32]),
+            "TAG-QUEUED-AFTER-END: a submission verifying as its seat prewarm ended went back to \
+             the queue"
+        );
+
+        let next = queue.begin_seat_prewarm(b"a");
+        assert_eq!(
+            queue.offer_seat([4; 32], 10, 1, ok(), &next, 5),
+            SeatOffer::Queued
+        );
+        assert_eq!(
+            queue.offer_seat([5; 32], 10, 1, ok(), &run, 5),
+            SeatOffer::Refused,
+            "TAG-QUEUED-AFTER-END: an ended run's offer queued once the shard's next began"
+        );
+        while queue.run_one() {}
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     /// A warm-up still queued after its time to live is dropped; offered

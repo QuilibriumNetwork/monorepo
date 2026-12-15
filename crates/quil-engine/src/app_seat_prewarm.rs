@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use super::{AppConsensusEngine, DeliveryFrameSource, SessionWait, StartContext};
-use crate::admission_verify::{self, AdmissionQueue, SeatOffer};
+use crate::admission_verify::{self, AdmissionQueue, SeatOffer, SeatRun};
 
 /// Frames one fetch reads at most.
 pub(super) const BATCH_FRAMES: u64 = 64;
@@ -148,7 +148,8 @@ impl Cause {
 pub(super) struct Run {
     cause: Cause,
     generation: Option<u64>,
-    filter: Vec<u8>,
+    /// Its run on the queue's seat lane: ended, nothing it offers queues.
+    seat: SeatRun,
     started: Instant,
     queue: Arc<AdmissionQueue>,
     /// The next frame to fetch.
@@ -171,7 +172,7 @@ impl Drop for Run {
         if let Some(fetch) = self.fetch.take() {
             fetch.abort();
         }
-        self.queue.end_seat_prewarm(&self.filter);
+        self.queue.end_seat_prewarm(&self.seat);
     }
 }
 
@@ -227,6 +228,7 @@ struct Fetch {
     exec: Arc<quil_execution::ExecutionEngineManager>,
     application: Vec<u8>,
     filter: Vec<u8>,
+    seat: SeatRun,
     core_id: u32,
     from: u64,
     count: u64,
@@ -247,7 +249,7 @@ impl Fetch {
             &self.application,
             canonical,
             anchor,
-            &self.filter,
+            &self.seat,
             frame,
         )
     }
@@ -523,7 +525,7 @@ impl AppConsensusEngine {
         self.seat_prewarm.run = Some(Run {
             cause,
             generation,
-            filter: self.filter.clone(),
+            seat: queue.begin_seat_prewarm(&self.filter),
             started: now,
             queue: queue.clone(),
             next: cursor + 1,
@@ -580,6 +582,7 @@ impl AppConsensusEngine {
             exec,
             application,
             filter,
+            seat: run.seat.clone(),
             core_id,
             from: run.next.max(cursor + 1),
             count: BATCH_FRAMES.min(MAX_FRAMES - totals.frames),
@@ -598,7 +601,7 @@ impl AppConsensusEngine {
         if let Some(fetch) = run.fetch.take() {
             fetch.abort();
         }
-        let dropped = run.queue.end_seat_prewarm(&self.filter);
+        let dropped = run.queue.end_seat_prewarm(&run.seat);
         let totals = run
             .progress
             .lock()
