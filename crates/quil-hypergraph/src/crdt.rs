@@ -1112,6 +1112,10 @@ impl Drop for PendingCommit<'_> {
     }
 }
 
+#[path = "application_state.rs"]
+mod application_state;
+pub use application_state::{ApplicationChange, ApplicationState};
+
 #[path = "execution_capture.rs"]
 mod execution_capture;
 pub use execution_capture::{

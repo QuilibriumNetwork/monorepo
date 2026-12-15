@@ -6,6 +6,7 @@ use crate::frame_validator::GlobalFrameVerifier;
 use crate::leader_provider::GlobalLeaderProvider;
 use quil_consensus::leader_provider::LeaderProvider;
 use quil_cw_consensus::adapters::{digest_from_identity, BlockStore, Digest, ProposalContext};
+use quil_hypergraph::ApplicationState;
 use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,12 @@ pub const MAX_GLOBAL_FRAME_BYTES: usize = 16 << 20;
 /// Proofs of one proposal: as collected, trimmed in proportion to its
 /// writes, then without messages.
 const MAX_PROPOSAL_PROOFS: usize = 3;
+
+/// How long an executed proposal or vote waits for a finalized frame's
+/// running ingest, to tell whether it changes what the execution read
+/// ([`GlobalParentExecutor::application_changed`]). Past it the execution is
+/// discarded: the view's 30 s cannot hold a longer wait and a second proof.
+const INGEST_SETTLE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalParentLimits {
@@ -211,6 +218,10 @@ pub struct GlobalParentExecutor {
     /// Finalization materializes the application frames each GLOBAL frame
     /// sequences before executing it ([`Self::sequence_with_ingest`]).
     sequenced: AtomicBool,
+    /// The frame whose application frames finalization is ingesting, or 0.
+    ingesting: std::sync::atomic::AtomicU64,
+    /// Highest frame whose application frames finalization has ingested.
+    ingested: std::sync::atomic::AtomicU64,
     /// Seat parts a test has the execution of the ancestor of each one's
     /// frame report besides its own ([`Self::plant_seat_parts`]).
     #[cfg(test)]
@@ -246,6 +257,29 @@ struct ExecutedBaseKey {
     frame: GlobalFrame,
     checkpoint: Option<GlobalExecutionCheckpoint>,
     state: ParentState,
+    /// `None` where publication does not ingest application frames first.
+    application: Option<Arc<ApplicationState>>,
+}
+
+/// A running sequenced ingest ([`GlobalParentExecutor::begin_ingest`]).
+pub(crate) struct RunningIngest<'a> {
+    executor: &'a GlobalParentExecutor,
+    number: u64,
+}
+
+impl RunningIngest<'_> {
+    /// Every application frame it needs is committed.
+    pub(crate) fn complete(self) {
+        self.executor
+            .ingested
+            .fetch_max(self.number, Ordering::SeqCst);
+    }
+}
+
+impl Drop for RunningIngest<'_> {
+    fn drop(&mut self) {
+        self.executor.ingesting.store(0, Ordering::SeqCst);
+    }
 }
 
 /// A child of the kept execution, ready to execute the rest of an ancestry.
@@ -901,6 +935,8 @@ impl GlobalParentExecutor {
             executed: Default::default(),
             finalized: std::sync::atomic::AtomicU64::new(0),
             sequenced: AtomicBool::new(false),
+            ingesting: Default::default(),
+            ingested: Default::default(),
             #[cfg(test)]
             planted: Default::default(),
         }
@@ -954,6 +990,81 @@ impl GlobalParentExecutor {
         (number > published && finalized > published).then_some((published, finalized))
     }
 
+    /// Finalization starts to ingest the application frames `number`
+    /// sequences; it ends when the result is dropped.
+    pub(crate) fn begin_ingest(&self, number: u64) -> RunningIngest<'_> {
+        self.ingesting.store(number, Ordering::SeqCst);
+        RunningIngest {
+            executor: self,
+            number,
+        }
+    }
+
+    /// Wait up to [`INGEST_SETTLE`] for the ingest of a finalized frame that
+    /// is running or about to run: `Some(frame)` when its application frames
+    /// may still be missing afterwards. The ingest needs no execution lease,
+    /// so it ends while the caller holds one; the ingest after it does not
+    /// start before the frame in between publishes, which needs the lease.
+    fn settle_ingest(&self) -> Option<u64> {
+        let started = Instant::now();
+        loop {
+            // `ingesting` first: an ingest sets `ingested` before clearing it.
+            // Finalization runs a frame's ingest again on every attempt to
+            // publish it; once complete, that changes nothing.
+            let running = self.ingesting.load(Ordering::SeqCst);
+            let ingested = self.ingested.load(Ordering::SeqCst);
+            let published = self.source.last_materialized_frame();
+            let pending = self.finalized.load(Ordering::SeqCst).max(running);
+            if pending <= ingested.max(published) {
+                return None;
+            }
+            let blocked = ingested > published && running <= ingested;
+            if blocked || started.elapsed() >= INGEST_SETTLE {
+                return Some(pending);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What makes a private execution over the application state `captured`
+    /// differ from the published one: `Some((finalized, why))` once ingest
+    /// changed that state, or while a finalized frame's ingest that may change
+    /// it has not finished. A finalization whose ingest changes nothing leaves
+    /// the execution correct.
+    ///
+    /// No change is missed: `captured` was taken from the fork itself, under
+    /// the locks every application commit takes, and the live values are read
+    /// after the execution. An ingest that committed in between is in the
+    /// second read and not in the first. It cannot cancel out either: both
+    /// reads take the applications' current roots, and equal roots are equal
+    /// content. One that starts after the second read is a finalization after
+    /// this decision, as any later one is.
+    pub(crate) fn application_changed(&self, captured: &ApplicationState) -> Option<(u64, String)> {
+        let pending = self.settle_ingest();
+        let why = match self.source.hypergraph.application_state() {
+            Err(error) => error.to_string(),
+            Ok(live) => match (captured.change(&live), pending) {
+                (Some(change), _) => format!(
+                    "ingest changed the size of {} shards and the content of {} applications, first {}; world size {} -> {}",
+                    change.resized,
+                    change.rewritten,
+                    hex::encode(&change.first),
+                    change.world_size.0,
+                    change.world_size.1,
+                ),
+                (None, Some(frame)) => {
+                    format!("the application frames of finalized frame {frame} are not all ingested")
+                }
+                (None, None) => return None,
+            },
+        };
+        let finalized = [&self.finalized, &self.ingested]
+            .map(|frame| frame.load(Ordering::SeqCst))
+            .into_iter()
+            .fold(self.source.last_materialized_frame(), u64::max);
+        Some((finalized, why))
+    }
+
     /// The first shard header the proposal `frame` carries whose bodies this
     /// archive does not hold, with what asking for them did
     /// ([`GlobalLeaderProvider::unheld_shard_body`]).
@@ -997,6 +1108,7 @@ impl GlobalParentExecutor {
         number >= cursor && number - cursor <= self.limits.max_ancestors as u64
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         context: ProposalContext,
@@ -1004,6 +1116,29 @@ impl GlobalParentExecutor {
         blocks: &BlockStore,
         verifier: &GlobalFrameVerifier,
         for_proposal: bool,
+    ) -> Result<PreparedGlobalParent> {
+        self.prepare_over(
+            context,
+            number,
+            blocks,
+            verifier,
+            for_proposal,
+            &mut Default::default(),
+        )
+    }
+
+    /// Execute the parent `number` privately. `application` receives the
+    /// application state it is executed over, also when that then fails, for
+    /// [`Self::application_changed`]; it stays `None` while the parent is
+    /// published and where publication does not ingest application frames.
+    pub(crate) fn prepare_over(
+        &self,
+        context: ProposalContext,
+        number: u64,
+        blocks: &BlockStore,
+        verifier: &GlobalFrameVerifier,
+        for_proposal: bool,
+        application: &mut Option<Arc<ApplicationState>>,
     ) -> Result<PreparedGlobalParent> {
         if !self.accepts_context(context) {
             return Err(unavailable("selected GLOBAL consensus coordinates differ"));
@@ -1070,6 +1205,9 @@ impl GlobalParentExecutor {
             return Err(unavailable(
                 "selected GLOBAL parent is outside the execution window",
             ));
+        }
+        if number > cursor && self.sequences_with_ingest() {
+            *application = Some(Arc::new(branch.application_state()?));
         }
         // A later instance starts from the frame the one before it finalized
         // last; its views do not reach below it.
@@ -1157,6 +1295,7 @@ impl GlobalParentExecutor {
                 frame: base,
                 checkpoint: base_checkpoint.clone(),
                 state: ParentState::read(&branch)?,
+                application: application.clone(),
             };
             if let Some(child) = self.kept_execution(&key, &ancestry) {
                 branch = child.branch;

@@ -158,6 +158,11 @@ impl MaterializerBranch {
         Ok(self.materializer.last_materialized_frame())
     }
 
+    /// The application state this branch was captured over, until it executes.
+    pub(super) fn application_state(&self) -> Result<quil_hypergraph::ApplicationState> {
+        self.materializer.hypergraph.application_state()
+    }
+
     pub fn prover_root(&self) -> Result<[u8; 32]> {
         self.check_open()?;
         self.materializer
