@@ -1892,6 +1892,11 @@ impl ArchiveAppShardIngest {
             {
                 entry.asked = Some(now);
                 entry.asks += 1;
+                crate::inclusion_summary::note_ask(
+                    crate::inclusion_summary::Ask::CommittedTip,
+                    &filter,
+                    1,
+                );
             }
             if entry.since.elapsed() >= COMMITTED_TIP_WARN
                 && entry
@@ -3027,13 +3032,18 @@ impl ArchiveAppShardIngest {
                     .get(address)
                     .is_some_and(|carried| carried.contains_key(&number))
                 {
-                    self.request_frames(
+                    let requested = self.request_frames(
                         address,
                         number..=number,
                         true,
                         true,
                         global_frame,
                         GLOBAL_WAIT_RETRY_INTERVAL,
+                    );
+                    crate::inclusion_summary::note_ask(
+                        crate::inclusion_summary::Ask::Carried,
+                        address,
+                        requested,
                     );
                     if !has_header {
                         broken = broken.max(Some(number));
@@ -3094,14 +3104,20 @@ impl ArchiveAppShardIngest {
         if last == 0 || upto <= last {
             return Ok(0);
         }
-        Ok(self.request_frames(
+        let requested = self.request_frames(
             address,
             last + 1..=upto,
             false,
             false,
             None,
             GAP_RETRY_INTERVAL,
-        ))
+        );
+        crate::inclusion_summary::note_ask(
+            crate::inclusion_summary::Ask::Prefetch,
+            address,
+            requested,
+        );
+        Ok(requested)
     }
 
     /// Whether this archive holds every frame of `address` that
@@ -3170,6 +3186,11 @@ impl ArchiveAppShardIngest {
                 None,
                 GAP_RETRY_INTERVAL,
             );
+            crate::inclusion_summary::note_ask(
+                crate::inclusion_summary::Ask::HeldBack,
+                address,
+                requested,
+            );
             if let Some(waited_secs) = self.held_back_lines.due(address, number) {
                 let skipped = self.skipped_asks(address, number..=upto);
                 info!(address = %hex::encode(address), missing_from = number, cursor = last, through,
@@ -3232,14 +3253,16 @@ impl ArchiveAppShardIngest {
             .get(address)
             .and_then(|runs| runs.range(number..).next())
             .map_or(upto, |(&first, _)| upto.min(first.saturating_sub(1)));
-        Ok(self.request_frames(
+        let requested = self.request_frames(
             address,
             number..=upto,
             true,
             false,
             None,
             GLOBAL_WAIT_RETRY_INTERVAL,
-        ))
+        );
+        crate::inclusion_summary::note_ask(crate::inclusion_summary::Ask::Vote, address, requested);
+        Ok(requested)
     }
 
     /// Ask for each frame of `frames` neither buffered nor held, unless it was
@@ -7158,6 +7181,170 @@ pub(crate) mod tests {
         assert_eq!(
             drain(),
             (1..=9).map(|number| (0x46, number)).collect::<Vec<_>>()
+        );
+    }
+
+    /// Each path asking for frame bodies this archive lacks is counted in the
+    /// inclusion summary under its own name, with the shards it asked for,
+    /// and the counts start over each interval. Only the gap path was
+    /// counted, so a stalled shard's summary read `gap_shards=0` whether or
+    /// not the held-back, vote, committed-tip, carried or prefetch path asked
+    /// for its frames.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_ask_for_frame_bodies_is_counted_under_its_path() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        crate::inclusion_summary::roll_now();
+        // The summary the interval ends with shows `frames` asked for of
+        // `shard` on path `asked`, and nothing on the others, else fails
+        // saying `why`.
+        let expect = |asked: &str, shard: &[u8], frames: u64, why: &str| {
+            crate::inclusion_summary::roll_now();
+            let line = logs
+                .lines_with("application shard inclusion summary")
+                .pop()
+                .unwrap_or_default();
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            for path in [
+                "gap",
+                "held_back",
+                "vote",
+                "committed_tip",
+                "carried",
+                "prefetch",
+            ] {
+                let (shards, frames, named) = if path == asked {
+                    let suffix = hex::encode(&shard[shard.len() - 4..]);
+                    (1, frames, format!("{suffix}:{frames}"))
+                } else {
+                    (0, 0, String::new())
+                };
+                let shards_field = if path == "gap" {
+                    "gap_shards".to_owned()
+                } else {
+                    format!("{path}_ask_shards")
+                };
+                for field in [
+                    format!("{shards_field}={shards}"),
+                    format!("{path}_frames_requested={frames}"),
+                    format!("{path}_asked={named}"),
+                ] {
+                    assert!(fields.contains(&field.as_str()), "{why}: {field}: {line}");
+                }
+            }
+        };
+
+        // Gap: the first missing frame below a buffered one.
+        let (ingest, _) = fixture();
+        let (gap, mut gaps) = tokio::sync::mpsc::channel(64);
+        let mut ingest = ingest.with_gap_fetch(gap);
+        ingest
+            .buffered
+            .entry(filter.clone())
+            .or_default()
+            .insert(2, verified_frame(&filter, 2));
+        ingest.retry_pending();
+        assert_eq!(gaps.try_recv().unwrap(), (filter.clone(), 1));
+        expect("gap", &filter, 1, "gap asks count under gap only");
+
+        // Held back: a body below a header this archive's proposals hold back.
+        let (ingest, _) = fixture();
+        let (prefetch, mut prefetches) = tokio::sync::mpsc::channel(64);
+        let mut ingest = ingest.with_prefetch(prefetch).sequenced();
+        for number in [1, 3] {
+            ingest
+                .buffered
+                .entry(filter.clone())
+                .or_default()
+                .insert(number, verified_frame(&filter, number));
+        }
+        assert!(!ingest.holds_bodies_through(&filter, 3, false).unwrap());
+        assert_eq!(prefetches.try_recv().unwrap(), (filter.clone(), 2));
+        expect(
+            "held_back",
+            &filter,
+            1,
+            "held-back asks count under held_back only, the last interval's gone",
+        );
+
+        // Vote: the bodies of a header a voter lacks, of a shard it holds none of.
+        let new = vec![0x44; 32];
+        let (ingest, _) = fixture();
+        let (gap, _gaps) = tokio::sync::mpsc::channel(64);
+        let mut ingest = ingest.with_gap_fetch(gap).sequenced();
+        assert_eq!(ingest.ask_for_vote(&new, 3, false).unwrap(), 3);
+        expect("vote", &new, 3, "vote asks count under vote only");
+
+        // Committed tip: the frame GLOBAL committed above the one served.
+        let frames = chain(&filter, 3);
+        let sealed =
+            quil_crypto::poseidon::hash_bytes_to_32(&frames[2].header.as_ref().unwrap().output)
+                .unwrap();
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        registry.set_summaries(vec![quil_types::consensus::ProverShardSummary {
+            filter: filter.clone(),
+            status_counts: HashMap::new(),
+            total_size: 1,
+        }]);
+        let (gap, mut gaps) = tokio::sync::mpsc::channel(8);
+        let mut ingest = fixture_with_registry(
+            sealed_global(&filter, 3, sealed),
+            Some(Arc::new(quil_store::testing::InMemoryClockStore::new())),
+            registry,
+        )
+        .with_gap_fetch(gap)
+        .sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        ingest.admit(&filter, frames[1].clone(), true);
+        ingest.retry_pending();
+        assert_eq!(gaps.try_recv().unwrap(), (filter.clone(), 3));
+        expect(
+            "committed_tip",
+            &filter,
+            1,
+            "committed-tip asks count under committed_tip only",
+        );
+
+        // Carried: the frame GLOBAL carries where a copy of another was dropped.
+        let frames = chain(&filter, 2);
+        let mut other = frames[1].clone();
+        other.header.as_mut().unwrap().output = vec![0xb2; 32];
+        let (gap, mut gaps) = tokio::sync::mpsc::channel(64);
+        let (ingest, _) = fixture();
+        let mut ingest = ingest.with_gap_fetch(gap).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        ingest.admit(&filter, other, true);
+        while gaps.try_recv().is_ok() {}
+        crate::inclusion_summary::roll_now();
+        let vouched = HashMap::from([(2, frames[1].header.clone().unwrap())]);
+        ingest.carried_chain(&filter, 1, &vouched, None);
+        assert_eq!(gaps.try_recv().unwrap(), (filter.clone(), 2));
+        expect(
+            "carried",
+            &filter,
+            1,
+            "carried asks count under carried only",
+        );
+
+        // Prefetch: frames above the cursor a later GLOBAL frame rewards.
+        let (ingest, _) = fixture();
+        let (prefetch, mut prefetches) = tokio::sync::mpsc::channel(64);
+        let mut ingest = ingest.with_prefetch(prefetch).sequenced();
+        ingest
+            .buffered
+            .entry(filter.clone())
+            .or_default()
+            .insert(1, verified_frame(&filter, 1));
+        assert!(ingest.materialize_through(&filter, 1).unwrap());
+        crate::inclusion_summary::roll_now();
+        assert_eq!(ingest.prefetch_through(&filter, 4).unwrap(), 3);
+        assert_eq!(prefetches.try_recv().unwrap(), (filter.clone(), 2));
+        expect(
+            "prefetch",
+            &filter,
+            3,
+            "prefetch asks count under prefetch only",
         );
     }
 

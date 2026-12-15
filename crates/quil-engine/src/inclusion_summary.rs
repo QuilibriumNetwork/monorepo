@@ -45,6 +45,67 @@ const POOL_RECENT_FRAMES: u64 = 64;
 /// application's shards share their first 32 bytes.
 const POOL_NAMED: usize = 5;
 const POOL_NAMED_BYTES: usize = 4;
+/// Shards the summary names per path the ingest asks for frame bodies on,
+/// those asked for most frames first.
+const ASKS_NAMED: usize = 5;
+
+/// A path on which the archive ingest asks for application frame bodies it
+/// lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// The next frame to materialize, while frames above it or a GLOBAL
+    /// frame wait ([`note_gap`]).
+    Gap,
+    /// Bodies below a shard header this archive's proposals hold back.
+    HeldBack,
+    /// Bodies below a shard header a proposal this archive votes on carries.
+    Vote,
+    /// The frame at a shard's committed GLOBAL tip this archive does not
+    /// serve.
+    CommittedTip,
+    /// The frame a GLOBAL frame carries where this archive dropped a copy of
+    /// another frame.
+    Carried,
+    /// Frames above the cursor that a GLOBAL frame after a waiting one
+    /// rewards.
+    Prefetch,
+}
+
+/// Frames asked for on one path in an interval, by shard.
+#[derive(Default)]
+struct Asked {
+    frames: u64,
+    shards: HashMap<Vec<u8>, u64>,
+}
+
+impl Asked {
+    fn note(&mut self, shard: &[u8], frames: u64) {
+        self.frames += frames;
+        let tracked = self.shards.len();
+        match self.shards.get_mut(shard) {
+            Some(asked) => *asked += frames,
+            None if tracked < MAX_SHARDS => {
+                self.shards.insert(shard.to_vec(), frames);
+            }
+            None => {}
+        }
+    }
+
+    /// The shards asked for most frames, each as `suffix:frames`.
+    fn named(&self) -> String {
+        let mut shards: Vec<(&Vec<u8>, &u64)> = self.shards.iter().collect();
+        shards.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        shards
+            .iter()
+            .take(ASKS_NAMED)
+            .map(|(shard, frames)| {
+                let suffix = &shard[shard.len().saturating_sub(POOL_NAMED_BYTES)..];
+                format!("{}:{frames}", hex::encode(suffix))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
 
 #[derive(Default)]
 struct Window {
@@ -64,7 +125,8 @@ struct Window {
     lease_slow: u64,
     lease_max_ms: u64,
     gaps: HashMap<Vec<u8>, u64>,
-    gap_requests: u64,
+    /// By [`Ask`], in its order.
+    asks: [Asked; 6],
     relief_carries: u64,
     relief_most_behind: u64,
     relief_longest_wait: u64,
@@ -392,9 +454,7 @@ fn with_state(record: impl FnOnce(&mut State)) {
     });
     record(state);
     if state.since.elapsed() >= INTERVAL {
-        state.log();
-        state.since = Instant::now();
-        state.window = Window::default();
+        state.roll();
     }
 }
 
@@ -559,6 +619,12 @@ pub(crate) fn note_pool(frame: u64, pool: &ProposalPool) {
     });
 }
 
+/// Log the summary and start the next interval now, as one elapsing does.
+#[cfg(test)]
+pub(crate) fn roll_now() {
+    with_state(State::roll);
+}
+
 /// `sizes` as the recent proposals' pool sizes.
 #[cfg(test)]
 pub(crate) fn seed_pool_samples(sizes: &[usize]) {
@@ -592,11 +658,20 @@ pub fn note_lease(held: Duration) {
 pub fn note_gap(shard: &[u8], missing_from: u64, requested: usize) {
     with_state(|state| {
         let window = &mut state.window;
-        window.gap_requests += requested as u64;
+        window.asks[Ask::Gap as usize].note(shard, requested as u64);
         if window.gaps.len() < MAX_SHARDS || window.gaps.contains_key(shard) {
             window.gaps.insert(shard.to_vec(), missing_from);
         }
     });
+}
+
+/// The ingest asked for `requested` frames of `shard` on path `ask`, other
+/// than [`Ask::Gap`] ([`note_gap`]).
+pub(crate) fn note_ask(ask: Ask, shard: &[u8], requested: usize) {
+    if requested == 0 {
+        return;
+    }
+    with_state(|state| state.window.asks[ask as usize].note(shard, requested as u64));
 }
 
 /// A header of `shard`, `gap` frames above its cursor and so past the frame
@@ -623,9 +698,21 @@ pub fn note_caught_up(shard: &[u8], gap: u64) {
 }
 
 impl State {
+    /// Log the interval's summary and start the next.
+    fn roll(&mut self) {
+        self.log();
+        self.since = Instant::now();
+        self.window = Window::default();
+    }
+
     fn log(&self) {
         let w = &self.window;
-        if w.proposals == 0 && w.lease_holds == 0 && w.gaps.is_empty() && self.behind.is_empty() {
+        if w.proposals == 0
+            && w.lease_holds == 0
+            && w.gaps.is_empty()
+            && self.behind.is_empty()
+            && w.asks.iter().all(|asked| asked.frames == 0)
+        {
             return;
         }
         let mut lease = w.lease_ms.clone();
@@ -644,6 +731,7 @@ impl State {
             .iter()
             .next()
             .map_or((String::new(), 0), |(shard, n)| (hex::encode(shard), *n));
+        let [gap, held_back, vote, committed_tip, carried, prefetch] = &w.asks;
         let interval_secs = self.since.elapsed().as_secs();
         let shards_behind_buffer = self.behind.len();
         // Most proposals that offered shard headers carried none.
@@ -676,14 +764,35 @@ impl State {
                     lease_p50_ms,
                     lease_max_ms = w.lease_max_ms,
                     gap_shards = w.gaps.len(),
-                    gap_frames_requested = w.gap_requests,
+                    gap_frames_requested = gap.frames,
                     gap_shard_example = %gap_shard,
                     gap_example_missing_from = gap_missing_from,
+                    gap_asked = %gap.named(),
+                    held_back_ask_shards = held_back.shards.len(),
+                    held_back_frames_requested = held_back.frames,
+                    held_back_asked = %held_back.named(),
+                    vote_ask_shards = vote.shards.len(),
+                    vote_frames_requested = vote.frames,
+                    vote_asked = %vote.named(),
+                    committed_tip_ask_shards = committed_tip.shards.len(),
+                    committed_tip_frames_requested = committed_tip.frames,
+                    committed_tip_asked = %committed_tip.named(),
+                    carried_ask_shards = carried.shards.len(),
+                    carried_frames_requested = carried.frames,
+                    carried_asked = %carried.named(),
+                    prefetch_ask_shards = prefetch.shards.len(),
+                    prefetch_frames_requested = prefetch.frames,
+                    prefetch_asked = %prefetch.named(),
                     "application shard inclusion summary: shard tips (headers) this archive's GLOBAL proposals \
                      carried, held back because this archive lacks application frame bodies executing them needs, \
                      or deferred by the application frame budget, and the shards furthest behind carried beyond \
                      it; shards whose headers wait further behind than \
                      the frame buffer; GLOBAL execution lease holds; shards with frame gaps the ingest asked for. \
+                     Frames whose bodies the ingest asked for, per path: gap; held_back, below a header these \
+                     proposals hold back; vote, below a header a voted proposal carries; committed_tip, a \
+                     committed frame not served; carried, a frame GLOBAL carries in place of a dropped copy; \
+                     prefetch, above the cursor for a GLOBAL frame after a waiting one; each naming up to 5 shards, most frames first, as \
+                     suffix:frames. \
                      A warning when most proposals offering shard headers carried none: shard state and rewards \
                      then lag on every archive"
                 )
@@ -1003,6 +1112,27 @@ mod tests {
         ] {
             assert!(lines[0].contains(field), "{field}: {}", lines[0]);
         }
+    }
+
+    /// A path's asks name at most [`ASKS_NAMED`] shards, those asked for most
+    /// frames first, and track at most [`MAX_SHARDS`]; every frame counts.
+    #[test]
+    fn asks_name_the_shards_asked_for_most_frames_bounded() {
+        let mut asked = Asked::default();
+        assert_eq!(asked.named(), "");
+        for n in 0..MAX_SHARDS + 3 {
+            asked.note(&address(n), 1);
+        }
+        asked.note(&address(7), 4);
+        asked.note(&address(MAX_SHARDS + 1), 9);
+        asked.note(&address(2), 2);
+        assert_eq!(asked.frames, (MAX_SHARDS + 3 + 4 + 9 + 2) as u64);
+        assert_eq!(asked.shards.len(), MAX_SHARDS, "bounded");
+        assert_eq!(
+            asked.named(),
+            "aa000007:5,aa000002:3,aa000000:1,aa000001:1,aa000003:1",
+            "most frames first, then by address; a shard past the bound is counted, not named"
+        );
     }
 
     /// A shard waits from the first proposal offering its header at a cursor
