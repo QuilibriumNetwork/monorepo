@@ -1174,6 +1174,7 @@ impl FrameMaterializer {
             .archive_mode
             .then(|| quil_execution::archive_frame::ArchiveFrame::begin(frame_number));
         let sections = quil_execution::step_timing::collect_for_archive(self.archive_mode);
+        let reads = crate::execution_summary::ReadsMark::begin(self.execution_role);
         let mut prover_ops = crate::prover_op_tally::ProverOpTally::default();
         // Only the publication logs it (below), so only it decodes the proofs.
         let mut proof_outcomes = (!self.tentative_execution)
@@ -1421,6 +1422,7 @@ impl FrameMaterializer {
         drop(archive_reads);
         let (sections, activity) = sections.finish_with_activity();
         let executed = execution_started.elapsed();
+        let reads = reads.finish();
         if executed >= crate::stage_clock::SLOW_EXECUTION {
             crate::stage_clock::note_slow("GLOBAL message execution", executed);
         }
@@ -1433,6 +1435,7 @@ impl FrameMaterializer {
             sections,
         );
         summary.activity = activity;
+        summary.reads = reads;
         let execution = crate::execution_summary::PendingExecution::new(
             frame_number,
             self.execution_role,
@@ -1993,23 +1996,23 @@ impl FrameMaterializer {
         }
 
         // Prover-shard reads the kept rows answered (`row_hits`) or left to
-        // the store (`row_misses`) since this frame began, on any thread.
+        // the store (`row_misses`) since this frame began, on any thread;
+        // `row_bypassed` read the store too, for a row an execution branch or
+        // its ancestor wrote that no commit of theirs vouches for.
         // `rows_emptied` counts the times a watched write no commit of this
-        // CRDT made dropped them (`rows_emptied_by` names the last writer);
-        // `rows_emptied_in_commit` the times a read dropped them for this
-        // CRDT's own write before its commit had applied it.
+        // CRDT made dropped them (`rows_emptied_by` names the last writer).
         let rows = self.hypergraph.committed_row_stats();
-        let (row_hits, row_misses, rows_emptied, rows_emptied_in_commit) = match (rows_before, rows)
-        {
+        let row_bypassed = match (rows_before, rows) {
+            (Some(before), Some(after)) => after.bypassed.saturating_sub(before.bypassed),
+            _ => 0,
+        };
+        let (row_hits, row_misses, rows_emptied) = match (rows_before, rows) {
             (Some(before), Some(after)) => (
                 after.hits.saturating_sub(before.hits),
                 after.misses.saturating_sub(before.misses),
                 after.emptied.saturating_sub(before.emptied),
-                after
-                    .emptied_in_commit
-                    .saturating_sub(before.emptied_in_commit),
             ),
-            _ => (0, 0, 0, 0),
+            _ => (0, 0, 0),
         };
         // Since the previous published frame's line, so its publication and
         // whatever ran between the two frames are counted too: the times
@@ -2021,7 +2024,11 @@ impl FrameMaterializer {
         // place; `moved` for a publication whose write found the store past
         // its branch's view. Of the branch publications, `published` gave
         // the rows the rows their commits wrote, and `unpublished` none.
-        let cycle = (!self.tentative_execution)
+        // A proposal's line leaves them to the next committed frame's: a
+        // publication executes on a branch too, so its role says.
+        let cycle = self
+            .execution_role
+            .committed()
             .then(|| self.hypergraph.committed_row_report())
             .flatten()
             .map(|(last, now)| CommittedRowCycle::between(&last, &now))
@@ -2036,9 +2043,9 @@ impl FrameMaterializer {
             prover_root_matched,
             row_hits,
             row_misses,
+            row_bypassed,
             rows_kept = rows.map_or(0, |rows| rows.rows),
             rows_emptied,
-            rows_emptied_in_commit,
             rows_emptied_by = emptied_by
                 .as_ref()
                 .map(|write| write.writer())

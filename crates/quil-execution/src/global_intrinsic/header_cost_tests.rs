@@ -544,8 +544,193 @@ fn measure_in_place_frames_with_kept_rows() {
 #[test]
 #[ignore = "measurement"]
 fn measure_branch_frames_with_kept_rows() {
-    const HEADERS: usize = 165;
-    const PARTICIPANTS: usize = 22;
+    branch_frames(
+        BranchFrames {
+            headers: 165,
+            participants: 22,
+            distinct: 165,
+            ..Default::default()
+        },
+        &[false, true],
+    );
+}
+
+/// A publication-sized frame against a GLOBAL store sized like an
+/// archive's: where the shard headers' rewards and activity spend.
+#[test]
+#[ignore = "measurement"]
+fn measure_reward_activity_split() {
+    branch_frames(
+        BranchFrames {
+            headers: 150,
+            participants: 18,
+            distinct: 150,
+            filler: 60_000,
+            history: 60,
+            descendants: 2,
+            private: false,
+        },
+        &[true],
+    );
+}
+
+/// What publications read, and at what cost a read, alone and while private
+/// executions run over the same store; with and without kept rows.
+#[test]
+#[ignore = "measurement"]
+fn measure_publications_beside_private_executions() {
+    publications_beside_private_executions(&[(false, false), (false, true), (true, true)]);
+}
+
+/// Each of `runs` keeps rows or not, and executes privately alongside or not.
+fn publications_beside_private_executions(runs: &[(bool, bool)]) {
+    for &(keep, private) in runs {
+        eprintln!("keep={keep}, private executions alongside: {private}");
+        branch_frames(
+            BranchFrames {
+                headers: 150,
+                participants: 18,
+                distinct: 150,
+                filler: 60_000,
+                history: 10,
+                descendants: 0,
+                private,
+            },
+            &[keep],
+        );
+    }
+}
+
+/// Frames executed on branches write the same bytes whether their reads come
+/// from the kept rows and their ancestors' commits or from the store: the
+/// state root and every prover-shard row of each, over three generations of
+/// unpublished frames whose headers share members, while private executions
+/// read the same rows.
+#[test]
+fn branch_frames_write_the_same_bytes_with_and_without_kept_rows() {
+    let written = branch_frames(
+        BranchFrames {
+            headers: 6,
+            participants: 5,
+            distinct: 2,
+            filler: 10,
+            history: 3,
+            descendants: 2,
+            private: true,
+        },
+        &[false, true],
+    );
+    let [plain, kept] = &written[..] else {
+        panic!("two runs");
+    };
+    assert_eq!(plain.len(), 12, "four frames and two descendants of each");
+    for (plain, kept) in plain.iter().zip(kept) {
+        // A seat and an allocation per participant of each header, and each
+        // distinct prover.
+        assert!(
+            plain.rows.len() >= 6 * 5 * 2 + 2 * 5,
+            "{}",
+            plain.rows.len()
+        );
+        let at = format!("frame {} generation {}", plain.frame, plain.generation);
+        assert!(plain.roots == kept.roots, "{at}: state roots differ");
+        assert!(
+            plain.rows.keys().eq(kept.rows.keys()),
+            "{at}: written keys differ"
+        );
+        for (key, value) in &plain.rows {
+            assert!(
+                kept.rows[key] == *value,
+                "{at}: row {} differs",
+                hex::encode(key)
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BranchFrames {
+    headers: usize,
+    participants: usize,
+    /// Headers whose members are distinct; later ones repeat them.
+    distinct: usize,
+    /// Further GLOBAL vertices in the store.
+    filler: usize,
+    /// Older versions of each row the frames rewrite, pruned as retention
+    /// does.
+    history: u64,
+    /// Frames executed over each frame before it is published, each over
+    /// the one before.
+    descendants: u64,
+    /// Execute privately over the canonical store on another thread, over
+    /// and over, while each frame executes and publishes.
+    private: bool,
+}
+
+/// Set when dropped, on a panic too, so a scope's threads end.
+#[derive(Default)]
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What one executed frame's overlay holds.
+struct Written {
+    frame: u64,
+    generation: u64,
+    roots: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+    rows: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+impl Written {
+    fn of(
+        overlay: &quil_forest::ExecutionOverlay,
+        roots: HashMap<quil_types::store::ShardKey, Vec<Vec<u8>>>,
+        frame: u64,
+        generation: u64,
+    ) -> Self {
+        let mut keys = Vec::new();
+        overlay
+            .visit_watched_writes(|key| {
+                keys.push(key.to_vec());
+                Some(())
+            })
+            .unwrap();
+        Self {
+            frame,
+            generation,
+            roots: roots
+                .into_iter()
+                .map(|(shard, roots)| ([&shard.l1[..], &shard.l2[..]].concat(), roots))
+                .collect(),
+            rows: keys
+                .into_iter()
+                .map(|key| {
+                    let value = overlay.get(&key).unwrap();
+                    (key, value)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Executes four GLOBAL frames on a branch each, as an archive master does,
+/// with each of `keeps` in turn, and returns what each run's frames wrote.
+fn branch_frames(shape: BranchFrames, keeps: &[bool]) -> Vec<Vec<Written>> {
+    use crate::global_intrinsic::storage_seat;
+    let BranchFrames {
+        headers,
+        participants,
+        distinct,
+        filler,
+        history,
+        descendants,
+        private,
+    } = shape;
+    let mut runs = Vec::new();
     const FRAMES: u64 = 4;
     quil_crypto::init();
     let limits = quil_hypergraph::ExecutionForkLimits {
@@ -566,7 +751,7 @@ fn measure_branch_frames_with_kept_rows() {
     };
     // As an archive master does.
     crate::global_intrinsic::storage_seat::enable_archive_seat_address_cache();
-    for keep in [false, true] {
+    for &keep in keeps {
         let directory = tempfile::tempdir().unwrap();
         let db = quil_store::RocksDb::open(directory.path()).unwrap();
         let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
@@ -589,8 +774,9 @@ fn measure_branch_frames_with_kept_rows() {
         let state = HypergraphState::new(crdt.clone());
         let va_disc = vertex_adds_discriminator().unwrap();
         let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
-        let seats: Vec<Vec<Seat>> = (0..HEADERS)
-            .map(|h| (0..PARTICIPANTS).map(|m| seat(h, m)).collect())
+        let seat_epoch = quil_types::consensus::epoch_for_frame(1_999);
+        let seats: Vec<Vec<Seat>> = (0..headers)
+            .map(|h| (0..participants).map(|m| seat(h % distinct, m)).collect())
             .collect();
         for (h, members) in seats.iter().enumerate() {
             let filter = shard_filter(h);
@@ -616,20 +802,75 @@ fn measure_branch_frames_with_kept_rows() {
                         .set(domain, address, &va_disc, 1, vertex_tree_to_blob(tree))
                         .unwrap();
                 }
+                let mut held = storage_seat::Seat::new(seat.address, filter.clone());
+                held.register(seat_epoch, &[vec![]], 1);
+                assert!(held.seal(seat_epoch, 1));
+                storage_seat::write(&state, 1, &held).unwrap();
             }
+        }
+        // Other GLOBAL vertices, allocation-sized, at spread addresses.
+        let filler_blob = {
+            let join = materialize::materialize_prover_join(
+                &seats[0][0].public_key,
+                &[shard_filter(0)],
+                1,
+                1_000,
+            )
+            .unwrap();
+            vertex_tree_to_blob(&join.allocations[0].1)
+        };
+        for i in 0..filler {
+            let mut preimage = b"filler".to_vec();
+            preimage.extend_from_slice(&(i as u64).to_be_bytes());
+            let address = quil_crypto::poseidon::hash_bytes_to_32(&preimage).unwrap();
+            state
+                .set(domain, &address, &va_disc, 1, filler_blob.clone())
+                .unwrap();
         }
         state.commit().unwrap();
         state.abort();
         crdt.commit(1).unwrap();
         drop(state);
 
+        for version in 2..2 + history {
+            let state = HypergraphState::new(crdt.clone());
+            for (h, members) in seats.iter().enumerate() {
+                for seat in members {
+                    let allocation =
+                        materialize::allocation_address(&seat.public_key, &shard_filter(h))
+                            .unwrap();
+                    let held = storage_seat::seat_address(&seat.address, &shard_filter(h)).unwrap();
+                    for address in [allocation, held, seat.address] {
+                        let mut tree = vertex(&state, &address);
+                        tree.insert(&[0xFE], &version.to_be_bytes(), &[], &BigInt::from(8))
+                            .unwrap();
+                        state
+                            .set(
+                                domain,
+                                &address,
+                                &va_disc,
+                                version,
+                                vertex_tree_to_blob(&tree),
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            state.commit().unwrap();
+            state.abort();
+            crdt.commit(version).unwrap();
+        }
+        if history > 0 {
+            crdt.prune_retaining(1, usize::MAX).unwrap();
+        }
+
         let registry_dyn: Arc<dyn quil_types::consensus::ProverRegistry> =
             Arc::new(crate::prover_registry::SharedProverRegistry::new());
         let frame_prover: Arc<dyn quil_types::crypto::FrameProver> =
             Arc::new(quil_crypto::WesolowskiFrameProver::new(2048));
         let issuance: Arc<dyn RewardIssuance> = Arc::new(PomwIssuance);
-        let participants: Vec<usize> = (0..PARTICIPANTS).collect();
-        let provers: Vec<Vec<ProverInfo>> = (0..HEADERS)
+        let members: Vec<usize> = (0..participants).collect();
+        let provers: Vec<Vec<ProverInfo>> = (0..headers)
             .map(|h| {
                 seats[h]
                     .iter()
@@ -639,16 +880,8 @@ fn measure_branch_frames_with_kept_rows() {
             .collect();
         let cursor = quil_store::encoding::global_materialized_cursor_key();
         let first = 2_000u64;
-        for frame in first..first + FRAMES {
-            let rows_before = crdt.committed_row_stats().unwrap_or_default();
-            let started = Instant::now();
-            let branch = crdt
-                .lock_execution_capture()
-                .unwrap()
-                .fork(limits, record_store)
-                .unwrap();
-            let captured = started.elapsed();
-            let state = HypergraphState::new(branch.crdt.clone());
+        let execute = |crdt: &Arc<quil_hypergraph::HypergraphCrdt>, frame: u64| {
+            let state = HypergraphState::new(crdt.clone());
             let anchor = frame - 1;
             let mut storage = crate::global_intrinsic::prover_shard_update::StorageFrame {
                 epoch: quil_types::consensus::epoch_for_frame(anchor),
@@ -658,7 +891,7 @@ fn measure_branch_frames_with_kept_rows() {
             let started = Instant::now();
             let archive = crate::archive_frame::ArchiveFrame::begin(frame);
             let sections = crate::step_timing::collect_for_archive(true);
-            for h in 0..HEADERS {
+            for h in 0..headers {
                 let op = FrameHeader {
                     address: shard_filter(h),
                     frame_number: frame,
@@ -677,7 +910,7 @@ fn measure_branch_frames_with_kept_rows() {
                     &issuance,
                     WORLD_SIZE,
                     provers[h].clone(),
-                    &participants,
+                    &members,
                     ShardMetadata {
                         state_size: SHARD_SIZE,
                         shard_count: 1,
@@ -700,42 +933,121 @@ fn measure_branch_frames_with_kept_rows() {
                 .collect();
             eprintln!("    steps: {}", steps.join(", "));
             eprintln!("    activity: {activity:?}");
-            let started = Instant::now();
-            branch
-                .crdt
-                .commit_with_global_cursor(frame, &cursor)
-                .unwrap();
-            let committed = started.elapsed();
-            drop(state);
-            let started = Instant::now();
-            {
-                let capture = crdt.lock_execution_capture().unwrap();
-                let mut adoption = capture
-                    .prepare_adoption(&branch.crdt, &branch.overlay, limits, record_store)
+            executed
+        };
+        let mut written = Vec::new();
+        for frame in first..first + FRAMES {
+            let stop = StopOnDrop::default();
+            let stopping = stop.0.clone();
+            let (execute, crdt) = (&execute, &crdt);
+            std::thread::scope(|scope| {
+                if private {
+                    let (ready, started) = std::sync::mpsc::channel();
+                    scope.spawn(move || {
+                        while !stopping.load(std::sync::atomic::Ordering::Acquire) {
+                            let fork = crdt
+                                .lock_execution_capture()
+                                .and_then(|capture| capture.fork(limits, record_store));
+                            let Ok(fork) = fork else { continue };
+                            let _ = ready.send(());
+                            let read = quil_hypergraph::thread_row_reads();
+                            let executed = execute(&fork.crdt, frame);
+                            eprintln!(
+                                "    private execution: {:.0} ms, {:?}",
+                                ms(executed),
+                                quil_hypergraph::thread_row_reads().since(read),
+                            );
+                            fork.overlay.close();
+                        }
+                    });
+                    started.recv().unwrap();
+                }
+                let _stop = stop;
+                let rows_before = crdt.committed_row_stats().unwrap_or_default();
+                let started = Instant::now();
+                let branch = crdt
+                    .lock_execution_capture()
+                    .unwrap()
+                    .fork(limits, record_store)
                     .unwrap();
-                let plan = branch.overlay.prepare_commit().unwrap();
-                let inner = db.inner();
-                let mut write = inner.lock_writes().unwrap();
-                adoption
-                    .commit_storage(|| plan.commit_locked(&mut write))
+                let captured = started.elapsed();
+                let read = quil_hypergraph::thread_row_reads();
+                let executed = execute(&branch.crdt, frame);
+                let read = quil_hypergraph::thread_row_reads().since(read);
+                let started = Instant::now();
+                let roots = branch
+                    .crdt
+                    .commit_with_global_cursor(frame, &cursor)
                     .unwrap();
-                adoption.adopt();
-            }
-            let published = started.elapsed();
-            let rows = crdt.committed_row_stats().unwrap_or_default();
-            eprintln!(
-                "keep={keep} branch frame {frame}: capture {:.0} ms, execute {:.0} ms, \
-                 commit {:.0} ms, publish {:.0} ms; kept rows answered {} reads, left {} \
-                 to the store ({} rows kept, {} committed by publications)",
-                ms(captured),
-                ms(executed),
-                ms(committed),
-                ms(published),
-                rows.hits - rows_before.hits,
-                rows.misses - rows_before.misses,
-                rows.rows,
-                rows.committed - rows_before.committed,
-            );
+                let committed = started.elapsed();
+                written.push(Written::of(&branch.overlay, roots, frame, 0));
+                let mut children: Vec<quil_hypergraph::ExecutionFork> = Vec::new();
+                for generation in 1..=descendants {
+                    let parent = children.last().unwrap_or(&branch);
+                    let before = crdt.committed_row_stats().unwrap_or_default();
+                    let child = parent
+                        .crdt
+                        .lock_execution_capture()
+                        .unwrap()
+                        .fork(limits, record_store)
+                        .unwrap();
+                    let reads = child.overlay.stats().read_operations;
+                    let executed = execute(&child.crdt, frame + generation);
+                    let rows = crdt.committed_row_stats().unwrap_or_default();
+                    eprintln!(
+                    "keep={keep} generation {generation} over frame {frame}: execute {:.0} ms, \
+                     {} overlay read operations; kept rows answered {} reads, left {} and \
+                     {} bypassed to the store",
+                    ms(executed),
+                    child.overlay.stats().read_operations - reads,
+                    rows.hits - before.hits,
+                    rows.misses - before.misses,
+                    rows.bypassed - before.bypassed,
+                );
+                    let roots = child
+                        .crdt
+                        .commit_with_global_cursor(frame + generation, &cursor)
+                        .unwrap();
+                    written.push(Written::of(&child.overlay, roots, frame, generation));
+                    children.push(child);
+                }
+                for child in children.iter().rev() {
+                    child.overlay.close();
+                }
+                drop(children);
+                let started = Instant::now();
+                {
+                    let capture = crdt.lock_execution_capture().unwrap();
+                    let mut adoption = capture
+                        .prepare_adoption(&branch.crdt, &branch.overlay, limits, record_store)
+                        .unwrap();
+                    let plan = branch.overlay.prepare_commit().unwrap();
+                    let inner = db.inner();
+                    let mut write = inner.lock_writes().unwrap();
+                    adoption
+                        .commit_storage(|| plan.commit_locked(&mut write))
+                        .unwrap();
+                    adoption.adopt();
+                }
+                let published = started.elapsed();
+                let rows = crdt.committed_row_stats().unwrap_or_default();
+                eprintln!(
+                    "keep={keep} branch frame {frame}: capture {:.0} ms, execute {:.0} ms, \
+                 commit {:.0} ms, publish {:.0} ms; its execution: {read:?}; every thread: \
+                 kept rows answered {} reads, left {} to the store ({} rows kept, {} \
+                 committed by publications)",
+                    ms(captured),
+                    ms(executed),
+                    ms(committed),
+                    ms(published),
+                    rows.hits - rows_before.hits,
+                    rows.misses - rows_before.misses,
+                    rows.rows,
+                    rows.committed - rows_before.committed,
+                );
+            });
         }
+        runs.push(written);
     }
+    runs
 }

@@ -52,8 +52,9 @@ impl ExecutionRole {
 /// entry, so a line stays bounded whatever a frame carries.
 const KINDS_LISTED: usize = 6;
 
-/// Execution sections listed by name in an overrun warning.
-const SECTIONS_LISTED: usize = 8;
+/// Execution sections listed by name in an overrun warning: enough for a
+/// shard header's step, its parts and the reads under them.
+const SECTIONS_LISTED: usize = 16;
 
 /// Prefix of the execution sections that apply a frame's due shard changes.
 const DUE_CHANGES_PREFIX: &str = "due changes:";
@@ -241,8 +242,89 @@ impl ExecutionTally {
             kinds,
             due_changes,
             activity: None,
+            reads: ExecutionReads::default(),
             sections,
         }
+    }
+}
+
+/// Private executions running now, and started ever, on any thread.
+static PRIVATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+fn private() -> std::sync::MutexGuard<'static, (u64, u64)> {
+    PRIVATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Where one execution's thread stood when its messages began.
+pub(crate) struct ReadsMark {
+    role: ExecutionRole,
+    rows: quil_hypergraph::ThreadRowReads,
+    blocks: (u64, u64),
+    /// Private executions started before this one, less those still running.
+    private_ended: u64,
+}
+
+impl ReadsMark {
+    pub fn begin(role: ExecutionRole) -> Self {
+        let mut private = private();
+        let private_ended = private.1 - private.0;
+        if !role.committed() {
+            private.0 += 1;
+            private.1 += 1;
+        }
+        Self {
+            role,
+            rows: quil_hypergraph::thread_row_reads(),
+            blocks: quil_forest::store_io::thread_block_counts(),
+            private_ended,
+        }
+    }
+
+    pub fn finish(self) -> ExecutionReads {
+        let blocks = quil_forest::store_io::thread_block_counts();
+        let started = private().1;
+        ExecutionReads {
+            rows: quil_hypergraph::thread_row_reads().since(self.rows),
+            blocks_read: blocks.0.saturating_sub(self.blocks.0),
+            block_cache_hits: blocks.1.saturating_sub(self.blocks.1),
+            private_executions: started - self.private_ended - u64::from(!self.role.committed()),
+        }
+    }
+}
+
+impl Drop for ReadsMark {
+    fn drop(&mut self) {
+        if !self.role.committed() {
+            private().0 -= 1;
+        }
+    }
+}
+
+/// What one execution's thread read of the GLOBAL prover rows and the store
+/// while its messages ran, and the private executions that ran meanwhile.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ExecutionReads {
+    pub rows: quil_hypergraph::ThreadRowReads,
+    pub blocks_read: u64,
+    pub block_cache_hits: u64,
+    pub private_executions: u64,
+}
+
+impl std::fmt::Display for ExecutionReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} rows from memory, {} from the store ({} bypassed memory) in {} ms; store blocks: \
+             {} from cache, {} read",
+            self.rows.answered,
+            self.rows.stored,
+            self.rows.bypassed,
+            self.rows.store_time.as_millis(),
+            self.block_cache_hits,
+            self.blocks_read,
+        )
     }
 }
 
@@ -251,6 +333,7 @@ impl ExecutionTally {
 #[derive(Debug)]
 pub(crate) struct ExecutionSummary {
     pub activity: Option<quil_execution::step_timing::ArchiveActivity>,
+    pub reads: ExecutionReads,
     pub total: Duration,
     pub budget: Duration,
     pub kinds: Vec<(String, KindTotals)>,
@@ -688,6 +771,11 @@ fn log(frame: u64, role: ExecutionRole, summary: &ExecutionSummary, report: Repo
             seat_misses = summary.activity.as_ref().map(|a| a.seat_misses),
             seat_lookup_ms = summary.activity.as_ref().map(|a| a.seat_lookup.as_millis() as u64),
             seat_decode_ms = summary.activity.as_ref().map(|a| a.seat_decode.as_millis() as u64),
+            reward_participants = summary.activity.as_ref().map(|a| a.reward_participants),
+            address_hashes = summary.activity.as_ref().map(|a| a.address_hashes),
+            address_hash_ms = summary.activity.as_ref().map(|a| a.address_hash.as_millis() as u64),
+            row_reads = %summary.reads,
+            private_executions = summary.reads.private_executions,
             "GLOBAL frame execution overran its pacing budget: the next proposal waits on it, so \
              the frame interval grows by the excess; top_kind took the most time. Nodes executing \
              GLOBAL frames run the same messages: a total far above other such nodes' points at \
@@ -714,6 +802,11 @@ fn log(frame: u64, role: ExecutionRole, summary: &ExecutionSummary, report: Repo
             seat_misses = summary.activity.as_ref().map(|a| a.seat_misses),
             seat_lookup_ms = summary.activity.as_ref().map(|a| a.seat_lookup.as_millis() as u64),
             seat_decode_ms = summary.activity.as_ref().map(|a| a.seat_decode.as_millis() as u64),
+            reward_participants = summary.activity.as_ref().map(|a| a.reward_participants),
+            address_hashes = summary.activity.as_ref().map(|a| a.address_hashes),
+            address_hash_ms = summary.activity.as_ref().map(|a| a.address_hash.as_millis() as u64),
+            row_reads = %summary.reads,
+            private_executions = summary.reads.private_executions,
             since_frame = episode.first_frame,
             overruns = episode.overruns,
             executions = episode.executions,
@@ -765,6 +858,24 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// Every private execution that ran at any time during another counts,
+    /// itself left out; one that ended before does not.
+    #[test]
+    fn an_execution_counts_the_private_ones_that_overlap_it() {
+        drop(ReadsMark::begin(ExecutionRole::Proposal));
+        let already = ReadsMark::begin(ExecutionRole::Proposal);
+        let publication = ReadsMark::begin(ExecutionRole::Publication);
+        let during = ReadsMark::begin(ExecutionRole::Proposal).finish();
+        assert_eq!(during.private_executions, 1, "private_overlap_not_counted");
+        let publication = publication.finish();
+        assert_eq!(
+            publication.private_executions, 2,
+            "private_overlap_not_counted"
+        );
+        assert_eq!(already.finish().private_executions, 1);
+        assert_eq!(private().0, 0);
     }
 
     #[test]

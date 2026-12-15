@@ -2516,13 +2516,16 @@ impl HypergraphCrdt {
         let Some((rows, address)) = self.prover_row(shard, phase_idx, id) else {
             return self.store.load_vertex_underlying_raw(set, phase, shard, id);
         };
-        use crate::committed_rows::Lookup;
+        use crate::committed_rows::{store_read, Lookup};
+        let load = || {
+            store_read(1, || {
+                self.store.load_vertex_underlying_raw(set, phase, shard, id)
+            })
+        };
         match rows.lookup(phase_idx, &address) {
             Lookup::Hit(value, _) if !rows.sample() => Ok(value),
             Lookup::Hit(value, answered) => {
-                let stored = self
-                    .store
-                    .load_vertex_underlying_raw(set, phase, shard, id)?;
+                let stored = load()?;
                 if stored == value {
                     rows.verified();
                 } else {
@@ -2531,9 +2534,7 @@ impl HypergraphCrdt {
                 Ok(stored)
             }
             Lookup::Miss(ticket) => {
-                let stored = self
-                    .store
-                    .load_vertex_underlying_raw(set, phase, shard, id)?;
+                let stored = load()?;
                 if let Some(ticket) = ticket {
                     rows.fill(ticket, phase_idx, &address, stored.as_deref());
                 }
