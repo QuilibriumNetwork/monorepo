@@ -1,0 +1,9 @@
+	linux-vdso.so.1 (0x00007f9422fa5000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f9412ee8000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f9412c00000)
+	libmpfr.so.6 => /lib/x86_64-linux-gnu/libmpfr.so.6 (0x00007f9422ec7000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f9422e99000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f9412a0a000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007f9422fa7000)
+	libgmp.so.10 => /lib/x86_64-linux-gnu/libgmp.so.10 (0x00007f9412962000)
+ldd: warning: you do not have execution permission for `./node-2.1.0.25-linux-amd64'

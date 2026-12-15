@@ -11,7 +11,9 @@
 # and its signed label must name the file this script asked for, so a
 # release signed for another version or platform is refused. File names
 # are built here from a validated version; no name from the release server
-# becomes a path. Needs curl and OpenSSL 1.1.1 or later.
+# becomes a path. Needs curl and OpenSSL 1.1.1 or later. On Linux with
+# apt-get, dnf or pacman it also installs the shared libraries the node
+# needs (MPFR, GMP, the C++ runtime) where missing.
 #
 # Installs to <root>/bin/qclient/<version> and links /usr/local/bin/qclient
 # to it. The root is /var/quilibrium on Linux and /opt/quilibrium on macOS,
@@ -304,6 +306,70 @@ verify_release() {
     echo "Signature quorum met ($valid valid)"
 }
 
+# The packages providing the shared libraries a node release links beyond
+# the C library (MPFR, GMP, the C++ runtime) under package manager $1, as
+# qclient names them when it refuses a release lacking one.
+runtime_packages() {
+    case $1 in
+        apt-get) echo "libmpfr6 libgmp10 libstdc++6 libgcc-s1" ;;
+        dnf) echo "mpfr gmp libstdc++ libgcc" ;;
+        pacman) echo "mpfr gmp gcc-libs" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Whether package $2 is installed under package manager $1.
+package_installed() {
+    case $1 in
+        apt-get) [ "$(dpkg-query -W -f='${Status}' "$2" 2>/dev/null)" = "install ok installed" ] ;;
+        dnf) rpm -q "$2" >/dev/null 2>&1 ;;
+        pacman) pacman -Q "$2" >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Install the node's runtime packages this host lacks with apt-get, dnf or
+# pacman, so the node qclient installs starts; only report them when $1 is
+# true. A failed install warns: qclient itself does not need them, and
+# 'qclient node install' refuses a release whose libraries are missing.
+install_runtime_packages() {
+    local dry_run=$1 manager="" pkg
+    local missing=()
+    for manager in apt-get dnf pacman; do
+        if command -v "$manager" >/dev/null; then
+            break
+        fi
+        manager=""
+    done
+    if [ -z "$manager" ]; then
+        echo "Note: the node needs MPFR (libmpfr.so.6), GMP (libgmp.so.10) and the C++ runtime; install them with this system's package manager"
+        return 0
+    fi
+    for pkg in $(runtime_packages "$manager"); do
+        package_installed "$manager" "$pkg" || missing+=("$pkg")
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$dry_run" = true ]; then
+        echo "[DRY RUN] Would install the node's runtime packages: ${missing[*]}"
+        return 0
+    fi
+    echo "Installing the node's runtime packages: ${missing[*]}"
+    local rc=0
+    case $manager in
+        apt-get)
+            { apt-get update -qq &&
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"; } || rc=$?
+            ;;
+        dnf) dnf install -y -q "${missing[@]}" || rc=$? ;;
+        pacman) pacman -S --needed --noconfirm "${missing[@]}" || rc=$? ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+        echo "Warning: could not install ${missing[*]}; 'qclient node install' refuses a node release until they are installed" >&2
+    fi
+}
+
 # Rename $1 to $2 (same file system). $2 must not be a directory; a symlink
 # there is replaced, not followed.
 place() {
@@ -386,6 +452,9 @@ main() {
     dir="$INSTALL_ROOT/$version"
     download_release "$base"
     verify_release "$base" || die "Release verification failed; nothing was installed"
+    case $os_arch in
+        linux-*) install_runtime_packages "$dry_run" ;;
+    esac
 
     if [ "$dry_run" = true ]; then
         echo "[DRY RUN] Verified $base; would install it to $dir"

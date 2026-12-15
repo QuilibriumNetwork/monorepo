@@ -17,6 +17,7 @@ pub mod release;
 pub mod release_source;
 pub mod retry;
 pub mod rpc;
+pub mod runtime_libs;
 pub mod send;
 pub mod system;
 pub mod util;
@@ -45,3 +46,6 @@ pub fn init_logging() {
 /// own signature/structure verification. See the module for scope.
 #[cfg(test)]
 mod request_acceptance_tests;
+
+#[cfg(test)]
+mod test_binaries;

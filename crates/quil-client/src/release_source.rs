@@ -428,9 +428,18 @@ mod tests {
         sep: &str,
         signed: &[(usize, &quil_crypto::Ed448Signer)],
     ) -> Served {
+        served_as(b"node release".to_vec(), label, sep, signed)
+    }
+
+    /// [`served_with`], its binary `bin`.
+    fn served_as(
+        bin: Vec<u8>,
+        label: Option<&str>,
+        sep: &str,
+        signed: &[(usize, &quil_crypto::Ed448Signer)],
+    ) -> Served {
         use sha3::{Digest, Sha3_256};
         let base = release::release_filename(system::RELEASE_TYPE_NODE, "2.1.0.25").unwrap();
-        let bin = b"node release".to_vec();
         let digest = format!(
             "SHA3-256({})={sep}{}\n",
             label.unwrap_or(&base),
@@ -573,6 +582,93 @@ mod tests {
         );
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         assert_eq!(release::verify_installed_with(&bin, &keys, 1).unwrap(), 1);
+    }
+
+    /// An update to a release this host lacks a shared library for is
+    /// refused: the link keeps the release it linked, which stays as it
+    /// was, and the error names the library. Linked, the node would not
+    /// start at its next restart, failing with only the loader's error.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_update_missing_a_shared_library_keeps_the_linked_release() {
+        let (signer, keys) = signers(&[7]);
+        let bin = crate::test_binaries::elf_missing_a_library();
+        let served = served_as(bin, None, " ", &[(1, &signer[0])]);
+        let source = loopback_source(serve(served.files.clone()).await, &keys, 1);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let stored = ReleaseSource::custom("https://releases.example.org", &keys, None).unwrap();
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        store_at(&path, Some(stored), &root_only, &[]).unwrap();
+        let running = release::release_filename(system::RELEASE_TYPE_NODE, "2.1.0.24").unwrap();
+        let running = root.join("bin/node/2.1.0.24").join(running);
+        std::fs::create_dir_all(running.parent().unwrap()).unwrap();
+        std::fs::write(&running, b"running release").unwrap();
+        let link = root.join("quilibrium-node");
+        std::os::unix::fs::symlink(&running, &link).unwrap();
+
+        let result = release::download_and_install_in(
+            &source,
+            &root.join("bin"),
+            system::RELEASE_TYPE_NODE,
+            "2.1.0.25",
+            &link,
+            false,
+            &root_only,
+        )
+        .await
+        .map(|installed| installed.path);
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            running,
+            "linked_missing_library: {result:?}"
+        );
+        assert_eq!(std::fs::read(&running).unwrap(), b"running release");
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("libQ.so.6"), "{err}");
+    }
+
+    /// A release refused for a missing shared library stays installed,
+    /// unlinked, and the next run refuses it before fetching it again, so
+    /// the auto-update job does not download it every ten minutes; the
+    /// second source here no longer serves the binary.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_release_refused_for_a_missing_library_is_not_fetched_again() {
+        let (signer, keys) = signers(&[7]);
+        let bin = crate::test_binaries::elf_missing_a_library();
+        let served = served_as(bin, None, " ", &[(1, &signer[0])]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let stored = ReleaseSource::custom("https://releases.example.org", &keys, None).unwrap();
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        store_at(&path, Some(stored), &root_only, &[]).unwrap();
+        let link = root.join("quilibrium-node");
+        let mut without_binary = served.files.clone();
+        without_binary.remove(&served.base);
+        let mut refusals = Vec::new();
+        for files in [served.files.clone(), without_binary] {
+            let source = loopback_source(serve(files).await, &keys, 1);
+            let result = release::download_and_install_in(
+                &source,
+                &root.join("bin"),
+                system::RELEASE_TYPE_NODE,
+                "2.1.0.25",
+                &link,
+                false,
+                &root_only,
+            )
+            .await
+            .map(|installed| installed.path);
+            refusals.push(format!("{:#}", result.unwrap_err()));
+        }
+        assert!(refusals[0].contains("libQ.so.6"), "{}", refusals[0]);
+        assert!(
+            refusals[1].contains("libQ.so.6"),
+            "refused_release_fetched_again: {}",
+            refusals[1]
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err(), "linked");
     }
 
     /// Signed by a key the source does not name: refused, nothing written.
