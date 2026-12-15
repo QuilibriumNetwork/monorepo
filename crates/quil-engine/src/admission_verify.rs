@@ -881,7 +881,11 @@ impl AdmissionQueue {
                 // the finalized frames this node holds: admit this one too.
                 break;
             } else {
-                state.window.dropped += 1;
+                // A seat prewarm is offered again once there is room: a
+                // refusal, not a drop.
+                if lane != Lane::Seat {
+                    state.window.dropped += 1;
+                }
                 return false;
             }
         }
@@ -2548,6 +2552,39 @@ mod tests {
         );
         while queue.run_one() {}
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A seat prewarm the queue has no room for is offered again later,
+    /// once a second while a fetch waited for room: each refusal is no
+    /// drop, so the summary's dropped counts only what left the queue.
+    #[test]
+    fn a_seat_prewarm_refused_for_room_counts_as_no_drop() {
+        let queue = warm_queue(2, 1 << 20, 8);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ok = || job(&runs, verified());
+        assert!(queue.offer([0xf1; 32], 10, 1, ok(), true));
+        assert!(queue.offer_warmup([1; 32], 10, 1, ok(), b"live", 5));
+        let run = queue.begin_seat_prewarm(b"a");
+        let offers = 20;
+        for _ in 0..offers {
+            assert_eq!(
+                queue.offer_seat([0x51; 32], 10, 1, ok(), &run, 5),
+                SeatOffer::Full
+            );
+        }
+        let stats = queue.stats();
+        assert_eq!(
+            (
+                stats.dropped,
+                stats.seat_prewarms,
+                stats.seat_prewarms_dropped
+            ),
+            (0, 0, 0),
+            "TAG-REFUSALS-DROPPED: {offers} offers of one seat prewarm the full queue refused \
+             counted as drops"
+        );
+        while queue.run_one() {}
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     /// A warm-up still queued after its time to live is dropped; offered
