@@ -638,9 +638,22 @@ pub(crate) async fn start(
                 tokio::select! {
                     _ = token.cancelled() => break,
                     _ = tick.tick() => {
-                        let rss = crate::mem_stats::process_memory()
+                        let proc_mem = crate::mem_stats::process_memory();
+                        let rss = proc_mem
                             .map(|m| crate::mem_stats::fmt_mb(m.rss_bytes))
                             .unwrap_or_else(|| "?".to_string());
+                        // Memory outside rss_mb, as the master's "memory
+                        // snapshot" gives it; omitted where the OS does not
+                        // report it.
+                        let footprint = proc_mem
+                            .and_then(|m| m.footprint_bytes)
+                            .map(crate::mem_stats::fmt_mb);
+                        let compressed = proc_mem
+                            .and_then(|m| m.compressed_bytes)
+                            .map(crate::mem_stats::fmt_mb);
+                        let swap = proc_mem
+                            .and_then(|m| m.swap_bytes)
+                            .map(crate::mem_stats::fmt_mb);
                         let dbm = db_for_mem.memory_usage();
                         // Releases a published generation's store snapshot
                         // past its window when this worker no longer
@@ -658,6 +671,9 @@ pub(crate) async fn start(
                             info!(
                                 core_id,
                                 rss_mb = %rss,
+                                footprint_mb = footprint,
+                                compressed_mb = compressed,
+                                swap_mb = swap,
                                 allocated_mb = %crate::mem_stats::fmt_mb(j.allocated),
                                 resident_mb = %crate::mem_stats::fmt_mb(j.resident),
                                 retained_mb = %crate::mem_stats::fmt_mb(j.retained),
@@ -682,6 +698,9 @@ pub(crate) async fn start(
                             info!(
                                 core_id,
                                 rss_mb = %rss,
+                                footprint_mb = footprint,
+                                compressed_mb = compressed,
+                                swap_mb = swap,
                                 rocksdb_mb = %crate::mem_stats::fmt_mb(dbm.total()),
                                 replica_loads_mb = %replica_loads,
                                 replica_loads_peak_mb = %replica_loads_peak,
