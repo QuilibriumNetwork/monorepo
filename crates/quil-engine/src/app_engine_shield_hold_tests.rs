@@ -31,7 +31,7 @@ pub(super) enum Proofs {
 }
 
 /// What a proof holds for the [`Proofs::Refuting`] worker to reject it.
-const REFUTED_PROOF: &[u8] = b"REFUTEDPROOF";
+pub(super) const REFUTED_PROOF: &[u8] = b"REFUTEDPROOF";
 
 pub(super) struct Rig {
     pub(super) engine: AppConsensusEngine,
@@ -203,7 +203,7 @@ pub(super) fn turn(leader: &AppLeaderProvider, rank: u64) {
 }
 
 /// A shard of the QUIL token holding addresses with the top bit `high`.
-fn half(high: bool) -> Vec<u8> {
+pub(super) fn half(high: bool) -> Vec<u8> {
     quil_forest::encode_shard_bit_path(&quil_execution::domains::QUIL_TOKEN, &[high])
 }
 
@@ -301,6 +301,15 @@ fn formed_batch_shield(
     rig: &Rig,
     owner: [u8; quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES],
 ) -> Vec<u8> {
+    formed_batch_shield_with(rig, owner, &[])
+}
+
+/// [`formed_batch_shield`] with its proof told apart by `proof_tail`.
+pub(super) fn formed_batch_shield_with(
+    rig: &Rig,
+    owner: [u8; quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES],
+    proof_tail: &[u8],
+) -> Vec<u8> {
     use quil_lattice_ct::confidential::{
         shield::{BatchShield, BatchShieldStatement, ShieldSource},
         transfer::{parameter_context, Output, MEMO_BYTES},
@@ -312,6 +321,7 @@ fn formed_batch_shield(
     let context = parameter_context(&network(), &application);
     let mut proof = vec![0; 40];
     proof[..8].copy_from_slice(b"QPF6\0\0\0\0");
+    proof[8..8 + proof_tail.len()].copy_from_slice(proof_tail);
     let statement = BatchShieldStatement {
         network: network(),
         application,

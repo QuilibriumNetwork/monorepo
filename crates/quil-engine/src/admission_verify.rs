@@ -10,11 +10,14 @@
 //! computed: proposals then carry operations whose verdicts are cached, and
 //! materializing them verifies nothing.
 //!
-//! Three lanes, verified in this order. Submissions a finalized frame waits
+//! Four lanes, verified in this order. Submissions a finalized frame waits
 //! on ([`AdmissionQueue::offer`] with `front`), in the order frames asked for
 //! them. Then vote-time warm-ups of a proposal's long operations
 //! ([`AdmissionQueue::offer_warmup`]): speculative, since the proposal may
-//! never finalize. Then the rest, oldest first. Every member receives a
+//! never finalize. Then a joining worker's seat prewarm
+//! ([`AdmissionQueue::offer_seat`]): the submissions of the frames its
+//! replay of its predecessor session must materialize before its own session
+//! starts. Then the rest, oldest first. Every member receives a
 //! submission at about the same time and verifies in the same order, so the
 //! members finish it at about the same time and a proposal carrying it right
 //! after its leader verified it finds the others ready. The queue verifies up
@@ -48,7 +51,12 @@
 //! ([`AdmissionQueue::end_warmups`]); a warm-up a finalized frame then needs
 //! is offered again by that frame and joins the frames' lane. A warm-up of a
 //! proposal that never finalizes therefore holds at most one queue thread for
-//! one verification. A submission a frame waits on is never dropped for the
+//! one verification. Seat prewarms are bounded by [`MAX_SEAT_PREWARMS`]
+//! (further offers are refused: the replay needs the earliest first), never
+//! push out a warm-up or a submission a frame waits on, go before both at the
+//! bounds, and are dropped once queued for [`SEAT_PREWARM_TTL`], once their
+//! shard materialized their frame, or once their prewarm ends
+//! ([`AdmissionQueue::end_seat_prewarm`]). A submission a frame waits on is never dropped for the
 //! bounds (frames waiting are bounded by the frames this node holds: only
 //! finalized frames wait, besides one bundle per shard that its proposals
 //! held past their hold bound) and is retried while the worker is busy, at
@@ -82,6 +90,12 @@ pub const MAX_WARMUPS: usize = 16;
 /// A warm-up still queued after this is dropped: its proposal's view has
 /// long ended, and if the proposal finalized, its frame asked for it.
 pub const WARMUP_TTL: Duration = Duration::from_secs(120);
+/// Seat prewarm submissions queued at once ([`AdmissionQueue::offer_seat`]).
+pub const MAX_SEAT_PREWARMS: usize = 32;
+/// A seat prewarm submission still queued after this is dropped: a joiner's
+/// session starts minutes after its seat shows, and its replay then asks for
+/// what it still needs.
+pub const SEAT_PREWARM_TTL: Duration = Duration::from_secs(900);
 /// Attempts per submission no frame waits on whose verification found no
 /// worker slot.
 const MAX_ATTEMPTS: u8 = 3;
@@ -136,11 +150,15 @@ pub fn verifying_for_frame() -> bool {
     FOR_FRAME.with(Cell::get)
 }
 
-/// The proposal a warm-up was queued for.
+/// The proposal a warm-up was queued for, or the predecessor frame a seat
+/// prewarm was.
 struct Warm {
     shard: Vec<u8>,
     frame: u64,
     expires: Instant,
+    /// The seat prewarm run that queued it ([`AdmissionQueue::begin_seat_prewarm`]);
+    /// `None` for a warm-up.
+    run: Option<u64>,
 }
 
 struct Item {
@@ -149,8 +167,10 @@ struct Item {
     attempts: u8,
     operations: usize,
     job: AdmissionJob,
-    /// Set for a vote-time warm-up no frame waits on yet.
+    /// Set for a vote-time warm-up or a seat prewarm no frame waits on yet.
     warm: Option<Warm>,
+    /// A seat prewarm ([`Lane::Seat`]): queued behind the warm-ups.
+    seat: bool,
     /// An arrival on a shard not designated to propose it, queued behind
     /// the designated ones ([`Lane::Undesignated`]).
     undesignated: bool,
@@ -166,6 +186,10 @@ pub struct AdmissionStats {
     /// Warm-ups queued, and those dropped (bound, age, frame materialized).
     pub warmups: usize,
     pub warmups_dropped: usize,
+    /// Seat prewarms queued, and those dropped (bounds, age, frame
+    /// materialized, prewarm ended).
+    pub seat_prewarms: usize,
+    pub seat_prewarms_dropped: usize,
     pub counts: PreverifyCounts,
     /// Arrivals not queued because they need no verification: the collector
     /// already held them or a finalized frame consumed them, they fail
@@ -219,6 +243,9 @@ struct State {
     /// longer matches was carried, or queued again later).
     undesignated: HashMap<[u8; 32], (Instant, f64)>,
     undesignated_order: VecDeque<([u8; 32], Instant)>,
+    /// Shard filter → its running seat prewarm, and the last run begun.
+    seat_runs: HashMap<Vec<u8>, u64>,
+    last_seat_run: u64,
 }
 
 impl State {
@@ -260,15 +287,24 @@ impl State {
         self.queue
             .iter()
             .skip(self.wanted_queued())
-            .take_while(|item| item.warm.is_some())
+            .take_while(|item| item.warm.is_some() && !item.seat)
             .count()
     }
 
-    /// Queued designated arrivals: right behind the warm-ups.
-    fn arrivals_queued(&self) -> usize {
+    /// Queued seat prewarms: right behind the warm-ups.
+    fn seat_queued(&self) -> usize {
         self.queue
             .iter()
             .skip(self.wanted_queued() + self.warm_queued())
+            .take_while(|item| item.seat)
+            .count()
+    }
+
+    /// Queued designated arrivals: right behind the seat prewarms.
+    fn arrivals_queued(&self) -> usize {
+        self.queue
+            .iter()
+            .skip(self.wanted_queued() + self.warm_queued() + self.seat_queued())
             .take_while(|item| !item.undesignated)
             .count()
     }
@@ -276,15 +312,25 @@ impl State {
     /// Queue `item` behind the submissions frames already wait on.
     fn queue_wanted(&mut self, mut item: Item) {
         item.warm = None;
+        item.seat = false;
         item.undesignated = false;
         let at = self.wanted_queued();
         self.queue.insert(at, item);
     }
 
-    /// Queue warm-up `item` behind the others, ahead of arrivals.
+    /// Queue warm-up `item` behind the others, ahead of seat prewarms.
     fn queue_warm(&mut self, mut item: Item) {
+        item.seat = false;
         item.undesignated = false;
         let at = self.wanted_queued() + self.warm_queued();
+        self.queue.insert(at, item);
+    }
+
+    /// Queue seat prewarm `item` behind the others, ahead of arrivals.
+    fn queue_seat(&mut self, mut item: Item) {
+        item.seat = true;
+        item.undesignated = false;
+        let at = self.wanted_queued() + self.warm_queued() + self.seat_queued();
         self.queue.insert(at, item);
     }
 
@@ -294,7 +340,10 @@ impl State {
         if item.undesignated {
             self.queue.push_back(item);
         } else {
-            let at = self.wanted_queued() + self.warm_queued() + self.arrivals_queued();
+            let at = self.wanted_queued()
+                + self.warm_queued()
+                + self.seat_queued()
+                + self.arrivals_queued();
             self.queue.insert(at, item);
         }
     }
@@ -347,13 +396,17 @@ impl State {
         }
     }
 
-    /// Whether warm-up `warm` is still worth verifying at `now`.
+    /// Whether warm-up or seat prewarm `warm` is still worth verifying at
+    /// `now`: a seat prewarm only while its run goes on.
     fn warm_live(&self, warm: &Warm, now: Instant) -> bool {
         now < warm.expires
             && self
                 .ended
                 .get(&warm.shard)
                 .is_none_or(|ended| *ended < warm.frame)
+            && warm
+                .run
+                .is_none_or(|run| self.seat_runs.get(&warm.shard) == Some(&run))
     }
 
     /// Remove the queued item at `index` (dropped, not verified).
@@ -362,7 +415,9 @@ impl State {
             self.bytes -= dropped.bytes;
             self.pending.remove(&dropped.digest);
             self.window.dropped += 1;
-            if dropped.warm.is_some() {
+            if dropped.seat {
+                self.window.seat_prewarms_dropped += 1;
+            } else if dropped.warm.is_some() {
                 self.window.warmups_dropped += 1;
             }
             // Not verified: an undesignated arrival dropped costs nothing,
@@ -371,11 +426,11 @@ impl State {
         }
     }
 
-    /// Drop the queued warm-ups no longer worth verifying.
+    /// Drop the queued warm-ups and seat prewarms no longer worth verifying.
     fn prune_warm(&mut self, now: Instant) {
         let start = self.wanted_queued();
         let mut index = start;
-        while index < start + self.warm_queued() {
+        while index < start + self.warm_queued() + self.seat_queued() {
             let live = self.queue[index]
                 .warm
                 .as_ref()
@@ -401,6 +456,8 @@ enum Lane {
     Frame,
     /// A vote-time warm-up.
     Warm,
+    /// A joining worker's seat prewarm.
+    Seat,
     /// Everything else: arrivals on their designated shard, and what
     /// proposals offer.
     Arrival,
@@ -614,8 +671,95 @@ impl AdmissionQueue {
             shard: shard.to_vec(),
             frame,
             expires: Instant::now() + self.warmup_ttl,
+            run: None,
         };
         self.offer_in(digest, bytes, operations, job, Lane::Warm, Some(warm))
+    }
+
+    /// Queue a joining worker's seat prewarm of a submission of `frame` of
+    /// `shard`, which its replay of its predecessor session materializes
+    /// before its session starts: behind the warm-ups, ahead of arrivals,
+    /// at most [`MAX_SEAT_PREWARMS`], dropped once queued for
+    /// [`SEAT_PREWARM_TTL`], once the shard materialized `frame`
+    /// ([`Self::end_warmups`]) or once the prewarm ends
+    /// ([`Self::end_seat_prewarm`]), and retried [`MAX_ATTEMPTS`] times while
+    /// the worker is busy. A queued arrival moves up to it; a warm-up or a
+    /// submission a frame waits on stays where it is. Refused once `run`
+    /// ([`Self::begin_seat_prewarm`]) ended, checked under the queue's lock:
+    /// a fetch still offering after its prewarm ended queues nothing.
+    pub fn offer_seat(
+        self: &Arc<Self>,
+        digest: [u8; 32],
+        bytes: usize,
+        operations: usize,
+        job: AdmissionJob,
+        run: &SeatRun,
+        frame: u64,
+    ) -> SeatOffer {
+        let warm = Warm {
+            shard: run.shard.clone(),
+            frame,
+            expires: Instant::now() + SEAT_PREWARM_TTL,
+            run: Some(run.id),
+        };
+        {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.failed(&digest) >= MAX_FAILURES
+                || bytes > self.max_bytes
+                || !state.warm_live(&warm, Instant::now())
+            {
+                return SeatOffer::Refused;
+            }
+            if state.pending.contains(&digest) {
+                drop(state);
+                self.offer_in(digest, bytes, operations, job, Lane::Seat, Some(warm));
+                return SeatOffer::Pending;
+            }
+        }
+        if self.offer_in(digest, bytes, operations, job, Lane::Seat, Some(warm)) {
+            SeatOffer::Queued
+        } else {
+            SeatOffer::Full
+        }
+    }
+
+    /// A seat prewarm of `shard` begins, ending any earlier one: the run
+    /// its offers name ([`Self::offer_seat`]).
+    pub fn begin_seat_prewarm(&self, shard: &[u8]) -> SeatRun {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.last_seat_run += 1;
+        let id = state.last_seat_run;
+        state.seat_runs.insert(shard.to_vec(), id);
+        state.prune_warm(Instant::now());
+        SeatRun {
+            shard: shard.to_vec(),
+            id,
+        }
+    }
+
+    /// Seat prewarm `run` ended: later offers of it are refused and its
+    /// queued submissions dropped. Their count.
+    pub fn end_seat_prewarm(&self, run: &SeatRun) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.seat_runs.get(&run.shard) == Some(&run.id) {
+            state.seat_runs.remove(&run.shard);
+        }
+        let start = state.wanted_queued() + state.warm_queued();
+        let mut index = start;
+        let mut dropped = 0;
+        while index < start + state.seat_queued() {
+            let of_run = state.queue[index]
+                .warm
+                .as_ref()
+                .is_some_and(|warm| warm.shard == run.shard && warm.run == Some(run.id));
+            if of_run {
+                state.drop_at(index);
+                dropped += 1;
+            } else {
+                index += 1;
+            }
+        }
+        dropped
     }
 
     /// Queue an arrival on a shard not designated to propose it
@@ -705,23 +849,31 @@ impl AdmissionQueue {
             let oldest = state.wanted_queued();
             state.drop_at(oldest);
         }
+        if lane == Lane::Seat && state.seat_queued() >= MAX_SEAT_PREWARMS {
+            // The replay needs the earliest first: refused, offered again.
+            return false;
+        }
         while !state.queue.is_empty()
             && (state.queue.len() >= self.max_bundles || state.bytes + bytes > self.max_bytes)
         {
             let frames = state.wanted_queued();
             let warming = state.warm_queued();
+            let seating = state.seat_queued();
             let arriving = state.arrivals_queued();
-            if frames + warming + arriving < state.queue.len() {
+            if frames + warming + seating + arriving < state.queue.len() {
                 // The oldest undesignated arrival goes first.
-                state.drop_at(frames + warming + arriving);
+                state.drop_at(frames + warming + seating + arriving);
             } else if lane == Lane::Undesignated {
                 // It never pushes out what this node's shards propose.
                 state.window.dropped += 1;
                 return false;
             } else if arriving > 0 {
                 // Then the oldest arrival.
-                state.drop_at(frames + warming);
-            } else if lane != Lane::Arrival && warming > 0 {
+                state.drop_at(frames + warming + seating);
+            } else if matches!(lane, Lane::Frame | Lane::Warm) && seating > 0 {
+                // Then the newest seat prewarm, for a frame or a warm-up.
+                state.drop_at(frames + warming + seating - 1);
+            } else if matches!(lane, Lane::Frame | Lane::Warm) && warming > 0 {
                 // Then the oldest warm-up, for a frame or a newer warm-up.
                 state.drop_at(frames);
             } else if lane == Lane::Frame {
@@ -729,7 +881,11 @@ impl AdmissionQueue {
                 // the finalized frames this node holds: admit this one too.
                 break;
             } else {
-                state.window.dropped += 1;
+                // A seat prewarm is offered again once there is room: a
+                // refusal, not a drop.
+                if lane != Lane::Seat {
+                    state.window.dropped += 1;
+                }
                 return false;
             }
         }
@@ -740,6 +896,7 @@ impl AdmissionQueue {
             operations,
             job,
             warm,
+            seat: lane == Lane::Seat,
             undesignated: lane == Lane::Undesignated,
         };
         match lane {
@@ -750,6 +907,10 @@ impl AdmissionQueue {
             Lane::Warm => {
                 state.window.warmups += 1;
                 state.queue_warm(item);
+            }
+            Lane::Seat => {
+                state.window.seat_prewarms += 1;
+                state.queue_seat(item);
             }
             Lane::Arrival => state.queue_arrival(item),
             Lane::Undesignated => {
@@ -813,13 +974,28 @@ impl AdmissionQueue {
             }
             Lane::Warm => {
                 let Some(index) = index else { return };
-                if state.queue[index].warm.is_some() {
+                if state.queue[index].warm.is_some() && !state.queue[index].seat {
                     state.queue[index].warm = warm;
                 } else if state.warm_queued() < self.max_warmups {
                     if let Some(mut item) = state.queue.remove(index) {
                         item.warm = warm;
                         state.window.warmups += 1;
                         state.queue_warm(item);
+                    }
+                }
+            }
+            Lane::Seat => {
+                // A queued arrival moves up to the seat prewarms; a warm-up
+                // or a seat prewarm stays.
+                let Some(index) = index.filter(|index| state.queue[*index].warm.is_none()) else {
+                    return;
+                };
+                if state.seat_queued() < MAX_SEAT_PREWARMS {
+                    if let Some(mut item) = state.queue.remove(index) {
+                        item.warm = warm;
+                        state.undesignated.remove(&digest);
+                        state.window.seat_prewarms += 1;
+                        state.queue_seat(item);
                     }
                 }
             }
@@ -921,11 +1097,16 @@ impl AdmissionQueue {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.window.counts.add(counts);
         let wanted = state.wanted.contains(&item.digest);
-        // A warm-up no frame waits on goes back only while worth verifying,
-        // and within the warm-up bound.
+        // A warm-up or seat prewarm no frame waits on goes back only while
+        // worth verifying, and within its lane's bound.
         let warm_back = match item.warm.as_ref() {
             Some(warm) if !wanted => {
-                state.warm_live(warm, now) && state.warm_queued() < self.max_warmups
+                state.warm_live(warm, now)
+                    && if item.seat {
+                        state.seat_queued() < MAX_SEAT_PREWARMS
+                    } else {
+                        state.warm_queued() < self.max_warmups
+                    }
             }
             _ => true,
         };
@@ -954,7 +1135,11 @@ impl AdmissionQueue {
             // A warm-up whose proposal's time passed: left to the frame that
             // needs it, if one does.
             state.finish(&item.digest);
-            state.window.warmups_dropped += 1;
+            if item.seat {
+                state.window.seat_prewarms_dropped += 1;
+            } else {
+                state.window.warmups_dropped += 1;
+            }
         } else if failures > 0 {
             // Failed in the worker (counted above): try again after the
             // rest of its lane.
@@ -962,6 +1147,8 @@ impl AdmissionQueue {
             state.bytes += item.bytes;
             if wanted {
                 state.queue_wanted(item);
+            } else if item.seat {
+                state.queue_seat(item);
             } else if item.warm.is_some() {
                 state.queue_warm(item);
             } else {
@@ -973,6 +1160,7 @@ impl AdmissionQueue {
             state.bytes += item.bytes;
             state.queue.push_front(Item {
                 warm: None,
+                seat: false,
                 undesignated: false,
                 ..item
             });
@@ -984,7 +1172,9 @@ impl AdmissionQueue {
                 attempts: item.attempts + 1,
                 ..item
             };
-            if item.warm.is_some() {
+            if item.seat {
+                state.queue_seat(item);
+            } else if item.warm.is_some() {
                 state.queue_warm(item);
             } else {
                 state.queue_arrival(item);
@@ -1048,9 +1238,12 @@ impl AdmissionQueue {
             released = window.released,
             warmups = window.warmups,
             warmups_dropped = window.warmups_dropped,
+            seat_prewarms = window.seat_prewarms,
+            seat_prewarms_dropped = window.seat_prewarms_dropped,
             pending = state.queue.len(),
             frames_waiting = state.wanted_queued(),
             warming = state.warm_queued(),
+            seat_prewarming = state.seat_queued(),
             threads = state.threads,
             arrival_skipped = window.arrival_skipped,
             arrival_over_budget = window.arrival_over_budget,
@@ -1066,7 +1259,9 @@ impl AdmissionQueue {
             interval_secs = SUMMARY_INTERVAL.as_secs(),
             "confidential proof admission summary: proofs of arriving submissions verified before a frame \
              carries them, those finalized frames wait on first, then vote-time warm-ups (bounded, dropped \
-             when their proposal's time passed), then arrivals on their designated shard, then arrivals on \
+             when their proposal's time passed), then a joining worker's seat prewarm of its predecessor \
+             session's frames (bounded, dropped when its session starts or its seat goes), then arrivals on \
+             their designated shard, then arrivals on \
              this node's other shards (within half the arrival budget; unneeded: no frame of this node \
              carried them within unneeded_after_secs, worker time spent for nothing); dropped ones, and \
              arrivals past the budget or needing no verification (skipped), verify when a proposal or frame \
@@ -1329,6 +1524,46 @@ pub fn offer_frame_submission(
         return false;
     };
     queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
+}
+
+/// A running seat prewarm of a shard ([`AdmissionQueue::begin_seat_prewarm`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatRun {
+    shard: Vec<u8>,
+    id: u64,
+}
+
+/// What became of a seat prewarm offer ([`AdmissionQueue::offer_seat`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatOffer {
+    /// Queued now.
+    Queued,
+    /// Already queued or verifying.
+    Pending,
+    /// No room in the seat lane or the queue: offer it again later.
+    Full,
+    /// Never worth queueing: released, past the byte bound, or of a frame
+    /// its shard already materialized.
+    Refused,
+}
+
+/// [`offer_frame_submission`] for seat prewarm `run` of `frame` of its
+/// shard, anchored at GLOBAL frame `anchor`, as its replay will execute it
+/// ([`AdmissionQueue::offer_seat`]). The offer and the submission's
+/// confidential operations; `None` without any.
+pub fn offer_seat_submission(
+    queue: &Arc<AdmissionQueue>,
+    exec: &Arc<quil_execution::ExecutionEngineManager>,
+    application: &[u8],
+    canonical: &[u8],
+    anchor: Option<u64>,
+    run: &SeatRun,
+    frame: u64,
+) -> Option<(SeatOffer, usize)> {
+    let executing = quil_execution::manager::ExecutingFrame::App(anchor);
+    let (operations, digest, job) = submission_job(exec, application, canonical, executing)?;
+    let offer = queue.offer_seat(digest, canonical.len(), operations, job, run, frame);
+    Some((offer, operations))
 }
 
 /// What became of a confidential submission when it reached this node, for
@@ -2132,6 +2367,224 @@ mod tests {
         assert_eq!(order(&queue), vec![[2; 32], [3; 32], [4; 32]]);
         while queue.run_one() {}
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// A joiner's seat prewarm queues behind the submissions frames wait on
+    /// and the vote-time warm-ups, ahead of arrivals. Past the bounds it takes
+    /// an arrival's room but never a warm-up's or a frame's, which take the
+    /// newest seat prewarm's room in turn; past its own bound it is refused,
+    /// to be offered again. An arrival it offers moves up to it.
+    #[test]
+    fn seat_prewarms_queue_behind_frames_and_warm_ups_and_never_push_them_out() {
+        let queue = warm_queue(4, 1 << 20, 8);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ok = || job(&runs, verified());
+        let seat = |queue: &Arc<AdmissionQueue>, run: &SeatRun, digest: [u8; 32], frame: u64| {
+            queue.offer_seat(digest, 10, 1, ok(), run, frame)
+        };
+        let run = queue.begin_seat_prewarm(b"shard");
+        assert!(queue.offer([0xa1; 32], 10, 1, ok(), false));
+        assert_eq!(seat(&queue, &run, [0x51; 32], 211), SeatOffer::Queued);
+        assert!(queue.offer_warmup([1; 32], 10, 1, ok(), b"live", 5));
+        assert!(queue.offer([0xf1; 32], 10, 1, ok(), true));
+        assert_eq!(
+            order(&queue),
+            vec![[0xf1; 32], [1; 32], [0x51; 32], [0xa1; 32]],
+            "TAG-SEAT-AHEAD: a seat prewarm goes behind frames and warm-ups, ahead of arrivals"
+        );
+        assert_eq!(
+            seat(&queue, &run, [0x52; 32], 212),
+            SeatOffer::Queued,
+            "a seat prewarm takes an arrival's room"
+        );
+        assert_eq!(
+            seat(&queue, &run, [0x53; 32], 213),
+            SeatOffer::Full,
+            "TAG-WARM-PUSHED: a seat prewarm took a warm-up's room"
+        );
+        assert!(
+            queue.pending(&[1; 32]) && queue.pending(&[0xf1; 32]),
+            "TAG-WARM-PUSHED: a seat prewarm pushed out a warm-up or a frame's submission"
+        );
+        assert_eq!(seat(&queue, &run, [0x52; 32], 212), SeatOffer::Pending);
+        assert!(queue.offer_warmup([2; 32], 10, 1, ok(), b"live", 5));
+        assert_eq!(
+            order(&queue),
+            vec![[0xf1; 32], [1; 32], [2; 32], [0x51; 32]],
+            "a warm-up takes the newest seat prewarm's room"
+        );
+        assert!(queue.offer([0xf2; 32], 10, 1, ok(), true));
+        assert_eq!(
+            order(&queue),
+            vec![[0xf1; 32], [0xf2; 32], [1; 32], [2; 32]]
+        );
+        assert_eq!(queue.stats().seat_prewarms_dropped, 2);
+        while queue.run_one() {}
+
+        let queue = warm_queue(256, 1 << 20, 8);
+        let run = queue.begin_seat_prewarm(b"shard");
+        for n in 0..MAX_SEAT_PREWARMS {
+            assert_eq!(
+                seat(&queue, &run, [n as u8; 32], n as u64 + 1),
+                SeatOffer::Queued
+            );
+        }
+        assert_eq!(
+            seat(&queue, &run, [0xee; 32], 999),
+            SeatOffer::Full,
+            "TAG-SEAT-UNBOUNDED: {} seat prewarms queued past the seat bound",
+            MAX_SEAT_PREWARMS + 1
+        );
+        assert!(queue.offer_warmup([0xd1; 32], 10, 1, ok(), b"live", 5));
+        assert!(queue.offer([0xa1; 32], 10, 1, ok(), false));
+        assert!(queue.offer([0xa2; 32], 10, 1, ok(), false));
+        assert!(queue.run_one() && queue.run_one());
+        assert_eq!(seat(&queue, &run, [0xa2; 32], 999), SeatOffer::Pending);
+        assert_eq!(
+            queue.queued_ahead(&[0xa2; 32]),
+            queue.queued_ahead(&[0xa1; 32]).map(|ahead| ahead - 1),
+            "an arrival offered as a seat prewarm moves up to them"
+        );
+    }
+
+    /// A seat prewarm is dropped once its shard materialized its frame, and
+    /// later offers of such a frame refused; ending a shard's prewarm drops
+    /// what it still queued, but not another shard's, nor one a frame now
+    /// waits on.
+    #[test]
+    fn seat_prewarms_end_with_their_prewarm_or_once_their_frame_materialized() {
+        let queue = warm_queue(16, 1 << 20, 8);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ok = || job(&runs, verified());
+        let (a, b) = (
+            queue.begin_seat_prewarm(b"a"),
+            queue.begin_seat_prewarm(b"b"),
+        );
+        for (digest, run, frame) in [
+            ([5; 32], &a, 5),
+            ([6; 32], &a, 6),
+            ([7; 32], &a, 7),
+            ([0xb5; 32], &b, 5),
+        ] {
+            assert_eq!(
+                queue.offer_seat(digest, 10, 1, ok(), run, frame),
+                SeatOffer::Queued
+            );
+        }
+        queue.end_warmups(b"a", 6);
+        assert_eq!(
+            order(&queue),
+            vec![[7; 32], [0xb5; 32]],
+            "TAG-MATERIALIZED-KEPT: seat prewarms of frames their shard materialized stayed queued"
+        );
+        assert_eq!(
+            queue.offer_seat([8; 32], 10, 1, ok(), &a, 6),
+            SeatOffer::Refused
+        );
+        assert!(!queue.offer([0xb5; 32], 10, 1, ok(), true));
+        assert_eq!(
+            queue.end_seat_prewarm(&a),
+            1,
+            "TAG-NOT-ENDED-QUEUE: an ended seat prewarm left its submissions queued"
+        );
+        assert_eq!(queue.end_seat_prewarm(&b), 0);
+        assert_eq!(order(&queue), vec![[0xb5; 32]]);
+        while queue.run_one() {}
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(queue.stats().seat_prewarms_dropped, 3);
+    }
+
+    /// A fetch caught between its prewarm's end and its abort, mid offer
+    /// loop or mid held retry, offers on: from the end its offers are
+    /// refused, checked under the queue's lock, and one of its submissions
+    /// verifying at the end, its worker busy, does not go back to the queue.
+    /// The shard's next prewarm queues again.
+    #[test]
+    fn an_ended_seat_prewarm_queues_nothing_more() {
+        let queue = warm_queue(16, 1 << 20, 8);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ok = || job(&runs, verified());
+        let run = queue.begin_seat_prewarm(b"a");
+        assert_eq!(
+            queue.offer_seat([1; 32], 10, 1, ok(), &run, 5),
+            SeatOffer::Queued
+        );
+        assert_eq!(queue.end_seat_prewarm(&run), 1);
+        assert_eq!(
+            queue.offer_seat([2; 32], 10, 1, ok(), &run, 6),
+            SeatOffer::Refused,
+            "TAG-QUEUED-AFTER-END: a seat prewarm's offer after its end was not refused"
+        );
+        assert!(
+            order(&queue).is_empty(),
+            "TAG-QUEUED-AFTER-END: an ended seat prewarm queued {} submissions",
+            order(&queue).len()
+        );
+
+        let busy_run = queue.begin_seat_prewarm(b"a");
+        let (ending, ended) = (Arc::downgrade(&queue), busy_run.clone());
+        let ends: AdmissionJob = Arc::new(move || {
+            if let Some(queue) = ending.upgrade() {
+                queue.end_seat_prewarm(&ended);
+            }
+            busy()
+        });
+        assert_eq!(
+            queue.offer_seat([3; 32], 10, 1, ends, &busy_run, 5),
+            SeatOffer::Queued
+        );
+        assert!(queue.run_one());
+        assert!(
+            order(&queue).is_empty() && !queue.pending(&[3; 32]),
+            "TAG-QUEUED-AFTER-END: a submission verifying as its seat prewarm ended went back to \
+             the queue"
+        );
+
+        let next = queue.begin_seat_prewarm(b"a");
+        assert_eq!(
+            queue.offer_seat([4; 32], 10, 1, ok(), &next, 5),
+            SeatOffer::Queued
+        );
+        assert_eq!(
+            queue.offer_seat([5; 32], 10, 1, ok(), &run, 5),
+            SeatOffer::Refused,
+            "TAG-QUEUED-AFTER-END: an ended run's offer queued once the shard's next began"
+        );
+        while queue.run_one() {}
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A seat prewarm the queue has no room for is offered again later,
+    /// once a second while a fetch waited for room: each refusal is no
+    /// drop, so the summary's dropped counts only what left the queue.
+    #[test]
+    fn a_seat_prewarm_refused_for_room_counts_as_no_drop() {
+        let queue = warm_queue(2, 1 << 20, 8);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ok = || job(&runs, verified());
+        assert!(queue.offer([0xf1; 32], 10, 1, ok(), true));
+        assert!(queue.offer_warmup([1; 32], 10, 1, ok(), b"live", 5));
+        let run = queue.begin_seat_prewarm(b"a");
+        let offers = 20;
+        for _ in 0..offers {
+            assert_eq!(
+                queue.offer_seat([0x51; 32], 10, 1, ok(), &run, 5),
+                SeatOffer::Full
+            );
+        }
+        let stats = queue.stats();
+        assert_eq!(
+            (
+                stats.dropped,
+                stats.seat_prewarms,
+                stats.seat_prewarms_dropped
+            ),
+            (0, 0, 0),
+            "TAG-REFUSALS-DROPPED: {offers} offers of one seat prewarm the full queue refused \
+             counted as drops"
+        );
+        while queue.run_one() {}
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     /// A warm-up still queued after its time to live is dropped; offered
