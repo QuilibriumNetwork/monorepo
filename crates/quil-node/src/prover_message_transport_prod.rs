@@ -2062,7 +2062,13 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         // disabled publishing must not turn archive rejection into success.
         if publish_bs {
             if let Err(ref e) = bs_result {
-                warn!(error = %e, "BlossomSub publish failed for prover message");
+                if let Some(attempts) = quil_engine::bounded_warn::due(
+                    "BlossomSub publish failed for prover message",
+                    &[],
+                    &[],
+                ) {
+                    warn!(attempts, error = %e, "BlossomSub publish failed for prover message");
+                }
             }
         }
 
@@ -2198,16 +2204,29 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                      refused it asking for a retry or refused the connection)"
                 );
             } else {
-                warn!(
-                    kind,
-                    archive_count,
-                    publish_bs,
-                    "no archive accepted submission — message likely dropped"
-                );
+                if let Some(attempts) = quil_engine::bounded_warn::due(
+                    "no archive accepted submission — message likely",
+                    &[],
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        kind,
+                        archive_count,
+                        publish_bs,
+                        "no archive accepted submission — message likely dropped"
+                    );
+                }
             }
         }
         if archive_count == 0 && !publish_bs {
-            warn!("no archives discovered AND BlossomSub publish disabled — prover message has no delivery path");
+            if let Some(attempts) = quil_engine::bounded_warn::due(
+                "no archives discovered AND BlossomSub publish",
+                &[],
+                &[],
+            ) {
+                warn!(attempts, "no archives discovered AND BlossomSub publish disabled — prover message has no delivery path");
+            }
         }
 
         match outcome {

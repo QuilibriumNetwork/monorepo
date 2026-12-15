@@ -35,15 +35,18 @@ pub(crate) fn init(
     //   - non-archive nodes: wipe & let RocksDB recreate. State is
     //     recoverable from peers via hypersync.
     //   - archive nodes: refuse to wipe — that store is the canonical
-    //     copy and must be migrated, not deleted. Tell the user to
-    //     run the conversion tool.
+    //     copy and must be migrated, not deleted or synced again.
+    //     Tell the user how to convert it (`--import-db`).
     match quil_store::detect_store_format(&db_path) {
         quil_store::StoreFormat::Pebble => {
             if archive_mode {
                 return Err(anyhow::anyhow!(
                     "detected Go-Pebble store at {} but this node is in archive mode — \
-                     refusing to wipe. Run the Pebble→RocksDB conversion tool first, \
-                     or move the directory aside and re-hypersync from another archive.",
+                     refusing to open or wipe it. Keep this directory: it is the archive's \
+                     canonical copy. Convert it into a new, empty store directory: run a Go \
+                     node that has `--export-db` on this store and this node with `--import-db` on \
+                     the export, its `db.path` set to the new directory; then start with that \
+                     `db.path`.",
                     db_path.display()
                 ));
             }
@@ -139,4 +142,35 @@ pub(crate) fn init(
         shards_store,
         hg_store,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// An archive's Pebble store is the canonical copy: the refusal leaves it
+    /// untouched and names its conversion, never a new sync in its place.
+    #[test]
+    fn an_archive_is_told_to_convert_its_pebble_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = dir.path().join("OPTIONS-000001");
+        std::fs::write(&options, "[Version]\n  pebble_version=0.1\n").unwrap();
+        let mut config = quil_config::Config::default();
+        config.db.path = dir.path().to_str().unwrap().to_owned();
+        let Err(refusal) = super::init(&config, true) else {
+            panic!("an archive opened a Pebble store");
+        };
+        assert!(options.exists(), "the store was touched");
+        let refusal = refusal.to_string().replace(&config.db.path, "");
+        for advice in ["aside", "sync", "wipe it and"] {
+            assert!(
+                !refusal.contains(advice),
+                "PEBBLE-ADVICE: an archive is told to {advice}: {refusal}"
+            );
+        }
+        for step in ["Keep this directory", "--export-db", "--import-db"] {
+            assert!(
+                refusal.contains(step),
+                "PEBBLE-ADVICE: no {step}: {refusal}"
+            );
+        }
+    }
 }

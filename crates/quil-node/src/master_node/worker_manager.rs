@@ -184,11 +184,20 @@ pub(crate) fn mirror_shard_frame_to_clock_store(
             Ok(()) => {
                 let _ = txn.commit();
             }
-            Err(e) => warn!(
-                filter = %hex::encode(filter),
-                error = %e,
-                "mirror app-shard frame to master store failed"
-            ),
+            Err(e) => {
+                if let Some(attempts) = quil_engine::bounded_warn::due(
+                    "mirror app-shard frame to master store failed",
+                    filter,
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        filter = %hex::encode(filter),
+                        error = %e,
+                        "mirror app-shard frame to master store failed"
+                    );
+                }
+            }
         }
     }
     // Commit the latest-index pointer too — staging alone writes only the staged
@@ -202,11 +211,18 @@ pub(crate) fn mirror_shard_frame_to_clock_store(
             txn.as_ref(),
             false,
         ) {
-            warn!(
-                filter = %hex::encode(filter),
-                error = %e,
-                "commit mirrored app-shard frame head failed"
-            );
+            if let Some(attempts) = quil_engine::bounded_warn::due(
+                "commit mirrored app-shard frame head failed",
+                filter,
+                &[],
+            ) {
+                warn!(
+                    attempts,
+                    filter = %hex::encode(filter),
+                    error = %e,
+                    "commit mirrored app-shard frame head failed"
+                );
+            }
         } else {
             let _ = txn.commit();
         }
@@ -1379,8 +1395,10 @@ pub(crate) fn init(
                                                 )
                                                 .await
                                             {
-                                                warn!(core_id, filter = %hex::encode(&filter),
-                                                    error = %e, "shard proposal publish failed");
+                                                if let Some(attempts) = quil_engine::bounded_warn::due("shard proposal publish failed", &filter, &[]) {
+                                                    warn!(attempts, core_id, filter = %hex::encode(&filter),
+                                                        error = %e, "shard proposal publish failed");
+                                                }
                                             }
                                             Ok(())
                                         });
@@ -1410,8 +1428,10 @@ pub(crate) fn init(
                                                 )
                                                 .await
                                             {
-                                                warn!(core_id, filter = %hex::encode(&filter),
-                                                    error = %e, "full shard frame publish failed");
+                                                if let Some(attempts) = quil_engine::bounded_warn::due("full shard frame publish failed", &filter, &[]) {
+                                                    warn!(attempts, core_id, filter = %hex::encode(&filter),
+                                                        error = %e, "full shard frame publish failed");
+                                                }
                                             }
                                             Ok(())
                                         });
@@ -1460,8 +1480,10 @@ pub(crate) fn init(
                                                 )
                                                 .await
                                             {
-                                                warn!(core_id, filter = %hex::encode(&filter),
-                                                    error = %e, "shard vote publish failed");
+                                                if let Some(attempts) = quil_engine::bounded_warn::due("shard vote publish failed", &filter, &[]) {
+                                                    warn!(attempts, core_id, filter = %hex::encode(&filter),
+                                                        error = %e, "shard vote publish failed");
+                                                }
                                             }
                                             Ok(())
                                         });
@@ -1481,8 +1503,10 @@ pub(crate) fn init(
                                                 )
                                                 .await
                                             {
-                                                warn!(core_id, filter = %hex::encode(&filter),
-                                                    error = %e, "shard timeout publish failed");
+                                                if let Some(attempts) = quil_engine::bounded_warn::due("shard timeout publish failed", &filter, &[]) {
+                                                    warn!(attempts, core_id, filter = %hex::encode(&filter),
+                                                        error = %e, "shard timeout publish failed");
+                                                }
                                             }
                                             Ok(())
                                         });

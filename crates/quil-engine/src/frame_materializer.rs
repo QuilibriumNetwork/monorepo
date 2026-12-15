@@ -22,6 +22,7 @@ use quil_types::consensus::ProverRegistry;
 use quil_types::error::{QuilError, Result};
 use quil_types::store::{ClockStore, HypergraphStore};
 
+use crate::bounded_warn::Report;
 use crate::current_frame::CurrentFrame;
 use crate::rewards::fee_multiplier_for_cost;
 
@@ -50,6 +51,42 @@ type ConcreteProverRegistry = quil_execution::prover_registry::SharedProverRegis
 /// default ([`quil_hypergraph::committed_rows`]). Mainnet's (2026-11-29)
 /// participants' seats, allocations and provers take some tens.
 const COMMITTED_ROWS_DEFAULT_MB: usize = 512;
+
+/// The duties of a canonical execution whose failure it survives, as
+/// [`crate::bounded_warn`] reports them.
+const REQUEST_OUTCOMES: &str = "record of a GLOBAL frame's request outcomes";
+const ADMISSION_REFRESH: &str = "shard admission refresh after a GLOBAL commit";
+const REGISTRY_REFRESH: &str = "prover registry refresh (eviction waits for it)";
+const ORPHAN_JOINS: &str = "prune of orphan joins";
+const EVICTION: &str = "eviction of inactive provers";
+const ALT_SHARD_UPDATES: &str = "record of alt shard updates";
+const PROVER_SNAPSHOT: &str = "prover root snapshot for sync clients";
+const SENIORITY_PENALTIES: &str =
+    "seniority penalty pass (the prover root may differ from the network's until it succeeds)";
+
+/// A pass that writes to the prover registry's state after a commit.
+#[derive(Clone, Copy)]
+enum RegistryPass {
+    Eviction,
+    SeniorityPenalty,
+}
+
+impl RegistryPass {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Eviction => "eviction",
+            Self::SeniorityPenalty => "seniority penalty",
+        }
+    }
+
+    /// The duty of persisting its writes.
+    fn persist_duty(self) -> &'static str {
+        match self {
+            Self::Eviction => "flush of the eviction pass to the prover registry",
+            Self::SeniorityPenalty => "flush of the seniority penalty pass to the prover registry",
+        }
+    }
+}
 
 /// What [`keep_committed_prover_rows`] did with a CRDT.
 #[derive(Debug, PartialEq, Eq)]
@@ -836,15 +873,10 @@ impl FrameMaterializer {
                 })
                 .collect();
             if !outcomes.is_empty() {
-                if let Err(e) = self
+                let stored = self
                     .clock_store
-                    .put_global_clock_frame_outcomes(frame_number, &outcomes)
-                {
-                    if self.tentative_execution {
-                        return Err(e);
-                    }
-                    warn!(frame = frame_number, error = %e, "frozen-era: persist outcomes failed");
-                }
+                    .put_global_clock_frame_outcomes(frame_number, &outcomes);
+                self.settle_duty(REQUEST_OUTCOMES, frame_number, stored)?;
             }
             // Flag-day progress signal: log the range boundaries + every 1000th
             // frame so operators can watch the no-op roll through the frozen era
@@ -1446,15 +1478,10 @@ impl FrameMaterializer {
         // `frame.requests`. Read back by the explorer to show which requests
         // actually took effect vs. were rejected/failed.
         if !outcomes.is_empty() {
-            if let Err(e) = self
+            let stored = self
                 .clock_store
-                .put_global_clock_frame_outcomes(frame_number, &outcomes)
-            {
-                if self.tentative_execution {
-                    return Err(e);
-                }
-                warn!(frame = frame_number, error = %e, "failed to persist frame request outcomes");
-            }
+                .put_global_clock_frame_outcomes(frame_number, &outcomes);
+            self.settle_duty(REQUEST_OUTCOMES, frame_number, stored)?;
         }
 
         // Drop the per-frame batch-preverified set so it never leaks into
@@ -1596,9 +1623,12 @@ impl FrameMaterializer {
         // workers learn the new global height and submit their first child
         // headers. The remote shard-size task must not overwrite this cache.
         if let Some(refresh) = &self.shard_admission_refresh {
-            if let Err(error) = refresh(frame_number) {
-                warn!(frame = frame_number, %error, "committed shard admission refresh failed; will retry next frame");
-            }
+            let refreshed = refresh(frame_number);
+            crate::bounded_warn::note_retry(
+                ADMISSION_REFRESH,
+                frame_number,
+                refreshed.as_ref().err(),
+            );
         }
 
         // Advertise materialized progress only after state and the durable
@@ -1633,31 +1663,22 @@ impl FrameMaterializer {
             self.last_eviction_pass_epoch.load(Ordering::SeqCst) != cur_eviction_epoch;
         if run_eviction_pass {
             if let Some(eviction_reg) = self.eviction_registry.as_ref() {
-                match self.refresh_epoch_registry(frame_number, eviction_reg, "census") {
-                    Ok(()) => self
+                let refreshed = self.refresh_epoch_registry(frame_number, eviction_reg, "census");
+                match self.settle_duty(REGISTRY_REFRESH, frame_number, refreshed)? {
+                    Some(()) => self
                         .last_eviction_pass_epoch
                         .store(cur_eviction_epoch, Ordering::SeqCst),
-                    Err(error) => {
-                        if self.tentative_execution {
-                            return Err(error);
-                        }
-                        // The state/cursor batch is already committed. Retain the
-                        // prior cache, retry its refresh on the next frame and
-                        // never evict from an incomplete or stale census.
-                        run_eviction_pass = false;
-                        warn!(frame = frame_number, %error, "prover registry refresh failed; eviction deferred");
-                    }
+                    // The state/cursor batch is already committed. Retain the
+                    // prior cache, retry its refresh on the next frame and
+                    // never evict from an incomplete or stale census.
+                    None => run_eviction_pass = false,
                 }
             }
         }
 
         // 6. Prune orphan joins from prover registry
-        if let Err(e) = self.prover_registry.prune_orphan_joins(frame_number) {
-            if self.tentative_execution {
-                return Err(e);
-            }
-            warn!(frame = frame_number, error = %e, "prune orphan joins failed");
-        }
+        let pruned = self.prover_registry.prune_orphan_joins(frame_number);
+        self.settle_duty(ORPHAN_JOINS, frame_number, pruned)?;
 
         // Seniority penalties (#976), before inactivity eviction so a
         // departure is counted against the census it left. Unlike eviction,
@@ -1815,7 +1836,7 @@ impl FrameMaterializer {
                         let state = quil_execution::hypergraph_state::HypergraphState::new(
                             self.hypergraph.clone(),
                         );
-                        match eviction_reg.evict_inactive_provers(
+                        let evicted = eviction_reg.evict_inactive_provers(
                             frame_number,
                             self.eviction_grace_frames,
                             &decision_halt,
@@ -1823,58 +1844,50 @@ impl FrameMaterializer {
                             // Flat-keyspace fallback for vertices the CRDT
                             // tree lacks (e.g. populated via hypergraph sync).
                             Some(self.hypergraph_store.as_ref()),
-                        ) {
-                            Ok(evicted) => {
-                                if !evicted.is_empty() {
-                                    if self.persist_registry_pass(
-                                        frame_number,
-                                        &state,
-                                        eviction_reg,
-                                        "eviction",
-                                    )? {
-                                        // Persistence probe: after the flush+refresh the
-                                        // just-kicked allocations must no longer be eviction
-                                        // candidates — their vertex is now Status=4, which
-                                        // the registry no longer reads as active. If any
-                                        // still appear, the kick did not reach the backing
-                                        // store (or was reverted by a later sync) — surface it.
-                                        let recheck = eviction_reg.find_eviction_candidates(
-                                            frame_number,
-                                            self.eviction_grace_frames,
-                                            &decision_halt,
-                                        );
-                                        let still_present = recheck
-                                            .iter()
-                                            .filter(|a| {
-                                                evicted.iter().any(|e| e.same_allocation(a))
-                                            })
-                                            .count();
-                                        let provers = evicted
-                                            .iter()
-                                            .map(|e| e.prover_address.as_slice())
-                                            .collect::<std::collections::BTreeSet<_>>()
-                                            .len();
-                                        let allocations = evicted
-                                            .iter()
-                                            .map(describe_eviction)
-                                            .collect::<Vec<_>>()
-                                            .join(",");
-                                        info!(
-                                            frame = frame_number,
-                                            count = evicted.len(),
-                                            provers,
-                                            still_candidates = still_present,
-                                            %allocations,
-                                            "evicted inactive allocations (still_candidates>0 ⇒ kick did not persist)"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if self.tentative_execution {
-                                    return Err(e);
-                                }
-                                warn!(frame = frame_number, error = %e, "eviction (mutating) failed");
+                        );
+                        if let Some(evicted) = self
+                            .settle_duty(EVICTION, frame_number, evicted)?
+                            .filter(|evicted| !evicted.is_empty())
+                        {
+                            if self.persist_registry_pass(
+                                frame_number,
+                                &state,
+                                eviction_reg,
+                                RegistryPass::Eviction,
+                            )? {
+                                // Persistence probe: after the flush+refresh the
+                                // just-kicked allocations must no longer be eviction
+                                // candidates — their vertex is now Status=4, which
+                                // the registry no longer reads as active. If any
+                                // still appear, the kick did not reach the backing
+                                // store (or was reverted by a later sync) — surface it.
+                                let recheck = eviction_reg.find_eviction_candidates(
+                                    frame_number,
+                                    self.eviction_grace_frames,
+                                    &decision_halt,
+                                );
+                                let still_present = recheck
+                                    .iter()
+                                    .filter(|a| evicted.iter().any(|e| e.same_allocation(a)))
+                                    .count();
+                                let provers = evicted
+                                    .iter()
+                                    .map(|e| e.prover_address.as_slice())
+                                    .collect::<std::collections::BTreeSet<_>>()
+                                    .len();
+                                let allocations = evicted
+                                    .iter()
+                                    .map(describe_eviction)
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                info!(
+                                    frame = frame_number,
+                                    count = evicted.len(),
+                                    provers,
+                                    still_candidates = still_present,
+                                    %allocations,
+                                    "evicted inactive allocations (still_candidates>0 ⇒ kick did not persist)"
+                                );
                             }
                         }
                     } else if !scan.candidates.is_empty() {
@@ -1909,12 +1922,8 @@ impl FrameMaterializer {
         }
 
         // 7. Persist alt shard updates
-        if let Err(e) = self.persist_alt_shard_updates(frame_number, frame) {
-            if self.tentative_execution {
-                return Err(e);
-            }
-            warn!(frame = frame_number, error = %e, "persist alt shard updates failed");
-        }
+        let persisted = self.persist_alt_shard_updates(frame_number, frame);
+        self.settle_duty(ALT_SHARD_UPDATES, frame_number, persisted)?;
         if mat_stage_timing {
             info!(
                 frame = frame_number,
@@ -2159,16 +2168,14 @@ impl FrameMaterializer {
                             // inside the commit barrier here, right after
                             // Commit produced `root`, so the snapshot is
                             // captured against exactly the state it reflects.
-                            if let Err(e) = self
+                            let published = self
                                 .hypergraph
-                                .publish_snapshot_capturing(root.clone(), frame_number)
-                            {
-                                warn!(
-                                    frame = frame_number,
-                                    error = %e,
-                                    "failed to capture snapshot for published prover root"
-                                );
-                            }
+                                .publish_snapshot_capturing(root.clone(), frame_number);
+                            crate::bounded_warn::note_retry(
+                                PROVER_SNAPSHOT,
+                                frame_number,
+                                published.as_ref().err(),
+                            );
                             return root.clone();
                         }
                     }
@@ -2203,20 +2210,37 @@ impl FrameMaterializer {
             return true;
         }
 
+        let condition: crate::bounded_warn::Key = ("prover-root-mismatch", Vec::new(), 0, 0);
         if local == expected {
             debug!(frame = frame_number, "prover root verified");
+            if let Some(Report::Recovered { attempts, duration }) =
+                crate::bounded_warn::succeeded(&condition, frame_number)
+            {
+                info!(
+                    frame = frame_number,
+                    mismatches = attempts,
+                    mismatched_secs = duration.as_secs(),
+                    "prover root matches the network's again"
+                );
+            }
             self.prover_root_synced.store(true, Ordering::Relaxed);
             self.prover_root_mismatch.store(false, Ordering::Relaxed);
             self.prover_root_verified_frame
                 .store(frame_number, Ordering::Relaxed);
             true
         } else {
-            warn!(
-                frame = frame_number,
-                expected = hex::encode(expected),
-                local = hex::encode(local),
-                "prover root MISMATCH — triggering sync"
-            );
+            if let Some(Report::Failing { attempts, duration }) =
+                crate::bounded_warn::failed(&condition, frame_number)
+            {
+                warn!(
+                    frame = frame_number,
+                    expected = hex::encode(expected),
+                    local = hex::encode(local),
+                    mismatches = attempts,
+                    mismatched_secs = duration.as_secs(),
+                    "prover root MISMATCH — triggering sync"
+                );
+            }
             self.prover_root_synced.store(false, Ordering::Relaxed);
             self.prover_root_mismatch.store(true, Ordering::Relaxed);
             self.prover_root_verified_frame.store(0, Ordering::Relaxed);
@@ -2429,15 +2453,21 @@ impl FrameMaterializer {
         frame_number: u64,
         state: &quil_execution::hypergraph_state::HypergraphState,
         eviction_reg: &ConcreteProverRegistry,
-        pass: &str,
+        pass: RegistryPass,
     ) -> Result<bool> {
+        let note = |error: Option<&QuilError>| {
+            crate::bounded_warn::note_retry(pass.persist_duty(), frame_number, error)
+        };
         if let Err(e) = state.commit() {
             if self.tentative_execution {
                 return Err(e);
             }
-            warn!(frame = frame_number, error = %e, pass, "registry pass commit failed");
+            note(Some(&e));
             return Ok(false);
         }
+        // The refresh still runs after a failed flush step; the pass then
+        // reports that step.
+        let mut unflushed = None;
         let global_addr = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
         if let Err(e) = self
             .hypergraph
@@ -2446,24 +2476,44 @@ impl FrameMaterializer {
             if self.tentative_execution {
                 return Err(e);
             }
-            warn!(frame = frame_number, error = %e, pass, "registry pass: invalidate shard commit failed");
+            unflushed = Some(e);
         }
         if let Err(e) = self.execution_manager.commit_frame(frame_number) {
             if self.tentative_execution {
                 return Err(e);
             }
-            warn!(frame = frame_number, error = %e, pass, "registry pass re-commit (flush) failed");
+            unflushed = Some(e);
         }
-        if let Err(error) = self.refresh_epoch_registry(frame_number, eviction_reg, pass) {
+        if let Err(error) = self.refresh_epoch_registry(frame_number, eviction_reg, pass.name()) {
             if self.tentative_execution {
                 return Err(error);
             }
             self.last_eviction_pass_epoch
                 .store(u64::MAX, Ordering::SeqCst);
-            warn!(frame = frame_number, %error, pass, "registry refresh after the pass failed; will retry");
+            note(Some(&error));
             return Ok(false);
         }
+        if !self.tentative_execution {
+            note(unflushed.as_ref());
+        }
         Ok(true)
+    }
+
+    /// Settles a step whose failure the canonical path survives: a tentative
+    /// execution returns the error, since its delta must be complete; the
+    /// canonical one notes the outcome as `duty`'s and goes on, with `None`
+    /// for a failure.
+    fn settle_duty<T>(
+        &self,
+        duty: &'static str,
+        frame_number: u64,
+        outcome: Result<T>,
+    ) -> Result<Option<T>> {
+        if self.tentative_execution {
+            return outcome.map(Some);
+        }
+        crate::bounded_warn::note_retry(duty, frame_number, outcome.as_ref().err());
+        Ok(outcome.ok())
     }
 
     /// Apply the seniority penalties (#976) due at this epoch-boundary pass
@@ -2481,30 +2531,22 @@ impl FrameMaterializer {
             return Ok(());
         }
         let state = quil_execution::hypergraph_state::HypergraphState::new(self.hypergraph.clone());
-        let pass = match eviction_reg.apply_seniority_penalties(
+        let applied = eviction_reg.apply_seniority_penalties(
             frame_number,
             &state,
             Some(self.hypergraph_store.as_ref()),
-        ) {
-            Ok(pass) => pass,
-            Err(error) => {
-                if self.tentative_execution {
-                    return Err(error);
-                }
-                self.last_eviction_pass_epoch
-                    .store(u64::MAX, Ordering::SeqCst);
-                warn!(frame = frame_number, epoch, %error, scope = "local",
-                    action = "report: this node may diverge from the network's prover root until the retry succeeds",
-                    "seniority penalty pass failed; retried at the next frame");
-                return Ok(());
-            }
+        );
+        let Some(pass) = self.settle_duty(SENIORITY_PENALTIES, frame_number, applied)? else {
+            self.last_eviction_pass_epoch
+                .store(u64::MAX, Ordering::SeqCst);
+            return Ok(());
         };
         let persisted = !pass.is_empty()
             && self.persist_registry_pass(
                 frame_number,
                 &state,
                 eviction_reg,
-                "seniority penalty",
+                RegistryPass::SeniorityPenalty,
             )?;
         // Per-prover detail at debug only: the charges reach the operator in
         // the aggregated per-epoch lines (`seniority_penalty_log`).
@@ -2553,13 +2595,25 @@ impl FrameMaterializer {
         let mut commits = Vec::with_capacity(updates.len());
         for update in &updates {
             if update.public_key.is_empty() {
-                warn!("alt shard update with empty public key, skipping");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "alt shard update with empty public key, skipping",
+                    &[],
+                    &[],
+                ) {
+                    warn!(attempts, "alt shard update with empty public key, skipping");
+                }
                 continue;
             }
 
             match quil_crypto::poseidon::hash_bytes_to_32(&update.public_key) {
                 Ok(addr) => commits.push((addr, *update)),
-                Err(e) => warn!(error = %e, "failed to hash alt shard public key"),
+                Err(e) => {
+                    if let Some(attempts) =
+                        crate::bounded_warn::due("failed to hash alt shard public key", &[], &[])
+                    {
+                        warn!(attempts, error = %e, "failed to hash alt shard public key");
+                    }
+                }
             }
         }
 
@@ -3571,6 +3625,50 @@ mod tests {
         materializer.frozen_era_skip(frame).unwrap();
         assert_eq!(current.materialized(), frame);
         assert_eq!(materializer.last_materialized_frame(), frame);
+    }
+
+    /// A prover root that stays apart from the network's warns once, not at
+    /// each frame.
+    #[test]
+    fn a_prover_root_that_stays_apart_is_one_line() {
+        let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+        let prover = Arc::new(quil_types::crypto::NoopInclusionProver);
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            prover.clone(),
+        ));
+        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            prover,
+            stubs.key_manager,
+            crdt.clone(),
+            stubs.circuit_compiler,
+            stubs.clock_store.clone(),
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            true,
+        ));
+        let materializer = FrameMaterializer::new(
+            manager,
+            Arc::new(quil_execution::prover_registry::SharedProverRegistry::new()),
+            stubs.clock_store,
+            crdt,
+            store,
+            Arc::new(crate::rewards::OptRewardIssuance),
+            vec![1; 32],
+            true,
+        );
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        for frame in 1..=5 {
+            assert!(!materializer.verify_prover_root(frame, &[1; 32], &[2; 32], &[]));
+            assert!(materializer.prover_root_mismatch_detected());
+        }
+        let warned = logs.lines_with("prover root MISMATCH");
+        assert_eq!(warned.len(), 1, "UNBOUNDED-WARN prover root: {warned:?}");
+        assert!(materializer.verify_prover_root(6, &[1; 32], &[1; 32], &[]));
+        let ended = logs.lines_with("prover root matches the network's again");
+        assert_eq!(ended.len(), 1, "ROOT-MISMATCH-END: {ended:?}");
+        assert!(ended[0].contains("mismatches=5"), "{ended:?}");
     }
 
     #[test]

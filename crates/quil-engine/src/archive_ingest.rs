@@ -1353,7 +1353,13 @@ impl ArchiveAppShardIngest {
         let held = match self.materialized_height(&address) {
             Ok(height) => height,
             Err(error) => {
-                warn!(error = %error, "archive ingest deferred: materialized cursor unavailable");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "archive ingest deferred: materialized cursor",
+                    &[],
+                    &[],
+                ) {
+                    warn!(attempts, error = %error, "archive ingest deferred: materialized cursor unavailable");
+                }
                 return;
             }
         };
@@ -1415,7 +1421,13 @@ impl ArchiveAppShardIngest {
                 return;
             }
             Err(error) => {
-                warn!(error = %error, "archive ingest deferred: materialized cursor unavailable");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "archive ingest deferred: materialized cursor",
+                    &[],
+                    &[],
+                ) {
+                    warn!(attempts, error = %error, "archive ingest deferred: materialized cursor unavailable");
+                }
                 return;
             }
         }
@@ -1687,9 +1699,15 @@ impl ArchiveAppShardIngest {
             .filter(|frame| body_digest(frame) == digest);
         if frame.is_none() {
             self.forget_stored(address, number);
-            warn!(address = %hex::encode(address), frame = number,
-                "archive ingest: a shard frame body stored above the cursor is no longer the one admitted; \
-                 it is asked for again");
+            if let Some(attempts) = crate::bounded_warn::due(
+                "archive ingest: a shard frame body stored above",
+                address,
+                &[],
+            ) {
+                warn!(attempts, address = %hex::encode(address), frame = number,
+                    "archive ingest: a shard frame body stored above the cursor is no longer the one admitted; \
+                     it is asked for again");
+            }
         }
         frame
     }
@@ -2290,9 +2308,15 @@ impl ArchiveAppShardIngest {
             .clock_store
             .store_shard_clock_frame_for_serving(&selector, frame)
         {
-            warn!(frame = header.frame_number, %error,
-                address = %hex::encode(&header.address),
-                "archive ingest: storing a verified shard frame for serving failed");
+            if let Some(attempts) = crate::bounded_warn::due(
+                "archive ingest: storing a verified shard frame for",
+                &[],
+                &[],
+            ) {
+                warn!(attempts, frame = header.frame_number, %error,
+                    address = %hex::encode(&header.address),
+                    "archive ingest: storing a verified shard frame for serving failed");
+            }
             return None;
         }
         Some(body_digest(frame))
@@ -2686,7 +2710,11 @@ impl ArchiveAppShardIngest {
 
     fn try_materialize(&mut self, address: &[u8]) {
         if let Err(error) = self.materialize_in_order(address, u64::MAX, &HashMap::new(), None) {
-            warn!(error = %error, "archive materialize deferred");
+            if let Some(attempts) =
+                crate::bounded_warn::due("archive materialize deferred", address, &[])
+            {
+                warn!(attempts, error = %error, "archive materialize deferred");
+            }
         }
     }
 
@@ -3815,11 +3843,16 @@ impl ArchiveFrameVerifier {
         match validated {
             Ok(true) => {}
             Ok(false) => {
-                warn!(
-                    frame = frame_number,
-                    address = %hex::encode(address),
-                    "archive ingest: shard frame REJECTED — quorum cert / signature validation returned false"
-                );
+                if let Some(attempts) =
+                    crate::bounded_warn::due("archive ingest: shard frame REJECTED", &[], &[])
+                {
+                    warn!(
+                        attempts,
+                        frame = frame_number,
+                        address = %hex::encode(address),
+                        "archive ingest: shard frame REJECTED — quorum cert / signature validation returned false"
+                    );
+                }
                 return FrameCheck::Refused;
             }
             Err(e) => {
@@ -3855,13 +3888,20 @@ impl ArchiveFrameVerifier {
                 // frame being absent from the local clock store (ρ_N unavailable,
                 // frame_validator.rs), which chains directly off any global-frame
                 // propagation gap.
-                warn!(
-                    frame = frame_number,
-                    address = %hex::encode(address),
-                    certified,
-                    error = %e,
-                    "archive ingest: shard frame validation FAILED — rejecting"
-                );
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "archive ingest: shard frame validation FAILED",
+                    &[],
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        frame = frame_number,
+                        address = %hex::encode(address),
+                        certified,
+                        error = %e,
+                        "archive ingest: shard frame validation FAILED — rejecting"
+                    );
+                }
                 if certified {
                     self.offer_fee_fence(frame);
                 }
@@ -3878,28 +3918,48 @@ impl ArchiveFrameVerifier {
         ) {
             Ok(()) => FrameCheck::Admit { certified },
             Err(RequestsMismatch::Unconvertible { converted, total }) => {
-                warn!(
-                    frame = frame_number,
-                    address = %hex::encode(address),
-                    converted,
-                    total,
-                    "archive ingest: {} of {} request bundles failed canonical conversion (consensus-wire converter gap) — rejecting frame",
-                    total.saturating_sub(converted),
-                    total,
-                );
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "archive ingest: request bundles not convertible",
+                    &[],
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        frame = frame_number,
+                        address = %hex::encode(address),
+                        converted,
+                        total,
+                        "archive ingest: {} of {} request bundles failed canonical conversion (consensus-wire converter gap) — rejecting frame",
+                        total.saturating_sub(converted),
+                        total,
+                    );
+                }
                 FrameCheck::Refused
             }
             Err(RequestsMismatch::Recompute(e)) => {
-                warn!(
-                    frame = frame_number,
-                    address = %hex::encode(address),
-                    error = %e,
-                    "archive ingest: requests_root recompute errored — rejecting frame"
-                );
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "archive ingest: requests_root recompute errored",
+                    &[],
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        frame = frame_number,
+                        address = %hex::encode(address),
+                        error = %e,
+                        "archive ingest: requests_root recompute errored — rejecting frame"
+                    );
+                }
                 FrameCheck::Refused
             }
             Err(RequestsMismatch::Root) => {
-                warn!(frame = frame_number, address = %hex::encode(address), "archive ingest: requests_root mismatch — rejecting");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "archive ingest: requests_root mismatch — rejecting",
+                    &[],
+                    &[],
+                ) {
+                    warn!(attempts, frame = frame_number, address = %hex::encode(address), "archive ingest: requests_root mismatch — rejecting");
+                }
                 FrameCheck::Refused
             }
         }
@@ -4658,7 +4718,13 @@ pub fn ingest_gossiped(
         let held = match guard.materialized_height(&address) {
             Ok(height) => height,
             Err(error) => {
-                warn!(error = %error, "archive ingest deferred: materialized cursor unavailable");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "archive ingest deferred: materialized cursor",
+                    &[],
+                    &[],
+                ) {
+                    warn!(attempts, error = %error, "archive ingest deferred: materialized cursor unavailable");
+                }
                 return;
             }
         };
@@ -8253,6 +8319,22 @@ pub(crate) mod tests {
         store.fail_commit_setup(false, false);
         ingest.retry_pending();
         assert_eq!(ingest.materialized_height(&filter).unwrap(), 1);
+    }
+
+    /// A cursor store that refuses reads warns once, not at each shard frame.
+    #[test]
+    fn unreadable_cursors_are_one_line() {
+        use prost::Message as _;
+        let (mut ingest, store) = fixture();
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        store.fail_commit_setup(true, false);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        for number in 1..=5 {
+            ingest.ingest(&verified_frame(&filter, number).encode_to_vec());
+        }
+        let warned = logs.lines_with("materialized cursor unavailable");
+        assert_eq!(warned.len(), 1, "UNBOUNDED-WARN cursor read: {warned:?}");
     }
 
     /// A certified frame of `filter` carrying `bundles` empty bundles.

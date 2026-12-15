@@ -50,7 +50,6 @@ impl<K: Ord + Clone> WarnLimiter<K> {
     }
 
     /// An attempt for `key` failed at `now`.
-    #[cfg(test)]
     pub(crate) fn failed(&mut self, key: &K, now: Instant) -> Option<Report> {
         self.failed_at(key, 0, now)
     }
@@ -148,6 +147,40 @@ pub fn succeeded(key: &Key, position: u64) -> Option<Report> {
         .succeeded_at(key, position, Instant::now())
 }
 
+/// What a [`due`] line reports: its reason, the shard filter it concerns and
+/// its source (a peer, a leader), each empty where it has none.
+type LineKey = (&'static str, Vec<u8>, Vec<u8>);
+
+static LINES: Mutex<WarnLimiter<LineKey>> = Mutex::new(WarnLimiter::new());
+
+/// Whether a line for `reason` is due: at its first occurrence for `filter`
+/// and `source`, then at most every [`WARN_REPEAT`], with the occurrences
+/// since the previous line. For a condition with no success that ends it (a
+/// refused proposal, a peer that fails); a retried duty uses [`note_retry`].
+pub fn due(reason: &'static str, filter: &[u8], source: &[u8]) -> Option<u64> {
+    due_at(reason, filter, source, Instant::now())
+}
+
+fn due_at(reason: &'static str, filter: &[u8], source: &[u8], now: Instant) -> Option<u64> {
+    let key = (reason, filter.to_vec(), source.to_vec());
+    let mut lines = LINES.lock().unwrap_or_else(|e| e.into_inner());
+    match lines.failed(&key, now) {
+        Some(Report::Failing { attempts, .. }) => Some(attempts),
+        _ => None,
+    }
+}
+
+/// [`note_retry`] for a duty of the shard `filter`, its condition kept apart
+/// from other shards'.
+pub fn note_shard_retry<E: std::fmt::Display + ?Sized>(
+    duty: &'static str,
+    filter: &[u8],
+    frame: u64,
+    error: Option<&E>,
+) {
+    note(duty, filter, frame, error, Instant::now());
+}
+
 /// [`note_retry_at`] at the current time.
 pub fn note_retry<E: std::fmt::Display + ?Sized>(
     duty: &'static str,
@@ -170,7 +203,17 @@ pub fn note_retry_at<E: std::fmt::Display + ?Sized>(
     error: Option<&E>,
     now: Instant,
 ) {
-    let key: Key = (duty, Vec::new(), 0, 0);
+    note(duty, &[], frame, error, now);
+}
+
+fn note<E: std::fmt::Display + ?Sized>(
+    duty: &'static str,
+    filter: &[u8],
+    frame: u64,
+    error: Option<&E>,
+    now: Instant,
+) {
+    let key: Key = (duty, filter.to_vec(), 0, 0);
     let report = {
         let mut conditions = CONDITIONS.lock().unwrap_or_else(|e| e.into_inner());
         match error {
@@ -178,9 +221,11 @@ pub fn note_retry_at<E: std::fmt::Display + ?Sized>(
             None => conditions.succeeded_at(&key, frame, now),
         }
     };
+    let filter = (!filter.is_empty()).then(|| tracing::field::display(hex::encode(filter)));
     match (report, error) {
         (Some(Report::Failing { attempts, duration }), Some(error)) if duration.is_zero() => {
             tracing::warn!(
+                filter,
                 frame,
                 attempts,
                 %error,
@@ -193,6 +238,7 @@ pub fn note_retry_at<E: std::fmt::Display + ?Sized>(
         }
         (Some(Report::Failing { attempts, duration }), Some(error)) => {
             tracing::warn!(
+                filter,
                 frame,
                 attempts,
                 duration_s = duration.as_secs(),
@@ -203,6 +249,7 @@ pub fn note_retry_at<E: std::fmt::Display + ?Sized>(
         }
         (Some(Report::Recovered { attempts, duration }), _) => {
             tracing::info!(
+                filter,
                 frame,
                 attempts,
                 duration_s = duration.as_secs(),
@@ -345,6 +392,41 @@ mod tests {
             }),
         );
         assert_eq!(limiter.succeeded_at(&"a", 13, t0 + 5 * S), None);
+    }
+
+    /// Each reason, shard and source has its own line; a repeat waits for the
+    /// interval and counts what it left out.
+    #[test]
+    fn a_due_line_repeats_per_interval_with_its_count() {
+        let t0 = Instant::now();
+        let at = |source: &[u8], now| due_at("due-test", &[1], source, now);
+        assert_eq!(at(&[7], t0), Some(1));
+        for i in 1..=9 {
+            assert_eq!(at(&[7], t0 + i * S), None, "UNBOUNDED-WARN due {i}");
+        }
+        assert_eq!(at(&[8], t0 + S), Some(1), "another source");
+        assert_eq!(at(&[7], t0 + WARN_REPEAT), Some(10));
+        assert_eq!(due_at("due-test", &[2], &[7], t0 + S), Some(1));
+    }
+
+    /// One shard's success does not end another shard's condition.
+    #[test]
+    fn shard_conditions_are_independent() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        const DUTY: &str = "shard-condition test duty";
+        for _ in 0..5 {
+            note_shard_retry(DUTY, &[1], 4, Some("refused"));
+            note_shard_retry(DUTY, &[2], 4, None::<&str>);
+        }
+        let failing = logs.lines_with("failed; retrying");
+        assert_eq!(failing.len(), 1, "UNBOUNDED-WARN shared: {failing:?}");
+        assert!(logs.lines_with("succeeded after failures").is_empty());
+        note_shard_retry(DUTY, &[1], 4, None::<&str>);
+        let ended = logs.lines_with("succeeded after failures");
+        assert_eq!(ended.len(), 1);
+        assert!(ended[0].contains("filter=01"), "{ended:?}");
+        assert!(ended[0].contains("attempts=5"), "{ended:?}");
     }
 
     #[test]

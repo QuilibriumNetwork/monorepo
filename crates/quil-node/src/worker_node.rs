@@ -529,7 +529,11 @@ pub(crate) async fn start(
                     return;
                 };
                 if let Err(e) = p.publish(bitmask, data).await {
-                    warn!(error = %e, "proxy publish failed");
+                    if let Some(attempts) =
+                        quil_engine::bounded_warn::due("proxy publish failed", &[], &[])
+                    {
+                        warn!(attempts, error = %e, "proxy publish failed");
+                    }
                 }
             })
         });
@@ -584,7 +588,11 @@ pub(crate) async fn start(
             let h = p2p_for_publish.clone();
             Box::pin(async move {
                 if let Err(e) = h.publish(bitmask, data).await {
-                    warn!(error = %e, "worker p2p publish failed");
+                    if let Some(attempts) =
+                        quil_engine::bounded_warn::due("worker p2p publish failed", &[], &[])
+                    {
+                        warn!(attempts, error = %e, "worker p2p publish failed");
+                    }
                 }
             })
         });

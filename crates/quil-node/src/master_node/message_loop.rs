@@ -3783,8 +3783,10 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                                         debug!(frame = exec_num, epoch = exec_epoch,
                                                                             "epoch boundary — refreshed prover registry");
                                                                     }
-                                                                    Err(error) => warn!(frame = exec_num, %error,
-                                                                        "prover registry refresh failed; will retry"),
+                                                                    Err(error) => if let Some(attempts) = quil_engine::bounded_warn::due("prover registry refresh failed; will retry", &[], &[]) {
+                                                                        warn!(attempts, frame = exec_num, %error,
+                                                                            "prover registry refresh failed; will retry");
+                                                                    },
                                                                 }
                                                             }
                                                             if !archive_mode_recv {
@@ -3793,7 +3795,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                                     wa_for_recv.on_new_frame_by("frame receive", exec_num)
                                                                 };
                                                                 if let Err(e) = reconciled {
-                                                                    warn!(error = %e, "worker allocation failed");
+                                                                    if let Some(attempts) = quil_engine::bounded_warn::due("worker allocation failed", &[], &[]) {
+                                                                        warn!(attempts, error = %e, "worker allocation failed");
+                                                                    }
                                                                 }
                                                             }
                                                             let frame_difficulty = exec_frame.header.as_ref()
