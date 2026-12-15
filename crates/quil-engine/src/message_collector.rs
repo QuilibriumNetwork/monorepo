@@ -1631,7 +1631,7 @@ fn evict_later_seals(
                     .shares
                     .seal_ends
                     .victims(message.prover, frame, end)
-                    .filter(move |&(_, victim_end, arrival)| {
+                    .filter(move |&(_, victim_end, _, arrival)| {
                         victim_end != end
                             || (yields
                                 && buffer.messages.get(&arrival).is_some_and(|m| {
@@ -1646,13 +1646,14 @@ fn evict_later_seals(
             && victims.len() < SEALS_EVICTED_PER_SUBMIT
         {
             // Past its window first, then the latest window end, then the
-            // newest arrival.
+            // one the collector took last: a carry or rebase moves a proof
+            // to another rank and arrival, neither its age.
             let Some((_, index)) = ranks
                 .iter_mut()
                 .enumerate()
                 .filter_map(|(index, (rank, _, next))| {
-                    let &(closed, victim_end, arrival) = next.peek()?;
-                    Some(((closed, victim_end, *rank, arrival), index))
+                    let &(closed, victim_end, admitted, arrival) = next.peek()?;
+                    Some(((closed, victim_end, admitted, *rank, arrival), index))
                 })
                 .max()
             else {
@@ -1661,10 +1662,11 @@ fn evict_later_seals(
             let (rank, buffer, next) = &mut ranks[index];
             let (rank, buffer) = (*rank, *buffer);
             let Some((victim, due_with)) =
-                next.next().and_then(move |(closed, victim_end, arrival)| {
-                    let due_with = !closed && victim_end == end;
-                    buffer.messages.get(&arrival).map(|m| (m, due_with))
-                })
+                next.next()
+                    .and_then(move |(closed, victim_end, _, arrival)| {
+                        let due_with = !closed && victim_end == end;
+                        buffer.messages.get(&arrival).map(|m| (m, due_with))
+                    })
             else {
                 break;
             };
@@ -1926,18 +1928,20 @@ struct Shares {
 }
 
 /// A rank's held storage epoch proofs ([`CollectedMessage::held_seal`]) by
-/// (window end, arrival), active provers' and others' apart: the proofs due
-/// latest and those past their window are found without reading every held
-/// message ([`evict_later_seals`], [`RankBuffer::take_closed_seals`]). A
-/// proof whose window is unknown counts as due last.
+/// (window end, when the collector first took them, arrival), active
+/// provers' and others' apart: the proofs due latest and those past their
+/// window are found without reading every held message
+/// ([`evict_later_seals`], [`RankBuffer::take_closed_seals`]). A proof
+/// whose window is unknown counts as due last. A carry or rebase files a
+/// proof anew, so its arrival is no age ([`CollectedMessage::admitted`]).
 #[derive(Default)]
 struct SealEnds {
-    prover: BTreeSet<(u64, u64)>,
-    other: BTreeSet<(u64, u64)>,
+    prover: BTreeSet<(u64, u64, u64)>,
+    other: BTreeSet<(u64, u64, u64)>,
 }
 
 impl SealEnds {
-    fn of(&self, prover: bool) -> &BTreeSet<(u64, u64)> {
+    fn of(&self, prover: bool) -> &BTreeSet<(u64, u64, u64)> {
         if prover {
             &self.prover
         } else {
@@ -1947,17 +1951,30 @@ impl SealEnds {
 
     /// The keys of `prover`'s share whose window ended by `frame`
     /// ([`window_ended`]), due soonest first.
-    fn ended(&self, prover: bool, frame: u64) -> impl DoubleEndedIterator<Item = &(u64, u64)> + '_ {
+    fn ended(
+        &self,
+        prover: bool,
+        frame: u64,
+    ) -> impl DoubleEndedIterator<Item = &(u64, u64, u64)> + '_ {
         self.of(prover)
-            .range(..=(frame, u64::MAX))
-            .filter(move |&&(end, _)| window_ended(end, frame))
+            .range(..=(frame, u64::MAX, u64::MAX))
+            .filter(move |&&(end, _, _)| window_ended(end, frame))
+    }
+
+    /// `message`'s key, held at `arrival`.
+    fn key(arrival: u64, message: &CollectedMessage) -> (u64, u64, u64) {
+        (
+            message.window_end.unwrap_or(u64::MAX),
+            message.admitted,
+            arrival,
+        )
     }
 
     /// Index `message`, held at `arrival`, if it is a held storage epoch
     /// proof.
     fn add(&mut self, arrival: u64, message: &CollectedMessage) {
         if message.held_seal() {
-            let key = (message.window_end.unwrap_or(u64::MAX), arrival);
+            let key = Self::key(arrival, message);
             if message.prover {
                 self.prover.insert(key);
             } else {
@@ -1968,7 +1985,7 @@ impl SealEnds {
 
     fn remove(&mut self, arrival: u64, message: &CollectedMessage) {
         if message.held_seal() {
-            let key = (message.window_end.unwrap_or(u64::MAX), arrival);
+            let key = Self::key(arrival, message);
             if message.prover {
                 self.prover.remove(&key);
             } else {
@@ -1980,26 +1997,27 @@ impl SealEnds {
     /// The proofs of the `prover` share whose window has ended at `frame`,
     /// then those whose window ends after `end`, each latest first, then
     /// those whose window ends at `end`, newest first, as (past its window,
-    /// window end, arrival). `end` is after `frame`.
+    /// window end, when first taken, arrival). `end` is after `frame`.
     fn victims(
         &self,
         prover: bool,
         frame: u64,
         end: u64,
-    ) -> impl Iterator<Item = (bool, u64, u64)> + '_ {
+    ) -> impl Iterator<Item = (bool, u64, u64, u64)> + '_ {
         let ends = self.of(prover);
         let closed = self.ended(prover, frame).rev();
         let later = ends
             .range((
-                std::ops::Bound::Excluded((end, u64::MAX)),
+                std::ops::Bound::Excluded((end, u64::MAX, u64::MAX)),
                 std::ops::Bound::Unbounded,
             ))
             .rev();
-        let due_with = ends.range((end, 0)..=(end, u64::MAX)).rev();
+        let due_with = ends.range((end, 0, 0)..=(end, u64::MAX, u64::MAX)).rev();
+        let open = |&(end, admitted, arrival): &(u64, u64, u64)| (false, end, admitted, arrival);
         closed
-            .map(|&(end, arrival)| (true, end, arrival))
-            .chain(later.map(|&(end, arrival)| (false, end, arrival)))
-            .chain(due_with.map(|&(end, arrival)| (false, end, arrival)))
+            .map(|&(end, admitted, arrival)| (true, end, admitted, arrival))
+            .chain(later.map(open))
+            .chain(due_with.map(open))
     }
 }
 
@@ -2685,7 +2703,7 @@ impl RankBuffer {
         let keys: Vec<[u8; 32]> = [true, false]
             .into_iter()
             .flat_map(|prover| self.shares.seal_ends.ended(prover, frame))
-            .filter_map(|(_, arrival)| self.messages.get(arrival).map(|m| m.hash))
+            .filter_map(|(_, _, arrival)| self.messages.get(arrival).map(|m| m.hash))
             .collect();
         for key in keys {
             if let Some(message) = self.take(&key) {
@@ -5937,27 +5955,27 @@ impl MessageCollector {
         // that arrived after it. Without the first rule, each frame's room
         // went to members' first proofs that arrived since, and a relayed
         // proof or a member's second, passed over by every proposal, aged
-        // out (2026-11-14).
+        // out (2026-11-14). Oldest is first taken
+        // ([`CollectedMessage::admitted`]): a carry or rebase files a proof
+        // anew, at another rank and arrival.
         let passed_before = |m: &CollectedMessage| {
             frame.is_some_and(|frame| m.passed.is_some_and(|p| p.first < frame))
         };
-        let mut firsts: HashMap<(bool, u64, [u8; 32]), (u64, u64)> = HashMap::new();
-        for &(rank, arrival, m) in &seals {
+        let mut firsts: HashMap<(bool, u64, [u8; 32]), u64> = HashMap::new();
+        for &(_, _, m) in &seals {
             if passed_before(m) {
                 continue;
             }
             if let Some(member) = m.density_member() {
                 let end = m.window_end.unwrap_or(u64::MAX);
-                let first = firsts
-                    .entry((m.prover, end, member))
-                    .or_insert((rank, arrival));
-                *first = (*first).min((rank, arrival));
+                let first = firsts.entry((m.prover, end, member)).or_insert(m.admitted);
+                *first = (*first).min(m.admitted);
             }
         }
         let first_own = |c: &Candidate| {
             c.2.density_member().is_some_and(|member| {
                 let end = c.2.window_end.unwrap_or(u64::MAX);
-                firsts.get(&(c.2.prover, end, member)) == Some(&(c.0, c.1))
+                firsts.get(&(c.2.prover, end, member)) == Some(&c.2.admitted)
             })
         };
         let mut seals: Vec<(Candidate, bool)> = seals
@@ -5985,7 +6003,7 @@ impl MessageCollector {
                         std::cmp::Ordering::Equal
                     }
                 })
-                .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+                .then_with(|| (a.2.admitted, a.0, a.1).cmp(&(b.2.admitted, b.0, b.1)))
         });
         let seals = seals.into_iter().map(|(c, _)| c);
         others.extend(seals);
@@ -6118,12 +6136,13 @@ impl MessageCollector {
         // Capacity messages go last, behind every storage epoch proof in the
         // seal budget, and only up to their share: until 2026-11-08 five
         // capacity certificates filled the seal budget ahead of members'
-        // storage epoch proofs. Within their share they go oldest first: a
+        // storage epoch proofs. Within their share they go oldest first (by
+        // [`CollectedMessage::admitted`], which a rebase keeps): a
         // collector drops one 10 finalized frames after its rank, and its
         // sender waits up to 120 frames to send it again. Taken newest
         // first, those that later arrivals passed over aged out untaken,
         // and sectors waited days for their certificates (2026-11-30).
-        capacity.sort_unstable_by_key(|c| (c.0, c.1));
+        capacity.sort_unstable_by_key(|c| (c.2.admitted, c.0, c.1));
         let (mut capacity_taken, mut capacity_bytes, mut capacity_left) = (0usize, 0usize, 0usize);
         for candidate in capacity {
             let len = candidate.2.data.len();
