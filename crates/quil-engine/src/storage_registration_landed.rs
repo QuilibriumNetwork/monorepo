@@ -5,6 +5,9 @@
 //! learns that from its registry view, where the seat's allocation epoch
 //! reaches the registration epoch. A confirm GLOBAL has not applied when the
 //! epoch it was signed in ends never applies, and the seat reads expired.
+//! Whatever kept a seat's renewal from landing, one never published
+//! included, it also tells the operator once an epoch while any seat so
+//! lapsed, and when none does any more.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -53,6 +56,77 @@ pub(crate) struct Tracker {
     /// Renewals waiting for their storage snapshot, not yet published: the
     /// GLOBAL frame first seen waiting, by seat and registration epoch.
     awaiting: HashMap<(Vec<u8>, u64), u64>,
+    /// Renewals still held back when their epoch began, so never published,
+    /// by seat and registration epoch; kept through that epoch.
+    unsent: HashSet<(Vec<u8>, u64)>,
+    /// Published renewals the epoch began without (each reported as
+    /// [`Missed`]), by seat and registration epoch; kept through that epoch.
+    missed: HashSet<(Vec<u8>, u64)>,
+    /// The run of lapsed seats being reported, if one is under way.
+    lapse: Option<LapseRun>,
+}
+
+/// Epochs in which some seat of this node lapsed, reported once each.
+struct LapseRun {
+    /// The first epoch reported.
+    since_epoch: u64,
+    /// The last epoch reported.
+    reported_epoch: u64,
+}
+
+/// Why a lapsed seat's renewal for the current epoch did not land, as this
+/// process saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LapseCause {
+    /// Published, and GLOBAL did not apply it in its epoch ([`Missed`]).
+    Published,
+    /// This node's renewal decision withheld it
+    /// (`crate::provers::session_hosting::renewal_withheld`).
+    Withheld,
+    /// Held back for its storage snapshot until its epoch began.
+    AwaitedSnapshot,
+    /// Neither published nor held back since this process started.
+    NotPublished,
+}
+
+/// This node's seats lapsed in an epoch: Active on chain with a storage
+/// registration short of the epoch (`EffectiveStatus::ExpiredEpoch`), so no
+/// committee counts them until a renewal lands.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Lapsed {
+    /// Each lapsed seat's filter and why its renewal did not land, by filter.
+    pub(crate) seats: Vec<(Vec<u8>, LapseCause)>,
+    /// The seats that renew each epoch, lapsed or not.
+    pub(crate) renewing: usize,
+    /// Lapsed seats whose registration ended at this epoch's boundary.
+    pub(crate) newly: usize,
+    /// The oldest epoch a lapsed seat is registered for.
+    pub(crate) oldest_allocation_epoch: u64,
+    /// The first epoch of this run of lapses.
+    pub(crate) since_epoch: u64,
+}
+
+impl Lapsed {
+    pub(crate) fn count(&self, cause: LapseCause) -> usize {
+        self.seats.iter().filter(|(_, c)| *c == cause).count()
+    }
+}
+
+/// A lapse check's report.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Lapse {
+    Lapsed(Lapsed),
+    /// No seat is lapsed any more; the run began at `since_epoch`.
+    Ended {
+        since_epoch: u64,
+    },
+}
+
+/// Whether this node's registry view has had [`VIEW_LAG_FRAMES`] (at most
+/// half of `epoch_length`) into an epoch to show the renewals applied at the
+/// end of the epoch before.
+fn view_settled(frames_into_epoch: u64, epoch_length: u64) -> bool {
+    frames_into_epoch >= VIEW_LAG_FRAMES.min(epoch_length / 2)
 }
 
 /// A renewal withdrawn before it was published: the seat stopped being
@@ -102,7 +176,7 @@ impl Tracker {
     ) -> (Vec<Landed>, Vec<Missed>) {
         let mut landed = Vec::new();
         let mut missed = Vec::new();
-        let settled = frames_into_epoch >= VIEW_LAG_FRAMES.min(epoch_length / 2);
+        let settled = view_settled(frames_into_epoch, epoch_length);
         for (filter, allocation_epoch) in seats {
             let mine: Vec<u64> = self
                 .pending
@@ -130,6 +204,7 @@ impl Tracker {
                         });
                     }
                 } else {
+                    self.missed.insert(key);
                     missed.push(Missed {
                         filter: filter.to_vec(),
                         epoch,
@@ -144,7 +219,73 @@ impl Tracker {
         self.pending
             .retain(|(_, epoch), _| epoch.saturating_add(1) >= current_epoch);
         self.landed.retain(|(_, epoch)| *epoch >= current_epoch);
+        self.missed.retain(|(_, epoch)| *epoch >= current_epoch);
         (landed, missed)
+    }
+
+    /// This node's seats lapsed at `frames_into_epoch` frames of
+    /// `current_epoch` (`lapsed`: each with the epoch it is registered for)
+    /// among the `renewing` seats, with why each renewal did not land
+    /// (`withheld`: the seats this node's renewal decision withheld): once
+    /// an epoch while any is lapsed, then once when none is, each after the
+    /// view had time to show the renewals applied at the boundary. Call after
+    /// [`Self::observed`] and [`Self::withdrawn`] at the same frame. An empty
+    /// view (no seat renews) reports nothing and ends no run.
+    pub(crate) fn lapsed(
+        &mut self,
+        lapsed: &[(&[u8], u64)],
+        renewing: usize,
+        withheld: &HashSet<Vec<u8>>,
+        current_epoch: u64,
+        frames_into_epoch: u64,
+        epoch_length: u64,
+    ) -> Option<Lapse> {
+        self.unsent.retain(|(_, epoch)| *epoch >= current_epoch);
+        if !view_settled(frames_into_epoch, epoch_length) || renewing == 0 {
+            return None;
+        }
+        if lapsed.is_empty() {
+            return self.lapse.take().map(|run| Lapse::Ended {
+                since_epoch: run.since_epoch,
+            });
+        }
+        let begins = self.lapse.is_none();
+        let run = self.lapse.get_or_insert(LapseRun {
+            since_epoch: current_epoch,
+            reported_epoch: current_epoch,
+        });
+        if !begins && run.reported_epoch >= current_epoch {
+            return None;
+        }
+        run.reported_epoch = current_epoch;
+        let since_epoch = run.since_epoch;
+        let mut seats: Vec<(Vec<u8>, LapseCause)> = lapsed
+            .iter()
+            .map(|(filter, _)| {
+                let key = (filter.to_vec(), current_epoch);
+                let cause = if self.missed.contains(&key) {
+                    LapseCause::Published
+                } else if withheld.contains(*filter) {
+                    LapseCause::Withheld
+                } else if self.unsent.contains(&key) {
+                    LapseCause::AwaitedSnapshot
+                } else {
+                    LapseCause::NotPublished
+                };
+                (key.0, cause)
+            })
+            .collect();
+        seats.sort();
+        Some(Lapse::Lapsed(Lapsed {
+            seats,
+            renewing,
+            newly: lapsed
+                .iter()
+                .filter(|(_, epoch)| epoch.saturating_add(1) == current_epoch)
+                .count(),
+            oldest_allocation_epoch: lapsed.iter().map(|(_, epoch)| *epoch).min().unwrap_or(0),
+            since_epoch,
+        }))
     }
 
     /// Records a renewal of `filter` for `epoch` held back at `frame` while
@@ -158,15 +299,22 @@ impl Tracker {
 
     /// The held-back renewals whose seat `statuses` no longer shows Active
     /// or Joining (absent: no longer held), each returned once; waits for
-    /// an epoch that has begun are dropped. An empty view (the node could
-    /// not read its allocations) withdraws nothing.
+    /// an epoch that has begun are dropped, one for the current epoch kept
+    /// as unsent for [`Self::lapsed`]. An empty view (the node could not read
+    /// its allocations) withdraws nothing.
     pub(crate) fn withdrawn(
         &mut self,
         statuses: &[(&[u8], quil_types::consensus::ProverStatus)],
         current_epoch: u64,
     ) -> Vec<Withdrawn> {
         use quil_types::consensus::ProverStatus;
-        self.awaiting.retain(|(_, epoch), _| *epoch > current_epoch);
+        let unsent = &mut self.unsent;
+        self.awaiting.retain(|key, _| {
+            if key.1 == current_epoch {
+                unsent.insert(key.clone());
+            }
+            key.1 > current_epoch
+        });
         if statuses.is_empty() {
             return Vec::new();
         }
@@ -226,9 +374,87 @@ pub(crate) fn note_waiting(filters: &[Vec<u8>], frame: u64) {
     });
 }
 
-/// Logs each registration that landed, each renewal that missed its epoch
-/// and each held-back renewal its seat's leave or pause withdrew, given this
-/// node's allocations at `frame`.
+/// The seats of `allocations` lapsed at `frame`, each with the epoch it is
+/// registered for, and how many seats renew each epoch: data-shard seats
+/// that read Active or lapsed (`ExpiredEpoch`).
+fn lapsed_seats(
+    allocations: &[quil_types::consensus::ProverAllocationInfo],
+    frame: u64,
+) -> (Vec<(&[u8], u64)>, usize) {
+    use quil_types::consensus::EffectiveStatus;
+    let mut renewing = 0;
+    let mut lapsed = Vec::new();
+    for allocation in allocations
+        .iter()
+        .filter(|a| !a.confirmation_filter.is_empty())
+    {
+        match allocation.effective_status(frame) {
+            EffectiveStatus::Active => renewing += 1,
+            EffectiveStatus::ExpiredEpoch => {
+                renewing += 1;
+                lapsed.push((allocation.confirmation_filter.as_slice(), allocation.epoch));
+            }
+            _ => {}
+        }
+    }
+    (lapsed, renewing)
+}
+
+/// Logs a run of lapsed seats: once an epoch while any is lapsed, and its
+/// end.
+fn log_lapse(frame: u64, epoch: u64, lapse: Lapse) {
+    const LISTED: usize = 8;
+    let lapsed = match lapse {
+        Lapse::Ended { since_epoch } => {
+            tracing::info!(
+                frame,
+                epoch,
+                since_epoch,
+                scope = "local",
+                "no seat is lapsed any more: every seat's storage registration covers this epoch"
+            );
+            return;
+        }
+        Lapse::Lapsed(lapsed) => lapsed,
+    };
+    let filters = lapsed
+        .seats
+        .iter()
+        .take(LISTED)
+        .map(|(filter, _)| hex::encode(filter))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::warn!(
+        frame,
+        epoch,
+        lapsed = lapsed.seats.len(),
+        renewing = lapsed.renewing,
+        newly_lapsed = lapsed.newly,
+        oldest_allocation_epoch = lapsed.oldest_allocation_epoch,
+        since_epoch = lapsed.since_epoch,
+        published_not_applied = lapsed.count(LapseCause::Published),
+        withheld = lapsed.count(LapseCause::Withheld),
+        awaited_snapshot = lapsed.count(LapseCause::AwaitedSnapshot),
+        not_published = lapsed.count(LapseCause::NotPublished),
+        filters = %filters,
+        more_filters = lapsed.seats.len().saturating_sub(LISTED),
+        scope = "local",
+        action = "not_published: no renewal of the seat was published since this node started; check \
+                  the master log for 'dispatching prover confirmation', 'confirmation preparation \
+                  failed', 'confirmation submission failed' and 'shard submission deferred'. \
+                  published_not_applied: see 'prover confirm did not land'; withheld: 'seat renewal \
+                  withheld'; awaited_snapshot: 'confirmation submits the seats whose storage \
+                  snapshot is encoded'",
+        "seats lapsed: their storage registration does not cover this epoch, so their committees \
+         do not count them and they earn nothing until a renewal lands; each renews again this \
+         epoch, and one still lapsed after its recovery epoch is left (reported once per epoch \
+         while any seat is lapsed)"
+    );
+}
+
+/// Logs each registration that landed, each renewal that missed its epoch,
+/// each held-back renewal its seat's leave or pause withdrew and a run of
+/// lapsed seats, given this node's allocations at `frame`.
 pub(crate) fn log_observed(
     allocations: &[quil_types::consensus::ProverAllocationInfo],
     frame: u64,
@@ -252,14 +478,28 @@ pub(crate) fn log_observed(
             .find(|(seat, _)| *seat == filter)
             .map_or(quil_types::consensus::ProverStatus::Unknown, |(_, s)| *s)
     };
-    let (landed, missed, withdrawn) = tracker(|tracker| {
-        let (landed, missed) = tracker.observed(
-            &seats,
+    let (lapsed, renewing) = lapsed_seats(allocations, frame);
+    let withheld: HashSet<Vec<u8>> = lapsed
+        .iter()
+        .filter(|(filter, _)| {
+            crate::provers::session_hosting::renewal_withheld(filter, frame).is_some()
+        })
+        .map(|(filter, _)| filter.to_vec())
+        .collect();
+    let epoch_length = quil_types::consensus::epoch_length_frames();
+    let (landed, missed, withdrawn, lapse) = tracker(|tracker| {
+        let (landed, missed) =
+            tracker.observed(&seats, current_epoch, frames_into_epoch, epoch_length);
+        let withdrawn = tracker.withdrawn(&statuses, current_epoch);
+        let lapse = tracker.lapsed(
+            &lapsed,
+            renewing,
+            &withheld,
             current_epoch,
             frames_into_epoch,
-            quil_types::consensus::epoch_length_frames(),
+            epoch_length,
         );
-        (landed, missed, tracker.withdrawn(&statuses, current_epoch))
+        (landed, missed, withdrawn, lapse)
     });
     for withdrawn in withdrawn {
         tracing::info!(
@@ -321,6 +561,9 @@ pub(crate) fn log_observed(
              before the epoch it was signed in ended, so a renewed seat reads expired this epoch \
              (reported once a seat per epoch)"
         );
+    }
+    if let Some(lapse) = lapse {
+        log_lapse(frame, current_epoch, lapse);
     }
 }
 
@@ -486,5 +729,217 @@ mod tests {
         assert!(tracker.pending.is_empty(), "dropped an epoch after its own");
         let (_, missed) = tracker.observed(&[(SEAT, 4)], 7, 100, LENGTH);
         assert!(missed.is_empty());
+    }
+
+    const PUBLISHED: &[u8] = &[1u8; 3];
+    const WITHHELD: &[u8] = &[2u8; 3];
+    const AWAITED: &[u8] = &[3u8; 3];
+    const UNSENT: &[u8] = &[4u8; 3];
+    const RENEWED: &[u8] = &[5u8; 3];
+
+    /// One evaluation at `frames_into_epoch` frames of `epoch`, as
+    /// `log_observed` runs the tracker.
+    fn evaluate(
+        tracker: &mut Tracker,
+        seats: &[(&[u8], u64)],
+        withheld: &HashSet<Vec<u8>>,
+        epoch: u64,
+        frames_into_epoch: u64,
+    ) -> Option<Lapse> {
+        use quil_types::consensus::ProverStatus;
+        tracker.observed(seats, epoch, frames_into_epoch, LENGTH);
+        let statuses: Vec<(&[u8], ProverStatus)> = seats
+            .iter()
+            .map(|(filter, _)| (*filter, ProverStatus::Active))
+            .collect();
+        tracker.withdrawn(&statuses, epoch);
+        let lapsed: Vec<(&[u8], u64)> = seats
+            .iter()
+            .copied()
+            .filter(|(_, registered)| *registered < epoch)
+            .collect();
+        tracker.lapsed(
+            &lapsed,
+            seats.len(),
+            withheld,
+            epoch,
+            frames_into_epoch,
+            LENGTH,
+        )
+    }
+
+    /// Every seat whose renewal did not land is reported lapsed, published
+    /// or not, with why, once the view had time to show the boundary's
+    /// renewals; once an epoch while it stays lapsed.
+    #[test]
+    fn a_lapsed_seat_is_reported_once_an_epoch_with_why_its_renewal_did_not_land() {
+        let mut tracker = Tracker::default();
+        tracker.submitted(PUBLISHED, 5, 3, 3_590);
+        tracker.waiting(AWAITED, 5, 3_500);
+        tracker.submitted(RENEWED, 5, 3, 3_580);
+        let withheld: HashSet<Vec<u8>> = [WITHHELD.to_vec()].into();
+        let seats: Vec<(&[u8], u64)> = vec![
+            (PUBLISHED, 4),
+            (WITHHELD, 4),
+            (AWAITED, 4),
+            (UNSENT, 4),
+            (RENEWED, 5),
+        ];
+        assert_eq!(
+            evaluate(&mut tracker, &seats, &withheld, 5, VIEW_LAG_FRAMES - 1),
+            None,
+            "lapse_before_view: the view may still trail the boundary"
+        );
+        let Some(Lapse::Lapsed(lapsed)) =
+            evaluate(&mut tracker, &seats, &withheld, 5, VIEW_LAG_FRAMES)
+        else {
+            panic!("lapse_unreported: four of five seats lapsed at epoch 5 unreported");
+        };
+        assert_eq!(
+            lapsed,
+            Lapsed {
+                seats: vec![
+                    (PUBLISHED.to_vec(), LapseCause::Published),
+                    (WITHHELD.to_vec(), LapseCause::Withheld),
+                    (AWAITED.to_vec(), LapseCause::AwaitedSnapshot),
+                    (UNSENT.to_vec(), LapseCause::NotPublished),
+                ],
+                renewing: 5,
+                newly: 4,
+                oldest_allocation_epoch: 4,
+                since_epoch: 5,
+            },
+            "lapse_cause: each lapsed seat, with why its renewal did not land"
+        );
+        assert_eq!(
+            evaluate(&mut tracker, &seats, &withheld, 5, VIEW_LAG_FRAMES + 1),
+            None,
+            "lapse_repeated: once an epoch"
+        );
+
+        // Still lapsed next epoch, its renewal not published again.
+        let seats: Vec<(&[u8], u64)> = vec![(UNSENT, 4), (RENEWED, 6)];
+        assert_eq!(
+            evaluate(&mut tracker, &seats, &HashSet::new(), 6, VIEW_LAG_FRAMES),
+            Some(Lapse::Lapsed(Lapsed {
+                seats: vec![(UNSENT.to_vec(), LapseCause::NotPublished)],
+                renewing: 2,
+                newly: 0,
+                oldest_allocation_epoch: 4,
+                since_epoch: 5,
+            })),
+            "lapse_unreported: a seat still lapsed is reported again the next epoch"
+        );
+    }
+
+    /// The run's end is reported once, when no renewing seat is lapsed; an
+    /// unread view neither reports nor ends it.
+    #[test]
+    fn a_lapse_run_ends_once_no_seat_is_lapsed() {
+        let mut tracker = Tracker::default();
+        let none = HashSet::new();
+        assert!(
+            matches!(
+                evaluate(&mut tracker, &[(UNSENT, 4)], &none, 5, VIEW_LAG_FRAMES),
+                Some(Lapse::Lapsed(_))
+            ),
+            "lapse_unreported: the seat lapsed at epoch 5"
+        );
+        assert_eq!(
+            evaluate(&mut tracker, &[], &none, 6, VIEW_LAG_FRAMES),
+            None,
+            "lapse_end_on_unread_view: an empty view does not end the run"
+        );
+        assert_eq!(
+            evaluate(&mut tracker, &[(UNSENT, 6)], &none, 6, VIEW_LAG_FRAMES - 1),
+            None,
+            "lapse_end_before_view: the view may still trail the boundary"
+        );
+        assert_eq!(
+            evaluate(&mut tracker, &[(UNSENT, 6)], &none, 6, VIEW_LAG_FRAMES),
+            Some(Lapse::Ended { since_epoch: 5 }),
+            "lapse_end_unreported: the seat renewed, so the run ends"
+        );
+        assert_eq!(
+            evaluate(&mut tracker, &[(UNSENT, 6)], &none, 6, VIEW_LAG_FRAMES + 1),
+            None,
+            "lapse_reported_when_renewed: once, at the end"
+        );
+        assert!(
+            matches!(
+                evaluate(&mut tracker, &[(UNSENT, 6)], &none, 7, VIEW_LAG_FRAMES),
+                Some(Lapse::Lapsed(Lapsed { since_epoch: 7, .. }))
+            ),
+            "lapse_unreported: a new run starts at its own epoch"
+        );
+    }
+
+    /// Seats renewed in time are never reported, and the missed-renewal
+    /// report is unchanged beside the lapse check.
+    #[test]
+    fn a_seat_renewed_in_time_is_never_reported_lapsed() {
+        let mut tracker = Tracker::default();
+        tracker.submitted(RENEWED, 5, 3, 3_580);
+        let seats: Vec<(&[u8], u64)> = vec![(RENEWED, 5), (UNSENT, 5)];
+        for frames_into_epoch in [0, VIEW_LAG_FRAMES, LENGTH - 1] {
+            assert_eq!(
+                evaluate(&mut tracker, &seats, &HashSet::new(), 5, frames_into_epoch),
+                None,
+                "lapse_reported_when_renewed: no seat lapsed"
+            );
+        }
+        tracker.submitted(PUBLISHED, 6, 3, 4_300);
+        let (_, missed) = tracker.observed(&[(PUBLISHED, 5)], 6, VIEW_LAG_FRAMES, LENGTH);
+        assert_eq!(missed.len(), 1, "a missed renewal is still reported");
+    }
+
+    fn allocation(
+        filter: &[u8],
+        status: quil_types::consensus::ProverStatus,
+        epoch: u64,
+    ) -> quil_types::consensus::ProverAllocationInfo {
+        quil_types::consensus::ProverAllocationInfo {
+            status,
+            confirmation_filter: filter.to_vec(),
+            rejection_filter: Vec::new(),
+            join_frame_number: 0,
+            leave_frame_number: 0,
+            pause_frame_number: 0,
+            resume_frame_number: 0,
+            kick_frame_number: 0,
+            join_confirm_frame_number: 0,
+            join_reject_frame_number: 0,
+            leave_confirm_frame_number: 0,
+            leave_reject_frame_number: 0,
+            last_active_frame_number: 0,
+            last_signed_frame_number: 0,
+            epoch,
+            ring: 0,
+            vertex_address: Vec::new(),
+        }
+    }
+
+    /// Only an Active data-shard seat whose registration ends before the
+    /// frame's epoch is lapsed; the seats that renew are those read Active or
+    /// lapsed.
+    #[test]
+    fn the_lapsed_seats_are_the_active_seats_registered_short_of_the_epoch() {
+        use quil_types::consensus::ProverStatus;
+        let frame = quil_types::consensus::epoch_start_frame(5) + 20;
+        let mut deferred = allocation(&[6u8; 3], ProverStatus::Active, 0);
+        deferred.join_confirm_frame_number = frame - 10;
+        let allocations = vec![
+            allocation(UNSENT, ProverStatus::Active, 4),
+            allocation(RENEWED, ProverStatus::Active, 5),
+            allocation(AWAITED, ProverStatus::Leaving, 3),
+            allocation(WITHHELD, ProverStatus::Paused, 3),
+            allocation(&[], ProverStatus::Active, 0),
+            deferred,
+        ];
+        assert_eq!(
+            lapsed_seats(&allocations, frame),
+            (vec![(UNSENT, 4)], 2),
+            "lapsed_seats_misread: only the stale Active seat lapsed, of two renewing"
+        );
     }
 }
