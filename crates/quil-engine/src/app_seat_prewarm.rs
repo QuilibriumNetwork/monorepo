@@ -29,7 +29,10 @@
 //! on and its vote-time warm-ups and never pushes either out
 //! ([`crate::admission_verify`]). One fetch at a time per worker, at most
 //! [`BATCH_FRAMES`] frames, one every [`RETRY`] while the prewarm runs; at most
-//! [`MAX_FRAMES`] frames and [`MAX_BYTES`] per prewarm. The fetched frames are
+//! [`MAX_FRAMES`] frames and [`MAX_BYTES`] per prewarm. A fetch stops at the
+//! first submission the seat lane has no room for, keeping none, and the next
+//! resumes at its frame: a prewarm holds at most the frame it reads, and
+//! what it queued counts against the queue's own bounds. The fetched frames are
 //! not authenticated: a verdict is a pure function of the bytes, so a lying
 //! archive costs only bounded verification time, and the replay authenticates
 //! what it executes. A seat prewarm ends when the session starts, when the
@@ -61,10 +64,6 @@ pub(super) const OVERRUN: Duration = Duration::from_secs(300);
 /// A prewarm ends this long after it started, whatever the start says, as
 /// its queued submissions expire.
 pub(super) const MAX_LIFETIME: Duration = admission_verify::SEAT_PREWARM_TTL;
-/// How long a fetch keeps offering what the seat lane had no room for, and
-/// how often.
-const HOLD: Duration = Duration::from_secs(20);
-const HOLD_PAUSE: Duration = Duration::from_secs(1);
 
 /// What a prewarm fetched and offered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,9 +76,9 @@ pub(super) struct Fetched {
     pub(super) submissions: usize,
     pub(super) operations: usize,
     pub(super) queued: usize,
-    /// Submissions the seat lane still had no room for when a fetch ended:
-    /// the next fetch starts at the first frame holding one.
-    pub(super) held: usize,
+    /// The last fetch stopped at a submission the seat lane had no room
+    /// for: the next starts at its frame.
+    pub(super) lane_full: bool,
 }
 
 impl Fetched {
@@ -89,7 +88,7 @@ impl Fetched {
         self.submissions += other.submissions;
         self.operations += other.operations;
         self.queued += other.queued;
-        self.held = other.held;
+        self.lane_full = other.lane_full;
     }
 }
 
@@ -219,8 +218,9 @@ impl SeatPrewarm {
 }
 
 /// One fetch: frames `from..from + count` of `filter` from the archive,
-/// stopping at the first it lacks or past `budget` bytes, their confidential
-/// submissions offered to `queue`'s seat lane.
+/// stopping at the first it lacks, past `budget` bytes or at the first
+/// submission the seat lane has no room for, their confidential submissions
+/// offered to `queue`'s seat lane.
 struct Fetch {
     cause: Cause,
     source: DeliveryFrameSource,
@@ -259,9 +259,7 @@ impl Fetch {
         let mut batch = Fetched::default();
         let mut next = self.from;
         let mut tip = false;
-        // What the seat lane had no room for: (canonical, anchor, frame).
-        let mut held: Vec<(Vec<u8>, Option<u64>, u64)> = Vec::new();
-        for number in self.from..self.from.saturating_add(self.count) {
+        'frames: for number in self.from..self.from.saturating_add(self.count) {
             let fetched = (self.source)(self.filter.clone(), number).await;
             let Some(frame) = fetched.filter(|frame| {
                 frame.header.as_ref().map(|header| header.frame_number) == Some(number)
@@ -285,7 +283,13 @@ impl Fetch {
                 batch.operations += operations;
                 match offer {
                     SeatOffer::Queued => batch.queued += 1,
-                    SeatOffer::Full => held.push((canonical, anchor, number)),
+                    SeatOffer::Full => {
+                        // The replay needs the earliest first: stop here,
+                        // keeping nothing, and resume at this frame.
+                        batch.lane_full = true;
+                        next = number;
+                        break 'frames;
+                    }
                     SeatOffer::Pending | SeatOffer::Refused => {}
                 }
             }
@@ -293,27 +297,6 @@ impl Fetch {
                 break;
             }
         }
-        // Offer what found no room as the seat lane drains, for a while.
-        let hold_until = Instant::now() + HOLD;
-        while !held.is_empty() && Instant::now() < hold_until {
-            tokio::time::sleep(HOLD_PAUSE).await;
-            held.retain(|(canonical, anchor, number)| {
-                match self.offer(canonical, *anchor, *number) {
-                    Some((SeatOffer::Full, _)) => true,
-                    Some((SeatOffer::Queued, _)) => {
-                        batch.queued += 1;
-                        false
-                    }
-                    _ => false,
-                }
-            });
-        }
-        batch.held = held.len();
-        let resume = held
-            .iter()
-            .map(|(_, _, number)| *number)
-            .min()
-            .unwrap_or(next);
         info!(
             core_id = self.core_id,
             filter = %hex::encode(&self.filter),
@@ -325,19 +308,19 @@ impl Fetch {
             submissions = batch.submissions,
             operations = batch.operations,
             queued = batch.queued,
-            held = batch.held,
+            lane_full = batch.lane_full,
             archive_tip = tip,
             fetch_ms = began.elapsed().as_millis() as u64,
             scope = "this worker",
             "proof prewarm fetched frames past this worker's cursor from an archive and queued their \
              confidential submissions' proofs for verification before this worker's replay of them; \
              prewarm: seat (its successor session seats it) or catch-up (its archive recovery waits \
-             for proofs); held: no room in the seat lane yet, fetched again; archive_tip: the archive \
-             has no later frame yet"
+             for proofs); lane_full: the seat lane had no room, the next fetch resumes at frame next; \
+             archive_tip: the archive has no later frame yet"
         );
         let mut progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
         progress.totals.add(batch);
-        progress.resume = Some(resume);
+        progress.resume = Some(next);
     }
 }
 
@@ -702,5 +685,115 @@ mod tests {
             seat_phase(true, &context(active, seal(true))),
             SeatPhase::End("its session started")
         ));
+    }
+
+    /// Prewarms of several workers on a node whose seat lane is full: each
+    /// fetch stops at the first submission the lane has no room for,
+    /// keeping none of what it read, and resumes at that frame. Kept for
+    /// later offers instead, a prewarm's submissions took up to 64 MiB,
+    /// times the workers prewarming at once.
+    #[tokio::test]
+    async fn prewarms_on_a_full_seat_lane_stop_there_and_keep_nothing() {
+        use super::super::shield_hold_tests::{
+            formed_batch_shield_with, half, rig, Proofs, REFUTED_PROOF,
+        };
+        use quil_execution::manager::PreverifyCounts;
+        use quil_execution::token_intrinsic::global_commit;
+        use quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES;
+        use quil_types::proto::global::{
+            message_request::Request, AppShardFrame, FrameHeader, MessageBundle, MessageRequest,
+        };
+        const FROM: u64 = 211;
+        const LAST: u64 = 242;
+        let rig = rig(half(false), Proofs::Refuting);
+        let exec = rig.engine.execution_engine.clone().unwrap();
+        let shield = formed_batch_shield_with(&rig, [0xff; IDENTITY_BYTES], REFUTED_PROOF);
+        let canonical_len = shield.len();
+        let bundle = MessageBundle {
+            requests: vec![MessageRequest {
+                timestamp: 0,
+                request: Some(Request::TokenOperation(
+                    quil_types::proto::token::TokenOperation {
+                        canonical_bytes: shield,
+                    },
+                )),
+            }],
+            timestamp: 1,
+        };
+        // Every frame past the cursor carries a confidential submission.
+        let source: DeliveryFrameSource = Arc::new(move |asked: Vec<u8>, number: u64| {
+            let frame = (FROM..=LAST).contains(&number).then(|| AppShardFrame {
+                header: Some(FrameHeader {
+                    address: asked,
+                    frame_number: number,
+                    global_frame_number: 999,
+                    ..Default::default()
+                }),
+                requests: vec![bundle.clone()],
+                ..Default::default()
+            });
+            Box::pin(async move { frame })
+        });
+        let queue = AdmissionQueue::new(256, 64 << 20, false);
+        let other = queue.begin_seat_prewarm(b"other worker");
+        for n in 0..admission_verify::MAX_SEAT_PREWARMS {
+            let job: admission_verify::AdmissionJob = Arc::new(PreverifyCounts::default);
+            assert_eq!(
+                queue.offer_seat([n as u8; 32], 10, 1, job, &other, 1),
+                SeatOffer::Queued
+            );
+        }
+        let application = rig.engine.app_address[..32].to_vec();
+        let filters = [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
+        let prewarms = filters.len();
+        let [one, two, three] = filters.map(|filter| Fetch {
+            cause: Cause::Seat,
+            source: source.clone(),
+            queue: queue.clone(),
+            exec: exec.clone(),
+            application: application.clone(),
+            seat: queue.begin_seat_prewarm(&filter),
+            filter,
+            core_id: 1,
+            from: FROM,
+            count: BATCH_FRAMES,
+            budget: MAX_BYTES,
+            progress: Arc::default(),
+        });
+        let progress = [&one, &two, &three].map(|fetch| fetch.progress.clone());
+        global_commit::set_canonical_owner_frame_for_thread(Some(1_000));
+        global_commit::set_batch_shield_frame_for_thread(Some(0));
+        tokio::join!(one.run(), two.run(), three.run());
+        global_commit::set_canonical_owner_frame_for_thread(None);
+        global_commit::set_batch_shield_frame_for_thread(None);
+        let ends: Vec<(Fetched, Option<u64>)> = progress
+            .iter()
+            .map(|progress| {
+                let progress = progress.lock().unwrap();
+                (progress.totals, progress.resume)
+            })
+            .collect();
+        let kept: usize = ends
+            .iter()
+            .map(|(totals, _)| totals.submissions - totals.queued)
+            .sum();
+        assert!(
+            kept <= prewarms,
+            "TAG-HELD-UNBOUNDED: {prewarms} prewarms on a full seat lane kept {kept} submissions \
+             ({} bytes) for later offers ({ends:?})",
+            kept.saturating_sub(prewarms) * canonical_len
+        );
+        for (totals, resume) in &ends {
+            assert_eq!(
+                (totals.frames, totals.lane_full, *resume),
+                (1, true, Some(FROM)),
+                "TAG-HELD-UNBOUNDED: a fetch read on past the first frame the seat lane had no \
+                 room for, or resumes elsewhere"
+            );
+        }
+        assert_eq!(
+            queue.end_seat_prewarm(&other),
+            admission_verify::MAX_SEAT_PREWARMS
+        );
     }
 }
