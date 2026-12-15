@@ -4432,7 +4432,7 @@ fn help_items() -> Vec<HelpItem> {
         item("`f<frame>` / `frame`: the received GLOBAL head"),
         item("`e<epoch>` / `epoch`: the epoch that frame falls in"),
         item("`next Nf` / `next boundary`: frames to the next epoch boundary, where activations, departures, renewals and the epoch reconfirm take effect. `~` estimates the time from the measured GLOBAL interval (`60m`, else `24h`); expanded mode adds the `~HH:MM UTC` it falls at. No measurement, no time"),
-        kv("Global interval", "Mean seconds per received GLOBAL frame in the selected `60m`/`24h` windows (compact label `Global [s …]`); see Frame intervals"),
+        kv("Global interval", "Mean seconds per received GLOBAL frame in the selected `60m`/`24h` windows (compact label `Global [s …]`); `-` while the rate is not known yet, as after a restart until the node has 60s of samples outside its catch-up; see Frame intervals"),
         kv("World size", "Node-reported total world state in GB from the shard-info snapshot, not this table subtotal or local disk use; compact label `World`, `-` unreported. Toggle under ‹b› → Top header"),
         kv("RPC", "Local status responses; they do not establish peer or shard health:"),
         item("`✓` (expanded: `connected`): fresh responses"),
@@ -9517,6 +9517,14 @@ mod compact_action_tests {
             global_kpi_at(&m, CLOCK),
             "Global: f896608 | e1245 | next 512f"
         );
+        // Samples without a measured rate, as while the head catches up after
+        // a restart: no time, and `-` for both windows, not 0.
+        m.node_global_cadence = Some(global_cadence(None, None));
+        m.node_global_cadence_received = Some(std::time::Instant::now());
+        assert!(global_kpi_at(&m, CLOCK).ends_with("| next 512f"));
+        assert!(header_kpis(&m)
+            .iter()
+            .any(|line| line.to_string().contains("Global [s 60m/24h]: -/-")));
         m.node_global_cadence = None;
         m.compact_actions = false;
         assert_eq!(
