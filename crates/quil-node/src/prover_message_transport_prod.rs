@@ -151,10 +151,11 @@ pub(crate) struct SubmitRetryQueue {
     /// The archives resting after a refusal for room, first sends and
     /// resends alike. Never locked with another lock held.
     rests: ArchiveRests,
-    /// How often each storage epoch proof was handed over, per digest, with
-    /// its window's end ([`SubmitRetryQueue::handed_over`]). Never locked
-    /// with another lock held.
-    handovers: std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    /// How often each storage epoch proof was handed over and sent, per
+    /// digest ([`SubmitRetryQueue::handed_over`],
+    /// [`SubmitRetryQueue::count_send`]). A leaf lock: nothing else is
+    /// locked while it is held.
+    handovers: std::sync::Mutex<std::collections::HashMap<String, Handed>>,
     /// When this node's GLOBAL frame last changed, as the queue's worker
     /// read it: an anchored reward proof's give-up time counts from then.
     advance: FrameAdvance,
@@ -193,6 +194,19 @@ impl FrameAdvance {
 /// The most digests [`SubmitRetryQueue::handed_over`] counts: about the
 /// proofs and capacity messages of a node's seats and sectors over a window.
 const HANDOVERS_HELD: usize = 4096;
+
+/// What became of one storage epoch proof's bytes, a worker's copies of
+/// them included ([`SubmitRetryQueue::handovers`]).
+#[derive(Default)]
+struct Handed {
+    window_end: u64,
+    /// Times handed to this transport.
+    handovers: u64,
+    /// Sends to the archives, first sends and resends.
+    sends: u64,
+    /// Whether an archive took a send.
+    taken: bool,
+}
 
 /// The archives that refused this node's storage epoch proof for room (a
 /// full rank or share of held proofs), each resting until a time: sent no
@@ -453,15 +467,51 @@ impl SubmitRetryQueue {
     /// all of them if that frees none.
     fn handed_over(&self, digest: &str, window_end: u64, frame: Option<u64>) -> u64 {
         let mut held = self.handovers.lock().unwrap();
+        let seen = Self::handed_entry(&mut held, digest, window_end, frame);
+        seen.handovers += 1;
+        seen.handovers
+    }
+
+    /// Count a send to the archives of the storage epoch proof with
+    /// `digest`, whose window ends at `window_end`, `taken` if an archive
+    /// took it: the sends of these bytes so far, this one included, and
+    /// whether this is the first of them an archive took, so a copy taken
+    /// again is not counted delivered twice. Bounded as
+    /// [`Self::handed_over`].
+    fn count_send(
+        &self,
+        digest: &str,
+        window_end: u64,
+        frame: Option<u64>,
+        taken: bool,
+    ) -> (u64, bool) {
+        let mut held = self.handovers.lock().unwrap();
+        let seen = Self::handed_entry(&mut held, digest, window_end, frame);
+        seen.sends += 1;
+        let first_taken = taken && !seen.taken;
+        seen.taken |= taken;
+        (seen.sends, first_taken)
+    }
+
+    /// The entry of `digest` in `held`, made room for: once
+    /// [`HANDOVERS_HELD`] digests are held, those whose window ended by
+    /// `frame` are forgotten, and all of them if that frees none.
+    fn handed_entry<'a>(
+        held: &'a mut std::collections::HashMap<String, Handed>,
+        digest: &str,
+        window_end: u64,
+        frame: Option<u64>,
+    ) -> &'a mut Handed {
         if held.len() >= HANDOVERS_HELD && !held.contains_key(digest) {
-            held.retain(|_, (end, _)| frame.is_none_or(|frame| *end > frame));
+            held.retain(|_, seen| frame.is_none_or(|frame| seen.window_end > frame));
             if held.len() >= HANDOVERS_HELD {
                 held.clear();
             }
         }
-        let count = &mut held.entry(digest.to_owned()).or_insert((window_end, 0)).1;
-        *count += 1;
-        *count
+        held.entry(digest.to_owned()).or_insert_with(|| Handed {
+            window_end,
+            ..Default::default()
+        })
     }
 
     /// Count `proof`, not sent or dropped from the retry queue for a
@@ -642,7 +692,7 @@ fn proof_digest(bytes: &[u8]) -> String {
 
 /// What became of the storage epoch proofs whose window ends at one frame
 /// (an epoch's settlements and the seals due with them).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct WindowTally {
     /// Proofs handed to this transport.
     published: u64,
@@ -651,14 +701,28 @@ struct WindowTally {
     folded: u64,
     /// Sends to the archives, first sends and resends.
     sent: u64,
+    /// Proofs sent at least once, told apart by their bytes: a worker's
+    /// copy of the same bytes is the same proof.
+    proofs: u64,
+    /// Of those, proofs an archive took at their first send.
+    delivered_first: u64,
+    /// Proofs an archive took only after more than one send.
+    delivered_later: u64,
+    /// The most sends one proof took ([`SubmitRetryQueue::count_send`]).
+    max_sends: u64,
+    /// The last send no archive took: its refusals (`[<archive>: <reason>;
+    /// ..]`), and whether every archive refused it for room.
+    last_refusal: Option<(String, bool)>,
     /// Sends an archive took.
     accepted: u64,
     /// Sends every archive refused for now (sent again).
     refused: u64,
     /// Sends every archive refused for good (not sent again).
     refused_for_good: u64,
-    /// Proofs still queued when the window ended.
+    /// Proofs still queued when the window ended, or handed over after it.
     undelivered: u64,
+    /// Of those, proofs handed over after the window ended: never sent.
+    late: u64,
     /// Proofs a full retry queue dropped: a worker's later send of their
     /// seats may still deliver them, so they are not counted undelivered.
     dropped: u64,
@@ -666,6 +730,57 @@ struct WindowTally {
     /// seat this node's view showed settled, closed or sealed: GLOBAL
     /// refuses them whole.
     settled: u64,
+}
+
+impl WindowTally {
+    /// Count a send of a proof whose bytes have now gone `sends` times,
+    /// `first_taken` if this is the first of them an archive took
+    /// ([`SubmitRetryQueue::count_send`]), answered by `delivery`.
+    fn count_send(&mut self, sends: u64, first_taken: bool, delivery: &Delivery) {
+        self.sent += 1;
+        if sends == 1 {
+            self.proofs += 1;
+        }
+        self.max_sends = self.max_sends.max(sends);
+        if first_taken {
+            if sends == 1 {
+                self.delivered_first += 1;
+            } else {
+                self.delivered_later += 1;
+            }
+        }
+        if delivery.accepted == 0 && !delivery.refusals.is_empty() {
+            self.last_refusal = Some((refusals(delivery), delivery.refused_for_room()));
+        }
+    }
+
+    /// Whose problem its undelivered or dropped proofs are, and what to
+    /// check.
+    fn whose(&self) -> &'static str {
+        if self.undelivered > self.late {
+            match &self.last_refusal {
+                Some((_, true)) => {
+                    "the archives': every archive's held proofs were full (network-wide), not this node's; \
+                     nothing to do here"
+                }
+                Some((_, false)) => {
+                    "the archives' or this node's link: see last_refusal for each archive's reason"
+                }
+                None => {
+                    "not told by this line: no send of the window was refused (its proofs went unsent \
+                     while every archive rested, or no GLOBAL frame was known); see the 'undelivered when \
+                     its window ended' lines"
+                }
+            }
+        } else if self.late > 0 {
+            "this node's: handed over after its window ended; check what held up its proving"
+        } else if self.dropped > 0 {
+            "this node's retry queue: full, it dropped proofs; see its 'dropped from the full retry \
+             queue' line"
+        } else {
+            "none: no proof was lost"
+        }
+    }
 }
 
 /// Messages dropped from a full retry queue since the last line about them
@@ -1074,19 +1189,27 @@ impl SubmitRetryQueue {
             std::mem::replace(&mut *tally, open).into_iter().collect()
         };
         for ((window_end, kind), t) in ended {
+            let last_refusal = t
+                .last_refusal
+                .as_ref()
+                .map_or("none", |(refusals, _)| refusals.as_str());
             if let SubmissionKind::CapacityCertificate { epoch }
             | SubmissionKind::CapacityPrecommit { epoch } = kind
             {
                 macro_rules! capacity_line {
                     ($level:ident) => {
                         $level!(kind = kind.label(), epoch, global_until = window_end,
-                            published = t.published, sent = t.sent, accepted = t.accepted,
+                            published = t.published, sent = t.sent, messages = t.proofs,
+                            delivered_first = t.delivered_first, delivered_later = t.delivered_later,
+                            max_sends = t.max_sends, accepted = t.accepted,
                             refused = t.refused, refused_for_good = t.refused_for_good,
-                            undelivered = t.undelivered,
+                            undelivered = t.undelivered, last_refusal,
                             "capacity messages of an epoch whose window ended: handed over by the engine, sends to \
-                             the archives, sends an archive took, sends every archive refused for now (the engine \
-                             sends them again) or for good, and messages not sent as GLOBAL refused them already. \
-                             A certificate's commit shows in its 'sector certificate committed' line; undelivered \
+                             the archives, distinct messages sent, of them taken at their first send or only after \
+                             more (the engine sends one again unchanged until GLOBAL takes it), the most sends one \
+                             message took, sends an archive took, sends every archive refused for now or for good, \
+                             messages not sent as GLOBAL refused them already, and the last refusal. A \
+                             certificate's commit shows in its 'sector certificate committed' line; undelivered \
                              above 0 means the engine handed one over too late (check what held up its proving)")
                     };
                 }
@@ -1103,18 +1226,22 @@ impl SubmitRetryQueue {
             macro_rules! window_line {
                 ($level:ident) => {
                     $level!(epoch, window_end, published = t.published, folded = t.folded,
-                        sent = t.sent, accepted = t.accepted, refused = t.refused,
+                        sent = t.sent, proofs = t.proofs, delivered_first = t.delivered_first,
+                        delivered_later = t.delivered_later, max_sends = t.max_sends,
+                        accepted = t.accepted, refused = t.refused,
                         refused_for_good = t.refused_for_good, undelivered = t.undelivered,
-                        dropped = t.dropped, settled = t.settled,
+                        dropped = t.dropped, settled = t.settled, late = t.late, last_refusal, whose = t.whose(),
                         "storage epoch proofs of a window that ended: published by this node's workers (folded: sent again while \
                          the retry queue held their seats, so they went at its next round instead of at once), sends to the \
-                         archives, sends an archive took, sends every archive refused for now or for good, proofs still \
-                         undelivered when the window ended, proofs a full retry queue dropped, and proofs not sent or dropped \
-                         as they held a seat this node's view showed settled, closed or sealed (GLOBAL refuses them whole). \
-                         Settlement shows in each worker's 'storage settlement recorded' line; undelivered above 0 means \
-                         GLOBAL withholds those seats' storage share; dropped above 0 that those seats settle only if a \
-                         worker's later send of them landed (check that line); refused well above accepted that the \
-                         archives' held proofs were full")
+                         archives, distinct proofs sent, of them taken at their first send or only after more, the most sends \
+                         one proof took, sends an archive took, sends every archive refused for now or for good, proofs \
+                         undelivered when the window ended (late: handed over after it), proofs a full retry queue dropped, \
+                         proofs not sent or dropped as they held a seat this node's view showed settled, closed or sealed \
+                         (GLOBAL refuses them whole), the last refusal, and whose problem a loss is. Settlement shows in each \
+                         worker's 'storage settlement recorded' line; undelivered above 0 means GLOBAL withholds those seats' \
+                         storage share; dropped above 0 that those seats settle only if a worker's later send of them landed \
+                         (check that line); delivered_later or refused well above accepted that the archives' held proofs \
+                         were full")
                 };
             }
             if t.undelivered > 0 || t.dropped > 0 {
@@ -1391,8 +1518,14 @@ fn resent(
     }
     if let Some(proof) = &pending[index].proof {
         note_answer(proof, delivery, false);
+        let (sends, first_taken) = queue.count_send(
+            &proof_digest(&pending[index].bytes),
+            proof.window_end,
+            frame(),
+            delivery.accepted > 0,
+        );
         queue.tally(proof.window_end, |t| {
-            t.sent += 1;
+            t.count_send(sends, first_taken, delivery);
             if delivery.accepted > 0 {
                 t.accepted += 1;
             } else if delivery.retry > 0 {
@@ -1800,8 +1933,11 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         let started = Instant::now();
         let proof = StorageProofSubmission::of(&bundle_bytes);
         let bytes = bundle_bytes.len();
+        let digest = proof
+            .as_ref()
+            .map(|_| proof_digest(&bundle_bytes))
+            .unwrap_or_default();
         if let Some(proof) = &proof {
-            let digest = proof_digest(&bundle_bytes);
             let handovers = self.retry_queue.handed_over(
                 &digest,
                 proof.window_end,
@@ -1829,7 +1965,10 @@ impl ProverMessageTransport for ProdProverMessageTransport {
             if let Some(frame) =
                 frame.filter(|_| window_over(proof, Instant::now(), RETRY_TIMING, frame))
             {
-                self.retry_queue.tally_of(proof, |t| t.undelivered += 1);
+                self.retry_queue.tally_of(proof, |t| {
+                    t.undelivered += 1;
+                    t.late += 1;
+                });
                 let (member, shards, epochs) = proof.fields();
                 warn!(kind = proof.kind.label(), member, ?shards, ?epochs, bytes, %digest, handovers,
                     global_until = proof.window_end, frame, frames_past = frame.saturating_sub(proof.window_end),
@@ -1911,7 +2050,7 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         let taken_settled = match &proof {
             Some(proof) if grpc_ok_count > 0 => {
                 let settled = self.retry_queue.settled_seats(proof);
-                (!settled.is_empty()).then(|| (settled, proof_digest(&bundle_bytes)))
+                (!settled.is_empty()).then(|| (settled, digest.clone()))
             }
             _ => None,
         };
@@ -1946,11 +2085,21 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         let unsent = delivery.unsent();
         if let Some(proof) = &proof {
             note_answer(proof, &delivery, publish_bs && bs_result.is_ok());
+            let (sends, first_taken) = if unsent {
+                (0, false)
+            } else {
+                self.retry_queue.count_send(
+                    &digest,
+                    proof.window_end,
+                    latest_frame(self.clock_store.as_ref()),
+                    grpc_ok_count > 0,
+                )
+            };
             self.retry_queue.tally_of(proof, |t| {
                 if unsent {
                     return;
                 }
-                t.sent += 1;
+                t.count_send(sends, first_taken, &delivery);
                 if grpc_ok_count > 0 {
                     t.accepted += 1;
                 } else if resent {
@@ -5038,6 +5187,181 @@ mod tests {
                 && lines[0].contains("undelivered=1"),
             "seal-resend summary-fields: {}",
             lines[0]
+        );
+    }
+
+    /// Whether `line` has the field `field` (`name=value`) as a word of
+    /// its own.
+    fn has_field(line: &str, field: &str) -> bool {
+        line.split(' ').any(|word| word == field)
+    }
+
+    /// The window lines of storage epoch proofs logged so far.
+    fn window_lines(logs: &Logs) -> Vec<String> {
+        logs.lines("storage epoch proofs of a window that ended")
+    }
+
+    /// Proofs an archive took at their first send count so in their
+    /// window's line: one send each, none lost.
+    #[tokio::test]
+    async fn a_window_whose_proofs_landed_at_their_first_send_says_so() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let logs = Logs::capture();
+        let (archive, counts) = counting_archive(Duration::ZERO).await;
+        let (_, view) = settled_view();
+        let transport = transport_to(Some(archive), view).await;
+        let proofs =
+            [21, 22].map(|shard| storage_proof_bundle(1, &[(shard, 1601, false, true)], 64));
+        for proof in &proofs {
+            let _ = transport.publish_prover_bundle(proof.clone()).await;
+        }
+        assert_eq!(
+            (
+                transport.retry_queue.len(),
+                counts.taken.load(Ordering::SeqCst)
+            ),
+            (0, 2),
+            "premise: each taken at once"
+        );
+        let window_end = StorageProofSubmission::of(&proofs[0]).unwrap().window_end;
+        transport.retry_queue.report_windows(Some(window_end));
+        let lines = window_lines(&logs);
+        eprintln!("REACH tally-first lines={}", lines.len());
+        assert!(
+            lines.len() == 1
+                && lines[0].contains(" INFO ")
+                && [
+                    "epoch=1601",
+                    "sent=2",
+                    "proofs=2",
+                    "delivered_first=2",
+                    "delivered_later=0",
+                    "max_sends=1",
+                    "undelivered=0",
+                ]
+                .iter()
+                .all(|field| has_field(&lines[0], field)),
+            "TALLY-FIRST: proofs taken at their first send are not counted so: {lines:?}"
+        );
+    }
+
+    /// A proof taken only after sends every archive refused counts as
+    /// delivered later, with the sends it took.
+    #[tokio::test]
+    async fn a_window_whose_proof_landed_after_refusals_counts_its_sends() {
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let bundle = storage_proof_bundle(1, &[(23, 1602, false, true)], 64);
+        let window_end = StorageProofSubmission::of(&bundle).unwrap().window_end;
+        queue.push(bundle);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let sent = sends.clone();
+        run_retries(
+            queue.clone(),
+            FAST,
+            move |_| {
+                // The first two sends are refused for now; the third lands.
+                let refused = sent.fetch_add(1, Ordering::SeqCst) < 2;
+                async move {
+                    if refused {
+                        Delivery {
+                            retry: 1,
+                            refusals: vec!["a: rank buffer full".into()],
+                            ..Default::default()
+                        }
+                    } else {
+                        Delivery {
+                            accepted: 1,
+                            ..Default::default()
+                        }
+                    }
+                }
+            },
+            move || Some(window_end - 10),
+        )
+        .await;
+        assert_eq!(
+            (queue.len(), sends.load(Ordering::SeqCst)),
+            (0, 3),
+            "premise: delivered at the third send"
+        );
+        queue.report_windows(Some(window_end));
+        let lines = window_lines(&logs);
+        eprintln!("REACH tally-later lines={}", lines.len());
+        assert!(
+            lines.len() == 1
+                && lines[0].contains(" INFO ")
+                && [
+                    "epoch=1602",
+                    "sent=3",
+                    "proofs=1",
+                    "delivered_first=0",
+                    "delivered_later=1",
+                    "max_sends=3",
+                    "undelivered=0",
+                ]
+                .iter()
+                .all(|field| has_field(&lines[0], field)),
+            "TALLY-LATER: a proof taken after refusals is not counted with its sends: {lines:?}"
+        );
+    }
+
+    /// A proof every archive refused for room until its window ended makes
+    /// its window's line a warning naming the loss, the last refusal and
+    /// whose problem it is: the archives', not this node's.
+    #[tokio::test]
+    async fn a_window_whose_proof_was_lost_names_the_refusal_and_whose_it_is() {
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let bundle = storage_proof_bundle(1, &[(24, 1603, false, true)], 64);
+        let window_end = StorageProofSubmission::of(&bundle).unwrap().window_end;
+        queue.push(bundle);
+        // Each send moves the frame on: the second reaches the window's end.
+        let frame = Arc::new(std::sync::atomic::AtomicU64::new(window_end - 2));
+        let submit = {
+            let frame = frame.clone();
+            move |_bytes: Vec<u8>| {
+                frame.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Delivery {
+                        retry: 1,
+                        room: 1,
+                        refusals: vec!["a: message collector rejected: rank buffer full".into()],
+                        ..Default::default()
+                    }
+                }
+            }
+        };
+        let reader = frame.clone();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_retries(queue.clone(), FAST, submit, move || {
+                Some(reader.load(Ordering::SeqCst))
+            }),
+        )
+        .await
+        .expect("given up at the window's end");
+        let lines = window_lines(&logs);
+        eprintln!("REACH tally-lost lines={}", lines.len());
+        assert!(
+            lines.len() == 1
+                && lines[0].contains(" WARN ")
+                && [
+                    "epoch=1603",
+                    "sent=2",
+                    "proofs=1",
+                    "delivered_first=0",
+                    "delivered_later=0",
+                    "max_sends=2",
+                    "undelivered=1",
+                    "late=0",
+                ]
+                .iter()
+                .all(|field| has_field(&lines[0], field))
+                && lines[0].contains("rank buffer full")
+                && lines[0].contains("every archive's held proofs were full"),
+            "TALLY-LOST: a proof lost at its window's end is not named with its refusal and \
+             whose problem it is: {lines:?}"
         );
     }
 
