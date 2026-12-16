@@ -2624,43 +2624,49 @@ fn hold_forest(rig: &Rig, until: impl FnOnce() + Send + 'static) -> std::thread:
 
 /// A forest reader that outlasts the adoption locks' 500 ms patience used to
 /// discard the executed frame. It is waited out, and the wait keeps no lock
-/// that the registry's readers (leader selection, RPC) need.
+/// that the registry's readers (leader selection, RPC) need: the forest is
+/// released only once reads begun during the wait have completed. How long
+/// the wait lasts is the next test's.
 #[test]
 fn a_forest_reader_past_the_lock_patience_does_not_discard_the_executed_frame() {
     let rig = Rig::new();
     let input = certified_deploy(&rig);
     let (pipeline, _) = pipeline(&rig, prover(&input), 8);
     pipeline.offer(input);
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let registry_reads = {
-        let (registry, stop) = (rig.source.prover_registry.clone(), stop.clone());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let reader = hold_forest(&rig, move || {
+        let _ = released.recv();
+    });
+    let registry = rig.source.prover_registry.clone();
+    let (outcome_tx, outcome) = std::sync::mpsc::channel();
+    quil_hypergraph::HypergraphCrdt::on_forest_wait_for_test(move || {
+        // On another thread: a read here would deadlock on a lock kept by
+        // this one.
+        let (read_tx, read) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut longest = Duration::ZERO;
-            while !stop.load(Ordering::SeqCst) {
-                let started = std::time::Instant::now();
-                let _ = registry.get_provers(&[]);
-                longest = longest.max(started.elapsed());
-                std::thread::sleep(Duration::from_millis(5));
+            for _ in 0..3 {
+                let _ = read_tx.send(registry.get_provers(&[]).is_ok());
             }
-            longest
-        })
-    };
-    let reader = hold_forest(&rig, || std::thread::sleep(Duration::from_millis(1900)));
+        });
+        // Only a read that the wait blocks runs into this limit.
+        let completed = (0..3).all(|_| read.recv_timeout(Duration::from_secs(60)) == Ok(true));
+        drop(release);
+        reader.join().unwrap();
+        outcome_tx.send(completed).unwrap();
+    });
 
     let step = pipeline.step(1);
 
-    stop.store(true, Ordering::SeqCst);
-    let longest = registry_reads.join().unwrap();
-    reader.join().unwrap();
+    assert_eq!(
+        outcome.try_recv(),
+        Ok(true),
+        "registry reads begun during the forest wait must complete before it ends; {step:?}"
+    );
     assert!(
         matches!(step, FinalizationStep::Published { .. }),
         "{step:?}"
     );
     assert_eq!(rig.source.execution_counts().atomic_failed, 0);
-    assert!(
-        longest < Duration::from_millis(1200),
-        "a registry read waited {longest:?}"
-    );
 }
 
 /// The bound: a reader held past the wait fails the attempt with the lock's
