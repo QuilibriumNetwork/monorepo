@@ -368,6 +368,13 @@ fn user_by_uid(uid: libc::uid_t) -> Option<UserEntry> {
     })
 }
 
+/// The home directory of user id `uid` in the user database; `None` when it
+/// has no entry.
+#[cfg(unix)]
+pub(crate) fn home_of(uid: u32) -> Option<PathBuf> {
+    user_by_uid(uid).map(|entry| entry.home)
+}
+
 /// The largest buffer [`user_entry`] offers a lookup, 1 MiB.
 #[cfg(unix)]
 const USER_ENTRY_MAX_BUF: usize = 1 << 20;

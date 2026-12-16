@@ -1741,6 +1741,7 @@ mod tests {
                     stat: &|path, _| root_only(path),
                     lstat: &|path| std::fs::symlink_metadata(path).map(|meta| (0, meta.mode())),
                     give_root: &|_, _| Ok(()),
+                    home_of: &|_| None,
                 };
                 for fresh in [true, false] {
                     let lock = root.join(".auto-update.lock");

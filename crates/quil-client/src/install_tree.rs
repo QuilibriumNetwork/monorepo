@@ -31,6 +31,8 @@ pub(crate) struct Access<'a> {
     pub lstat: Stat<'a>,
     /// Give the open directory at a path to root.
     pub give_root: &'a dyn Fn(&Path, &File) -> std::io::Result<()>,
+    /// The home directory of an owner uid in the user database.
+    pub home_of: &'a dyn Fn(u32) -> Option<PathBuf>,
 }
 
 /// [`Access`] to this host's tree when run as root; none otherwise, as no
@@ -42,6 +44,7 @@ pub(crate) fn as_root() -> Option<Access<'static>> {
         stat: &|_, dir| dir.metadata().map(|meta| (meta.uid(), meta.mode())),
         lstat: &|path| std::fs::symlink_metadata(path).map(|meta| (meta.uid(), meta.mode())),
         give_root: &|_, dir| std::os::unix::fs::fchown(dir, Some(0), Some(0)),
+        home_of: &system::home_of,
     })
 }
 
@@ -134,6 +137,9 @@ pub(crate) fn take_bin(_root: &Path, _versions: bool, _access: Access) -> anyhow
 
 /// Take back the tree's directory at `path`, which may be a link; returns
 /// whether it exists. Refused, each with what clears it:
+/// - its owner's home directory, reached through a link: root's, it would
+///   lock that account out. This goes first, as what clears the other cases
+///   could copy that home or lead root to take it;
 /// - a directory on the way that another account can write: it is not the
 ///   tree's, so qclient does not change it ([`clear_open`]);
 /// - a link to nothing, such as a disk that is not mounted;
@@ -143,6 +149,21 @@ pub(crate) fn take_bin(_root: &Path, _versions: bool, _access: Access) -> anyhow
 fn take_dir(path: &Path, holds_releases: bool, access: Access) -> anyhow::Result<bool> {
     let walk = walk(path, access)?;
     let is_link = std::fs::read_link(path).is_ok();
+    if let (Some((dir, owner)), Some(first)) = (&walk.dir, walk.links.first()) {
+        if !root_only(*owner) && is_home(&walk.at, dir, owner.0, access)? {
+            anyhow::bail!(
+                "{} leads through the link {} to {}, the home directory of its owner (uid {}): \
+                 made root's, it would lock that account out, so qclient does not install there. \
+                 Stop the node, move qclient's files from there into a directory that only root \
+                 can write, link {} to that directory and retry",
+                path.display(),
+                if is_link { path } else { first }.display(),
+                walk.at.display(),
+                owner.0,
+                path.display()
+            );
+        }
+    }
     if !walk.open.is_empty() {
         let found: Vec<String> = walk
             .open
@@ -183,6 +204,33 @@ fn take_dir(path: &Path, holds_releases: bool, access: Access) -> anyhow::Result
     }
     take_back(&walk.at, &dir, access)?;
     Ok(true)
+}
+
+/// Whether the open directory `dir`, at `path`, is the home directory of its
+/// owner `uid`, however the user database spells it. One that is not there
+/// is not `dir`; one that cannot be read for another reason may be.
+#[cfg(unix)]
+fn is_home(path: &Path, dir: &File, uid: u32, access: Access) -> anyhow::Result<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let Some(home) = (access.home_of)(uid) else {
+        return Ok(false);
+    };
+    match is_at(dir, &home) {
+        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => anyhow::bail!(
+            "cannot tell whether {} is the home directory of its owner (uid {uid}): stat {}: {e}",
+            path.display(),
+            home.display()
+        ),
+        same => Ok(same.unwrap_or(false)),
+    }
+}
+
+/// Whether `path` leads to the open directory `dir`.
+#[cfg(unix)]
+fn is_at(dir: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (found, dir) = (std::fs::metadata(path)?, dir.metadata()?);
+    Ok(found.dev() == dir.dev() && found.ino() == dir.ino())
 }
 
 /// What clears the directories on the `walk` to `path` that another account
@@ -276,7 +324,9 @@ struct Walk {
     /// Each directory on the way that another account can write, with its
     /// owner uid and mode.
     open: Vec<(PathBuf, u32, u32)>,
-    /// The links followed that another account owns.
+    /// The links followed, in order.
+    links: Vec<PathBuf>,
+    /// Those of them that another account owns.
     foreign_links: Vec<PathBuf>,
 }
 
@@ -298,11 +348,11 @@ fn walk(path: &Path, access: Access) -> anyhow::Result<Walk> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
     let mut left = parts(path);
-    let mut links = 0;
     let mut walk = Walk {
         at: PathBuf::from("/"),
         dir: None,
         open: Vec::new(),
+        links: Vec::new(),
         foreign_links: Vec::new(),
     };
     loop {
@@ -334,8 +384,8 @@ fn walk(path: &Path, access: Access) -> anyhow::Result<Walk> {
             Err(e) => anyhow::bail!("stat {}: {e}", next.display()),
         };
         if meta.is_symlink() {
-            links += 1;
-            if links > MAX_LINKS {
+            walk.links.push(next.clone());
+            if walk.links.len() > MAX_LINKS {
                 anyhow::bail!("too many links on the way to {}", path.display());
             }
             let (uid, _) = (access.lstat)(&next)
@@ -528,6 +578,8 @@ mod tests {
         given: RefCell<Vec<PathBuf>>,
         /// The error that giving a directory to root gets.
         refuse: Cell<Option<i32>>,
+        /// The user database: each uid's home directory.
+        homes: RefCell<BTreeMap<u32, PathBuf>>,
     }
 
     impl Tree {
@@ -542,6 +594,7 @@ mod tests {
                 above: Cell::new(0o755),
                 given: RefCell::default(),
                 refuse: Cell::default(),
+                homes: RefCell::default(),
             }
         }
 
@@ -603,8 +656,21 @@ mod tests {
                     self.given.borrow_mut().push(path.to_path_buf());
                     Ok(())
                 },
+                home_of: &|uid| self.homes.borrow().get(&uid).cloned(),
             };
             lock_install_tree(&self.lock_path(), true, Some(access))
+        }
+
+        /// Assert that `result` refuses, and that `home` stays the
+        /// operator's with `home_mode`.
+        fn assert_home_kept(&self, home: &Path, home_mode: u32, result: &anyhow::Result<File>) {
+            let owner = self.lstat(home).unwrap();
+            assert_eq!(
+                (owner.0, owner.1 & 0o7777),
+                (OPERATOR, home_mode),
+                "linked_home_taken: {result:?}"
+            );
+            assert!(result.is_err(), "linked_home_accepted");
         }
 
         /// Run the command that `error` prints, then retry.
@@ -772,6 +838,145 @@ mod tests {
             assert!(std::fs::read_link(&link).is_err(), "{rel:?}: link kept");
             assert_eq!(tree.lstat(&disk).unwrap().0, OPERATOR, "{rel:?}");
         }
+    }
+
+    /// A link, whoever owns it, leads to an account's home: root does not
+    /// take that, and no command is printed, as it would copy the home or
+    /// give it away. Moving the releases out and linking there clears it.
+    #[test]
+    fn a_link_to_an_accounts_home_is_refused() {
+        for rel in &DIRS[..3] {
+            for home_mode in [0o700, 0o755, 0o775] {
+                for link_owner in [0, OPERATOR, OPERATOR + 1] {
+                    let tree = Tree::new();
+                    let home = tree.base.join("home/op");
+                    tree.dir(&home, OPERATOR, home_mode);
+                    tree.homes.borrow_mut().insert(OPERATOR, home.clone());
+                    let link = under(&tree.root, rel);
+                    tree.link(&link, &home, link_owner);
+                    let result = tree.lock();
+                    tree.assert_home_kept(&home, home_mode, &result);
+                    let err = result.unwrap_err().to_string();
+                    assert!(!err.contains("sudo"), "home_command: {err}");
+                    for named in [&link, &home] {
+                        assert!(err.contains(&named.display().to_string()), "{err}");
+                    }
+                    assert!(err.contains("uid 1000"), "{err}");
+
+                    let moved = tree.base.join("srv");
+                    tree.dir(&moved, 0, 0o755);
+                    std::fs::remove_file(&link).unwrap();
+                    tree.link(&link, &moved, 0);
+                    let retry = tree.lock();
+                    assert!(retry.is_ok(), "{rel:?}: {retry:?}");
+                }
+            }
+        }
+    }
+
+    /// The user database may spell a home through a link, such as `/home`
+    /// on another disk, and a link above the tree's directory may lead to
+    /// the home too.
+    #[test]
+    fn a_home_behind_a_linked_parent_is_refused() {
+        let tree = Tree::new();
+        let home = tree.base.join("disk/home/op");
+        tree.dir(&home, OPERATOR, 0o700);
+        tree.link(&tree.base.join("home"), &tree.base.join("disk/home"), 0);
+        let spelled = tree.base.join("home/op");
+        tree.homes.borrow_mut().insert(OPERATOR, spelled.clone());
+        for target in [&home, &spelled] {
+            tree.link(&tree.root, target, 0);
+            tree.assert_home_kept(&home, 0o700, &tree.lock());
+            std::fs::remove_file(&tree.root).unwrap();
+        }
+
+        let tree = Tree::new();
+        let home = tree.base.join("disk/bin");
+        tree.dir(&home, OPERATOR, 0o700);
+        tree.homes.borrow_mut().insert(OPERATOR, home.clone());
+        tree.link(&tree.root, &tree.base.join("disk"), 0);
+        tree.assert_home_kept(&home, 0o700, &tree.lock());
+    }
+
+    /// Below a directory another account can write, a home gets the home's
+    /// refusal: the other one's command would copy all of it.
+    #[test]
+    fn a_home_below_an_open_directory_is_not_copied() {
+        let tree = Tree::new();
+        tree.dir(&tree.base.join("users"), OPERATOR, 0o775);
+        let home = tree.base.join("users/op");
+        tree.dir(&home, OPERATOR, 0o700);
+        tree.homes.borrow_mut().insert(OPERATOR, home.clone());
+        tree.link(&tree.root.join("bin"), &home, 0);
+        let result = tree.lock();
+        tree.assert_home_kept(&home, 0o700, &result);
+        let err = result.unwrap_err();
+        assert!(printed_command(&err).is_none(), "home_copied: {err}");
+    }
+
+    /// A home that cannot be read may be the linked directory: refused.
+    #[test]
+    fn an_unreadable_home_is_not_ruled_out() {
+        let tree = Tree::new();
+        let disk = tree.base.join("disk");
+        tree.dir(&disk, OPERATOR, 0o700);
+        tree.link(&tree.root, &disk, 0);
+        let home = tree.base.join("loop");
+        symlink(&home, &home).unwrap();
+        tree.homes.borrow_mut().insert(OPERATOR, home);
+        let result = tree.lock();
+        assert!(result.is_err(), "unread_home_passed");
+        assert!(tree.given.borrow().is_empty(), "{result:?}");
+    }
+
+    /// Not refused as a home: a linked disk of an account whose home is
+    /// elsewhere or missing, a service account's home that is the tree's own
+    /// directory, and a home that only root can write.
+    #[test]
+    fn a_directory_that_is_no_linked_home_is_taken() {
+        for home in ["home/op", "missing", "file/op"] {
+            let tree = Tree::new();
+            tree.dir(&tree.base.join("home/op"), OPERATOR, 0o700);
+            std::fs::write(tree.base.join("file"), "").unwrap();
+            tree.homes
+                .borrow_mut()
+                .insert(OPERATOR, tree.base.join(home));
+            let disk = tree.base.join("disk");
+            tree.dir(&disk, OPERATOR, 0o775);
+            tree.link(&tree.root, &disk, 0);
+            let held = tree.lock();
+            assert!(held.is_ok(), "linked_disk_refused: {home}: {held:?}");
+            assert_eq!(*tree.given.borrow(), [disk], "{home}");
+        }
+
+        let tree = Tree::new();
+        tree.dir(&tree.root, OPERATOR, 0o755);
+        tree.homes.borrow_mut().insert(OPERATOR, tree.root.clone());
+        let held = tree.lock();
+        assert!(held.is_ok(), "unlinked_home_refused: {held:?}");
+        assert_eq!(*tree.given.borrow(), [tree.root.clone()]);
+
+        let tree = Tree::new();
+        let home = tree.base.join("root");
+        tree.dir(&home, 0, 0o700);
+        tree.homes.borrow_mut().insert(0, home.clone());
+        tree.link(&tree.root, &home, 0);
+        let held = tree.lock();
+        assert!(held.is_ok(), "roots_home_refused: {held:?}");
+    }
+
+    /// Inode numbers repeat between file systems: the same one on another
+    /// device is another directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_is_told_by_device_and_inode() {
+        let (proc, sys) = (Path::new("/proc"), Path::new("/sys"));
+        let inode = |path| std::fs::metadata(path).unwrap().ino();
+        assert_eq!(inode(proc), inode(sys), "both are 1 on Linux");
+        let dir = File::open(proc).unwrap();
+        assert!(is_at(&dir, proc).unwrap());
+        assert!(!is_at(&dir, sys).unwrap(), "device_ignored");
     }
 
     /// The install root, or a link in the tree to a disk not mounted, leads
