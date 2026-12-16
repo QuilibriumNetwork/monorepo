@@ -118,8 +118,8 @@ fn freshest_verified_header(
 /// gets one submission per node per round rather than a resend of
 /// everything, and an undelivered proof holds back no other message. A proof
 /// goes to the archives one after another when sent again. Rounds
-/// back off from 5 s to a minute, or less while proofs are refused only for
-/// room ([`run_retries`]). A message is given up after ten minutes, a
+/// back off from 5 s to a minute; between them a proof goes again to each
+/// archive as that archive's own wait for it ends ([`run_retries`]). A message is given up after ten minutes, a
 /// storage epoch proof once this node's GLOBAL frame reaches its window's
 /// end, and either oldest first once the queue is full. An archive that
 /// refused a proof for room rests ([`ArchiveRests`]). Until 2026-10-15 a
@@ -228,9 +228,26 @@ struct Handed {
 /// resting 40-60 s had 113 of 218 seats withheld, others 115 of 3,520
 /// (three epochs, 2026-11-23). An archive that tells when its share frees
 /// room next rests the proof until then instead ([`hinted_rest`]).
+///
+/// Beside the rests, the back-offs of queued proofs an archive failed to
+/// take for any other reason ([`BackOff`]).
 #[derive(Default)]
 struct ArchiveRests {
     rests: std::sync::Mutex<std::collections::HashMap<(String, Share), Vec<Rest>>>,
+    /// By archive and proof ([`proof_digest`]). Never locked with `rests`.
+    back_offs: std::sync::Mutex<std::collections::HashMap<(String, String), BackOff>>,
+}
+
+/// One archive's back-off for one queued proof it failed to take when sent
+/// again, for any reason but room (a timeout, a failed connection, a
+/// refusal). Each archive has its own, so one that is down or slow sets no
+/// other archive's next send; each proof has its own, as a deadline one
+/// proof outran says nothing of a smaller one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackOff {
+    until: Instant,
+    /// Its length before jitter ([`jittered`]).
+    delay: Duration,
 }
 
 /// The share of an archive's held proofs a storage epoch proof envelope
@@ -275,7 +292,7 @@ impl ArchiveRests {
     /// `archive` refused a proof of `share` whose window ends at
     /// `window_end` for room at `now`: it rests `rest` from now for that
     /// share's proofs due no sooner, the longer rest of two refusals of one
-    /// window end.
+    /// window end. Returns when that rest ends.
     fn refused_room(
         &self,
         archive: &str,
@@ -283,7 +300,7 @@ impl ArchiveRests {
         window_end: u64,
         now: Instant,
         rest: Duration,
-    ) {
+    ) -> Instant {
         let mut rests = self.rests.lock().unwrap();
         rests.retain(|_, kept| {
             kept.retain(|rest| rest.until > now);
@@ -292,20 +309,49 @@ impl ArchiveRests {
         let until = now + rest;
         let kept = rests.entry((archive.to_string(), share)).or_default();
         match kept.iter_mut().find(|rest| rest.window_end == window_end) {
-            Some(rest) => rest.until = rest.until.max(until),
-            None => kept.push(Rest { until, window_end }),
+            Some(rest) => {
+                rest.until = rest.until.max(until);
+                rest.until
+            }
+            None => {
+                kept.push(Rest { until, window_end });
+                until
+            }
         }
     }
 
-    /// How long until the soonest rest still running at `now` ends.
-    fn soonest_end(&self, now: Instant) -> Option<Duration> {
-        let rests = self.rests.lock().unwrap();
-        rests
-            .values()
-            .flatten()
-            .filter(|rest| rest.until > now)
-            .map(|rest| rest.until - now)
-            .min()
+    /// `archive` failed at `now` to take queued proof `digest`, not for
+    /// room: it is not sent that proof again before the back-off returned
+    /// ends, twice `timing.first` long at first, doubling with each failure
+    /// up to `timing.longest`, each a random part of up to half shorter.
+    fn failed(&self, archive: &str, digest: &str, now: Instant, timing: RetryTiming) -> Instant {
+        let mut back_offs = self.back_offs.lock().unwrap();
+        // A proof that left the queue leaves its back-offs behind.
+        back_offs.retain(|_, kept| now < kept.until + timing.give_up);
+        let key = (archive.to_string(), digest.to_string());
+        let last = back_offs.get(&key).map_or(timing.first, |kept| kept.delay);
+        let delay = (last * 2).min(timing.longest);
+        let until = now + jittered(delay);
+        back_offs.insert(key, BackOff { until, delay });
+        until
+    }
+
+    /// When `archive` is next sent queued proof `digest`, if it backs off at
+    /// `now`.
+    fn backs_off(&self, archive: &str, digest: &str, now: Instant) -> Option<Instant> {
+        let back_offs = self.back_offs.lock().unwrap();
+        back_offs
+            .get(&(archive.to_string(), digest.to_string()))
+            .map(|kept| kept.until)
+            .filter(|until| *until > now)
+    }
+
+    /// `archive` took a proof, so it is back: its back-offs end.
+    fn took(&self, archive: &str) {
+        self.back_offs
+            .lock()
+            .unwrap()
+            .retain(|(of, _), _| of != archive);
     }
 }
 
@@ -1282,12 +1328,27 @@ struct Delivery {
     /// Of the refusals for room, archives not sent to as they rest
     /// ([`ArchiveRests`]).
     rested: usize,
+    /// Of the refusals asking for a retry, archives not sent to as they back
+    /// off ([`BackOff`]).
+    held: usize,
+    /// Archives sent to that did not take it, for any reason but room.
+    failed: Vec<String>,
+    /// When the first of the archives resting or backing off for it is due
+    /// again ([`ArchiveRests`]).
+    due: Option<Instant>,
 }
 
 impl Delivery {
-    /// No archive was sent to: each was resting ([`ArchiveRests`]).
+    /// No archive was sent to: each was resting or backing off
+    /// ([`ArchiveRests`]).
     fn unsent(&self) -> bool {
-        self.rested > 0 && self.rested == self.refusals.len() && self.accepted == 0
+        let waiting = self.rested + self.held;
+        waiting > 0 && waiting == self.refusals.len() && self.accepted == 0
+    }
+
+    /// An archive that did not take it is due again at `at`.
+    fn due_at(&mut self, at: Instant) {
+        self.due = Some(self.due.map_or(at, |due| due.min(at)));
     }
 
     /// Every archive refused it for room, or was not sent to as it rests
@@ -1409,11 +1470,16 @@ fn asks_for_retry(error: &ArchiveClientError, proof: bool) -> bool {
 /// everywhere. Rounds start a jittered back-off apart: from `timing.first`,
 /// doubling after a round that ended at a message still refused, up to
 /// `timing.longest`, each wait a random part of up to half shorter
-/// ([`jittered`]). After a round whose undelivered messages were all
-/// storage epoch proofs refused for room, the next starts no later than the
-/// soonest archive rest ends ([`ArchiveRests`]): the back-off reaches 30-60
-/// s, past the GLOBAL frame that frees the room. `frame` reads this node's
-/// latest GLOBAL frame, at which a proof's window ends.
+/// ([`jittered`]).
+///
+/// A storage epoch proof also goes between those rounds, to each archive as
+/// its own wait for that proof ends: a rest after a refusal for room, a
+/// back-off after any other failure ([`ArchiveRests`]). The rounds reach 30-60
+/// s apart, past the GLOBAL frame that frees an archive's room, so another
+/// archive's timeout, or another message's refusal, must not set when a
+/// proof goes there again. Such an early round sends the proofs alone and
+/// starts at least half of `timing.first` after the last. `frame` reads this
+/// node's latest GLOBAL frame, at which a proof's window ends.
 async fn run_retries<F, Fut, G>(
     queue: Arc<SubmitRetryQueue>,
     timing: RetryTiming,
@@ -1431,15 +1497,19 @@ async fn run_retries<F, Fut, G>(
     };
     let mut delay = timing.first;
     let mut wait = jittered(delay);
+    // When the next round of every message starts.
+    let mut round_at = Instant::now() + wait;
     loop {
         tokio::time::sleep(wait).await;
+        let early = Instant::now() < round_at;
         // Once a round: a proof settled while it ran goes at most once more,
         // and its acceptance drops no queued proof ([`resent`]).
         queue.drop_settled(timing, &frame);
         let mut sent = std::collections::HashSet::new();
         let mut failed = false;
-        // Each message still undelivered is a proof refused for room.
-        let mut for_room = true;
+        let mut delivered = false;
+        // When the first archive is due a proof still undelivered.
+        let mut due: Option<Instant> = None;
         loop {
             let next = {
                 let frame = frame();
@@ -1454,6 +1524,7 @@ async fn run_retries<F, Fut, G>(
                 pending
                     .iter()
                     .filter(|queued| !sent.contains(&queued.id))
+                    .filter(|queued| !early || queued.proof.is_some())
                     .min_by_key(|queued| {
                         let window_end = queued.proof.as_ref().map(|proof| proof.window_end);
                         (
@@ -1462,10 +1533,14 @@ async fn run_retries<F, Fut, G>(
                             queued.id,
                         )
                     })
-                    .map(|queued| (queued.id, queued.bytes.clone()))
+                    .map(|queued| {
+                        let digest = queued.proof.as_ref().map(|_| proof_digest(&queued.bytes));
+                        (queued.id, queued.bytes.clone(), digest)
+                    })
             };
-            let Some((id, bytes)) = next else {
-                if failed {
+            let Some((id, bytes, digest)) = next else {
+                // An early round leaves the other messages queued.
+                if failed || (early && !queue.pending.lock().unwrap().is_empty()) {
                     break;
                 }
                 // Stop, unless a message was queued while this one ended.
@@ -1479,27 +1554,38 @@ async fn run_retries<F, Fut, G>(
                 }
                 continue;
             };
-            let delivery = submit(bytes).await;
+            let mut delivery = submit(bytes).await;
             sent.insert(id);
             match resent(&queue, id, &delivery, timing, &frame) {
-                Resent::Done => delay = timing.first,
+                Resent::Done => {
+                    delay = timing.first;
+                    delivered = true;
+                }
                 Resent::ProofFailed => {
                     failed = true;
-                    for_room &= delivery.refused_for_room();
+                    if let Some(digest) = digest {
+                        let now = Instant::now();
+                        for archive in std::mem::take(&mut delivery.failed) {
+                            delivery.due_at(queue.rests.failed(&archive, &digest, now, timing));
+                        }
+                        due = due.into_iter().chain(delivery.due).min();
+                    }
                 }
-                Resent::Failed => {
-                    for_room = false;
-                    break;
-                }
+                Resent::Failed => break,
             }
         }
-        // The round ended at a message still undelivered.
-        delay = (delay * 2).min(timing.longest);
-        wait = jittered(delay);
-        if for_room {
-            if let Some(left) = queue.rests.soonest_end(Instant::now()) {
-                wait = wait.min(left);
-            }
+        // The round ended with a message still undelivered.
+        let now = Instant::now();
+        if !early || delivered {
+            delay = (delay * 2).min(timing.longest);
+            let next = now + jittered(delay);
+            round_at = if early { round_at.min(next) } else { next };
+        }
+        wait = round_at.saturating_duration_since(now);
+        if let Some(due) = due {
+            // Due already when the round outlasted the archive's wait.
+            let left = due.saturating_duration_since(now);
+            wait = wait.min(left.max(timing.first / 2));
         }
     }
 }
@@ -1528,7 +1614,7 @@ fn resent(
     let Some(index) = pending.iter().position(|queued| queued.id == id) else {
         return Resent::Done;
     };
-    // Not sent: every archive rests ([`ArchiveRests`]).
+    // Not sent: every archive rests or backs off ([`ArchiveRests`]).
     if pending[index].proof.is_some() && delivery.unsent() {
         return Resent::ProofFailed;
     }
@@ -2345,7 +2431,9 @@ impl SubmitRefused for (String, String, bool, Option<Duration>) {
 /// [`fan_out_to_archives`], a storage epoch proof skipping the archives
 /// `resting` names resting for it and resting each that refuses it for room
 /// ([`ArchiveRests`]), for as long as its refusal asks ([`hinted_rest`]). A
-/// skipped archive counts as a refusal for room.
+/// skipped archive counts as a refusal for room. A proof sent again also
+/// skips the archives backing off for it ([`BackOff`]), each counted as a
+/// refusal asking for a retry.
 async fn fan_out_resting<F, Fut, E>(
     archive_addrs: Vec<String>,
     bundle_bytes: Vec<u8>,
@@ -2361,6 +2449,10 @@ where
     let mut handles = Vec::with_capacity(archive_addrs.len());
     let mut results = Vec::with_capacity(archive_addrs.len());
     let mut skipped = Vec::new();
+    let mut held = Vec::new();
+    let resent = resting
+        .filter(|_| resending_proof)
+        .map(|resting| (resting.rests, proof_digest(&bundle_bytes)));
     for (place, addr) in archive_addrs.into_iter().enumerate() {
         // Archive peer-info multiaddrs use the pubsub port (:8336);
         // the gRPC stream service listens on :8340.
@@ -2373,6 +2465,13 @@ where
                 Instant::now(),
             ) {
                 skipped.push((place, stream_addr, left));
+                continue;
+            }
+        }
+        if let Some((rests, digest)) = &resent {
+            let now = Instant::now();
+            if let Some(until) = rests.backs_off(&stream_addr, digest, now) {
+                held.push((place, stream_addr, until, until - now));
                 continue;
             }
         }
@@ -2398,27 +2497,34 @@ where
         match result {
             Ok(Ok(addr)) => {
                 debug!(%addr, "prover message submitted via gRPC");
+                if let Some(resting) = resting {
+                    resting.rests.took(&addr);
+                }
                 delivery.accepted += 1;
             }
             Ok(Err(refused_by)) => {
                 let (addr, reason, retry, hint) = refused_by.parts();
+                // The collector's refusals for room (`Refusal::RankFull` and
+                // `Refusal::ShareFull`, whose reasons keep its text).
+                let for_room = retry && reason.contains("rank buffer full");
+                if !for_room {
+                    delivery.failed.push(addr.clone());
+                }
                 if retry {
                     delivery.retry += 1;
-                    // The collector's refusals for room (`Refusal::RankFull` and
-                    // `Refusal::ShareFull`, whose reasons keep its text).
-                    if reason.contains("rank buffer full") {
+                    if for_room {
                         delivery.room += 1;
                         if let Some(resting) = resting {
                             let rest =
                                 room_rest(resting.rest, hint, resting.time_left, random_part);
                             let now = Instant::now();
-                            resting.rests.refused_room(
+                            delivery.due_at(resting.rests.refused_room(
                                 &addr,
                                 resting.share,
                                 resting.window_end,
                                 now,
                                 rest,
-                            );
+                            ));
                         }
                     }
                 }
@@ -2437,11 +2543,25 @@ where
         delivery.retry += 1;
         delivery.room += 1;
         delivery.rested += 1;
+        delivery.due_at(Instant::now() + left);
         let archive = archive_name(&addr, place + 1);
         let secs = left.as_secs();
         named.push((
             place,
             format!("{archive}: not sent, resting {secs} s more after refusing an earlier proof for room"),
+        ));
+    }
+    for (place, addr, until, left) in held {
+        delivery.retry += 1;
+        delivery.held += 1;
+        delivery.due_at(until);
+        let archive = archive_name(&addr, place + 1);
+        let secs = left.as_secs();
+        named.push((
+            place,
+            format!(
+                "{archive}: not sent, backing off {secs} s more after failing to take this proof"
+            ),
         ));
     }
     named.sort_by_key(|(place, _)| *place);
@@ -2888,7 +3008,10 @@ mod tests {
         submit_to_archives_with, ArchiveRefusals, ArchiveRests, Delivery, Resting, RetryTiming,
         Share, StorageProofSubmission, SubmitRetryQueue, ARCHIVE_REFUSAL_EVERY, RETRY_TIMING,
     };
-    use super::{hinted_rest, room_rest, ROOM_HINT_MARGIN_FRAMES, ROOM_HINT_MOST, SEAL_WAIT_STALE};
+    use super::{
+        hinted_rest, proof_digest, room_rest, ROOM_HINT_MARGIN_FRAMES, ROOM_HINT_MOST,
+        SEAL_WAIT_STALE,
+    };
     use quil_types::error::QuilError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -3021,7 +3144,8 @@ mod tests {
                     "unpinned#2: rank buffer full".to_string(),
                     "unpinned#3: invalid".to_string(),
                 ],
-                rested: 0,
+                failed: vec!["c".to_string()],
+                ..Delivery::default()
             }
         );
     }
@@ -5082,6 +5206,275 @@ mod tests {
                 "rest_past_frame: {addr} not sent again within a GLOBAL frame: {gaps:?}, waiting {waiting:?}"
             );
         }
+    }
+
+    /// When each archive, by name, was sent a queued proof, and `beside`
+    /// the queued message that is no proof.
+    type SentAt = std::collections::HashMap<String, Vec<Instant>>;
+
+    /// Queue a storage epoch proof, and `beside` another message, and run
+    /// the retry worker at `timing` until `enough` of what was sent or
+    /// nothing went to archive `full` for `stall`. Of `archives`, `full`
+    /// refuses each proof for room and `slow` outruns its deadline, taking
+    /// `slow_takes`; every archive refuses a message that is no proof for
+    /// now.
+    async fn sent_until(
+        timing: RetryTiming,
+        archives: &'static [&'static str],
+        slow_takes: Duration,
+        beside: Option<&[u8]>,
+        stall: Duration,
+        enough: impl Fn(&SentAt) -> bool,
+    ) -> SentAt {
+        let queue = Arc::new(SubmitRetryQueue::default());
+        queue.push(storage_proof_bundle(1, &[(1, 1335, false, true)], 64));
+        if let Some(beside) = beside {
+            queue.push(beside.to_vec());
+        }
+        let sent = Arc::new(std::sync::Mutex::new(SentAt::new()));
+        let note = |sent: &Arc<std::sync::Mutex<SentAt>>, to: &str| {
+            let mut sent = sent.lock().unwrap();
+            sent.entry(to.to_string()).or_default().push(Instant::now());
+        };
+        let (sent_in, queue_in) = (sent.clone(), queue.clone());
+        let task = tokio::spawn(run_retries(
+            queue.clone(),
+            timing,
+            move |bytes| {
+                let (sent_in, queue_in) = (sent_in.clone(), queue_in.clone());
+                async move {
+                    let Some(proof) = StorageProofSubmission::of(&bytes) else {
+                        note(&sent_in, "beside");
+                        return Delivery {
+                            retry: 1,
+                            ..Default::default()
+                        };
+                    };
+                    let submit = move |addr: String, _bytes: Vec<u8>| {
+                        note(&sent_in, &addr);
+                        async move {
+                            let reason = if addr == "slow" {
+                                tokio::time::sleep(slow_takes).await;
+                                "submit rejected: DeadlineExceeded: Timeout expired"
+                            } else {
+                                "message collector rejected: rank buffer full"
+                            };
+                            Err((addr, reason.to_string(), true))
+                        }
+                    };
+                    let resting = Resting {
+                        rests: &queue_in.rests,
+                        share: Share::Seats,
+                        window_end: proof.window_end,
+                        rest: timing.room_rest,
+                        time_left: None,
+                    };
+                    let archives = archives.iter().map(|addr| addr.to_string()).collect();
+                    fan_out_resting(archives, bytes, submit, true, Some(resting)).await
+                }
+            },
+            || None,
+        ));
+        let guard = Instant::now();
+        loop {
+            {
+                let sent = sent.lock().unwrap();
+                let last = sent.get("full").and_then(|at| at.last()).copied();
+                let stalled = last.is_some_and(|last| last.elapsed() >= stall);
+                if enough(&sent) || stalled || guard.elapsed() >= Duration::from_secs(60) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.abort();
+        let sent = sent.lock().unwrap().clone();
+        sent
+    }
+
+    /// How far apart the sends to `to` went, the time since the last of them
+    /// included for archive `full`.
+    fn gaps(sent: &SentAt, to: &str) -> Vec<Duration> {
+        let mut at = sent.get(to).cloned().unwrap_or_default();
+        if to == "full" {
+            at.push(Instant::now());
+        }
+        at.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    /// Whether `gaps` follow the back-off of a message still failing: the
+    /// first at least `first` long, each at least twice the one before it up
+    /// to half of `longest`.
+    fn backed_off(gaps: &[Duration], timing: RetryTiming) -> bool {
+        let mut least = timing.first;
+        gaps.iter().all(|gap| {
+            let kept = *gap >= least;
+            least = (least * 2).min(timing.longest / 2);
+            kept
+        })
+    }
+
+    /// One archive timing out at each send of a queued proof backs off
+    /// alone: the archive refusing the proof for room is sent it again as
+    /// its rest ends, not at the 30-60 s the retry rounds reach (mainnet's
+    /// timing, ten times faster).
+    #[tokio::test]
+    async fn an_archive_timing_out_backs_off_alone() {
+        let timing = scaled(RETRY_TIMING, 10);
+        let stall = timing.longest / 2;
+        let sent = sent_until(
+            timing,
+            &["full", "slow"],
+            Duration::ZERO,
+            None,
+            stall,
+            |sent| {
+                let sends = |to: &str| sent.get(to).map_or(0, Vec::len);
+                sends("full") >= 6 && sends("slow") >= 4
+            },
+        )
+        .await;
+        let (full, slow) = (gaps(&sent, "full"), gaps(&sent, "slow"));
+        eprintln!("REACH own back-off full={full:?} slow={slow:?}");
+        assert!(
+            full.iter().all(|gap| *gap < stall),
+            "SHARED-BACK-OFF: one archive's timeout held the proof back from the other: {full:?}"
+        );
+        assert!(
+            slow.len() >= 3 && backed_off(&slow, timing),
+            "EARLY-RETRY: the archive timing out was sent the proof before its back-off ended: {slow:?}"
+        );
+    }
+
+    /// Another message every archive refuses holds no queued proof back from
+    /// the archive due it, and itself waits for the retry rounds (mainnet's
+    /// timing, ten times faster).
+    #[tokio::test]
+    async fn another_refused_message_holds_no_proof_back() {
+        let timing = scaled(RETRY_TIMING, 10);
+        let stall = timing.longest / 2;
+        let sent = sent_until(
+            timing,
+            &["full"],
+            Duration::ZERO,
+            Some(b"one"),
+            stall,
+            |sent| {
+                let sends = |to: &str| sent.get(to).map_or(0, Vec::len);
+                sends("full") >= 6 && sends("beside") >= 4
+            },
+        )
+        .await;
+        let (full, beside) = (gaps(&sent, "full"), gaps(&sent, "beside"));
+        eprintln!("REACH beside full={full:?} beside={beside:?}");
+        assert!(
+            full.iter().all(|gap| *gap < stall),
+            "HELD-BY-OTHER: another message's refusal held the proof back: {full:?}"
+        );
+        assert!(
+            beside.len() >= 3 && backed_off(&beside, timing),
+            "OTHERS-EARLY: the other message went before its retry round: {beside:?}"
+        );
+    }
+
+    /// An archive whose rest ended while the round still waited on another
+    /// archive's deadline is sent the proof again soon after that round, not
+    /// at the next full one.
+    #[tokio::test]
+    async fn a_rest_ended_during_a_round_is_not_missed() {
+        // The first proof's sends end after 1.5 s, and the rest begins; the
+        // second's end 1.5 s later, past the rest (1-1.25 s). The next round
+        // starts 2 s after that, 5 s after the first send; a full one 4-8 s
+        // after, 7 s or more after the first send.
+        let timing = RetryTiming {
+            first: Duration::from_secs(4),
+            longest: Duration::from_secs(60),
+            room_rest: Duration::from_secs(1),
+            ..RETRY_TIMING
+        };
+        let most = Duration::from_millis(6_200);
+        let sent = sent_until(
+            timing,
+            &["full", "slow"],
+            Duration::from_millis(1_500),
+            Some(&storage_proof_bundle(1, &[(2, 1335, false, true)], 64)),
+            most,
+            |sent| sent.get("full").is_some_and(|at| at.len() >= 2),
+        )
+        .await;
+        let full = gaps(&sent, "full");
+        eprintln!("REACH rest ended in round full={full:?}");
+        assert!(
+            full[0] < most,
+            "PAST-DUE: a rest that ended during the round waited for the next full one: {full:?}"
+        );
+    }
+
+    /// An archive's back-off for a proof it failed to take doubles with each
+    /// failure to the longest, and ends as it takes any proof; no other
+    /// archive and no other proof waits for it.
+    #[test]
+    fn a_back_off_is_one_archives_for_one_proof() {
+        let rests = ArchiveRests::default();
+        let mut now = Instant::now();
+        for secs in [10, 20, 40, 60, 60] {
+            let until = rests.failed("a", "p", now, RETRY_TIMING);
+            let (least, most) = (Duration::from_secs(secs / 2), Duration::from_secs(secs));
+            assert!(
+                (least..=most).contains(&(until - now)),
+                "back-off of {:?}, not {least:?} to {most:?}",
+                until - now
+            );
+            assert_eq!(rests.backs_off("a", "p", now), Some(until));
+            assert_eq!(
+                rests.backs_off("a", "other", now),
+                None,
+                "PER-PROOF: another proof waits for the back-off"
+            );
+            assert_eq!(rests.backs_off("b", "p", now), None);
+            assert_eq!(rests.backs_off("a", "p", until), None);
+            now = until;
+        }
+        rests.failed("a", "p", now, RETRY_TIMING);
+        rests.failed("b", "p", now, RETRY_TIMING);
+        rests.took("a");
+        assert_eq!(
+            rests.backs_off("a", "p", now),
+            None,
+            "TOOK: an archive back again still waits"
+        );
+        assert!(rests.backs_off("b", "p", now).is_some());
+    }
+
+    /// A proof sent again skips an archive backing off for it, which counts
+    /// as neither a refusal for room nor a send; a first send goes to every
+    /// archive.
+    #[tokio::test]
+    async fn only_a_resend_skips_an_archive_backing_off() {
+        let rests = ArchiveRests::default();
+        let until = rests.failed("slow", &proof_digest(&[1]), Instant::now(), RETRY_TIMING);
+        let submit = |addr: String, _bytes: Vec<u8>| async move {
+            Err((addr, "submit rejected: Timeout expired".to_string(), true))
+        };
+        let resting = Resting::new(&rests, Share::Seats, 100, None);
+        let resend =
+            fan_out_resting(vec!["slow".into()], vec![1], submit, true, Some(resting)).await;
+        assert_eq!(
+            (resend.retry, resend.room, resend.held, resend.due),
+            (1, 0, 1, Some(until))
+        );
+        assert!(resend.unsent() && resend.failed.is_empty(), "{resend:?}");
+        assert!(
+            resend.refusals[0].contains("backing off"),
+            "{:?}",
+            resend.refusals
+        );
+        let first =
+            fan_out_resting(vec!["slow".into()], vec![1], submit, false, Some(resting)).await;
+        assert!(
+            !first.unsent() && first.failed == ["slow"],
+            "FIRST-SEND: a first send skipped an archive backing off: {first:?}"
+        );
     }
 
     /// A proof handed over once its window ended is not sent: GLOBAL
