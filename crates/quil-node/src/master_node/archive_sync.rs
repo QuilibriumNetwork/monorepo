@@ -87,6 +87,8 @@ struct SyncPass {
     anchor: RegistrySyncAnchor,
     registry_sync: u64,
     refresh_ms: u64,
+    /// What the refresh read and how long it stopped the registry's readers.
+    refresh: quil_execution::RegistryRefresh,
     /// The store as the sync's cursor checkpoint left it. The pass refreshes
     /// the registry from it first; `None` when the sync task refreshed it.
     capture: Option<Arc<dyn quil_types::store::SnapshotReadable>>,
@@ -107,7 +109,11 @@ type SyncReconcilePass =
     Arc<dyn Fn(&RegistrySyncAnchor) -> quil_types::error::Result<Option<u64>> + Send + Sync>;
 
 type SyncRegistryRefresh = Arc<
-    dyn Fn(&dyn quil_types::store::SnapshotReadable) -> quil_types::error::Result<()> + Send + Sync,
+    dyn Fn(
+            &dyn quil_types::store::SnapshotReadable,
+        ) -> quil_types::error::Result<quil_execution::RegistryRefresh>
+        + Send
+        + Sync,
 >;
 
 /// The prover registry verified syncs refresh.
@@ -265,7 +271,7 @@ impl SyncReconciles {
     }
 
     /// Refresh the registry from `capture` and note `pass`'s sync as
-    /// reflected, recording the refresh's duration in `pass`. False when it
+    /// reflected, recording the refresh in `pass`. False when it
     /// failed: nothing is noted.
     async fn refresh_registry(
         &self,
@@ -278,7 +284,8 @@ impl SyncReconciles {
         pass.refresh_ms = started.elapsed().as_millis() as u64;
         let registry_sync = pass.registry_sync;
         match refreshed {
-            Ok(Ok(())) => {
+            Ok(Ok(refresh)) => {
+                pass.refresh = refresh;
                 (self.registry.noted)(registry_sync, pass.anchor.cursor);
                 quil_engine::bounded_warn::note_retry(
                     VERIFIED_REFRESH,
@@ -371,6 +378,9 @@ impl SyncReconciles {
                         frame,
                         registry_sync,
                         refresh_ms = pass.refresh_ms,
+                        refresh_mode = pass.refresh.mode(),
+                        rows_read = pass.refresh.rows_read,
+                        lock_held_ms = pass.refresh.lock_held.as_millis() as u64,
                         duration_ms = started.elapsed().as_millis() as u64,
                         "worker reconciliation completed after verified registry refresh"
                     );
@@ -5618,7 +5628,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         let (registry, store) = (sync_pr.clone(), sync_hg.clone());
                         SyncRegistry {
                             refresh: Arc::new(move |capture: &dyn quil_types::store::SnapshotReadable| {
-                                registry.refresh_from_capture(store.as_ref(), capture)
+                                registry.refresh_from_capture(
+                                    store.as_ref(),
+                                    capture,
+                                    |database, sequence| store.prover_rows_since(database, sequence),
+                                )
                             }),
                             noted: sync_notes.noted(sync_pl.clone()),
                         }
@@ -5849,6 +5863,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             anchor: anchor.clone(),
                                             registry_sync,
                                             refresh_ms: 0,
+                                            refresh: Default::default(),
                                             capture: None,
                                         };
                                         let Some(owes_pass) =
@@ -7036,6 +7051,7 @@ mod validation_tests {
             anchor: cited_anchor(frame),
             registry_sync: frame,
             refresh_ms: 0,
+            refresh: Default::default(),
             capture: None,
         }
     }
@@ -7105,6 +7121,7 @@ mod validation_tests {
                         anchor: cited_anchor(2159),
                         registry_sync: sync,
                         refresh_ms: 0,
+                        refresh: Default::default(),
                         capture: None,
                     });
                 }
@@ -7215,6 +7232,7 @@ mod validation_tests {
                 anchor: uncited,
                 registry_sync: 1,
                 refresh_ms: 0,
+                refresh: Default::default(),
                 capture: None,
             }));
         }
@@ -7352,7 +7370,11 @@ mod validation_tests {
                 refresh: {
                     let (registry, store) = (registry.clone(), store.clone());
                     Arc::new(move |capture: &dyn quil_types::store::SnapshotReadable| {
-                        registry.refresh_from_capture(store.as_ref(), capture)
+                        registry.refresh_from_capture(
+                            store.as_ref(),
+                            capture,
+                            |database, sequence| store.prover_rows_since(database, sequence),
+                        )
                     })
                 },
                 noted: {
@@ -7390,6 +7412,7 @@ mod validation_tests {
                         anchor: cited_anchor(view),
                         registry_sync: sync,
                         refresh_ms: 0,
+                        refresh: Default::default(),
                         capture: None,
                     };
                     assert_eq!(
@@ -7479,7 +7502,7 @@ mod validation_tests {
                     Arc::new(move |_: &dyn quil_types::store::SnapshotReadable| {
                         match refreshes.fetch_add(1, Ordering::SeqCst) {
                             0 => Err(quil_types::error::QuilError::Store("unreadable".into())),
-                            _ => Ok(()),
+                            _ => Ok(Default::default()),
                         }
                     })
                 },
@@ -7567,7 +7590,7 @@ mod validation_tests {
                         if fail.load(Ordering::SeqCst) {
                             Err(quil_types::error::QuilError::Store("unreadable".into()))
                         } else {
-                            Ok(())
+                            Ok(Default::default())
                         }
                     })
                 },
@@ -7744,6 +7767,11 @@ mod validation_tests {
             anchor: cited_anchor(2101),
             registry_sync: 7,
             refresh_ms: 1234,
+            refresh: quil_execution::RegistryRefresh {
+                written_rows: true,
+                rows_read: 56,
+                lock_held: std::time::Duration::from_millis(7),
+            },
             capture: None,
         }));
         reconciles.wait_idle().await;
@@ -7754,6 +7782,9 @@ mod validation_tests {
             "frame=2101",
             "registry_sync=7",
             "refresh_ms=1234",
+            "refresh_mode=\"written rows\"",
+            "rows_read=56",
+            "lock_held_ms=7",
             "duration_ms=",
         ] {
             assert!(completed[0].contains(field), "{field}: {}", completed[0]);

@@ -654,11 +654,82 @@ pub(super) fn rows_of_keys(keys: impl IntoIterator<Item = Vec<u8>>) -> BTreeMap<
 }
 
 /// One address's rows after the update: `Some` for a phase it re-read.
-struct Change {
+pub(super) struct Change {
     address: [u8; 32],
     committee: Option<CommitteeRow>,
     adds: Option<Option<(usize, DecodedRow)>>,
     removes: Option<Option<usize>>,
+}
+
+/// The read half of [`InMemoryProverRegistry::update_rows_holding`]: every
+/// `written` row as `snapshot` holds it, decoded. `committee_indexed`: the
+/// registry it is for indexes its committee rows.
+pub(super) fn read_changes(
+    snapshot: &dyn SnapshotReadable,
+    written: &BTreeMap<[u8; 32], Written>,
+    limits: RegistryLimits,
+    committee_indexed: bool,
+    timing: Option<&mut RegistryUpdateTiming>,
+    known: Option<HeldRow<'_>>,
+) -> QuilResult<Vec<Change>> {
+    let shard = quil_store::encoding::prover_registry_shard();
+    let page = limits.page();
+    let mut read_add = phase_reader_knowing(
+        snapshot,
+        &shard,
+        "adds",
+        written,
+        page,
+        committee_indexed,
+        known,
+    );
+    let mut read_remove = phase_reader_knowing(
+        snapshot,
+        &shard,
+        "removes",
+        written,
+        page,
+        committee_indexed,
+        known,
+    );
+    // Read and decode first, so a failure changes nothing.
+    let mut changes = Vec::with_capacity(written.len());
+    for (address, phases) in written {
+        let mut committee = None;
+        let adds = if phases.adds {
+            Some(
+                measure(timing.as_ref().map(|t| &t.read), || read_add(address))?.map(|data| {
+                    (
+                        data.len(),
+                        measure(timing.as_ref().map(|t| &t.decode), || {
+                            decode_row(
+                                &vertex_key(address),
+                                &data,
+                                committee_indexed.then_some(&mut committee),
+                            )
+                        }),
+                    )
+                }),
+            )
+        } else {
+            None
+        };
+        let removes = if phases.removes {
+            Some(
+                measure(timing.as_ref().map(|t| &t.read), || read_remove(address))?
+                    .map(|data| data.len()),
+            )
+        } else {
+            None
+        };
+        changes.push(Change {
+            address: *address,
+            committee,
+            adds,
+            removes,
+        });
+    }
+    Ok(changes)
 }
 
 impl InMemoryProverRegistry {
@@ -791,70 +862,44 @@ impl InMemoryProverRegistry {
         mut timing: Option<&mut RegistryUpdateTiming>,
         known: Option<HeldRow<'_>>,
     ) -> QuilResult<bool> {
-        if self.diverged || !self.from_rows {
-            return Ok(false);
-        }
-        let Some(rows) = self.rows.as_ref() else {
+        let Some(committee) = self.committee_rows_indexed() else {
             return Ok(false);
         };
-        let shard = quil_store::encoding::prover_registry_shard();
-        let page = limits.page();
-        let mut read_add = phase_reader_knowing(
+        let changes = read_changes(
             snapshot,
-            &shard,
-            "adds",
             written,
-            page,
-            rows.committee_indexed(),
+            limits,
+            committee,
+            timing.as_deref_mut(),
             known,
-        );
-        let mut read_remove = phase_reader_knowing(
-            snapshot,
-            &shard,
-            "removes",
-            written,
-            page,
-            rows.committee_indexed(),
-            known,
-        );
-        // Read and decode first, so a failure changes nothing.
-        let mut changes = Vec::with_capacity(written.len());
-        for (address, phases) in written {
-            let mut committee = None;
-            let adds = if phases.adds {
-                Some(
-                    measure(timing.as_ref().map(|t| &t.read), || read_add(address))?.map(|data| {
-                        (
-                            data.len(),
-                            measure(timing.as_ref().map(|t| &t.decode), || {
-                                decode_row(
-                                    &vertex_key(address),
-                                    &data,
-                                    rows.committee.as_ref().map(|_| &mut committee),
-                                )
-                            }),
-                        )
-                    }),
-                )
-            } else {
-                None
-            };
-            let removes = if phases.removes {
-                Some(
-                    measure(timing.as_ref().map(|t| &t.read), || read_remove(address))?
-                        .map(|data| data.len()),
-                )
-            } else {
-                None
-            };
-            changes.push(Change {
-                address: *address,
-                committee,
-                adds,
-                removes,
-            });
-        }
+        )?;
+        self.apply_changes(changes, limits, timing)
+    }
 
+    /// Whether the rows index the committee; `None` when the caches are not
+    /// exactly a set of rows, so no update of rows can bring them up to date.
+    pub(super) fn committee_rows_indexed(&self) -> Option<bool> {
+        self.rows
+            .as_ref()
+            .filter(|_| self.from_rows && !self.diverged)
+            .map(|rows| rows.committee_indexed())
+    }
+
+    /// The apply half of [`Self::update_rows_holding`], on rows
+    /// [`read_changes`] read: it reads no store.
+    pub(super) fn apply_changes(
+        &mut self,
+        changes: Vec<Change>,
+        limits: RegistryLimits,
+        mut timing: Option<&mut RegistryUpdateTiming>,
+    ) -> QuilResult<bool> {
+        let Some(rows) = self
+            .rows
+            .as_ref()
+            .filter(|_| self.from_rows && !self.diverged)
+        else {
+            return Ok(false);
+        };
         let mut usage = self.resource_usage;
         let mut adds_left = rows.adds.len();
         for change in &changes {
