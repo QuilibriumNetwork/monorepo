@@ -2310,7 +2310,7 @@ fn sequenced_ingest_hook(
             std::collections::BTreeMap<Vec<u8>, u64>,
         )>,
     > = Default::default();
-    Arc::new(move |frame: &quil_types::proto::global::GlobalFrame| {
+    let sequence = move |frame: &quil_types::proto::global::GlobalFrame| {
         let Some(ingest) = cell.get() else {
             return Ok(false); // not built yet: execute nothing without it
         };
@@ -2445,7 +2445,8 @@ fn sequenced_ingest_hook(
             }
         }
         Ok(false)
-    })
+    };
+    quil_engine::global_finalization::SequencedIngest::new(sequence)
 }
 
 /// What a GLOBAL frame's shard headers require before it executes.

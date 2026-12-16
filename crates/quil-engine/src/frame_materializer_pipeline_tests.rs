@@ -66,7 +66,7 @@ fn pipeline_with_busy_patience(
 fn sequenced(
     ingest: impl Fn(&GlobalFrame) -> quil_types::error::Result<bool> + Send + Sync + 'static,
 ) -> SequencedIngest {
-    Arc::new(ingest)
+    SequencedIngest::new(ingest)
 }
 
 fn certified_deploy(rig: &Rig) -> GlobalFrame {
