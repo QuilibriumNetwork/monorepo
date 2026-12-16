@@ -37,7 +37,7 @@ pub(super) struct Rig {
     pub(super) engine: AppConsensusEngine,
     pub(super) collector: Arc<MessageCollector>,
     pub(super) leader: AppLeaderProvider,
-    registry: Arc<crate::test_support::TestProverRegistry>,
+    pub(super) registry: Arc<crate::test_support::TestProverRegistry>,
     _slots: Vec<std::fs::File>,
     dir: std::path::PathBuf,
 }

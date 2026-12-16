@@ -231,9 +231,9 @@ fn frames_waiting_on_the_admission_queue_are_served_in_the_order_they_asked() {
 /// check passes the proposal, then warms up its long confidential
 /// operations in the node's admission queue. Every verification finds the
 /// proof worker's node-wide slots taken (other worker processes hold them).
-struct BusyVoter {
+pub(super) struct BusyVoter {
     manager: Arc<quil_execution::ExecutionEngineManager>,
-    check: crate::cw_app_seams::AppRequestsRootCheck,
+    pub(super) check: crate::cw_app_seams::AppRequestsRootCheck,
     outflows: Arc<FrameOutflows>,
     clock: Arc<quil_store::RocksClockStore>,
     filter: Vec<u8>,
@@ -249,7 +249,7 @@ impl Drop for BusyVoter {
     }
 }
 
-fn busy_voter() -> BusyVoter {
+pub(super) fn busy_voter() -> BusyVoter {
     voter_with(|dir| {
         let slots = dir.join("slots");
         let worker = WorkerVerifier::new(dir.join("absent-worker"), 1, Duration::from_secs(2))
@@ -457,7 +457,7 @@ fn canonical(bundle: &quil_types::proto::global::MessageBundle) -> Vec<u8> {
 
 /// A proposal for app frame 1 over the genesis state carrying `requests`,
 /// which every voter check passes (body root, pre-state, fee total, relays).
-fn proposal(
+pub(super) fn proposal(
     voter: &BusyVoter,
     rank: u64,
     requests: Vec<quil_types::proto::global::MessageBundle>,
