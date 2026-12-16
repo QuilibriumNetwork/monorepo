@@ -3958,6 +3958,96 @@ async fn spend_witnesses_rebuild_an_unreported_application_from_its_scan() {
     serving.await.unwrap();
 }
 
+/// A subtree grows with its shard, and everyone's coins grow it: one coin
+/// past a full block is already more than a witness pass sizes a batch to.
+/// A spend under it must still be taken, or anyone's coins would lock every
+/// coin beside them.
+#[test]
+fn a_spend_under_a_subtree_of_65537_coins_is_taken() {
+    use quil_lattice_ct::confidential::relation::membership::{Node, NODE_BYTES};
+    let wide = ReportedSubtree {
+        level: 17,
+        index: 1,
+        coins: 65_537,
+        root: Node::from_bytes(&[0xee; NODE_BYTES]).unwrap(),
+    };
+    let taken = segment_groups(Some(&[wide]), [[&[7u8; 32]]], MAX_WITNESS_SUBTREE_COINS)
+        .unwrap_or_else(|error| panic!("WIDE-SUBTREE-UNSPENDABLE: {error:#}"));
+    assert_eq!(taken, 1);
+}
+
+/// A lone spend whose subtree holds more coins than a witness pass sizes a
+/// batch to is served by the full rescan too, under the shards' reports.
+#[tokio::test]
+async fn a_witness_rescan_serves_a_spend_wider_than_a_batch() {
+    let (wallet, other) = (witness_wallet(), witness_wallet());
+    let (fixture, early, _) = ReportedCoins::with_other(&wallet, Some(&other), 3, &[], true);
+    let beside = fixture
+        .coins
+        .iter()
+        .filter(|(address, ..)| ReportedCoins::block(address) == ReportedCoins::block(&early[0]))
+        .count();
+    assert!(beside > 1, "the premise: the subtree holds another coin");
+    serve_one_past_the_cap(&wallet, &fixture, &early[0]).await;
+}
+
+/// The same with no accumulator index, where one tree holds every coin of
+/// the application.
+#[tokio::test]
+async fn a_witness_rescan_serves_an_unreported_tree_wider_than_a_batch() {
+    let wallet = witness_wallet();
+    let (fixture, early, _) = ReportedCoins::new(&wallet, 3, &[], false);
+    serve_one_past_the_cap(&wallet, &fixture, &early[0]).await;
+}
+
+/// With no index the rebuild itself holds the whole tree to the memory
+/// bound, here one coin less than the tree.
+#[tokio::test]
+async fn a_witness_rescan_bounds_an_unreported_tree() {
+    let wallet = witness_wallet();
+    let (fixture, early, _) = ReportedCoins::new(&wallet, 3, &[], false);
+    let provider = Arc::new(RecordingCoins::new(&wallet, &fixture));
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let coin = fixture.output(&early[0]);
+    let selected = [(early[0], &coin)];
+    let all = fixture.coins.len();
+    let rebuild = |most| wallet.rebuild_witnesses(&client, &selected, None, most);
+    rebuild(all).await.unwrap();
+    let error = rebuild(all - 1)
+        .await
+        .err()
+        .expect("TREE-BOUND-OFF: a tree past the memory bound was kept");
+    assert_eq!(error.to_string(), witness_cap_exceeded(all - 1).to_string());
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// One witness pass for the coin at `address`, sized to a single coin,
+/// rebuilds its path as the whole tree has it.
+async fn serve_one_past_the_cap(
+    wallet: &RecipientWallet,
+    fixture: &ReportedCoins,
+    address: &[u8; 32],
+) {
+    let provider = Arc::new(RecordingCoins::new(wallet, fixture));
+    let (client, stop, serving) = witness_client(fixture, provider.clone()).await;
+    let coin = fixture.output(address);
+    let (taken, root, paths) = wallet
+        .witness_pass(&client, &[&[(*address, &coin)]], 1)
+        .await
+        .unwrap_or_else(|error| panic!("WIDE-RESCAN-REFUSED: {error:#}"));
+    assert_eq!(taken, 1);
+    assert!(root == fixture.root, "not the canonical root");
+    let expected = provider.tree.auth_path(address).unwrap();
+    assert!(
+        paths[0].siblings == expected.siblings && paths[0].right == expected.right,
+        "the path is not the whole tree's"
+    );
+    assert!(provider.named.lock().unwrap().is_empty());
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// A spend's witness notes reach the node manager's sink: it runs the same
 /// spends, and a print would overwrite its screen.
 #[tokio::test]
@@ -5212,8 +5302,9 @@ fn merge_plan_groups_are_disjoint_bounded_and_largest_first() {
 
 /// A batch merge's segment takes its plan's merges in order while their
 /// coins' candidate subtrees report at most the cap together, each subtree
-/// once; a first merge over the cap fails as its own spend does, and with
-/// no index every merge shares the one tree.
+/// once. A first merge over the cap is taken alone, as its own spend is, with
+/// the merges that add no coin to it; only one over what a rebuild keeps is
+/// refused. With no index every merge shares the one tree.
 #[cfg(feature = "native-proof")]
 #[test]
 fn a_merge_segment_takes_the_merges_one_witness_pass_serves() {
@@ -5246,18 +5337,25 @@ fn a_merge_segment_takes_the_merges_one_witness_pass_serves() {
     assert_eq!(sized(&subtrees, 79), Ok(1), "both merges past the cap");
     assert_eq!(sized(&subtrees, 80), Ok(2));
     assert_eq!(sized(&subtrees, 81), Ok(2));
-    let over = |cap| witness_cap_exceeded(cap).to_string();
-    assert_eq!(
-        over(39),
-        "the selected coins' subtrees hold more than 39 coins"
-    );
-    assert_eq!(sized(&subtrees, 39), Err(over(39)), "a lone merge over");
+    assert_eq!(sized(&subtrees, 39), Ok(1), "a lone merge over the cap");
     assert_eq!(sized(&subtrees, 40), Ok(1));
     // A subtree any coin can sit in counts once, from the first merge.
     subtrees.push(subtree(0, 5));
-    assert_eq!(sized(&subtrees, 44), Err(over(44)));
+    assert_eq!(sized(&subtrees, 44), Ok(1));
     assert_eq!(sized(&subtrees, 84), Ok(1));
     assert_eq!(sized(&subtrees, 85), Ok(2));
+    // One subtree under both merges: the second adds no coin to the pass.
+    let most = MAX_SPEND_SUBTREE_COINS as u64;
+    assert_eq!(
+        sized(&[subtree(0, most)], 1),
+        Ok(2),
+        "SHARED-SUBTREE-SPLIT: a merge that adds no coin waits for a rescan"
+    );
+    assert_eq!(
+        sized(&[subtree(0, most + 1)], 1),
+        Err("the selected coins' subtrees hold more than 524288 coins".into()),
+        "SPEND-BOUND-OFF: a spend past the memory bound was taken"
+    );
     // No index: one tree holds every coin, whichever merge spends them.
     assert_eq!(segment_groups(None, groups(), 0).unwrap(), 2);
 }
@@ -6341,7 +6439,7 @@ async fn a_batch_merge_wider_than_one_witness_pass_merges_in_segments() {
     );
     assert!(
         plans[0].starts_with(&format!(
-            "Merge plan: 2 merges, 1 from this scan and 1 after a rescan (one witness pass keeps at most {cap} coins under their subtrees);"
+            "Merge plan: 2 merges, 1 from this scan and 1 after a rescan (one witness pass adds merges up to {cap} coins under their subtrees);"
         )),
         "{}",
         plans[0]

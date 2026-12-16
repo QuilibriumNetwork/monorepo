@@ -353,11 +353,19 @@ where
 /// Page cap of a witness rebuild's scan until a balance scan sets one: none,
 /// as `--max-pages` sets none by default.
 const DEFAULT_SCAN_PAGES: usize = super::SCAN_PAGES_UNCAPPED;
-/// Most coins one witness pass takes: the subtrees its coins' addresses can
-/// sit in report at most this many together ([`segment_groups`]), or with
-/// no index the whole tree holds at most this many. One full block holds
-/// 65,536.
+/// What one witness pass sizes a batch to: it adds a batch's merges while the
+/// subtrees their coins' addresses can sit in report at most this many coins
+/// together ([`segment_groups`]), and a selection scan keeps at most this
+/// many for the spend after it. One full block holds 65,536, and a shard's
+/// subtree holds every block of the shard, so a lone spend may need more:
+/// it is served up to [`MAX_SPEND_SUBTREE_COINS`].
 const MAX_WITNESS_SUBTREE_COINS: usize = 1 << 16;
+/// Most coins a rebuild keeps for one spend, only to bound its memory: about
+/// 5 KB a coin, so 2.6 GB. Subtrees grow with everyone's coins, so a bound
+/// that a scan can reach would make every coin under a wide one unspendable.
+/// This one is past the about 320,000 coins a scan of a regular node reads
+/// before its snapshot expires ([`CoinScan`]).
+const MAX_SPEND_SUBTREE_COINS: usize = 1 << 19;
 /// Rebuilds a spend tries while the scanned snapshot and the accumulator
 /// records it reads are out of step, and the wait between them.
 const WITNESS_ATTEMPTS: usize = 3;
@@ -420,8 +428,8 @@ fn candidate_subtrees<'a>(
         .collect()
 }
 
-/// A witness rebuild's refusal: its selected coins' subtrees hold more than
-/// `cap` coins, more than it keeps.
+/// A witness rebuild's refusal: one spend's subtrees hold more than `cap`
+/// coins, more than it keeps.
 fn witness_cap_exceeded(cap: usize) -> anyhow::Error {
     anyhow::anyhow!("the selected coins' subtrees hold more than {cap} coins")
 }
@@ -464,13 +472,13 @@ impl SubtreeLookup {
 }
 
 /// A scanned coin under a subtree a witness rebuild needs: its packed leaf
-/// and what places it.
-#[derive(Clone)]
+/// and what places it. The leaf (4,864 bytes) is boxed, so ordering and
+/// regrouping the coins moves no leaf.
 struct KeptCoin {
     subtree: usize,
     position: u64,
     frame: u64,
-    leaf: [u8; quil_lattice_ct::confidential::relation::membership::NODE_BYTES],
+    leaf: Box<[u8; quil_lattice_ct::confidential::relation::membership::NODE_BYTES]>,
 }
 
 /// The coins a subtree's report covers, from the scanned coins under it.
@@ -678,7 +686,9 @@ async fn hash_kept(
                 subtree,
                 position: coin.position,
                 frame: coin.frame,
-                leaf: committed_leaf(&key, &coin.output.owner, &coin.output.commitment).to_bytes(),
+                leaf: Box::new(
+                    committed_leaf(&key, &coin.output.owner, &coin.output.commitment).to_bytes(),
+                ),
             })
             .collect()
     })
@@ -3671,9 +3681,10 @@ impl RecipientWallet {
     /// whose coins' candidate subtrees report at most `cap` coins together
     /// ([`segment_groups`]), counted on the accumulator the paths are built
     /// from: the selection scan's when that scan kept the coins, else each
-    /// rebuild attempt's own read. A first group over `cap` is refused
-    /// there, a single spend's as a batch's; nothing later refuses what
-    /// that count took. `token merge --batch` builds a segment of planned
+    /// rebuild attempt's own read. The first group is taken past `cap` too:
+    /// no narrower pass would serve it. Only one past
+    /// [`MAX_SPEND_SUBTREE_COINS`] is refused there; nothing later refuses
+    /// what that count took. `token merge --batch` builds a segment of planned
     /// merges this way; each spend still cites at most the circuit's inputs.
     async fn witness_pass(
         &self,
@@ -3784,7 +3795,7 @@ impl RecipientWallet {
         let taken = segment_of(accumulator.as_ref(), groups, cap)?;
         let coins = groups[..taken].concat();
         let (root, paths) = self
-            .rebuild_witnesses(client, &coins, accumulator, cap)
+            .rebuild_witnesses(client, &coins, accumulator, MAX_SPEND_SUBTREE_COINS)
             .await?;
         self.verify_paths(&coins, &root, &paths)?;
         Ok((taken, root, paths))
@@ -3944,8 +3955,8 @@ impl RecipientWallet {
     /// which shows a report ending inside a frame). Coins newer than the
     /// reports therefore take no memory, and the keep is at most the
     /// candidates' reported coins plus one per candidate, which the sizing
-    /// on this `accumulator` held to `cap`: no keep-time refusal. With no
-    /// index one tree holds every coin, and over `cap` of them is refused.
+    /// on this `accumulator` bounded: no keep-time refusal. With no index
+    /// one tree holds every coin, and over `most` of them is refused.
     async fn rebuild_witnesses(
         &self,
         client: &quil_types::proto::node::node_service_client::NodeServiceClient<
@@ -3953,7 +3964,7 @@ impl RecipientWallet {
         >,
         coins: &[([u8; 32], &Output)],
         accumulator: Option<Accumulator>,
-        cap: usize,
+        most: usize,
     ) -> anyhow::Result<(
         quil_lattice_ct::confidential::coin_tree::RootRecord,
         Vec<quil_lattice_ct::confidential::coin_tree::AuthPath>,
@@ -4026,8 +4037,8 @@ impl RecipientWallet {
             }
             if lookup.is_none() {
                 whole += batch.len();
-                if whole > cap {
-                    return Err(witness_cap_exceeded(cap));
+                if whole > most {
+                    return Err(witness_cap_exceeded(most));
                 }
             } else {
                 // A coin later than a full subtree's last kept one is not
@@ -4095,7 +4106,9 @@ impl RecipientWallet {
     )> {
         use quil_execution::token_intrinsic::coin_blocks;
         use quil_lattice_ct::confidential::{
-            coin_tree::AuthPath, relation::membership::Node, sharded_tree,
+            coin_tree::{AuthPath, TreeError},
+            relation::membership::Node,
+            sharded_tree,
         };
         let mut placed = Vec::with_capacity(coins.len());
         for (i, found) in positions.into_iter().enumerate() {
@@ -4137,23 +4150,22 @@ impl RecipientWallet {
             let mut paths: Vec<Option<AuthPath>> = placed.iter().map(|_| None).collect();
             let wanted: std::collections::BTreeSet<usize> =
                 placed.iter().map(|(subtree, _)| *subtree).collect();
+            // The leaves are most of a rebuild's memory: each subtree takes
+            // its own out of the scan's, and the fold unpacks them one by one.
+            let mut members: std::collections::BTreeMap<usize, Vec<KeptCoin>> = Default::default();
+            for coin in kept {
+                if wanted.contains(&coin.subtree) {
+                    members.entry(coin.subtree).or_default().push(coin);
+                }
+            }
             for subtree_at in wanted {
                 let subtree = &subtrees[subtree_at];
                 let mask = (1u64 << subtree.level) - 1;
-                let members: Vec<KeptCoin> = kept
-                    .iter()
-                    .filter(|coin| coin.subtree == subtree_at)
-                    .cloned()
+                let members = members.remove(&subtree_at).unwrap_or_default();
+                let leaves: Vec<_> = covered_coins(members, subtree.coins)?
+                    .into_iter()
+                    .map(|coin| (coin.position & mask, coin.leaf))
                     .collect();
-                let covered = covered_coins(members, subtree.coins)?;
-                let leaves = covered
-                    .iter()
-                    .map(|coin| {
-                        Node::from_bytes(&coin.leaf)
-                            .map(|leaf| (coin.position & mask, leaf))
-                            .map_err(|e| anyhow::anyhow!("kept leaf: {e:?}"))
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?;
                 let targets: Vec<(usize, u64)> = placed
                     .iter()
                     .enumerate()
@@ -4170,9 +4182,14 @@ impl RecipientWallet {
                     .into());
                 }
                 let locals: Vec<u64> = targets.iter().map(|(_, local)| *local).collect();
-                let (rebuilt, inner) =
-                    sharded_tree::subtree_paths(&context, subtree.level, &leaves, &locals)
-                        .map_err(|e| anyhow::anyhow!("subtree rebuild: {e:?}"))?;
+                let (rebuilt, inner) = sharded_tree::subtree_paths_from(
+                    &context,
+                    subtree.level,
+                    &leaves,
+                    |leaf| Node::from_bytes(&leaf[..]).map_err(|_| TreeError::Encoding),
+                    &locals,
+                )
+                .map_err(|e| anyhow::anyhow!("subtree rebuild: {e:?}"))?;
                 if rebuilt != subtree.root {
                     return Err(StaleWitness(
                         "the scanned coins do not rebuild their subtree's reported root".into(),
@@ -5072,10 +5089,12 @@ pub(super) fn merge_plan(
 /// How many of `groups` (each a spend's coin addresses), in order, one
 /// witness pass serves: the most whose coins' candidate subtrees
 /// ([`candidate_subtrees`]) report at most `cap` coins together, each
-/// subtree once ([`RecipientWallet::witness_pass`]). The only refusal by
-/// coin count: a first group over `cap`, a single spend's as a batch's.
-/// With no index (`None`) one tree holds every coin, whichever are spent:
-/// all groups, and the rebuild bounds the whole tree.
+/// subtree once ([`RecipientWallet::witness_pass`]). The first group is
+/// taken whatever its subtrees report, as is a later one that adds no coin
+/// to those already held. The only refusal by coin count: a first group
+/// over [`MAX_SPEND_SUBTREE_COINS`], a single spend's as a batch's. With no
+/// index (`None`) one tree holds every coin, whichever are spent: all
+/// groups, and the rebuild bounds the whole tree.
 fn segment_groups<'a, G>(
     subtrees: Option<&[ReportedSubtree]>,
     groups: impl IntoIterator<Item = G>,
@@ -5087,21 +5106,22 @@ where
     let Some(subtrees) = subtrees else {
         return Ok(groups.into_iter().count());
     };
-    let limit = u64::try_from(cap).unwrap_or(u64::MAX);
+    let count = |cap: usize| u64::try_from(cap).unwrap_or(u64::MAX);
     let mut held = std::collections::BTreeSet::new();
     let mut coins = 0u64;
     let mut taken = 0;
     for group in groups {
+        let before = coins;
         for i in candidate_subtrees(subtrees, group) {
             if held.insert(i) {
                 coins = coins.saturating_add(subtrees[i].coins);
             }
         }
-        if coins > limit {
-            return match taken {
-                0 => Err(witness_cap_exceeded(cap)),
-                taken => Ok(taken),
-            };
+        if taken == 0 && coins > count(MAX_SPEND_SUBTREE_COINS) {
+            return Err(witness_cap_exceeded(MAX_SPEND_SUBTREE_COINS));
+        }
+        if taken > 0 && coins > before && coins > count(cap) {
+            break;
         }
         taken += 1;
     }
@@ -6985,7 +7005,7 @@ where
                 let deferred = match left {
                     0 => String::new(),
                     left => format!(
-                        ", {taken} from this scan and {left} after a rescan (one witness pass keeps at most {witness_cap} coins under their subtrees)"
+                        ", {taken} from this scan and {left} after a rescan (one witness pass adds merges up to {witness_cap} coins under their subtrees)"
                     ),
                 };
                 super::output::line(format!(
