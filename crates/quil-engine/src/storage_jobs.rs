@@ -757,6 +757,15 @@ pub(crate) fn queued_in_lane(lane: &[u8]) -> usize {
     jobs().lanes().get(lane).map_or(0, |lane| lane.queued.len())
 }
 
+/// The job running in `lane` and how many are queued behind it, if any: a
+/// test names them when the lane stalls.
+#[cfg(test)]
+pub(crate) fn lane_state(lane: &[u8]) -> Option<(&'static str, usize)> {
+    let lanes = jobs().lanes();
+    let lane = lanes.get(lane)?;
+    Some((lane.running, lane.queued.len()))
+}
+
 /// Bytes the storage jobs hold now through their reservations: the labelling
 /// buffers of the leaves labelled now and ahead, and the replicas of seals
 /// and settlements. A job holds its reservation, as a peak, from its grant.
