@@ -22,8 +22,8 @@ mod worker;
 pub mod write_stats;
 
 pub use clock::{
-    CandidatePrune, GlobalFrameCacheStats, KeptShard, PrunedShard, RocksClockStore, ServedWindow,
-    ShardFramePrune, ShardNow, ShardView, StagedFrameCleanup, TipLag,
+    CandidatePrune, GlobalFrameCacheStats, KeptShard, PrunedShard, RequestPrune, RocksClockStore,
+    ServedWindow, ShardFramePrune, ShardNow, ShardView, StagedFrameCleanup, TipLag,
 };
 pub use clock_overlay::OverlayClockStore;
 pub use dispatch::{InboxUsage, RocksInboxStore, INBOX_MESSAGE_KEY_LEN};
@@ -40,3 +40,6 @@ pub use rocksdb_store::{
 pub use shards::{OverlayShardsStore, RocksShardsStore, ShardMetadataBatch};
 pub use token::RocksTokenStore;
 pub use worker::RocksWorkerStore;
+
+#[cfg(test)]
+mod test_damage;

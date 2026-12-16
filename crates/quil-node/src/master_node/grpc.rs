@@ -4130,6 +4130,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     let fsync = super::store_latency::latest_fsync();
                     let write_failed =
                         quil_forest::storage_health::store_latched(quil_forest::StoreRole::Master);
+                    let damaged =
+                        quil_forest::storage_health::store_damaged(quil_forest::StoreRole::Master);
                     let reachability = reachability();
                     let transitions = {
                         let cadence = cadence.lock().unwrap_or_else(|e| e.into_inner());
@@ -4146,7 +4148,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         if let Some(f) = fsync {
                             health.observe_store_fsync(f.fsync_ms, f.bound_ms, f.unix_ms);
                         }
-                        health.observe_master_store(write_failed, now);
+                        health.observe_master_store(write_failed, damaged, now);
                         health.observe_reachability(&reachability, now);
                         health.evaluate(now, &|filter: &[u8]| cadence.snapshot(filter, now / 1000))
                     };

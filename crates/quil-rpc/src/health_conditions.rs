@@ -97,7 +97,7 @@ const REWARD_HOUR_COVERAGE_SECS: u64 = 1800;
 const REWARD_DAY_COVERAGE_SECS: u64 = 7200;
 
 /// Every kind this build judges.
-pub const KINDS: [ConditionKind; 27] = [
+pub const KINDS: [ConditionKind; 28] = [
     ConditionKind::LocalAppFramesUnchanged,
     ConditionKind::PeerAppFramesUnchanged,
     ConditionKind::GlobalAppFramesUnchanged,
@@ -120,6 +120,7 @@ pub const KINDS: [ConditionKind; 27] = [
     ConditionKind::RewardDrop,
     ConditionKind::StoreIoSlow,
     ConditionKind::MasterStoreWriteFailed,
+    ConditionKind::MasterStoreBlockDamaged,
     ConditionKind::PeersCannotDial,
     ConditionKind::Ipv6NotPublished,
     ConditionKind::GlobalStateSyncInstalling,
@@ -332,6 +333,12 @@ pub fn store_io_scope(io: &StoreIoHealth) -> &'static str {
 pub const MASTER_STORE_WRITE_FAILED: &str =
     "Master store stopped writing (a failed write, or free space below the \
     floor): this node cannot follow GLOBAL until the store is reopened.";
+
+/// A master store whose background cleanup meets a damaged block, as its
+/// condition's notice says it.
+pub const MASTER_STORE_BLOCK_DAMAGED: &str =
+    "Master store: background cleanup met a damaged block that no retry \
+    repairs; this node's log gives the next step.";
 
 /// A shard's stall window: [`BASE_WINDOW_MS`], widened to
 /// [`CADENCE_INTERVALS`] of its mean frame interval on slower shards. The
@@ -636,6 +643,7 @@ pub struct HealthRegistry {
     store_fsync: Option<(u64, u64)>,
     store_fsync_seen_ms: u64,
     master_store_write_failed: bool,
+    master_store_block_damaged: bool,
     master_store_seen_ms: u64,
     reachability: ReachabilityVerdict,
     reachability_seen_ms: u64,
@@ -660,7 +668,8 @@ fn severity_of(kind: ConditionKind, overran: bool) -> ConditionSeverity {
         | ConditionKind::AllocationsWithoutWorker
         | ConditionKind::LocalExecutionStopped
         | ConditionKind::AllocationsRejected
-        | ConditionKind::MasterStoreWriteFailed => ConditionSeverity::Error,
+        | ConditionKind::MasterStoreWriteFailed
+        | ConditionKind::MasterStoreBlockDamaged => ConditionSeverity::Error,
         // A closing session usually keeps its worker until it seals, and a
         // stale observation says only that the state is unknown.
         ConditionKind::WorkersBoundWithoutAllocation | ConditionKind::WorkerObservationsStale => {
@@ -703,6 +712,7 @@ fn action_of(kind: ConditionKind) -> ConditionAction {
         ConditionKind::RewardDrop => ConditionAction::CheckSeatsAndFrames,
         ConditionKind::StoreIoSlow => ConditionAction::CheckDiskAndLoad,
         ConditionKind::MasterStoreWriteFailed => ConditionAction::ReopenMasterStore,
+        ConditionKind::MasterStoreBlockDamaged => ConditionAction::RepairMasterStore,
         ConditionKind::PeersCannotDial | ConditionKind::Ipv6NotPublished => {
             ConditionAction::RunNodeDoctor
         }
@@ -1361,9 +1371,11 @@ impl HealthRegistry {
         self.store_fsync_seen_ms = sampled_ms;
     }
 
-    /// Record whether the master store stopped writing.
-    pub fn observe_master_store(&mut self, write_failed: bool, now_ms: u64) {
+    /// Record whether the master store stopped writing, and whether a
+    /// background pass over it meets a damaged block.
+    pub fn observe_master_store(&mut self, write_failed: bool, damaged: bool, now_ms: u64) {
         self.master_store_write_failed = write_failed;
+        self.master_store_block_damaged = damaged;
         self.master_store_seen_ms = now_ms;
     }
 
@@ -1773,6 +1785,11 @@ impl HealthRegistry {
                 self.master_store_write_failed,
             ),
             verdict(
+                ConditionKind::MasterStoreBlockDamaged,
+                self.master_store_seen_ms,
+                self.master_store_block_damaged,
+            ),
+            verdict(
                 ConditionKind::PeersCannotDial,
                 self.reachability_seen_ms,
                 self.reachability.cannot_dial,
@@ -2132,6 +2149,7 @@ pub fn notice_text(c: &HealthCondition) -> String {
             }
         },
         ConditionKind::MasterStoreWriteFailed => MASTER_STORE_WRITE_FAILED.to_string(),
+        ConditionKind::MasterStoreBlockDamaged => MASTER_STORE_BLOCK_DAMAGED.to_string(),
         ConditionKind::PeersCannotDial => {
             "Reachability: peers cannot dial this node; run qclient node doctor.".to_string()
         }
@@ -2260,6 +2278,10 @@ pub fn action_text(action: i32) -> &'static str {
         ConditionAction::ReopenMasterStore => {
             "free disk space or fix the failed write, then restart the node to reopen the store"
         }
+        ConditionAction::RepairMasterStore => {
+            "check the RAM and the disk, then follow the node's \"store block damaged\" log line: a \
+             restart does not repair the store"
+        }
         ConditionAction::RunNodeDoctor => {
             "run qclient node doctor: it gives the verdict per address family and what to change"
         }
@@ -2315,6 +2337,7 @@ pub fn kind_label(kind: i32) -> &'static str {
         ConditionKind::RewardDrop => "reward_drop",
         ConditionKind::StoreIoSlow => "store_io_slow",
         ConditionKind::MasterStoreWriteFailed => "master_store_write_failed",
+        ConditionKind::MasterStoreBlockDamaged => "master_store_block_damaged",
         ConditionKind::PeersCannotDial => "peers_cannot_dial",
         ConditionKind::Ipv6NotPublished => "ipv6_not_published",
         ConditionKind::Unspecified => "unknown",
@@ -4834,10 +4857,10 @@ mod tests {
     #[test]
     fn a_master_store_write_failure_is_an_error_of_this_node() {
         let mut reg = HealthRegistry::default();
-        reg.observe_master_store(false, T0);
+        reg.observe_master_store(false, false, T0);
         reg.evaluate(T0, &no_cadence);
         assert!(current(&reg, ConditionKind::MasterStoreWriteFailed).is_none());
-        reg.observe_master_store(true, T0 + 15_000);
+        reg.observe_master_store(true, false, T0 + 15_000);
         reg.evaluate(T0 + 15_000, &no_cadence);
         let c = current(&reg, ConditionKind::MasterStoreWriteFailed).expect("failed");
         assert_eq!(
@@ -4847,6 +4870,25 @@ mod tests {
         );
         assert_eq!(c.scope, ConditionScope::ThisNode as i32);
         assert_eq!(notice_text(&c), MASTER_STORE_WRITE_FAILED);
+        assert!(current(&reg, ConditionKind::MasterStoreBlockDamaged).is_none());
+    }
+
+    /// A damaged block met by a cleanup alone is this node's error too, not
+    /// told as a store that stopped writing, and ends with the damage.
+    #[test]
+    fn a_damaged_master_store_block_is_an_error_of_this_node() {
+        let mut reg = HealthRegistry::default();
+        reg.observe_master_store(false, true, T0);
+        reg.evaluate(T0, &no_cadence);
+        assert!(current(&reg, ConditionKind::MasterStoreWriteFailed).is_none());
+        let c = current(&reg, ConditionKind::MasterStoreBlockDamaged).expect("damaged");
+        assert_eq!(c.severity, ConditionSeverity::Error as i32);
+        assert_eq!(c.scope, ConditionScope::ThisNode as i32);
+        assert_eq!(c.action, ConditionAction::RepairMasterStore as i32);
+        assert_eq!(notice_text(&c), MASTER_STORE_BLOCK_DAMAGED);
+        reg.observe_master_store(false, false, T0 + 15_000);
+        reg.evaluate(T0 + 15_000, &no_cadence);
+        assert!(current(&reg, ConditionKind::MasterStoreBlockDamaged).is_none());
     }
 
     fn reachability_report(

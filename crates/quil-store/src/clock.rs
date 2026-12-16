@@ -357,6 +357,11 @@ impl RocksClockStore {
         }
     }
 
+    /// The database this store reads.
+    pub fn database(&self) -> &quil_forest::CoordinatedDb {
+        &self.db
+    }
+
     /// Cap the frame cache at `GLOBAL_FRAME_CACHE_MAX_BYTES` on an archive,
     /// which serves frame history to every node, else at
     /// `REGULAR_GLOBAL_FRAME_CACHE_MAX_BYTES`; `QUIL_GLOBAL_FRAME_CACHE_MB`
@@ -1020,7 +1025,7 @@ impl RocksClockStore {
 
 #[path = "clock_retention.rs"]
 mod retention;
-pub use retention::{CandidatePrune, StagedFrameCleanup};
+pub use retention::{CandidatePrune, RequestPrune, StagedFrameCleanup};
 #[path = "shard_frame_retention.rs"]
 mod shard_retention;
 pub use shard_retention::{

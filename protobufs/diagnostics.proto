@@ -416,6 +416,10 @@ enum ConditionKind {
   // `HealthCondition.wait.until_frame` (`token shield`) and
   // `HealthCondition.wait.batch_from_frame` (`token shield-all`).
   CONDITION_KIND_SHIELDS_NOT_ADMITTED = 27;
+  // The master store still writes, but a background cleanup of it met a
+  // damaged block of its files and has not finished without one since. One
+  // met by a cleanup that runs once per start lasts until a restart.
+  CONDITION_KIND_MASTER_STORE_BLOCK_DAMAGED = 28;
 }
 
 enum ConditionSeverity {
@@ -497,6 +501,8 @@ enum ConditionAction {
   CONDITION_ACTION_WAIT_FOR_SHIELD_ADMISSION = 23;
   // The store's drive: its fsync latency and what else writes to it.
   CONDITION_ACTION_CHECK_STORE_FSYNC = 24;
+  // The RAM and the disk; then the master store, which no restart repairs.
+  CONDITION_ACTION_REPAIR_MASTER_STORE = 25;
 }
 
 // One shard or allocation a condition affects.

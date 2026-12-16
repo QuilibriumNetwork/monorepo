@@ -4568,6 +4568,7 @@ fn help_items() -> Vec<HelpItem> {
         kv("Reachability notice", "`Reachability: peers cannot dial this node`: the node's verdict, served to this node only, which `qclient node doctor` also gives, from the node's own view: AutoNAT servers on 2 or more IPs could not dial it back, AutoNAT holds it private with no confirmed address, or its address is behind carrier-grade NAT. It ends once AutoNAT confirms an address. Missing or unsettled AutoNAT results show nothing. The doctor gives a verdict per address family and what to change; it changes nothing itself."),
         kv("IPv6 notice", "`IPv6: this node binds an address but publishes none`: peers do not learn the address, so IPv6 carries no dials to this node. Served to this node only, at the info level; `qclient node doctor` names the address"),
         kv("Master store notice", "`Master store stopped writing`: a failed write, or free space below the floor. This node cannot follow GLOBAL until the store is reopened: free disk space or fix the failed write, then restart the node"),
+        kv("Damaged store notice", "`Master store: background cleanup met a damaged block`: a block of the master store's files no longer matches its checksum, often from faulty RAM or disk. The store still writes, and the cleanup goes on with what it can read, but no retry or restart repairs the block. Check the RAM and the disk, then follow the node's `store block damaged` log line. Until the notice ends the cleanups do not compact, so the space of what they delete stays taken. Cleanups that run again log the line hourly and end the notice once a full pass meets no damaged block; the staged frame cleanup runs once per start, so it logs the line once and its notice lasts until a restart. A worker's own store reports this in that worker's log only"),
         kv("Store notice", "`Store reads slow (<cause>)`: the node reads one entry of its master store a second (the canary) and, on Linux, times its disk's reads and writes. Shown once a minute has 2 canary reads of 50ms or more (or one of 1s), a read stays unfinished 1s, or the disk takes 20ms a read or 100ms a write (of 20+), two minutes in a row; it clears after three minutes under all of them, and meanwhile reads `recovering: N of 3 clear minutes`, its label from the last slow minute. Work that reads the store falls behind and allocations may lapse. The label names the cause the figures support. `this node's disk`: a disk await is over its threshold; check that TRIM runs (fstrim.timer or the discard mount option), the disk's health (SMART) and other I/O load on it. `disk normal, this node's load`: the disk's awaits (of 20+ reads) are under them; check CPU, memory pressure, store compaction and other work on this node. `disk not ruled out`: no disk figures or under 20 reads; check both. `qclient node diagnostics health --self` and the node's `store i/o` log lines give the figures. `Store fsync slow (this node's disk)`: once a minute the node writes 4 KiB beside its master store and syncs it to the disk; shown while the latest took its bound or longer (the notice gives both), gone once one is under it. This node's votes wait on such syncs, so a disk this slow signs fewer certificates and earns less. `Store reads and fsync slow`: the reads are slow too. Check the drive with `iostat -x` and what else writes to it, storage label writes included; a DRAM-less drive under load is a common cause: move the store to a drive with a DRAM cache, or run fewer seats. The node's `store latency` log lines give each sync's time"),
         kv("Command legends", "Compact mode shows applicable UI/worker commands only; expanded mode also shows disabled commands. Usable commands share one highlight; labels show colors on/off and relative/absolute thresholds. `filter*` means a column filter is active"),
         kv("Scroll hints", "Bottom border counts hidden rows `↑`/`↓` and columns `←`/`→`"),
@@ -5117,6 +5118,10 @@ mod tests {
                     ConditionKind::MasterStoreWriteFailed,
                     ConditionSeverity::Error,
                 ),
+                condition(
+                    ConditionKind::MasterStoreBlockDamaged,
+                    ConditionSeverity::Error,
+                ),
                 HealthCondition {
                     store_io: Some(io),
                     ..condition(ConditionKind::StoreIoSlow, ConditionSeverity::Warning)
@@ -5168,6 +5173,10 @@ mod tests {
             assert!(all.contains(&format!("{stamp}{text}")), "{text}: {all}");
         }
         assert!(all.contains("Master store stopped writing"), "{all}");
+        assert!(
+            all.contains("Master store: background cleanup met a damaged block"),
+            "{all}"
+        );
         // Colored by level: info stays quiet.
         let color_of = |needle: &str| {
             message_lines(&m, Line::default(), 300)
@@ -5177,6 +5186,7 @@ mod tests {
                 .and_then(|span| span.style.fg)
         };
         assert_eq!(color_of("Master store stopped"), Some(ERROR));
+        assert_eq!(color_of("Master store: background"), Some(ERROR));
         assert_eq!(color_of("Store reads slow"), Some(WARNING));
         assert_eq!(color_of("Peer materialization trails"), Some(PRIMARY));
         let text = render_text(&mut m, 160, 40);
@@ -5208,6 +5218,7 @@ mod tests {
             "Shards at halt risk",
             "Peer materialization trails its head",
             "Master store stopped writing",
+            "Master store: background cleanup met a damaged block",
             "IPv6: this node binds an address",
         ] {
             assert!(help.contains(name), "{name}");
@@ -8609,6 +8620,7 @@ mod tests {
             "Reachability notice",
             "IPv6 notice",
             "Master store notice",
+            "Damaged store notice",
             "Store notice",
             "Command legends",
             "Scroll hints",

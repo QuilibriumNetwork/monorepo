@@ -474,6 +474,14 @@ impl StoreState {
         });
     }
 
+    /// Whether writes stopped for a failure of `class`.
+    pub(crate) fn latched_for(&self, class: &str) -> bool {
+        let failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        failure
+            .as_ref()
+            .is_some_and(|failure| error_class(&failure.cause) == class)
+    }
+
     /// [`Self::latch`] without its line, for a caller that reports a group
     /// of stores at once, when free space fell below the floor; whether the
     /// store was not latched before.
@@ -798,6 +806,147 @@ pub fn latched_stores() -> Vec<StoreRole> {
         .filter(|store| store.is_latched())
         .filter_map(|store| store.role())
         .collect()
+}
+
+/// How often a background pass that keeps meeting a damaged block reports it
+/// again. The passes run every ten minutes, and only the operator can act.
+pub const DAMAGE_REPEAT: Duration = Duration::from_secs(3600);
+
+/// The store of each [`DamageWatch`] episode open in this process.
+static DAMAGED: Mutex<Vec<Option<StoreRole>>> = Mutex::new(Vec::new());
+
+/// Whether a background pass over this process's open store of `role` met a
+/// damaged block and has not finished without one since; until a restart for
+/// a pass that runs once ([`DamageWatch::once`]). Such a store still
+/// takes writes, unlike one that is latched ([`store_latched`]).
+pub fn store_damaged(role: StoreRole) -> bool {
+    store_open(role)
+        && DAMAGED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&Some(role))
+}
+
+struct DamageEpisode {
+    role: Option<StoreRole>,
+    since: Instant,
+    passes: u64,
+    last_logged: Instant,
+}
+
+/// What one background pass over a store tells the operator about a damaged
+/// block it meets: its first sight and, when it runs again in this process,
+/// a reminder every [`DAMAGE_REPEAT`] and its end. Retrying the pass cannot
+/// repair the block.
+pub struct DamageWatch {
+    pass: &'static str,
+    /// The pass runs again in this process.
+    repeats: bool,
+    open: Option<DamageEpisode>,
+}
+
+impl DamageWatch {
+    /// `pass` names the work in the log lines ("shard frame prune").
+    pub fn new(pass: &'static str) -> Self {
+        Self {
+            pass,
+            repeats: true,
+            open: None,
+        }
+    }
+
+    /// [`Self::new`] for work that runs once per start: it tells of its
+    /// damage once, and the store counts as damaged until a restart.
+    pub fn once(pass: &'static str) -> Self {
+        Self {
+            repeats: false,
+            ..Self::new(pass)
+        }
+    }
+
+    /// Take the `error` a pass over `db` failed with at `now`. True when it
+    /// is a damaged block ([`CoordinatedDb::read_damage`](crate::CoordinatedDb::read_damage)),
+    /// reported here when due; false leaves the line to the caller.
+    pub fn failed(&mut self, db: Option<&crate::CoordinatedDb>, error: &str, now: Instant) -> bool {
+        let damaged = db.map_or_else(
+            || error_class(error) == "CORRUPTION",
+            |db| db.read_damage(error),
+        );
+        if !damaged {
+            return false;
+        }
+        let (pass, starts) = (self.pass, self.open.is_none());
+        let open = self.open.get_or_insert_with(|| {
+            let role = db.and_then(crate::CoordinatedDb::store_role);
+            DAMAGED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(role);
+            DamageEpisode {
+                role,
+                since: now,
+                passes: 0,
+                last_logged: now,
+            }
+        });
+        open.passes += 1;
+        if !starts && now.saturating_duration_since(open.last_logged) < DAMAGE_REPEAT {
+            return true;
+        }
+        open.last_logged = now;
+        let store = store_name(open.role);
+        let outlook = if self.repeats {
+            "the next pass meets it again and cannot repair it"
+        } else {
+            "it stopped there and is not tried again before a restart, which does not repair the block; \
+             the store counts as damaged until then"
+        };
+        tracing::error!(
+            scope = "this node",
+            store,
+            pass,
+            error_class = "CORRUPTION",
+            error = %redact_paths(error),
+            passes = open.passes,
+            since_secs = now.saturating_duration_since(open.since).as_secs(),
+            "store block damaged: the {pass} met a block of the {store} store's files that {CORRUPTION_CAUSE}; \
+             {outlook}; {}",
+            corruption_next_step(open.role),
+        );
+        true
+    }
+
+    /// A pass went over all it prunes at `now` and met no damaged block.
+    pub fn succeeded(&mut self, now: Instant) {
+        self.end(now, "pass_finished");
+    }
+
+    /// The store closed, and its passes with it.
+    pub fn closed(&mut self, now: Instant) {
+        self.end(now, "store_closed");
+    }
+
+    fn end(&mut self, now: Instant, ended: &'static str) {
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        let mut damaged = DAMAGED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = damaged.iter().position(|role| *role == open.role) {
+            damaged.swap_remove(at);
+        }
+        drop(damaged);
+        let (pass, store) = (self.pass, store_name(open.role));
+        tracing::info!(
+            scope = "this node",
+            store,
+            pass,
+            ended,
+            passes = open.passes,
+            lasted_secs = now.saturating_duration_since(open.since).as_secs(),
+            "store block damage no longer met: the {pass} does not meet the damaged block of the {store} store \
+             any more; that does not show why the block was damaged, so check the RAM and the disk",
+        );
+    }
 }
 
 /// How full a store's filesystem may get before the operator hears of it
@@ -1836,5 +1985,90 @@ mod tests {
         set_disk_floor(None);
         assert_eq!(set, 20 << 30, "the floor with 20 GiB set for the process");
         assert_eq!(disk_floor(TOTAL), tenth, "the floor once unset");
+    }
+
+    const DAMAGED_BLOCK: &str = "Corruption: block checksum mismatch: stored = 1, computed = 2 \
+         in /store/000123.sst offset 4 size 5";
+
+    /// A pass that keeps meeting a damaged block says so when it first does
+    /// and once an hour, naming the store, the cause and what to do, and
+    /// says when it no longer meets it.
+    #[test]
+    fn a_damaged_block_is_reported_at_its_start_hourly_and_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let role = StoreRole::Worker(7_041);
+        assert!(db.register_store(role));
+        let mut watch = DamageWatch::new("test prune");
+        let t0 = Instant::now();
+        let pass = Duration::from_secs(600);
+        let start = logged(|| assert!(watch.failed(Some(&db), DAMAGED_BLOCK, t0)));
+        assert!(
+            start.contains("ERROR")
+                && start.contains("the test prune met a block of the worker 7041 store's files")
+                && start.contains(CORRUPTION_CAUSE)
+                && start.contains(&corruption_next_step(Some(role))),
+            "the start names store, cause and next step: {start}"
+        );
+        assert!(
+            start.contains("<path>") && !start.contains("/store/"),
+            "the path leaked: {start}"
+        );
+        assert!(store_damaged(role), "the episode is open");
+        let between = logged(|| {
+            for n in 1..6 {
+                assert!(watch.failed(Some(&db), DAMAGED_BLOCK, t0 + n * pass));
+            }
+        });
+        assert!(between.is_empty(), "no line within the hour: {between}");
+        let hour = logged(|| assert!(watch.failed(Some(&db), DAMAGED_BLOCK, t0 + 6 * pass)));
+        assert!(
+            hour.matches("store block damaged").count() == 1
+                && hour.contains("passes=7")
+                && hour.contains("since_secs=3600"),
+            "one reminder an hour: {hour}"
+        );
+        let end = logged(|| {
+            watch.succeeded(t0 + 7 * pass);
+            watch.succeeded(t0 + 8 * pass);
+        });
+        assert!(
+            end.matches("store block damage no longer met").count() == 1
+                && end.contains("lasted_secs=4200"),
+            "one end line: {end}"
+        );
+        assert!(!store_damaged(role), "the episode is over");
+        let again = logged(|| assert!(watch.failed(Some(&db), DAMAGED_BLOCK, t0 + 9 * pass)));
+        assert!(again.contains("passes=1"), "a new episode: {again}");
+        let closed = logged(|| watch.closed(t0 + 10 * pass));
+        assert!(closed.contains("ended=\"store_closed\""), "{closed}");
+    }
+
+    /// Any other error, and one of a store that already stopped writing for
+    /// a damaged block, is left to the caller; a store that stopped for
+    /// another cause still has its damage told.
+    #[test]
+    fn only_damage_not_yet_reported_by_a_stopped_store_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = StoreRole::Worker(7_042);
+        let mut watch = DamageWatch::new("test prune");
+        let now = Instant::now();
+        let full = open(&dir.path().join("full"));
+        assert!(full.register_store(role));
+        let quiet = logged(|| {
+            assert!(
+                !watch.failed(Some(&full), "IO error: No space left on device", now),
+                "another error is not damage"
+            );
+        });
+        assert!(quiet.is_empty() && !store_damaged(role), "{quiet}");
+        full.refuse_writes("IO error: No space left on device");
+        assert!(full.read_damage(DAMAGED_BLOCK));
+        let damaged = open(&dir.path().join("damaged"));
+        damaged.refuse_writes(DAMAGED_BLOCK);
+        assert!(
+            !watch.failed(Some(&damaged), DAMAGED_BLOCK, now),
+            "the stopped store already reported its damage"
+        );
     }
 }

@@ -7025,6 +7025,8 @@ impl HypergraphCrdt {
             index_entries: plan.index_entries,
         });
 
+        // A handle sharing the forest's database: the scans hold no lock.
+        let forest = self.forest.read().map_err(|_| poisoned("forest"))?.clone();
         // Where superseded versions lie, read without any lock.
         let mut queue: VecDeque<Work> = VecDeque::new();
         let (mut blob_vertices, mut value_keys) = (0usize, 0usize);
@@ -7033,9 +7035,24 @@ impl HypergraphCrdt {
             if scan_budget == 0 {
                 break;
             }
-            let (vertices, read) = self
+            let candidates = self
                 .store
-                .retention_blob_candidates(keyspace, &mut scan_budget)?;
+                .retention_blob_candidates(keyspace, &mut scan_budget);
+            let (vertices, read) = match candidates {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    let blobs = || {
+                        let app = hex::encode(keyspace.application);
+                        format!("blobs of {app} {} {}", keyspace.set, keyspace.phase)
+                    };
+                    // Past a damaged block the keyspace keeps its versions,
+                    // as one the budget does not reach does.
+                    if pass.tree_failed(forest.db(), blobs, &error.to_string()) {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
             pass.scanned += read;
             if !vertices.is_empty() {
                 blob_vertices += vertices.len();
@@ -7046,8 +7063,6 @@ impl HypergraphCrdt {
                 });
             }
         }
-        // A handle sharing the forest's database: the scans hold no lock.
-        let forest = self.forest.read().map_err(|_| poisoned("forest"))?.clone();
         let mut value_scan_budget = max_value_deletes.unwrap_or(0);
         for (shard_id, phase_idx, watermark) in &plan.trees {
             queue.push_back(Work::Nodes {
@@ -7077,10 +7092,12 @@ impl HypergraphCrdt {
                     }
                 }
                 Err(e) => {
-                    pass.failures += 1;
-                    tracing::warn!(
-                        shard = %hex::encode(shard_id), phase = *phase_idx, error = %e,
-                        "forest value scan of a shard/phase tree failed (will retry next cycle)");
+                    let tree = || format!("shard {} phase {phase_idx}", hex::encode(shard_id));
+                    if pass.tree_failed(forest.db(), tree, &e.to_string()) {
+                        tracing::warn!(
+                            shard = %hex::encode(shard_id), phase = *phase_idx, error = %e,
+                            "forest value scan of a shard/phase tree failed (will retry next cycle)");
+                    }
                 }
             }
         }
@@ -7271,13 +7288,20 @@ impl HypergraphCrdt {
                                     }
                                 }
                                 Err(e) => {
-                                    pass.failures += 1;
-                                    tracing::warn!(
-                                        shard = %hex::encode(&shard_id),
-                                        phase = phase_idx,
-                                        error = %e,
-                                        "forest prune of a shard/phase tree failed (will retry next cycle)",
-                                    );
+                                    let tree = || {
+                                        format!(
+                                            "shard {} phase {phase_idx}",
+                                            hex::encode(&shard_id)
+                                        )
+                                    };
+                                    if pass.tree_failed(forest.db(), tree, &e.to_string()) {
+                                        tracing::warn!(
+                                            shard = %hex::encode(&shard_id),
+                                            phase = phase_idx,
+                                            error = %e,
+                                            "forest prune of a shard/phase tree failed (will retry next cycle)",
+                                        );
+                                    }
                                     break false;
                                 }
                             }
@@ -7318,13 +7342,20 @@ impl HypergraphCrdt {
                                     next += judged.max(1).min(end - next);
                                 }
                                 Err(e) => {
-                                    pass.failures += 1;
-                                    tracing::warn!(
-                                        shard = %hex::encode(&shard_id),
-                                        phase = phase_idx,
-                                        error = %e,
-                                        "forest value prune of a shard/phase tree failed (will retry next cycle)",
-                                    );
+                                    let tree = || {
+                                        format!(
+                                            "shard {} phase {phase_idx}",
+                                            hex::encode(&shard_id)
+                                        )
+                                    };
+                                    if pass.tree_failed(forest.db(), tree, &e.to_string()) {
+                                        tracing::warn!(
+                                            shard = %hex::encode(&shard_id),
+                                            phase = phase_idx,
+                                            error = %e,
+                                            "forest value prune of a shard/phase tree failed (will retry next cycle)",
+                                        );
+                                    }
                                     next = key_hashes.len();
                                 }
                             }

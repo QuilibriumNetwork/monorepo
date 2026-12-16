@@ -45,6 +45,11 @@ impl RocksInboxStore {
         Self { db }
     }
 
+    /// The database this store reads.
+    pub fn database(&self) -> &quil_forest::CoordinatedDb {
+        &self.db
+    }
+
     /// Store an inbox message for the given filter at the given timestamp.
     /// The key carries the hash of `data`, so a message never replaces a
     /// different one with the same filter and timestamp.

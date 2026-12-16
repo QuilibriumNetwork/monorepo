@@ -69,6 +69,9 @@ pub enum KeptShard {
     /// No frame below the caller's own hold ([`ShardView::held_from`]) is
     /// left of those GLOBAL and the window would let go.
     Held,
+    /// A read of it met a damaged block of the store's files, so the frames
+    /// not deleted before it stay ([`ShardFramePrune::damage`]).
+    Damaged,
 }
 
 /// What the caller knows of each shard.
@@ -199,6 +202,8 @@ pub struct ShardFramePrune {
     /// Idle unserved shards whose committed frame is below their latest,
     /// with how many frame numbers above it, up to the latest, stay.
     pub above_tip: Vec<(Vec<u8>, u64)>,
+    /// The first error of a [`KeptShard::Damaged`] shard.
+    pub damage: Option<String>,
     /// Resume at this canonical frame key; `None` once every shard is done.
     pub next: Option<Vec<u8>>,
 }
@@ -310,7 +315,9 @@ impl RocksClockStore {
     /// touched: staged frames, fee, settlement, accumulator and spend
     /// records, certified states and every GLOBAL record stay. Frame keys are
     /// deleted one by one, never by range, so a shard whose filter extends
-    /// another's keeps its frames.
+    /// another's keeps its frames. A shard whose reads meet a damaged block
+    /// is kept and the call goes on to the next one; damage in the
+    /// latest-frame index hides the shards behind it and fails the call.
     ///
     /// At most `max_frames` frame keys are examined, starting at the
     /// canonical frame key `resume` (or the first shard); pass the returned
@@ -351,90 +358,109 @@ impl RocksClockStore {
                 _ => 0,
             };
             result.shards += 1;
-            if (view.served)(&filter) {
+            let call = Call {
+                view,
+                max_frames,
+                dry_run,
+            };
+            let Some(head) = head else {
+                let why = if window.is_none() && (view.served)(&filter) {
+                    KeptShard::Served
+                } else {
+                    KeptShard::Unreadable
+                };
+                result.kept.push((filter, why));
+                continue;
+            };
+            let spent = if (view.served)(&filter) {
                 let Some(window) = window else {
                     result.kept.push((filter, KeptShard::Served));
                     continue;
                 };
-                let Some(head) = head else {
-                    result.kept.push((filter, KeptShard::Unreadable));
-                    continue;
-                };
-                let call = Call {
-                    view,
-                    max_frames,
-                    dry_run,
-                };
-                if self.prune_served(&mut result, &call, window, filter, head, from)? {
-                    break;
-                }
-                continue;
-            }
-            let Some(head) = head else {
-                result.kept.push((filter, KeptShard::Unreadable));
-                continue;
+                self.prune_served(&mut result, &call, window, filter.clone(), head, from)
+            } else {
+                self.prune_left(&mut result, &call, idle_before_ms, &filter, head, from)
             };
-            match self.latest_frame_timestamp(&filter, head)? {
-                None => {
-                    result.kept.push((filter, KeptShard::Unreadable));
-                    continue;
+            match spent {
+                Ok(true) => break,
+                Ok(false) => {}
+                // No retry gets past a damaged block, so the shard keeps the
+                // frames not deleted yet and the others still get their turn.
+                Err(error) if self.db.read_damage(&error.to_string()) => {
+                    result.kept.push((filter, KeptShard::Damaged));
+                    result.damage.get_or_insert_with(|| error.to_string());
                 }
-                Some(timestamp) if timestamp >= idle_before_ms => {
-                    result.kept.push((filter, KeptShard::Recent));
-                    continue;
-                }
-                Some(_) => {}
-            }
-            let Some(tip) = (view.committed_tip)(&filter) else {
-                result.kept.push((filter, KeptShard::NoTip));
-                continue;
-            };
-            if tip < head {
-                result.above_tip.push((filter.clone(), head - tip));
-            }
-            let unheld = head.min(tip);
-            let below = view.keep_from(&filter, unheld);
-            let budget = max_frames.saturating_sub(result.examined as usize);
-            let scan = self.old_frames(&filter, from, below, budget, None)?;
-            result.examined += scan.examined;
-            if !scan.keys.is_empty() {
-                let _deletion = view.deletion();
-                // The shard may have been taken up while it was scanned.
-                let index = encoding::clock_shard_latest_index(&filter);
-                if self.read_u64_index_checked(&index)? != Some(head) {
-                    result.kept.push((filter.clone(), KeptShard::Unreadable));
-                } else if let Some(why) = kept_at_deletion(view, &filter, false, below) {
-                    result.kept.push((filter.clone(), why));
-                } else {
-                    if !dry_run {
-                        self.delete_frames(&scan.keys)?;
-                    }
-                    result.pruned.push(PrunedShard {
-                        filter: filter.clone(),
-                        below,
-                        frames: scan.keys.len() as u64,
-                        bytes: scan.bytes,
-                        served: false,
-                        estimated: false,
-                    });
-                }
-            } else if scan.stopped.is_none() {
-                let why = if below < unheld {
-                    KeptShard::Held
-                } else if below < head {
-                    KeptShard::AboveTip
-                } else {
-                    KeptShard::LatestOnly
-                };
-                result.kept.push((filter.clone(), why));
-            }
-            if scan.stopped.is_some() {
-                result.next = scan.stopped;
-                break;
+                Err(error) => return Err(error),
             }
         }
         shards.status().map_err(store)?;
         Ok(result)
+    }
+
+    /// Prune shard `filter`, which the caller does not serve and whose latest
+    /// frame is `head`, from frame `from` when it is idle. True when the
+    /// call's budget ran out in it (`result.next` is set).
+    fn prune_left(
+        &self,
+        result: &mut ShardFramePrune,
+        call: &Call<'_>,
+        idle_before_ms: i64,
+        filter: &[u8],
+        head: u64,
+        from: u64,
+    ) -> Result<bool> {
+        let mut keep = |why| {
+            result.kept.push((filter.to_vec(), why));
+            Ok(false)
+        };
+        match self.latest_frame_timestamp(filter, head)? {
+            None => return keep(KeptShard::Unreadable),
+            Some(timestamp) if timestamp >= idle_before_ms => return keep(KeptShard::Recent),
+            Some(_) => {}
+        }
+        let Some(tip) = (call.view.committed_tip)(filter) else {
+            return keep(KeptShard::NoTip);
+        };
+        if tip < head {
+            result.above_tip.push((filter.to_vec(), head - tip));
+        }
+        let unheld = head.min(tip);
+        let below = call.view.keep_from(filter, unheld);
+        let budget = call.max_frames as u64;
+        let scan = self.old_frames(filter, from, below, budget, None, &mut result.examined)?;
+        if !scan.keys.is_empty() {
+            let _deletion = call.view.deletion();
+            // The shard may have been taken up while it was scanned.
+            let index = encoding::clock_shard_latest_index(filter);
+            if self.read_u64_index_checked(&index)? != Some(head) {
+                result.kept.push((filter.to_vec(), KeptShard::Unreadable));
+            } else if let Some(why) = kept_at_deletion(call.view, filter, false, below) {
+                result.kept.push((filter.to_vec(), why));
+            } else {
+                if !call.dry_run {
+                    self.delete_frames(&scan.keys)?;
+                }
+                result.pruned.push(PrunedShard {
+                    filter: filter.to_vec(),
+                    below,
+                    frames: scan.keys.len() as u64,
+                    bytes: scan.bytes,
+                    served: false,
+                    estimated: false,
+                });
+            }
+        } else if scan.stopped.is_none() {
+            let why = if below < unheld {
+                KeptShard::Held
+            } else if below < head {
+                KeptShard::AboveTip
+            } else {
+                KeptShard::LatestOnly
+            };
+            result.kept.push((filter.to_vec(), why));
+        }
+        result.next = scan.stopped;
+        Ok(result.next.is_some())
     }
 
     /// Prune served shard `filter`, whose latest frame is `head`, to
@@ -480,9 +506,14 @@ impl RocksClockStore {
             }
             return Ok(false);
         }
-        let budget = call.max_frames.saturating_sub(result.examined as usize);
-        let scan = self.old_frames(&filter, from, below, budget, Some(window.stamped_before_ms))?;
-        result.examined += scan.examined;
+        let scan = self.old_frames(
+            &filter,
+            from,
+            below,
+            call.max_frames as u64,
+            Some(window.stamped_before_ms),
+            &mut result.examined,
+        )?;
         if !scan.keys.is_empty() {
             let _deletion = call.view.deletion();
             // The head only moves up; a shard left meanwhile is judged as
@@ -548,7 +579,11 @@ impl RocksClockStore {
     }
 
     /// Compact the frame keys of `filter` below `below`, which a prune pass
-    /// deleted, down to the bottommost level.
+    /// deleted, down to the bottommost level. The caller starts none while the
+    /// store is known to be damaged
+    /// ([`damage_known`](quil_forest::CoordinatedDb::damage_known)): a
+    /// damaged block in any table file it reads, a neighbour's too, fails it
+    /// and stops every later write.
     pub fn compact_pruned_shard_frames(&self, filter: &[u8], below: u64) {
         let start = encoding::clock_shard_frame_key(filter, 0);
         let end = encoding::clock_shard_frame_key(filter, below);
@@ -652,15 +687,17 @@ impl RocksClockStore {
     }
 
     /// The canonical frame keys of exactly `filter` in `[from, below)`,
-    /// examining at most `budget` keys of the range. With `before_ms`, the
-    /// scan ends at the first frame stamped at or after it, or not decoding.
+    /// until `examined`, which counts each key read, a failed scan's too,
+    /// reaches `budget`. With `before_ms`, the scan ends at the first frame
+    /// stamped at or after it, or not decoding.
     fn old_frames(
         &self,
         filter: &[u8],
         from: u64,
         below: u64,
-        budget: usize,
+        budget: u64,
         before_ms: Option<i64>,
+        examined: &mut u64,
     ) -> Result<FrameScan> {
         let mut scan = FrameScan::default();
         if from >= below {
@@ -673,7 +710,7 @@ impl RocksClockStore {
             if key >= end.as_slice() {
                 break;
             }
-            if scan.examined as usize >= budget {
+            if *examined >= budget {
                 // Resume with this shard: at this key's frame, or, at a
                 // longer filter's key sorting inside the range, at the first
                 // frame of this shard sorting after it, so a call that
@@ -685,7 +722,7 @@ impl RocksClockStore {
                 scan.stopped = at.map(|at| encoding::clock_shard_frame_key(filter, at));
                 break;
             }
-            scan.examined += 1;
+            *examined += 1;
             if let Some((owner, number)) = split_frame_key(key) {
                 if owner == filter {
                     if let Some(before_ms) = before_ms {
@@ -706,7 +743,6 @@ impl RocksClockStore {
 
 #[derive(Default)]
 struct FrameScan {
-    examined: u64,
     keys: Vec<Vec<u8>>,
     bytes: u64,
     /// Where the next call resumes, when the budget ran out.
@@ -716,6 +752,7 @@ struct FrameScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_damage::{flip_in_table, noise};
     use quil_types::store::ClockStore;
     use std::cell::Cell;
 
@@ -727,28 +764,27 @@ mod tests {
         ))
     }
 
-    /// `len` bytes that do not compress.
-    fn noise(seed: u64, len: usize) -> Vec<u8> {
-        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        (0..len)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect()
-    }
-
     /// Frames `1..=head` of `filter`, frame `n` stamped `stamp + n`.
     fn serve(s: &RocksClockStore, filter: &[u8], head: u64, stamp: i64, body: usize) {
+        serve_seeded(s, filter, head, stamp, body, 0);
+    }
+
+    /// [`serve`] with bodies of their own per `seed`.
+    fn serve_seeded(
+        s: &RocksClockStore,
+        filter: &[u8],
+        head: u64,
+        stamp: i64,
+        body: usize,
+        seed: u64,
+    ) {
         for n in 1..=head {
             let frame = global::AppShardFrame {
                 header: Some(global::FrameHeader {
                     address: filter.to_vec(),
                     frame_number: n,
                     timestamp: stamp + n as i64,
-                    output: noise(n, body),
+                    output: noise(seed + n, body),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1589,5 +1625,189 @@ mod tests {
             Some(400),
             "the latest index stays"
         );
+    }
+
+    /// A damaged block in one shard keeps that shard's frames and does not
+    /// stop the pass, unserved or served, from pruning the others. Uses
+    /// only what both builds have, so it fails on the one without the fix.
+    #[test]
+    fn a_damaged_shard_does_not_stop_the_others_from_being_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        let (first, damaged, last) = (vec![0x11; 35], vec![0x22; 35], vec![0x33; 35]);
+        for (filter, seed) in [(&first, 1_000), (&damaged, 2_000), (&last, 3_000)] {
+            serve_seeded(&s, filter, 6, OLD, 8_192, seed);
+        }
+        s.db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(2_003, 8_192));
+
+        let pass = s.prune_with(
+            &|_| false,
+            &all_committed,
+            BOUND,
+            None,
+            (None, usize::MAX),
+            false,
+        );
+
+        let old = |filter: &[u8]| {
+            let key = encoding::clock_shard_frame_key(filter, 5);
+            s.db.get(key).unwrap().is_some()
+        };
+        assert!(!old(&first), "the shard before it is pruned");
+        assert!(
+            !old(&last),
+            "the damaged shard stopped the pass before the next one"
+        );
+        pass.expect("the pass goes on");
+    }
+
+    /// The pass names the damaged shard and its error, and an error that is
+    /// not a damaged block still fails it.
+    #[test]
+    fn a_damaged_shard_is_kept_whole_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        let (damaged, last) = (vec![0x22; 35], vec![0x33; 35]);
+        serve_seeded(&s, &damaged, 6, OLD, 8_192, 2_000);
+        serve_seeded(&s, &last, 6, OLD, 8_192, 3_000);
+        s.db.flush().unwrap();
+        let body = noise(2_003, 8_192);
+        flip_in_table(dir.path(), &body);
+        let prune = || {
+            s.prune_with(
+                &|_| false,
+                &all_committed,
+                BOUND,
+                None,
+                (None, usize::MAX),
+                false,
+            )
+        };
+        let pass = prune().unwrap();
+        assert_eq!(pass.kept, vec![(damaged.clone(), KeptShard::Damaged)]);
+        assert!(
+            pass.damage
+                .as_ref()
+                .is_some_and(|error| error.contains("Corruption")),
+            "{:?}",
+            pass.damage
+        );
+        flip_in_table(dir.path(), &body);
+        assert_eq!(stored(&s, &damaged), (1..=6).collect::<Vec<_>>());
+
+        s.db.refuse_writes("IO error: No space left on device");
+        assert!(prune().is_err(), "a refused deletion fails the pass");
+    }
+
+    /// The same for a served shard, whose frames are read one by one.
+    #[test]
+    fn a_damaged_served_shard_does_not_stop_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        let (damaged, last) = (vec![0x22; 35], vec![0x33; 35]);
+        serve_seeded(&s, &damaged, 400, OLD, 1_024, 20_000);
+        serve_seeded(&s, &last, 400, OLD, 1_024, 30_000);
+        s.db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(20_003, 1_024));
+        let window = ServedWindow {
+            keep_frames: 100,
+            stamped_before_ms: NEW,
+            estimate: false,
+        };
+        let pass = s
+            .prune_with(
+                &|_| true,
+                &all_committed,
+                BOUND,
+                Some(&window),
+                (None, usize::MAX),
+                false,
+            )
+            .unwrap();
+        assert_eq!(pass.kept, vec![(damaged, KeptShard::Damaged)]);
+        assert_eq!(pass.pruned.len(), 1, "{:?}", pass.pruned);
+        assert_eq!(pass.pruned[0].filter, last);
+    }
+
+    /// A compaction that reads a damaged block, here another shard's in the
+    /// same table file, stops every later write of the store: why a pass
+    /// starts none over a store known to be damaged.
+    #[test]
+    fn a_compaction_beside_a_damaged_block_stops_the_stores_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        let (healthy, damaged) = (vec![0x11; 35], vec![0x22; 35]);
+        serve_seeded(&s, &healthy, 6, OLD, 8_192, 1_000);
+        serve_seeded(&s, &damaged, 6, OLD, 8_192, 2_000);
+        s.db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(2_003, 8_192));
+        let only_healthy = |filter: &[u8]| (filter == healthy.as_slice()).then_some(u64::MAX);
+        let pass = s
+            .prune_with(
+                &|_| false,
+                &only_healthy,
+                BOUND,
+                None,
+                (None, usize::MAX),
+                false,
+            )
+            .unwrap();
+        assert_eq!(pass.frames(), 5);
+        s.db.put(b"probe", b"1")
+            .expect("a pruned store with a damaged block still writes");
+
+        s.compact_pruned_shard_frames(&healthy, pass.pruned[0].below);
+
+        let error = s.db.put(b"probe", b"2").unwrap_err().to_string();
+        assert!(error.contains("Corruption"), "{error}");
+        assert!(s.db.write_failed());
+    }
+
+    /// The keys read of damaged shards count against the call's bound, so a
+    /// store with many of them is not read past it.
+    #[test]
+    fn damaged_shards_count_against_the_frames_a_call_examines() {
+        for served in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = open(dir.path());
+            let shards: Vec<Vec<u8>> = (1..=3u8).map(|n| vec![n; 35]).collect();
+            for (n, filter) in (1..).zip(&shards) {
+                serve_seeded(&s, filter, 40, OLD, 8_192, n * 1_000);
+            }
+            s.db.flush().unwrap();
+            // Frame 9 of the first two: 8 frames are read before it.
+            flip_in_table(dir.path(), &noise(1_009, 8_192));
+            flip_in_table(dir.path(), &noise(2_009, 8_192));
+            let window = ServedWindow {
+                keep_frames: 10,
+                stamped_before_ms: NEW,
+                estimate: false,
+            };
+            let call = |resume: Option<&[u8]>| {
+                s.prune_with(
+                    &|_| served,
+                    &all_committed,
+                    BOUND,
+                    served.then_some(&window),
+                    (resume, 20),
+                    false,
+                )
+                .unwrap()
+            };
+            let first = call(None);
+            assert_eq!(
+                (first.examined, first.frames()),
+                (20, 4),
+                "the call reads 20 frames in all, served {served}"
+            );
+            assert_eq!(first.kept(KeptShard::Damaged), 2, "{first:?}");
+            let next = first.next.expect("the bound stopped the call");
+            assert_eq!(
+                call(Some(&next)).frames(),
+                20,
+                "the next call goes on in the healthy shard"
+            );
+        }
     }
 }

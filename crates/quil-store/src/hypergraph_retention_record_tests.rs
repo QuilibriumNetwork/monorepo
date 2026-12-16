@@ -212,3 +212,41 @@ fn a_blob_version_prune_ends_after_one_vertex_when_asked_and_resumes() {
     );
     assert!(keys(&db) == keys(&whole_db), "the same keys remain");
 }
+
+/// A leaf-value scan that fails keeps no candidates, so it takes none of the
+/// budget the trees after it share.
+#[test]
+fn a_failed_leaf_value_scan_spends_none_of_the_budget() {
+    let (dir, db) = database();
+    let forest = quil_forest::Forest::with_namespace(db.clone(), FOREST_NAMESPACE);
+    let value = |leaf: u8, version: u64| {
+        crate::test_damage::noise(60_000 + u64::from(leaf) * 1_000 + version, 8_192)
+    };
+    for version in 1..=10u64 {
+        let leaves = (0..8u8).map(|leaf| (vec![leaf; 32], value(leaf, version)));
+        forest
+            .commit_shard_phase_raw(&APP, VertexAdds, version, leaves)
+            .unwrap();
+    }
+    db.flush().unwrap();
+    let mut budget = 100;
+    let (key_hashes, _) = forest
+        .shard_phase_value_candidates(&APP, VertexAdds, WATERMARK, &mut budget)
+        .unwrap();
+    assert_eq!((key_hashes.len(), budget), (8, 100 - 8 * 6));
+    // The last value scanned: every other key is judged before the failure.
+    let mut uncached = rocksdb::ReadOptions::default();
+    uncached.fill_cache(false);
+    let last = db
+        .iterator_opt(rocksdb::IteratorMode::Start, uncached)
+        .map(|entry| entry.unwrap().1)
+        .filter(|stored| stored.len() >= 8_192)
+        .last()
+        .unwrap();
+    crate::test_damage::break_block_of(dir.path(), &last);
+    let mut budget = 100;
+    assert!(forest
+        .shard_phase_value_candidates(&APP, VertexAdds, WATERMARK, &mut budget)
+        .is_err());
+    assert_eq!(budget, 100, "a failed scan spends nothing");
+}
