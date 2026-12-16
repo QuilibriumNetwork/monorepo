@@ -2,10 +2,11 @@
 //! logical shard ownership. Leases prevent two concurrent leaves selecting the
 //! same physical sector; GLOBAL independently enforces that invariant.
 use super::*;
-use crate::storage_labels::{LabelStore, Labelling, Refusal, Stage};
+use crate::storage_labels::{committed_cap, LabelStore, Labelling, Refusal, Stage};
 use quil_crypto::{
-    persistent_storage as sector, storage_hash as hash,
-    storage_proof::{self as proof, LabelSource, MerkleCap, Node, Tree},
+    persistent_storage as sector,
+    storage_hash::{self as hash, Kernel},
+    storage_proof::{self as proof, LabelSource, MerkleCap, Node, Step, Tree},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -795,11 +796,12 @@ fn initialize_with_progress(
             let labelled = tests::label_fault(&dir, n, labelled);
             match labelled {
                 Some(pair) => pair,
-                None => label_unkept(member, epoch, &id, n, params, stop, layers)?,
+                None => label_unkept(member, epoch, &id, n, store, stop, layers)?,
             }
         }
     };
-    let cap = MerkleCap::from_digests(&last, proof::seal_cap_height(n));
+    let kernel = store.labeller().kernel();
+    let cap = MerkleCap::from_digests_with(kernel, &last, proof::seal_cap_height(n));
     let cert = sector::Certificate {
         profile,
         sector: id,
@@ -866,14 +868,21 @@ fn label_unkept(
     epoch: u64,
     id: &[u8; 32],
     n: u64,
-    params: &quil_crypto::sdr::SdrParams,
+    store: &LabelStore,
     stop: &dyn Fn() -> bool,
     layers: &dyn Fn(usize),
 ) -> Result<(Vec<hash::Digest>, Node)> {
+    let (params, labeller) = (store.params(), store.labeller());
     let key = quil_crypto::sdr::replica_key(member, id, epoch);
     let labelled = proof::with_label_memory_budget(
         crate::storage_jobs::label_scratch_bytes(n, params),
-        || proof::label_leaf_until(n, &key, params, &mut |index, _| layers(index + 1), stop),
+        || {
+            let on_step = &mut |step: Step| match step {
+                Step::Layer(index, _) => layers(index + 1),
+                Step::Restart => layers(0),
+            };
+            proof::label_leaf_until_with(&labeller, n, &key, params, on_step, stop)
+        },
     );
     let Some((last, columns)) = labelled else {
         return Err(QuilError::StorageWorkStopped(format!(
@@ -881,9 +890,13 @@ fn label_unkept(
             hex::encode(id)
         )));
     };
-    let comm_c = MerkleCap::from_digests(&columns, proof::CAP_HEIGHT).commitment(Tree::Column);
-    Ok((last, comm_c))
+    let cap = MerkleCap::from_digests_with(labeller.kernel(), &columns, proof::CAP_HEIGHT);
+    Ok((last, cap.commitment(Tree::Column)))
 }
+
+/// Why a sector's failed proof turns the AVX2 kernel off.
+const FAILED_PROOF: &str = "an uncertified sector's labels failed the check of its proof, and the \
+     kernel may have made them";
 
 /// A sector's certificate proof made without labels kept failed with
 /// `error`: the sector is labelled again once before another proof, and
@@ -891,6 +904,7 @@ fn label_unkept(
 /// written, neither is done until it is ([`UNMARKED`]). The error, as the
 /// proof's caller reports it.
 fn unkept_proof_failed(sector: &Sector, target: u64, error: String) -> String {
+    Kernel::distrust(FAILED_PROOF);
     let id = hex::encode(sector.cert.sector);
     let relabel = match sector.relabel_event(RelabelEvent::ProofFailed) {
         Ok(relabel) => relabel,
@@ -935,6 +949,7 @@ fn unkept_proof_failed(sector: &Sector, target: u64, error: String) -> String {
 /// later epoch. `None` when that could not be written: they are left, so no
 /// relabel goes uncounted, and checked again next epoch.
 fn kept_labels_wrong(sector: &Sector, target: u64, error: &str) -> Option<Relabel> {
+    Kernel::distrust(FAILED_PROOF);
     let marked = sector.relabel_event(RelabelEvent::ProofFailed);
     let next = match &marked {
         Ok(Some(Relabel::GivenUp)) => "labelled again already, it is given up: they are \
@@ -1050,7 +1065,7 @@ fn repair_last(store: &LabelStore, member: &[u8], epoch: u64, sector: &Sector) {
                     // where it is needed instead, nothing kept; stopped as
                     // the kept labelling stops.
                     Err(Refusal::Floor { .. }) => {
-                        match label_unkept(&member, epoch, &id, n, store.params(), &stop, &|_| {}) {
+                        match label_unkept(&member, epoch, &id, n, &store, &stop, &|_| {}) {
                             Err(QuilError::StorageWorkStopped(_)) => {
                                 return Err(unavailable("sector repair stopped".into()))
                             }
@@ -1059,9 +1074,9 @@ fn repair_last(store: &LabelStore, member: &[u8], epoch: u64, sector: &Sector) {
                     }
                 };
             store.release_certified_sector(epoch, &member, &id);
-            let cap = MerkleCap::from_digests(&last, proof::seal_cap_height(n));
-            if cap.commitment(Tree::Replica) != sector.cert.labels || comm_c != sector.cert.columns
-            {
+            let height = proof::seal_cap_height(n);
+            let cap = committed_cap(&last, height, Tree::Replica, &sector.cert.labels);
+            let Some(cap) = cap.filter(|_| comm_c == sector.cert.columns) else {
                 atomic(&sector.dir.join("repair-failed"), &sector.cert.to_bytes())?;
                 warn!(epoch, sector = %hex::encode(id), nodes = n, scope = "local",
                     action = "check this node's disk and its kernel log for I/O errors",
@@ -1072,7 +1087,7 @@ fn repair_last(store: &LabelStore, member: &[u8], epoch: u64, sector: &Sector) {
                 return Err(unavailable(
                     "relabelled sector differs from its certificate".into(),
                 ));
-            }
+            };
             write_last(&sector.dir, &last)?;
             atomic(&sector.dir.join("cap"), &cap.to_bytes())?;
             info!(epoch, sector = %hex::encode(id), nodes = n,
@@ -1139,18 +1154,16 @@ fn cap_or_repair(
         sector
             .last()
             .ok()
-            .map(|last| MerkleCap::from_digests(&last, proof::seal_cap_height(sector.cert.n)))
+            .and_then(|last| last_cap(&last, &sector.cert))
     };
     if let Some(cap) = whole {
-        if cap.commitment(Tree::Replica) == sector.cert.labels {
-            atomic(&sector.dir.join("cap"), &cap.to_bytes())?;
-            warn!(epoch, sector = %hex::encode(sector.cert.sector), nodes = sector.cert.n,
-                scope = "local",
-                action = "check this node's disk and its kernel log for I/O errors",
-                "a registered sector's cap on disk is damaged or missing; it was rewritten \
-                 from the sector's last layer, which matches its certificate");
-            return Ok(cap);
-        }
+        atomic(&sector.dir.join("cap"), &cap.to_bytes())?;
+        warn!(epoch, sector = %hex::encode(sector.cert.sector), nodes = sector.cert.n,
+            scope = "local",
+            action = "check this node's disk and its kernel log for I/O errors",
+            "a registered sector's cap on disk is damaged or missing; it was rewritten \
+             from the sector's last layer, which matches its certificate");
+        return Ok(cap);
     }
     start_repair(store, member, epoch, sector);
     Err(error)
@@ -1178,8 +1191,13 @@ fn whole_last(last: &[u8], cert: &sector::Certificate) -> Option<Vec<hash::Diges
 
 /// Whether a sector's last layer commits to its certificate's labels.
 fn last_commits(last: &[hash::Digest], cert: &sector::Certificate) -> bool {
-    MerkleCap::from_digests(last, proof::seal_cap_height(cert.n)).commitment(Tree::Replica)
-        == cert.labels
+    last_cap(last, cert).is_some()
+}
+
+/// A last layer's cap, when it commits to its certificate's labels.
+fn last_cap(last: &[hash::Digest], cert: &sector::Certificate) -> Option<MerkleCap> {
+    let height = proof::seal_cap_height(cert.n);
+    committed_cap(last, height, Tree::Replica, &cert.labels)
 }
 
 /// Whether a sector's cached certificate proof verifies as GLOBAL verifies
@@ -1389,10 +1407,9 @@ pub(super) fn encode_leaf(
     // A last layer damaged or lost on disk since its sector was certified
     // would encode a replica whose proofs can never open it: check it against
     // the certificate first, as its encoding reads every node anyway.
-    let whole = found.as_ref().is_ok_and(|last| {
-        let cap = MerkleCap::from_digests(last, proof::seal_cap_height(n));
-        cap.commitment(Tree::Replica) == sector.cert.labels
-    });
+    let whole = found
+        .as_ref()
+        .is_ok_and(|last| last_commits(last, &sector.cert));
     if !whole {
         // Once an epoch: the sector is labelled again, its labels being its
         // own, and its last layer rewritten when they match its certificate.
@@ -1410,7 +1427,8 @@ pub(super) fn encode_leaf(
         ));
     }
     let last = found?;
-    let encoded = proof::encode_owned_with_labels(data, n, &last, sector.cert.labels)
+    let kernel = Kernel::detect();
+    let encoded = proof::encode_owned_with_labels_with(kernel, data, n, &last, sector.cert.labels)
         .map_err(QuilError::InvalidArgument)?;
     let root = sector::Registration {
         profile: sector.cert.profile,
@@ -1746,7 +1764,7 @@ pub(crate) fn prewarm_sectors(
         .ok_or_else(|| unavailable("sector warmup stopped".into()))?;
         let labelled = std::sync::atomic::AtomicBool::new(false);
         let ended = initialize_with_progress(
-            store,
+            &store.labelled_by(memory.labeller()),
             member,
             captured.epoch,
             dir.clone(),
@@ -2027,7 +2045,7 @@ fn resume_reserved_sector(
             .ok_or_else(|| unavailable("sector initialization stopped".into()))?;
             let labelled = std::sync::atomic::AtomicBool::new(false);
             let ended = initialize_with_progress(
-                store,
+                &store.labelled_by(memory.labeller()),
                 &member,
                 epoch,
                 dir.clone(),
@@ -3716,6 +3734,10 @@ mod tests {
             1,
             "UNKEPT-RELABEL-ONCE: its proof was made other than once"
         );
+        assert!(
+            matches!(Kernel::detect(), Kernel::Generic),
+            "UNKEPT-KERNEL: the kernel that may have made wrong labels still runs"
+        );
         gates(false);
     }
 
@@ -4737,6 +4759,10 @@ mod tests {
              refuses in one epoch and was labelled again {relabelled} times (its own \
              certificate: {})",
             Some(now.cert) == whole
+        );
+        assert!(
+            matches!(Kernel::detect(), Kernel::Generic),
+            "KEPT-WRONG-KERNEL: the kernel that may have made wrong labels still runs"
         );
         assert!(
             store.holds(1500, &pending.member, &pending.sector.cert.sector)

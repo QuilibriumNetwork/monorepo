@@ -4,6 +4,7 @@ use super::*;
 mod parallel;
 mod progress;
 pub use parallel::{measure_allocation, BenchmarkInput};
+use quil_crypto::storage_proof::{BatchId, Labeller};
 use quil_execution::global_intrinsic::{
     persistent_storage as protocol, storage_epoch_proof as epoch_proof,
 };
@@ -293,8 +294,10 @@ fn measure_with_store(
             journal.admitted(&id)?;
             let start = Instant::now();
             let progress_error = std::sync::Mutex::new(None);
+            // Labelled as a node sets a sector up: ahead, in batches.
+            let labeller = Labeller::batched(Kernel::detect(), &BatchId::default());
             let initialized = initialize_with_progress(
-                &store,
+                &store.labelled_by(labeller),
                 &options.member,
                 snapshot.epoch,
                 dir,
