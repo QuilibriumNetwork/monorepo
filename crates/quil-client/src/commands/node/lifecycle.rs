@@ -50,13 +50,17 @@ pub(crate) fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    // Each command fails on a lock file: run again, it removes no held lock.
     let refused = || {
-        let is_dir = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+        let lock = install_tree::shell_word(path);
+        let command = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => format!("sudo rm -r {lock}/"),
+            Ok(meta) if meta.is_symlink() => format!("sudo test -L {lock} && sudo rm {lock}"),
+            _ => format!("sudo test ! -f {lock} && sudo rm {lock}"),
+        };
         anyhow::anyhow!(
-            "{} is not a regular file; run 'sudo rm {}{}' and retry",
-            path.display(),
-            if is_dir { "-r " } else { "" },
-            install_tree::shell_word(path)
+            "{} is not a regular file; run '{command}' and retry",
+            path.display()
         )
     };
     let file = options
@@ -139,6 +143,11 @@ pub async fn update(
 ) -> anyhow::Result<()> {
     source.named()?; // refuse flags that name no source before the tree is touched
     let _lock = lock_host_tree()?;
+    if system::is_root() {
+        if let Some(warning) = cron_warning(&current_crontab(), &owner_and_mode) {
+            eprintln!("{warning}");
+        }
+    }
     let source = release_source::active(source)?;
     let version = resolve_version(version, &source).await?;
     println!("Updating Quilibrium node to {version}...");
@@ -567,19 +576,47 @@ fn split_crontab(crontab: &str) -> (Vec<&str>, Vec<&str>) {
     (ours, others)
 }
 
-/// What `auto-update status` says of root's `crontab`: whether the job is
-/// enabled and, for an entry running a file outside `install_dir`, where
-/// `qclient update` puts qclient, how to renew it. An earlier qclient
-/// wrote such entries; the directory they name may be another account's.
-fn cron_state(crontab: &str, install_dir: &Path) -> String {
+/// The programs that the auto-update job in `crontab` runs.
+fn cron_runs(crontab: &str) -> Vec<&str> {
     let (ours, _) = split_crontab(crontab);
-    let runs: Vec<&str> = ours
-        .iter()
+    ours.into_iter()
         .filter(|line| !line.trim_start().starts_with('#'))
         .filter_map(|line| line.split_whitespace().nth(5))
-        .collect();
+        .collect()
+}
+
+/// The warning for a program that the auto-update job in root's `crontab`
+/// runs and another account can replace: it can write the file, or a
+/// directory on the way to it (`stat` reads owners and modes).
+fn cron_warning(crontab: &str, stat: Stat) -> Option<String> {
+    let open = |path: &Path| install_tree::root_only_path(path, stat).is_none();
+    let replaceable = |run: &&str| {
+        let run = Path::new(*run);
+        run.exists() && (open(run) || run.parent().is_some_and(open))
+    };
+    let run = cron_runs(crontab).into_iter().find(replaceable)?;
+    Some(format!(
+        "Warning: root's auto-update job runs {run}, which another account can replace; \
+         {RENEW_CRON}"
+    ))
+}
+
+/// How the auto-update job gets an entry that runs a qclient of root's.
+const RENEW_CRON: &str =
+    "renew it with 'sudo qclient update', then 'sudo qclient node auto-update enable'";
+
+/// What `auto-update status` says of root's `crontab`: whether the job is
+/// enabled, its [`cron_warning`] and, for an entry running a file outside
+/// `install_dir`, where `qclient update` puts qclient, how to renew it. An
+/// earlier qclient wrote such entries; the directory they name may be
+/// another account's.
+fn cron_state(crontab: &str, install_dir: &Path, stat: Stat) -> String {
+    let runs = cron_runs(crontab);
     if runs.is_empty() {
         return "Auto-update is DISABLED".to_string();
+    }
+    if let Some(warning) = cron_warning(crontab, stat) {
+        return format!("Auto-update is ENABLED\n{warning}");
     }
     let real = std::fs::canonicalize(install_dir).ok();
     let inside = |run: &&str| {
@@ -590,8 +627,7 @@ fn cron_state(crontab: &str, install_dir: &Path) -> String {
         None => "Auto-update is ENABLED".to_string(),
         Some(run) => format!(
             "Auto-update is ENABLED, but its cron entry is from an earlier qclient: it runs \
-             {run} as root, outside {}; renew it with 'sudo qclient update', then 'sudo \
-             qclient node auto-update enable'",
+             {run} as root, outside {}; {RENEW_CRON}",
             install_dir.display()
         ),
     }
@@ -600,7 +636,11 @@ fn cron_state(crontab: &str, install_dir: &Path) -> String {
 fn cron_status() -> anyhow::Result<()> {
     println!(
         "{}",
-        cron_state(&current_crontab(), &system::client_data_path())
+        cron_state(
+            &current_crontab(),
+            &system::client_data_path(),
+            &owner_and_mode
+        )
     );
     let source = release_source::resolve(None, release_source::load_stored)?;
     println!("Release source: {}", source.describe());
@@ -1157,16 +1197,63 @@ mod tests {
         let dir = Path::new("/opt/quilibrium/bin/qclient");
         let job = "*/10 * * * * /home/op/qclient node update --restart";
         let old = format!("0 1 * * * backup\n{job} # quilibrium-auto-update\n");
-        let state = cron_state(&old, dir);
+        let state = cron_state(&old, dir, &owner_and_mode);
         assert!(
             state.contains("/home/op/qclient as root")
                 && state.contains("sudo qclient node auto-update enable"),
             "old_cron_unreported: {state}"
         );
         let now = cron_entry(&dir.join(system::QCLIENT_ROOT_LINK));
-        assert_eq!(cron_state(&now, dir), "Auto-update is ENABLED");
-        let none = cron_state("0 1 * * * backup\n", dir);
+        let state = cron_state(&now, dir, &owner_and_mode);
+        assert_eq!(state, "Auto-update is ENABLED");
+        let none = cron_state("0 1 * * * backup\n", dir, &owner_and_mode);
         assert_eq!(none, "Auto-update is DISABLED");
+    }
+
+    /// The job runs a qclient that another account can write, itself or a
+    /// directory on the way to it: status and `node update` warn, whatever
+    /// wrote the entry.
+    #[cfg(unix)]
+    #[test]
+    fn a_cron_job_running_a_file_others_can_write_is_reported() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap().join("qclient");
+        let version = dir.join("2.1.0.25");
+        std::fs::create_dir_all(&version).unwrap();
+        let file = version.join("qclient-2.1.0.25-linux-amd64");
+        std::fs::write(&file, "qclient").unwrap();
+        let run = dir.join(system::QCLIENT_ROOT_LINK);
+        std::os::unix::fs::symlink(&file, &run).unwrap();
+        let links = tmp.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        let links = std::fs::canonicalize(links).unwrap();
+        let old_run = links.join("qclient");
+        std::os::unix::fs::symlink(&file, &old_run).unwrap();
+
+        let roots = |_: &Path| Ok((0, 0o755));
+        let job = cron_entry(&run);
+        assert_eq!(cron_state(&job, &dir, &roots), "Auto-update is ENABLED");
+        assert_eq!(cron_warning(&job, &roots), None);
+        for (run, open) in [
+            (&run, &file),
+            (&run, &version),
+            (&run, &dir),
+            (&old_run, &links),
+        ] {
+            let job = cron_entry(run);
+            for owner_mode in [(1000, 0o755), (0, 0o775)] {
+                let stat = |path: &Path| Ok(if path == open { owner_mode } else { (0, 0o755) });
+                let state = cron_state(&job, &dir, &stat);
+                let warning = cron_warning(&job, &stat).unwrap_or_default();
+                assert!(
+                    warning.contains(&format!("runs {}, which", run.display()))
+                        && warning.contains("sudo qclient node auto-update enable")
+                        && state.contains(&warning),
+                    "writable_cron_unreported: {}: {state}",
+                    open.display()
+                );
+            }
+        }
     }
 
     /// The Go client's entry, a commented block without this client's
@@ -1176,7 +1263,7 @@ mod tests {
         let dir = Path::new("/opt/quilibrium/bin/qclient");
         let job = "*/10 * * * * /home/op/qclient node update --restart > /dev/null 2>&1";
         let go = format!("### qclient-auto-update\n{job}\n### end-qclient-auto-update\n");
-        let state = cron_state(&go, dir);
+        let state = cron_state(&go, dir, &owner_and_mode);
         assert!(
             state.contains("ENABLED") && state.contains("/home/op/qclient as root"),
             "go_cron_unreported: {state}"
