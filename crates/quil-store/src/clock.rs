@@ -887,6 +887,23 @@ impl RocksClockStore {
         self.find_global_frame_record_gaps_from(0)
     }
 
+    /// Seek the first canonical GLOBAL frame record at or above `from`.
+    /// This also finds the upper anchor of a hole without scanning the
+    /// intervening history or decoding any frame bodies.
+    pub fn global_frame_record_at_or_after(&self, from: u64) -> Result<Option<u64>> {
+        let start = encoding::clock_global_frame_key(from);
+        let mut it = self.db.raw_iterator();
+        it.seek(&start);
+        it.status().map_err(|e| QuilError::Store(e.to_string()))?;
+        let Some(key) = it.key().filter(|k| k.starts_with(&start[..2])) else {
+            return Ok(None);
+        };
+        let height = key[2..]
+            .try_into()
+            .map_err(|_| QuilError::Store("malformed GLOBAL frame record key".into()))?;
+        Ok(Some(u64::from_be_bytes(height)))
+    }
+
     /// Missing ranges at or above `from`, including below the first record
     /// found. No range is reported above the last record. Key-only.
     pub fn find_global_frame_record_gaps_from(&self, from: u64) -> Vec<(u64, u64)> {
@@ -1450,9 +1467,15 @@ mod tests {
     #[test]
     fn frame_record_gaps_are_found_from_any_height() {
         let s = test_db();
+        assert_eq!(s.global_frame_record_at_or_after(1).unwrap(), None);
         for n in [1u64, 2, 3, 5, 6, 9, 10] {
             s.put_global_frame(&cached_frame(n), None).unwrap();
         }
+        assert_eq!(s.global_frame_record_at_or_after(0).unwrap(), Some(1));
+        assert_eq!(s.global_frame_record_at_or_after(5).unwrap(), Some(5));
+        assert_eq!(s.global_frame_record_at_or_after(7).unwrap(), Some(9));
+        assert_eq!(s.global_frame_record_at_or_after(11).unwrap(), None);
+        assert_eq!(s.global_frame_record_at_or_after(u64::MAX).unwrap(), None);
         assert_eq!(s.find_global_frame_record_gaps(), vec![(4, 4), (7, 8)]);
         assert_eq!(s.find_global_frame_record_gaps_from(5), vec![(7, 8)]);
         assert_eq!(

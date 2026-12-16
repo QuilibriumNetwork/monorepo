@@ -76,6 +76,9 @@ pub struct CommittedRowStats {
     /// Times rows were dropped because a watched write no commit of this CRDT
     /// made had landed ([`CommittedRows::emptied_by`] names the last).
     pub emptied: u64,
+    /// Times a commit ended without accounting for its write and dropped
+    /// nonempty rows.
+    pub emptied_in_commit: u64,
     /// Sampled answers a store read contradicted once a watched write had
     /// landed since the answer, which the read may have seen: every row
     /// was dropped.
@@ -304,6 +307,12 @@ impl CommittedRows {
             return None;
         }
         let mut state = self.lock();
+        // A live read can see a newly landed batch before watched_sequence
+        // advances. Until the commit finishes, only a snapshot covered by
+        // the old rows can safely use them. Pruning keeps its own checks.
+        if state.committing && !state.pruning && at.is_none() {
+            return None;
+        }
         let now = self.db.watched_sequence()?;
         if now != state.valid_at {
             if state.committing {
@@ -323,16 +332,11 @@ impl CommittedRows {
         if state.rows.is_empty() {
             return;
         }
-        match self.db.last_uncaptured_watched_write() {
-            Some(write) if write.sequence > state.valid_at => {
-                state.stats.emptied += 1;
-                state.emptied_by = Some(write);
-            }
-            _ => {
-                state.stats.emptied += 1;
-                state.emptied_by = None;
-            }
-        }
+        state.stats.emptied += 1;
+        state.emptied_by = self
+            .db
+            .last_uncaptured_watched_write()
+            .filter(|write| write.sequence > state.valid_at);
     }
 
     /// The last write [`CommittedRowStats::emptied`] counted, when it was
@@ -783,6 +787,9 @@ impl Drop for CommitWindow<'_> {
             let mut state = self.rows.lock();
             state.committing = false;
             state.pruning = false;
+            if !state.rows.is_empty() {
+                state.stats.emptied_in_commit += 1;
+            }
             state.clear();
         }
     }
@@ -1309,6 +1316,46 @@ mod tests {
     }
 
     #[test]
+    fn a_read_between_the_store_write_and_commit_keeps_untouched_rows() {
+        let (_dir, db, rows) = rows();
+        rows.fill(ticket(&rows, 0, &A), 0, &A, Some(b"old"));
+        rows.fill(ticket(&rows, 0, &B), 0, &B, Some(b"untouched"));
+        rows.fill(ticket(&rows, 1, &B), 1, &B, None);
+        let pending = ticket(&rows, 0, &C);
+        let before = db.watched_sequence().unwrap();
+        let window = rows.begin_commit();
+        assert!(matches!(rows.lookup(0, &A), Lookup::Miss(None)));
+        let ((), captured) = capture_watched_write(|| db.put(key(0, &A), b"new").unwrap());
+        let after = db.watched_sequence().unwrap();
+        assert_ne!(before, after);
+
+        // Force a reader into the interval between the durable write and
+        // accounting for its keys. Neither a live read nor a new snapshot
+        // can use the old value or obtain a ticket to populate the cache.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(matches!(rows.lookup(0, &A), Lookup::Miss(None)));
+                assert!(matches!(rows.lookup(0, &B), Lookup::Miss(None)));
+                assert!(matches!(
+                    rows.lookup_at(Some(after), 0, &A),
+                    Lookup::Miss(None)
+                ));
+                rows.fill(pending, 0, &C, Some(b"stale"));
+            });
+        });
+        window.finish(&captured, |_, _| Some(b"new".to_vec()));
+        assert_eq!(answer(&rows, 0, &A), Some(Some(b"new".to_vec())));
+        assert_eq!(answer(&rows, 0, &B), Some(Some(b"untouched".to_vec())));
+        assert_eq!(answer(&rows, 1, &B), Some(None));
+        assert_eq!(answer(&rows, 0, &C), None);
+        assert!(matches!(
+            rows.lookup_at(Some(before), 0, &A),
+            Lookup::Miss(None)
+        ));
+        assert_eq!(rows.stats().cleared, 0);
+    }
+
+    #[test]
     fn pruning_with_a_racing_read_preserves_untouched_rows_and_fails_closed() {
         let (_dir, db, rows) = rows();
         for address in [&A, &B] {
@@ -1413,8 +1460,12 @@ mod tests {
         assert_eq!(rows.stats().unaccounted, 2);
 
         fill(&rows);
+        assert_eq!(rows.stats().emptied_in_commit, 0);
         drop(rows.begin_commit());
         assert_eq!(answer(&rows, 0, &A), None);
+        assert_eq!(rows.stats().emptied_in_commit, 1);
+        drop(rows.begin_commit());
+        assert_eq!(rows.stats().emptied_in_commit, 1, "no rows left to drop");
     }
 
     /// A branch publication whose batch the rows cannot account for (two

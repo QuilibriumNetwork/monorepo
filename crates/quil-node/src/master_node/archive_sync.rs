@@ -660,14 +660,13 @@ const RUNTIME_GAP_CHECK: std::time::Duration = std::time::Duration::from_secs(60
 /// below the head has been observed); older records are left to retention.
 const REGULAR_GAP_WINDOW: u64 = 2 * 1440;
 
-/// Frames below the head an archive's background fill looks for holes in: the
-/// last two epochs. An older hole is history no peer serves; scanning the whole
-/// chain had a lagging archive retry one every 3 s, from frame 257,487 up.
+/// Keep routine archive gap scans to the last two epochs. A full history
+/// scan used to retry unrelated old holes while a lagging archive fell behind.
 fn archive_gap_window() -> u64 {
     2 * quil_types::consensus::epoch_length_frames()
 }
 
-/// The frame-record holes an archive's background fill backfills.
+/// Recent frame-record holes, independent of the execution cursor.
 fn recent_record_gaps(clock: &quil_store::RocksClockStore) -> Vec<(u64, u64)> {
     let head = clock.get_latest_frame_number().unwrap_or(0);
     clock.find_global_frame_record_gaps_from(head.saturating_sub(archive_gap_window()))
@@ -683,7 +682,13 @@ fn execution_record_gaps(clock: &quil_store::RocksClockStore, floor_frame: u64) 
     use quil_engine::frame_materializer::{FROZEN_ERA_RECOVERY_CUTOFF, FROZEN_ERA_RECOVERY_START};
     let head = clock.get_latest_frame_number().unwrap_or(0);
     let window = head.saturating_sub(archive_gap_window());
-    let mut next = clock.get_global_materialized_cursor().unwrap_or(0) + 1;
+    let Some(mut next) = clock
+        .get_global_materialized_cursor()
+        .unwrap_or(0)
+        .checked_add(1)
+    else {
+        return Vec::new();
+    };
     if (FROZEN_ERA_RECOVERY_START..FROZEN_ERA_RECOVERY_CUTOFF).contains(&next) {
         next = FROZEN_ERA_RECOVERY_CUTOFF;
     }
@@ -1167,18 +1172,31 @@ async fn run_record_only_backfill(
                 // below recover the remaining heights.
                 Err(_) => break,
             };
-            if parent_num >= lo
-                && parent_num <= hi
-                && clock_store.get_global_frame(parent_num).is_err()
-            {
+            // The candidate lookup can fall back to a canonical record.
+            // Check the returned link and never descend through an invalid
+            // or unpersisted parent. Peers can still repair the suffix.
+            let Some(header) = parent.header.as_ref() else {
+                break;
+            };
+            if header.frame_number != parent_num || !matches_parent_selector(header, &parent_sel) {
+                warn!(
+                    frame = parent_num,
+                    "record-only backfill: local parent link mismatch"
+                );
+                break;
+            }
+            if parent_num <= hi && clock_store.get_global_frame(parent_num).is_err() {
                 if !frame_validate(&parent) {
                     warn!(
                         frame = parent_num,
-                        "record-only backfill: local candidate failed validation — skipping",
+                        "record-only backfill: local candidate failed validation"
                     );
-                } else if put_backfill_frame(&clock_store, BACKFILL_PROMOTE, parent_num, &parent) {
-                    promoted_local += 1;
+                    break;
                 }
+                if !put_backfill_frame(&clock_store, BACKFILL_PROMOTE, parent_num, &parent) {
+                    break;
+                }
+                promoted_local += 1;
             }
             cur = parent;
         }
@@ -1343,15 +1361,21 @@ fn canonical_hole_frame(
         .get_global_frame(n + 1)
         .map_err(|_| "no canonical record above it")?;
     let expected = above.header.map(|h| h.parent_selector).unwrap_or_default();
-    let identity = quil_crypto::poseidon::hash_bytes_to_32(&header.output)
-        .map_err(|_| "frame has no identity")?;
-    if expected.as_slice() != identity.as_slice() {
+    if !matches_parent_selector(header, &expected) {
         return Err("not the parent of the canonical record above it");
     }
     if !frame_validate(frame) {
         return Err("frame failed validation");
     }
     Ok(())
+}
+
+fn matches_parent_selector(
+    header: &quil_types::proto::global::GlobalFrameHeader,
+    expected: &[u8],
+) -> bool {
+    quil_crypto::poseidon::hash_bytes_to_32(&header.output)
+        .is_ok_and(|identity| identity.as_slice() == expected)
 }
 
 /// Lowest frame a gap-scan descent may attempt on `network`.
@@ -1466,15 +1490,20 @@ fn resume_execution(
     clock: &quil_store::RocksClockStore,
     materializer: &quil_engine::frame_materializer::FrameMaterializer,
 ) {
-    if clock
-        .get_global_frame(materializer.last_materialized_frame() + 1)
-        .is_err()
-    {
+    let Some(next) = materializer.last_materialized_frame().checked_add(1) else {
         return;
-    }
-    if let Ok(head) = clock.get_latest_global_frame() {
-        let number = head.header.as_ref().map_or(0, |h| h.frame_number);
-        materializer.enqueue_catchup(head, number);
+    };
+    // The worker reads and authenticates the records itself. Check only
+    // the next key and send the target height, without loading two bodies.
+    match clock.global_frame_record_at_or_after(next) {
+        Ok(Some(n)) if n == next => {
+            let target = clock.get_latest_frame_number().unwrap_or(next);
+            if materializer.enqueue_catchup(Default::default(), target) {
+                info!(frame = next, target, "signaled serial GLOBAL replay");
+            }
+        }
+        Err(error) => warn!(frame = next, %error, "archive GLOBAL execution gap lookup failed"),
+        _ => {}
     }
 }
 
@@ -1576,7 +1605,8 @@ async fn backfill_execution_gaps(
     }
 }
 
-/// [`gap_backfill_pass`] with nothing known to be unserved, as at startup.
+/// Run one startup pass in tests without a background task.
+#[cfg(test)]
 async fn run_all_gap_backfill(
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
     clock_store: Arc<quil_store::RocksClockStore>,
@@ -1630,15 +1660,21 @@ async fn gap_backfill_pass(
     // Key-only and windowed, but still a keyspace walk: run it on a blocking
     // thread so it never stalls the async runtime.
     let scan_cs = clock_store.clone();
-    let gaps = match tokio::task::spawn_blocking(move || recent_record_gaps(&scan_cs)).await {
+    let mut gaps = match tokio::task::spawn_blocking(move || recent_record_gaps(&scan_cs)).await {
         Ok(g) => g,
         Err(e) => {
-            warn!(error = %e, "restart gap scan: scan task failed");
+            warn!(error = %e, "archive gap scan: scan task failed");
             return;
         }
     };
+    // A hole starting below the window can extend into it. The execution
+    // pass already tried its upper link. Do not retry it through the recent
+    // scan while it is backed off, or suppress any other recent hole.
+    if let Some(record) = unserved.as_ref() {
+        gaps.retain(|&(lo, hi)| !(lo..=hi).contains(&record.frame));
+    }
     if gaps.is_empty() {
-        info!("restart gap scan: no internal frame-record gaps in the last two epochs");
+        debug!("archive gap scan: no further recent frame-record gaps");
         return;
     }
     let total: u64 = gaps.iter().map(|(lo, hi)| hi - lo + 1).sum();
@@ -1647,7 +1683,7 @@ async fn gap_backfill_pass(
         gap_count = gaps.len(),
         missing_frames = total,
         intended_frames = intended,
-        "restart gap scan: found internal frame-record holes — backfilling \
+        "archive gap scan: found internal frame-record holes — backfilling \
          (local candidates first, peers as fallback)",
     );
     backfill_record_gaps(
@@ -1660,7 +1696,7 @@ async fn gap_backfill_pass(
         floor_frame,
     )
     .await;
-    info!("restart gap scan: backfill pass complete");
+    info!("archive gap scan: backfill pass complete");
 }
 
 /// The holes a regular's pass backfills: those found in its window that have
@@ -1734,7 +1770,7 @@ async fn backfill_record_gaps(
 /// uncommitted/orphaned — no peer can ever serve them (the observed
 /// `attempted=4970, unrecoverable=4970`). It completed its useful work once;
 /// re-running it every restart just spews `*_ts_too_old`-style noise and churn.
-/// Flip to `true` to restore it. (The whole-keyspace `run_all_gap_backfill` gap
+/// Flip to `true` to restore it. (The bounded `gap_backfill_pass` gap
 /// scan is a SEPARATE mechanism and stays enabled.)
 const RESEED_GAP_BACKFILL_ENABLED: bool = false;
 
@@ -4447,83 +4483,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         }
                     }
 
-                    // Beyond the single reseed-anchored gap above, an archive
-                    // restarted many times accumulates many small internal
-                    // frame-record holes scattered BELOW the head (each round's
-                    // finalization-lag gap). Scan the whole keyspace for all of
-                    // them and backfill from local candidates (peers as
-                    // fallback). Archive-only (non-archives don't serve ranges);
-                    // detached + best-effort so it never blocks bringup.
-                    if sync_archive_mode {
-                        let gap_pool = sync_archive_pool.clone();
-                        let gap_cs = sync_cs.clone();
-                        let gap_validate = sync_frame_validate.clone();
-                        let gap_cancel = sync_token.clone();
-                        let seed = seed.clone();
-                        let gap_materializer = frame_materializer.clone();
-                        spawner.detach("restart-gap-backfill", async move {
-                            run_all_gap_backfill(gap_pool, gap_cs.clone(), gap_validate, (*seed).clone(), gap_backfill_floor(network as u32), gap_cancel)
-                                .await;
-                            if let Some(m) = gap_materializer {
-                                resume_execution(&gap_cs, &m);
-                            }
-                            Ok(())
-                        });
-                    }
-
-                    // The same backfill at runtime, whenever GLOBAL execution
-                    // stops behind the canonical head. A live archive that
-                    // started as frame 1 was finalized never held frame 1 and
-                    // executed nothing for 1 h 45 m, until a restart ran the
-                    // scan above.
-                    if sync_archive_mode {
-                        if let Some(m) = frame_materializer.clone() {
-                            let gap_pool = sync_archive_pool.clone();
-                            let gap_cs = sync_cs.clone();
-                            let gap_validate = sync_frame_validate.clone();
-                            let gap_cancel = sync_token.clone();
-                            let seed = seed.clone();
-                            spawner.detach("runtime-gap-backfill", async move {
-                                let mut previous = m.last_materialized_frame();
-                                let mut unserved = None;
-                                loop {
-                                    tokio::select! {
-                                        _ = gap_cancel.cancelled() => return Ok(()),
-                                        _ = tokio::time::sleep(RUNTIME_GAP_CHECK) => {}
-                                    }
-                                    let executed = m.last_materialized_frame();
-                                    let canonical = gap_cs.get_latest_frame_number().unwrap_or(0);
-                                    if execution_stalled_behind(previous, executed, canonical) {
-                                        warn!(executed, canonical,
-                                            "GLOBAL execution stalled behind the canonical head; backfilling frame-record holes");
-                                        gap_backfill_pass(gap_pool.clone(), gap_cs.clone(), gap_validate.clone(),
-                                            (*seed).clone(), gap_backfill_floor(network as u32), gap_cancel.clone(),
-                                            &mut unserved).await;
-                                        resume_execution(&gap_cs, &m);
-                                    } else if executed == previous {
-                                        // Stalled at the canonical head: the application
-                                        // frames the next GLOBAL frame needs can be anchored
-                                        // to GLOBAL frames below it that were never stored.
-                                        // QmQr15 held 907,530 but not 907,473–907,511, so
-                                        // none of them validated and execution waited for
-                                        // good (2026-10-20).
-                                        let scan = gap_cs.clone();
-                                        let gaps = tokio::task::spawn_blocking(move || recent_record_gaps(&scan))
-                                            .await
-                                            .unwrap_or_default();
-                                        if !gaps.is_empty() {
-                                            warn!(executed, canonical, holes = ?gaps,
-                                                "GLOBAL execution stalled with frame-record holes below it; backfilling");
-                                            backfill_record_gaps(gap_pool.clone(), gap_cs.clone(), gap_validate.clone(),
-                                                (*seed).clone(), gap_cancel.clone(), gaps, gap_backfill_floor(network as u32)).await;
-                                        }
-                                    }
-                                    previous = executed;
-                                }
-                            });
-                        }
-                    }
-
                     // A regular executes GLOBAL through sync rather than every
                     // frame record, and its poller pauses while gossip carries
                     // the head and fills only forward. So a gossiped frame it
@@ -5015,6 +4974,54 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     } else {
                         None
                     };
+
+                    // Install the worker's sender before a fast local repair
+                    // can wake it. Share one pass and one retry schedule between
+                    // startup and runtime, even when a scan takes over a minute.
+                    if sync_archive_mode {
+                        let gap_pool = sync_archive_pool.clone();
+                        let gap_cs = sync_cs.clone();
+                        let gap_validate = sync_frame_validate.clone();
+                        let gap_cancel = sync_token.clone();
+                        let seed = seed.clone();
+                        let materializer = frame_materializer.clone();
+                        let floor = gap_backfill_floor(network as u32);
+                        spawner.detach("runtime-gap-backfill", async move {
+                            let mut unserved = None;
+                            let mut previous = None;
+                            loop {
+                                if gap_cancel.is_cancelled() {
+                                    return Ok(());
+                                }
+                                let executed = materializer.as_ref().map(|m| m.last_materialized_frame());
+                                // Scan once at startup, then only while stalled.
+                                // Even at the head, app frames can depend on
+                                // missing recent GLOBAL anchors.
+                                if previous.is_none() || executed == previous {
+                                    if let (Some(last), Some(executed)) = (previous, executed) {
+                                        let canonical = gap_cs.get_latest_frame_number().unwrap_or(0);
+                                        if execution_stalled_behind(last, executed, canonical) {
+                                            warn!(executed, canonical,
+                                                "GLOBAL execution stalled behind the canonical head; backfilling frame-record holes");
+                                        }
+                                    }
+                                    gap_backfill_pass(
+                                        gap_pool.clone(), gap_cs.clone(), gap_validate.clone(),
+                                        (*seed).clone(), floor, gap_cancel.clone(), &mut unserved,
+                                    ).await;
+                                    let Some(m) = materializer.as_ref() else { return Ok(()) };
+                                    if !gap_cancel.is_cancelled() {
+                                        resume_execution(&gap_cs, m);
+                                    }
+                                }
+                                previous = executed;
+                                tokio::select! {
+                                    _ = gap_cancel.cancelled() => return Ok(()),
+                                    _ = tokio::time::sleep(RUNTIME_GAP_CHECK) => {}
+                                }
+                            }
+                        });
+                    }
 
                     // Only nodes registered as global provers (i.e. with
                     // an allocation on the empty filter) should run the
@@ -8497,6 +8504,100 @@ mod gap_backfill_tests {
                 requests: Vec::new(),
             })
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_link_blocks_descent_and_is_retried_once_across_the_window() {
+        let store = test_store();
+        let frames = chain(4);
+        let head = 3 + archive_gap_window();
+        store.put_global_frame(&frames[0], None).unwrap();
+        store.put_global_frame(&frames[3], None).unwrap();
+        store.put_global_materialized_cursor(1).unwrap();
+        let txn = store.new_transaction(false).unwrap();
+        for frame in &frames[1..3] {
+            store
+                .put_global_clock_frame_candidate(frame, txn.as_ref())
+                .unwrap();
+        }
+        let mut tip = frames[3].clone();
+        tip.header.as_mut().unwrap().frame_number = head;
+        store.put_global_frame(&tip, Some(txn.as_ref())).unwrap();
+        txn.commit().unwrap();
+
+        // 2 is outside the window and 3 inside. A failure at 3 must
+        // neither promote 2 nor be retried immediately by the recent scan.
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(RUNTIME_GAP_CHECK));
+        let mut unserved = None;
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = checks.clone();
+        let reject: quil_rpc::frame_sync::FrameValidator = Arc::new(move |f| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            f.header.as_ref().unwrap().frame_number != 3
+        });
+        for validate in [reject, Arc::new(|_: &GlobalFrame| true)] {
+            gap_backfill_pass(
+                pool.clone(),
+                store.clone(),
+                validate,
+                vec![0; 32],
+                1,
+                tokio_util::sync::CancellationToken::new(),
+                &mut unserved,
+            )
+            .await;
+            assert!(store.get_global_frame(2).is_err());
+            assert!(store.get_global_frame(3).is_err());
+            assert_eq!(unserved.as_ref().unwrap().frame, 3);
+        }
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        tokio::time::advance(2 * RUNTIME_GAP_CHECK).await;
+        gap_backfill_pass(
+            pool,
+            store.clone(),
+            Arc::new(|_| true),
+            vec![0; 32],
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            &mut unserved,
+        )
+        .await;
+        assert_eq!(store.get_global_frame(2).unwrap(), frames[1]);
+        assert_eq!(store.get_global_frame(3).unwrap(), frames[2]);
+        assert_eq!(store.get_latest_frame_number(), Some(head));
+        assert_eq!(store.get_global_materialized_cursor(), Some(1));
+        assert!(unserved.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_canonical_fallback_with_the_wrong_identity_cannot_anchor_a_candidate() {
+        let store = test_store();
+        let frames = chain(4);
+        store.put_global_frame(&frames[3], None).unwrap();
+        // A competing copy arrived at 3 after the gap was scanned. The
+        // candidate lookup falls back to that canonical record.
+        let mut sibling = frames[2].clone();
+        sibling.header.as_mut().unwrap().output = vec![9; 516];
+        store.put_global_frame(&sibling, None).unwrap();
+        let txn = store.new_transaction(false).unwrap();
+        store
+            .put_global_clock_frame_candidate(&frames[1], txn.as_ref())
+            .unwrap();
+        txn.commit().unwrap();
+
+        backfill_record_gaps(
+            Arc::new(quil_rpc::ArchiveEndpointPool::new(RUNTIME_GAP_CHECK)),
+            store.clone(),
+            Arc::new(|_| true),
+            vec![0; 32],
+            tokio_util::sync::CancellationToken::new(),
+            vec![(2, 3)],
+            1,
+        )
+        .await;
+        assert!(store.get_global_frame(2).is_err());
+        assert_eq!(store.get_global_frame(3).unwrap(), sibling);
     }
 
     /// The post-state-jump shape: a record at the jump target with NOTHING

@@ -2011,10 +2011,16 @@ impl FrameMaterializer {
         // its ancestor wrote that no commit of theirs vouches for.
         // `rows_emptied` counts the times a watched write no commit of this
         // CRDT made dropped them (`rows_emptied_by` names the last writer).
+        // `rows_emptied_in_commit` counts unfinished commits that dropped rows.
         let rows = self.hypergraph.committed_row_stats();
-        let row_bypassed = match (rows_before, rows) {
-            (Some(before), Some(after)) => after.bypassed.saturating_sub(before.bypassed),
-            _ => 0,
+        let (row_bypassed, rows_emptied_in_commit) = match (rows_before, rows) {
+            (Some(before), Some(after)) => (
+                after.bypassed.saturating_sub(before.bypassed),
+                after
+                    .emptied_in_commit
+                    .saturating_sub(before.emptied_in_commit),
+            ),
+            _ => (0, 0),
         };
         let (row_hits, row_misses, rows_emptied) = match (rows_before, rows) {
             (Some(before), Some(after)) => (
@@ -2056,6 +2062,7 @@ impl FrameMaterializer {
             row_bypassed,
             rows_kept = rows.map_or(0, |rows| rows.rows),
             rows_emptied,
+            rows_emptied_in_commit,
             rows_emptied_by = emptied_by
                 .as_ref()
                 .map(|write| write.writer())
