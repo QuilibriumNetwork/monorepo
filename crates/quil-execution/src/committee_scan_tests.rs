@@ -130,6 +130,17 @@ impl Fixture {
 // Compare all six inputs, including allocation order, and the actual sorted
 // public keys the committee scheduler would persist.
 fn compare(registry: &SharedProverRegistry, crdt: &HypergraphCrdt, members: &[u8]) {
+    compare_at(registry, crdt, FILTER, 100, members);
+}
+
+// [`compare`], selecting the members of `filter` at `frame`.
+fn compare_at(
+    registry: &SharedProverRegistry,
+    crdt: &HypergraphCrdt,
+    filter: &[u8],
+    frame: u64,
+    members: &[u8],
+) {
     let (indexed, source) = CommittedProverScan::for_committee(crdt, Some(registry), true).unwrap();
     assert_eq!(source, Some("indexed"));
     let (full, source) = CommittedProverScan::for_committee(crdt, Some(registry), false).unwrap();
@@ -143,8 +154,8 @@ fn compare(registry: &SharedProverRegistry, crdt: &HypergraphCrdt, members: &[u8
         format!("{:?}", indexed.allocations),
         format!("{:?}", full.allocations)
     );
-    let selected = desired_members(&indexed, FILTER, 100);
-    assert_eq!(selected, desired_members(&full, FILTER, 100));
+    let selected = desired_members(&indexed, filter, frame);
+    assert_eq!(selected, desired_members(&full, filter, frame));
     assert_eq!(
         selected,
         members.iter().copied().map(key_for).collect::<Vec<_>>()
@@ -204,6 +215,137 @@ fn archive_committee_matches_full_scan_across_writes_forks_and_rollback() {
     assert!(child_registry.committee_scan(&child_crdt).is_err());
     overlay.close();
     compare(&f.registry, &f.crdt, &[1, 2]);
+}
+
+/// Exits of every kind executed in one frame, with a resume, a re-confirm, a
+/// rejected leave and a rejoin beside them: the indexed scan and the full one
+/// give the same allocations and members while the frame is only staged, and
+/// once its branch holds it.
+#[test]
+fn archive_committee_matches_full_scan_with_several_exits_in_one_frame() {
+    use crate::global_intrinsic::materialize::{self, create_allocation_vertex_tree};
+    use crate::global_intrinsic::reassignment::set_allocation_status;
+    use crate::global_schema::{write_field, GLOBAL_INTRINSIC_ADDRESS};
+    use crate::hypergraph_state::{
+        vertex_adds_discriminator, vertex_removes_discriminator, HypergraphState,
+    };
+    const CLS: &str = "allocation:ProverAllocation";
+    const SHARD: &[u8] = &[0x64, 0x75, 0x86];
+    let frame = quil_types::consensus::epoch_start_frame(2) + 50;
+    let allocated = |owner: u8, status: u8, fields: &[(&str, u64)]| {
+        let mut tree = create_allocation_vertex_tree(&[owner; 32], SHARD, 1).unwrap();
+        write_field(&mut tree, CLS, "Status", &[status]).unwrap();
+        for (field, value) in [("JoinConfirmFrameNumber", 1), ("Epoch", 2)]
+            .iter()
+            .chain(fields)
+        {
+            write_field(&mut tree, CLS, field, &value.to_be_bytes()).unwrap();
+        }
+        tree
+    };
+    // (allocation, owner, its record before the frame)
+    let (kept, paused, left, kicked, rejected, historic, dropped) = (13, 14, 15, 16, 17, 18, 19);
+    let (resumed, leave_rejected, confirmed, rejoined) = (21, 22, 23, 24);
+    let rows = [
+        (kept, 1, allocated(1, 1, &[])),
+        (paused, 2, allocated(2, 1, &[])),
+        (left, 3, allocated(3, 1, &[])),
+        (kicked, 4, allocated(4, 1, &[])),
+        (
+            rejected,
+            5,
+            allocated(5, 0, &[("JoinFrameNumber", frame - 720)]),
+        ),
+        (historic, 6, allocated(6, 1, &[])),
+        (dropped, 7, allocated(7, 1, &[])),
+        (resumed, 10, allocated(10, 2, &[("PauseFrameNumber", 9)])),
+        (
+            leave_rejected,
+            11,
+            allocated(11, 3, &[("LeaveFrameNumber", frame - 10)]),
+        ),
+        (confirmed, 12, allocated(12, 1, &[("Epoch", 1)])),
+        (rejoined, 25, allocated(25, 1, &[])),
+    ];
+    let mut f = Fixture::new();
+    for (id, owner, tree) in &rows {
+        f.db.put(physical("adds", *owner, None), prover(*owner, 1))
+            .unwrap();
+        f.db.put(physical("adds", *id, None), vertex_tree_to_blob(tree))
+            .unwrap();
+    }
+    f.registry = SharedProverRegistry::new();
+    let snapshot = f.store.capture_tree_snapshot().unwrap().unwrap();
+    f.registry
+        .inner
+        .write()
+        .unwrap()
+        .refresh_rows(snapshot.as_ref(), RegistryLimits::UNBOUNDED, true, None)
+        .unwrap();
+    let before = [1, 2, 3, 4, 6, 7, 11, 25];
+    compare_at(&f.registry, &f.crdt, SHARD, frame, &before);
+
+    let (overlay, registry, _) = f.branch(None);
+    let store = Arc::new(quil_store::OverlayHypergraphStore::new(overlay));
+    let crdt = HypergraphCrdt::new(store.clone(), Arc::new(NoopInclusionProver));
+    crdt.set_forest(store.forest());
+    let crdt = Arc::new(crdt);
+    let state = HypergraphState::new(crdt.clone());
+    let adds = vertex_adds_discriminator().unwrap();
+    let removes = vertex_removes_discriminator().unwrap();
+    let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
+    for (id, owner, mut tree) in rows {
+        let written = match id {
+            _ if id == kept => continue,
+            _ if id == dropped => {
+                state.delete(domain, &[id; 32], &removes, frame).unwrap();
+                continue;
+            }
+            _ if id == historic => {
+                set_allocation_status(&vertex_tree_to_blob(&tree), materialize::STATUS_HISTORIC)
+                    .unwrap()
+            }
+            _ if id == rejoined => vertex_tree_to_blob(
+                &create_allocation_vertex_tree(&[owner; 32], SHARD, frame).unwrap(),
+            ),
+            _ => {
+                if id == paused {
+                    materialize::materialize_prover_pause(&mut tree, frame).unwrap();
+                } else if id == left {
+                    materialize::materialize_prover_leave(&mut tree, frame).unwrap();
+                } else if id == kicked {
+                    materialize::materialize_prover_kick_allocation(&mut tree, frame).unwrap();
+                    let mut record = rebuild_vertex_tree_from_blob(&prover(owner, 1));
+                    materialize::materialize_prover_kick(&mut record, frame).unwrap();
+                    let record = vertex_tree_to_blob(&record);
+                    state
+                        .set(domain, &[owner; 32], &adds, frame, record)
+                        .unwrap();
+                } else if id == resumed {
+                    materialize::materialize_prover_resume(&mut tree, frame).unwrap();
+                } else if id == confirmed {
+                    materialize::materialize_prover_confirm(&mut tree, frame, None).unwrap();
+                } else {
+                    assert!(id == rejected || id == leave_rejected);
+                    materialize::materialize_prover_reject(&mut tree, frame).unwrap();
+                }
+                vertex_tree_to_blob(&tree)
+            }
+        };
+        state.set(domain, &[id; 32], &adds, frame, written).unwrap();
+    }
+    compare_at(&registry, &crdt, SHARD, frame, &before);
+    state.commit().unwrap();
+    compare_at(&registry, &crdt, SHARD, frame, &before);
+    crdt.commit(frame).unwrap();
+    compare_at(&registry, &crdt, SHARD, frame, &[1, 3, 10, 11, 12]);
+    let scan = registry.committee_scan(&crdt).unwrap().unwrap();
+    let on_shard = scan
+        .allocations
+        .iter()
+        .filter(|(_, alloc)| alloc.confirmation_filter == SHARD)
+        .count();
+    assert_eq!(on_shard, 10, "all but the dropped allocation");
 }
 
 #[test]
