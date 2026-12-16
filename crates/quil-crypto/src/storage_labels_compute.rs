@@ -300,33 +300,132 @@ impl Columns {
     }
 }
 
+/// The batch a leaf's labels are computed in now, which the leaf's admission
+/// reads too: leaves in one batch start, pause and end each layer together.
+#[derive(Debug, Clone, Default)]
+pub struct BatchId(Arc<AtomicU64>);
+
+impl BatchId {
+    /// The batch, of two leaves or more; `None` while the leaf is in none.
+    pub fn get(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Acquire)).filter(|&id| id != 0)
+    }
+
+    fn set(&self, id: u64) {
+        self.0.store(id, Ordering::Release);
+    }
+
+    /// Put `leaves` in a batch of their own, as computing them together does.
+    pub fn join(leaves: &[&BatchId]) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        leaves.iter().for_each(|leaf| leaf.set(id));
+    }
+
+    /// Take the leaf out of its batch.
+    pub fn leave(&self) {
+        self.set(0);
+    }
+}
+
+/// What a producer labels a leaf with.
+#[derive(Debug, Clone)]
+pub struct Labeller {
+    kernel: Kernel,
+    batch: Option<BatchId>,
+}
+
+impl Labeller {
+    /// For a label due now: computed alone, waiting for no other leaf.
+    pub fn alone(kernel: Kernel) -> Self {
+        Self {
+            kernel,
+            batch: None,
+        }
+    }
+
+    /// For a leaf labelled ahead: computed with others ready at the same
+    /// time, `batch` saying with which.
+    pub fn batched(kernel: Kernel, batch: &BatchId) -> Self {
+        Self {
+            kernel,
+            batch: Some(batch.clone()),
+        }
+    }
+
+    /// Its kernel, the generic one once that gave a wrong result.
+    pub fn kernel(&self) -> Kernel {
+        self.kernel.live()
+    }
+}
+
+/// What a leaf's labelling hands its caller.
+pub enum Step<'a> {
+    /// The layer of this index, whole.
+    Layer(usize, &'a [Digest]),
+    /// Every layer handed over so far may be wrong: forget them. The layers
+    /// come again from the first, unless the labelling is stopped.
+    Restart,
+}
+
+/// A layer, or after the last the column digests, of a request's `attempt`.
+struct Message {
+    attempt: u64,
+    index: usize,
+    nodes: Arc<Vec<Digest>>,
+}
+
 struct Request {
     kernel: Kernel,
+    batch: Option<BatchId>,
     memory_budget: u64,
     layers: usize,
     n: usize,
     key: Digest,
-    sender: SyncSender<(usize, Arc<Vec<Digest>>)>,
+    sender: SyncSender<Message>,
+    /// Raised when the labels handed over so far may be wrong.
+    attempt: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     released: Arc<AtomicBool>,
 }
+impl Request {
+    fn message(&self, index: usize, nodes: Arc<Vec<Digest>>) -> Message {
+        Message {
+            attempt: self.attempt.load(Ordering::Acquire),
+            index,
+            nodes,
+        }
+    }
+
+    /// Its buffers are gone and it is in no batch any more.
+    fn release(&self) {
+        // Once: the caller may label its next leaf with the same batch id.
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(batch) = &self.batch {
+            batch.leave();
+        }
+        self.released.store(true, Ordering::Release);
+    }
+}
 impl Drop for Request {
     fn drop(&mut self) {
-        self.released.store(true, Ordering::Release);
+        self.release();
     }
 }
 
 /// The caller owns its callback and cancellation check; no borrowed callback
 /// crosses a thread boundary. A zero-capacity channel bounds layer copies.
 ///
-/// Labels batch with others of the same kernel. After a wrong label the
-/// batch is computed again without it, and `on_layer` gets every layer again.
+/// Labels that may batch do with others of the same kernel. After a wrong
+/// label the batch is computed again without it, `on_step` told to restart.
 pub(crate) fn label(
-    kernel: Kernel,
+    labeller: &Labeller,
     n: usize,
     key: Digest,
     layers: usize,
-    on_layer: &mut dyn FnMut(usize, &[Digest]),
+    on_step: &mut dyn FnMut(Step),
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
     if stop() {
@@ -353,37 +452,40 @@ pub(crate) fn label(
         cancelled: cancelled.clone(),
         released: released.clone(),
     };
-    static QUEUE: OnceLock<Mutex<Vec<Request>>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(Default::default);
+    let attempt = Arc::new(AtomicU64::new(0));
+    static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
     let request = Request {
-        kernel,
+        kernel: labeller.kernel,
+        batch: labeller.batch.clone(),
         memory_budget: memory_budget(),
         layers,
         n,
         key,
         sender,
+        attempt: attempt.clone(),
         cancelled,
         released,
     };
-    enqueue(queue, vec![request]);
-    receive(n, layers, receiver, on_layer, stop)
+    submit(&QUEUE, request);
+    receive(n, layers, receiver, &attempt, on_step, stop)
 }
 
 /// Resume verified whole layers using the same bounded graph and columns as
 /// fresh workers. Kept layers fold once and are never handed to the writer again.
 pub(crate) fn label_resume(
-    kernel: Kernel,
+    labeller: &Labeller,
     n: usize,
     key: Digest,
     layers: usize,
     kept: usize,
     read_layer: &mut dyn FnMut(usize, &mut [Digest]) -> bool,
-    on_layer: &mut dyn FnMut(usize, &[Digest]),
+    on_step: &mut dyn FnMut(Step),
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
     if kept == 0 {
-        return label(kernel, n, key, layers, on_layer, stop);
+        return label(labeller, n, key, layers, on_step, stop);
     }
+    let kernel = labeller.kernel();
     if stop() {
         return None;
     }
@@ -437,7 +539,7 @@ pub(crate) fn label_resume(
             }
         }
         columns.update(kernel, &cur).ok()?;
-        on_layer(layer, &cur);
+        on_step(Step::Layer(layer, &cur));
         std::mem::swap(&mut prev, &mut cur);
     }
     drop(cur);
@@ -445,11 +547,22 @@ pub(crate) fn label_resume(
     Some((prev, columns.finish().ok()?))
 }
 
-/// Queue `requests` for the worker, started unless one is already due.
-fn enqueue(queue: &'static Mutex<Vec<Request>>, requests: Vec<Request>) {
+/// Compute a label due now alone at once; queue one that may batch.
+fn submit(queue: &'static Mutex<Vec<Request>>, request: Request) {
+    if request.batch.is_some() {
+        return enqueue(queue, request);
+    }
+    // Should the thread not start, the request drops: its caller gets none.
+    let _ = std::thread::Builder::new()
+        .name("storage-labels".into())
+        .spawn(move || run(queue, vec![request]));
+}
+
+/// Queue `request` for the worker, started unless one is already due.
+fn enqueue(queue: &'static Mutex<Vec<Request>>, request: Request) {
     let mut waiting = queue.lock().unwrap_or_else(|e| e.into_inner());
-    let launch = waiting.is_empty() && !requests.is_empty();
-    waiting.extend(requests);
+    let launch = waiting.is_empty();
+    waiting.push(request);
     drop(waiting);
     if launch {
         launch_worker(queue);
@@ -501,11 +614,17 @@ fn run(queue: &'static Mutex<Vec<Request>>, mut requests: Vec<Request>) {
     match compute(&requests) {
         Ok(Ended::Done) => {}
         Ok(Ended::WrongLabel) => {
-            requests.retain(|request| !request.cancelled.load(Ordering::Relaxed));
             for request in &mut requests {
+                request.attempt.fetch_add(1, Ordering::AcqRel);
                 request.kernel = Kernel::Generic;
+                if let Some(batch) = &request.batch {
+                    batch.leave();
+                }
             }
-            enqueue(queue, requests);
+            requests.retain(|request| !request.cancelled.load(Ordering::Relaxed));
+            requests
+                .into_iter()
+                .for_each(|request| submit(queue, request));
         }
         Err(error) => {
             tracing::warn!(%error, "storage label scratch I/O failed; no incomplete labels accepted");
@@ -517,40 +636,60 @@ fn run(queue: &'static Mutex<Vec<Request>>, mut requests: Vec<Request>) {
 enum Ended {
     /// Every lane is delivered or cancelled.
     Done,
-    /// A label was not the generic one. The kernel is off, every lane's
-    /// request still open and its buffers released.
+    /// The kernel is off, here or in another batch, so no label of it is
+    /// trusted. Every lane's request is still open, its buffers released.
     WrongLabel,
 }
 
+/// Hand a request's layers to `on_step` until its column digests come.
+///
+/// A restart is told before anything else is done: `on_step` may keep its
+/// layers past a stop, and wrong ones must not be among them.
 fn receive(
     n: usize,
     layers: usize,
-    receiver: Receiver<(usize, Arc<Vec<Digest>>)>,
-    on_layer: &mut dyn FnMut(usize, &[Digest]),
+    receiver: Receiver<Message>,
+    attempt: &AtomicU64,
+    on_step: &mut dyn FnMut(Step),
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
     let mut last = None;
+    let (mut seen, mut delivered) = (attempt.load(Ordering::Acquire), false);
     loop {
-        if stop() {
+        // `stop` may wait for long.
+        let stopped = stop();
+        let received = match stopped {
+            true => Err(mpsc::RecvTimeoutError::Timeout),
+            false => receiver.recv_timeout(Duration::from_millis(10)),
+        };
+        let now = attempt.load(Ordering::Acquire);
+        if now != seen {
+            seen = now;
+            last = None;
+            if std::mem::take(&mut delivered) {
+                on_step(Step::Restart);
+            }
+        }
+        if stopped {
             return None;
         }
-        match receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok((layer, nodes)) if layer < layers => {
-                if nodes.len() != n {
-                    return None;
-                }
-                on_layer(layer, &nodes);
-                if layer + 1 == layers {
-                    last = Some(nodes);
-                }
-            }
-            Ok((layer, columns)) if layer == layers && columns.len() == n => {
-                let last = Arc::try_unwrap(last?).unwrap_or_else(|nodes| (*nodes).clone());
-                let columns = Arc::try_unwrap(columns).unwrap_or_else(|nodes| (*nodes).clone());
-                return Some((last, columns));
-            }
+        let message = match received {
+            Ok(message) if message.attempt != seen => continue,
+            Ok(message) if message.nodes.len() == n => message,
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        };
+        let Message { index, nodes, .. } = message;
+        if index < layers {
+            on_step(Step::Layer(index, &nodes));
+            delivered = true;
+            if index + 1 == layers {
+                last = Some(nodes);
+            }
+        } else {
+            let last = Arc::try_unwrap(last?).unwrap_or_else(|nodes| (*nodes).clone());
+            let columns = Arc::try_unwrap(nodes).unwrap_or_else(|nodes| (*nodes).clone());
+            return Some((last, columns));
         }
     }
 }
@@ -571,6 +710,11 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
         return Ok(Ended::WrongLabel);
     }
     COMPUTE_COUNTS[5].fetch_add(1, Ordering::Relaxed);
+    let batch: Vec<&BatchId> = (requests.iter())
+        .filter(|r| !r.cancelled.load(Ordering::Relaxed))
+        .filter_map(|r| r.batch.as_ref())
+        .collect();
+    BatchId::join(&batch);
     let mut graphs: Vec<_> = requests
         .iter()
         .map(|r| {
@@ -635,7 +779,10 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
                     .collect();
                 token.label_block(&mut lanes, layer, at);
                 if !labels_agree(&lanes, layer, at) {
-                    token.turn_off();
+                    token.turn_off(WRONG_LABEL);
+                }
+                // Off in this batch or another: none of its labels is trusted.
+                if kernel.is_off() {
                     return Ok(Ended::WrongLabel);
                 }
                 continue;
@@ -684,7 +831,7 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
             }
             columns[lane].update(kernel, &cur[lane])?;
             let nodes = Arc::new(std::mem::take(&mut cur[lane]));
-            let mut message = (layer, nodes.clone());
+            let mut message = request.message(layer, nodes.clone());
             let delivered = loop {
                 if request.cancelled.load(Ordering::Relaxed) {
                     drop(message);
@@ -726,19 +873,27 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
             cur[lane] = Arc::try_unwrap(old).unwrap_or_else(|nodes| (*nodes).clone());
         }
     }
+    if kernel.is_off() {
+        return Ok(Ended::WrongLabel);
+    }
     drop(prev);
     drop(cur);
     drop(graphs);
     for (request, columns) in requests.iter().zip(columns) {
         if !request.cancelled.load(Ordering::Relaxed) {
-            let _ = request.sender.send((layers, Arc::new(columns.finish()?)));
+            let columns = Arc::new(columns.finish()?);
+            let _ = request.sender.send(request.message(layers, columns));
         } else {
             drop(columns);
         }
-        request.released.store(true, Ordering::Release);
+        request.release();
     }
     Ok(Ended::Done)
 }
+
+/// What turns the kernel off when [`labels_agree`] says no.
+const WRONG_LABEL: &str = "a label differs from the generic one; one node in 1,024 is checked, \
+     which finds a kernel or CPU that computes wrongly, not a single wrong label";
 
 /// Whether one node of each lane in the block starting at `at` has the label
 /// the generic hash gives it. Which node varies with the block, layer and
@@ -777,7 +932,7 @@ fn release_cancelled(
             cur[lane] = Vec::new();
             columns[lane] = Columns::Memory(Vec::new());
             graphs[lane] = None;
-            request.released.store(true, Ordering::Release);
+            request.release();
         }
     }
 }
@@ -824,7 +979,8 @@ fn compute_scalar(request: &Request) -> std::io::Result<()> {
         }
         columns.update(request.kernel, &cur)?;
         let nodes = Arc::new(cur);
-        if request.sender.send((layer, nodes.clone())).is_err() {
+        let message = request.message(layer, nodes.clone());
+        if request.sender.send(message).is_err() {
             return Ok(());
         }
         let old = std::mem::replace(&mut prev, nodes);
@@ -832,13 +988,26 @@ fn compute_scalar(request: &Request) -> std::io::Result<()> {
     }
     drop(prev);
     drop(cur);
-    let _ = request.sender.send((layers, Arc::new(columns.finish()?)));
+    let columns = Arc::new(columns.finish()?);
+    let _ = request.sender.send(request.message(layers, columns));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep a labelling's layers as a producer does.
+    pub(super) fn push(step: Step, layers: &mut Vec<Vec<Digest>>) {
+        match step {
+            Step::Layer(index, nodes) => {
+                assert_eq!(index, layers.len(), "layers come in order");
+                layers.push(nodes.to_vec());
+            }
+            Step::Restart => layers.clear(),
+        }
+    }
+
     #[test]
     fn failed_column_scratch_never_falls_back_to_unreserved_memory() {
         let result = Columns::new_with(73, 0, || Err(std::io::ErrorKind::PermissionDenied.into()));
@@ -886,11 +1055,11 @@ mod tests {
             let mut disk_layers = Vec::new();
             let disk = with_memory_budget(0, || {
                 label(
-                    Kernel::Generic,
+                    &Labeller::alone(Kernel::Generic),
                     73,
                     key,
                     layers,
-                    &mut |_, nodes| disk_layers.push(nodes.to_vec()),
+                    &mut |step| push(step, &mut disk_layers),
                     &|| false,
                 )
             })
@@ -898,11 +1067,11 @@ mod tests {
             let mut resident_layers = Vec::new();
             let resident = with_memory_budget(1 << 20, || {
                 label(
-                    Kernel::Generic,
+                    &Labeller::alone(Kernel::Generic),
                     73,
                     key,
                     layers,
-                    &mut |_, nodes| resident_layers.push(nodes.to_vec()),
+                    &mut |step| push(step, &mut resident_layers),
                     &|| false,
                 )
             })
@@ -911,7 +1080,7 @@ mod tests {
             assert_eq!(disk_layers, resident_layers);
             let resumed = with_memory_budget(1 << 20, || {
                 label_resume(
-                    Kernel::Generic,
+                    &Labeller::alone(Kernel::Generic),
                     73,
                     key,
                     layers,
@@ -920,7 +1089,7 @@ mod tests {
                         buffer.copy_from_slice(&disk_layers[layer]);
                         true
                     },
-                    &mut |_, _| {},
+                    &mut |_| {},
                     &|| false,
                 )
             })

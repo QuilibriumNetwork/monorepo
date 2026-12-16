@@ -39,6 +39,7 @@ use sha3::{Digest as _, Sha3_256};
 
 use crate::sdr::{self, SdrParams};
 use crate::storage_hash::{self as hash, Digest, Domain, Kernel};
+pub use crate::storage_labels_compute::{BatchId, Labeller, Step};
 
 pub const NODE_BYTES: usize = hash::DIGEST_BYTES;
 pub type Node = [u8; NODE_BYTES];
@@ -1001,23 +1002,23 @@ pub fn label_leaf_until(
     on_layer: &mut dyn FnMut(usize, &[Digest]),
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
-    label_leaf_until_with(Kernel::Generic, n, key, params, on_layer, stop)
+    let none = &mut |_: usize, _: &mut [Digest]| false;
+    label_leaf_resume(n, key, params, 0, none, on_layer, stop)
 }
 
-/// [`label_leaf_until`] with `kernel`, batched with other leaves under the
-/// same kernel. Should the kernel compute a wrong label, the batch is
-/// labelled again without it: `on_layer` then gets the layers again from the
-/// first, each replacing what it got before.
+/// [`label_leaf_until`] as `labeller` says. Should its kernel compute a
+/// wrong label, the leaf is labelled again without it: `on_step` is told
+/// ([`Step::Restart`]), then gets the layers again from the first.
 pub fn label_leaf_until_with(
-    kernel: Kernel,
+    labeller: &Labeller,
     n: u64,
     key: &[u8],
     params: &SdrParams,
-    on_layer: &mut dyn FnMut(usize, &[Digest]),
+    on_step: &mut dyn FnMut(Step),
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
     let none = &mut |_: usize, _: &mut [Digest]| false;
-    label_leaf_resume_with(kernel, n, key, params, 0, none, on_layer, stop)
+    label_leaf_resume_with(labeller, n, key, params, 0, none, on_step, stop)
 }
 
 /// [`label_leaf_until`] going on from the first `kept` layers an earlier
@@ -1037,28 +1038,35 @@ pub fn label_leaf_resume(
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
     label_leaf_resume_with(
-        Kernel::Generic,
+        &Labeller::batched(Kernel::Generic, &BatchId::default()),
         n,
         key,
         params,
         kept,
         read_layer,
-        on_layer,
+        // The generic kernel never restarts.
+        &mut |step| {
+            if let Step::Layer(index, layer) = step {
+                on_layer(index, layer);
+            }
+        },
         stop,
     )
 }
 
-/// [`label_leaf_resume`] with `kernel`. Labels resumed from kept layers are
-/// computed one at a time, so only their column digests use it.
-#[allow(clippy::too_many_arguments)] // label_leaf_resume's, and the kernel
+/// [`label_leaf_resume`] as `labeller` says, restarting as
+/// [`label_leaf_until_with`] does when no layer was kept. Labels resumed
+/// from kept layers are computed one at a time, so only their column digests
+/// use its kernel.
+#[allow(clippy::too_many_arguments)] // label_leaf_resume's, and the labeller
 pub fn label_leaf_resume_with(
-    kernel: Kernel,
+    labeller: &Labeller,
     n: u64,
     key: &[u8],
     params: &SdrParams,
     kept: usize,
     read_layer: &mut dyn FnMut(usize, &mut [Digest]) -> bool,
-    on_layer: &mut dyn FnMut(usize, &[Digest]),
+    on_step: &mut dyn FnMut(Step),
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
     check_params(params);
@@ -1074,16 +1082,17 @@ pub fn label_leaf_resume_with(
     let n = n as usize;
     if params.optimized() {
         return crate::storage_labels_compute::label_resume(
-            kernel,
+            labeller,
             n,
             hash::key_digest(key),
             params.layers,
             kept,
             read_layer,
-            on_layer,
+            on_step,
             stop,
         );
     }
+    let kernel = labeller.kernel();
     let mut columns = vec![hash::ZERO; n];
     let mut below = vec![hash::ZERO; n];
     for layer in 0..kept {
@@ -1100,7 +1109,7 @@ pub fn label_leaf_resume_with(
         below,
         &mut |index, layer| {
             fold_layer(kernel, &mut columns, layer);
-            on_layer(index, layer);
+            on_step(Step::Layer(index, layer));
         },
         stop,
     )?;

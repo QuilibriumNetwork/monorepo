@@ -88,10 +88,10 @@ fn the_gate_needs_every_feature() {
     if let Some(absent) = FEATURES.into_iter().find(|f| !gate::detected(f)) {
         eprintln!("this CPU lacks {absent}");
         assert!(matches!(Kernel::detect(), Kernel::Generic));
+        assert_eq!(Kernel::reason(), format!("the CPU has no {absent}"));
         return;
     }
     assert!(gate::open(&|_| true, Tables::published()).is_ok());
-    assert!(matches!(Kernel::detect(), Kernel::Avx2(_)));
     for missing in FEATURES {
         let opened = gate::open(&|feature| feature != missing, Tables::published());
         assert_eq!(
@@ -123,7 +123,20 @@ fn a_wrong_result_turns_the_kernel_off() {
     };
     assert!(matches!(kernel.live(), Kernel::Avx2(_)));
     assert_eq!(kernel.lanes(), LANES);
-    token.turn_off();
-    assert!(matches!(kernel.live(), Kernel::Generic));
+    assert!(!kernel.is_off());
+    token.turn_off("planted");
+    assert!(kernel.is_off() && matches!(kernel.live(), Kernel::Generic));
     assert_eq!(kernel.lanes(), hash::packing_width());
+}
+
+#[test]
+fn the_process_kernel_says_why_it_runs_and_goes_off_for_good() {
+    if unchecked().is_none() {
+        return;
+    }
+    assert!(matches!(Kernel::detect(), Kernel::Avx2(_)));
+    assert_eq!(Kernel::reason(), super::PASSED);
+    Kernel::distrust("planted");
+    assert!(matches!(Kernel::detect(), Kernel::Generic), "KERNEL-OFF");
+    assert!(Kernel::reason().starts_with("switched off"));
 }

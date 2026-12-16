@@ -1587,11 +1587,11 @@ fn members_labelling_together_with_a_kernel_get_the_generic_labels() {
                         let p = &p;
                         scope.spawn(move || {
                             label_leaf_until_with(
-                                kernel,
+                                &Labeller::batched(kernel, &BatchId::default()),
                                 n,
                                 &[lane; 32],
                                 p,
-                                &mut |_, _| {},
+                                &mut |_| {},
                                 &|| false,
                             )
                         })

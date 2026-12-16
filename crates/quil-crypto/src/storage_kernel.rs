@@ -39,17 +39,44 @@ pub(crate) struct Lane<'a> {
     pub layer: &'a mut [crate::storage_hash::Digest],
 }
 
+/// Why the AVX2 kernel runs, when it does.
+#[cfg(target_arch = "x86_64")]
+const PASSED: &str = "the CPU has every feature it needs and its self-test passed";
+
 impl Kernel {
     /// The fastest kernel this process may use, checked once. A CPU without
     /// it, a failed self-test or a wrong result since gives the generic one.
     pub fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
-        {
-            static CHECKED: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
-            CHECKED.get_or_init(gate::check).live()
+        if let Ok(token) = gate::checked() {
+            return Self::Avx2(*token).live();
+        }
+        Self::Generic
+    }
+
+    /// Why [`Self::detect`] gives the kernel it does.
+    pub fn reason() -> String {
+        #[cfg(target_arch = "x86_64")]
+        match gate::checked() {
+            Ok(token) if token.is_on() => PASSED.into(),
+            Ok(_) => "switched off until a restart after a wrong result".into(),
+            Err(refused) => refused.to_string(),
         }
         #[cfg(not(target_arch = "x86_64"))]
-        Self::Generic
+        "no kernel but the generic one on this architecture".into()
+    }
+
+    /// Hash with the generic kernel from now on: a result of this process
+    /// was wrong, as `why` says, and the AVX2 kernel may have made it.
+    pub fn distrust(why: &'static str) {
+        if let Self::Avx2(token) = Self::detect() {
+            token.turn_off(why);
+        }
+    }
+
+    /// Whether it is the AVX2 kernel, turned off since.
+    pub(crate) fn is_off(self) -> bool {
+        matches!(self, Self::Avx2(token) if !token.is_on())
     }
 
     /// Itself, or the generic kernel once this one gave a wrong result.
@@ -107,7 +134,7 @@ mod absent {
         pub(super) fn same(self, _: Self) -> bool {
             match self.0 {}
         }
-        pub(crate) fn turn_off(self) {
+        pub(crate) fn turn_off(self, _: &'static str) {
             match self.0 {}
         }
         pub(crate) fn compress(
@@ -134,7 +161,7 @@ mod absent {
 mod gate {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{avx2, Kernel, Lane, DRG_PARENTS, LANES, PARENTS};
+    use super::{avx2, Lane, DRG_PARENTS, LANES, PARENTS};
     use crate::sdr::SdrParams;
     use crate::storage_hash::{self as hash, Digest, Domain, F};
 
@@ -161,21 +188,40 @@ mod gate {
         Wrong(&'static str),
     }
 
-    pub(super) fn check() -> Kernel {
-        match open(&detected, avx2::Tables::published()) {
-            Ok(token) => Kernel::Avx2(token),
-            Err(Refused::Missing(feature)) => {
-                tracing::info!(feature, "storage hashing is generic: CPU feature missing");
-                Kernel::Generic
-            }
-            Err(Refused::Wrong(operation)) => {
-                tracing::warn!(
-                    operation,
-                    "storage hashing is generic: the AVX2 kernel failed its self-test; check this host's CPU"
-                );
-                Kernel::Generic
+    impl std::fmt::Display for Refused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Missing(feature) => write!(f, "the CPU has no {feature}"),
+                Self::Wrong(operation) => {
+                    write!(f, "the AVX2 kernel failed its self-test: {operation}")
+                }
             }
         }
+    }
+
+    /// The gate's answer for this process, found and logged once.
+    pub(super) fn checked() -> &'static Result<Token, Refused> {
+        static CHECKED: std::sync::OnceLock<Result<Token, Refused>> = std::sync::OnceLock::new();
+        CHECKED.get_or_init(|| {
+            let checked = open(&detected, avx2::Tables::published());
+            match &checked {
+                Ok(_) => tracing::info!(
+                    kernel = "avx2",
+                    reason = super::PASSED,
+                    "storage hashing kernel chosen"
+                ),
+                Err(reason @ Refused::Missing(_)) => {
+                    tracing::info!(kernel = "generic", %reason, "storage hashing kernel chosen")
+                }
+                Err(reason @ Refused::Wrong(_)) => tracing::warn!(
+                    kernel = "generic",
+                    %reason,
+                    action = "check this host's CPU and memory",
+                    "storage hashing kernel chosen"
+                ),
+            }
+            checked
+        })
     }
 
     pub(super) fn detected(feature: &str) -> bool {
@@ -228,11 +274,14 @@ mod gate {
             std::ptr::eq(self.0, other.0)
         }
 
-        /// The kernel gave a wrong label: generic from now on, said once.
-        pub(crate) fn turn_off(self) {
+        /// Generic from now on, `why` said once.
+        pub(crate) fn turn_off(self, why: &'static str) {
             if !self.0.off.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
-                    "the AVX2 storage kernel computed a wrong label; it is off until a restart and its labels are computed again without it; check this host's CPU and memory"
+                    why,
+                    action = "check this host's CPU and memory",
+                    "the AVX2 storage kernel is off until a restart: the labels being computed \
+                     with it start again without it, and storage work goes on more slowly"
                 );
             }
         }

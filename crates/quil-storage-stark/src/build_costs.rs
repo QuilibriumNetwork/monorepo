@@ -14,7 +14,7 @@ use quil_crypto::persistent_storage::{self as sector, Profile, Registration};
 use quil_crypto::sdr::{self, SdrParams};
 use quil_crypto::storage_hash::{self as hash, Digest, Kernel};
 use quil_crypto::storage_proof::{
-    self, LabelSource, MerkleCap, Node, SealStatement, Tree, CAP_HEIGHT,
+    self, BatchId, LabelSource, Labeller, MerkleCap, Node, SealStatement, Step, Tree, CAP_HEIGHT,
 };
 
 use sha3::{Digest as _, Sha3_256};
@@ -166,13 +166,13 @@ fn label(n: u64, id: [u8; 32], params: &SdrParams) -> (Vec<Vec<Digest>>, Vec<Dig
     let budget = storage_proof::label_scratch_memory_bytes(n, params);
     let (_, columns) = storage_proof::with_label_memory_budget(budget, || {
         storage_proof::label_leaf_until_with(
-            kernel(),
+            &Labeller::batched(kernel(), &BatchId::default()),
             n,
             &key,
             params,
-            &mut |index, layer| {
-                layers.truncate(index);
-                layers.push(layer.to_vec());
+            &mut |step| match step {
+                Step::Layer(_, layer) => layers.push(layer.to_vec()),
+                Step::Restart => layers.clear(),
             },
             &|| false,
         )
