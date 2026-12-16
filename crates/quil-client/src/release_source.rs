@@ -1657,4 +1657,72 @@ mod tests {
             );
         }
     }
+
+    /// Install `source`'s node release 2.1.0.25 into the tree `root`, file
+    /// owners and modes read with `stat`.
+    #[cfg(unix)]
+    async fn install_node(
+        source: &ReleaseSource,
+        root: &Path,
+        stat: quil_config::release_source::Stat<'_>,
+    ) -> anyhow::Result<release::Installed> {
+        let (bin, link) = (root.join("bin"), root.join("quilibrium-node"));
+        let node = system::RELEASE_TYPE_NODE;
+        release::download_and_install_in(source, &bin, node, "2.1.0.25", &link, false, stat).await
+    }
+
+    /// Install the release `bin` twice into one tree, the second time with
+    /// the first one's file owned by another account; returns each result
+    /// and the installed file's inode after it.
+    #[cfg(unix)]
+    async fn install_over_foreign(bin: Vec<u8>) -> [(anyhow::Result<release::Installed>, u64); 2] {
+        use std::os::unix::fs::MetadataExt;
+        let (signer, keys) = signers(&[7]);
+        let served = served_as(bin, None, " ", &[(1, &signer[0])]);
+        let source = loopback_source(serve(served.files.clone()).await, &keys, 1);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let stored = ReleaseSource::custom("https://releases.example.org", &keys, None);
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        store_at(&path, Some(stored.unwrap()), &root_only, &[]).unwrap();
+        let file = root.join("bin/node/2.1.0.25").join(&served.base);
+        let inode = || std::fs::metadata(&file).unwrap().ino();
+        let first = install_node(&source, &root, &root_only).await;
+        let planted = inode();
+        let foreign = |path: &Path| {
+            if path == file && std::fs::metadata(path)?.ino() == planted {
+                Ok((u32::MAX - 1, 0o100755)) // a uid no process runs as
+            } else {
+                root_only(path)
+            }
+        };
+        let second = install_node(&source, &root, &foreign).await;
+        [(first, planted), (second, inode())]
+    }
+
+    /// A linked, verified release whose binary another account owns is
+    /// fetched again, not kept: that account can change it any time.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_release_another_account_owns_is_fetched_again() {
+        let [first, second] = install_over_foreign(b"node release".to_vec()).await;
+        assert!(first.0.unwrap().fresh);
+        assert!(second.0.unwrap().fresh, "foreign_binary_kept");
+        assert_ne!(first.1, second.1);
+    }
+
+    /// The loader does not list a binary another account owns: it is
+    /// fetched again first, so the refusal for its missing library is the
+    /// new file's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_loader_does_not_read_a_release_another_account_owns() {
+        let bin = crate::test_binaries::elf_missing_a_library();
+        let [first, second] = install_over_foreign(bin).await;
+        for result in [&first.0, &second.0] {
+            let err = format!("{:#}", result.as_ref().err().unwrap());
+            assert!(err.contains("libQ.so.6"), "{err}");
+        }
+        assert_ne!(first.1, second.1, "loader_read_foreign_binary");
+    }
 }

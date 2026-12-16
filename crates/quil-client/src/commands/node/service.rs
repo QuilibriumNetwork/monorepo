@@ -195,6 +195,10 @@ fn install() -> anyhow::Result<()> {
         "Installing Quilibrium node service for {}...",
         system::os_type()
     );
+    // The environment file goes into the install root.
+    if let Some(access) = crate::install_tree::as_root() {
+        crate::install_tree::take_root(&system::install_layout().root, access)?;
+    }
     if system::os_type() == "darwin" {
         install_launchd()
     } else if system::os_type() == "linux" {

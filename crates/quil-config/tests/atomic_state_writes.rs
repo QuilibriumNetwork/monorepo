@@ -217,7 +217,7 @@ const LINKED_CREATES: &[(&str, &str, &str, &str)] = &[
         "quil-client/src/commands/node/lifecycle.rs",
         "lock_node_updates",
         ".create(true)",
-        "the update lock in the install directory, which only root may write",
+        "the update lock in the install root, opened without following a link",
     ),
     (
         "quil-client/src/commands/deploy/get.rs",

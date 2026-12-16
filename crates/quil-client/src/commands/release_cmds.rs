@@ -67,6 +67,15 @@ pub async fn download_signatures(version: Option<&str>) -> anyhow::Result<()> {
         );
     }
     release::check_digest_label(&digest, &base)?;
+    // As root, only into a tree no other account can write.
+    let in_tree = [
+        Some(install_dir.clone()),
+        std::fs::canonicalize(&install_dir).ok(),
+    ]
+    .contains(&Some(dest.clone()));
+    let _lock = (in_tree && system::is_root())
+        .then(crate::commands::node::lifecycle::lock_host_tree)
+        .transpose()?;
     release::write_signature_files(&dest, &base, &digest, &sigs).map_err(release::root_required)?;
     println!("Wrote the signature files to {}", dest.display());
     Ok(())
@@ -121,8 +130,9 @@ pub async fn update(
     allow_downgrade: bool,
     source: &ReleaseSourceArgs,
 ) -> anyhow::Result<()> {
+    source.named()?; // refuse flags that name no source before the tree is touched
+    let _lock = crate::commands::node::lifecycle::lock_host_tree()?;
     let source = release_source::active(source)?;
-    let _lock = crate::commands::node::lifecycle::lock_node_updates(&system::update_lock_path())?;
     let (os, arch) = system::system_info()?;
     let version = match version {
         Some(v) if !v.is_empty() => v.to_string(),

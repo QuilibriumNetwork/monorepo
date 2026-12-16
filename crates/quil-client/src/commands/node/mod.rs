@@ -222,6 +222,8 @@ fn clean(global: &GlobalArgs, all: bool, logs: bool, node: bool) -> anyhow::Resu
     }
     if all || node {
         let data = crate::system::node_data_path();
+        // No install or update may run while versions are removed.
+        let _lock = data.exists().then(lifecycle::lock_host_tree).transpose()?;
         // Keep the version the current symlink points into.
         let current = std::fs::read_link(crate::system::default_node_symlink_path()).ok();
         let mut removed = 0;

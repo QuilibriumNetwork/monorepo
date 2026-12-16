@@ -761,7 +761,8 @@ pub struct Installed {
 ///
 /// Refuses a `version` older than the one `symlink` points to, or to
 /// replace a `symlink` naming no release version, unless `allow_downgrade`,
-/// and leaves an already linked, verified release as it is. Links a
+/// and leaves an already linked, verified release as it is, unless another
+/// account can write its binary: that one is fetched again. Links a
 /// release from a custom source only if the node's and qclient's startup
 /// check starts it ([`install_startable`]), and any release only if the
 /// host has each shared library it needs ([`crate::runtime_libs::check`]):
@@ -804,7 +805,15 @@ pub async fn download_and_install_in(
     let dest_dir = bin_root.join(release_type).join(version);
     let current = dest_dir.join(&base);
     let keys = source.keys();
-    if is_linked_and_verified_with(&current, symlink, &keys, source.quorum()) {
+    // A binary another account can write may change once it verified.
+    let own = crate::install_tree::is_own_file(&current, stat);
+    if !own && std::fs::symlink_metadata(&current).is_ok() {
+        println!(
+            "{}: another account can write it; fetching it again",
+            current.display()
+        );
+    }
+    if own && is_linked_and_verified_with(&current, symlink, &keys, source.quorum()) {
         println!("{base} is already installed and linked");
         return Ok(Installed {
             path: current,
@@ -814,7 +823,7 @@ pub async fn download_and_install_in(
 
     // A release this host cannot start, installed by an earlier run that
     // refused to link it, is refused again before it is fetched again.
-    if current.exists() && verify_installed_with(&current, &keys, source.quorum()).is_ok() {
+    if own && verify_installed_with(&current, &keys, source.quorum()).is_ok() {
         check_libraries(&current, symlink)?;
     }
 
