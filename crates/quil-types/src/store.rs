@@ -1423,13 +1423,12 @@ pub trait HypergraphStore: Send + Sync {
         frame_number: u64,
     ) -> Result<std::collections::HashMap<ShardKey, Vec<Vec<u8>>>>;
 
-    /// Delete the cached per-frame shard-commit roots (all four phases)
-    /// for a single shard, identified by its 32-byte shard address (the
-    /// `ShardKey.l2`). Used to force `commit(frame_number)` to recompute
-    /// and reflush a shard whose tree was mutated AFTER that frame's first
-    /// commit — the same-frame idempotency cache would otherwise reuse the
-    /// stale cached root and skip the now-dirty tree. Default no-op for
-    /// stores without a per-frame commit cache (test/in-memory impls).
+    /// Delete the shard-commit roots (all four phases) recorded under a frame
+    /// number for a single shard, identified by its 32-byte shard address (the
+    /// `ShardKey.l2`). `commit(frame_number)` does not need this to flush
+    /// writes made after that frame's first commit: it commits every shard
+    /// with staged writes, whatever is recorded. Default no-op for stores
+    /// without per-frame records (test/in-memory impls).
     fn delete_shard_commits(&self, _frame_number: u64, _shard_address: &[u8]) -> Result<()> {
         Ok(())
     }

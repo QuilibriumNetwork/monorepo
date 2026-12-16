@@ -3,9 +3,10 @@
 //! legacy fallback, busy leases and authentication failures.
 use super::*;
 use crate::global_finalization::{
-    FinalizationStep, FinalizedFrameAnnouncer, GlobalFinalizationLimits, GlobalFinalizationPipeline,
+    FinalizationStep, FinalizedFrameAnnouncer, GlobalFinalizationLimits,
+    GlobalFinalizationPipeline, SequencedIngest,
 };
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
 struct Announcements {
@@ -60,6 +61,14 @@ fn pipeline_with_busy_patience(
     (pipeline, Announcements { heads, gossip })
 }
 
+/// `ingest` as the hook an archive's finalization pipeline and its catch-up
+/// worker share.
+fn sequenced(
+    ingest: impl Fn(&GlobalFrame) -> quil_types::error::Result<bool> + Send + Sync + 'static,
+) -> SequencedIngest {
+    SequencedIngest::new(ingest)
+}
+
 fn certified_deploy(rig: &Rig) -> GlobalFrame {
     certified(rig, rig.deploy())
 }
@@ -91,7 +100,7 @@ fn a_frame_waits_for_its_sequenced_ingest_before_executing() {
     let (pipeline, _) = pipeline(&rig, prover(&input), 8);
     let pipeline = pipeline.with_sequenced_ingest({
         let (ready, seen_frames) = (ready.clone(), seen_frames.clone());
-        Arc::new(move |frame: &GlobalFrame| {
+        sequenced(move |frame: &GlobalFrame| {
             seen_frames
                 .lock()
                 .unwrap()
@@ -409,7 +418,7 @@ fn a_failing_sequenced_ingest_warns_once_for_repeated_retries() {
     let rig = Rig::new();
     let input = certified_deploy(&rig);
     let (pipeline, _) = pipeline(&rig, vec![], 8);
-    let pipeline = pipeline.with_sequenced_ingest(Arc::new(|_: &GlobalFrame| {
+    let pipeline = pipeline.with_sequenced_ingest(sequenced(|_: &GlobalFrame| {
         Err(quil_types::error::QuilError::Store(
             "database has a failed write; reopen and reconcile durable state before writing again"
                 .into(),
@@ -943,7 +952,7 @@ fn sequenced_pipeline(
 ) -> GlobalFinalizationPipeline {
     let (pipeline, _) = pipeline(rig, prover(input), 8);
     let ready = ready.clone();
-    pipeline.with_sequenced_ingest(Arc::new(move |_: &GlobalFrame| {
+    pipeline.with_sequenced_ingest(sequenced(move |_: &GlobalFrame| {
         Ok(ready.load(Ordering::SeqCst))
     }))
 }
@@ -1338,7 +1347,7 @@ fn an_archive_never_accepts_a_root_its_finalized_execution_does_not_reproduce() 
     let pipeline = pipeline.with_sequenced_ingest({
         let (ready, crdt) = (ready.clone(), rig.source.hypergraph.clone());
         let done = std::sync::atomic::AtomicBool::new(false);
-        Arc::new(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
+        sequenced(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
             if !ready.load(Ordering::SeqCst) {
                 return Ok(false);
             }
@@ -1509,6 +1518,8 @@ struct RewardedParent {
     rig: Rig,
     prover: Arc<HookedProver>,
     pipeline: Arc<GlobalFinalizationPipeline>,
+    /// The pipeline's ingest, which the catch-up worker runs itself.
+    ingest: SequencedIngest,
     parent: GlobalFrame,
     global: Arc<quil_crypto::FalconSigner>,
     shard: quil_crypto::FalconSigner,
@@ -1588,20 +1599,22 @@ impl RewardedParent {
         certify(&mut parent, &rig.signer, 0);
         rig.put(&parent);
         let (pipeline, _) = pipeline(&rig, prover(&parent), max_queued);
-        let pipeline = Arc::new(pipeline.with_sequenced_ingest({
+        let ingest = {
             let crdt = rig.source.hypergraph.clone();
             let done = std::sync::atomic::AtomicBool::new(false);
-            Arc::new(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
+            sequenced(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
                 if !done.swap(true, Ordering::SeqCst) {
                     ingest(&crdt)?;
                 }
                 Ok(true)
             })
-        }));
+        };
+        let pipeline = Arc::new(pipeline.with_sequenced_ingest(ingest.clone()));
         Self {
             rig,
             prover: hooked,
             pipeline,
+            ingest,
             parent,
             global,
             shard,
@@ -1995,6 +2008,255 @@ fn a_leader_waits_for_a_running_ingest_before_it_proposes() {
     }
 }
 
+/// An ingest the catch-up worker runs on its own thread, held before its
+/// first commit until it is released.
+struct HeldIngest {
+    began: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    release: std::sync::mpsc::Sender<()>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl HeldIngest {
+    /// The held ingest, with what its closure calls before it commits.
+    fn new() -> (Arc<Self>, impl Fn() + Send + Sync + 'static) {
+        let (begin, began) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let ends = std::sync::Mutex::new((begin, released));
+        let held = Self {
+            began: std::sync::Mutex::new(began),
+            release,
+            worker: Default::default(),
+        };
+        (Arc::new(held), move || {
+            let (begin, released) = &*ends.lock().unwrap();
+            begin.send(()).unwrap();
+            released.recv().unwrap();
+        })
+    }
+
+    /// The catch-up worker ingests for `frame`, whose canonical record it
+    /// found: no finalization of it was queued. Returns once the ingest runs.
+    fn run(&self, ingest: &SequencedIngest, frame: &GlobalFrame) {
+        let (ingest, frame) = (ingest.clone(), frame.clone());
+        *self.worker.lock().unwrap() = Some(std::thread::spawn(move || {
+            assert!(matches!(ingest(&frame), Ok(true)));
+        }));
+        self.began.lock().unwrap().recv().unwrap();
+    }
+
+    /// Let the ingest commit and end.
+    fn finish(&self) {
+        self.release.send(()).unwrap();
+        let worker = self.worker.lock().unwrap().take().unwrap();
+        worker.join().unwrap();
+    }
+}
+
+/// A [`RewardedParent`] whose catch-up ingest is held before it commits.
+fn held_catch_up() -> (Arc<RewardedParent>, Arc<HeldIngest>) {
+    let (held, hold) = HeldIngest::new();
+    let rewarded = RewardedParent::ingesting(8, move |crdt| {
+        hold();
+        grow(crdt)
+    });
+    (Arc::new(rewarded), held)
+}
+
+/// The catch-up worker ingests the application frames of a canonical record
+/// itself, without the finalization pipeline. A leader whose parent that is
+/// proved meanwhile on a state without them: nothing said an ingest ran, so
+/// it compared the state before the first commit and proposed.
+#[test]
+fn a_leader_discards_a_proposal_made_during_an_uncommitted_catch_up_ingest() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let (rewarded, held) = held_catch_up();
+    let published_root = declared_root(&rewarded.child(true));
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded.prover.while_proving({
+        let (held, ingest) = (held.clone(), rewarded.ingest.clone());
+        let parent = rewarded.parent.clone();
+        move || held.run(&ingest, &parent)
+    });
+    let stale = proposed(seam.propose_with_context(context));
+    held.finish();
+    if let Some(stale) = stale {
+        panic!(
+            "STALE-CATCH-UP-PROPOSAL: proposed on prover root {}, the published parent has {published_root}",
+            declared_root(&stale)
+        );
+    }
+    let discarded = logs.lines_with(DISCARDED);
+    assert_eq!(discarded.len(), 1, "{discarded:?}");
+    assert!(
+        discarded[0].contains("the application frames of finalized frame 1 are not all ingested"),
+        "{}",
+        discarded[0]
+    );
+    let frame = proposed(seam.propose_with_context(context)).expect("once ingested it proposes");
+    assert_eq!(declared_root(&frame), published_root);
+}
+
+/// The same for a vote, on a proposal that declares the published root and on
+/// one that declares the stale root.
+#[test]
+fn a_vote_made_during_an_uncommitted_catch_up_ingest_is_retried() {
+    for ingested in [true, false] {
+        let (rewarded, held) = held_catch_up();
+        let child = rewarded.child(ingested);
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded.prover.while_verifying(1, {
+            let (held, ingest) = (held.clone(), rewarded.ingest.clone());
+            let parent = rewarded.parent.clone();
+            move || held.run(&ingest, &parent)
+        });
+        let vote = vote_on(&seam, context, &child);
+        held.finish();
+        assert!(
+            vote.is_err(),
+            "STALE-CATCH-UP-VOTE: {vote:?} where the proposal declares the published root: {ingested}"
+        );
+        assert_eq!(
+            vote_on(&seam, context, &child),
+            Ok(ingested),
+            "once ingested it votes"
+        );
+    }
+}
+
+/// The catch-up worker runs before GLOBAL consensus starts, and one ingest can
+/// take minutes: an ingest begun before the pipeline existed counts as well.
+#[test]
+fn a_leader_discards_a_proposal_during_an_ingest_begun_before_the_pipeline() {
+    let rig = Rig::new();
+    let parent = certified_deploy(&rig);
+    rig.put(&parent);
+    let (held, hold) = HeldIngest::new();
+    let ingest = sequenced(move |_: &GlobalFrame| {
+        hold();
+        Ok(true)
+    });
+    held.run(&ingest, &parent);
+    let (pipeline, _) = pipeline(&rig, prover(&parent), 8);
+    let _pipeline = pipeline.with_sequenced_ingest(ingest);
+    let seam = rig.seam(&parent);
+    let context = rig.context(&parent);
+    let early = seam.propose_with_context(context);
+    held.finish();
+    assert!(
+        early.is_none(),
+        "EARLY-INGEST: proposed while frame 1's application frames were not ingested"
+    );
+    assert!(seam.propose_with_context(context).is_some());
+}
+
+/// An archive restarted with frame 1 and its certified child, frame 2, as
+/// durable candidates: frame 1 is final through frame 2, and nothing was
+/// queued in this process. `ancestor` changes frame 1's stored candidate.
+fn restarted_below_a_durable_descendant(
+    ancestor: impl FnOnce(&mut GlobalFrame),
+) -> (
+    [GlobalFrame; 2],
+    Rig,
+    GlobalFinalizationPipeline,
+    Arc<AtomicBool>,
+) {
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let rank = parent.header.as_ref().unwrap().rank;
+    let mut descendant = state_frame(&rig.source, 2, rank + 5, id(&parent));
+    certify_parent(&mut descendant, &rig.signer, 0, rank);
+    rig.put(&descendant);
+    let mut stored = parent.clone();
+    ancestor(&mut stored);
+    for frame in [&stored, &descendant] {
+        rig.clock
+            .put_global_clock_frame_candidate(frame, &crate::cw_global_seams::NoopTxn)
+            .unwrap();
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    let pipeline = sequenced_pipeline(&rig, &parent, &ready);
+    ([parent, descendant], rig, pipeline, ready)
+}
+
+/// After a restart only the store knows that a descendant finalized frame 1.
+/// The worker publishes it once its application frames are ingested; until
+/// then no proposal or vote may execute it without them.
+#[test]
+fn a_restarted_archive_waits_for_a_frame_its_durable_descendant_finalized() {
+    let ([parent, descendant], rig, pipeline, ready) = restarted_below_a_durable_descendant(|_| {});
+    let expected = Fixture::new(Some(rig.signer.public_key()));
+    expected.source.materialize(&parent).unwrap();
+    let context = rig.context(&parent);
+    let child = state_frame(&expected.source, 2, context.view, context.parent);
+    let seam = rig.seam(&parent).with_publication_priority(Duration::ZERO);
+    assert!(
+        matches!(pipeline.step(1), FinalizationStep::Retry(_)),
+        "frame 1 waits for its application frames"
+    );
+    assert_eq!(pipeline.queued(), 0, "nothing was queued in this process");
+    assert_eq!(
+        rig.executor.sequenced_publication_wait(1),
+        Some((0, 2)),
+        "IMPLIED-NOT-NOTED: the archive does not know that frame 2 is final"
+    );
+    assert!(vote_on(&seam, context, &child).is_err(), "the vote waits");
+    assert!(
+        seam.propose_with_context(context).is_none(),
+        "the proposal waits"
+    );
+
+    ready.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        pipeline.step(1),
+        FinalizationStep::Published { .. }
+    ));
+    // Frame 1 carries no certificate of its own, so frame 2 is not published
+    // atomically over it: the worker executes it in place.
+    let step = (0..8)
+        .map(|_| pipeline.step(2))
+        .find(|step| !matches!(step, FinalizationStep::Retry(_)));
+    assert!(matches!(step, Some(FinalizationStep::Legacy)), "{step:?}");
+    rig.source.materialize(&descendant).unwrap();
+    assert!(pipeline.finish_legacy(&descendant));
+    assert_eq!(rig.executor.sequenced_publication_wait(3), None);
+    expected.source.materialize(&descendant).unwrap();
+    let context = rig.context(&descendant);
+    let child = state_frame(&expected.source, 3, context.view, context.parent);
+    let seam = rig.seam(&descendant);
+    assert_eq!(vote_on(&seam, context, &child), Ok(true));
+    assert!(seam.propose_with_context(context).is_some());
+}
+
+/// A descendant above a chain that fails authentication never publishes, so
+/// it must hold no proposal or vote: they would wait for ever.
+#[test]
+fn a_descendant_whose_chain_is_rejected_holds_nothing() {
+    let ([parent, _], rig, pipeline, ready) = restarted_below_a_durable_descendant(|stored| {
+        stored.requests.clear();
+    });
+    for ingested in [false, true] {
+        ready.store(ingested, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert!(!matches!(
+                pipeline.step(1),
+                FinalizationStep::Published { .. } | FinalizationStep::Legacy
+            ));
+        }
+        assert_eq!(
+            rig.executor.sequenced_publication_wait(1),
+            None,
+            "REJECTED-HOLDS: proposals and votes wait for a frame that never publishes"
+        );
+    }
+    let seam = rig.seam(&parent);
+    assert!(seam.propose_with_context(rig.context(&parent)).is_some());
+}
+
 /// A finalized frame whose ingest does not finish in time may still change
 /// what the execution read: the proposal is discarded, and the next waits for
 /// that frame to publish.
@@ -2277,7 +2539,7 @@ fn a_leader_holding_only_its_finalized_parents_certificate_proposes_on_the_publi
     let pipeline = Arc::new(pipeline.with_sequenced_ingest({
         let crdt = rig.source.hypergraph.clone();
         let done = std::sync::atomic::AtomicBool::new(false);
-        Arc::new(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
+        sequenced(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
             if !done.swap(true, Ordering::SeqCst) {
                 let (location, value) = app_data(2);
                 crdt.add_vertex(&location, &value)?;

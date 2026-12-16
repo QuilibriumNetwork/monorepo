@@ -3,6 +3,7 @@
 //! an execution receipt. Canonical crash recovery/finalization is separate.
 use super::*;
 use crate::frame_validator::GlobalFrameVerifier;
+use crate::global_finalization::IngestMarks;
 use crate::leader_provider::GlobalLeaderProvider;
 use quil_consensus::leader_provider::LeaderProvider;
 use quil_cw_consensus::adapters::{digest_from_identity, BlockStore, Digest, ProposalContext};
@@ -215,13 +216,10 @@ pub struct GlobalParentExecutor {
     /// Highest frame whose certified finalization waits to be published here
     /// ([`Self::note_finalized`]).
     finalized: std::sync::atomic::AtomicU64,
-    /// Finalization materializes the application frames each GLOBAL frame
-    /// sequences before executing it ([`Self::sequence_with_ingest`]).
-    sequenced: AtomicBool,
-    /// The frame whose application frames finalization is ingesting, or 0.
-    ingesting: std::sync::atomic::AtomicU64,
-    /// Highest frame whose application frames finalization has ingested.
-    ingested: std::sync::atomic::AtomicU64,
+    /// The marks of the ingest that materializes the application frames each
+    /// GLOBAL frame sequences before executing it
+    /// ([`Self::sequence_with_ingest`]).
+    ingest: std::sync::OnceLock<Arc<IngestMarks>>,
     /// Seat parts a test has the execution of the ancestor of each one's
     /// frame report besides its own ([`Self::plant_seat_parts`]).
     #[cfg(test)]
@@ -259,27 +257,6 @@ struct ExecutedBaseKey {
     state: ParentState,
     /// `None` where publication does not ingest application frames first.
     application: Option<Arc<ApplicationState>>,
-}
-
-/// A running sequenced ingest ([`GlobalParentExecutor::begin_ingest`]).
-pub(crate) struct RunningIngest<'a> {
-    executor: &'a GlobalParentExecutor,
-    number: u64,
-}
-
-impl RunningIngest<'_> {
-    /// Every application frame it needs is committed.
-    pub(crate) fn complete(self) {
-        self.executor
-            .ingested
-            .fetch_max(self.number, Ordering::SeqCst);
-    }
-}
-
-impl Drop for RunningIngest<'_> {
-    fn drop(&mut self) {
-        self.executor.ingesting.store(0, Ordering::SeqCst);
-    }
 }
 
 /// A child of the kept execution, ready to execute the rest of an ancestry.
@@ -934,9 +911,7 @@ impl GlobalParentExecutor {
             authenticated: Default::default(),
             executed: Default::default(),
             finalized: std::sync::atomic::AtomicU64::new(0),
-            sequenced: AtomicBool::new(false),
-            ingesting: Default::default(),
-            ingested: Default::default(),
+            ingest: Default::default(),
             #[cfg(test)]
             planted: Default::default(),
         }
@@ -963,9 +938,10 @@ impl GlobalParentExecutor {
     /// Finalization brings this archive's application state to each GLOBAL
     /// frame's sequenced point before executing it
     /// ([`crate::global_finalization::GlobalFinalizationPipeline::with_sequenced_ingest`]);
-    /// see [`Self::sequenced_publication_wait`].
-    pub(crate) fn sequence_with_ingest(&self) {
-        self.sequenced.store(true, Ordering::Release);
+    /// see [`Self::sequenced_publication_wait`]. `marks` are that ingest's.
+    pub(crate) fn sequence_with_ingest(&self, marks: Arc<IngestMarks>) {
+        let kept = self.ingest.get_or_init(|| marks.clone());
+        debug_assert!(Arc::ptr_eq(kept, &marks), "one ingest per executor");
     }
 
     /// `Some((published, finalized))` while executing the parent `number`
@@ -982,7 +958,7 @@ impl GlobalParentExecutor {
     /// is finalized for executes as before: it may finalize only through the
     /// child, which waiting would never build.
     pub(crate) fn sequenced_publication_wait(&self, number: u64) -> Option<(u64, u64)> {
-        if !self.sequenced.load(Ordering::Acquire) {
+        if !self.sequences_with_ingest() {
             return None;
         }
         let published = self.source.last_materialized_frame();
@@ -990,29 +966,21 @@ impl GlobalParentExecutor {
         (number > published && finalized > published).then_some((published, finalized))
     }
 
-    /// Finalization starts to ingest the application frames `number`
-    /// sequences; it ends when the result is dropped.
-    pub(crate) fn begin_ingest(&self, number: u64) -> RunningIngest<'_> {
-        self.ingesting.store(number, Ordering::SeqCst);
-        RunningIngest {
-            executor: self,
-            number,
-        }
-    }
-
     /// Wait up to [`INGEST_SETTLE`] for the ingest of a finalized frame that
-    /// is running or about to run: `Some(frame)` when its application frames
-    /// may still be missing afterwards. The ingest needs no execution lease,
-    /// so it ends while the caller holds one; the ingest after it does not
-    /// start before the frame in between publishes, which needs the lease.
+    /// is running, whoever runs it, or about to run: `Some(frame)` when its
+    /// application frames may still be missing afterwards. The ingest needs no
+    /// execution lease, so it ends while the caller holds one; the ingest
+    /// after it does not start before the frame in between publishes, which
+    /// needs the lease.
     fn settle_ingest(&self) -> Option<u64> {
+        let marks = self.ingest.get()?;
         let started = Instant::now();
         loop {
-            // `ingesting` first: an ingest sets `ingested` before clearing it.
+            // `running` first: an ingest sets `done` before clearing it.
             // Finalization runs a frame's ingest again on every attempt to
             // publish it; once complete, that changes nothing.
-            let running = self.ingesting.load(Ordering::SeqCst);
-            let ingested = self.ingested.load(Ordering::SeqCst);
+            let running = marks.running();
+            let ingested = marks.done();
             let published = self.source.last_materialized_frame();
             let pending = self.finalized.load(Ordering::SeqCst).max(running);
             if pending <= ingested.max(published) {
@@ -1058,10 +1026,10 @@ impl GlobalParentExecutor {
                 (None, None) => return None,
             },
         };
-        let finalized = [&self.finalized, &self.ingested]
-            .map(|frame| frame.load(Ordering::SeqCst))
-            .into_iter()
-            .fold(self.source.last_materialized_frame(), u64::max);
+        let finalized = self
+            .finalized_frame()
+            .max(self.ingest.get().map_or(0, |marks| marks.done()))
+            .max(self.source.last_materialized_frame());
         Some((finalized, why))
     }
 
@@ -1079,7 +1047,7 @@ impl GlobalParentExecutor {
     /// GLOBAL frame here ([`Self::sequence_with_ingest`]): a private execution
     /// of a finalized frame before its publication then differs from it.
     pub(crate) fn sequences_with_ingest(&self) -> bool {
-        self.sequenced.load(Ordering::Acquire)
+        self.ingest.get().is_some()
     }
 
     /// The highest GLOBAL frame published here.
@@ -1090,6 +1058,11 @@ impl GlobalParentExecutor {
     /// The finalization pipeline holds `number`'s certified finalization.
     pub(crate) fn note_finalized(&self, number: u64) {
         self.finalized.fetch_max(number, Ordering::AcqRel);
+    }
+
+    /// The highest frame noted as finalized ([`Self::note_finalized`]).
+    pub(crate) fn finalized_frame(&self) -> u64 {
+        self.finalized.load(Ordering::SeqCst)
     }
 
     /// `number` is finalized but not yet published here. Executing it

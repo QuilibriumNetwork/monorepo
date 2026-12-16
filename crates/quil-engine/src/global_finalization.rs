@@ -14,6 +14,7 @@
 //! published; the node then relies on peers' canonical frames.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -195,11 +196,85 @@ struct State {
     rejected: BTreeSet<(u64, Vec<u8>)>,
 }
 
+/// Which GLOBAL frame's application frames an archive is ingesting, for the
+/// proposals and votes that execute beside it
+/// ([`GlobalParentExecutor::application_changed`]).
+#[derive(Default)]
+pub(crate) struct IngestMarks {
+    /// The frame whose ingest is running, or 0.
+    running: AtomicU64,
+    /// Highest frame whose ingest is complete.
+    done: AtomicU64,
+}
+
+impl IngestMarks {
+    pub(crate) fn running(&self) -> u64 {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn done(&self) -> u64 {
+        self.done.load(Ordering::SeqCst)
+    }
+}
+
+/// Clears [`IngestMarks::running`], also when the ingest unwinds.
+struct RunningIngest<'a>(&'a IngestMarks);
+
+impl Drop for RunningIngest<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(0, Ordering::SeqCst);
+    }
+}
+
 /// Brings an archive's application state to the point the GLOBAL frame about
 /// to execute requires: every shard's frames through the highest one the frame
 /// references. `Ok(false)` while a needed application frame is missing.
-pub type SequencedIngest =
-    Arc<dyn Fn(&GlobalFrame) -> quil_types::error::Result<bool> + Send + Sync>;
+///
+/// Call it like the closure it holds. Every call is marked while it runs,
+/// whoever makes it and whether or not a pipeline exists yet: the pipeline,
+/// and the catch-up worker for a canonical record. Calls must not overlap,
+/// since the first to end would clear the mark of the other. They cannot: one
+/// worker makes them all, and the startup replay before it ends before that
+/// worker and GLOBAL consensus start.
+#[derive(Clone)]
+pub struct SequencedIngest {
+    run: Arc<IngestFn>,
+    marks: Arc<IngestMarks>,
+}
+
+type IngestFn = dyn Fn(&GlobalFrame) -> Result<bool> + Send + Sync;
+
+impl SequencedIngest {
+    pub fn new(ingest: impl Fn(&GlobalFrame) -> Result<bool> + Send + Sync + 'static) -> Self {
+        let marks = Arc::new(IngestMarks::default());
+        let run = {
+            let marks = marks.clone();
+            move |frame: &GlobalFrame| {
+                let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                marks.running.store(number, Ordering::SeqCst);
+                let _running = RunningIngest(&marks);
+                let ingested = ingest(frame);
+                if matches!(ingested, Ok(true)) {
+                    // Before the mark clears: a reader takes that one first.
+                    marks.done.fetch_max(number, Ordering::SeqCst);
+                }
+                ingested
+            }
+        };
+        Self {
+            run: Arc::new(run),
+            marks,
+        }
+    }
+}
+
+impl std::ops::Deref for SequencedIngest {
+    type Target = IngestFn;
+
+    fn deref(&self) -> &IngestFn {
+        self.run.as_ref()
+    }
+}
 
 pub struct GlobalFinalizationPipeline {
     executor: Arc<GlobalParentExecutor>,
@@ -235,8 +310,8 @@ impl GlobalFinalizationPipeline {
     /// execute them without it
     /// ([`GlobalParentExecutor::sequenced_publication_wait`]).
     pub fn with_sequenced_ingest(mut self, ingest: SequencedIngest) -> Self {
+        self.executor.sequence_with_ingest(ingest.marks.clone());
         self.sequenced_ingest = Some(ingest);
-        self.executor.sequence_with_ingest();
         self
     }
 
@@ -248,13 +323,7 @@ impl GlobalFinalizationPipeline {
         let _section =
             quil_types::thread_probe::section(quil_types::thread_probe::Section::SequencedIngest);
         let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
-        let running = self.executor.begin_ingest(number);
         let ingested = ingest(frame);
-        if matches!(ingested, Ok(true)) {
-            running.complete();
-        } else {
-            drop(running);
-        }
         self.note_retry(INGEST, number, ingested.as_ref().err(), Instant::now());
         ingested.unwrap_or(false)
     }
@@ -494,6 +563,11 @@ impl GlobalFinalizationPipeline {
         if let Ok(latest) = self.clock.get_latest_global_clock_frame() {
             if latest.header.is_some_and(|h| h.frame_number >= next) {
                 return self.legacy(next, &frame, "canonical clock is ahead of execution");
+            }
+        }
+        if let Some((chain, descendant)) = implied.as_ref() {
+            if let Err(error) = self.note_implied(&frame, chain, descendant) {
+                return self.reject(next, frame, error);
             }
         }
         if !self.ingest_before(&frame) {
@@ -738,6 +812,33 @@ impl GlobalFinalizationPipeline {
         let frame = chain.pop()?;
         chain.reverse();
         Some((frame, chain, descendant))
+    }
+
+    /// Have proposals and votes wait for every frame through `descendant`, as
+    /// for one queued here. After a restart only the candidate store holds it;
+    /// unnoted, they executed `frame` without its application frames.
+    ///
+    /// The chain is authenticated first. The note never falls and rejecting
+    /// `frame` does not reject `descendant`, so noting one whose chain is later
+    /// rejected would hold every proposal and vote for ever. Once authentic,
+    /// each frame through it publishes, atomically or by the legacy
+    /// materializer, and the wait ends.
+    fn note_implied(
+        &self,
+        frame: &GlobalFrame,
+        chain: &[GlobalFrame],
+        descendant: &GlobalFrame,
+    ) -> Result<()> {
+        let top = descendant.header.as_ref().map_or(0, |h| h.frame_number);
+        if self.executor.finalized_frame() < top {
+            self.executor.authenticate_for_legacy(
+                frame,
+                Some((chain, descendant)),
+                &self.verifier,
+            )?;
+            self.executor.note_finalized(top);
+        }
+        Ok(())
     }
 
     /// A certified candidate the finalizer persisted before a restart or a

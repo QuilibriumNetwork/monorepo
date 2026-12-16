@@ -2448,14 +2448,12 @@ impl FrameMaterializer {
     /// refresh succeeded; failures retry the pass on the next frame.
     ///
     /// `commit_frame` already ran earlier this frame (before the pass), so
-    /// the writes live only in the CRDT's in-memory global-shard tree. A plain
-    /// re-commit would hit the same-frame idempotency cache and SKIP the
-    /// now-dirty shard, so they would never reach RocksDB — the background
-    /// refresh_from_store would then revert the cache and the same pass would
-    /// repeat every frame (no visible effect). Invalidate the global intrinsic
-    /// shard's cached frame commit, re-commit (only that dirty shard
-    /// recomputes; others stay cached), then refresh so the registry cache +
-    /// shard summaries reflect the writes.
+    /// the writes are only staged in the CRDT. Until they are committed, the
+    /// background refresh_from_store would revert the cache and the same pass
+    /// would repeat every frame (no visible effect). Commit the frame again: a
+    /// commit writes each shard with staged writes, also when this frame
+    /// number has a recorded root, which is deleted first. Then refresh so the
+    /// registry cache + shard summaries reflect the writes.
     fn persist_registry_pass(
         &self,
         frame_number: u64,
