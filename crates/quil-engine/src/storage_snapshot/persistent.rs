@@ -96,29 +96,34 @@ const RELABEL: &str = "relabel";
 /// A sector's certificate proof made without labels kept failed, as a
 /// certificate whose columns differ from its labels fails it (2026-11-20:
 /// below the labels' disk floor such a sector labelled itself again at
-/// every poll to fail the same proof). It is labelled again once, as kept
-/// labels found damaged are, and takes the certificate its labels give;
-/// one whose labels give that same certificate is given up.
+/// every poll to fail the same proof), or one opened from labels kept
+/// failed the check GLOBAL applies, as labels wrong when made fail it. It
+/// is labelled again once, as kept labels found damaged are, and takes the
+/// certificate its labels give; one whose next proof fails too, before any
+/// was made, is given up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Relabel {
     /// Labelled again ([`initialize`]) before any other proof.
     Asked = 0,
-    /// Labelled again to this same certificate: one more failed proof
-    /// gives it up.
+    /// Labelled again, to the same certificate or another: one more
+    /// failed proof gives it up.
     Done = 1,
-    /// No proof is made for it without labels kept: it is set up again at
-    /// each poll, so its labels are kept once there is room for them, and
-    /// it is proven from them.
+    /// Not labelled again in a failed proof's turn, and no proof is made
+    /// for it without labels kept: it is set up again ([`setup_due`]), so
+    /// its labels are kept once there is room for them, and it is proven
+    /// from them. Kept labels that fail it are discarded, so it is
+    /// labelled at most once an epoch until they are made right.
     GivenUp = 2,
 }
 
 /// What moves a sector's [`Relabel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelabelEvent {
-    /// Its certificate proof made without labels kept failed.
-    UnkeptProofFailed,
-    /// It was labelled again, to the same certificate or to another.
-    Relabelled { same: bool },
+    /// Its certificate proof failed: made without labels kept, or opened
+    /// from labels kept that are not the sector's.
+    ProofFailed,
+    /// It was labelled again, to the same certificate or another.
+    Relabelled,
     /// A certificate proof for it was made, with labels kept or not.
     Proven,
 }
@@ -141,12 +146,11 @@ impl Relabel {
     fn after(state: Option<Relabel>, event: RelabelEvent) -> Option<Relabel> {
         match (state, event) {
             (_, RelabelEvent::Proven) => None,
-            (None, RelabelEvent::UnkeptProofFailed) => Some(Relabel::Asked),
-            (Some(Relabel::Done), RelabelEvent::UnkeptProofFailed) => Some(Relabel::GivenUp),
-            (Some(Relabel::Asked), RelabelEvent::Relabelled { same: true }) => Some(Relabel::Done),
-            (Some(Relabel::Asked), RelabelEvent::Relabelled { same: false }) => None,
-            // No proof without labels kept is made while asked or given up,
-            // and only an asked sector is labelled again for its state.
+            (None, RelabelEvent::ProofFailed) => Some(Relabel::Asked),
+            (Some(Relabel::Done), RelabelEvent::ProofFailed) => Some(Relabel::GivenUp),
+            (Some(Relabel::Asked), RelabelEvent::Relabelled) => Some(Relabel::Done),
+            // A failed proof leaves an asked or given up sector so, and
+            // only an asked one is labelled again for its state.
             (state, _) => state,
         }
     }
@@ -844,14 +848,12 @@ fn initialize_with_progress(
     #[cfg(test)]
     tests::before_save(&sector.dir);
     sector.save()?;
-    // Labelled again for a proof that failed: it is proven from the
-    // certificate its labels give, and given up should that same one fail.
-    if let Some(old) = previous.filter(|old| old.relabel() == Some(Relabel::Asked)) {
-        let same = old.cert == sector.cert;
-        sector.set_relabel(Relabel::after(
-            Some(Relabel::Asked),
-            RelabelEvent::Relabelled { same },
-        ))?;
+    // Labelled again after a proof that failed: its state goes on with the
+    // certificate its labels give, until a proof is made. Left with the old
+    // one, labels wrong another way each time would never give it up, and
+    // given up it would be labelled more than once an epoch.
+    if let Some(state) = previous.and_then(|old| old.relabel()) {
+        sector.set_relabel(Relabel::after(Some(state), RelabelEvent::Relabelled))?;
     }
     Ok(sector)
 }
@@ -885,15 +887,15 @@ fn label_unkept(
 
 /// A sector's certificate proof made without labels kept failed with
 /// `error`: the sector is labelled again once before another proof, and
-/// given up when its labels, made again, gave that same certificate
-/// ([`Relabel`]). Should that not be written, neither is done until it is
-/// ([`UNMARKED`]). The error, as the proof's caller reports it.
+/// given up when one fails after that ([`Relabel`]). Should that not be
+/// written, neither is done until it is ([`UNMARKED`]). The error, as the
+/// proof's caller reports it.
 fn unkept_proof_failed(sector: &Sector, target: u64, error: String) -> String {
     let id = hex::encode(sector.cert.sector);
-    let relabel = match sector.relabel_event(RelabelEvent::UnkeptProofFailed) {
+    let relabel = match sector.relabel_event(RelabelEvent::ProofFailed) {
         Ok(relabel) => relabel,
         Err(marked) => {
-            let relabel = Relabel::after(sector.relabel(), RelabelEvent::UnkeptProofFailed);
+            let relabel = Relabel::after(sector.relabel(), RelabelEvent::ProofFailed);
             if let Some(relabel) = relabel {
                 sector.hold_unmarked(relabel);
             }
@@ -912,8 +914,8 @@ fn unkept_proof_failed(sector: &Sector, target: u64, error: String) -> String {
             action = "free disk space above the labels' floor so its labels are kept, and \
                       check this node's disk and memory if this recurs",
             "an uncertified sector labelled again failed its certificate proof made without \
-             labels kept once more, with the same certificate; no proof is made for it until \
-             its labels are kept, which is tried at each poll");
+             labels kept once more; no proof is made for it until its labels are kept, which \
+             is tried at each poll");
     } else {
         warn!(epoch = target, sector = %id, nodes = sector.cert.n, %error, scope = "local",
             action = "check this node's disk and its kernel log for I/O errors if this recurs",
@@ -922,6 +924,38 @@ fn unkept_proof_failed(sector: &Sector, target: u64, error: String) -> String {
              once and takes the certificate its labels give");
     }
     error
+}
+
+/// The labels kept for a sector fail, with `error`, the check GLOBAL
+/// applies to the seal opened from them, though they match its certificate:
+/// they were wrong when made. What its caller does with them, by the state
+/// this leaves ([`Relabel`]): asked, they are discarded and the sector is
+/// labelled again in the proof's turn; given up, they are discarded and the
+/// turn is spent, so it is labelled again ([`UnkeptStep::KeepLabels`]) in a
+/// later epoch. `None` when that could not be written: they are left, so no
+/// relabel goes uncounted, and checked again next epoch.
+fn kept_labels_wrong(sector: &Sector, target: u64, error: &str) -> Option<Relabel> {
+    let marked = sector.relabel_event(RelabelEvent::ProofFailed);
+    let next = match &marked {
+        Ok(Some(Relabel::GivenUp)) => "labelled again already, it is given up: they are \
+             discarded, and it is labelled again at most once an epoch, once there is room to \
+             keep its labels, until they pass"
+            .to_owned(),
+        Ok(_) => "they are discarded and the sector is labelled again once, then proven with \
+                  the certificate its new labels give"
+            .to_owned(),
+        Err(marked) => format!(
+            "that could not be written ({marked}), so it is not labelled again yet and its \
+             labels are checked again next epoch"
+        ),
+    };
+    warn!(epoch = target, sector = %hex::encode(sector.cert.sector), nodes = sector.cert.n,
+        %error, %next, scope = "local",
+        action = "check this node's memory and disk if this recurs: the sector is certified \
+                  once its labels are made right",
+        "an uncertified sector's kept labels fail the check GLOBAL applies to its proof, as \
+         labels wrong when made do; no proof is sent from them");
+    marked.ok().flatten()
 }
 
 /// Write a sector's last layer whole, or leave the one there. Up to 2 GiB:
@@ -2659,6 +2693,15 @@ pub(crate) fn poll_sector_certificates(
                         let Some(turn) = setup_turn(store, &sector.dir, prove, current)? else {
                             return Ok(());
                         };
+                        // A relabel ahead of this job in the lane may have
+                        // saved another certificate since the poll: the last
+                        // layer and kept labels are that one's now, not
+                        // damaged. The next poll goes on from it.
+                        let saved = Sector::load(sector.dir.clone())?;
+                        if saved.is_none_or(|saved| saved.cert != sector.cert) {
+                            turn.end(&Ok(()), |_| true);
+                            return Ok(());
+                        }
                         let _memory = crate::storage_jobs::reserve(
                             proof::labelling_peak_bytes(sector.cert.n, &sector.cert.params())
                                 .saturating_add(400 << 20),
@@ -2771,6 +2814,33 @@ pub(crate) fn poll_sector_certificates(
                             }
                             plain => plain?,
                         };
+                        // Kept labels are checked above only against their
+                        // own commitment. What GLOBAL checks is checked here,
+                        // by hashing alone, before the costly proof: labels
+                        // wrong when made give one it refuses at every send.
+                        if let Some(kept) = kept {
+                            if let Err(error) =
+                                proof::verify_seal(&statement, &plain, &params, sector::CHALLENGES)
+                            {
+                                let state = kept_labels_wrong(&sector, target, &error);
+                                if state.is_some() {
+                                    drop(kept);
+                                    store.for_profile(sector.cert.profile).discard_damaged(
+                                        kept_epoch,
+                                        &member,
+                                        &sector.cert.sector,
+                                        sector.cert.n,
+                                    );
+                                }
+                                // The relabel takes the turn over. Given up,
+                                // the turn is spent: labelled next epoch.
+                                if state == Some(Relabel::Asked) {
+                                    let dir = sector.dir.clone();
+                                    relabel_in_turn(store, &member, dir, turn)?;
+                                }
+                                return Err(QuilError::InvalidArgument(error));
+                            }
+                        }
                         let made =
                         quil_execution::global_intrinsic::persistent_storage::prove_certificate(
                             &member,
@@ -3637,7 +3707,7 @@ mod tests {
         println!("REACH sector-floor");
         let (now, whole) = (pending.now(), &pending.sector);
         assert!(
-            now.cert == whole.cert && !whole.dir.join(RELABEL).exists(),
+            now.cert == whole.cert && now.relabel() == Some(Relabel::Done),
             "UNKEPT-RELABEL: a sector failing its proof without labels kept did not take the \
              certificate its labels give (RELABEL-IN-TURN)"
         );
@@ -3650,8 +3720,8 @@ mod tests {
     }
 
     /// A sector whose proof made without labels kept fails again after it
-    /// was labelled again to the same certificate is given up: neither
-    /// labelled nor proven again while no labels are kept for it.
+    /// was labelled again is given up: neither labelled nor proven again
+    /// while no labels are kept for it.
     #[test]
     fn a_sector_failing_its_proof_again_after_labelled_again_is_given_up() {
         gates(true);
@@ -4673,6 +4743,12 @@ mod tests {
                 && wrong_label_reports(&logs, &id, "labelled again once") == 1,
             "KEPT-WRONG-LOG: its new labels are not kept, or no one line said what comes next"
         );
+        assert_eq!(
+            now.relabel(),
+            Some(Relabel::Done),
+            "KEPT-WRONG-ONCE: labelled again to another certificate, it would be labelled again \
+             at each failure, never given up"
+        );
         // Its old certificate's precommit holds its slot for two epochs;
         // then the new one's is committed and it is proven.
         let frame = 1503 * quil_types::consensus::epoch_length_frames() + 20;
@@ -4941,24 +5017,19 @@ mod tests {
     #[test]
     fn a_relabel_state_moves_as_its_table_says() {
         use Relabel::{Asked, Done, GivenUp};
-        use RelabelEvent::{Proven, Relabelled, UnkeptProofFailed};
-        let (same, other) = (Relabelled { same: true }, Relabelled { same: false });
+        use RelabelEvent::{ProofFailed, Proven, Relabelled};
         let moves = [
-            (None, UnkeptProofFailed, Some(Asked)),
-            (None, same, None),
-            (None, other, None),
+            (None, ProofFailed, Some(Asked)),
+            (None, Relabelled, None),
             (None, Proven, None),
-            (Some(Asked), UnkeptProofFailed, Some(Asked)),
-            (Some(Asked), same, Some(Done)),
-            (Some(Asked), other, None),
+            (Some(Asked), ProofFailed, Some(Asked)),
+            (Some(Asked), Relabelled, Some(Done)),
             (Some(Asked), Proven, None),
-            (Some(Done), UnkeptProofFailed, Some(GivenUp)),
-            (Some(Done), same, Some(Done)),
-            (Some(Done), other, Some(Done)),
+            (Some(Done), ProofFailed, Some(GivenUp)),
+            (Some(Done), Relabelled, Some(Done)),
             (Some(Done), Proven, None),
-            (Some(GivenUp), UnkeptProofFailed, Some(GivenUp)),
-            (Some(GivenUp), same, Some(GivenUp)),
-            (Some(GivenUp), other, Some(GivenUp)),
+            (Some(GivenUp), ProofFailed, Some(GivenUp)),
+            (Some(GivenUp), Relabelled, Some(GivenUp)),
             (Some(GivenUp), Proven, None),
         ];
         for (state, event, after) in moves {
