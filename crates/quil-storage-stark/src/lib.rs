@@ -10,4 +10,6 @@ mod poseidon;
 pub mod seal;
 
 #[cfg(test)]
+mod build_costs;
+#[cfg(test)]
 mod tests;
