@@ -4839,14 +4839,14 @@ mod tests {
     // re-materialize (no double-mint / no under-mint).
     //
     // These tests exercise the REAL materialize order, because the defect
-    // lives in that order's interaction with the same-frame commit cache:
-    //   1. crdt.commit(N) [pre-reward: caches frame-N root]
-    //   2. apply_reward(N) + state.commit [drains reward INTO the CRDT tree
-    //                                       → the global-intrinsic tree is
-    //                                       now DIRTY, but its frame-N root is
-    //                                       already cached]
-    //   3. crdt.commit_with_global_cursor(N) [cursor batch — MUST also flush
-    //                                           the dirty reward nodes, or the
+    // lives in frame N being committed twice:
+    //   1. crdt.commit(N) [pre-reward: records the frame-N root]
+    //   2. apply_reward(N) + state.commit [stages the reward writes in the
+    //                                       CRDT, after the frame-N root was
+    //                                       recorded]
+    //   3. crdt.commit_with_global_cursor(N) [cursor batch — commits every
+    //                                           shard with staged writes. It
+    //                                           MUST include the reward, or the
     //                                           cursor certifies rewards that
     //                                           only reach disk in a LATER,
     //                                           cursor-free commit → under-mint]
@@ -5025,14 +5025,12 @@ mod tests {
 
     /// THE critical test: frame N's reward-tree NODES must land durably in
     /// the SAME `db.write` as `cursor = N`. Reproduces the exact production
-    /// order — a pre-reward `commit(N)` caches frame N's (real, 74-byte)
-    /// global-intrinsic root, then the reward mutates that same tree, then
-    /// `commit_with_global_cursor(N)` runs. The same-frame cache would
-    /// otherwise let the guard skip the DIRTY reward tree, leaving the reward
-    /// to reach disk only in a later cursor-free commit (under-mint on crash).
-    ///
-    /// FAILS on the pre-fix code (reload sees 1·share), PASSES after the fix
-    /// (reload sees 2·share).
+    /// order — a pre-reward `commit(N)` records frame N's global-intrinsic
+    /// root, then the reward stages writes to that same tree, then
+    /// `commit_with_global_cursor(N)` runs. It commits what is staged, whatever
+    /// root frame N has recorded. A commit that trusted the recorded root
+    /// would leave the reward to reach disk only in a later cursor-free commit
+    /// (under-mint on crash): the reload would see 1·share, not 2·share.
     #[test]
     fn cursor_commit_flushes_dirty_reward_nodes_atomically() {
         let tmp = tempfile::TempDir::new().unwrap();
