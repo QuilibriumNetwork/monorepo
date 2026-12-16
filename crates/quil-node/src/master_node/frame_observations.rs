@@ -2,7 +2,10 @@
 //! either production or a stall; a failed or skipped read within a run is not,
 //! as the next good read counts the frames the committed head advanced across
 //! it (up to `MAX_SPAN`). This cache is not consensus state.
-use quil_types::proto::node::{FrameCadence, FrameWindow};
+use quil_types::{
+    consensus::ideal_frame_time_ms_at,
+    proto::node::{FrameCadence, FrameWindow},
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{BufReader, BufWriter, Read, Write},
@@ -20,6 +23,14 @@ const MAGIC: &[u8; 8] = b"QFRAME01";
 /// read failing at that moment must not drop the jump; a longer outage
 /// stays a gap.
 const MAX_SPAN: u64 = 600;
+/// GLOBAL frames advancing at more than this many times the protocol's frame
+/// interval are a head catching up, not production. The leader paces frames to
+/// the interval; the margin is what a one-minute sample still holds when the
+/// head resumes after a gap in receipt of up to three minutes.
+const CATCH_UP_MARGIN: u64 = 4;
+/// A GLOBAL catch-up has ended once no sample has exceeded the bound for this
+/// long, so one that pauses logs a single line.
+const CATCH_UP_QUIET: u64 = 300;
 
 pub(super) fn unix_seconds() -> u64 {
     SystemTime::now()
@@ -42,9 +53,35 @@ struct Series {
     /// which still counts from the last good one.
     missed: bool,
 }
+/// Whether the GLOBAL head advanced from `a` to `b` faster than GLOBAL
+/// produces frames.
+fn is_global_catch_up(a: &Sample, b: &Sample) -> bool {
+    let interval_ms = ideal_frame_time_ms_at(a.frame).min(ideal_frame_time_ms_at(b.frame));
+    (b.frame - a.frame).saturating_mul(interval_ms)
+        > (b.at - a.at).saturating_mul(1000 * CATCH_UP_MARGIN)
+}
+/// What one GLOBAL catch-up leaves out of the frame rate.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CatchUp {
+    frames: u64,
+    seconds: u64,
+    last_at: u64,
+}
+impl CatchUp {
+    pub fn emit(&self) {
+        tracing::info!(
+            frames = self.frames,
+            seconds = self.seconds,
+            frames_per_minute = self.frames.saturating_mul(60) / self.seconds.max(1),
+            "GLOBAL head caught up; these frames are left out of the GLOBAL frame rate"
+        );
+    }
+}
 #[derive(Default, Debug)]
 pub(super) struct Observations {
     series: BTreeMap<Vec<u8>, Series>,
+    /// The GLOBAL catch-up of this run not yet logged.
+    catch_up: Option<CatchUp>,
 }
 
 impl Observations {
@@ -128,16 +165,36 @@ impl Observations {
                 && last.generation == generation
                 && frame >= last.frame
         });
-        series.samples.push_back(Sample {
+        let sample = Sample {
             at: now,
             frame,
             generation,
             continuous,
-        });
+        };
+        if let Some(last) = series
+            .samples
+            .back()
+            .filter(|last| filter.is_empty() && continuous && is_global_catch_up(last, &sample))
+        {
+            let catch_up = self.catch_up.get_or_insert(CatchUp {
+                frames: 0,
+                seconds: 0,
+                last_at: now,
+            });
+            catch_up.frames = catch_up.frames.saturating_add(frame - last.frame);
+            catch_up.seconds += now - last.at;
+            catch_up.last_at = now;
+        }
+        series.samples.push_back(sample);
         series.runtime_last = Some(now);
         while series.samples.len() > MAX_SAMPLES {
             series.samples.pop_front();
         }
+    }
+    /// The GLOBAL catch-up that ended, once, for its log line.
+    pub fn finished_catch_up(&mut self, now: u64) -> Option<CatchUp> {
+        self.catch_up
+            .take_if(|c| now.saturating_sub(c.last_at) >= CATCH_UP_QUIET)
     }
     pub fn snapshot(&self, filter: &[u8], now: u64) -> Option<FrameCadence> {
         let series = self.series.get(filter)?;
@@ -155,7 +212,13 @@ impl Observations {
             let mut observed = 0;
             let mut advanced = 0u64;
             for (a, b) in series.samples.iter().zip(series.samples.iter().skip(1)) {
-                if a.at >= now.saturating_sub(seconds) && b.continuous {
+                // Judged here, not only when sampled: a cache an older build
+                // wrote holds its catch-ups as continuous samples. App shard
+                // heads legitimately jump.
+                if a.at >= now.saturating_sub(seconds)
+                    && b.continuous
+                    && !(filter.is_empty() && is_global_catch_up(a, b))
+                {
                     observed += b.at - a.at;
                     advanced = advanced.checked_add(b.frame - a.frame)?;
                 }
@@ -671,5 +734,107 @@ mod tests {
         }
         let c = o.snapshot(b"a", 1180).unwrap();
         assert!(c.hour.is_none() && c.day.is_none());
+    }
+
+    /// The GLOBAL head of a node restarted behind: a stale seed, the
+    /// catch-up within a minute, then two minutes at the 10s interval.
+    const CATCH_UP: [(u64, u64); 4] = [
+        (1000, 1_128_893),
+        (1060, 1_141_377),
+        (1120, 1_141_383),
+        (1180, 1_141_389),
+    ];
+    fn counted(o: &Observations, filter: &[u8], now: u64) -> Option<(u64, u64)> {
+        let cadence = o.snapshot(filter, now).expect("a fresh sample");
+        let read = |w: Option<FrameWindow>| w.map(|w| (w.observed_seconds, w.advanced_frames));
+        eprintln!("cadence read at {now}");
+        assert_eq!(read(cadence.hour), read(cadence.day));
+        read(cadence.hour)
+    }
+
+    #[test]
+    fn a_global_catch_up_is_not_counted_as_production() {
+        let mut o = Observations::default();
+        for (at, frame) in &CATCH_UP[..2] {
+            o.observe(&[], Some((*frame, 0)), *at);
+        }
+        assert_eq!(
+            counted(&o, &[], 1060),
+            None,
+            "catch_up_counted: a rate from the catch-up alone"
+        );
+        for (at, frame) in &CATCH_UP[2..] {
+            o.observe(&[], Some((*frame, 0)), *at);
+        }
+        assert_eq!(
+            counted(&o, &[], 1180),
+            Some((120, 12)),
+            "catch_up_counted: more than the normal frames"
+        );
+    }
+
+    #[test]
+    fn an_app_shard_jump_still_counts() {
+        let mut o = Observations::default();
+        for (at, frame) in CATCH_UP {
+            o.observe(b"a", Some((frame, 0)), at);
+        }
+        assert_eq!(
+            counted(&o, b"a", 1180),
+            Some((180, 12_496)),
+            "app_jump_dropped: an app shard's jump left out"
+        );
+    }
+
+    #[test]
+    fn a_catch_up_in_a_restored_cache_is_not_counted() {
+        // The file holds the jump as a continuous sample, as older builds
+        // wrote it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.bin");
+        let mut o = Observations::default();
+        for (at, frame) in CATCH_UP {
+            o.observe(&[], Some((frame, 0)), at);
+        }
+        o.save(&path, b"scope").unwrap();
+        let mut restored = Observations::load(&path, b"scope", 1300).unwrap();
+        assert!(restored.series[b"".as_slice()].samples[1].continuous);
+        restored.observe(&[], Some((1_141_401, 0)), 1300);
+        assert_eq!(
+            counted(&restored, &[], 1300),
+            Some((120, 12)),
+            "restored_catch_up_counted: more than the normal frames"
+        );
+    }
+
+    #[test]
+    fn a_global_catch_up_logs_once_and_a_late_head_never() {
+        // Two fast minutes, a pause, a third, then ten normal minutes.
+        let mut o = Observations::default();
+        let (mut now, mut frame) = (940, 1_000);
+        let mut lines = Vec::new();
+        for advance in [0, 5_000, 4_000, 0, 3_000].into_iter().chain([6; 10]) {
+            (now, frame) = (now + 60, frame + advance);
+            o.observe(&[], Some((frame, 0)), now);
+            o.observe(b"a", Some((frame, 0)), now);
+            lines.extend(o.finished_catch_up(now));
+        }
+        assert_eq!(
+            lines,
+            [CatchUp {
+                frames: 12_000,
+                seconds: 180,
+                last_at: 1_240
+            }],
+            "one line per catch-up"
+        );
+        // Three minutes without a frame, then all of them in one sample: the
+        // whole span counts and nothing is logged.
+        let mut o = Observations::default();
+        for (minute, frame) in [100, 100, 100, 100, 124, 130].into_iter().enumerate() {
+            o.observe(&[], Some((frame, 0)), 1_000 + minute as u64 * 60);
+        }
+        assert_eq!(counted(&o, &[], 1_300), Some((300, 30)));
+        assert_eq!(o.finished_catch_up(10_000), None);
     }
 }

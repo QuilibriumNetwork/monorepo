@@ -4245,6 +4245,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     }
                     let mut cache = state.lock().unwrap_or_else(|e| e.into_inner());
                     cache.observe(&[], Some((head.effective(), 0)), now);
+                    if let Some(catch_up) = cache.finished_catch_up(now) {
+                        catch_up.emit();
+                    }
                     for (i, filter) in filters.iter().enumerate() {
                         let head = heads
                             .as_ref()
