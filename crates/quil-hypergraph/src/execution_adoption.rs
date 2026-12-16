@@ -47,6 +47,22 @@ struct PreparedVertexNotification {
     overflowed: bool,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    static ON_FOREST_WAIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl HypergraphCrdt {
+    /// Runs `hook` once, on this thread, as its next
+    /// [`ExecutionCapture::await_forest_readers`] begins: with the locks the
+    /// wait keeps, and before its patience starts to run.
+    pub fn on_forest_wait_for_test(hook: impl FnOnce() + 'static) {
+        ON_FOREST_WAIT.set(Some(Box::new(hook)));
+    }
+}
+
 fn unavailable(message: &str) -> QuilError {
     QuilError::ExecutionUnavailable(message.into())
 }
@@ -86,6 +102,10 @@ impl ExecutionCapture<'_> {
     /// false, leaves the adoption's own bounded wait to decide.
     pub fn await_forest_readers(&self) -> bool {
         use quil_types::lock_patience::{Patience, FOREST_READER_PATIENCE};
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(hook) = ON_FOREST_WAIT.take() {
+            hook();
+        }
         Patience::for_duration(FOREST_READER_PATIENCE)
             .write(&self.source.forest)
             .is_some()
