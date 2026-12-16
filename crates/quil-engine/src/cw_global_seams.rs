@@ -2523,12 +2523,6 @@ mod ingress_tests {
         (digest, bytes)
     }
 
-    /// A committee member's block of zero-length requests decodes into one
-    /// `MessageRequest` per four wire bytes, on the thread that delivers
-    /// it. Peer ingress refuses a body carrying more bundles and requests
-    /// than a GLOBAL frame may before decoding it, and holds one within
-    /// that (one bundle and 99,999 requests), so the heap a member's block
-    /// costs here stays bounded by the frame limit, not its bytes.
     /// One line for a refusal that repeats with each proposal, not one each.
     #[test]
     fn a_repeated_proposal_refusal_is_one_line() {
@@ -2561,6 +2555,12 @@ mod ingress_tests {
         );
     }
 
+    /// A committee member's block of zero-length requests decodes into one
+    /// `MessageRequest` per four wire bytes, on the thread that delivers
+    /// it. Peer ingress refuses a body carrying more bundles and requests
+    /// than a GLOBAL frame may before decoding it, and holds one within
+    /// that (one bundle and 99,999 requests), so the heap a member's block
+    /// costs here stays bounded by the frame limit, not its bytes.
     #[test]
     fn a_member_block_past_the_frame_items_is_refused_before_decoding() {
         let proposer = Arc::new(GlobalSeamProposer::new(

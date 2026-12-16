@@ -57,6 +57,8 @@ const MAX_MATERIALIZE_RETRIES: u32 = 3;
 const MATERIALIZE: &str = "shard frame materialization (the cursor is held at the frame before)";
 const CLOCK_HEAD: &str = "shard clock head write (the frame is kept and written again)";
 const CLOCK_FINALIZED: &str = "finalized shard frame write";
+const CLOCK_IMPLIED: &str =
+    "write of a shard frame its certified descendant makes final (it waits for catch-up)";
 const COIN_DELIVERIES: &str = "coin delivery collection for a proposal";
 const SHARD_SNAPSHOT: &str = "shard root snapshot for sync clients";
 const OWN_STORE_SYNC: &str = "copy of the shard's data into the worker's own store";
@@ -6643,7 +6645,9 @@ impl AppConsensusEngine {
     }
 
     fn set_materialized_frame(&mut self, n: u64) {
-        bounded_warn::note_shard_retry(MATERIALIZE, &self.filter, n, None::<&QuilError>);
+        for duty in [MATERIALIZE, CLOCK_IMPLIED] {
+            bounded_warn::note_shard_retry(duty, &self.filter, n, None::<&QuilError>);
+        }
         let prev = self.last_materialized_frame;
         self.execution.materialized(n);
         self.last_materialized_frame = n;
@@ -12473,6 +12477,32 @@ impl AppConsensusEngine {
         .await;
     }
 
+    /// Stage `frame` in the shard clock store, in a transaction of its own.
+    fn stage_clock_frame(
+        &self,
+        selector: &[u8],
+        frame: &quil_types::proto::global::AppShardFrame,
+    ) -> Result<()> {
+        let txn = self.clock_store.new_transaction(false)?;
+        self.clock_store
+            .stage_shard_clock_frame(selector, frame, txn.as_ref())?;
+        txn.commit()
+    }
+
+    /// Commit the staged frame `frame_number` to the shard clock store, in a
+    /// transaction of its own.
+    fn commit_clock_frame(&self, selector: &[u8], frame_number: u64, backfill: bool) -> Result<()> {
+        let txn = self.clock_store.new_transaction(false)?;
+        self.clock_store.commit_shard_clock_frame(
+            &self.filter,
+            frame_number,
+            selector,
+            txn.as_ref(),
+            backfill,
+        )?;
+        txn.commit()
+    }
+
     /// [`Self::apply_implied_ancestors`] for the frames a finalized seal
     /// makes final (`AppSeamFinalizer::seal_implied`), whose last is the
     /// sealed checkpoint frame itself: committed before the seal is
@@ -12572,32 +12602,16 @@ impl AppConsensusEngine {
                 .map(|h| h.to_vec())
                 .unwrap_or_default();
             let committed = self
-                .clock_store
-                .new_transaction(false)
-                .ok()
-                .and_then(|txn| {
-                    self.clock_store
-                        .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
-                        .ok()?;
-                    txn.commit().ok()?;
-                    let txn = self.clock_store.new_transaction(false).ok()?;
-                    self.clock_store
-                        .commit_shard_clock_frame(
-                            &self.filter,
-                            frame_number,
-                            &selector,
-                            txn.as_ref(),
-                            true,
-                        )
-                        .ok()?;
-                    txn.commit().ok()
-                });
-            if committed.is_none() {
+                .stage_clock_frame(&selector, &frame)
+                .and_then(|()| self.commit_clock_frame(&selector, frame_number, true));
+            if let Err(error) = committed {
+                // Its end is the cursor's ([`Self::set_materialized_frame`]):
+                // the certified descendant stored next is no sign of it.
                 bounded_warn::note_shard_retry(
-                    CLOCK_FINALIZED,
+                    CLOCK_IMPLIED,
                     &self.filter,
                     frame_number,
-                    Some("the write transaction failed; later implied frames wait for catch-up"),
+                    Some(&error),
                 );
                 return;
             }
@@ -13035,44 +13049,16 @@ impl AppConsensusEngine {
         let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output)
             .map(|h| h.to_vec())
             .unwrap_or_default();
-        if let Ok(txn) = self.clock_store.new_transaction(false) {
-            if let Err(e) =
-                self.clock_store
-                    .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
-            {
-                bounded_warn::note_shard_retry(
-                    CLOCK_FINALIZED,
-                    &self.filter,
-                    frame_number,
-                    Some(&e),
-                );
-            } else {
-                let _ = txn.commit();
-            }
-        }
-        if let Ok(txn) = self.clock_store.new_transaction(false) {
-            if let Err(e) = self.clock_store.commit_shard_clock_frame(
-                &self.filter,
-                frame_number,
-                &selector,
-                txn.as_ref(),
-                false,
-            ) {
-                bounded_warn::note_shard_retry(
-                    CLOCK_FINALIZED,
-                    &self.filter,
-                    frame_number,
-                    Some(&e),
-                );
-            } else if txn.commit().is_ok() {
-                bounded_warn::note_shard_retry(
-                    CLOCK_FINALIZED,
-                    &self.filter,
-                    frame_number,
-                    None::<&QuilError>,
-                );
-            }
-        }
+        // The head commit is attempted whatever the stage did; the frame is
+        // stored only when both succeeded.
+        let staged = self.stage_clock_frame(&selector, &frame);
+        let committed = self.commit_clock_frame(&selector, frame_number, false);
+        bounded_warn::note_shard_retry(
+            CLOCK_FINALIZED,
+            &self.filter,
+            frame_number,
+            bounded_warn::joined([staged.err(), committed.err()].into_iter().flatten()).as_ref(),
+        );
 
         if frame_number <= self.last_materialized_frame || self.execution_engine.is_none() {
             // Already materialized (or nothing to apply); still (re)publish below.
@@ -33157,54 +33143,55 @@ mod tests {
         );
     }
 
-    /// A member built frame 3 on a notarized frame 2 that never finalized on
-    /// its own; 3's finalization makes 2 final. Otherwise GLOBAL halts
-    /// because no member ever commits 2.
-    #[tokio::test]
-    async fn a_certified_frame_brings_the_notarized_parent_it_makes_final() {
-        use prost::Message;
-        let build = |events| {
-            let private = [7; 57];
-            let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
-            let (manager, crdt) = app_test_manager();
-            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-            let deps = AppEngineDeps {
-                delivery_frame_source: None,
-                clock_store: clock.clone(),
-                global_anchor_store: None,
-                global_hypergraph: None,
-                prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
-                frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
-                message_collector: Arc::new(MessageCollector::new()),
-                fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
-                local_prover_address: vec![1; 32],
-                local_bls_pubkey: vec![],
-                bls_signer: Box::new(
-                    quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap(),
-                ),
-                reward_greedy: false,
-                min_active_provers_for_propose: 1,
-                coverage_publish: None,
-                hypergraph: Some(crdt),
-                storage_source_hypergraph: None,
-                topology: None,
-                execution_engine: Some(manager),
-                inclusion_prover: None,
-                kv_db: None,
-                db_config: Default::default(),
-                unified_cutover_hook: None,
-            };
-            let (engine, _handle) = AppConsensusEngine::new(
-                1,
-                quil_execution::domains::QUIL_TOKEN.to_vec(),
-                deps,
-                events,
-            );
-            (engine, clock)
+    /// An engine on the QUIL shard with the clock store it writes to.
+    fn engine_with_clock(
+        events: mpsc::UnboundedSender<AppEngineEvent>,
+    ) -> (
+        AppConsensusEngine,
+        Arc<quil_store::testing::InMemoryClockStore>,
+    ) {
+        let private = [7; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let (manager, crdt) = app_test_manager();
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let deps = AppEngineDeps {
+            delivery_frame_source: None,
+            clock_store: clock.clone(),
+            global_anchor_store: None,
+            global_hypergraph: None,
+            prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            message_collector: Arc::new(MessageCollector::new()),
+            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+            local_prover_address: vec![1; 32],
+            local_bls_pubkey: vec![],
+            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
+            reward_greedy: false,
+            min_active_provers_for_propose: 1,
+            coverage_publish: None,
+            hypergraph: Some(crdt),
+            storage_source_hypergraph: None,
+            topology: None,
+            execution_engine: Some(manager),
+            inclusion_prover: None,
+            kv_db: None,
+            db_config: Default::default(),
+            unified_cutover_hook: None,
         };
-        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
-        let (events, mut received) = mpsc::unbounded_channel();
-        let (mut engine, clock) = build(events);
+        let (engine, _handle) = AppConsensusEngine::new(
+            1,
+            quil_execution::domains::QUIL_TOKEN.to_vec(),
+            deps,
+            events,
+        );
+        (engine, clock)
+    }
+
+    /// Frames 1 to 3 of `filter`, each linked to the one before it.
+    async fn three_linked_frames(
+        engine: &AppConsensusEngine,
+        filter: &[u8],
+    ) -> Vec<quil_types::proto::global::AppShardFrame> {
         let mut frames: Vec<quil_types::proto::global::AppShardFrame> = Vec::new();
         for number in 1..=3u64 {
             let parent = frames
@@ -33215,7 +33202,8 @@ mod tests {
                         .to_vec()
                 })
                 .unwrap_or_default();
-            let mut frame = bootstrap_frame(filter.clone(), number, vec![number as u8; 32], parent);
+            let mut frame =
+                bootstrap_frame(filter.to_vec(), number, vec![number as u8; 32], parent);
             let header = frame.header.as_mut().unwrap();
             header.rank = number;
             header.requests_root = engine
@@ -33224,6 +33212,92 @@ mod tests {
                 .unwrap();
             frames.push(frame);
         }
+        frames
+    }
+
+    /// The finalized frame's clock writes end their condition only once both
+    /// its stage and its head commit are in the store.
+    #[tokio::test]
+    async fn a_finalized_frames_lost_clock_commit_is_warned() {
+        use prost::Message;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (events, _received) = mpsc::unbounded_channel();
+        let (mut engine, clock) = engine_with_clock(events);
+        let frames = three_linked_frames(&engine, &filter).await;
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        // The stage's commit fails; the head commit after it succeeds.
+        clock.fail_clock_transaction(0, 1);
+        engine
+            .handle_cw_finalized_frame(&frames[0].encode_to_vec(), &[], true, Vec::new())
+            .await;
+        assert!(
+            clock.get_shard_clock_frame(&filter, 1, false).is_ok(),
+            "premise: the head commit was still attempted"
+        );
+        let lines = logs.lines_with(CLOCK_FINALIZED);
+        assert_eq!(lines.len(), 1, "LOST-COMMIT: {lines:?}");
+        assert!(
+            lines[0].contains("failed; retrying") && lines[0].contains("injected"),
+            "{lines:?}"
+        );
+        engine
+            .handle_cw_finalized_frame(&frames[1].encode_to_vec(), &[], true, Vec::new())
+            .await;
+        let lines = logs.lines_with(CLOCK_FINALIZED);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("succeeded after failures"), "{lines:?}");
+    }
+
+    /// An implied frame's failed write ends when the cursor reaches it, not
+    /// when the certified frame it arrived with is stored.
+    #[tokio::test]
+    async fn an_implied_frames_failed_write_ends_at_the_cursor() {
+        use prost::Message;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (events, _received) = mpsc::unbounded_channel();
+        let (mut engine, clock) = engine_with_clock(events);
+        let frames = three_linked_frames(&engine, &filter).await;
+        engine
+            .handle_cw_finalized_frame(&frames[0].encode_to_vec(), &[], true, Vec::new())
+            .await;
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        clock.fail_clock_transaction(0, 1);
+        engine
+            .handle_cw_finalized_frame(
+                &frames[2].encode_to_vec(),
+                &[],
+                true,
+                vec![(frames[1].encode_to_vec(), true)],
+            )
+            .await;
+        assert!(
+            clock.get_shard_clock_frame(&filter, 3, false).is_ok(),
+            "premise: the certified frame is stored"
+        );
+        assert_eq!(engine.last_materialized_frame, 1, "premise: 2 was not");
+        let failed = logs.lines_with("failed; retrying");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("injected"), "{failed:?}");
+        let ended = logs.lines_with("succeeded after failures");
+        assert!(ended.is_empty(), "FALSE-END implied: {ended:?}");
+        engine.set_materialized_frame(2);
+        let ended = logs.lines_with("succeeded after failures");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+    }
+
+    /// A member built frame 3 on a notarized frame 2 that never finalized on
+    /// its own; 3's finalization makes 2 final. Otherwise GLOBAL halts
+    /// because no member ever commits 2.
+    #[tokio::test]
+    async fn a_certified_frame_brings_the_notarized_parent_it_makes_final() {
+        use prost::Message;
+        let build = engine_with_clock;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (mut engine, clock) = build(events);
+        let frames = three_linked_frames(&engine, &filter).await;
         engine
             .handle_cw_finalized_frame(&frames[0].encode_to_vec(), &[], true, Vec::new())
             .await;

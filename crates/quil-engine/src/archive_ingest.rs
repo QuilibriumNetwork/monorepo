@@ -38,6 +38,17 @@ use crate::app_engine::{compute_requests_root, materialize_app_shard_requests};
 use crate::frame_validator::BlsAppFrameValidator;
 use crate::leader_provider::ShardBodyNeed;
 
+/// Warn with the `attempts` a [`crate::bounded_warn::due`] line counts, or
+/// log an occurrence it left out at debug.
+macro_rules! warn_due {
+    ($due:expr, $($line:tt)+) => {
+        match $due {
+            Some(attempts) => warn!(attempts, $($line)+),
+            None => debug!($($line)+),
+        }
+    };
+}
+
 pub struct ArchiveAppShardIngest {
     /// Shared with the gap fetch, which prepares a fetched frame's historical
     /// storage registrations into it before the frame reaches this ingest.
@@ -2308,15 +2319,18 @@ impl ArchiveAppShardIngest {
             .clock_store
             .store_shard_clock_frame_for_serving(&selector, frame)
         {
-            if let Some(attempts) = crate::bounded_warn::due(
+            let due = crate::bounded_warn::due(
                 "archive ingest: storing a verified shard frame for",
+                &header.address,
                 &[],
-                &[],
-            ) {
-                warn!(attempts, frame = header.frame_number, %error,
-                    address = %hex::encode(&header.address),
-                    "archive ingest: storing a verified shard frame for serving failed");
-            }
+            );
+            warn_due!(
+                due,
+                frame = header.frame_number,
+                %error,
+                address = %hex::encode(&header.address),
+                "archive ingest: storing a verified shard frame for serving failed"
+            );
             return None;
         }
         Some(body_digest(frame))
@@ -3835,6 +3849,11 @@ impl ArchiveFrameVerifier {
         // (see `admit`): it gets every check but the quorum here, and is only
         // ever materialized once a certified frame links to it.
         let certified = has_certificate(frame);
+        // A line for each shard's certified frames and one for all the others:
+        // anyone can send an uncertified frame naming any shard, and one must
+        // not hide a certified frame's refusal.
+        let claimed = if certified { &address[..] } else { &[] };
+        let due = |reason| crate::bounded_warn::due(reason, claimed, &[]);
         let validated = if certified {
             self.validator.validate(frame)
         } else {
@@ -3843,16 +3862,12 @@ impl ArchiveFrameVerifier {
         match validated {
             Ok(true) => {}
             Ok(false) => {
-                if let Some(attempts) =
-                    crate::bounded_warn::due("archive ingest: shard frame REJECTED", &[], &[])
-                {
-                    warn!(
-                        attempts,
-                        frame = frame_number,
-                        address = %hex::encode(address),
-                        "archive ingest: shard frame REJECTED — quorum cert / signature validation returned false"
-                    );
-                }
+                warn_due!(
+                    due("archive ingest: shard frame REJECTED"),
+                    frame = frame_number,
+                    address = %hex::encode(address),
+                    "archive ingest: shard frame REJECTED — quorum cert / signature validation returned false"
+                );
                 return FrameCheck::Refused;
             }
             Err(e) => {
@@ -3888,20 +3903,14 @@ impl ArchiveFrameVerifier {
                 // frame being absent from the local clock store (ρ_N unavailable,
                 // frame_validator.rs), which chains directly off any global-frame
                 // propagation gap.
-                if let Some(attempts) = crate::bounded_warn::due(
-                    "archive ingest: shard frame validation FAILED",
-                    &[],
-                    &[],
-                ) {
-                    warn!(
-                        attempts,
-                        frame = frame_number,
-                        address = %hex::encode(address),
-                        certified,
-                        error = %e,
-                        "archive ingest: shard frame validation FAILED — rejecting"
-                    );
-                }
+                warn_due!(
+                    due("archive ingest: shard frame validation FAILED"),
+                    frame = frame_number,
+                    address = %hex::encode(address),
+                    certified,
+                    error = %e,
+                    "archive ingest: shard frame validation FAILED — rejecting"
+                );
                 if certified {
                     self.offer_fee_fence(frame);
                 }
@@ -3918,48 +3927,35 @@ impl ArchiveFrameVerifier {
         ) {
             Ok(()) => FrameCheck::Admit { certified },
             Err(RequestsMismatch::Unconvertible { converted, total }) => {
-                if let Some(attempts) = crate::bounded_warn::due(
-                    "archive ingest: request bundles not convertible",
-                    &[],
-                    &[],
-                ) {
-                    warn!(
-                        attempts,
-                        frame = frame_number,
-                        address = %hex::encode(address),
-                        converted,
-                        total,
-                        "archive ingest: {} of {} request bundles failed canonical conversion (consensus-wire converter gap) — rejecting frame",
-                        total.saturating_sub(converted),
-                        total,
-                    );
-                }
+                warn_due!(
+                    due("archive ingest: request bundles not convertible"),
+                    frame = frame_number,
+                    address = %hex::encode(address),
+                    converted,
+                    total,
+                    "archive ingest: {} of {} request bundles failed canonical conversion (consensus-wire converter gap) — rejecting frame",
+                    total.saturating_sub(converted),
+                    total
+                );
                 FrameCheck::Refused
             }
             Err(RequestsMismatch::Recompute(e)) => {
-                if let Some(attempts) = crate::bounded_warn::due(
-                    "archive ingest: requests_root recompute errored",
-                    &[],
-                    &[],
-                ) {
-                    warn!(
-                        attempts,
-                        frame = frame_number,
-                        address = %hex::encode(address),
-                        error = %e,
-                        "archive ingest: requests_root recompute errored — rejecting frame"
-                    );
-                }
+                warn_due!(
+                    due("archive ingest: requests_root recompute errored"),
+                    frame = frame_number,
+                    address = %hex::encode(address),
+                    error = %e,
+                    "archive ingest: requests_root recompute errored — rejecting frame"
+                );
                 FrameCheck::Refused
             }
             Err(RequestsMismatch::Root) => {
-                if let Some(attempts) = crate::bounded_warn::due(
-                    "archive ingest: requests_root mismatch — rejecting",
-                    &[],
-                    &[],
-                ) {
-                    warn!(attempts, frame = frame_number, address = %hex::encode(address), "archive ingest: requests_root mismatch — rejecting");
-                }
+                warn_due!(
+                    due("archive ingest: requests_root mismatch — rejecting"),
+                    frame = frame_number,
+                    address = %hex::encode(address),
+                    "archive ingest: requests_root mismatch — rejecting"
+                );
                 FrameCheck::Refused
             }
         }
@@ -5101,6 +5097,61 @@ pub(crate) mod tests {
             Some(frame)
         );
         global
+    }
+
+    /// Refused frames of two shards: a line for each shard's certified ones,
+    /// one for all uncertified ones, whatever shards they name, and every
+    /// occurrence left out still at debug.
+    #[test]
+    fn a_refused_frames_line_is_keyed_by_its_certified_shard() {
+        let (ingest, _store) = fixture();
+        let verifier = ingest.verifier();
+        let frame = |shard: u8, certified: bool| {
+            let mut frame = verified_frame(&[shard; 32], 5);
+            if certified {
+                frame.header.as_mut().unwrap().public_key_signature_bls48581 =
+                    Some(quil_types::proto::keys::Bls48581AggregateSignature {
+                        signature: vec![1; 3],
+                        ..Default::default()
+                    });
+            }
+            frame
+        };
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install_at(tracing::Level::DEBUG);
+        let mut checked = 0;
+        let mut warned_after = |shard, certified| {
+            checked += 1;
+            assert!(matches!(
+                verifier.check(&frame(shard, certified)),
+                FrameCheck::Refused
+            ));
+            let lines = logs.lines_with("rejecting");
+            assert_eq!(lines.len(), checked, "INGEST-DEBUG: {lines:?}");
+            lines.iter().filter(|line| line.contains(" WARN ")).count()
+        };
+        assert_eq!(warned_after(1, false), 1);
+        assert_eq!(warned_after(2, false), 1, "INGEST-KEY uncertified");
+        assert_eq!(warned_after(1, true), 2, "INGEST-KEY certified");
+        assert_eq!(warned_after(2, true), 3, "INGEST-KEY second shard");
+        assert_eq!(warned_after(2, true), 3);
+    }
+
+    /// Two shards whose frames the store refuses get a line each.
+    #[test]
+    fn a_refused_serving_write_is_one_line_per_shard() {
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (ingest, _store) = fixture_with_clock(Some(clock.clone()));
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        for shard in [1u8, 1, 2, 2] {
+            let mut frame = verified_frame(&[shard; 32], 5);
+            frame.header.as_mut().unwrap().output = vec![5; 32];
+            clock.fail_next_shard_stage();
+            assert!(ingest.store_body(&frame).is_none());
+        }
+        let warned = logs.lines_with("storing a verified shard frame");
+        assert_eq!(warned.len(), 2, "SERVING-KEY: {warned:?}");
     }
 
     // These fixtures enter after certificate validation to exercise the gap

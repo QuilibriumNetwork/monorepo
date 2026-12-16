@@ -36,17 +36,19 @@ pub(crate) fn init(
     //     recoverable from peers via hypersync.
     //   - archive nodes: refuse to wipe — that store is the canonical
     //     copy and must be migrated, not deleted or synced again.
-    //     Tell the user how to convert it (`--import-db`).
+    //     Tell the user how to convert it: `--import-db` copies the
+    //     records and builds no forest, so `--migrate-db` follows.
     match quil_store::detect_store_format(&db_path) {
         quil_store::StoreFormat::Pebble => {
             if archive_mode {
                 return Err(anyhow::anyhow!(
                     "detected Go-Pebble store at {} but this node is in archive mode — \
                      refusing to open or wipe it. Keep this directory: it is the archive's \
-                     canonical copy. Convert it into a new, empty store directory: run a Go \
-                     node that has `--export-db` on this store and this node with `--import-db` on \
-                     the export, its `db.path` set to the new directory; then start with that \
-                     `db.path`.",
+                     canonical copy. Convert it into a new, empty store directory: (1) run a Go \
+                     node that has `--export-db` on this store; (2) set this node's `db.path` to the \
+                     new directory and run it with `--import-db` on the export; (3) run it with \
+                     `--migrate-db` on the new directory, which builds the state forest the import \
+                     does not; (4) start it.",
                     db_path.display()
                 ));
             }
@@ -166,11 +168,18 @@ mod tests {
                 "PEBBLE-ADVICE: an archive is told to {advice}: {refusal}"
             );
         }
-        for step in ["Keep this directory", "--export-db", "--import-db"] {
-            assert!(
-                refusal.contains(step),
-                "PEBBLE-ADVICE: no {step}: {refusal}"
-            );
+        let mut rest = refusal.as_str();
+        for step in [
+            "Keep this directory",
+            "--export-db",
+            "--import-db",
+            "--migrate-db",
+            "start it",
+        ] {
+            let Some((_, after)) = rest.split_once(step) else {
+                panic!("PEBBLE-ADVICE: no {step}, or not in its order: {refusal}");
+            };
+            rest = after;
         }
     }
 }

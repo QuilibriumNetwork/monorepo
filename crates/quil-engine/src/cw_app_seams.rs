@@ -2235,21 +2235,30 @@ impl AppSeamFinalizer {
     }
 
     /// Record `implied` durably before it goes to the engine: a restart
-    /// between the send and the engine's commit must not lose them.
-    fn persist_implied(&self, implied: &[(AppShardFrame, bool, Vec<u8>)]) {
+    /// between the send and the engine's commit must not lose them. Returns
+    /// the writes that failed.
+    fn persist_implied(&self, implied: &[(AppShardFrame, bool, Vec<u8>)]) -> Vec<std::io::Error> {
         let Some(records) = self.finalized_records.as_ref() else {
-            return;
+            return Vec::new();
         };
-        for (frame, verified, bytes) in implied {
-            let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
-            let recorded = records.persist_implied(number, *verified, bytes);
-            crate::bounded_warn::note_shard_retry(
-                FINALIZED_RECORD,
-                &self.filter,
-                number,
-                recorded.as_ref().err(),
-            );
-        }
+        implied
+            .iter()
+            .filter_map(|(frame, verified, bytes)| {
+                let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                records.persist_implied(number, *verified, bytes).err()
+            })
+            .collect()
+    }
+
+    /// Note one outcome for all the records of a delivery through `number`:
+    /// a later record written does not stand for one that was not.
+    fn note_records(&self, number: u64, failed: Vec<std::io::Error>) {
+        crate::bounded_warn::note_shard_retry(
+            FINALIZED_RECORD,
+            &self.filter,
+            number,
+            crate::bounded_warn::joined(failed).as_ref(),
+        );
     }
 
     /// The engine's materialized cursor, or, for a host without one, the
@@ -2310,10 +2319,13 @@ impl AppSeamFinalizer {
                     .store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let implied = self.seal_implied(&seal);
-            self.persist_implied(&implied);
+            let failed = self.persist_implied(&implied);
             let through = implied
                 .last()
                 .and_then(|(frame, _, _)| frame.header.as_ref().map(|h| h.frame_number));
+            if let (Some(_), Some(number)) = (self.finalized_records.as_ref(), through) {
+                self.note_records(number, failed);
+            }
             if !implied.is_empty() {
                 tracing::info!(checkpoint = seal.checkpoint.frame, implied = implied.len(),
                     "finalized seal makes its notarized checkpoint final; delivering it with the seal");
@@ -2348,14 +2360,13 @@ impl AppSeamFinalizer {
             let _write = quil_types::thread_probe::section(
                 quil_types::thread_probe::Section::FinalizedRecordWrite,
             );
-            self.persist_implied(&implied);
-            let recorded = records.persist(number, cert, locally_verified, &bytes);
-            crate::bounded_warn::note_shard_retry(
-                FINALIZED_RECORD,
-                &self.filter,
-                number,
-                recorded.as_ref().err(),
+            let mut failed = self.persist_implied(&implied);
+            failed.extend(
+                records
+                    .persist(number, cert, locally_verified, &bytes)
+                    .err(),
             );
+            self.note_records(number, failed);
         }
         if !implied.is_empty() {
             tracing::info!(
@@ -3729,6 +3740,37 @@ mod tests {
         let (_, restarted) = implied_host(&directory, 1, again.clone());
         assert_eq!(restarted.replay_finalized_records().unwrap(), 1);
         assert_eq!(*again.lock().unwrap(), vec![(3, vec![3], vec![2])]);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// An ancestor's record that fails is not reported as written because its
+    /// descendant's was.
+    #[test]
+    fn a_failed_ancestor_record_is_not_ended_by_its_descendants() {
+        let directory = test_directory("implied-record-fails");
+        let frames = linked_frames(1, 3);
+        let delivered: Delivered = Default::default();
+        let (store, finalizer) = implied_host(&directory, 1, delivered.clone());
+        for frame in &frames[1..] {
+            store.seal(app_frame_digest(frame).unwrap(), encode_app_frame(frame));
+        }
+        // A directory in the record's place refuses the write.
+        let records = FinalizedRecords::open(directory.clone()).unwrap();
+        std::fs::create_dir(records.implied_path(2)).unwrap();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        finalizer.on_finalized(
+            13,
+            app_frame_digest(&frames[2]).unwrap(),
+            None,
+            Some(vec![3]),
+            true,
+        );
+        assert_eq!(*delivered.lock().unwrap(), vec![(3, vec![3], vec![2])]);
+        assert!(records.path(3).is_file(), "the certified record is written");
+        let lines = logs.lines_with(FINALIZED_RECORD);
+        assert_eq!(lines.len(), 1, "FALSE-END record: {lines:?}");
+        assert!(lines[0].contains("failed; retrying"), "{lines:?}");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

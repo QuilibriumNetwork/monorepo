@@ -2455,19 +2455,23 @@ impl FrameMaterializer {
         eviction_reg: &ConcreteProverRegistry,
         pass: RegistryPass,
     ) -> Result<bool> {
-        let note = |error: Option<&QuilError>| {
-            crate::bounded_warn::note_retry(pass.persist_duty(), frame_number, error)
+        let note = |errors: Vec<QuilError>| {
+            crate::bounded_warn::note_retry(
+                pass.persist_duty(),
+                frame_number,
+                crate::bounded_warn::joined(errors).as_ref(),
+            )
         };
         if let Err(e) = state.commit() {
             if self.tentative_execution {
                 return Err(e);
             }
-            note(Some(&e));
+            note(vec![e]);
             return Ok(false);
         }
         // The refresh still runs after a failed flush step; the pass then
-        // reports that step.
-        let mut unflushed = None;
+        // reports every step that failed.
+        let mut failed = Vec::new();
         let global_addr = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
         if let Err(e) = self
             .hypergraph
@@ -2476,13 +2480,13 @@ impl FrameMaterializer {
             if self.tentative_execution {
                 return Err(e);
             }
-            unflushed = Some(e);
+            failed.push(e);
         }
         if let Err(e) = self.execution_manager.commit_frame(frame_number) {
             if self.tentative_execution {
                 return Err(e);
             }
-            unflushed = Some(e);
+            failed.push(e);
         }
         if let Err(error) = self.refresh_epoch_registry(frame_number, eviction_reg, pass.name()) {
             if self.tentative_execution {
@@ -2490,11 +2494,12 @@ impl FrameMaterializer {
             }
             self.last_eviction_pass_epoch
                 .store(u64::MAX, Ordering::SeqCst);
-            note(Some(&error));
+            failed.push(error);
+            note(failed);
             return Ok(false);
         }
         if !self.tentative_execution {
-            note(unflushed.as_ref());
+            note(failed);
         }
         Ok(true)
     }
@@ -3625,6 +3630,51 @@ mod tests {
         materializer.frozen_era_skip(frame).unwrap();
         assert_eq!(current.materialized(), frame);
         assert_eq!(materializer.last_materialized_frame(), frame);
+    }
+
+    /// A registry pass whose flush and refresh both fail reports both.
+    #[test]
+    fn a_registry_pass_reports_every_step_that_failed() {
+        let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+        let prover = Arc::new(quil_types::crypto::NoopInclusionProver);
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            prover.clone(),
+        ));
+        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            prover,
+            stubs.key_manager,
+            crdt.clone(),
+            stubs.circuit_compiler,
+            stubs.clock_store.clone(),
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            true,
+        ));
+        let registry = Arc::new(ConcreteProverRegistry::new());
+        let materializer = FrameMaterializer::new(
+            manager,
+            registry.clone(),
+            stubs.clock_store,
+            crdt.clone(),
+            store.clone(),
+            Arc::new(crate::rewards::OptRewardIssuance),
+            vec![1; 32],
+            true,
+        );
+        let state = quil_execution::hypergraph_state::HypergraphState::new(crdt);
+        // The store has no snapshot to refresh from, so the refresh fails too.
+        store.fail_commit_setup(true, true);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        assert!(!materializer
+            .persist_registry_pass(1, &state, &registry, RegistryPass::Eviction)
+            .unwrap());
+        let warned = logs.lines_with(RegistryPass::Eviction.persist_duty());
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        for error in ["injected", "requires a consistent store snapshot"] {
+            assert!(warned[0].contains(error), "LOST-ERROR {error}: {warned:?}");
+        }
     }
 
     /// A prover root that stays apart from the network's warns once, not at
