@@ -155,7 +155,7 @@ fn bind(tree: Tree, n: u64, root: &Digest) -> Digest {
     absorber.finish()
 }
 
-/// [`parent_level`] hashed with `kernel`.
+/// [`parent_level`] hashed with `kernel`, for [`Kernel::trusted`] work.
 fn parent_level_with(kernel: Kernel, level: &[Digest], height: usize) -> Vec<Digest> {
     let Kernel::Avx2(token) = kernel.live() else {
         return parent_level(level, height);
@@ -268,10 +268,13 @@ impl MerkleTree {
         );
         let n = leaves.len() as u64;
         let mut levels = vec![leaves];
-        for height in 0..tree_depth(n) {
-            let next = parent_level_with(kernel, levels.last().expect("a level"), height);
-            levels.push(next);
-        }
+        kernel.trusted(|kernel| {
+            levels.truncate(1);
+            for height in 0..tree_depth(n) {
+                let next = parent_level_with(kernel, levels.last().expect("a level"), height);
+                levels.push(next);
+            }
+        });
         Self { n, levels }
     }
 
@@ -425,7 +428,8 @@ impl MerkleCap {
         Self::from_reader_with(Kernel::Generic, n, height, read)
     }
 
-    /// [`Self::from_reader`] hashed with `kernel`.
+    /// [`Self::from_reader`] hashed with `kernel`, the leaves read again
+    /// from the first should it go off.
     pub fn from_reader_with(
         kernel: Kernel,
         n: u64,
@@ -435,6 +439,15 @@ impl MerkleCap {
         if n == 0 || n >= MAX_NODES {
             return None;
         }
+        kernel.trusted(|kernel| Self::read_with(kernel, n, height, &mut read))
+    }
+
+    fn read_with(
+        kernel: Kernel,
+        n: u64,
+        height: usize,
+        read: &mut impl FnMut(std::ops::Range<u64>) -> Option<Vec<Digest>>,
+    ) -> Option<Self> {
         let height = height.min(tree_depth(n));
         let step = 1u64.checked_shl(height as u32)?;
         let batch = 2 * rayon::current_num_threads();
@@ -472,11 +485,13 @@ impl MerkleCap {
         let n = nodes.len() as u64;
         assert!(n != 0 && n < MAX_NODES, "nonempty bounded leaf");
         let height = height.min(tree_depth(n));
-        let bottom = nodes
-            .par_chunks(1 << height)
-            .map(|leaves| subtree_root(kernel, leaves, height))
-            .collect();
-        Self::above(kernel, n, height, bottom)
+        kernel.trusted(|kernel| {
+            let bottom = nodes
+                .par_chunks(1 << height)
+                .map(|leaves| subtree_root(kernel, leaves, height))
+                .collect();
+            Self::above(kernel, n, height, bottom)
+        })
     }
 
     /// The cap over `bottom`, the roots of its subtrees of `2^height` leaves.
@@ -1092,28 +1107,34 @@ pub fn label_leaf_resume_with(
             stop,
         );
     }
-    let kernel = labeller.kernel();
-    let mut columns = vec![hash::ZERO; n];
-    let mut below = vec![hash::ZERO; n];
-    for layer in 0..kept {
-        if stop() || !read_layer(layer, &mut below) {
-            return None;
+    let mut handed = kept;
+    labeller.kernel().trusted(|kernel| {
+        let mut columns = vec![hash::ZERO; n];
+        let mut below = vec![hash::ZERO; n];
+        for layer in 0..kept {
+            if stop() || !read_layer(layer, &mut below) {
+                return None;
+            }
+            fold_layer(kernel, &mut columns, &below);
         }
-        fold_layer(kernel, &mut columns, &below);
-    }
-    let last = label_layers_until(
-        n,
-        &hash::key_digest(key),
-        params,
-        kept,
-        below,
-        &mut |index, layer| {
-            fold_layer(kernel, &mut columns, layer);
-            on_step(Step::Layer(index, layer));
-        },
-        stop,
-    )?;
-    Some((last, columns))
+        let last = label_layers_until(
+            n,
+            &hash::key_digest(key),
+            params,
+            kept,
+            below,
+            &mut |index, layer| {
+                fold_layer(kernel, &mut columns, layer);
+                // Its labels are generic: folding again hands none over again.
+                if index >= handed {
+                    on_step(Step::Layer(index, layer));
+                    handed = index + 1;
+                }
+            },
+            stop,
+        )?;
+        Some((last, columns))
+    })
 }
 
 /// [`encode_leaf_at`] from the leaf's labels at `n` nodes ([`label_leaf`],
@@ -1178,24 +1199,33 @@ fn encode_packed_with_labels(
         ));
     }
     data.resize(n as usize, hash::ZERO);
+    let kernel = kernel.live();
     let data_cap = MerkleCap::from_digests_with(kernel, &data, seal_cap_height(n));
     Ok(assemble(kernel, data, last, data_cap, comm_c))
 }
 
-/// The replica, `data + last`, with its tree.
+/// The replica, `data + last`, with its tree. Both trees are hashed again
+/// should `kernel`, which hashed the data's, go off.
 fn assemble(
     kernel: Kernel,
     mut data: Vec<Digest>,
     last: &[Digest],
-    data_cap: MerkleCap,
+    mut data_cap: MerkleCap,
     comm_c: Node,
 ) -> EncodedLeaf {
     let n = data.len() as u64;
     data.par_iter_mut()
         .zip(last.par_iter())
         .for_each(|(d, l)| *d = hash::add(d, l));
-    let replica_cap = MerkleCap::from_digests_with(kernel, &data, CAP_HEIGHT);
+    let mut replica_cap = MerkleCap::from_digests_with(kernel, &data, CAP_HEIGHT);
     let replica = hash::digests_to_bytes(&data);
+    if kernel.is_off() {
+        replica_cap = MerkleCap::from_digests(&data, CAP_HEIGHT);
+        data.par_iter_mut()
+            .zip(last.par_iter())
+            .for_each(|(d, l)| *d = hash::sub(d, l));
+        data_cap = MerkleCap::from_digests(&data, data_cap.height);
+    }
     EncodedLeaf {
         n,
         comm_d: data_cap.commitment(Tree::Data),

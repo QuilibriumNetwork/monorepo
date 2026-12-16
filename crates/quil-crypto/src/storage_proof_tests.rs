@@ -1608,3 +1608,113 @@ fn members_labelling_together_with_a_kernel_get_the_generic_labels() {
         }
     }
 }
+
+/// Parents that go wrong anywhere in a tree, a cap or an encoding's two
+/// trees: the kernel goes off, and every node is the generic one.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn trees_with_a_wrong_parent_are_hashed_again() {
+    use crate::storage_kernel::tests::{random_digests, unchecked};
+    use crate::storage_kernel::Sampled;
+    let n = 4097;
+    let nodes = random_digests(n, 1);
+    let raw = data((n - 1) * hash::DATA_BYTES_PER_NODE + 7, 5);
+    let tree = MerkleTree::from_digests(nodes.clone());
+    let cap = tree.cap(CAP_HEIGHT);
+    let encoded = encode_with_labels(&raw, n as u64, &nodes, [3; 32]).unwrap();
+    // A wrong parent among the last of the sample's 1,025, and the few not
+    // counted in it, may be missed.
+    let seen_by = |parents: usize| (0..parents - 1200).step_by(211);
+    // One thread, so one sample.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let planted = |after| {
+        let kernel = unchecked()?;
+        kernel.plant_fault(Sampled::Compress, after);
+        Some(kernel)
+    };
+    for after in seen_by(n) {
+        let Some(kernel) = planted(after) else {
+            return;
+        };
+        let wrong = pool.install(|| MerkleTree::from_digests_with(kernel, nodes.clone()));
+        assert!(kernel.is_off(), "PARENT-CHECK: after {after}");
+        assert!(wrong.levels == tree.levels, "TREE-AGAIN: after {after}");
+
+        let kernel = planted(after).unwrap();
+        let wrong = pool.install(|| MerkleCap::from_digests_with(kernel, &nodes, CAP_HEIGHT));
+        assert!(kernel.is_off() && wrong == cap, "CAP-AGAIN: after {after}");
+
+        let kernel = planted(after).unwrap();
+        let read = pool.install(|| {
+            MerkleCap::from_reader_with(kernel, n as u64, CAP_HEIGHT, |range| {
+                Some(nodes[range.start as usize..range.end as usize].to_vec())
+            })
+        });
+        assert!(
+            kernel.is_off() && read.as_ref() == Some(&cap),
+            "READ-AGAIN: after {after}"
+        );
+    }
+    for after in seen_by(2 * n) {
+        let kernel = planted(after).unwrap();
+        let wrong = pool
+            .install(|| encode_with_labels_with(kernel, &raw, n as u64, &nodes, [3; 32]))
+            .unwrap();
+        assert!(kernel.is_off(), "encoding, after {after}");
+        assert!(wrong.replica == encoded.replica);
+        assert!(
+            wrong.data_cap == encoded.data_cap && wrong.replica_cap == encoded.replica_cap,
+            "ENCODE-AGAIN: after {after}"
+        );
+        assert_eq!(wrong.registration_root(), encoded.registration_root());
+    }
+}
+
+/// [`label_leaf_resume_with`] for a graph shape of its own: a fold gone wrong
+/// is done again from the first layer, and no layer is handed over twice.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_wrong_fold_of_another_graph_shape_is_folded_again() {
+    use crate::storage_kernel::{tests::unchecked, Sampled};
+    let n = 4200;
+    let p = SdrParams {
+        layers: 3,
+        drg_degree: 2,
+        ..params()
+    };
+    let mut layers = Vec::new();
+    let expected = label_leaf(n, &[1; 32], &p, &mut |_, layer| layers.push(layer.to_vec()));
+    for kept in 0..=3 {
+        for after in [0, n as usize + 10] {
+            let Some(kernel) = unchecked() else {
+                return;
+            };
+            kernel.plant_fault(Sampled::Fold, after);
+            let mut handed = Vec::new();
+            let labels = label_leaf_resume_with(
+                &Labeller::alone(kernel),
+                n,
+                &[1; 32],
+                &p,
+                kept,
+                &mut |index, into| {
+                    into.copy_from_slice(&layers[index]);
+                    true
+                },
+                &mut |step| match step {
+                    Step::Layer(index, _) => handed.push(index),
+                    Step::Restart => panic!("its labels are right"),
+                },
+                &|| false,
+            );
+            assert!(
+                kernel.is_off() && labels.as_ref() == Some(&expected),
+                "SHAPE-AGAIN: kept {kept}, after {after}"
+            );
+            assert_eq!(handed, (kept..3).collect::<Vec<_>>());
+        }
+    }
+}

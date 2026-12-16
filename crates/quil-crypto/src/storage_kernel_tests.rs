@@ -2,7 +2,7 @@ use p3_field::PrimeCharacteristicRing;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use super::avx2::Tables;
-use super::{gate, Kernel, LANES};
+use super::{gate, Kernel, Sampled, LANES};
 use crate::storage_hash::{self as hash, Digest, Domain, F, WIDTH};
 
 /// The kernel without its self-test, so a defect shows in the test that looks
@@ -139,4 +139,50 @@ fn the_process_kernel_says_why_it_runs_and_goes_off_for_good() {
     Kernel::distrust("planted");
     assert!(matches!(Kernel::detect(), Kernel::Generic), "KERNEL-OFF");
     assert!(Kernel::reason().starts_with("switched off"));
+}
+
+#[test]
+fn one_digest_in_1025_is_checked_whatever_the_calls_and_in_every_lane() {
+    for count in [8, 16, 512, 1000, 1024] {
+        std::thread::spawn(move || {
+            let mut checked = Vec::new();
+            let mut lanes = [0; LANES];
+            for call in 0..(64 * gate::SAMPLE).div_ceil(count) {
+                if let Some(at) = gate::sample(Sampled::Compress, count) {
+                    assert!(at < count);
+                    checked.push(call * count + at);
+                    lanes[at % LANES] += 1;
+                }
+                // The other operation has a sample of its own.
+                assert_eq!(
+                    gate::sample(Sampled::Fold, gate::SAMPLE - 1).is_some(),
+                    call % gate::SAMPLE != gate::SAMPLE - 1
+                );
+            }
+            let expected: Vec<_> = (0..checked.len()).map(|i| i * gate::SAMPLE).collect();
+            assert!(
+                checked.len() >= 64 && checked == expected,
+                "SAMPLED in {count}"
+            );
+            assert!(lanes.iter().all(|&lane| lane >= 8), "{lanes:?} in {count}");
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
+fn many_compressions_gone_wrong_are_done_again() {
+    for after in [0, 1000, 3000] {
+        let Some(kernel) = unchecked() else {
+            return;
+        };
+        let (left, right) = (random_digests(5000, 1), random_digests(5000, 2));
+        let mut expected = vec![hash::ZERO; 5000];
+        hash::compress_many(&left, &right, &mut expected, Domain::Node);
+        kernel.plant_fault(Sampled::Compress, after);
+        let mut out = vec![hash::ZERO; 5000];
+        hash::compress_many_with(kernel, &left, &right, &mut out, Domain::Node);
+        assert!(kernel.is_off() && out == expected, "wrong after {after}");
+    }
 }

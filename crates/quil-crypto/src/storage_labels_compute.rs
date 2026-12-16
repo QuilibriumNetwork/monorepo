@@ -471,7 +471,9 @@ pub(crate) fn label(
 }
 
 /// Resume verified whole layers using the same bounded graph and columns as
-/// fresh workers. Kept layers fold once and are never handed to the writer again.
+/// fresh workers. Kept layers are never handed to the writer again. Should the
+/// kernel go off, every layer is folded again, `kept` ones read again and the
+/// others labelled again: they are generic, so none is handed over twice.
 pub(crate) fn label_resume(
     labeller: &Labeller,
     n: usize,
@@ -485,7 +487,44 @@ pub(crate) fn label_resume(
     if kept == 0 {
         return label(labeller, n, key, layers, on_step, stop);
     }
-    let kernel = labeller.kernel();
+    // It may wait for long, and is asked no more once it said so.
+    let stopped = Cell::new(false);
+    let stop = || {
+        if !stopped.get() {
+            stopped.set(stop());
+        }
+        stopped.get()
+    };
+    let mut handed = kept;
+    labeller.kernel().trusted(|kernel| {
+        let from = kept..layers;
+        resume_once(
+            kernel,
+            n,
+            key,
+            from,
+            &mut handed,
+            read_layer,
+            on_step,
+            &stop,
+        )
+    })
+}
+
+/// [`label_resume`] from the layers below `labelled`, handing over those from
+/// `handed` on. `None` too when `kernel` went off.
+#[allow(clippy::too_many_arguments)] // label_resume's
+fn resume_once(
+    kernel: Kernel,
+    n: usize,
+    key: Digest,
+    labelled: std::ops::Range<usize>,
+    handed: &mut usize,
+    read_layer: &mut dyn FnMut(usize, &mut [Digest]) -> bool,
+    on_step: &mut dyn FnMut(Step),
+    stop: &dyn Fn() -> bool,
+) -> Option<(Vec<Digest>, Vec<Digest>)> {
+    let (kept, layers) = (labelled.start, labelled.end);
     if stop() {
         return None;
     }
@@ -502,6 +541,9 @@ pub(crate) fn label_resume(
             return None;
         }
         columns.update(kernel, &prev).ok()?;
+        if kernel.is_off() {
+            return None;
+        }
     }
     if kept == layers {
         return Some((prev, columns.finish().ok()?));
@@ -516,7 +558,7 @@ pub(crate) fn label_resume(
         stop,
     );
     let mut cur = vec![hash::ZERO; n];
-    for layer in kept..layers {
+    for layer in labelled {
         for at in (0..n).step_by(BLOCK) {
             if stop() {
                 return None;
@@ -539,7 +581,13 @@ pub(crate) fn label_resume(
             }
         }
         columns.update(kernel, &cur).ok()?;
-        on_step(Step::Layer(layer, &cur));
+        if kernel.is_off() {
+            return None;
+        }
+        if layer >= *handed {
+            on_step(Step::Layer(layer, &cur));
+            *handed = layer + 1;
+        }
         std::mem::swap(&mut prev, &mut cur);
     }
     drop(cur);
@@ -609,11 +657,11 @@ fn launch_worker(queue: &'static Mutex<Vec<Request>>) {
     }
 }
 
-/// Compute a batch; after a wrong label, queue it again without its kernel.
+/// Compute a batch; should its kernel go off, queue it again without it.
 fn run(queue: &'static Mutex<Vec<Request>>, mut requests: Vec<Request>) {
     match compute(&requests) {
         Ok(Ended::Done) => {}
-        Ok(Ended::WrongLabel) => {
+        Ok(Ended::KernelOff) => {
             for request in &mut requests {
                 request.attempt.fetch_add(1, Ordering::AcqRel);
                 request.kernel = Kernel::Generic;
@@ -636,9 +684,10 @@ fn run(queue: &'static Mutex<Vec<Request>>, mut requests: Vec<Request>) {
 enum Ended {
     /// Every lane is delivered or cancelled.
     Done,
-    /// The kernel is off, here or in another batch, so no label of it is
-    /// trusted. Every lane's request is still open, its buffers released.
-    WrongLabel,
+    /// The kernel is off, here or in another batch, so no label or column
+    /// digest of it is trusted. Every lane's request is still open, its
+    /// buffers released.
+    KernelOff,
 }
 
 /// Hand a request's layers to `on_step` until its column digests come.
@@ -702,12 +751,12 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
         return Ok(Ended::Done);
     }
     if requests.len() == 1 {
-        return compute_scalar(&requests[0]).map(|()| Ended::Done);
+        return compute_scalar(&requests[0]);
     }
     let kernel = requests[0].kernel.live();
     if requests.len() > kernel.lanes() {
         // Another batch turned the kernel off since this one was formed.
-        return Ok(Ended::WrongLabel);
+        return Ok(Ended::KernelOff);
     }
     COMPUTE_COUNTS[5].fetch_add(1, Ordering::Relaxed);
     let batch: Vec<&BatchId> = (requests.iter())
@@ -783,7 +832,7 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
                 }
                 // Off in this batch or another: none of its labels is trusted.
                 if kernel.is_off() {
-                    return Ok(Ended::WrongLabel);
+                    return Ok(Ended::KernelOff);
                 }
                 continue;
             }
@@ -831,29 +880,16 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
             }
             columns[lane].update(kernel, &cur[lane])?;
             let nodes = Arc::new(std::mem::take(&mut cur[lane]));
-            let mut message = request.message(layer, nodes.clone());
-            let delivered = loop {
-                if request.cancelled.load(Ordering::Relaxed) {
-                    drop(message);
-                    break false;
-                }
-                match request.sender.try_send(message) {
-                    Ok(()) => break true,
-                    Err(mpsc::TrySendError::Disconnected(_)) => break false,
-                    Err(mpsc::TrySendError::Full(returned)) => {
-                        message = returned;
-                        release_cancelled(
-                            requests,
-                            &mut prev,
-                            &mut cur,
-                            &mut columns,
-                            &mut graphs,
-                            Some(lane),
-                        );
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
-            };
+            let delivered = deliver(request, request.message(layer, nodes.clone()), &mut || {
+                release_cancelled(
+                    requests,
+                    &mut prev,
+                    &mut cur,
+                    &mut columns,
+                    &mut graphs,
+                    Some(lane),
+                );
+            });
             if !delivered {
                 request.cancelled.store(true, Ordering::Relaxed);
                 drop(nodes);
@@ -874,21 +910,52 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
         }
     }
     if kernel.is_off() {
-        return Ok(Ended::WrongLabel);
+        return Ok(Ended::KernelOff);
     }
-    drop(prev);
-    drop(cur);
-    drop(graphs);
-    for (request, columns) in requests.iter().zip(columns) {
+    prev.fill_with(Default::default);
+    cur.fill_with(Default::default);
+    graphs.fill_with(|| None);
+    for (lane, request) in requests.iter().enumerate() {
+        let own = std::mem::replace(&mut columns[lane], Columns::Memory(Vec::new()));
         if !request.cancelled.load(Ordering::Relaxed) {
-            let columns = Arc::new(columns.finish()?);
-            let _ = request.sender.send(request.message(layers, columns));
+            let nodes = Arc::new(own.finish()?);
+            // Its caller may be long with the last layer: the others' memory
+            // does not wait for it.
+            deliver(request, request.message(layers, nodes), &mut || {
+                release_cancelled(
+                    requests,
+                    &mut prev,
+                    &mut cur,
+                    &mut columns,
+                    &mut graphs,
+                    Some(lane),
+                );
+            });
         } else {
-            drop(columns);
+            drop(own);
         }
         request.release();
     }
     Ok(Ended::Done)
+}
+
+/// Hand `message` to its caller, `waiting` run again and again until the
+/// caller takes it. False when the request is cancelled or its caller gone.
+fn deliver(request: &Request, mut message: Message, waiting: &mut dyn FnMut()) -> bool {
+    loop {
+        if request.cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        match request.sender.try_send(message) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                message = returned;
+                waiting();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
 }
 
 /// What turns the kernel off when [`labels_agree`] says no.
@@ -937,7 +1004,10 @@ fn release_cancelled(
     }
 }
 
-fn compute_scalar(request: &Request) -> std::io::Result<()> {
+/// One lane's labels, from the generic hash, folded with its kernel. Its
+/// sends may block: no other lane's memory waits for them.
+fn compute_scalar(request: &Request) -> std::io::Result<Ended> {
+    let kernel = request.kernel.live();
     COMPUTE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
     let layers = request.layers;
     let graph = graph_until(
@@ -950,7 +1020,7 @@ fn compute_scalar(request: &Request) -> std::io::Result<()> {
         &|| request.cancelled.load(Ordering::Relaxed),
     );
     if request.cancelled.load(Ordering::Relaxed) {
-        return Ok(());
+        return Ok(Ended::Done);
     }
     let mut columns = Columns::new(request.n, request.memory_budget)?;
     let mut prev = Arc::new(vec![hash::ZERO; request.n]);
@@ -958,7 +1028,7 @@ fn compute_scalar(request: &Request) -> std::io::Result<()> {
     for layer in 0..layers {
         for at in (0..request.n).step_by(BLOCK) {
             if request.cancelled.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(Ended::Done);
             }
             let count = BLOCK.min(request.n - at);
             let rows = graph.rows(at, count)?;
@@ -977,20 +1047,27 @@ fn compute_scalar(request: &Request) -> std::io::Result<()> {
                 );
             }
         }
-        columns.update(request.kernel, &cur)?;
+        columns.update(kernel, &cur)?;
+        // The layers already folded are gone: the leaf starts again.
+        if kernel.is_off() {
+            return Ok(Ended::KernelOff);
+        }
         let nodes = Arc::new(cur);
         let message = request.message(layer, nodes.clone());
         if request.sender.send(message).is_err() {
-            return Ok(());
+            return Ok(Ended::Done);
         }
         let old = std::mem::replace(&mut prev, nodes);
         cur = Arc::try_unwrap(old).unwrap_or_else(|nodes| (*nodes).clone());
+    }
+    if kernel.is_off() {
+        return Ok(Ended::KernelOff);
     }
     drop(prev);
     drop(cur);
     let columns = Arc::new(columns.finish()?);
     let _ = request.sender.send(request.message(layers, columns));
-    Ok(())
+    Ok(Ended::Done)
 }
 
 #[cfg(test)]

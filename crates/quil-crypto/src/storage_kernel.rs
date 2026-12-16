@@ -39,6 +39,17 @@ pub(crate) struct Lane<'a> {
     pub layer: &'a mut [crate::storage_hash::Digest],
 }
 
+/// What the kernel computes. Folds and tree nodes are sampled, each apart;
+/// labels are checked in every block by who asks for them.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub enum Sampled {
+    Fold,
+    Compress,
+    #[cfg(any(test, feature = "test-utils"))]
+    Label,
+}
+
 /// Why the AVX2 kernel runs, when it does.
 #[cfg(target_arch = "x86_64")]
 const PASSED: &str = "the CPU has every feature it needs and its self-test passed";
@@ -72,6 +83,29 @@ impl Kernel {
         if let Self::Avx2(token) = Self::detect() {
             token.turn_off(why);
         }
+    }
+
+    /// What `work` gives with this kernel, or with the generic one should
+    /// this one go off before the work ends, here or on another thread.
+    pub(crate) fn trusted<R>(self, mut work: impl FnMut(Self) -> R) -> R {
+        let kernel = self.live();
+        let result = work(kernel);
+        if !kernel.is_off() {
+            return result;
+        }
+        drop(result);
+        work(Self::Generic)
+    }
+
+    /// From `after` more digests of `operation` on, get each one wrong.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn plant_fault(self, operation: Sampled, after: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Avx2(token) = self {
+            token.plant_fault(operation, after);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (operation, after);
     }
 
     /// Whether it is the AVX2 kernel, turned off since.
@@ -159,9 +193,12 @@ mod absent {
 /// Who may use the kernel, and its safe entry points.
 #[cfg(target_arch = "x86_64")]
 mod gate {
+    use std::cell::Cell;
+    #[cfg(any(test, feature = "test-utils"))]
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{avx2, Lane, DRG_PARENTS, LANES, PARENTS};
+    use super::{avx2, Lane, Sampled, DRG_PARENTS, LANES, PARENTS};
     use crate::sdr::SdrParams;
     use crate::storage_hash::{self as hash, Digest, Domain, F};
 
@@ -178,7 +215,39 @@ mod gate {
         tables: avx2::Tables,
         /// Set for good by a wrong result.
         off: AtomicBool,
+        /// Digests of each [`Sampled`] operation still right.
+        #[cfg(any(test, feature = "test-utils"))]
+        right: [AtomicUsize; 3],
     }
+
+    /// Most digests hashed between two looks at the sample.
+    const BLOCK: usize = 1024;
+    /// One digest in this many is checked against the generic hash: more
+    /// than a block, which thus holds one at most, and odd, so that the
+    /// checked digests visit every lane.
+    pub(super) const SAMPLE: usize = BLOCK + 1;
+
+    thread_local! {
+        /// Digests until the next one this thread checks, by operation. A
+        /// thread checks its first.
+        static NEXT: [Cell<usize>; 2] = const { [const { Cell::new(0) }; 2] };
+    }
+
+    /// Which of the next `count` digests of `operation` to check, if any.
+    pub(super) fn sample(operation: Sampled, count: usize) -> Option<usize> {
+        NEXT.with(|next| {
+            let next = &next[operation as usize];
+            let at = next.get();
+            let due = at < count;
+            next.set(if due { at + SAMPLE } else { at } - count);
+            due.then_some(at)
+        })
+    }
+
+    const WRONG_FOLD: &str = "a column digest differs from the generic one; one in 1,025 is \
+         checked, which finds a kernel or CPU that computes wrongly, not a single wrong digest";
+    const WRONG_PARENT: &str = "a tree node differs from the generic one; one in 1,025 is \
+         checked, which finds a kernel or CPU that computes wrongly, not a single wrong node";
 
     /// Why the gate stays shut.
     #[derive(Debug, PartialEq, Eq)]
@@ -262,6 +331,8 @@ mod gate {
         Ok(Token(Box::leak(Box::new(Engine {
             tables,
             off: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-utils"))]
+            right: [const { AtomicUsize::new(usize::MAX) }; 3],
         }))))
     }
 
@@ -280,14 +351,77 @@ mod gate {
                 tracing::warn!(
                     why,
                     action = "check this host's CPU and memory",
-                    "the AVX2 storage kernel is off until a restart: the labels being computed \
-                     with it start again without it, and storage work goes on more slowly"
+                    "the AVX2 storage kernel is off until a restart: the work under way with it \
+                     is done again without it, and storage work goes on more slowly"
                 );
             }
         }
 
         /// Compress `left[i * step]` with `right[i * step]` into `out[i]`.
+        /// Sampled: a wrong result turns the kernel off, and the caller drops
+        /// the output of one that is off ([`super::Kernel::trusted`]).
         pub(crate) fn compress(
+            self,
+            left: &[Digest],
+            right: &[Digest],
+            step: usize,
+            out: &mut [Digest],
+            domain: Domain,
+        ) {
+            for (block, out) in out.chunks_mut(BLOCK).enumerate() {
+                let start = block * BLOCK * step;
+                let (left, right) = (&left[start..], &right[start..]);
+                self.compress_unsampled(left, right, step, out, domain);
+                #[cfg(any(test, feature = "test-utils"))]
+                self.spoil(Sampled::Compress, out);
+                // Fewer are hashed by the generic hash.
+                if out.len() < LANES {
+                    continue;
+                }
+                if let Some(i) = sample(Sampled::Compress, out.len()) {
+                    if out[i] != hash::compress(&left[i * step], &right[i * step], domain) {
+                        self.turn_off(WRONG_PARENT);
+                    }
+                }
+            }
+        }
+
+        /// Fold a layer's labels into the column digests of the same nodes.
+        /// Sampled as [`Self::compress`] is: the columns of a kernel that is
+        /// off are folded again from the first layer.
+        pub(crate) fn fold(self, columns: &mut [Digest], layer: &[Digest]) {
+            for (columns, layer) in columns.chunks_mut(BLOCK).zip(layer.chunks(BLOCK)) {
+                let checked = (columns.len() >= LANES)
+                    .then(|| sample(Sampled::Fold, columns.len()))
+                    .flatten()
+                    .map(|i| (i, hash::compress(&columns[i], &layer[i], Domain::Column)));
+                self.fold_unsampled(columns, layer);
+                #[cfg(any(test, feature = "test-utils"))]
+                self.spoil(Sampled::Fold, columns);
+                if checked.is_some_and(|(i, expected)| columns[i] != expected) {
+                    self.turn_off(WRONG_FOLD);
+                }
+            }
+        }
+
+        #[cfg(any(test, feature = "test-utils"))]
+        pub(super) fn plant_fault(self, operation: Sampled, after: usize) {
+            self.0.right[operation as usize].store(after, Ordering::Relaxed);
+        }
+
+        #[cfg(any(test, feature = "test-utils"))]
+        fn spoil(self, operation: Sampled, out: &mut [Digest]) {
+            let right = (self.0.right[operation as usize])
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |right| {
+                    Some(right.saturating_sub(out.len()))
+                })
+                .expect("always updated");
+            for digest in out.iter_mut().skip(right) {
+                digest[0] += F::new(1);
+            }
+        }
+
+        fn compress_unsampled(
             self,
             left: &[Digest],
             right: &[Digest],
@@ -300,21 +434,27 @@ mod gate {
             unsafe { avx2::compress(&self.0.tables, left, right, step, out, domain) }
         }
 
-        /// Fold a layer's labels into the column digests of the same nodes.
-        pub(crate) fn fold(self, columns: &mut [Digest], layer: &[Digest]) {
-            // SAFETY: as in `compress`.
+        fn fold_unsampled(self, columns: &mut [Digest], layer: &[Digest]) {
+            // SAFETY: as in `compress_unsampled`.
             unsafe { avx2::fold(&self.0.tables, columns, layer) }
         }
 
         /// Label each lane's nodes of the block starting at node `at`.
         pub(crate) fn label_block(self, lanes: &mut [Lane<'_>], layer: usize, at: usize) {
-            // SAFETY: as in `compress`.
+            // SAFETY: as in `compress_unsampled`.
             unsafe { avx2::label_block(&self.0.tables, lanes, layer, at) }
+            #[cfg(any(test, feature = "test-utils"))]
+            for lane in lanes {
+                let count = lane.rows.len() / PARENTS;
+                if count > 0 {
+                    self.spoil(Sampled::Label, &mut lane.layer[at..at + count]);
+                }
+            }
         }
 
         #[cfg(test)]
         pub(super) fn permute(self, states: &mut [[F; hash::WIDTH]; LANES]) {
-            // SAFETY: as in `compress`.
+            // SAFETY: as in `compress_unsampled`.
             unsafe { avx2::permute_states(&self.0.tables, states) }
         }
     }
@@ -342,7 +482,7 @@ mod gate {
         let (left, right) = (fixed(count, 1), fixed(count, 2));
 
         let mut out = vec![hash::ZERO; count];
-        token.compress(&left, &right, 1, &mut out, Domain::Node);
+        token.compress_unsampled(&left, &right, 1, &mut out, Domain::Node);
         let expected = |domain| -> Vec<Digest> {
             (left.iter().zip(&right))
                 .map(|(l, r)| hash::compress(l, r, domain))
@@ -353,7 +493,7 @@ mod gate {
         }
 
         let mut columns = left.clone();
-        token.fold(&mut columns, &right);
+        token.fold_unsampled(&mut columns, &right);
         if columns != expected(Domain::Column) {
             return Some("fold");
         }

@@ -21,6 +21,8 @@ use p3_koala_bear::{default_koalabear_poseidon2_24, KoalaBear, Poseidon2KoalaBea
 use p3_symmetric::Permutation;
 
 pub use crate::storage_kernel::Kernel;
+#[cfg(feature = "test-utils")]
+pub use crate::storage_kernel::Sampled;
 
 pub type F = KoalaBear;
 pub const WIDTH: usize = 24;
@@ -129,13 +131,15 @@ pub fn compress_many_with(
 ) {
     assert_eq!(left.len(), right.len());
     assert_eq!(left.len(), out.len());
-    match kernel.live() {
+    kernel.trusted(|kernel| match kernel {
         Kernel::Generic => compress_many(left, right, out, domain),
         Kernel::Avx2(token) => token.compress(left, right, 1, out, domain),
-    }
+    })
 }
 
-/// Fold a layer's labels into the column digests of the same nodes.
+/// Fold a layer's labels into the column digests of the same nodes. Should
+/// `kernel` be off afterwards ([`Kernel::is_off`]), no digest folded with it
+/// is trusted: the caller folds every layer again.
 pub(crate) fn fold_with(kernel: Kernel, columns: &mut [Digest], layer: &[Digest]) {
     assert_eq!(columns.len(), layer.len());
     match kernel.live() {

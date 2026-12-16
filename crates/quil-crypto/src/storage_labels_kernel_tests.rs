@@ -3,6 +3,7 @@
 use super::tests::push;
 use super::*;
 use crate::storage_kernel::tests::{unchecked, wrong};
+use crate::storage_kernel::Sampled;
 use crate::storage_proof::{MerkleCap, Tree, CAP_HEIGHT};
 
 const LAYERS: usize = 3;
@@ -140,17 +141,21 @@ fn labels_resumed_with_the_kernel_equal_generic() {
 
 #[test]
 fn a_wrong_label_turns_the_kernel_off_and_the_batch_is_labelled_generically() {
-    let Some(kernel) = wrong() else {
+    let (Some(all_wrong), Some(labels_wrong)) = (wrong(), unchecked()) else {
         return;
     };
-    let labels = batch(kernel, 0..3, MEMORY);
-    assert!(matches!(kernel.live(), Kernel::Generic), "BLOCK-CHECK");
-    for (lane, labels) in labels.iter().enumerate() {
-        assert!(*labels == generic(lane), "lane {lane} labelled again");
+    // Its folds are right: only the check of the labels finds it.
+    labels_wrong.plant_fault(Sampled::Label, 0);
+    for kernel in [all_wrong, labels_wrong] {
+        let labels = batch(kernel, 0..3, MEMORY);
+        assert!(matches!(kernel.live(), Kernel::Generic), "BLOCK-CHECK");
+        for (lane, labels) in labels.iter().enumerate() {
+            assert!(*labels == generic(lane), "lane {lane} labelled again");
+        }
+        // A batch formed before the kernel went off still completes.
+        let labels = batch(kernel, 0..2, MEMORY);
+        assert!(labels[1] == generic(1));
     }
-    // A batch formed before the kernel went off still completes.
-    let labels = batch(kernel, 0..2, MEMORY);
-    assert!(labels[1] == generic(1));
 }
 
 /// What `receive` hands over of the messages `(attempt, index)` of a leaf of
@@ -392,4 +397,256 @@ fn storage_kernel_schedule_replays_every_width() {
         });
         assert!(batches.iter().all(|batch| batch.get().is_none()), "LEFT");
     }
+}
+
+/// Folds that go wrong in a batch or in a leaf alone, from the first digest
+/// or in the middle layer: the kernel goes off and every lane's layers and
+/// columns are the generic ones.
+#[test]
+fn a_wrong_fold_turns_the_kernel_off_and_the_leaf_is_folded_again() {
+    for lanes in [1, 3] {
+        for budget in [MEMORY, DISK] {
+            for after in [0, 1500 * lanes] {
+                let Some(kernel) = unchecked() else {
+                    return;
+                };
+                kernel.plant_fault(Sampled::Fold, after);
+                let labels = batch(kernel, 0..lanes, budget);
+                assert!(kernel.is_off(), "FOLD-CHECK: {lanes} lanes, after {after}");
+                for (lane, labels) in labels.iter().enumerate() {
+                    assert!(
+                        *labels == generic(lane),
+                        "FOLD-AGAIN: lane {lane} of {lanes}, after {after}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A leaf resumed from its first `kept` layers, `on_read` run before each is
+/// read back: its labels, and the layers handed over.
+fn resumed(
+    kernel: Kernel,
+    kept: usize,
+    budget: u64,
+    expected: &Labels,
+    on_read: &dyn Fn(usize),
+) -> Labels {
+    let mut layers = expected.0[..kept].to_vec();
+    let (last, columns) = with_memory_budget(budget, || {
+        label_resume(
+            &Labeller::alone(kernel),
+            nodes(0),
+            key(0),
+            LAYERS,
+            kept,
+            &mut |layer, buffer| {
+                on_read(layer);
+                buffer.copy_from_slice(&expected.0[layer]);
+                true
+            },
+            // Fails at a layer handed over twice.
+            &mut |step| push(step, &mut layers),
+            &|| false,
+        )
+    })
+    .expect("labels");
+    assert!(layers.last() == Some(&last));
+    (layers, columns)
+}
+
+#[test]
+fn a_wrong_fold_of_a_resumed_leaf_is_folded_again_from_its_first_layer() {
+    let expected = generic(0);
+    for kept in 1..=LAYERS {
+        for budget in [MEMORY, DISK] {
+            for after in [0, 1500] {
+                // Samples are the thread's: a new one checks its first fold.
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let Some(kernel) = unchecked() else {
+                            return;
+                        };
+                        kernel.plant_fault(Sampled::Fold, after);
+                        let labels = resumed(kernel, kept, budget, &expected, &|_| {});
+                        assert!(kernel.is_off(), "kept {kept}, after {after}");
+                        assert!(
+                            labels == expected,
+                            "RESUME-AGAIN: kept {kept}, after {after}"
+                        );
+                    });
+                });
+            }
+        }
+    }
+}
+
+/// Another batch turns the kernel off between two layers of a leaf whose
+/// first folds were wrong and missed by the sample: no digest folded with the
+/// kernel is gone on from.
+#[test]
+fn a_kernel_turned_off_by_another_batch_leaves_no_mixed_columns() {
+    let expected = generic(0);
+    for kept in [2, 3] {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let Some(kernel @ Kernel::Avx2(token)) = unchecked() else {
+                    return;
+                };
+                kernel.plant_fault(Sampled::Fold, 500);
+                let first = Cell::new(true);
+                let labels = resumed(kernel, kept, MEMORY, &expected, &|layer| {
+                    if layer == 1 && first.replace(false) {
+                        assert!(!kernel.is_off(), "the sample found the fault");
+                        token.turn_off("another batch");
+                    }
+                });
+                assert!(!first.get(), "layer 1 was not read");
+                assert!(labels == expected, "RESUME-MIXED: kept {kept}");
+            });
+        });
+    }
+    for lanes in [1, 2] {
+        let Some(kernel @ Kernel::Avx2(token)) = unchecked() else {
+            return;
+        };
+        // Wrong in the last lane's first layer, past its checked digest.
+        kernel.plant_fault(Sampled::Fold, (0..lanes).map(nodes).sum::<usize>() - 525);
+        static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+        let (requests, members) = requests(kernel, 0..lanes);
+        std::thread::scope(|scope| {
+            for (lane, (request, receiver)) in members.into_iter().enumerate() {
+                scope.spawn(move || {
+                    let mut layers = Vec::new();
+                    let (_, columns) = receive(
+                        nodes(lane),
+                        LAYERS,
+                        receiver,
+                        &request.attempt,
+                        &mut |step| {
+                            token.turn_off("another batch");
+                            push(step, &mut layers);
+                        },
+                        &|| false,
+                    )
+                    .expect("labels");
+                    assert!(
+                        (layers, columns) == generic(lane),
+                        "MIXED: lane {lane} of {lanes}"
+                    );
+                });
+            }
+            run(&QUEUE, requests);
+        });
+    }
+}
+
+/// What a member keeps of its request.
+struct Held {
+    attempt: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+/// A request for each of `lanes`, with what its member holds.
+fn requests(
+    kernel: Kernel,
+    lanes: std::ops::Range<usize>,
+) -> (Vec<Request>, Vec<(Held, Receiver<Message>)>) {
+    lanes
+        .map(|lane| {
+            let (sender, receiver) = mpsc::sync_channel(0);
+            let request = Request {
+                kernel,
+                batch: Some(BatchId::default()),
+                memory_budget: MEMORY,
+                layers: LAYERS,
+                n: nodes(lane),
+                key: key(lane),
+                sender,
+                attempt: Default::default(),
+                cancelled: Default::default(),
+                released: Default::default(),
+            };
+            let held = Held {
+                attempt: request.attempt.clone(),
+                cancelled: request.cancelled.clone(),
+                released: request.released.clone(),
+            };
+            (request, (held, receiver))
+        })
+        .unzip()
+}
+
+/// Lane 0's caller is still at its last layer, so the batch waits to hand it
+/// its columns. Lane 1, cancelled meanwhile, gives its memory back at once: a
+/// due leaf waiting for that memory is labelled before lane 0 goes on.
+#[test]
+fn a_cancelled_lane_gives_its_memory_back_while_another_ones_last_send_waits() {
+    static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+    // A build of one lane batches only with the kernel.
+    let kernel = match Kernel::Generic.lanes() {
+        1 => unchecked(),
+        _ => Some(Kernel::Generic),
+    };
+    let Some(kernel) = kernel else {
+        return;
+    };
+    let (requests, members) = requests(kernel, 0..2);
+    let [first, second] = members.try_into().ok().expect("two lanes");
+    let due_ended = AtomicBool::new(false);
+    let ended_in_time = std::thread::scope(|scope| {
+        let due_ended = &due_ended;
+        let waits = scope.spawn(move || {
+            let (held, receiver) = first;
+            let mut in_time = true;
+            let labels = receive(
+                nodes(0),
+                LAYERS,
+                receiver,
+                &held.attempt,
+                &mut |step| {
+                    if matches!(step, Step::Layer(index, _) if index + 1 == LAYERS) {
+                        let started = std::time::Instant::now();
+                        while in_time && !due_ended.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(1));
+                            // Only a batch that never lets lane 1 go gets here.
+                            in_time = started.elapsed() < Duration::from_secs(60);
+                        }
+                    }
+                },
+                &|| false,
+            );
+            assert!(labels.is_some());
+            in_time
+        });
+        scope.spawn(move || {
+            let (held, receiver) = second;
+            let seen = Cell::new(0);
+            let labels = receive(
+                nodes(1),
+                LAYERS,
+                receiver,
+                &held.attempt,
+                &mut |_| seen.set(seen.get() + 1),
+                &|| seen.get() == LAYERS,
+            );
+            assert!(labels.is_none());
+            // The batch goes on to lane 0's last send before this.
+            std::thread::sleep(Duration::from_millis(50));
+            held.cancelled.store(true, Ordering::Relaxed);
+            while !held.released.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(generic(2).0.len() == LAYERS, "the due leaf");
+            due_ended.store(true, Ordering::Release);
+        });
+        run(&QUEUE, requests);
+        waits.join().unwrap()
+    });
+    assert!(
+        ended_in_time,
+        "LAST-SEND: a cancelled lane's memory waited for another lane's caller"
+    );
 }

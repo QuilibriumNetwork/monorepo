@@ -4559,6 +4559,41 @@ mod tests {
         gates(false);
     }
 
+    /// A sector whose kept labels fail their check on a host whose AVX2
+    /// kernel folds wrongly is labelled again once, without that kernel, and
+    /// proven from those labels: labelled with it, its columns would fail the
+    /// same check at every poll.
+    #[test]
+    fn a_sector_labelled_again_where_the_kernel_is_wrong_is_labelled_once_and_proven() {
+        use hash::{Kernel, Sampled};
+        let Kernel::Avx2(_) = Kernel::detect() else {
+            eprintln!("SKIPPED: {}", Kernel::reason());
+            return;
+        };
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let mut pending = unkept_pending(b"kept labels, wrong kernel", |_| {});
+        damage_kept(dir.path(), &pending);
+        Kernel::detect().plant_fault(Sampled::Fold, 0);
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        let base = resumes(&at);
+        let proven = pending.proven_within(5);
+        let (reported, relabelled) = (kept_damage_reports(&logs, &id), resumes(&at) - base);
+        assert!(
+            proven && reported == 1 && relabelled == 1 && kept_proofs(&at) == 1,
+            "KERNEL-RELABEL: the sector was not labelled again once and proven from its labels \
+             (proven {proven}, reported {reported}, relabelled {relabelled})"
+        );
+        assert!(Kernel::reason().starts_with("switched off"));
+        gates(false);
+    }
+
     /// A sector whose kept labels are damaged and whose relabel cannot
     /// start, its reservation torn, reports that damage once, and its proof,
     /// made then without labels kept, which labels the sector in full, runs
