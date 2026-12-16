@@ -5318,17 +5318,6 @@ pub(crate) mod tests {
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
 
-    /// Each shard a split creates encodes its snapshot in a lane of its own
-    /// (`crate::app_shard_metadata::request_storage_snapshots`), so both
-    /// children are encoded by the grace: the second while the first waits
-    /// for memory other work holds, the first once it has it, labelling on
-    /// while GLOBAL moves past the frame from which the second would no
-    /// longer fit. In its parent seat's lane the second child waited for the
-    /// first (at mainnet scale, labelling a child of 16 million nodes took
-    /// 1,798 to 1,973 s on a 4-CPU host) and was given up once it started,
-    /// though alone it fit the grace, leaving its shard no sealed member
-    /// (2026-11-03). Test builds label far slower than the estimates, so the
-    /// GLOBAL frame moves only on events, never on time.
     /// A seat's encode is near its renewal's grace frame in the grace's
     /// last 40 of mainnet's 320 frames ([`NEAR_GRACE_SHARE`]), and past it.
     #[test]
@@ -5349,9 +5338,161 @@ pub(crate) mod tests {
         assert!(near_grace_at(epoch, end + 1), "TAG-WINDOW");
     }
 
+    /// How long lanes may stay as they are before a test calls them stalled.
+    const LANES_STALL: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// When what a test waits on last changed.
+    struct Progress {
+        state: String,
+        since: std::time::Instant,
+    }
+
+    impl Progress {
+        /// Whether the state, `state` at `now`, has not changed for `stall`.
+        fn stalled(
+            &mut self,
+            state: String,
+            now: std::time::Instant,
+            stall: std::time::Duration,
+        ) -> bool {
+            if state != self.state {
+                *self = Self { state, since: now };
+            }
+            now.duration_since(self.since) >= stall
+        }
+    }
+
+    /// What `lanes`, each the lane of the seat on the shard it names, do now:
+    /// the job running in each and those queued, its shard's leaves labelled
+    /// or encoded now with their layers, and how its leaves ended; then the
+    /// memory all storage jobs hold.
+    fn lanes_state(lanes: &[&[u8]]) -> String {
+        let mut state = String::new();
+        for lane in lanes {
+            let job = match crate::storage_jobs::lane_state(lane) {
+                Some((running, queued)) => format!("runs {running:?}, {queued} queued"),
+                None => "idle".into(),
+            };
+            let running = running_leaves();
+            let leaves: Vec<_> = running
+                .leaves
+                .values()
+                .filter(|leaf| leaf.filter == *lane)
+                .map(|leaf| (leaf.work, leaf.nodes, leaf.layers))
+                .collect();
+            let ended: Vec<_> = running
+                .ended
+                .iter()
+                .filter(|(_, filter, ..)| filter == lane)
+                .map(|(.., outcome)| outcome)
+                .collect();
+            state += &format!(
+                "lane {}: {job}, leaves (work, nodes, layers from, done, of) {leaves:?}, \
+                 ended {ended:?}; ",
+                hex::encode(lane)
+            );
+        }
+        state + &format!("{} bytes held", crate::storage_jobs::held_bytes())
+    }
+
+    /// Wait until `done`, as long as `lanes` make progress. The error names
+    /// what they do: all ended without it, or none changed for `stall`. A
+    /// bound on the whole wait would be a bound on the host's load, which
+    /// labels at a fraction of its speed on a busy runner (2026-12: over
+    /// 120 s, with the labelling going on). Layers are reported only while a
+    /// label store is installed (`crate::storage_labels::install_with_space`).
+    fn wait_on_lanes(
+        lanes: &[&[u8]],
+        stall: std::time::Duration,
+        done: &dyn Fn() -> bool,
+    ) -> std::result::Result<(), String> {
+        let mut progress = Progress {
+            state: String::new(),
+            since: std::time::Instant::now(),
+        };
+        loop {
+            // Read before `done`: a lane may end between the two.
+            let idle = lanes
+                .iter()
+                .all(|lane| crate::storage_jobs::lane_state(lane).is_none());
+            if done() {
+                return Ok(());
+            }
+            let state = lanes_state(lanes);
+            if idle {
+                return Err(format!("the lanes ended without it: {state}"));
+            }
+            if progress.stalled(state, std::time::Instant::now(), stall) {
+                return Err(format!("no progress for {stall:?}: {}", progress.state));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Lanes that go on changing are waited on however long they take in
+    /// all; they stall once they stay as they are for the bound.
+    #[test]
+    fn lanes_stall_only_without_progress() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut progress = Progress {
+            state: String::new(),
+            since: start,
+        };
+        let step = LANES_STALL - Duration::from_secs(1);
+        for layer in 1..=11u32 {
+            assert!(
+                !progress.stalled(format!("layer {layer}"), start + step * layer, LANES_STALL),
+                "layer {layer}, a second within the bound after the one before, is a stall"
+            );
+        }
+        let last = start + step * 11;
+        assert!(!progress.stalled("layer 11".into(), last + step, LANES_STALL));
+        assert!(
+            progress.stalled("layer 11".into(), last + LANES_STALL, LANES_STALL),
+            "lanes unchanged for the whole bound are no stall"
+        );
+    }
+
+    /// A wait that fails names the lane's running job and how many wait
+    /// behind it, or that the lane ended without what was waited for.
+    #[test]
+    fn a_stalled_lane_is_named_with_its_jobs() {
+        use std::time::Duration;
+        let lane = b"test lane: stalled".as_slice();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        crate::storage_jobs::spawn(lane, "held job", move || {
+            let _ = held.recv();
+            Ok(())
+        });
+        crate::storage_jobs::spawn(lane, "next job", || Ok(()));
+        let stalled = wait_on_lanes(&[lane], Duration::ZERO, &|| false).unwrap_err();
+        assert!(
+            stalled.starts_with("no progress") && stalled.contains("runs \"held job\", 1 queued"),
+            "the stall does not name the lane's jobs: {stalled}"
+        );
+        drop(release);
+        let ended = wait_on_lanes(&[lane], LANES_STALL, &|| false).unwrap_err();
+        assert!(
+            ended.starts_with("the lanes ended without it") && ended.contains(": idle"),
+            "the end does not name the lane: {ended}"
+        );
+    }
+
+    /// Each shard a split creates encodes its snapshot in a lane of its own
+    /// (`crate::app_shard_metadata::request_storage_snapshots`), so both
+    /// children are encoded by the grace: the second while the first waits
+    /// for memory other work holds, the first once it has it, labelling on
+    /// while GLOBAL moves past the frame from which the second would no
+    /// longer fit. In its parent seat's lane the second child waited for the
+    /// first (at mainnet scale, labelling a child of 16 million nodes took
+    /// 1,798 to 1,973 s on a 4-CPU host) and was given up once it started,
+    /// though alone it fit the grace, leaving its shard no sealed member
+    /// (2026-11-03). Test builds label far slower than the estimates, so the
+    /// GLOBAL frame moves only on events, never on time.
     #[test]
     fn each_shard_a_split_creates_encodes_in_a_lane_of_its_own() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let epoch = 6;
         let snapshot_frame = quil_types::consensus::storage_snapshot_frame(epoch);
         let grace = crate::app_shard_metadata::storage_snapshot_grace();
@@ -5368,6 +5509,13 @@ pub(crate) mod tests {
             return;
         }
 
+        // Labels kept: only then does a snapshot's labelling report its
+        // layers, the progress waited on below.
+        let labels = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            labels.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
         let crdt = test_crdt();
         let app = [0x86u8; 32];
         let filter = |bits: &[bool]| quil_forest::encode_shard_bit_path(&app, bits);
@@ -5456,35 +5604,31 @@ pub(crate) mod tests {
         // Each child's job runs in its own lane, none in its parent seat's.
         let busy = |lane: &[u8]| !crate::storage_jobs::wait_lane_idle(lane, Duration::ZERO);
         let apart = busy(&first) && busy(&second) && !busy(&parent);
-        let wait_for = |done: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(120);
-            while !done() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            done()
-        };
+        let lanes = [parent.as_slice(), &first, &second];
         let encoded = |child: &[u8]| replicas.get_partition(epoch, child).unwrap().is_some();
-        assert!(
-            wait_for(&|| encoded(&second)),
-            "the second shard the split creates was not encoded while the first waited for \
-             memory: it waits behind the first in its parent seat's lane"
-        );
+        if let Err(state) = wait_on_lanes(&lanes, LANES_STALL, &|| encoded(&second)) {
+            panic!(
+                "the second shard the split creates was not encoded while the first waited for \
+                 memory (in a lane of its own each: {apart}): {state}"
+            );
+        }
         // The other work ends: the first child has its memory and labels
         // (the second is done, so it is the one labelling), and only then
         // GLOBAL reaches the frame from which the second would no longer fit.
         // Moved before the first labels, it gives the first up too
         // (2026-11-04: moved on the second's labelling, it did).
         drop(held);
-        assert!(
-            wait_for(&|| crate::storage_jobs::labelling_now_count() > 0 || encoded(&first)),
-            "the first shard the split creates did not start labelling once the memory was free"
-        );
+        if let Err(state) = wait_on_lanes(&lanes, LANES_STALL, &|| {
+            crate::storage_jobs::labelling_now_count() > 0 || encoded(&first)
+        }) {
+            panic!(
+                "the first shard the split creates did not start labelling once the memory was \
+                 free: {state}"
+            );
+        }
         note_global_frame(late);
-        for lane in [&parent, &first, &second] {
-            assert!(crate::storage_jobs::wait_lane_idle(
-                lane,
-                Duration::from_secs(120)
-            ));
+        if let Err(state) = wait_on_lanes(&lanes, LANES_STALL, &|| !lanes.iter().any(|l| busy(l))) {
+            panic!("the split's lanes did not end: {state}");
         }
         crate::storage_jobs::set_available_for_test(None);
         quil_types::consensus::set_frame_time_schedule(Vec::new());
