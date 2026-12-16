@@ -787,6 +787,8 @@ fn initialize_with_progress(
                     None
                 }
             };
+            #[cfg(test)]
+            let labelled = tests::label_fault(&dir, n, labelled);
             match labelled {
                 Some(pair) => pair,
                 None => label_unkept(member, epoch, &id, n, params, stop, layers)?,
@@ -839,6 +841,8 @@ fn initialize_with_progress(
         },
         certified: false,
     };
+    #[cfg(test)]
+    tests::before_save(&sector.dir);
     sector.save()?;
     // Labelled again for a proof that failed: it is proven from the
     // certificate its labels give, and given up should that same one fail.
@@ -3468,28 +3472,69 @@ mod tests {
         frame: u64,
         publish: Publish,
         sent: std::sync::mpsc::Receiver<Vec<u8>>,
+        /// Whether the last [`Self::proven_within`] saw a proof sent.
+        last_sent: bool,
     }
     impl UnkeptPending {
         /// Poll from the next frame, `polls` times, each poll's jobs run
         /// to their end.
         fn poll(&mut self, polls: u64) {
-            let lane = sector_lane(&self.member, &self.sector.cert.sector);
             for _ in 0..polls {
-                poll_sector_certificates(
-                    self.at,
-                    &self.member,
-                    &self.global,
-                    self.clock.clone(),
-                    &TestIdentity,
-                    self.publish.clone(),
-                )
-                .unwrap();
-                assert!(
-                    crate::storage_jobs::wait_lane_idle(&lane, std::time::Duration::from_secs(120)),
-                    "the sector's jobs end"
-                );
-                self.at += 1;
+                self.poll_only();
+                self.jobs_end();
             }
+        }
+        /// Poll from the next frame, its jobs left to run.
+        fn poll_only(&mut self) {
+            poll_sector_certificates(
+                self.at,
+                &self.member,
+                &self.global,
+                self.clock.clone(),
+                &TestIdentity,
+                self.publish.clone(),
+            )
+            .unwrap();
+            self.at += 1;
+        }
+        fn jobs_end(&self) {
+            let lane = sector_lane(&self.member, &self.sector.cert.sector);
+            assert!(
+                crate::storage_jobs::wait_lane_idle(&lane, std::time::Duration::from_secs(120)),
+                "the sector's jobs end"
+            );
+        }
+        /// Poll, and once the relabel its proof hands its turn to is about
+        /// to save the sector's certificate, poll again, so that a
+        /// certificate job with the old one is queued behind it; then let
+        /// every job run to its end.
+        fn poll_before_relabel_saves(&mut self) {
+            let wait = std::time::Duration::from_secs(120);
+            let (reached, at_save) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let dir = self.sector.dir.clone();
+            SAVE_HELD
+                .lock()
+                .unwrap()
+                .insert(dir.clone(), (reached, released));
+            self.poll_only();
+            at_save
+                .recv_timeout(wait)
+                .expect("the relabel reaches its save");
+            let old = self.now().cert;
+            self.poll_only();
+            let proving = File::open(dir.join("proving")).unwrap();
+            assert!(
+                proving.try_lock().is_err() && self.now().cert == old,
+                "premise: a certificate job is queued before the new certificate is saved"
+            );
+            drop(proving);
+            release.send(()).unwrap();
+            self.jobs_end();
+            assert!(
+                self.now().cert != old,
+                "premise: the relabel saved another certificate"
+            );
         }
         /// The sector as its directory holds it now.
         fn now(&self) -> Sector {
@@ -3501,9 +3546,11 @@ mod tests {
             use quil_execution::global_intrinsic::persistent_storage as protocol;
             use quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof;
             use quil_execution::hypergraph_state::HypergraphState;
+            self.last_sent = false;
             for _ in 0..polls {
                 self.poll(1);
                 if let Ok(bytes) = self.sent.try_recv() {
+                    self.last_sent = true;
                     let sent = StorageEpochProof::from_canonical_bytes(&bytes).unwrap();
                     let state = HypergraphState::new(self.global.clone());
                     let beacon = self.frame + 2;
@@ -3533,21 +3580,7 @@ mod tests {
         damaged.save().unwrap();
         commit_precommit(&global, &member, damaged.cert, 1500, frame + 1);
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-        let txn = clock.new_transaction(false).unwrap();
-        clock
-            .put_global_clock_frame(
-                &quil_types::proto::global::GlobalFrame {
-                    header: Some(quil_types::proto::global::GlobalFrameHeader {
-                        frame_number: frame + 2,
-                        output: vec![9; 516],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                txn.as_ref(),
-            )
-            .unwrap();
-        txn.commit().unwrap();
+        put_beacon(&clock, frame + 2);
         let (publish, sent) = published();
         UnkeptPending {
             sector,
@@ -3558,7 +3591,34 @@ mod tests {
             frame,
             publish,
             sent,
+            last_sent: false,
         }
+    }
+    /// The prover address of the identity these tests seal for.
+    fn member_address() -> [u8; 32] {
+        use quil_types::crypto::Signer;
+        quil_execution::global_intrinsic::materialize::prover_address_from_pubkey(
+            TestIdentity.public_key(),
+        )
+        .unwrap()
+    }
+    /// Store the GLOBAL frame `at`, whose output is a proof's beacon.
+    fn put_beacon(clock: &quil_store::testing::InMemoryClockStore, at: u64) {
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .put_global_clock_frame(
+                &quil_types::proto::global::GlobalFrame {
+                    header: Some(quil_types::proto::global::GlobalFrameHeader {
+                        frame_number: at,
+                        output: vec![9; 516],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                txn.as_ref(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     /// A sector set up below the disk floor whose certificate's columns
@@ -4462,6 +4522,314 @@ mod tests {
     }
     fn kept_proofs(dir: &Path) -> usize {
         KEPT_PROOFS.lock().unwrap().get(dir).copied().unwrap_or(0)
+    }
+
+    /// Sectors whose relabel is held before it saves its certificate, by
+    /// directory: told as it gets there, and released ([`before_save`]).
+    static SAVE_HELD: Mutex<std::collections::BTreeMap<PathBuf, SaveHeld>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    type SaveHeld = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+    pub(super) fn before_save(dir: &Path) {
+        let held = SAVE_HELD.lock().unwrap().remove(dir);
+        if let Some((reached, released)) = held {
+            reached.send(()).unwrap();
+            // An error is the test gone: nothing holds the save then.
+            let _ = released.recv();
+        }
+    }
+
+    /// Sectors labelled on faulty memory, by directory, with the directory
+    /// of their label store: each labelling kept for one is wrong as made
+    /// ([`label_fault`]).
+    static LABEL_FAULT: Mutex<std::collections::BTreeMap<PathBuf, PathBuf>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    pub(super) fn label_fault(
+        dir: &Path,
+        n: u64,
+        labelled: Option<(Vec<hash::Digest>, Node)>,
+    ) -> Option<(Vec<hash::Digest>, Node)> {
+        let store_dir = LABEL_FAULT.lock().unwrap().get(dir).cloned();
+        match (labelled, store_dir) {
+            (Some(_), Some(store_dir)) => Some(wrong_labels(&store_dir, n)),
+            (labelled, _) => labelled,
+        }
+    }
+
+    /// Rewrite the labels kept at `n` nodes in the store at `store_dir` as
+    /// wrong when made, not damaged since: the last layer moved by one node,
+    /// with the column digests and the column commitment of those labels.
+    /// That last layer and commitment.
+    fn wrong_labels(store_dir: &Path, n: u64) -> (Vec<hash::Digest>, Node) {
+        let layers = kept_layers(store_dir, n);
+        let size = n as usize * 32;
+        let mut bytes = fs::read(&layers).unwrap();
+        let last = bytes.len() - size;
+        bytes[last..].rotate_left(32);
+        let columns: Vec<u8> = (0..n as usize)
+            .flat_map(|v| {
+                let labels: Vec<Node> = bytes
+                    .chunks(size)
+                    .map(|layer| layer[v * 32..v * 32 + 32].try_into().unwrap())
+                    .collect();
+                proof::column_digest(&labels).unwrap()
+            })
+            .collect();
+        let cap = MerkleCap::from_digests(
+            &hash::digests_from_bytes(&columns).unwrap(),
+            proof::seal_cap_height(n),
+        );
+        let comm_c = cap.commitment(Tree::Column);
+        fs::write(&layers, &bytes).unwrap();
+        fs::write(layers.with_extension("columns"), &columns).unwrap();
+        fs::write(layers.with_extension("cap"), cap.to_bytes()).unwrap();
+        fs::write(layers.with_extension("ready"), comm_c).unwrap();
+        (hash::digests_from_bytes(&bytes[last..]).unwrap(), comm_c)
+    }
+
+    /// Make the labels kept for the sector `set` wrong as made
+    /// ([`wrong_labels`]), and set the sector up from them, so its
+    /// certificate commits to them and every check of the files against
+    /// each other passes.
+    fn labels_made_wrong(store_dir: &Path, member: &[u8], set: &mut Sector) {
+        let (_, comm_c) = wrong_labels(store_dir, set.cert.n);
+        fs::remove_file(set.dir.join("certificate")).unwrap();
+        let (dir, id, n) = (set.dir.clone(), set.cert.sector, set.cert.n);
+        let store = crate::storage_labels::installed().unwrap();
+        let whole = set.cert;
+        *set = initialize(store, member, 1500, dir, id, n, &|| false).unwrap();
+        assert!(
+            set.cert.columns == comm_c && set.cert != whole,
+            "premise: the sector's certificate commits to the wrong labels"
+        );
+    }
+
+    /// Poll `pending` at each resend of its certificate, `sends` times, in
+    /// one epoch, and count what was sent: the proofs GLOBAL takes, and
+    /// those it refuses.
+    fn sent_and_refused(pending: &mut UnkeptPending, sends: u64) -> (usize, usize) {
+        let (mut taken, mut refused) = (0, 0);
+        for _ in 0..sends {
+            // A poll that finds the cached proof bad removes it; the next
+            // makes it again.
+            for _ in 0..2 {
+                if pending.proven_within(1) {
+                    taken += 1;
+                } else if pending.last_sent {
+                    refused += 1;
+                }
+            }
+            pending.at += CERTIFICATE_RESEND_MAX_FRAMES;
+        }
+        (taken, refused)
+    }
+
+    /// Lines of the captured `logs` reporting wrong kept labels of the
+    /// sector `id` that say `next`.
+    fn wrong_label_reports(logs: &Mutex<Vec<u8>>, id: &str, next: &str) -> usize {
+        String::from_utf8(logs.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("kept labels fail") && line.contains(id))
+            .filter(|line| line.contains(next))
+            .count()
+    }
+
+    /// A sector whose kept labels were wrong when made, its certificate
+    /// committing to them, sends no proof GLOBAL refuses: its labels are
+    /// discarded, it is labelled again once, takes the certificate its own
+    /// labels give, and GLOBAL takes its proof for that one.
+    #[test]
+    fn a_sector_whose_kept_labels_were_made_wrong_is_labelled_again_and_certified() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let mut whole = None;
+        let mut pending = unkept_pending(b"kept labels made wrong", |s| {
+            whole = Some(s.cert);
+            let member = member_address();
+            labels_made_wrong(dir.path(), &member, s);
+        });
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        let base = resumes(&at);
+        let (taken, refused) = sent_and_refused(&mut pending, 3);
+        println!("REACH sector-floor");
+        let now = pending.now();
+        let relabelled = resumes(&at) - base;
+        assert!(
+            refused == 0 && taken == 0 && Some(now.cert) == whole && relabelled == 1,
+            "KEPT-WRONG: a sector whose kept labels were made wrong sent {refused} proofs GLOBAL \
+             refuses in one epoch and was labelled again {relabelled} times (its own \
+             certificate: {})",
+            Some(now.cert) == whole
+        );
+        assert!(
+            store.holds(1500, &pending.member, &pending.sector.cert.sector)
+                && wrong_label_reports(&logs, &id, "labelled again once") == 1,
+            "KEPT-WRONG-LOG: its new labels are not kept, or no one line said what comes next"
+        );
+        // Its old certificate's precommit holds its slot for two epochs;
+        // then the new one's is committed and it is proven.
+        let frame = 1503 * quil_types::consensus::epoch_length_frames() + 20;
+        commit_precommit(&pending.global, &pending.member, now.cert, 1504, frame + 1);
+        put_beacon(&pending.clock, frame + 2);
+        (pending.frame, pending.at) = (frame, frame + 3);
+        assert!(
+            pending.proven_within(3) && now.relabel().is_none(),
+            "KEPT-WRONG-PROVEN: labelled again, it was not proven from its own labels"
+        );
+        gates(false);
+    }
+
+    /// A sector labelled again whose kept labels fail the check once more,
+    /// as on faulty memory, is given up and its labels discarded: while its
+    /// labels are made wrong it is labelled at most once an epoch, however
+    /// often it is polled, and sends nothing. Once they are made right it
+    /// is proven from them.
+    #[test]
+    fn a_sector_whose_kept_labels_are_wrong_again_recovers_once_they_are_made_right() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let (mut whole, mut wrong) = (None, None);
+        let mut pending = unkept_pending(b"kept labels wrong again", |s| {
+            whole = Some(s.cert);
+            labels_made_wrong(dir.path(), &member_address(), s);
+            wrong = Some(s.cert);
+        });
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        LABEL_FAULT
+            .lock()
+            .unwrap()
+            .insert(at.clone(), dir.path().to_owned());
+        let base = resumes(&at);
+        let (taken, refused) = sent_and_refused(&mut pending, 3);
+        println!("REACH sector-floor");
+        let now = pending.now();
+        let (checks, relabelled) = (kept_proofs(&at), resumes(&at) - base);
+        assert!(
+            now.relabel() == Some(Relabel::GivenUp)
+                && Some(now.cert) == wrong
+                && (taken, refused, checks, relabelled) == (0, 0, 2, 1),
+            "KEPT-GIVEN-UP: a sector whose kept labels are wrong again was not given up ({:?}, \
+             {refused} refused proofs sent, {checks} checks, {relabelled} relabels in one epoch)",
+            now.relabel()
+        );
+        // Still faulty in the next epoch: labelled and checked once in it.
+        pending.at = next_epoch(pending.at);
+        pending.poll(6);
+        let (checks, relabelled) = (kept_proofs(&at), resumes(&at) - base);
+        assert!(
+            (checks, relabelled) == (3, 2)
+                && pending.now().relabel() == Some(Relabel::GivenUp)
+                && pending.sent.try_recv().is_err(),
+            "KEPT-GIVEN-UP-EPOCH: in the next epoch it was not labelled and checked exactly once \
+             more ({checks} checks, {relabelled} relabels in all)"
+        );
+        assert!(
+            wrong_label_reports(&logs, &id, "labelled again once") == 1
+                && wrong_label_reports(&logs, &id, "given up") == 2,
+            "KEPT-GIVEN-UP-LOG: its failed checks were not each reported once with what comes next"
+        );
+        // The faulty memory replaced, its labels are right the next time.
+        LABEL_FAULT.lock().unwrap().remove(&at);
+        pending.at = next_epoch(pending.at);
+        pending.poll(6);
+        let (now, relabelled) = (pending.now(), resumes(&at) - base);
+        assert!(
+            Some(now.cert) == whole
+                && relabelled == 3
+                && store.holds(1500, &pending.member, &now.cert.sector),
+            "KEPT-RECOVERED: its labels made right, it did not take their certificate and keep \
+             them ({relabelled} relabels in all)"
+        );
+        assert_eq!(
+            now.relabel(),
+            Some(Relabel::GivenUp),
+            "KEPT-GIVEN-UP-CARRIED: given up, it left that state with another certificate and no \
+             proof made: labels wrong another way each time are then made twice an epoch"
+        );
+        // It precommitted its new certificate for the next epoch, in a slot
+        // the old one's precommit does not hold; GLOBAL takes it.
+        let frame = pending.at;
+        let precommits: Vec<_> = pending.sent.try_iter().collect();
+        assert!(!precommits.is_empty(), "premise: it precommitted");
+        commit_precommit(&pending.global, &pending.member, now.cert, 1502, frame + 1);
+        put_beacon(&pending.clock, frame + 2);
+        (pending.frame, pending.at) = (frame, frame + 3);
+        assert!(
+            pending.proven_within(3) && pending.now().relabel().is_none(),
+            "KEPT-RECOVERED-PROVEN: its labels made right, it was not proven from them"
+        );
+        gates(false);
+    }
+
+    /// A certificate job queued while a relabel was about to save another
+    /// certificate leaves the labels that relabel kept: they are not its
+    /// old certificate's, and are neither reported damaged, discarded nor
+    /// made again.
+    #[test]
+    fn a_certificate_job_queued_before_a_relabel_saved_leaves_the_new_labels() {
+        let logs = super::super::tests::capture_logs();
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let mut pending = unkept_pending(b"queued before the save", |s| s.cert.columns[0] ^= 1);
+        let at = pending.sector.dir.clone();
+        let id = hex::encode(pending.sector.cert.sector);
+        let base = resumes(&at);
+        pending.poll_before_relabel_saves();
+        println!("REACH sector-floor");
+        let (reported, relabelled) = (kept_damage_reports(&logs, &id), resumes(&at) - base);
+        assert!(
+            reported == 1
+                && relabelled == 1
+                && pending.now().cert == pending.sector.cert
+                && store.holds(1500, &pending.member, &pending.sector.cert.sector),
+            "STALE-KEPT: a job queued with the old certificate did not leave the new labels \
+             ({reported} damage reports, {relabelled} relabels)"
+        );
+        gates(false);
+    }
+
+    /// The same without labels kept: a certificate job with the old
+    /// certificate neither proves the sector, which labels it in full, nor
+    /// has it labelled again.
+    #[test]
+    fn a_certificate_job_queued_before_an_unkept_relabel_saved_does_nothing() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"queued before an unkept save", |s| {
+            s.cert.columns[0] ^= 1;
+            tear_last(&s.dir, s.cert.n);
+        });
+        let at = pending.sector.dir.clone();
+        let base = resumes(&at);
+        pending.poll_before_relabel_saves();
+        println!("REACH sector-floor");
+        let (proofs, relabelled) = (unkept_proofs(&at), resumes(&at) - base);
+        assert!(
+            proofs == 0 && relabelled == 1 && pending.now().cert == pending.sector.cert,
+            "STALE-UNKEPT: a job queued with the old certificate did not leave the sector \
+             ({proofs} proofs, {relabelled} relabels)"
+        );
+        gates(false);
     }
 
     /// A sector's proof made from labels kept whose cache cannot be
@@ -6890,7 +7258,7 @@ mod tests {
         };
         use quil_types::crypto::Signer;
         let store = crate::storage_labels::installed().unwrap();
-        let member = materialize::prover_address_from_pubkey(TestIdentity.public_key()).unwrap();
+        let member = member_address();
         let global = super::super::tests::test_crdt();
         let frame = 1499 * quil_types::consensus::epoch_length_frames() + 20;
         let state = HypergraphState::new(global.clone());
