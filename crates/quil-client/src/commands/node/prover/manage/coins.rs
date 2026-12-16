@@ -1164,6 +1164,7 @@ mod coins_tests {
                 path: format!("/x/mint-{frame}.bin").into(),
                 cited_frame: frame,
                 amounts: Some((900, 9)),
+                status: super::super::mint::Status::NotReported,
             })
             .to_vec();
         for (focus, cursor) in [

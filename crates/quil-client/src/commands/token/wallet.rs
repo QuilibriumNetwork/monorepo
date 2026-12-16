@@ -36,6 +36,10 @@ pub(crate) use submission_tests::{serve_left_out, serve_left_out_expiring, serve
 mod mint_status;
 #[cfg(feature = "native-proof")]
 pub(super) use mint_status::run_mint_status;
+#[cfg(all(test, feature = "native-proof"))]
+pub(crate) use mint_status::tests::{consumed_store, saved_mint};
+#[cfg(feature = "native-proof")]
+pub(crate) use mint_status::{receipt_status, ReceiptStatus};
 #[cfg(feature = "native-proof")]
 #[path = "wallet_paid_bundle.rs"]
 mod paid_bundle;
@@ -7435,6 +7439,8 @@ pub(crate) struct SavedMint {
     /// Its reward and fee in base units; `None` when the file does not
     /// decode as a mint of this network.
     pub amounts: Option<(u128, u128)>,
+    /// The receipt GLOBAL keeps of it; `None` as for `amounts`.
+    pub receipt: Option<[u8; 32]>,
 }
 
 /// The `mint-<frame>.bin` authorizations `token mint` saved in `dir`,
@@ -7452,19 +7458,28 @@ pub(crate) fn saved_mints(dir: &std::path::Path, network: u8) -> Vec<SavedMint> 
                 .strip_suffix(".bin")?
                 .parse()
                 .ok()?;
-            let amounts = std::fs::read(entry.path()).ok().and_then(|bytes| {
-                let mint = quil_lattice_ct::confidential::mint::Mint::decode(
+            let mint = std::fs::read(entry.path()).ok().and_then(|bytes| {
+                quil_lattice_ct::confidential::mint::Mint::decode(
                     &bytes,
                     &network,
                     &quil_execution::domains::QUIL_TOKEN,
                 )
-                .ok()?;
-                Some((mint.statement.total().ok()?, mint.statement.fee))
+                .ok()
+            });
+            let amounts = mint
+                .as_ref()
+                .and_then(|mint| Some((mint.statement.total().ok()?, mint.statement.fee)));
+            let receipt = mint.and_then(|mint| {
+                quil_execution::token_intrinsic::mint_authorization::receipt_address(
+                    &mint.statement,
+                )
+                .ok()
             });
             Some(SavedMint {
                 path: entry.path(),
                 cited_frame,
                 amounts,
+                receipt,
             })
         })
         .collect();
@@ -11059,7 +11074,9 @@ mod shield_all_cli_tests {
             saved.iter().map(|s| s.cited_frame).collect::<Vec<_>>(),
             [12, 7]
         );
-        assert!(saved.iter().all(|s| s.amounts.is_none()));
+        assert!(saved
+            .iter()
+            .all(|s| s.amounts.is_none() && s.receipt.is_none()));
     }
 
     /// The node manager's Shield plan rows are shield-all's own batches.
