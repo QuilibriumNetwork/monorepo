@@ -3028,15 +3028,20 @@ impl HypergraphCrdt {
 
         let forest = self.forest.read().unwrap();
 
-        // Union of shards touched this commit + shards with cached commits.
+        // The shards touched this commit. The roots recorded under this number
+        // are no guide to the others: each application shard numbers its own
+        // frames and GLOBAL commits use the same numbers, so a record can be
+        // older than the current root.
         let mut shard_keys: Vec<ShardKey> = Vec::new();
         for (sk, _) in pending.keys() {
             if !shard_keys.contains(sk) {
                 shard_keys.push(sk.clone());
             }
         }
+        // The prover shard is also reported when this number has its record:
+        // the materializer publishes a snapshot under the root it gets here.
         for sk in cached.keys() {
-            if !shard_keys.contains(sk) {
+            if sk.l2 == crate::committed_rows::PROVER_SHARD && !shard_keys.contains(sk) {
                 shard_keys.push(sk.clone());
             }
         }
@@ -3055,7 +3060,6 @@ impl HypergraphCrdt {
             let shard_deltas: usize = (0..4)
                 .map(|phase| pending.get(&(shard.clone(), phase)).map_or(0, |d| d.len()))
                 .sum();
-            let cached_row = cached.get(shard);
             let prefixes = self.app_prefixes(&shard.l2);
             // UNIFIED mode commits every app as a SINGLE tree keyed by the app
             // address (all vertices raw-key positioned) — the existing
@@ -3081,15 +3085,8 @@ impl HypergraphCrdt {
                 let blobs = pending_blobs.get(&(shard.clone(), phase_idx));
 
                 if deltas.is_none() {
-                    // Nothing staged this frame — reuse the cached root if any.
-                    if let Some(row) = cached_row.and_then(|r| r.get(phase_idx)) {
-                        if row.len() == 32 {
-                            roots[phase_idx] = row.clone();
-                            continue;
-                        }
-                    }
-                    // Otherwise read the current root (unchanged phase): a single
-                    // tree, or the aggregate of the app's sub-shard roots.
+                    // Nothing staged: read the current root, a single tree's or
+                    // the aggregate of the app's sub-shard roots.
                     roots[phase_idx] = self
                         .current_app_phase_root_checked(&forest, &shard.l2, &prefixes, phase_idx)?;
                     continue;
