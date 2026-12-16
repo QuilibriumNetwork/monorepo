@@ -9434,33 +9434,33 @@ mod tests {
         );
     }
 
-    /// A bundle's key ignores bytes past its timestamp, so the copy a
-    /// proposal carries can be shorter than the copy held under its key.
-    /// The held copy is what moves, so the room a carry checks is the held
-    /// copy's: one that does not fit stays where it is held, and nothing
+    /// The room a carry checks is for the held copy's bytes, which are what
+    /// moves: a copy that does not fit stays where it is held, and nothing
     /// that arrived at the rank it is carried to is lost to it.
     #[test]
     fn a_carry_checks_the_held_copys_length() {
         use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
         let mib = 1usize << 20;
         let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
-        let short = CanonicalMessageBundle {
-            requests: vec![Some(CanonicalMessageRequest {
-                inner_type_prefix: tp,
-                inner_bytes: [tp.to_be_bytes().to_vec(), b"held".to_vec()].concat(),
-            })],
-            timestamp: 1,
-        }
-        .to_canonical_bytes()
-        .unwrap();
-        let mut long = short.clone();
-        long.resize(2 * mib, 0);
+        let bundle = |timestamp: i64| {
+            CanonicalMessageBundle {
+                requests: vec![Some(CanonicalMessageRequest {
+                    inner_type_prefix: tp,
+                    inner_bytes: [tp.to_be_bytes().to_vec(), vec![7; 2 * mib]].concat(),
+                })],
+                timestamp,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        // A proposal carries the same requests, stamped later.
+        let (held, carried) = (bundle(1), bundle(2));
         assert!(
-            message_key(&long) == message_key(&short),
+            message_key(&held) == message_key(&carried),
             "CARRY SETUP: the two copies have different keys"
         );
         let mc = MessageCollector::new();
-        assert_eq!(mc.add_message_outcome(1, long), SubmitOutcome::Accepted);
+        assert_eq!(mc.add_message_outcome(1, held), SubmitOutcome::Accepted);
         let fillers = MAX_BYTES_PER_RANK / mib - 1;
         for i in 0..fillers {
             let mut data = vec![0xc2];
@@ -9473,17 +9473,18 @@ mod tests {
             );
         }
         let before = mc.pending_totals();
-        let short_len = short.len();
-        mc.carry_forward(2, &[short]);
+        mc.carry_forward(2, &[carried]);
         assert!(
             mc.pending_totals() == before && mc.pending_count(1) == 1,
-            "HELD LENGTH UNCHECKED: a 2 MiB held copy carried as {} bytes into a rank {} MiB short of \
+            "HELD LENGTH UNCHECKED: a held copy over 2 MiB carried into a rank {} MiB short of \
              full: held (messages, bytes) {before:?} before, {:?} after, {} left at rank 1",
-            short_len,
             MAX_BYTES_PER_RANK / mib - fillers,
             mc.pending_totals(),
             mc.pending_count(1)
         );
+        // Into an empty rank the same copy moves.
+        mc.carry_forward(3, &[bundle(3)]);
+        assert_eq!((mc.pending_count(1), mc.pending_count(3)), (0, 1));
     }
 
     /// A held copy with signers added from another copy is the same sender's
@@ -13499,5 +13500,76 @@ mod tests {
             claims.held[&[9; 32]].first, again,
             "an unmarked statement holds"
         );
+    }
+
+    /// `raw` with one byte appended: it decodes as `raw` does.
+    fn with_a_byte_appended(raw: &[u8]) -> Vec<u8> {
+        let mut tail = raw.to_vec();
+        tail.push(0);
+        tail
+    }
+
+    /// A GLOBAL bundle of one request, in its canonical encoding.
+    fn canonical_bundle() -> Vec<u8> {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: 0x0301,
+                inner_bytes: vec![0, 0, 3, 1, 7, 7, 7, 7],
+            })],
+            timestamp: 1,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// The public GLOBAL leader's collection at `rank`: what does not
+    /// re-encode to its own bytes leaves the mempool, as in
+    /// `GlobalLeaderProvider::prove_next_state` (whose round trip through
+    /// the proto bundle refuses at least as much); the rest may ride.
+    fn leader_collects(mc: &MessageCollector, rank: u64) -> Vec<Vec<u8>> {
+        use quil_execution::message_envelope::CanonicalMessageBundle;
+        let (kept, dropped): (Vec<_>, Vec<_>) =
+            mc.collect_for_rank(rank).into_iter().partition(|raw| {
+                CanonicalMessageBundle::from_canonical_bytes(raw)
+                    .and_then(|bundle| bundle.to_canonical_bytes())
+                    .is_ok_and(|bytes| &bytes == raw)
+            });
+        mc.remove(&dropped);
+        kept
+    }
+
+    #[test]
+    fn a_bundle_rides_though_a_noncanonical_copy_came_first() {
+        let genuine = canonical_bundle();
+        let mc = MessageCollector::new();
+        let first = mc.add_message_outcome(1, with_a_byte_appended(&genuine));
+        let second = mc.add_message_outcome(1, genuine.clone());
+        let carried = leader_collects(&mc, 1);
+        assert!(
+            carried.contains(&genuine),
+            "GENUINE BUNDLE LEFT OUT: a copy with a byte appended came first ({first:?}), the \
+             genuine bundle second ({second:?}); the leader may carry {} message(s), not the \
+             genuine one, and {} remain held",
+            carried.len(),
+            mc.total_pending()
+        );
+    }
+
+    /// The public leader's drop forgets the copy it dropped: the genuine
+    /// bundle sent after it is held and carried.
+    #[test]
+    fn a_bundle_a_leader_dropped_leaves_no_mark() {
+        let genuine = canonical_bundle();
+        let mc = MessageCollector::new();
+        mc.add_message_outcome(1, with_a_byte_appended(&genuine));
+        leader_collects(&mc, 1);
+        let resent = mc.add_message_outcome(1, genuine.clone());
+        assert_eq!(
+            resent,
+            SubmitOutcome::Accepted,
+            "the genuine bundle once the copy left"
+        );
+        assert_eq!(leader_collects(&mc, 1), vec![genuine]);
     }
 }

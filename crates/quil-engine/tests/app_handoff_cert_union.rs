@@ -326,3 +326,54 @@ fn sca_a_union_against_a_real_session_pays_each_signer_in_execution() {
         vec![0, 1, 2, 3, 4]
     );
 }
+
+/// A member's copy of a shard frame rides though a copy that does not
+/// re-encode to its own bytes came first, each judged by the verifier GLOBAL
+/// executes with, and another member's copy still adds its signers.
+#[test]
+fn a_shard_frame_rides_though_a_noncanonical_copy_came_first() {
+    let fixture = Arc::new(Fixture::new());
+    let collector = MessageCollector::new();
+    {
+        let fixture = fixture.clone();
+        let verifier: ShardFrameVerifier =
+            Arc::new(move |raw: &[u8]| match fixture.paid(&header_of(raw)) {
+                Ok(_) => ShardFrameVerdict::Valid,
+                Err(error) => ShardFrameVerdict::Invalid(error.to_string()),
+            });
+        collector.set_shard_frame_verifier(verifier);
+    }
+    collector.set_certificate_committees(session_committees(fixture.state.crdt().clone()));
+    let submit = |raw: Vec<u8>| collector.add_message_outcome_from(1, raw, Provenance::Other);
+    let member = bundle(&fixture.header(&[0, 1, 2, 3, 4]));
+    let mut appended = member.clone();
+    appended.push(0);
+    let first = submit(appended);
+    let second = submit(member);
+    // `GlobalLeaderProvider::prove_next_state` drops what does not re-encode
+    // to its own bytes.
+    let canonical = |raw: &Vec<u8>| {
+        CanonicalMessageBundle::from_canonical_bytes(raw)
+            .and_then(|bundle| bundle.to_canonical_bytes())
+            .is_ok_and(|bytes| &bytes == raw)
+    };
+    let (kept, dropped): (Vec<_>, Vec<_>) = collector
+        .collect_for_rank(1)
+        .into_iter()
+        .partition(canonical);
+    collector.remove(&dropped);
+    // Another member's copy of the same frame, after that proposal.
+    let later = submit(bundle(&fixture.header(&[1, 2, 3, 4, 5])));
+    let held = collector.collect_for_rank(1);
+    assert!(
+        kept.len() == 1 && held.len() == 1,
+        "GENUINE FRAME LEFT OUT: a copy with a byte appended came first ({first:?}), a member's \
+         second ({second:?}): {} may ride; another member's after the proposal ({later:?}): {} held",
+        kept.len(),
+        held.len()
+    );
+    assert_eq!(
+        fixture.paid(&header_of(&held[0])).unwrap(),
+        (0..6).collect::<Vec<_>>()
+    );
+}

@@ -1030,6 +1030,104 @@ fn a_replayed_refused_seat_proof_holds_its_seat_until_the_next_proposal() {
     );
 }
 
+/// A token deployment named `name`, canonical: valid on any parent.
+fn token_deploy_bundle(name: &[u8]) -> Vec<u8> {
+    let config = quil_execution::token_intrinsic::config::TokenConfiguration {
+        behavior: quil_execution::token_intrinsic::constants::DIVISIBLE as u32,
+        name: name.to_vec(),
+        owner_public_key: vec![2; 32],
+        ..Default::default()
+    };
+    let deploy = quil_execution::token_intrinsic::TokenDeploy {
+        config: config.to_canonical_bytes().unwrap(),
+        rdf_schema: Vec::new(),
+    };
+    let bundle = quil_types::proto::global::MessageBundle {
+        requests: vec![quil_types::proto::global::MessageRequest {
+            request: Some(
+                quil_types::proto::global::message_request::Request::TokenDeploy(
+                    quil_execution::token_intrinsic::conversions::token_deploy_to_proto(&deploy)
+                        .unwrap(),
+                ),
+            ),
+            ..Default::default()
+        }],
+        timestamp: 7,
+    };
+    crate::consensus_wire::proto_message_bundle_to_canonical_bytes(&bundle).unwrap()
+}
+
+/// What each of `n` proposals on `parent` carries, canonical.
+fn proposals_on(rig: &Rig, parent: &GlobalFrame, n: usize) -> Vec<Vec<Vec<u8>>> {
+    let context = rig.context(parent);
+    (0..n)
+        .map(|_| {
+            let lease = rig
+                .executor
+                .prepare(context, 1, &rig.blocks, &rig.verifier, true)
+                .unwrap();
+            let state = lease.prove(&[]).unwrap();
+            state
+                .state
+                .messages
+                .iter()
+                .map(|bundle| {
+                    crate::consensus_wire::proto_message_bundle_to_canonical_bytes(bundle).unwrap()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_deployment_rides_every_selected_parent_proposal() {
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let genuine = token_deploy_bundle(b"ride token");
+    let decoded = crate::consensus_wire::decode_message_bundle(&genuine).unwrap();
+    assert_eq!(
+        crate::consensus_wire::proto_message_bundle_to_canonical_bytes(&decoded).unwrap(),
+        genuine,
+        "RIDE SETUP: the deployment must be canonical"
+    );
+    assert!(rig.collector.add_message(1, genuine.clone()));
+    let proposals = proposals_on(&rig, &parent, 2);
+    for (i, carried) in proposals.iter().enumerate() {
+        assert!(
+            carried.contains(&genuine),
+            "RIDE SETUP: proposal {i} must carry a valid deployment held alone; it carries {} \
+             message(s)",
+            carried.len()
+        );
+    }
+}
+
+#[test]
+fn a_deployment_rides_though_a_noncanonical_copy_came_first() {
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let genuine = token_deploy_bundle(b"ride token");
+    let mut tail = genuine.clone();
+    tail.push(0);
+    let first = rig.collector.add_message_outcome(1, tail);
+    let second = rig.collector.add_message_outcome(1, genuine.clone());
+    let proposals = proposals_on(&rig, &parent, 2);
+    let carrying = proposals.iter().filter(|p| p.contains(&genuine)).count();
+    // A member resending the deployment after those proposals.
+    let resent = rig.collector.add_message_outcome(1, genuine.clone());
+    assert_eq!(
+        carrying,
+        proposals.len(),
+        "GENUINE BUNDLE LEFT OUT: a copy with a byte appended came first ({first:?}), the genuine \
+         deployment second ({second:?}); {carrying} of {} proposals carry it; resent after \
+         them: {resent:?}; the public pool holds {} message(s)",
+        proposals.len(),
+        rig.collector.total_pending()
+    );
+}
+
 #[test]
 fn selected_parent_rejects_context_ancestry_body_and_state_substitution() {
     let rig = Rig::new();
