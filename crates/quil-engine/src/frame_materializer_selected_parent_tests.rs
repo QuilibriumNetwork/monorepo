@@ -982,13 +982,14 @@ fn a_settled_seal_copy_a_proposal_drops_leaves_the_public_pool() {
 
 /// A refused seat proof delivered again under its sender's identity (a
 /// resend by its sender, or its signed gossip copy relayed intact once the
-/// receiver's duplicate cache forgets it) holds the seat again only until
-/// the next proposal. On the same parent, as here, that proposal drops it
-/// on the refusal it remembers without validating it again; on another it
-/// validates it again and drops it as refused.
+/// receiver's duplicate cache forgets it) is held again only until the next
+/// proposal, or its sender's next proof of the seat, which takes its place.
+/// On the same parent, as here, that proposal drops it on the refusal it
+/// remembers without validating it again; on another it validates it again
+/// and drops it as refused.
 #[test]
-fn a_replayed_refused_seat_proof_holds_its_seat_until_the_next_proposal() {
-    use crate::message_collector::{Refusal, Share, SubmitOutcome};
+fn a_replayed_refused_seat_proof_yields_its_seat_to_the_next_proof() {
+    use crate::message_collector::SubmitOutcome;
     let rig = Rig::new();
     install_archive_deps(&rig);
     rig.collector.set_class_shares();
@@ -1012,11 +1013,6 @@ fn a_replayed_refused_seat_proof_holds_its_seat_until_the_next_proposal() {
         SubmitOutcome::Accepted,
         "a replayed copy of the refused proof is held again"
     );
-    assert_eq!(
-        send(seat_settlement(2)),
-        SubmitOutcome::Filtered(Refusal::ShareFull(Share::Sender)),
-        "the replayed copy holds the seat until a proposal"
-    );
     propose();
     assert_eq!(
         rig.leader.refusals_reused(),
@@ -1024,10 +1020,16 @@ fn a_replayed_refused_seat_proof_holds_its_seat_until_the_next_proposal() {
         "the next proposal drops the replayed copy on its remembered refusal"
     );
     assert_eq!(
-        send(seat_settlement(3)),
+        send(refused),
         SubmitOutcome::Accepted,
-        "REPLAY-HELD: a replayed refused proof held its sender's seat past the next proposal"
+        "REPLAY-HELD: a replayed refused proof stayed held past the next proposal"
     );
+    assert_eq!(
+        send(seat_settlement(2)),
+        SubmitOutcome::Accepted,
+        "REPLAY-SEAT: a replayed refused proof kept its sender's next proof of the seat out"
+    );
+    assert_eq!(rig.collector.total_pending(), 1, "the replayed copy stayed");
 }
 
 #[test]

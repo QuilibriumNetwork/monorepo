@@ -612,3 +612,250 @@ fn refused_keys_forget_the_oldest_past_their_bound() {
         "the set and its order name the same keys"
     );
 }
+
+/// What `mc` holds, as (rank, arrival, key), once its counts of it are
+/// checked exact: each rank's bytes, keys and storage epoch proof counts
+/// are those of the messages it holds.
+fn held_exactly(mc: &MessageCollector) -> Vec<(u64, u64, [u8; 32])> {
+    fn counts(shares: &Shares) -> String {
+        let mut senders: Vec<_> = shares.seal_senders.iter().collect();
+        senders.sort();
+        let mut seats: Vec<_> = shares.seal_seats.keys().collect();
+        seats.sort();
+        format!(
+            "{:?}",
+            (
+                shares.seals,
+                shares.seal_oversize,
+                senders,
+                seats,
+                &shares.seal_ends.prover,
+                &shares.seal_ends.other,
+            )
+        )
+    }
+    let mut held = Vec::new();
+    for (&rank, buffer) in mc.buffers.read().unwrap().iter() {
+        let (mut shares, mut bytes) = (Shares::default(), 0);
+        for (arrival, message) in buffer.iter() {
+            shares.add(message);
+            shares.seal_ends.add(arrival, message);
+            bytes += message.data.len();
+            assert_eq!(buffer.seen.get(&message.hash), Some(&arrival));
+            held.push((rank, arrival, message.hash));
+        }
+        assert_eq!(
+            buffer.seen.len(),
+            buffer.len(),
+            "REFUSED-HELD-COUNTS: keys at rank {rank}"
+        );
+        assert_eq!(
+            buffer.bytes, bytes,
+            "REFUSED-HELD-COUNTS: bytes at rank {rank}"
+        );
+        assert_eq!(
+            counts(&buffer.shares),
+            counts(&shares),
+            "REFUSED-HELD-COUNTS: shares at rank {rank}"
+        );
+    }
+    held.sort();
+    held
+}
+
+/// `mc` holds `bytes`.
+fn holds(mc: &MessageCollector, bytes: &[u8]) -> bool {
+    let key = message_key(bytes);
+    mc.buffers
+        .read()
+        .unwrap()
+        .values()
+        .any(|b| b.contains(&key))
+}
+
+/// Member 1's settlement of its seat on shard 0, `len` bytes long.
+fn seat0(len: usize) -> Vec<u8> {
+    sized(1, vec![seat(0, true, false)], len)
+}
+
+/// Member 1's `bytes`, held, refused by a proposal and held again, as a
+/// resend or a replay is.
+fn held_again(mc: &MessageCollector, bytes: &Vec<u8>) {
+    assert_eq!(send(mc, 1, bytes), SubmitOutcome::Accepted);
+    assert_eq!(mc.remove_refused(std::slice::from_ref(bytes)), 1);
+    assert_eq!(
+        send(mc, 1, bytes),
+        SubmitOutcome::Accepted,
+        "a refused proof sent again is held again"
+    );
+}
+
+/// A refused proof held again gives its seats to its sender's next proof of
+/// them, at its rank or another, over a frame's seal budget or not: holding
+/// them, a replay anyone can send kept the corrected proof out until a
+/// proposal of this archive judged the replay.
+#[test]
+fn a_refused_proof_held_again_gives_its_seats_to_its_senders_next() {
+    let over = quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME + 1;
+    for (rank, len) in [(1, LEN), (2, LEN), (1, over)] {
+        let mc = collector();
+        let new = seat0(len + 1);
+        held_again(&mc, &seat0(len));
+        assert_eq!(
+            mc.add_message_outcome_by(rank, new.clone(), Provenance::Prover, &peer(1)),
+            SubmitOutcome::Accepted,
+            "REFUSED-HELD-SEAT: a refused proof held again kept its sender's corrected proof of {len} bytes out at rank {rank}"
+        );
+        let held = held_exactly(&mc);
+        assert_eq!(held.len(), 1, "REFUSED-HELD-LEFT: the refused proof stayed");
+        assert_eq!((held[0].0, held[0].2), (rank, message_key(&new)));
+        assert_eq!(
+            mc.buffers.read().unwrap().len(),
+            1,
+            "REFUSED-HELD-EMPTY: the rank the refused proof left stayed, empty"
+        );
+    }
+    // Two refused proofs of a seat each, replaced by one of both.
+    let mc = collector();
+    for shard in 0..2 {
+        held_again(&mc, &sized(1, vec![seat(shard, true, false)], LEN));
+    }
+    assert_eq!(
+        send(&mc, 1, &settling(1, 2)),
+        SubmitOutcome::Accepted,
+        "REFUSED-HELD-SEATS: two refused proofs held again kept the proof of both seats out"
+    );
+    assert_eq!(held_exactly(&mc).len(), 1);
+}
+
+/// A prover's copy of a proof another sender delivered takes the seat of
+/// that prover's refused proof held again, as a plain submit does.
+#[test]
+fn a_promoted_proof_takes_the_seat_of_its_senders_refused_one() {
+    let mc = collector();
+    let new = seat0(LEN - 1);
+    held_again(&mc, &seat0(LEN));
+    assert_eq!(
+        mc.add_message_outcome_by(1, new.clone(), Provenance::Other, b"relay"),
+        SubmitOutcome::Accepted
+    );
+    assert_eq!(
+        send(&mc, 1, &new),
+        SubmitOutcome::Duplicate,
+        "REFUSED-HELD-PROMOTE: a refused proof held again kept its sender's copy of a relayed proof out of the provers' share"
+    );
+    assert_eq!(held_exactly(&mc).len(), 1, "the refused proof stayed");
+    let seals = Seals::held(&mc.buffers.read().unwrap());
+    assert_eq!((seals.prover.0, seals.other.0), (1, 0));
+}
+
+/// A proof another check refuses takes no refused proof's place: that one
+/// stays held where it was, and every count with it.
+#[test]
+fn a_replacement_another_check_refuses_leaves_the_refused_proof_held() {
+    let full = |share| SubmitOutcome::Filtered(Refusal::ShareFull(share));
+    let old = seat0(LEN);
+
+    // The provers' share, with less room than the larger proof needs.
+    let mc = collector();
+    held_again(&mc, &old);
+    fill_with_firsts(&mc, &mut 2);
+    let before = held_exactly(&mc);
+    let large = seat0(2 * LEN);
+    assert_eq!(
+        send(&mc, 1, &large),
+        full(Share::Seals),
+        "REFUSED-HELD-SHARE: the refused proof's seat, not the full share, refused its replacement"
+    );
+    assert_eq!(
+        held_exactly(&mc),
+        before,
+        "REFUSED-HELD-KEPT: a proof refused for the provers' share took the refused proof's place"
+    );
+    // The same for the prover's copy of a proof a relay delivered.
+    assert_eq!(
+        mc.add_message_outcome_by(1, large.clone(), Provenance::Other, b"relay"),
+        SubmitOutcome::Accepted
+    );
+    let before = held_exactly(&mc);
+    assert_eq!(send(&mc, 1, &large), full(Share::Seals));
+    assert_eq!(
+        held_exactly(&mc),
+        before,
+        "REFUSED-HELD-PROMOTE-KEPT: a copy refused for the provers' share took the refused proof's place"
+    );
+
+    // Its sender's share, with another seat's proof held beside it.
+    let mc = collector();
+    held_again(&mc, &old);
+    let beside = sized(1, vec![seat(1, true, false)], LEN);
+    assert_eq!(send(&mc, 1, &beside), SubmitOutcome::Accepted);
+    let before = held_exactly(&mc);
+    assert_eq!(
+        send(&mc, 1, &seat0(SEAL_BYTES_PER_SENDER - LEN + 1)),
+        full(Share::Sender)
+    );
+    assert_eq!(
+        held_exactly(&mc),
+        before,
+        "REFUSED-HELD-SENDER-KEPT: a proof refused for its sender's share took the refused proof's place"
+    );
+    // A proof of both seats: no proposal refused the one beside.
+    assert_eq!(
+        send(&mc, 1, &settling(1, 2)),
+        full(Share::Sender),
+        "REFUSED-HELD-BESIDE: a proof took the place of one no proposal refused"
+    );
+    assert_eq!(held_exactly(&mc), before);
+
+    // Its rank, another than the refused proof's.
+    let mut filled = RankBuffer::new();
+    filled.bytes = MAX_BYTES_PER_RANK;
+    mc.buffers.write().unwrap().insert(2, filled);
+    assert_eq!(
+        mc.add_message_outcome_by(2, seat0(LEN - 1), Provenance::Prover, &peer(1)),
+        SubmitOutcome::Filtered(Refusal::RankFull),
+        "REFUSED-HELD-RANK: the refused proof's seat, not the full rank, refused its replacement"
+    );
+    mc.buffers.write().unwrap().remove(&2);
+    assert_eq!(
+        held_exactly(&mc),
+        before,
+        "REFUSED-HELD-RANK-KEPT: a proof its full rank refused took the refused proof's place"
+    );
+}
+
+/// Only its own sender's proof takes a refused proof's place, and one a
+/// proposal refused takes none: two refused proofs of a seat sent in turn
+/// do not trade it.
+#[test]
+fn a_refused_proof_yields_to_its_senders_unrefused_proof_alone() {
+    let mc = collector();
+    let old = seat0(LEN);
+    held_again(&mc, &old);
+    assert_eq!(
+        send(&mc, 2, &seat0(LEN - 1)),
+        SubmitOutcome::Accepted,
+        "another sender's proof has a share of its own"
+    );
+    assert!(
+        holds(&mc, &old),
+        "REFUSED-HELD-OTHERS: another sender's proof took the refused proof's place"
+    );
+    let before = held_exactly(&mc);
+    let refused = seat0(LEN - 2);
+    assert_eq!(mc.remove_refused(std::slice::from_ref(&refused)), 0);
+    assert_eq!(
+        send(&mc, 1, &refused),
+        SubmitOutcome::Filtered(Refusal::ShareFull(Share::Sender)),
+        "REFUSED-HELD-TRADE: a refused proof took another refused proof's place"
+    );
+    assert_eq!(held_exactly(&mc), before);
+    assert_eq!(
+        send(&mc, 1, &seat0(LEN - 3)),
+        SubmitOutcome::Accepted,
+        "REFUSED-HELD-OWN: its sender's unrefused proof was kept out"
+    );
+    assert!(!holds(&mc, &old));
+    assert_eq!(held_exactly(&mc).len(), 2);
+}
