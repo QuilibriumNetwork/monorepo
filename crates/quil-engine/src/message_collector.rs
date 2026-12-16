@@ -1937,6 +1937,9 @@ impl Share {
     }
 }
 
+/// A storage epoch proof's sender and a seat it proves.
+type SealSeat = ([u8; 32], [u8; 32]);
+
 /// What a rank buffer holds of each class with a share, as (messages, bytes).
 #[derive(Default)]
 struct Shares {
@@ -1959,8 +1962,9 @@ struct Shares {
     seal_ends: SealEnds,
     /// Storage epoch proofs by sender ([`CollectedMessage::sender`]).
     seal_senders: HashMap<[u8; 32], (usize, usize)>,
-    /// The seats of storage epoch proofs by sender, with their copies.
-    seal_seats: HashMap<([u8; 32], [u8; 32]), usize>,
+    /// The seats of storage epoch proofs by sender, each with the keys of
+    /// the proofs holding it, once each.
+    seal_seats: HashMap<SealSeat, Vec<[u8; 32]>>,
     /// Active provers' storage epoch proofs over a frame's seal budget
     /// ([`CollectedMessage::takes_seal_place`]).
     seal_oversize: usize,
@@ -2107,6 +2111,27 @@ impl SealEnds {
     }
 }
 
+/// A held storage epoch proof taken out of its buffer for its sender's next
+/// proof of its seats ([`MessageCollector::take_refused_seats`]).
+struct TakenSeal {
+    rank: u64,
+    /// The arrival number it was held at.
+    arrival: u64,
+    message: CollectedMessage,
+}
+
+impl TakenSeal {
+    /// Hold each of `taken` again where it was.
+    fn put_back(buffers: &mut HashMap<u64, RankBuffer>, taken: Vec<Self>) {
+        for seal in taken {
+            buffers
+                .entry(seal.rank)
+                .or_insert_with(RankBuffer::new)
+                .file(seal.arrival, seal.message);
+        }
+    }
+}
+
 /// What the sender of a storage epoch proof holds across all ranks, for its
 /// share ([`SEAL_BYTES_PER_SENDER`]).
 #[derive(Clone, Copy, Default)]
@@ -2150,6 +2175,20 @@ impl SenderSeals {
                 });
         }
         held
+    }
+
+    /// These for `message` once `taken`, every proof holding a seat it
+    /// proves, left ([`MessageCollector::take_refused_seats`]).
+    fn without(mut self, taken: &[TakenSeal], message: &CollectedMessage) -> Self {
+        self.seat = false;
+        for seal in taken {
+            self.held.0 -= 1;
+            self.held.1 -= seal.message.data.len();
+            if message.takes_seal_place() && seal.message.takes_seal_place() {
+                self.oversize -= 1;
+            }
+        }
+        self
     }
 
     /// `message` would go over its sender's share, held with these.
@@ -2199,7 +2238,8 @@ impl SenderSeals {
 
 #[cfg(test)]
 thread_local! {
-    /// The seat lookups [`SenderSeals::of`] made on this thread.
+    /// The seat lookups [`SenderSeals::of`] and
+    /// [`MessageCollector::take_refused_seats`] made on this thread.
     static SEAT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2304,7 +2344,10 @@ impl Shares {
                 held.0 += 1;
                 held.1 += len;
                 for seat in &message.seat_keys {
-                    *self.seal_seats.entry((sender, *seat)).or_default() += 1;
+                    let holders = self.seal_seats.entry((sender, *seat)).or_default();
+                    if !holders.contains(&message.hash) {
+                        holders.push(message.hash);
+                    }
                 }
             }
         }
@@ -2368,9 +2411,9 @@ impl Shares {
                     }
                 }
                 for seat in &message.seat_keys {
-                    if let Some(copies) = self.seal_seats.get_mut(&(sender, *seat)) {
-                        *copies -= 1;
-                        if *copies == 0 {
+                    if let Some(holders) = self.seal_seats.get_mut(&(sender, *seat)) {
+                        holders.retain(|key| *key != message.hash);
+                        if holders.is_empty() {
                             self.seal_seats.remove(&(sender, *seat));
                         }
                     }
@@ -2661,9 +2704,7 @@ impl RankBuffer {
         if self.seen.contains_key(&message.hash) {
             return AddOutcome::Duplicate;
         }
-        if self.messages.len() >= MAX_MESSAGES_PER_RANK
-            || self.bytes.saturating_add(message.data.len()) > MAX_BYTES_PER_RANK
-        {
+        if !self.has_room(message.data.len()) {
             return AddOutcome::Full;
         }
         message.reserve =
@@ -2673,6 +2714,18 @@ impl RankBuffer {
         }
         let arrival = self.arrivals;
         self.arrivals += 1;
+        self.file(arrival, message);
+        AddOutcome::Added
+    }
+
+    /// The rank is not over its cap with a message of `len` bytes more.
+    fn has_room(&self, len: usize) -> bool {
+        self.messages.len() < MAX_MESSAGES_PER_RANK
+            && self.bytes.saturating_add(len) <= MAX_BYTES_PER_RANK
+    }
+
+    /// Hold `message`, not held yet, at `arrival`, and index it.
+    fn file(&mut self, arrival: u64, message: CollectedMessage) {
         self.seen.insert(message.hash, arrival);
         if message.verified {
             self.verified.insert(message.hash);
@@ -2687,7 +2740,6 @@ impl RankBuffer {
         self.shares.add(&message);
         self.shares.seal_ends.add(arrival, &message);
         self.messages.insert(arrival, message);
-        AddOutcome::Added
     }
 
     /// Keep only the messages `keep` accepts.
@@ -3614,7 +3666,8 @@ pub struct MessageCollector {
     share_full_active: std::sync::atomic::AtomicBool,
     /// The log of submits refused over a class share of a rank.
     share_full: std::sync::Mutex<ShareFullLog>,
-    /// Messages a GLOBAL proposal refused ([`Self::remove_refused`]), for
+    /// Messages a GLOBAL proposal refused ([`Self::remove_refused`]), whose
+    /// copies held again yield their seats ([`Self::take_refused_seats`]), for
     /// the held bytes the share-full line names as refused.
     refused: std::sync::Mutex<RefusedKeys>,
     /// The log of held and deferred storage epoch proofs over a frame's
@@ -5671,7 +5724,7 @@ impl MessageCollector {
             .then_some(message.data.len());
         // The storage epoch proofs held across all ranks, for their shares
         // and the refusal line.
-        let (mut seals, from_sender) = if shared {
+        let (mut seals, mut from_sender) = if shared {
             (Seals::held(&buffers), SenderSeals::of(&buffers, &message))
         } else {
             Default::default()
@@ -5698,15 +5751,26 @@ impl MessageCollector {
         } else {
             0
         };
+        // Its sender's refused proofs holding its seats leave for it; put
+        // back below if another check refuses it.
+        let sender_held = from_sender.held;
+        let mut taken = Vec::new();
+        if over == Some(Share::Sender) && from_sender.seat {
+            taken = self.take_refused_seats(&mut buffers, &message);
+            if !taken.is_empty() {
+                seals = Seals::held(&buffers);
+                from_sender = from_sender.without(&taken, &message);
+                over = from_sender.over(&message);
+            }
+        }
         if shared && over.is_none() {
             over = seals.over(&message, keep);
             // A full share of held storage epoch proofs makes room for one
             // vouched due sooner than some it holds, or with some passed over,
             // if the rank can take it.
-            let rank_room = buffers.get(&rank).is_none_or(|b| {
-                b.len() < MAX_MESSAGES_PER_RANK
-                    && b.bytes.saturating_add(message.data.len()) <= MAX_BYTES_PER_RANK
-            });
+            let rank_room = buffers
+                .get(&rank)
+                .is_none_or(|b| b.has_room(message.data.len()));
             if over.is_some() && held_seal && rank_room {
                 let mut dropped = Vec::new();
                 let frame = seal_frame;
@@ -5725,6 +5789,18 @@ impl MessageCollector {
             if over == Some(Share::Seals) && keep > 0 && seals.over(&message, 0).is_none() {
                 over = Some(Share::SealsKept);
             }
+        }
+        // With class shares no sender has a share of the rank, so only a
+        // full rank may still refuse it.
+        let rank_full = || {
+            buffers
+                .get(&rank)
+                .is_some_and(|b| !b.has_room(message.data.len()))
+        };
+        if !taken.is_empty() && (over.is_some() || rank_full()) {
+            TakenSeal::put_back(&mut buffers, std::mem::take(&mut taken));
+            seals = Seals::held(&buffers);
+            from_sender.held = sender_held;
         }
         let buffer = buffers.entry(rank).or_insert_with(RankBuffer::new);
         if let Some(share) = over {
@@ -5794,6 +5870,9 @@ impl MessageCollector {
                 }
                 if verified && !keys.is_empty() {
                     self.supersede(&mut buffers, &keys, hash, signers);
+                }
+                if !taken.is_empty() {
+                    buffers.retain(|_, b| !b.is_empty());
                 }
                 SubmitOutcome::Accepted
             }
@@ -6800,7 +6879,7 @@ impl MessageCollector {
     ) -> SubmitOutcome {
         vouch_held(buffers, message);
         let mut seals = Seals::held(buffers);
-        let from_sender = SenderSeals::of(buffers, message);
+        let mut from_sender = SenderSeals::of(buffers, message);
         let Some(rank) = buffers
             .iter()
             .find_map(|(&rank, b)| b.holds_other_seal(&message.hash).then_some(rank))
@@ -6809,8 +6888,8 @@ impl MessageCollector {
         };
         // Its own copy moves within the sender's share, but takes the
         // provers' place for a proof over a frame's seal budget only if free.
-        let over_sender = if buffers[&rank].held_seal_sender(&message.hash) == Some(message.sender)
-        {
+        let own_copy = buffers[&rank].held_seal_sender(&message.hash) == Some(message.sender);
+        let mut over_sender = if own_copy {
             from_sender.seat_taken(message).then_some(Share::Sender)
         } else {
             from_sender.over(message)
@@ -6825,6 +6904,18 @@ impl MessageCollector {
                 .unwrap()
                 .keep(message, frame, Instant::now(), found)
         };
+        // Its sender's refused proofs holding its seats leave for it, as for
+        // a submit; put back below if another check refuses it.
+        let sender_held = from_sender.held;
+        let mut taken = Vec::new();
+        if !own_copy && over_sender.is_some() && from_sender.seat {
+            taken = self.take_refused_seats(buffers, message);
+            if !taken.is_empty() {
+                seals = Seals::held(buffers);
+                from_sender = from_sender.without(&taken, message);
+                over_sender = from_sender.over(message);
+            }
+        }
         if over_sender.is_none() && seals.over(message, keep).is_some() {
             let mut dropped = Vec::new();
             let evicted = evict_later_seals(buffers, message, seals, frame, keep, &mut dropped);
@@ -6834,10 +6925,16 @@ impl MessageCollector {
                 self.note_dropped_seats(&dropped, frame);
             }
         }
+        let over = over_sender.or_else(|| seals.over(message, keep));
+        if over.is_some() && !taken.is_empty() {
+            TakenSeal::put_back(buffers, std::mem::take(&mut taken));
+            seals = Seals::held(buffers);
+            from_sender.held = sender_held;
+        }
         let Some(buffer) = buffers.get_mut(&rank) else {
             return SubmitOutcome::Duplicate;
         };
-        if let Some(share) = over_sender.or_else(|| seals.over(message, keep)) {
+        if let Some(share) = over {
             let state = ShareFullState {
                 rank,
                 share,
@@ -6880,7 +6977,67 @@ impl MessageCollector {
             self.note_window_seats(SeatEvent::Admitted, true, seats);
         }
         self.settle_seal_waits(buffers, frame);
+        if !taken.is_empty() {
+            buffers.retain(|_, b| !b.is_empty());
+        }
         SubmitOutcome::Duplicate
+    }
+
+    /// Take out of `buffers` the held proofs of `message`'s sender that hold
+    /// a seat it proves, if a GLOBAL proposal refused each of them
+    /// ([`Self::remove_refused`]) and not `message` itself: held again by a
+    /// resend or a replay, they kept the sender's corrected proof out until
+    /// a proposal of this archive judged them again. The caller, under the
+    /// buffers' lock throughout, puts them back ([`TakenSeal::put_back`])
+    /// unless it holds `message`. A refused proof is held again all the
+    /// same, as some refusals are temporary. Looks up the message's seats as
+    /// [`SenderSeals::of`] does, and only for a message a held seat refuses.
+    fn take_refused_seats(
+        &self,
+        buffers: &mut HashMap<u64, RankBuffer>,
+        message: &CollectedMessage,
+    ) -> Vec<TakenSeal> {
+        let Some(sender) = message.sender else {
+            return Vec::new();
+        };
+        let mut holders = BTreeSet::new();
+        {
+            // The buffers' lock first, then this one, as in
+            // [`Self::refused_held`].
+            let refused = self.refused.lock().unwrap();
+            if refused.keys.contains(&message.hash) {
+                return Vec::new();
+            }
+            for (&rank, buffer) in buffers.iter() {
+                if !buffer.shares.seal_senders.contains_key(&sender) {
+                    continue;
+                }
+                for seat in &message.seat_keys {
+                    #[cfg(test)]
+                    note_seat_lookup();
+                    let Some(keys) = buffer.shares.seal_seats.get(&(sender, *seat)) else {
+                        continue;
+                    };
+                    if !keys.iter().all(|key| refused.keys.contains(key)) {
+                        return Vec::new();
+                    }
+                    holders.extend(keys.iter().map(|key| (rank, *key)));
+                }
+            }
+        }
+        holders
+            .into_iter()
+            .filter_map(|(rank, key)| {
+                let buffer = buffers.get_mut(&rank)?;
+                let arrival = *buffer.seen.get(&key)?;
+                let message = buffer.take(&key)?;
+                Some(TakenSeal {
+                    rank,
+                    arrival,
+                    message,
+                })
+            })
+            .collect()
     }
 
     /// `message`, a storage epoch proof, was refused for its full share:
@@ -7314,7 +7471,9 @@ impl MessageCollector {
 
     /// [`Self::remove`] for messages a GLOBAL proposal refused, remembering
     /// their keys: a copy held again (a resend or a replay) counts in the
-    /// share-full line's refused held bytes. Returns how many messages left.
+    /// share-full line's refused held bytes and yields its seats to its
+    /// sender's next proof of them ([`Self::take_refused_seats`]). Returns how
+    /// many messages left.
     pub fn remove_refused(&self, raw_msgs: &[Vec<u8>]) -> usize {
         let left = self.remove_counted(raw_msgs);
         let mut refused = self.refused.lock().unwrap();
