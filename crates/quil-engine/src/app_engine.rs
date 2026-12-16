@@ -24900,15 +24900,7 @@ mod tests {
         );
         let sent = until_settlements_sent(&published, 1);
         drop(release);
-        for lane in [
-            engine.filter.clone(),
-            [b"settlement ".as_slice(), &engine.filter].concat(),
-        ] {
-            assert!(crate::storage_jobs::wait_lane_idle(
-                &lane,
-                Duration::from_secs(30)
-            ));
-        }
+        seat_lanes_idle(&engine);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         assert!(
             sent,
@@ -24935,12 +24927,7 @@ mod tests {
         );
         crate::storage_snapshot::note_global_frame(until);
         drop(release);
-        for lane in [engine.filter.clone(), settlement_lane] {
-            assert!(crate::storage_jobs::wait_lane_idle(
-                &lane,
-                Duration::from_secs(30)
-            ));
-        }
+        crate::storage_snapshot::tests::lanes_end(&[&engine.filter, &settlement_lane]);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         let sent: Vec<_> = published
             .lock()
@@ -25134,15 +25121,7 @@ mod tests {
         use crate::storage_epoch_batch::SeatMessage;
         let (mut engine, published, (from, _)) = engine_owing_a_settlement(5, true, true);
         at_global_frame(&mut engine, from + 1);
-        for lane in [
-            engine.filter.clone(),
-            [b"settlement ".as_slice(), &engine.filter].concat(),
-        ] {
-            assert!(crate::storage_jobs::wait_lane_idle(
-                &lane,
-                Duration::from_secs(30)
-            ));
-        }
+        seat_lanes_idle(&engine);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         let sent: Vec<_> = published
             .lock()
@@ -25164,15 +25143,8 @@ mod tests {
 
     /// Wait for the seat's storage jobs: its lane and its settlement lane.
     fn seat_lanes_idle(engine: &AppConsensusEngine) {
-        for lane in [
-            engine.filter.clone(),
-            [b"settlement ".as_slice(), &engine.filter].concat(),
-        ] {
-            assert!(crate::storage_jobs::wait_lane_idle(
-                &lane,
-                Duration::from_secs(30)
-            ));
-        }
+        let settlement_lane = [b"settlement ".as_slice(), &engine.filter].concat();
+        crate::storage_snapshot::tests::lanes_end(&[&engine.filter, &settlement_lane]);
     }
 
     /// Run the seat's epoch proof job at each GLOBAL frame of `frames`, in
@@ -25399,12 +25371,7 @@ mod tests {
             )
             .unwrap();
         engine.prove_storage_epoch_if_due(registered_at + 2);
-        for lane in [&child, &elsewhere] {
-            assert!(
-                crate::storage_jobs::wait_lane_idle(lane, Duration::from_secs(30)),
-                "the epoch proof part job finishes"
-            );
-        }
+        crate::storage_snapshot::tests::lanes_end(&[&child, &elsewhere]);
         quil_types::consensus::set_sealed_storage_epoch_for_thread(None);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         let announced: Vec<_> = published
@@ -25696,15 +25663,7 @@ mod tests {
         at_global_frame(&mut engine, until - 1);
         let sent = until_settlements_sent(&published, 1);
         drop(release);
-        for lane in [
-            engine.filter.clone(),
-            [b"settlement ".as_slice(), &engine.filter].concat(),
-        ] {
-            assert!(crate::storage_jobs::wait_lane_idle(
-                &lane,
-                Duration::from_secs(30)
-            ));
-        }
+        seat_lanes_idle(&engine);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         assert!(
             sent,
@@ -25759,15 +25718,7 @@ mod tests {
         );
         // The settlement's proof part runs on a storage job thread reading
         // the engine's store; the test must not end while it runs.
-        for lane in [
-            engine.filter.clone(),
-            [b"settlement ".as_slice(), &engine.filter].concat(),
-        ] {
-            assert!(
-                crate::storage_jobs::wait_lane_idle(&lane, Duration::from_secs(30)),
-                "the settlement's proof part job finishes"
-            );
-        }
+        seat_lanes_idle(&engine);
         let announced = published.lock().unwrap().iter().any(|bytes| {
             matches!(
                 SeatMessage::from_bytes(bytes),
@@ -25977,10 +25928,7 @@ mod tests {
         let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
         evict_replicas(&engine, epoch + 2);
         engine.prove_storage_epoch_if_due(until - 1);
-        assert!(
-            crate::storage_jobs::wait_lane_idle(&engine.filter, Duration::from_secs(30)),
-            "the epoch proof part job finishes"
-        );
+        crate::storage_snapshot::tests::lanes_end(&[&engine.filter]);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         let sent: Vec<_> = published
             .lock()
@@ -26219,12 +26167,7 @@ mod tests {
         );
         evict_replicas(&engine, epoch + 2);
         release.send(()).unwrap();
-        for lane in [engine.filter.clone(), settlement_lane] {
-            assert!(
-                crate::storage_jobs::wait_lane_idle(&lane, Duration::from_secs(30)),
-                "the epoch proof part job finishes"
-            );
-        }
+        crate::storage_snapshot::tests::lanes_end(&[&engine.filter, &settlement_lane]);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         let sent: Vec<_> = published
             .lock()
@@ -26262,12 +26205,7 @@ mod tests {
     /// and its settlement's.
     fn wait_part_jobs(engine: &AppConsensusEngine) {
         let settlement_lane = [b"settlement ".as_slice(), &engine.filter].concat();
-        for lane in [engine.filter.clone(), settlement_lane] {
-            assert!(
-                crate::storage_jobs::wait_lane_idle(&lane, Duration::from_secs(30)),
-                "the epoch proof part job finishes"
-            );
-        }
+        crate::storage_snapshot::tests::lanes_end(&[&engine.filter, &settlement_lane]);
     }
 
     /// A regular node's registry, pulled from an archive every few minutes,

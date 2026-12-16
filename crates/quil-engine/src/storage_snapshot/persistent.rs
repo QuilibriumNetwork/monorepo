@@ -3209,14 +3209,10 @@ mod tests {
         let (_crdt, _prefix, path, id, n) = certified_leaf(&store, &member, app);
         let whole = tear_last(&path, n);
         let lane = sector_lane(&member, &id);
-        let idle = std::time::Duration::from_secs(120);
         let repair = || {
             let sector = Sector::load(path.clone()).unwrap().unwrap();
             repair_last(&store, &member, 1500, &sector);
-            assert!(
-                crate::storage_jobs::wait_lane_idle(&lane, idle),
-                "the repair ends"
-            );
+            super::super::tests::lanes_end(&[&lane]);
         };
         let held = other
             .admit(1500, &member, &id, n, Stage::Snapshot)
@@ -3513,11 +3509,7 @@ mod tests {
         let snap = capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap();
         let _ = encode_leaf(&snap, &member, &prefix, &replicas, Some(&store), &|| false);
         println!("REACH sector-floor");
-        let idle = std::time::Duration::from_secs(120);
-        assert!(
-            crate::storage_jobs::wait_lane_idle(&sector_lane(&member, &id), idle),
-            "the repair ends"
-        );
+        super::super::tests::lanes_end(&[&sector_lane(&member, &id)]);
         assert!(
             fs::read(path.join("last")).unwrap() == whole && !path.join("repair-failed").exists(),
             "FLOOR-REPAIR: a certified sector's torn last layer was not repaired below the floor"
@@ -3569,10 +3561,7 @@ mod tests {
         }
         fn jobs_end(&self) {
             let lane = sector_lane(&self.member, &self.sector.cert.sector);
-            assert!(
-                crate::storage_jobs::wait_lane_idle(&lane, std::time::Duration::from_secs(120)),
-                "the sector's jobs end"
-            );
+            super::super::tests::lanes_end(&[&lane]);
         }
         /// Poll, and once the relabel its proof hands its turn to is about
         /// to save the sector's certificate, poll again, so that a
@@ -6003,10 +5992,7 @@ mod tests {
         let ended = lines("waits no more");
         let renewal = crate::storage_jobs::take_wait(&app, epoch);
         drop(held);
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &app,
-            Duration::from_secs(300)
-        ));
+        super::super::tests::lanes_end(&[&app]);
         let all = text();
         assert!(
             ended == 1 && renewal.is_none(),
@@ -6440,14 +6426,9 @@ mod tests {
         file.write_all_at(&vec![0u8; torn], n / 2 * 32).unwrap();
         drop(file);
         let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let encoded = loop {
-            let encoded = encode_leaf(&snap, &member, prefix, &replicas, Some(&store), &|| false);
-            if encoded.is_ok() || std::time::Instant::now() > deadline {
-                break encoded;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        let encoded = once_repaired(&member, &path, || {
+            encode_leaf(&snap, &member, prefix, &replicas, Some(&store), &|| false)
+        });
         assert!(
             encoded.is_ok() && fs::read(&last).unwrap() == whole,
             "LAST-LAYER-REPAIR: a certified sector's torn last layer was not labelled again"
@@ -6747,14 +6728,9 @@ mod tests {
             open: true,
         };
         let output = vec![9; 516];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let prepared = loop {
-            let prepared = prepare(&replicas, &member, &app, 1500, &slot, &output, &snap);
-            if prepared.is_ok() || std::time::Instant::now() > deadline {
-                break prepared;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        let prepared = once_repaired(&member, &path, || {
+            prepare(&replicas, &member, &app, 1500, &slot, &output, &snap)
+        });
         assert!(
             prepared.is_ok() && fs::read(&last).unwrap() == whole,
             "LAST-LAYER-SERVE: a registered sector's torn last layer was not labelled again"
@@ -6794,6 +6770,16 @@ mod tests {
         store.release_certified_sector(1500, member, &id);
         (crdt, prefix, path, id, n)
     }
+    /// `attempt`, and again once the repair its failure starts of the sector
+    /// in `dir` ended. A sector is repaired once an epoch at most, so what
+    /// the second one gives is the repair's result.
+    fn once_repaired<T>(member: &[u8], dir: &Path, attempt: impl Fn() -> Result<T>) -> Result<T> {
+        attempt().or_else(|_| {
+            let sector = Sector::load(dir.to_owned()).unwrap().unwrap().cert.sector;
+            super::super::tests::lanes_end(&[&sector_lane(member, &sector)]);
+            attempt()
+        })
+    }
     /// The second half of a sector's last layer zeroed, its length
     /// unchanged, as a damaged disk leaves it: the whole layer's bytes.
     fn tear_last(path: &Path, n: u64) -> Vec<u8> {
@@ -6823,15 +6809,11 @@ mod tests {
         sector.save().unwrap();
         let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
         let lane = sector_lane(&member, &id);
-        let idle = std::time::Duration::from_secs(120);
         let encode = |epoch| {
             let snap =
                 capture_at(&crdt, &app, epoch, &[current_source(&crdt, &app, epoch)]).unwrap();
             let encoded = encode_leaf(&snap, &member, &prefix, &replicas, Some(&store), &|| false);
-            assert!(
-                crate::storage_jobs::wait_lane_idle(&lane, idle),
-                "the repair ends"
-            );
+            super::super::tests::lanes_end(&[&lane]);
             encoded
         };
         let _ = encode(1500);
@@ -6874,11 +6856,7 @@ mod tests {
         }
         let queued = crate::storage_jobs::queued_in_lane(&lane);
         release.send(()).unwrap();
-        let idle = std::time::Duration::from_secs(120);
-        assert!(
-            crate::storage_jobs::wait_lane_idle(&lane, idle),
-            "the repairs end"
-        );
+        super::super::tests::lanes_end(&[&lane]);
         assert_eq!(
             queued, 1,
             "LAST-LAYER-QUEUE: a sector queued other than one repair over three epochs"
@@ -6914,11 +6892,7 @@ mod tests {
         fs::write(&last, whole).unwrap();
         let inode = fs::metadata(&last).unwrap().ino();
         release.send(()).unwrap();
-        let idle = std::time::Duration::from_secs(120);
-        assert!(
-            crate::storage_jobs::wait_lane_idle(&lane, idle),
-            "the repair ends"
-        );
+        super::super::tests::lanes_end(&[&lane]);
         assert_eq!(
             queued, 1,
             "LAST-LAYER-REPAIR: a torn last layer queued no repair"
@@ -7765,14 +7739,9 @@ mod tests {
         let last = path.join("last");
         let whole = fs::read(&last).unwrap();
         fs::remove_file(&last).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let prepared = loop {
-            let prepared = prepare(&replicas, &member, &app, 1500, &slot, &output, &snap);
-            if prepared.is_ok() || std::time::Instant::now() > deadline {
-                break prepared;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        let prepared = once_repaired(&member, &path, || {
+            prepare(&replicas, &member, &app, 1500, &slot, &output, &snap)
+        });
         assert!(
             prepared.is_ok() && fs::read(&last).is_ok_and(|bytes| bytes == whole),
             "LAST-LAYER-SERVE-MISSING: a registered sector whose last layer is gone was not \
@@ -7799,14 +7768,9 @@ mod tests {
         let cap = fs::read(path.join("cap")).unwrap();
         let whole = tear_last(&path, n);
         fs::write(path.join("cap"), b"torn").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let prepared = loop {
-            let prepared = prepare(&replicas, &member, &app, 1500, &slot, &output, &snap);
-            if prepared.is_ok() || std::time::Instant::now() > deadline {
-                break prepared;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        let prepared = once_repaired(&member, &path, || {
+            prepare(&replicas, &member, &app, 1500, &slot, &output, &snap)
+        });
         assert!(
             prepared.is_ok()
                 && fs::read(path.join("cap")).unwrap() == cap
@@ -7831,14 +7795,9 @@ mod tests {
         fs::remove_file(&last).unwrap();
         let snap = capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap();
         let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let encoded = loop {
-            let encoded = encode_leaf(&snap, &member, &prefix, &replicas, Some(&store), &|| false);
-            if encoded.is_ok() || std::time::Instant::now() > deadline {
-                break encoded;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        let encoded = once_repaired(&member, &path, || {
+            encode_leaf(&snap, &member, &prefix, &replicas, Some(&store), &|| false)
+        });
         assert!(
             encoded.is_ok() && fs::read(&last).is_ok_and(|bytes| bytes == whole),
             "LAST-LAYER-MISSING: a certified sector whose last layer is gone was not labelled \
