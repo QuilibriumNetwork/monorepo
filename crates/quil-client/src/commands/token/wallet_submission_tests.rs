@@ -3958,6 +3958,74 @@ async fn spend_witnesses_rebuild_an_unreported_application_from_its_scan() {
     serving.await.unwrap();
 }
 
+/// A subtree grows with its shard, and everyone's coins grow it: one coin
+/// past a full block is already more than a witness pass sizes a batch to.
+/// A spend under it must still be taken, or anyone's coins would lock every
+/// coin beside them.
+#[test]
+fn a_spend_under_a_subtree_of_65537_coins_is_taken() {
+    use quil_lattice_ct::confidential::relation::membership::{Node, NODE_BYTES};
+    let wide = ReportedSubtree {
+        level: 17,
+        index: 1,
+        coins: 65_537,
+        root: Node::from_bytes(&[0xee; NODE_BYTES]).unwrap(),
+    };
+    let taken = segment_groups(Some(&[wide]), [[&[7u8; 32]]], MAX_WITNESS_SUBTREE_COINS)
+        .unwrap_or_else(|error| panic!("WIDE-SUBTREE-UNSPENDABLE: {error:#}"));
+    assert_eq!(taken, 1);
+}
+
+/// A lone spend whose subtree holds more coins than a witness pass sizes a
+/// batch to is served by the full rescan too, under the shards' reports.
+#[tokio::test]
+async fn a_witness_rescan_serves_a_spend_wider_than_a_batch() {
+    let (wallet, other) = (witness_wallet(), witness_wallet());
+    let (fixture, early, _) = ReportedCoins::with_other(&wallet, Some(&other), 3, &[], true);
+    let beside = fixture
+        .coins
+        .iter()
+        .filter(|(address, ..)| ReportedCoins::block(address) == ReportedCoins::block(&early[0]))
+        .count();
+    assert!(beside > 1, "the premise: the subtree holds another coin");
+    serve_one_past_the_cap(&wallet, &fixture, &early[0]).await;
+}
+
+/// The same with no accumulator index, where one tree holds every coin of
+/// the application.
+#[tokio::test]
+async fn a_witness_rescan_serves_an_unreported_tree_wider_than_a_batch() {
+    let wallet = witness_wallet();
+    let (fixture, early, _) = ReportedCoins::new(&wallet, 3, &[], false);
+    serve_one_past_the_cap(&wallet, &fixture, &early[0]).await;
+}
+
+/// One witness pass for the coin at `address`, sized to a single coin,
+/// rebuilds its path as the whole tree has it.
+async fn serve_one_past_the_cap(
+    wallet: &RecipientWallet,
+    fixture: &ReportedCoins,
+    address: &[u8; 32],
+) {
+    let provider = Arc::new(RecordingCoins::new(wallet, fixture));
+    let (client, stop, serving) = witness_client(fixture, provider.clone()).await;
+    let coin = fixture.output(address);
+    let (taken, root, paths) = wallet
+        .witness_pass(&client, &[&[(*address, &coin)]], 1)
+        .await
+        .unwrap_or_else(|error| panic!("WIDE-RESCAN-REFUSED: {error:#}"));
+    assert_eq!(taken, 1);
+    assert!(root == fixture.root, "not the canonical root");
+    let expected = provider.tree.auth_path(address).unwrap();
+    assert!(
+        paths[0].siblings == expected.siblings && paths[0].right == expected.right,
+        "the path is not the whole tree's"
+    );
+    assert!(provider.named.lock().unwrap().is_empty());
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// A spend's witness notes reach the node manager's sink: it runs the same
 /// spends, and a print would overwrite its screen.
 #[tokio::test]
