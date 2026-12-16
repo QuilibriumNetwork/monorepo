@@ -112,30 +112,64 @@ fn status_lines(
     lines
 }
 
-/// The report over `client`, for an authorization whose receipt is known.
-async fn report(
-    client: &Client,
-    saved: &std::path::Path,
-    receipt: &[u8; 32],
-) -> anyhow::Result<Vec<String>> {
-    let reported = match client
+/// What the node says of `receipt`'s authorization.
+async fn read_reported(client: &Client, receipt: &[u8; 32]) -> anyhow::Result<Reported> {
+    match client
         .clone()
         .get_mint_authorization_status(GetMintAuthorizationStatusRequest {
             receipt: receipt.to_vec(),
         })
         .await
     {
-        Ok(status) => Reported::Status(status.into_inner()),
+        Ok(status) => Ok(Reported::Status(status.into_inner())),
         Err(status)
             if matches!(
                 status.code(),
                 tonic::Code::Unimplemented | tonic::Code::Unavailable
             ) =>
         {
-            Reported::Not(crate::util::status_text(&status))
+            Ok(Reported::Not(crate::util::status_text(&status)))
         }
         Err(status) => anyhow::bail!("mint authorization status: {status}"),
-    };
+    }
+}
+
+/// Where an authorization stands, for the node manager's Claim status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptStatus {
+    /// Its claim committed; another is rejected.
+    Consumed,
+    /// Not claimed; the node's state of it.
+    State(MintAuthorizationState),
+    /// Not claimed; the node does not report a state.
+    NotReported,
+}
+
+/// Where the authorization with `receipt` stands. A consumed one needs no
+/// state, so the node is not asked for it.
+pub(crate) async fn receipt_status(
+    client: &Client,
+    receipt: &[u8; 32],
+) -> anyhow::Result<ReceiptStatus> {
+    if read_consumer(client, &quil_execution::domains::QUIL_TOKEN, receipt)
+        .await?
+        .is_some()
+    {
+        return Ok(ReceiptStatus::Consumed);
+    }
+    Ok(match read_reported(client, receipt).await? {
+        Reported::Status(status) => ReceiptStatus::State(status.state()),
+        Reported::Not(_) => ReceiptStatus::NotReported,
+    })
+}
+
+/// The report over `client`, for an authorization whose receipt is known.
+async fn report(
+    client: &Client,
+    saved: &std::path::Path,
+    receipt: &[u8; 32],
+) -> anyhow::Result<Vec<String>> {
+    let reported = read_reported(client, receipt).await?;
     let consumer = read_consumer(client, &quil_execution::domains::QUIL_TOKEN, receipt)
         .await
         .map_err(|e| anyhow::anyhow!("whether the claim committed: {e}"))?;
@@ -167,7 +201,7 @@ pub(in crate::commands::token) async fn run_mint_status(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::RecipientWallet;
     use super::*;
     use quil_crypto::sntrup761;
@@ -258,16 +292,11 @@ mod tests {
         );
     }
 
-    /// A node holding `receipt`'s consumption record, and no coin provider: it
-    /// answers for the record and does not report the authorization.
-    fn node_with_consumed(
-        listener: tokio::net::TcpListener,
+    /// A store holding `receipt`'s consumption record, by `operation`.
+    pub(crate) fn consumed_store(
         receipt: [u8; 32],
         operation: [u8; 32],
-    ) -> (
-        tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    ) -> Arc<quil_hypergraph::testing::MemStore> {
         let global = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
         let record =
             global_commit::consumed_address(&quil_execution::domains::QUIL_TOKEN, &receipt)
@@ -291,9 +320,23 @@ mod tests {
                 &global_commit::encode_consumed_record(&operation).unwrap(),
             )
             .unwrap();
+        store
+    }
+
+    /// A node holding `receipt`'s consumption record, and no coin provider: it
+    /// answers for the record and does not report the authorization.
+    fn node_with_consumed(
+        listener: tokio::net::TcpListener,
+        receipt: [u8; 32],
+        operation: [u8; 32],
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         serve(
             listener,
-            quil_rpc::node_service::NodeRpcServer::new().with_hypergraph_store(store),
+            quil_rpc::node_service::NodeRpcServer::new()
+                .with_hypergraph_store(consumed_store(receipt, operation)),
         )
     }
 
@@ -323,7 +366,7 @@ mod tests {
     }
 
     /// Structurally valid authorization bytes on `network`; proofs are not read.
-    fn saved_mint(network: u8) -> (Vec<u8>, [u8; 32]) {
+    pub(crate) fn saved_mint(network: u8) -> (Vec<u8>, [u8; 32]) {
         use quil_lattice_ct::confidential::{
             memo::create_output,
             mint::{Mint, MintStatement, RewardClaim},

@@ -132,11 +132,52 @@ async fn read_legacy(
             .and_then(|read| read.map(Some).map_err(|e| format!("{e:#}")))
         }
     };
+    let took = started.elapsed();
     Msg::LegacyRefresh {
         answer,
-        took: started.elapsed(),
-        mints: saved_mints(config_dir.as_deref(), network),
+        took,
+        mints: mint_statuses(&client, config_dir.as_deref(), network, RPC_TIMEOUT).await,
     }
+}
+
+/// The saved authorizations with their states on this node, newest first.
+/// All the reads share `limit`, so a node that does not answer holds the
+/// legacy answer back no longer; a row it left out is `NoAnswer`.
+async fn mint_statuses(
+    client: &Client,
+    config_dir: Option<&std::path::Path>,
+    network: u8,
+    limit: Duration,
+) -> Vec<super::mint::Saved> {
+    let mut saved = saved_mints(config_dir, network);
+    #[cfg(feature = "native-proof")]
+    {
+        use super::mint::Status;
+        use crate::commands::token::{receipt_status, ReceiptStatus};
+        let deadline = tokio::time::Instant::now() + limit;
+        for (mint, receipt) in &mut saved {
+            let Some(receipt) = receipt else { continue };
+            let read = tokio::time::timeout_at(deadline, receipt_status(client, receipt)).await;
+            mint.status = match read {
+                Ok(Ok(ReceiptStatus::Consumed)) => Status::Claimed,
+                Ok(Ok(ReceiptStatus::State(state))) => Status::Reported(state),
+                Ok(Ok(ReceiptStatus::NotReported)) => Status::NotReported,
+                Ok(Err(_)) => Status::NoAnswer,
+                // The limit passed: this row and the rest stay `NoAnswer`.
+                Err(_) => break,
+            };
+        }
+    }
+    #[cfg(not(feature = "native-proof"))]
+    {
+        let _ = (client, limit);
+        for (mint, receipt) in &mut saved {
+            if receipt.is_some() {
+                mint.status = super::mint::Status::NotReported;
+            }
+        }
+    }
+    saved.into_iter().map(|(mint, _)| mint).collect()
 }
 
 /// Run `read` to its end unless `ticks`, its `(pages, coins)` so far, stays
@@ -192,16 +233,28 @@ async fn until_stalled<T>(
     }
 }
 
-/// The `mint-<frame>.bin` authorizations saved in `config_dir`.
-fn saved_mints(config_dir: Option<&std::path::Path>, network: u8) -> Vec<super::mint::Saved> {
+/// The `mint-<frame>.bin` authorizations saved in `config_dir`, each with
+/// its receipt: `Unreadable` without one, else `NoAnswer` until its state
+/// is read.
+fn saved_mints(
+    config_dir: Option<&std::path::Path>,
+    network: u8,
+) -> Vec<(super::mint::Saved, Option<[u8; 32]>)> {
     #[cfg(feature = "confidential-tokens")]
     if let Some(dir) = config_dir {
         return crate::commands::token::saved_mints(dir, network)
             .into_iter()
-            .map(|saved| super::mint::Saved {
-                path: saved.path,
-                cited_frame: saved.cited_frame,
-                amounts: saved.amounts,
+            .map(|saved| {
+                let mint = super::mint::Saved {
+                    path: saved.path,
+                    cited_frame: saved.cited_frame,
+                    amounts: saved.amounts,
+                    status: match saved.receipt {
+                        Some(_) => super::mint::Status::NoAnswer,
+                        None => super::mint::Status::Unreadable,
+                    },
+                };
+                (mint, saved.receipt)
             })
             .collect();
     }
@@ -271,8 +324,8 @@ async fn claim_preview(
     let bytes = std::fs::read(&path)?;
     let (reward, fee) = saved_mints(Some(&tc.config_dir), tc.node_config.p2p.network)
         .into_iter()
-        .find(|saved| saved.path == path)
-        .and_then(|saved| saved.amounts)
+        .find(|(saved, _)| saved.path == path)
+        .and_then(|(saved, _)| saved.amounts)
         .ok_or_else(|| anyhow::anyhow!("{} is not a mint of this network", path.display()))?;
     let witness = crate::commands::token::mint_claim_witness(tc, &bytes)
         .await?
@@ -3619,5 +3672,187 @@ mod transfer_action_tests {
         assert!(failed.contains("invalid escrow blob"), "{failed}");
         stop.send(()).unwrap();
         serving.await.unwrap();
+    }
+}
+
+/// The Claim status against a node double: saved authorizations read with
+/// the legacy coins, each in the state the node gives its receipt.
+#[cfg(all(test, feature = "native-proof"))]
+mod mint_status_tests {
+    use super::*;
+    use crate::commands::token::{consumed_store, saved_mint};
+    use quil_types::proto::node::MintAuthorizationState as State;
+    use quil_types::store::{CoinWitnessProvider, MintAuthorizationStatusData};
+    use std::collections::HashMap;
+
+    /// Answers with the state it holds for a receipt; any other fails.
+    struct States(HashMap<[u8; 32], State>);
+    impl CoinWitnessProvider for States {
+        fn mint_authorization_status(
+            &self,
+            receipt: &[u8; 32],
+        ) -> quil_types::error::Result<MintAuthorizationStatusData> {
+            let state = self.0.get(receipt).copied().ok_or_else(|| {
+                quil_types::error::QuilError::Internal("no state for this receipt".into())
+            })?;
+            Ok(MintAuthorizationStatusData {
+                state,
+                ..Default::default()
+            })
+        }
+    }
+
+    async fn connect(server: quil_rpc::node_service::NodeRpcServer) -> Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_grpc_multiaddr = format!(
+            "/ip4/127.0.0.1/tcp/{}",
+            listener.local_addr().unwrap().port()
+        );
+        let incoming = futures::stream::unfold(listener, |listener| async {
+            let result = listener.accept().await.map(|(socket, _)| socket);
+            Some((result, listener))
+        });
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    quil_types::proto::node::node_service_server::NodeServiceServer::new(server),
+                )
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        crate::rpc::connect_node_service(&crate::rpc::ConnectOpts {
+            listen_grpc_multiaddr,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Save `mint-<frame>.bin` in `dir`; its receipt.
+    fn save(dir: &std::path::Path, frame: u64) -> [u8; 32] {
+        let (bytes, receipt) = saved_mint(0);
+        std::fs::write(dir.join(format!("mint-{frame}.bin")), bytes).unwrap();
+        receipt
+    }
+
+    /// The State cell of the authorization citing `frame`, as drawn.
+    fn state_cell(text: &str, frame: u64) -> String {
+        let cited = format!("f{frame}");
+        text.lines()
+            .find_map(|line| {
+                let mut words = line
+                    .split(|c: char| c.is_whitespace() || c == '│')
+                    .filter(|word| !word.is_empty());
+                (words.next() == Some(cited.as_str()))
+                    .then(|| words.skip(2).collect::<Vec<_>>().join(" "))
+            })
+            .unwrap_or_else(|| panic!("no {cited} row\n{text}"))
+    }
+
+    /// The manager's own read, message and render: every row shows the state
+    /// its node gives it, a committed claim before any state.
+    #[tokio::test]
+    async fn the_claim_status_shows_each_saved_mints_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let claimable = save(dir.path(), 1300);
+        let awaiting = save(dir.path(), 1250);
+        let absent = save(dir.path(), 1200);
+        let claimed = save(dir.path(), 1150);
+        save(dir.path(), 1100);
+        std::fs::write(dir.path().join("mint-1050.bin"), b"not a mint").unwrap();
+        let states = States(HashMap::from([
+            (claimable, State::Claimable),
+            (awaiting, State::AwaitingCitableRoot),
+            (absent, State::NotIncluded),
+            (claimed, State::Claimable),
+        ]));
+        let client = connect(
+            quil_rpc::node_service::NodeRpcServer::new()
+                .with_hypergraph_store(consumed_store(claimed, [0x77; 32]))
+                .with_coin_witness_provider(Arc::new(states)),
+        )
+        .await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let config_dir = Some(dir.path().to_path_buf());
+        let msg = read_legacy(client, None, 0, config_dir, tx, LEGACY_LIMITS).await;
+
+        let mut m = super::super::model::Model::new();
+        m.color_coding = false;
+        m.data_loaded = true;
+        m.reward_loaded = true;
+        m.claimable_reward = Some((5_000, 1400));
+        super::super::coins::open(&mut m);
+        super::super::update::apply_msg(&mut m, msg);
+        let text = super::super::view::render_text(&mut m, 120, 60);
+        let shown = [1300, 1250, 1200, 1150, 1100, 1050].map(|frame| state_cell(&text, frame));
+        assert_eq!(
+            shown,
+            [
+                "claimable",
+                "awaiting root",
+                "not included",
+                "claimed",
+                "no answer",
+                "unreadable",
+            ],
+            "the Claim status does not show the node's states\n{text}"
+        );
+    }
+
+    /// A node without a coin provider reports no state.
+    #[tokio::test]
+    async fn a_node_without_status_is_not_reported() {
+        use super::super::mint::Status;
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), 1300);
+        let claimed = save(dir.path(), 1200);
+        let client = connect(
+            quil_rpc::node_service::NodeRpcServer::new()
+                .with_hypergraph_store(consumed_store(claimed, [0x77; 32])),
+        )
+        .await;
+        let mints = mint_statuses(&client, Some(dir.path()), 0, RPC_TIMEOUT).await;
+        let states: Vec<_> = mints.iter().map(|mint| mint.status).collect();
+        assert_eq!(states, [Status::NotReported, Status::Claimed]);
+    }
+
+    /// Holds every status read until its sender is dropped.
+    struct Held(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+    impl CoinWitnessProvider for Held {
+        fn mint_authorization_status(
+            &self,
+            _receipt: &[u8; 32],
+        ) -> quil_types::error::Result<MintAuthorizationStatusData> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(MintAuthorizationStatusData::default())
+        }
+    }
+
+    /// A node that never answers delays the legacy answer by the limit, once
+    /// for all the rows, and each row says there was no answer.
+    #[tokio::test]
+    async fn a_held_status_read_ends_at_the_limit() {
+        use super::super::mint::Status;
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), 1300);
+        save(dir.path(), 1200);
+        let (release, held) = std::sync::mpsc::channel();
+        let client = connect(
+            quil_rpc::node_service::NodeRpcServer::new()
+                .with_hypergraph_store(consumed_store([0x31; 32], [0x77; 32]))
+                .with_coin_witness_provider(Arc::new(Held(std::sync::Mutex::new(held)))),
+        )
+        .await;
+        let limit = Duration::from_millis(200);
+        let mints = mint_statuses(&client, Some(dir.path()), 0, limit).await;
+        // Before any assertion: a held read would keep the runtime open.
+        drop(release);
+        let states: Vec<_> = mints.iter().map(|mint| mint.status).collect();
+        assert_eq!(
+            states,
+            [Status::NoAnswer; 2],
+            "an unanswered read was given a state"
+        );
     }
 }

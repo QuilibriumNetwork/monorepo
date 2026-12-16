@@ -34,7 +34,8 @@ pub(crate) use wallet::{
 };
 #[cfg(all(test, feature = "native-proof"))]
 pub(crate) use wallet::{
-    scans_begin_ago, serve_left_out, serve_left_out_expiring, serve_left_out_with,
+    consumed_store, saved_mint, scans_begin_ago, serve_left_out, serve_left_out_expiring,
+    serve_left_out_with,
 };
 
 /// A scan's page count when `--max-pages` sets none: no cap. A scan reads
@@ -54,9 +55,9 @@ pub(crate) const SCAN_MAX_COINS: usize = 1024;
 #[cfg(feature = "native-proof")]
 pub(crate) use wallet::{
     execute_mint, execute_mint_claim, execute_shield_all, merge_preview, mint_claim_witness,
-    plan_mint, plan_shield_all, reward_mint_fee, run_claim, run_merge, run_pending_create,
-    run_transfer, shield_batch_fee, transfer_fee, MintEvent, MintPlan, ShieldAllPlan, ShieldEvent,
-    ShieldReport,
+    plan_mint, plan_shield_all, receipt_status, reward_mint_fee, run_claim, run_merge,
+    run_pending_create, run_transfer, shield_batch_fee, transfer_fee, MintEvent, MintPlan,
+    ReceiptStatus, ShieldAllPlan, ShieldEvent, ShieldReport,
 };
 
 /// The input limit of one confidential spend on this network.

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent};
+use quil_types::proto::node::MintAuthorizationState;
 
 use super::coins::Notice;
 use super::model::{Model, NoticeSeverity};
@@ -29,21 +30,84 @@ pub struct Saved {
     pub cited_frame: u64,
     /// Reward and fee in base units; `None` when the file does not decode.
     pub amounts: Option<(u128, u128)>,
+    pub status: Status,
 }
 
-/// The saved authorization's state. `GetMintAuthorizationStatus` (#1062)
-/// answers it once nodes serve it; until then every row is `Unavailable`
-/// and `C` asks for the finalized witness the claim needs.
+/// The saved authorization's state on this node, read with the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    Unavailable,
+    /// Its claim committed, which is final.
+    Claimed,
+    /// Not claimed: what `GetMintAuthorizationStatus` answered.
+    Reported(MintAuthorizationState),
+    /// The node does not report authorization status: an older release, or
+    /// one without a coin provider.
+    NotReported,
+    /// The node did not answer, or not in time.
+    NoAnswer,
+    /// The file does not decode as a mint of this network.
+    Unreadable,
 }
 
-/// The state of `saved` on this node.
-pub fn status(_saved: &Saved) -> Status {
-    // #1062: GetMintAuthorizationStatus goes here (claimable, awaiting
-    // root, not included, no citable root, no retained root).
-    Status::Unavailable
+impl Status {
+    /// The Claim status panel's State cell.
+    pub fn label(self) -> &'static str {
+        use MintAuthorizationState as State;
+        match self {
+            Self::Claimed => "claimed",
+            Self::Reported(State::Claimable) => "claimable",
+            Self::Reported(State::AwaitingCitableRoot) => "awaiting root",
+            Self::Reported(State::NotIncluded) => "not included",
+            Self::Reported(State::NoCitableRoot) => "no citable root",
+            Self::Reported(State::NoRetainedRoot) => "no retained root",
+            Self::Reported(State::Unspecified) => "unknown",
+            Self::NotReported => "not reported",
+            Self::NoAnswer => "no answer",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// The Claim status panel's note. A node that reports no state leaves `C`
+/// to find out.
+pub fn state_note(saved: &[Saved]) -> &'static str {
+    if saved.iter().any(|s| s.status == Status::NotReported) {
+        "State: this node reports no authorization status; ‹C› checks for the finalized \
+         witness before it claims."
+    } else {
+        "State: as of the last legacy read; ‹C› claims a claimable authorization."
+    }
+}
+
+/// The notice about the saved authorizations; `None` once all are claimed.
+fn saved_notice(saved: &[Saved]) -> Option<String> {
+    let any = |status| saved.iter().any(|s| s.status == status);
+    let open = saved.iter().filter(|s| s.status != Status::Claimed).count();
+    if open == 0 {
+        return None;
+    }
+    Some(
+        if any(Status::Reported(MintAuthorizationState::Claimable)) {
+            "Mint: a saved authorization is claimable; ‹C› in the Claim status claims it.".into()
+        } else if any(Status::NotReported) {
+            format!(
+                "Mint: {} saved; this node reports no authorization status, so ‹C› checks \
+                 for the finalized witness before claiming.",
+                if open == 1 {
+                    "1 authorization".to_string()
+                } else {
+                    format!("{open} authorizations")
+                }
+            )
+        } else if any(Status::NoAnswer) {
+            "Mint: the node did not answer for every saved authorization; ‹r› on the legacy \
+             row reads again."
+                .into()
+        } else {
+            "Mint: no saved authorization is claimable yet; the Claim status gives each State."
+                .into()
+        },
+    )
 }
 
 /// Which stage a confirmation is for.
@@ -242,15 +306,21 @@ pub fn mint_refusal(m: &Model) -> Option<String> {
     Some(format!("Mint: {why}"))
 }
 
-/// Why `C` cannot start now; `None` when an authorization is under the
-/// Mint cursor and nothing else runs.
+/// Why `C` cannot start now; `None` when an authorization not yet claimed
+/// is under the Mint cursor and nothing else runs.
 pub fn claim_refusal(m: &Model) -> Option<String> {
     let why = if busy(m) {
         "another action is in progress; one action at a time."
-    } else if m.coins.mint.saved.get(m.coins.mint.cursor).is_none() {
-        "no saved authorization to claim; ‹M› authorizes a mint."
     } else {
-        return None;
+        match m.coins.mint.saved.get(m.coins.mint.cursor) {
+            None => "no saved authorization to claim; ‹M› authorizes a mint.",
+            Some(saved) if saved.status == Status::Claimed => {
+                "this authorization was already claimed; GLOBAL rejects another claim."
+            }
+            // Any other state may be out of date; the claim reads its
+            // witness anew.
+            Some(_) => return None,
+        }
     };
     Some(format!("Mint: {why}"))
 }
@@ -499,22 +569,8 @@ pub fn notices(m: &Model, fmt_amount: &dyn Fn(u128) -> String) -> Vec<Notice> {
             format!("Action log: not written ({why}); the mint is unaffected."),
         );
     }
-    if !mint.saved.is_empty() {
-        push(
-            "mint-saved",
-            NoticeSeverity::Info,
-            false,
-            false,
-            format!(
-                "Mint: {} saved; this node reports no authorization status, so ‹C› checks \
-                 for the finalized witness before claiming.",
-                if mint.saved.len() == 1 {
-                    "1 authorization".to_string()
-                } else {
-                    format!("{} authorizations", mint.saved.len())
-                }
-            ),
-        );
+    if let Some(text) = saved_notice(&mint.saved) {
+        push("mint-saved", NoticeSeverity::Info, false, false, text);
     }
     out
 }
@@ -581,11 +637,13 @@ mod mint_tests {
                 path: "/x/mint-1300.bin".into(),
                 cited_frame: 1300,
                 amounts: Some((900, 9)),
+                status: Status::NotReported,
             },
             Saved {
                 path: "/x/mint-1200.bin".into(),
                 cited_frame: 1200,
                 amounts: None,
+                status: Status::NotReported,
             },
         ];
         m.coins.focus = CoinsFocus::Middle;
@@ -609,7 +667,92 @@ mod mint_tests {
                  ‹C› checks for the finalized witness before claiming."
             ]
         );
-        assert_eq!(status(&m.coins.mint.saved[0]), Status::Unavailable);
+    }
+
+    const ALL: [Status; 10] = [
+        Status::Claimed,
+        Status::Reported(MintAuthorizationState::Claimable),
+        Status::Reported(MintAuthorizationState::AwaitingCitableRoot),
+        Status::Reported(MintAuthorizationState::NotIncluded),
+        Status::Reported(MintAuthorizationState::NoCitableRoot),
+        Status::Reported(MintAuthorizationState::NoRetainedRoot),
+        Status::Reported(MintAuthorizationState::Unspecified),
+        Status::NotReported,
+        Status::NoAnswer,
+        Status::Unreadable,
+    ];
+
+    fn saved(statuses: &[Status]) -> Vec<Saved> {
+        statuses
+            .iter()
+            .map(|status| Saved {
+                path: "/x/mint-1200.bin".into(),
+                cited_frame: 1200,
+                amounts: Some((900, 9)),
+                status: *status,
+            })
+            .collect()
+    }
+
+    /// A committed claim is final: `C` says so and asks the node nothing.
+    /// Any other state may be out of date, so `C` still checks the witness.
+    #[test]
+    fn c_refuses_only_a_claimed_authorization() {
+        let mut m = Model::new();
+        m.coins.focus = CoinsFocus::Middle;
+        for status in ALL {
+            m.coins.mint.dialog = None;
+            m.coins.mint.saved = saved(&[status]);
+            let sent = request_claim(&mut m);
+            if status == Status::Claimed {
+                assert!(sent.is_empty(), "a claimed authorization is claimed again");
+                assert_eq!(
+                    m.status_msg,
+                    "Mint: this authorization was already claimed; GLOBAL rejects another claim."
+                );
+            } else {
+                assert!(
+                    matches!(sent.as_slice(), [Cmd::ClaimPrepare(..)]),
+                    "{status:?}"
+                );
+            }
+        }
+    }
+
+    /// Each state has its own word, and the notice names what to do: claim,
+    /// wait, read again, or nothing once every authorization is claimed.
+    #[test]
+    fn the_saved_notice_follows_the_states() {
+        let labels: std::collections::HashSet<_> = ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(labels.len(), ALL.len());
+        let claimable = Status::Reported(MintAuthorizationState::Claimable);
+        let waiting = Status::Reported(MintAuthorizationState::NotIncluded);
+        let notice = |statuses: &[Status]| saved_notice(&saved(statuses)).unwrap_or_default();
+        assert_eq!(notice(&[]), "");
+        assert_eq!(notice(&[Status::Claimed, Status::Claimed]), "");
+        for (statuses, part) in [
+            (
+                [claimable, Status::NoAnswer],
+                "a saved authorization is claimable; ‹C›",
+            ),
+            (
+                [waiting, Status::Claimed],
+                "no saved authorization is claimable yet",
+            ),
+            ([waiting, Status::NoAnswer], "‹r› on the legacy row"),
+            (
+                [Status::NotReported, Status::Claimed],
+                "1 authorization saved; this node reports no authorization status",
+            ),
+        ] {
+            let text = notice(&statuses);
+            assert!(
+                text.contains(part),
+                "the notice misses {part:?} for {statuses:?}: {text}"
+            );
+        }
+        assert!(state_note(&saved(&[Status::NotReported])).contains("‹C› checks"));
+        assert!(state_note(&saved(&[claimable])).contains("‹C› claims"));
     }
 
     #[test]

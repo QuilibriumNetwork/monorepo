@@ -6,9 +6,7 @@ use std::time::{Instant, SystemTime};
 
 use crate::commands::token::history;
 
-use super::super::mint::{
-    Dialog as MintDialog, Preview as MintPreview, Stage as MintStage, Status as MintStatus,
-};
+use super::super::mint::{Dialog as MintDialog, Preview as MintPreview, Stage as MintStage};
 use super::super::shield::{Dialog, Preview};
 use super::super::transfer::{
     Dialog as TransferDialog, Form as TransferForm, Kind as TransferKind,
@@ -632,9 +630,7 @@ fn saved_lines(m: &Model, width: u16, rows: usize) -> Body {
                         .map(|(reward, fee)| reward.saturating_sub(fee)),
                 ),
                 cell(saved.amounts.map(|(_, fee)| fee)),
-                match super::super::mint::status(saved) {
-                    MintStatus::Unavailable => "unavailable".to_string(),
-                },
+                saved.status.label().to_string(),
             ]
         })
         .collect();
@@ -664,11 +660,7 @@ fn saved_lines(m: &Model, width: u16, rows: usize) -> Body {
     ))];
     let height = u16::try_from(rows).unwrap_or(u16::MAX);
     let note = wrap_message(
-        Line::from(Span::styled(
-            "State: this node reports no authorization status; ‹C› checks for the finalized \
-             witness before it claims.",
-            help,
-        )),
+        Line::from(Span::styled(super::super::mint::state_note(saved), help)),
         width,
     );
     let shown = notes_block(note.clone(), width, notes_limit(width, height, 2)).len();
@@ -2631,6 +2623,7 @@ mod coins_render_tests {
             path: "/x/mint-1200.bin".into(),
             cited_frame: 1200,
             amounts: Some((900, 9)),
+            status: super::super::super::mint::Status::NotReported,
         }];
         let text = keys(&mut m, 120);
         assert!(
@@ -2744,6 +2737,7 @@ mod coins_render_tests {
             path: "/cfg/mint-1200.bin".into(),
             cited_frame: 1200,
             amounts: Some((80_000_000_000, 8_000_000)),
+            status: super::super::super::mint::Status::NotReported,
         }];
         for width in [80, 120] {
             let text = render_text(&mut m, width, 40);
@@ -2751,7 +2745,7 @@ mod coins_render_tests {
             assert!(text.contains("╭ Claim status"), "{text}");
             assert!(text.contains("Cited  Amount [Q]  Fee [Q]  State"), "{text}");
             assert!(
-                text.contains("f1200     9.99900  0.00100  unavailable"),
+                text.contains("f1200     9.99900  0.00100  not reported"),
                 "{text}"
             );
             // The claimable row is selected: `M` acts, `C` waits for the
@@ -3450,6 +3444,7 @@ mod coins_render_tests {
             path: "/cfg/mint-1200.bin".into(),
             cited_frame: 1200,
             amounts: Some((80_000_000_000, 8_000_000)),
+            status: super::super::super::mint::Status::NotReported,
         }];
         if let Some((Some(snapshot), _, _)) = m.coins.legacy.answer.as_mut() {
             snapshot.batches = vec![
