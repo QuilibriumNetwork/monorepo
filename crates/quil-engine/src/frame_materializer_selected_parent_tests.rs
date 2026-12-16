@@ -181,6 +181,16 @@ impl Rig {
         bodies: Option<crate::leader_provider::ShardBodyAvailability>,
         fetch: Option<crate::leader_provider::ShardBodyFetch>,
     ) -> Self {
+        Self::over_with_prover(signer, fixture, bodies, fetch, Arc::new(TestFrameProver))
+    }
+    /// [`Self::over_with_fetch`], proving and verifying frames with `prover`.
+    fn over_with_prover(
+        signer: Arc<quil_crypto::FalconSigner>,
+        fixture: Fixture,
+        bodies: Option<crate::leader_provider::ShardBodyAvailability>,
+        fetch: Option<crate::leader_provider::ShardBodyFetch>,
+        prover: Arc<dyn FrameProver>,
+    ) -> Self {
         let source = Arc::new(fixture.source);
         let genesis_frame = state_frame(&source, 0, 0, digest_from_identity([0; 32]));
         let genesis = id(&genesis_frame);
@@ -189,7 +199,7 @@ impl Rig {
         let leader = Arc::new(
             GlobalLeaderProvider::new(
                 source.prover_registry.clone(),
-                Arc::new(TestFrameProver),
+                prover.clone(),
                 Arc::new(crate::difficulty::AsertDifficultyAdjuster::new(0, 0, 100)),
                 fixture.clock.clone(),
                 collector.clone(),
@@ -206,7 +216,7 @@ impl Rig {
             .with_body_fetch(fetch),
         );
         let verifier = Arc::new(
-            GlobalFrameVerifier::new(Arc::new(TestFrameProver))
+            GlobalFrameVerifier::new(prover)
                 .with_global_committee(vec![signer.public_key().to_vec()]),
         );
         let executor = Arc::new(GlobalParentExecutor::new(

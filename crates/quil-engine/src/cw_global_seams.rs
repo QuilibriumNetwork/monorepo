@@ -27,6 +27,7 @@ use quil_cw_consensus::falcon_base::FalconPublicKey;
 
 use quil_consensus::leader_provider::LeaderProvider;
 use quil_consensus::models::State;
+use quil_hypergraph::ApplicationState;
 use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 use quil_types::store::{ClockStore, Transaction};
 
@@ -536,6 +537,52 @@ impl GlobalSeamProposer {
         wait
     }
 
+    /// [`crate::frame_materializer::GlobalParentExecutor::application_changed`]
+    /// for the private execution of `context`'s parent `number` that `role`
+    /// (a proposal or vote) started at `since` over the published frame
+    /// `published` and the application state `captured`: `Some(finalized)`
+    /// when its result must not be used. The caller asks again; a finalized
+    /// frame then holds it until it publishes
+    /// ([`Self::await_sequenced_publication`]), and one finalization does not
+    /// know yet is executed over the state its ingest left. One line per
+    /// discard. An execution finalization changed nothing for counts.
+    #[allow(clippy::too_many_arguments)] // what the one log line names
+    fn discard_stale_execution(
+        &self,
+        executor: &crate::frame_materializer::GlobalParentExecutor,
+        role: &'static str,
+        context: ProposalContext,
+        number: u64,
+        published: u64,
+        captured: Option<&ApplicationState>,
+        since: std::time::Instant,
+    ) -> Option<u64> {
+        let captured = captured?;
+        // A finalization reported without its body meanwhile is queued here
+        // once this node holds the body, and its ingest is then waited for.
+        let unheld = self.await_unheld_parent(executor, context);
+        let (finalized, changed) = match (executor.application_changed(captured), unheld) {
+            (Some(change), _) => change,
+            (None, Some((view, _))) => (
+                published,
+                format!("the frame finalized at view {view} waits for its body, then its ingest"),
+            ),
+            (None, None) => return None,
+        };
+        tracing::info!(
+            role,
+            view = context.view,
+            parent = number,
+            published_at_start = published,
+            finalized_now = finalized,
+            lost_ms = since.elapsed().as_millis() as u64,
+            changed = %changed,
+            "GLOBAL private execution discarded: a frame it executed or built on was finalized meanwhile, \
+             and the application state it read is not the one that frame publishes on; retrying"
+        );
+        Some(finalized)
+    }
+
     /// Let the finalized parent `number` publish before executing it
     /// privately for `view`'s proposal: that executes it once instead of twice
     /// on the single execution lease. At most [`PUBLICATION_PRIORITY`] per
@@ -973,12 +1020,17 @@ impl GlobalProposer for GlobalSeamProposer {
         {
             return None; // retried by `propose_retry`
         }
-        let prepared = executor.prepare(
+        // Read after the waits: the frames finalized before are published.
+        let published = executor.published_frame();
+        let started = std::time::Instant::now();
+        let mut application = None;
+        let prepared = executor.prepare_over(
             context,
             number,
             self.block_store.as_ref()?,
             &self.verifier,
             true,
+            &mut application,
         );
         let busy = prepared
             .as_ref()
@@ -1011,6 +1063,22 @@ impl GlobalProposer for GlobalSeamProposer {
                 "private GLOBAL proposal does not reproduce selected parent state or valid input"
             );
             return None;
+        }
+        // Preparing and proving take seconds; the waits above were checked
+        // before them.
+        if self
+            .discard_stale_execution(
+                executor,
+                "proposal",
+                context,
+                number,
+                published,
+                application.as_deref(),
+                started,
+            )
+            .is_some()
+        {
+            return None; // retried by `propose_retry`
         }
         let digest = frame_digest(header)?;
         let bytes = encode_global_frame(&frame).ok()?;
@@ -1129,7 +1197,49 @@ impl GlobalProposer for GlobalSeamProposer {
         let Some(blocks) = self.block_store.as_ref() else {
             return Ok(false);
         };
-        let prepared = match executor.prepare(context, number, blocks, &self.verifier, false) {
+        // Read after the waits: the frames finalized before are published.
+        let published = executor.published_frame();
+        let started = std::time::Instant::now();
+        let mut application = None;
+        let prepared = executor.prepare_over(
+            context,
+            number,
+            blocks,
+            &self.verifier,
+            false,
+            &mut application,
+        );
+        // A stale execution refuses a correct proposal (or accepts one made
+        // the same way), or fails on an ancestor's declared state: no answer
+        // of it counts. One over the state publication executes on answers at
+        // once, whatever was finalized meanwhile: deferring it would spend the
+        // adapter's patience, then decline a vote already known. One that
+        // found a source in use executed nothing.
+        let executed = !prepared.as_ref().is_err_and(quil_execution::source_busy);
+        if let Some(finalized) = executed
+            .then(|| {
+                self.discard_stale_execution(
+                    executor,
+                    "vote",
+                    context,
+                    number,
+                    published,
+                    application.as_deref(),
+                    started,
+                )
+            })
+            .flatten()
+        {
+            return Err(self.defer_vote(
+                context.view,
+                Deferral::SequencedPublication {
+                    parent: number,
+                    published,
+                    finalized,
+                },
+            ));
+        }
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             // A gossip validation or RPC cost query can hold a source (the
             // engines) after `busy()` read false. Like the lease, it clears

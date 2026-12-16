@@ -248,7 +248,13 @@ impl GlobalFinalizationPipeline {
         let _section =
             quil_types::thread_probe::section(quil_types::thread_probe::Section::SequencedIngest);
         let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        let running = self.executor.begin_ingest(number);
         let ingested = ingest(frame);
+        if matches!(ingested, Ok(true)) {
+            running.complete();
+        } else {
+            drop(running);
+        }
         self.note_retry(INGEST, number, ingested.as_ref().err(), Instant::now());
         ingested.unwrap_or(false)
     }

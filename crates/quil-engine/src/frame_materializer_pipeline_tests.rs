@@ -1388,6 +1388,818 @@ fn an_archive_never_accepts_a_root_its_finalized_execution_does_not_reproduce() 
     );
 }
 
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// [`TestFrameProver`] that runs what a test gives it in the middle of a
+/// private execution: while a proposal is proved, once its parent executed,
+/// or while a vote's preparation authenticates an ancestor, once it captured
+/// the state it executes that ancestor on.
+#[derive(Default)]
+struct HookedProver {
+    /// One hook per proof, in order.
+    proving: std::sync::Mutex<std::collections::VecDeque<Hook>>,
+    /// Run when the frame of this number is next verified.
+    verifying: std::sync::Mutex<Option<(u64, Hook)>>,
+    proofs: AtomicUsize,
+}
+
+impl HookedProver {
+    fn while_proving(&self, hook: impl FnOnce() + Send + 'static) {
+        self.proving.lock().unwrap().push_back(Box::new(hook));
+    }
+    fn while_verifying(&self, number: u64, hook: impl FnOnce() + Send + 'static) {
+        *self.verifying.lock().unwrap() = Some((number, Box::new(hook)));
+    }
+    fn proofs(&self) -> usize {
+        self.proofs.load(Ordering::SeqCst)
+    }
+}
+
+impl FrameProver for HookedProver {
+    fn prove_frame_header(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+        _: &[Vec<u8>],
+        _: &[u8],
+        _: i64,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: &[u8],
+        _: u64,
+    ) -> Result<quil_types::proto::global::FrameHeader> {
+        unreachable!()
+    }
+    fn prove_global_frame_header(
+        &self,
+        parent: &GlobalFrameHeader,
+        commitments: &[Vec<u8>],
+        root: &[u8],
+        auxiliary: &[Vec<u8>],
+        requests: &[u8],
+        size: u64,
+        signer: &dyn Signer,
+        timestamp: i64,
+        difficulty: u32,
+        index: u8,
+    ) -> Result<GlobalFrameHeader> {
+        self.proofs.fetch_add(1, Ordering::SeqCst);
+        // Taken before it runs: what it publishes is verified here too.
+        let hook = self.proving.lock().unwrap().pop_front();
+        if let Some(hook) = hook {
+            println!("REACH mid-execution prove");
+            hook();
+        }
+        TestFrameProver.prove_global_frame_header(
+            parent,
+            commitments,
+            root,
+            auxiliary,
+            requests,
+            size,
+            signer,
+            timestamp,
+            difficulty,
+            index,
+        )
+    }
+    fn verify_global_frame_header(&self, header: &GlobalFrameHeader) -> Result<Vec<u8>> {
+        let hook = self
+            .verifying
+            .lock()
+            .unwrap()
+            .take_if(|(number, _)| *number == header.frame_number);
+        if let Some((_, hook)) = hook {
+            println!("REACH mid-execution verify");
+            hook();
+        }
+        TestFrameProver.verify_global_frame_header(header)
+    }
+    fn calculate_multi_proof(
+        &self,
+        challenge: &[u8; 32],
+        difficulty: u32,
+        ids: &[&[u8]],
+        index: u32,
+    ) -> Result<Vec<u8>> {
+        TestFrameProver.calculate_multi_proof(challenge, difficulty, ids, index)
+    }
+    fn verify_multi_proof(
+        &self,
+        challenge: &[u8; 32],
+        difficulty: u32,
+        ids: &[&[u8]],
+        solutions: &[&[u8]],
+    ) -> Result<bool> {
+        TestFrameProver.verify_multi_proof(challenge, difficulty, ids, solutions)
+    }
+}
+
+fn declared_root(frame: &GlobalFrame) -> String {
+    hex::encode(&frame.header.as_ref().unwrap().prover_tree_commitment)
+}
+
+/// An archive whose frame 1 carries a certified shard header, with the
+/// application frame its publication ingests first: that moves the reward
+/// the header credits, so a private execution of frame 1 that missed it
+/// yields another prover root than the published one.
+struct RewardedParent {
+    rig: Rig,
+    prover: Arc<HookedProver>,
+    pipeline: Arc<GlobalFinalizationPipeline>,
+    parent: GlobalFrame,
+    global: Arc<quil_crypto::FalconSigner>,
+    shard: quil_crypto::FalconSigner,
+    history: fn(&quil_hypergraph::HypergraphCrdt),
+}
+
+/// The application frame [`RewardedParent`]'s ingest commits.
+fn grow(crdt: &quil_hypergraph::HypergraphCrdt) -> quil_types::error::Result<()> {
+    let (location, value) = app_data(2);
+    crdt.add_vertex(&location, &value)?;
+    crdt.commit(0).map(drop)
+}
+
+/// The frame number two shards of [`REWARDED_APP`] both commit at.
+const SHARED_NUMBER: u64 = 500;
+
+fn write_app(crdt: &quil_hypergraph::HypergraphCrdt, data: u8, value: u8, frame: u64) {
+    let (location, _) = app_data(data);
+    crdt.add_vertex(&location, &[value; 4096]).unwrap();
+    crdt.commit(frame).unwrap();
+}
+
+/// One shard committed frame [`SHARED_NUMBER`], and the application grew
+/// since.
+fn grown_since(crdt: &quil_hypergraph::HypergraphCrdt) {
+    write_app(crdt, 3, 3, SHARED_NUMBER);
+    write_app(crdt, 4, 4, SHARED_NUMBER + 1);
+}
+
+/// Another shard's frame [`SHARED_NUMBER`], which writes nothing: shards
+/// number their own frames, and the commit finds the application's roots as
+/// the first shard's frame of that number left them.
+fn ingest_empty_frame(crdt: &quil_hypergraph::HypergraphCrdt) -> quil_types::error::Result<()> {
+    crdt.commit(SHARED_NUMBER).map(drop)
+}
+
+impl RewardedParent {
+    fn new() -> Self {
+        let rewarded = Self::ingesting(8, grow);
+        assert_ne!(
+            declared_root(&rewarded.child(false)),
+            declared_root(&rewarded.child(true)),
+            "the ingest moves the reward basis"
+        );
+        rewarded
+    }
+
+    /// A pipeline that queues at most `max_queued` finalized frames and whose
+    /// ingest runs `ingest` once.
+    fn ingesting(
+        max_queued: usize,
+        ingest: impl Fn(&quil_hypergraph::HypergraphCrdt) -> quil_types::error::Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self::ingesting_after(|_| {}, max_queued, ingest)
+    }
+
+    /// The same on a node whose application `history` wrote before frame 1.
+    fn ingesting_after(
+        history: fn(&quil_hypergraph::HypergraphCrdt),
+        max_queued: usize,
+        ingest: impl Fn(&quil_hypergraph::HypergraphCrdt) -> quil_types::error::Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        let global = Arc::new(quil_crypto::FalconSigner::generate());
+        let shard = quil_crypto::FalconSigner::generate();
+        let hooked = Arc::new(HookedProver::default());
+        let fixture = rewarding_fixture(&global, &shard, false);
+        history(&fixture.source.hypergraph);
+        let rig = Rig::over_with_prover(global.clone(), fixture, None, None, hooked.clone());
+        let mut parent = with_shard_header(state_frame(&rig.source, 1, 41, rig.genesis), &shard);
+        parent.header.as_mut().unwrap().prover = vec![0x42; 32];
+        certify(&mut parent, &rig.signer, 0);
+        rig.put(&parent);
+        let (pipeline, _) = pipeline(&rig, prover(&parent), max_queued);
+        let pipeline = Arc::new(pipeline.with_sequenced_ingest({
+            let crdt = rig.source.hypergraph.clone();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            Arc::new(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
+                if !done.swap(true, Ordering::SeqCst) {
+                    ingest(&crdt)?;
+                }
+                Ok(true)
+            })
+        }));
+        Self {
+            rig,
+            prover: hooked,
+            pipeline,
+            parent,
+            global,
+            shard,
+            history,
+        }
+    }
+
+    /// A node that executed frame 1, with or without the ingest first.
+    fn executed(&self, ingested: bool) -> Fixture {
+        let twin = rewarding_fixture(&self.global, &self.shard, ingested);
+        (self.history)(&twin.source.hypergraph);
+        twin.source.materialize(&self.parent).unwrap();
+        twin
+    }
+
+    /// The child of frame 1 such a node proposes.
+    fn child(&self, ingested: bool) -> GlobalFrame {
+        let context = self.rig.context(&self.parent);
+        state_frame(
+            &self.executed(ingested).source,
+            2,
+            context.view,
+            context.parent,
+        )
+    }
+
+    /// Consensus finalizes frame 1 here and the finalization worker ingests
+    /// its application frame; it cannot publish while the private execution
+    /// this runs in holds the lease.
+    fn finalize_and_ingest(&self) -> impl FnOnce() + Send + 'static {
+        let (pipeline, parent) = (self.pipeline.clone(), self.parent.clone());
+        let source = self.rig.source.clone();
+        move || {
+            assert!(pipeline.offer(parent));
+            assert!(!matches!(
+                pipeline.step(1),
+                FinalizationStep::Published { .. }
+            ));
+            assert_eq!(source.last_materialized_frame(), 0);
+        }
+    }
+
+    fn publish(&self) {
+        assert!(matches!(
+            self.pipeline.step(1),
+            FinalizationStep::Published { .. }
+        ));
+    }
+}
+
+fn proposed(proposal: Option<(Digest, Vec<u8>)>) -> Option<GlobalFrame> {
+    proposal.map(|(_, bytes)| crate::consensus_wire::decode_global_frame(&bytes).unwrap())
+}
+
+fn vote_on(
+    seam: &GlobalSeamProposer,
+    context: ProposalContext,
+    child: &GlobalFrame,
+) -> std::result::Result<bool, Duration> {
+    seam.verify_or_defer(
+        context,
+        id(child),
+        Some(crate::consensus_wire::encode_global_frame(child).unwrap()),
+    )
+}
+
+const DISCARDED: &str = "GLOBAL private execution discarded";
+
+/// The wait for publication was checked once, before the leader prepared and
+/// proved its proposal. A parent finalized after the check had its
+/// application frames ingested while the leader still proved on a private
+/// execution without them, and the proposal declared a prover root the
+/// published parent does not have: the other archives refused it and the view
+/// was lost (11 times in one archive's log, 34-68 s each). The leader discards
+/// it and proposes again on the published state.
+#[test]
+fn a_leader_discards_a_proposal_whose_parent_was_finalized_while_it_proved() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rewarded = RewardedParent::new();
+    let published_root = declared_root(&rewarded.child(true));
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+
+    rewarded
+        .prover
+        .while_proving(rewarded.finalize_and_ingest());
+    if let Some(stale) = proposed(seam.propose_with_context(context)) {
+        panic!(
+            "STALE-PROPOSAL: proposed on prover root {}, the published parent has {published_root}",
+            declared_root(&stale)
+        );
+    }
+    assert_eq!(rewarded.prover.proofs(), 1, "the proposal was proved");
+    assert!(
+        !rewarded.rig.executor.busy(),
+        "the lease is free to publish"
+    );
+
+    assert!(seam.propose_with_context(context).is_none());
+    assert_eq!(
+        rewarded.prover.proofs(),
+        1,
+        "until the parent publishes the leader waits instead of proving again"
+    );
+
+    rewarded.publish();
+    let frame = proposed(seam.propose_with_context(context)).expect("then it proposes");
+    assert_eq!(declared_root(&frame), published_root);
+
+    let discarded = logs.lines_with(DISCARDED);
+    assert_eq!(discarded.len(), 1, "one line per discard: {discarded:?}");
+    for field in [
+        "INFO",
+        "role=\"proposal\"",
+        "view=73",
+        "parent=1",
+        "published_at_start=0",
+        "finalized_now=1",
+        "lost_ms=",
+        "ingest changed the size of 1 shards and the content of 1 applications",
+    ] {
+        assert!(discarded[0].contains(field), "no {field}: {}", discarded[0]);
+    }
+}
+
+/// The parent also published before the proof returned (through the
+/// materializer's own path, which does not take the execution lease):
+/// nothing waits to publish any more, yet the proposal is as stale.
+#[test]
+fn a_leader_discards_a_proposal_whose_parent_published_while_it_proved() {
+    let rewarded = RewardedParent::new();
+    let published_root = declared_root(&rewarded.child(true));
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+
+    rewarded.prover.while_proving({
+        let finalize = rewarded.finalize_and_ingest();
+        let (source, clock) = (rewarded.rig.source.clone(), rewarded.rig.clock.clone());
+        let parent = rewarded.parent.clone();
+        move || {
+            finalize();
+            save(clock.as_ref(), &parent);
+            source.materialize(&parent).unwrap();
+        }
+    });
+    let first = proposed(seam.propose_with_context(context));
+    assert_eq!(rewarded.rig.source.last_materialized_frame(), 1);
+    assert_eq!(
+        rewarded.rig.executor.sequenced_publication_wait(1),
+        None,
+        "nothing waits to publish"
+    );
+    if let Some(stale) = first {
+        panic!(
+            "STALE-AFTER-PUBLICATION: proposed on prover root {}, the published parent has {published_root}",
+            declared_root(&stale)
+        );
+    }
+    let frame = proposed(seam.propose_with_context(context)).expect("the retry proposes at once");
+    assert_eq!(declared_root(&frame), published_root);
+}
+
+/// Frames 1 to 3 of an archive that holds them all, each certified.
+fn three_frames(rig: &Rig) -> Vec<GlobalFrame> {
+    let twin = Fixture::new(Some(rig.signer.public_key()));
+    let mut frames = vec![certified_deploy(rig)];
+    for (number, view) in [(2, 50), (3, 60)] {
+        let parent = frames.last().unwrap();
+        twin.source.materialize(parent).unwrap();
+        let mut frame = state_frame(&twin.source, number, view, id(parent));
+        certify_parent(
+            &mut frame,
+            &rig.signer,
+            0,
+            parent.header.as_ref().unwrap().rank,
+        );
+        frames.push(frame);
+    }
+    for frame in &frames {
+        rig.put(frame);
+    }
+    frames
+}
+
+/// A rig over a [`HookedProver`], its [`three_frames`] and a pipeline whose
+/// ingest is always ready.
+fn chain_of_three() -> (
+    Rig,
+    Arc<HookedProver>,
+    Vec<GlobalFrame>,
+    Arc<GlobalFinalizationPipeline>,
+) {
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let hooked = Arc::new(HookedProver::default());
+    let fixture = Fixture::new(Some(signer.public_key()));
+    let rig = Rig::over_with_prover(signer, fixture, None, None, hooked.clone());
+    let frames = three_frames(&rig);
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pipeline = Arc::new(sequenced_pipeline(&rig, &frames[0], &ready));
+    (rig, hooked, frames, pipeline)
+}
+
+/// A parent nothing above the published frame is finalized for may finalize
+/// only through the child: the leader proposes on it at the first attempt,
+/// also once earlier frames were finalized and published. A leader on a
+/// published parent keeps its proposal whatever is finalized meanwhile: it
+/// executed nothing privately.
+#[test]
+fn a_leader_proposes_at_once_on_a_parent_that_only_its_child_finalizes() {
+    let (rig, hooked, frames, pipeline) = chain_of_three();
+    let seam = rig.seam(&frames[1]);
+    let context = rig.context(&frames[1]);
+    assert!(
+        seam.propose_with_context(context).is_some(),
+        "HELD-UNFINALIZED: nothing is finalized"
+    );
+    assert!(pipeline.offer(frames[0].clone()));
+    assert!(matches!(
+        pipeline.step(1),
+        FinalizationStep::Published { .. }
+    ));
+    assert!(
+        seam.propose_with_context(context).is_some(),
+        "HELD-UNFINALIZED: frame 1 is finalized and published, its child 2 is not"
+    );
+    assert_eq!(hooked.proofs(), 2, "each at the first attempt");
+
+    let seam = rig.seam(&frames[0]);
+    hooked.while_proving({
+        let (pipeline, next) = (pipeline.clone(), frames[1].clone());
+        move || assert!(pipeline.offer(next))
+    });
+    assert!(
+        seam.propose_with_context(rig.context(&frames[0])).is_some(),
+        "DISCARDED-PUBLISHED-PARENT: the parent executed on the published state"
+    );
+}
+
+/// Most finalizations during a proof ingest nothing the execution read
+/// (197 of 1,614 proposals in three archives' logs preceded their parent's
+/// publication, and most of those were accepted): the proposal is correct,
+/// and a second proof would miss the leader timeout. It is sent at the first
+/// attempt, whether one frame of its ancestry or the parent was finalized.
+#[test]
+fn a_leader_keeps_a_proposal_whose_ingest_changed_nothing() {
+    use crate::outage::test_logs::CapturedLogs;
+    for parent in [0, 2] {
+        let logs = CapturedLogs::default();
+        let _logs = logs.install();
+        let (rig, hooked, frames, pipeline) = chain_of_three();
+        let seam = rig.seam(&frames[parent]);
+        hooked.while_proving({
+            let (pipeline, frame) = (pipeline.clone(), frames[0].clone());
+            move || {
+                assert!(pipeline.offer(frame));
+                assert!(!matches!(
+                    pipeline.step(1),
+                    FinalizationStep::Published { .. }
+                ));
+            }
+        });
+        let proposal = seam.propose_with_context(rig.context(&frames[parent]));
+        assert!(
+            proposal.is_some(),
+            "HELD-UNCHANGED: the ingest of frame 1 changed nothing"
+        );
+        assert_eq!(hooked.proofs(), 1);
+        assert_eq!(rig.source.last_materialized_frame(), 0);
+        assert!(logs.lines_with(DISCARDED).is_empty());
+    }
+}
+
+/// A finalized frame reached from its durable candidate, as after a restart:
+/// the worker ingests it without any consensus report. With a full queue
+/// nothing even records that it is finalized; the leader then proposes again
+/// at once, on the state that ingest left, which is the published one.
+#[test]
+fn a_leader_discards_a_proposal_whose_parent_was_ingested_from_its_durable_candidate() {
+    for max_queued in [8, 0] {
+        let rewarded = RewardedParent::ingesting(max_queued, grow);
+        let published_root = declared_root(&rewarded.child(true));
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded.prover.while_proving({
+            let (pipeline, parent) = (rewarded.pipeline.clone(), rewarded.parent.clone());
+            let clock = rewarded.rig.clock.clone();
+            move || {
+                clock
+                    .put_global_clock_frame_candidate(&parent, &crate::cw_global_seams::NoopTxn)
+                    .unwrap();
+                assert!(!matches!(
+                    pipeline.step(1),
+                    FinalizationStep::Published { .. } | FinalizationStep::Idle
+                ));
+            }
+        });
+        if let Some(stale) = proposed(seam.propose_with_context(context)) {
+            panic!(
+                "STALE-DURABLE: queue of {max_queued}: proposed on prover root {}, the published parent has {published_root}",
+                declared_root(&stale)
+            );
+        }
+        if max_queued > 0 {
+            assert!(seam.propose_with_context(context).is_none(), "it waits");
+            rewarded.publish();
+        }
+        let frame = proposed(seam.propose_with_context(context))
+            .expect("DISCARDED-AGAIN: nothing was ingested since the last discard");
+        assert_eq!(declared_root(&frame), published_root, "REUSED-STALE");
+        assert_eq!(rewarded.prover.proofs(), 2);
+    }
+}
+
+/// Consensus finalizes the parent from its certificate alone while the leader
+/// proves on it: nothing is queued or ingested yet, though the body is in the
+/// block store. The leader hands it over and waits for its ingest before it
+/// decides.
+#[test]
+fn a_leader_discards_a_proposal_whose_finalized_parents_body_was_not_handed_over() {
+    let rewarded = RewardedParent::new();
+    let published_root = declared_root(&rewarded.child(true));
+    let context = rewarded.rig.context(&rewarded.parent);
+    let finalizer = finalizer_over(&rewarded.rig, &rewarded.pipeline);
+    let seam = rewarded
+        .rig
+        .seam(&rewarded.parent)
+        .with_finalizer(finalizer.clone());
+    let (done, worker) = std::sync::mpsc::channel::<()>();
+    rewarded.prover.while_proving({
+        let (pipeline, parent) = (rewarded.pipeline.clone(), rewarded.parent.clone());
+        move || {
+            finalize_without_body(&finalizer, &parent);
+            assert_eq!(pipeline.queued(), 0);
+            // The finalization worker: it steps once the frame is queued.
+            std::thread::spawn(move || {
+                let _done = done;
+                let started = std::time::Instant::now();
+                while pipeline.queued() == 0 && started.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                pipeline.step(1);
+            });
+        }
+    });
+    if let Some(stale) = proposed(seam.propose_with_context(context)) {
+        panic!(
+            "STALE-LATE-BODY: proposed on prover root {}, the published parent has {published_root}",
+            declared_root(&stale)
+        );
+    }
+    // The worker's step, and its `done`, ended.
+    assert!(worker.recv().is_err());
+    if rewarded.rig.source.last_materialized_frame() == 0 {
+        rewarded.publish();
+    }
+    let frame = proposed(seam.propose_with_context(context)).expect("then it proposes");
+    assert_eq!(declared_root(&frame), published_root);
+}
+
+/// The parent's ingest runs while the proof returns: the leader waits for it
+/// rather than compare the state it is about to change.
+#[test]
+fn a_leader_waits_for_a_running_ingest_before_it_proposes() {
+    let (began, running) = std::sync::mpsc::channel();
+    let began = std::sync::Mutex::new(began);
+    let rewarded = RewardedParent::ingesting(8, move |crdt| {
+        began.lock().unwrap().send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        grow(crdt)
+    });
+    let published_root = declared_root(&rewarded.child(true));
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded.prover.while_proving({
+        let (pipeline, parent) = (rewarded.pipeline.clone(), rewarded.parent.clone());
+        move || {
+            std::thread::spawn(move || {
+                pipeline.offer(parent);
+                pipeline.step(1);
+            });
+            running.recv().unwrap();
+        }
+    });
+    let context = rewarded.rig.context(&rewarded.parent);
+    if let Some(stale) = proposed(seam.propose_with_context(context)) {
+        panic!(
+            "STALE-RUNNING-INGEST: proposed on prover root {}, the published parent has {published_root}",
+            declared_root(&stale)
+        );
+    }
+}
+
+/// A finalized frame whose ingest does not finish in time may still change
+/// what the execution read: the proposal is discarded, and the next waits for
+/// that frame to publish.
+#[test]
+fn a_leader_discards_a_proposal_whose_parents_ingest_does_not_finish() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let (rig, hooked, frames, pipeline) = chain_of_three();
+    let seam = rig.seam(&frames[0]);
+    let context = rig.context(&frames[0]);
+    hooked.while_proving({
+        let (pipeline, frame) = (pipeline.clone(), frames[0].clone());
+        move || assert!(pipeline.offer(frame))
+    });
+    assert!(
+        seam.propose_with_context(context).is_none(),
+        "NOT-INGESTED: frame 1 is finalized, its application frames are not ingested"
+    );
+    let discarded = logs.lines_with(DISCARDED);
+    assert_eq!(discarded.len(), 1, "{discarded:?}");
+    assert!(
+        discarded[0].contains("the application frames of finalized frame 1 are not all ingested"),
+        "{}",
+        discarded[0]
+    );
+    assert!(matches!(
+        pipeline.step(1),
+        FinalizationStep::Published { .. }
+    ));
+    assert!(seam.propose_with_context(context).is_some());
+    assert_eq!(hooked.proofs(), 2);
+}
+
+/// The same for a vote: an execution whose parent's ingest changed nothing
+/// answers at the first call, for and against, rather than defer until the
+/// adapter's patience declines the vote.
+#[test]
+fn a_vote_whose_parents_ingest_changed_nothing_counts_at_once() {
+    for correct in [true, false] {
+        let rewarded = RewardedParent::ingesting(8, |_| Ok(()));
+        let child = rewarded.child(!correct);
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded
+            .prover
+            .while_verifying(1, rewarded.finalize_and_ingest());
+        let vote = vote_on(&seam, context, &child);
+        assert_eq!(
+            vote,
+            Ok(correct),
+            "DEFERRED-UNCHANGED: the ingest of the parent changed nothing"
+        );
+        assert!(rewarded.prover.verifying.lock().unwrap().is_none());
+        assert_eq!(rewarded.rig.source.last_materialized_frame(), 0);
+    }
+}
+
+/// An empty application frame numbered as an earlier one of another shard of
+/// its application writes nothing: the vote counts at the first call, for and
+/// against.
+#[test]
+fn a_vote_counts_at_once_when_the_ingest_repeats_another_shards_frame_number() {
+    for correct in [true, false] {
+        let rewarded = RewardedParent::ingesting_after(grown_since, 8, ingest_empty_frame);
+        let child = rewarded.child(false);
+        let child = if correct {
+            child
+        } else {
+            let mut other = child;
+            other.header.as_mut().unwrap().prover_tree_commitment[0] ^= 1;
+            other
+        };
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded
+            .prover
+            .while_verifying(1, rewarded.finalize_and_ingest());
+        assert_eq!(
+            vote_on(&seam, context, &child),
+            Ok(correct),
+            "DEFERRED-REPEATED: the ingest of the parent wrote nothing"
+        );
+        assert!(rewarded.prover.verifying.lock().unwrap().is_none());
+        assert_eq!(rewarded.rig.source.last_materialized_frame(), 0);
+    }
+}
+
+/// The same for a leader: it proposes at the first attempt.
+#[test]
+fn a_leader_proposes_at_once_when_the_ingest_repeats_another_shards_frame_number() {
+    let rewarded = RewardedParent::ingesting_after(grown_since, 8, ingest_empty_frame);
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded
+        .prover
+        .while_proving(rewarded.finalize_and_ingest());
+    assert!(
+        seam.propose_with_context(context).is_some(),
+        "HELD-REPEATED: the ingest of the parent wrote nothing"
+    );
+    assert_eq!(rewarded.prover.proofs(), 1);
+    assert_eq!(rewarded.rig.source.last_materialized_frame(), 0);
+}
+
+/// An ingest that replaces a value by another of its size changes content
+/// only. The empty frame after it, numbered as the one the execution read,
+/// does not bring the replaced content back: the proposal is discarded.
+#[test]
+fn a_leader_discards_a_proposal_whose_rewritten_content_an_empty_frame_follows() {
+    let rewarded = RewardedParent::ingesting_after(
+        |crdt| {
+            // Until sizes are exact, an overwrite also counts its size again.
+            crdt.activate_exact_sizes(&[REWARDED_APP]).unwrap();
+            write_app(crdt, 3, 3, SHARED_NUMBER);
+        },
+        8,
+        |crdt| {
+            write_app(crdt, 3, 9, SHARED_NUMBER + 1);
+            ingest_empty_frame(crdt)
+        },
+    );
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded
+        .prover
+        .while_proving(rewarded.finalize_and_ingest());
+    assert!(
+        seam.propose_with_context(context).is_none(),
+        "KEPT-REWRITTEN: the ingest replaced application content"
+    );
+    assert_eq!(rewarded.prover.proofs(), 1);
+}
+
+/// The vote path has the same gap: a voter whose parent was finalized after
+/// its check executed the parent without the ingest, refused the correct
+/// proposal and accepted the one no published execution reproduces. It asks
+/// again instead, and judges both on the published state.
+#[test]
+fn a_vote_whose_parent_was_finalized_while_it_executed_waits_for_publication() {
+    use crate::outage::test_logs::CapturedLogs;
+    for ingested in [true, false] {
+        let logs = CapturedLogs::default();
+        let _logs = logs.install();
+        let rewarded = RewardedParent::new();
+        let child = rewarded.child(ingested);
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded
+            .prover
+            .while_verifying(1, rewarded.finalize_and_ingest());
+        let vote = vote_on(&seam, context, &child);
+        assert!(
+            rewarded.prover.verifying.lock().unwrap().is_none(),
+            "the parent was finalized while the vote executed it"
+        );
+        assert!(
+            vote.is_err(),
+            "STALE-VOTE: {vote:?} on a proposal whose root is {} the published one",
+            if ingested { "" } else { "not" }
+        );
+        assert!(
+            logs.lines_with("declares a parent state other than")
+                .is_empty(),
+            "nothing is said of the proposer"
+        );
+        assert!(vote_on(&seam, context, &child).is_err(), "it waits");
+        rewarded.publish();
+        assert_eq!(vote_on(&seam, context, &child), Ok(ingested));
+        let discarded = logs.lines_with(DISCARDED);
+        assert_eq!(discarded.len(), 1, "{discarded:?}");
+        assert!(discarded[0].contains("role=\"vote\""), "{}", discarded[0]);
+    }
+}
+
+/// Deeper in the ancestry the stale execution fails instead: the parent
+/// declares the published state of an ancestor the voter executed without
+/// its ingest. That failure refuses nothing either.
+#[test]
+fn a_vote_whose_ancestor_was_finalized_while_it_executed_waits_for_publication() {
+    let rewarded = RewardedParent::new();
+    let twin = rewarded.executed(true);
+    let mut parent = state_frame(&twin.source, 2, 50, id(&rewarded.parent));
+    certify_parent(&mut parent, &rewarded.rig.signer, 0, 41);
+    twin.source.materialize(&parent).unwrap();
+    rewarded.rig.put(&parent);
+    let context = rewarded.rig.context(&parent);
+    let child = state_frame(&twin.source, 3, context.view, context.parent);
+    let seam = rewarded.rig.seam(&parent);
+    rewarded
+        .prover
+        .while_verifying(1, rewarded.finalize_and_ingest());
+    let vote = vote_on(&seam, context, &child);
+    assert!(
+        vote.is_err(),
+        "STALE-ANCESTOR-VOTE: {vote:?} on a correct proposal"
+    );
+    rewarded.publish();
+    assert_eq!(
+        vote_on(&seam, context, &child),
+        Ok(true),
+        "the parent itself is not finalized: the vote executes it at once"
+    );
+}
+
 /// A finalizer over `pipeline`, as an archive's consensus host builds it.
 fn finalizer_over(
     rig: &Rig,
