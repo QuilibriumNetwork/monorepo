@@ -26,7 +26,7 @@ use quil_lattice_ct::confidential::{
     pending_create::PendingCreate,
     relation::membership::IDENTITY_BYTES,
     settlement::Settlement,
-    shield::AnyShield,
+    shield::{is_batch, AnyShield},
     transfer::{parameter_context, Output, Transfer, TransferStatement},
     MAX_PRIVATE_COINS,
 };
@@ -56,6 +56,28 @@ pub fn is_relayed(tp: u32) -> bool {
             | TYPE_LATTICE_MINT_CLAIM
             | TYPE_LATTICE_SETTLEMENT
     )
+}
+
+/// What a batch shield counts in [`proof_units`].
+pub const BATCH_SHIELD_PROOF_UNITS: usize = 8;
+
+/// What one operation of type `tp` with encoding `bytes` counts toward the
+/// proofs a proposal may carry (quil-engine `frame_bound`): nothing without
+/// a proof a worker verifies, [`BATCH_SHIELD_PROOF_UNITS`] for a batch
+/// shield, one for any other. Read from the type and version tags alone, so
+/// every member counts the same: a version this build does not know counts
+/// one, a type it does not know nothing.
+pub fn proof_units(tp: u32, bytes: &[u8]) -> usize {
+    match tp {
+        TYPE_LATTICE_SHIELD if is_batch(bytes) => BATCH_SHIELD_PROOF_UNITS,
+        TYPE_LATTICE_TRANSACTION
+        | TYPE_LATTICE_MINT
+        | TYPE_LATTICE_PENDING
+        | TYPE_LATTICE_PENDING_CLAIM
+        | TYPE_LATTICE_SHIELD
+        | TYPE_LATTICE_SETTLEMENT => 1,
+        _ => 0,
+    }
 }
 
 fn output_addresses(context: &[u8; 32], frame: u64, outputs: &[Output]) -> Result<Vec<[u8; 32]>> {
@@ -645,6 +667,38 @@ mod tests {
         transfer::MEMO_BYTES,
         AmountOpening, CommitmentKey,
     };
+
+    /// Every type a worker verifies a proof for counts, and no other, so a
+    /// type added to dispatch without a count fails here.
+    #[test]
+    fn proof_units_count_exactly_the_operations_a_worker_verifies() {
+        let policy = crate::token_intrinsic::dispatch::TokenPolicy::for_network(1);
+        for application in [domains::QUIL_TOKEN, [7; 32]] {
+            for tp in 0..=u32::from(u16::MAX) {
+                assert_eq!(
+                    proof_units(tp, &[]),
+                    usize::from(policy.worker_request_shape(&application, tp).is_some()),
+                    "type {tp:#06x}"
+                );
+            }
+        }
+    }
+
+    /// The version tag tells a batch shield from a single one; a version no
+    /// build knows counts one, and the tag counts under its own type only.
+    #[test]
+    fn proof_units_weigh_a_batch_shield_by_its_version_tag() {
+        let tagged = |tp: u32, version: &[u8; 8]| [&tp.to_be_bytes()[..], version].concat();
+        let shield = TYPE_LATTICE_SHIELD;
+        assert_eq!(
+            proof_units(shield, &tagged(shield, b"QCT3SH\0\x03")),
+            BATCH_SHIELD_PROOF_UNITS
+        );
+        assert_eq!(proof_units(shield, &tagged(shield, b"QCT3SH\0\x02")), 1);
+        assert_eq!(proof_units(shield, &tagged(shield, b"QCT3SH\0\x7f")), 1);
+        let transfer = TYPE_LATTICE_TRANSACTION;
+        assert_eq!(proof_units(transfer, &tagged(transfer, b"QCT3SH\0\x03")), 1);
+    }
 
     fn proof() -> Vec<u8> {
         let mut proof = vec![0; 40];

@@ -2121,6 +2121,21 @@ fn submission_undelivered(domain: &[u8], reason: String) -> quil_rpc::SubmitRefu
     ))
 }
 
+/// Refuse a shard submission no leader can propose any more, with the reason
+/// its sender needs: `payload` is a canonical bundle past the proofs a
+/// proposal may carry, and GLOBAL frame `frame` is at the proof cap frame.
+/// No resend can make it fit.
+fn refuse_unproposable(payload: &[u8], frame: u64) -> Result<(), quil_rpc::SubmitRefusal> {
+    match quil_engine::frame_bound::unproposable_proof_units(payload, frame) {
+        None => Ok(()),
+        Some(units) => Err(quil_rpc::SubmitRefusal::invalid(format!(
+            "the bundle carries {units} proof units, past the {} a proposal may carry; \
+             split its operations over more bundles",
+            quil_engine::frame_bound::MAX_PROOF_UNITS
+        ))),
+    }
+}
+
 /// Shard-domain message (token / app intrinsic). App engines collect request
 /// bundles from the per-app prover topic `0x000000 || appFilter(domain)`
 /// (message_loop routes it to `AppEngineMessage::Prover` → the message
@@ -3458,6 +3473,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                             .await
                             .map_err(|e| format!("prover transport publish failed: {}", e))?;
                     } else {
+                        refuse_unproposable(&payload, frame.effective())?;
                         deliver_shard_submission(&p2p, &loopback, &engines, &domain, payload)
                             .await?;
                     }
@@ -8572,6 +8588,36 @@ mod shard_submission_tests {
             direct_peers: Vec::new(),
             ..Default::default()
         }
+    }
+
+    /// From the proof cap frame the sender of a bundle past the cap learns
+    /// its count and the limit, and that resending is no use.
+    #[test]
+    fn a_bundle_past_the_proof_cap_is_refused_with_its_reason() {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        std::env::set_var(quil_engine::frame_bound::PROOF_CAP_FRAME_SETTING, "100");
+        let transfers = |count: usize| {
+            let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
+            let request = Some(CanonicalMessageRequest {
+                inner_type_prefix: tp,
+                inner_bytes: tp.to_be_bytes().to_vec(),
+            });
+            CanonicalMessageBundle {
+                requests: vec![request; count],
+                timestamp: 1,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let refusal = refuse_unproposable(&transfers(65), 100).unwrap_err();
+        assert!(!refusal.retry);
+        assert!(
+            refusal.reason.contains("65 proof units, past the 64"),
+            "{}",
+            refusal.reason
+        );
+        assert!(refuse_unproposable(&transfers(65), 99).is_ok());
+        assert!(refuse_unproposable(&transfers(64), 100).is_ok());
     }
 
     async fn start_node(config: &quil_config::P2PConfig) -> LoneNode {

@@ -1509,6 +1509,45 @@ impl AppLeaderProvider {
         self.mempool.mark_skipped(&dropped);
         Some(keep)
     }
+
+    /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
+    /// it keeps; `None` keeps them all. From the proof cap frame a bundle
+    /// past the cap by itself ([`crate::frame_bound::unproposable_proof_units`])
+    /// is left out and leaves the mempool for good (`raw(index)` is its
+    /// collected message): no later proposal can carry it either.
+    fn unproposable_proofs_keep(
+        &self,
+        frame_number: u64,
+        anchor: u64,
+        canonical: &[Vec<u8>],
+        raw: impl Fn(usize) -> Vec<u8>,
+    ) -> Option<Vec<bool>> {
+        let units: Vec<Option<usize>> = canonical
+            .iter()
+            .map(|bundle| crate::frame_bound::unproposable_proof_units(bundle, anchor))
+            .collect();
+        let largest = units.iter().flatten().max()?;
+        let dropped: Vec<Vec<u8>> = units
+            .iter()
+            .enumerate()
+            .filter(|(_, units)| units.is_some())
+            .map(|(index, _)| raw(index))
+            .collect();
+        info!(
+            filter = %hex::encode(&self.filter),
+            frame = frame_number,
+            anchor,
+            dropped = dropped.len(),
+            largest_units = largest,
+            limit = crate::frame_bound::MAX_PROOF_UNITS,
+            scope = "a submitter",
+            action = "none here: the sender splits its operations over more bundles",
+            "dropping bundles that each carry more proofs than a proposal may: voters refuse a \
+             proposal carrying one"
+        );
+        self.mempool.mark_skipped(&dropped);
+        Some(units.iter().map(Option::is_none).collect())
+    }
 }
 
 /// How many GLOBAL frames before the compute domain frame a leader starts
@@ -2222,6 +2261,45 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 limit = crate::frame_bound::MAX_COLLECTED_ITEMS,
                 action = "an expected wait: a later frame proposes them",
                 "deferring bundles past the bundles and requests a frame may carry"
+            );
+            retain_kept(
+                &fits,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
+        // A voter refuses a proposal past `MAX_PROOF_UNITS` from the proof
+        // cap frame. A bundle past it by itself is then dropped for good;
+        // of the rest the frame takes each, in collection order, while it
+        // has room, and the others stay collected as above.
+        if let Some(keep) =
+            self.unproposable_proofs_keep(frame_number, anchor_gfn, &canonical_requests, |index| {
+                raw_messages[origins[index]].clone()
+            })
+        {
+            retain_kept(
+                &keep,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
+        let fits = crate::frame_bound::ProofUnitBudget::default().fit(
+            canonical_requests
+                .iter()
+                .map(|bundle| crate::frame_bound::bundle_proof_units(bundle)),
+        );
+        let deferred = fits.iter().filter(|fits| !**fits).count();
+        if deferred > 0 {
+            info!(
+                filter = %hex::encode(&self.filter),
+                frame = frame_number,
+                rank,
+                deferred,
+                limit = crate::frame_bound::MAX_PROOF_UNITS,
+                action = "an expected wait: a later frame proposes them",
+                "deferring bundles past the proofs a proposal may carry"
             );
             retain_kept(
                 &fits,
@@ -15410,6 +15488,22 @@ pub(crate) fn build_requests_root_check(
                 .collect();
             if canonical.len() != frame.requests.len() {
                 return Err(("undecodable request bundle", format!("frame {}", header.frame_number)));
+            }
+            // Judged by the proposal's own anchor, so every voter decides
+            // alike; before any work its proofs ask for. Execution never
+            // applies it: a finalized frame runs whole.
+            if crate::frame_bound::proof_cap_binds_at(header.global_frame_number) {
+                let units: usize = canonical
+                    .iter()
+                    .map(|bundle| crate::frame_bound::bundle_proof_units(bundle))
+                    .sum();
+                if units > crate::frame_bound::MAX_PROOF_UNITS {
+                    return Err(("more proofs than a proposal may carry", format!(
+                        "frame {}, anchor {}: {units} proof units, limit {}",
+                        header.frame_number, header.global_frame_number,
+                        crate::frame_bound::MAX_PROOF_UNITS,
+                    )));
+                }
             }
             match compute_requests_root(
                 &canonical,

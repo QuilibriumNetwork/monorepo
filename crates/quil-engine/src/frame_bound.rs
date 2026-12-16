@@ -15,8 +15,13 @@
 //! requests, keeping room for its coin deliveries, and defers the rest
 //! ([`FrameItemBudget`]); members refuse a proposal past either bound, as
 //! followers and archives refuse the frame.
+//!
+//! A leader also proposes at most [`MAX_PROOF_UNITS`] of operations with a
+//! proof ([`ProofUnitBudget`]), and from the proof cap frame members refuse
+//! a proposal past it. That bounds proposals only: a frame that finalized
+//! executes whatever it carries.
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use quil_cw_consensus::handoff::MAX_MEMBERS;
@@ -63,6 +68,95 @@ pub const MAX_APP_FRAME_OPENINGS: usize = MAX_MEMBERS * STORAGE_QUERIES_PER_LEAF
 /// [`MAX_APP_FRAME_ITEMS`] and [`MAX_APP_FRAME_OPENINGS`] of the requests
 /// and openings nodes write, filling the transport's 16 MiB, is within it.
 pub const MAX_APP_FRAME_DECODED: u64 = 64 << 20;
+
+/// What one application shard proposal may carry of operations with a
+/// proof, counted by `proof_units` (quil-execution `spend_entries`): 64
+/// operations, or 8 batch shields. Every member verifies each proof, so
+/// this bounds the work a proposal asks of the committee. Counted from
+/// type and version tags, the same on every member, never from a node's own
+/// measured cost. Coin deliveries and claims carry no proof and count
+/// nothing, so what a leader adds past its collected bundles keeps within it.
+pub const MAX_PROOF_UNITS: usize = 64;
+
+/// The GLOBAL frame from which a voter refuses a proposal past
+/// [`MAX_PROOF_UNITS`], judged by the proposal's own GLOBAL anchor. A leader
+/// of an earlier build proposes past it, so on mainnet it waits for the
+/// shard committees to run a release whose leaders keep to it;
+/// [`PROOF_CAP_FRAME_SETTING`] elsewhere, zero (always) by default.
+pub const MAINNET_PROOF_CAP_FRAME: Option<u64> = None;
+
+// A proposal naming no GLOBAL anchor is not held to the cap, so the frame
+// must follow the epoch from which voters refuse such a proposal.
+const _: () = assert!(match MAINNET_PROOF_CAP_FRAME {
+    Some(frame) => match quil_types::consensus::MAINNET_REQUIRED_ANCHOR_EPOCH {
+        Some(epoch) => frame / quil_types::consensus::EPOCH_LENGTH_FRAMES >= epoch,
+        None => false,
+    },
+    None => true,
+});
+
+/// The setting naming the proof cap frame on a test network.
+pub const PROOF_CAP_FRAME_SETTING: &str = "QUIL_PROOF_CAP_FRAME";
+
+static PROOF_CAP_FRAME: OnceLock<u64> = OnceLock::new();
+
+fn proof_cap_frame_for(network: u8, setting: Option<&str>) -> u64 {
+    if network == 0 {
+        return MAINNET_PROOF_CAP_FRAME.unwrap_or(u64::MAX);
+    }
+    setting.and_then(|value| value.parse().ok()).unwrap_or(0)
+}
+
+fn proof_cap_setting() -> Option<String> {
+    std::env::var(PROOF_CAP_FRAME_SETTING).ok()
+}
+
+/// Fix this process's proof cap frame from its network, and return it
+/// (`u64::MAX`: never). Called at startup before any frame is processed;
+/// the first call decides.
+pub fn init_proof_cap_frame(network: u8) -> u64 {
+    *PROOF_CAP_FRAME.get_or_init(|| proof_cap_frame_for(network, proof_cap_setting().as_deref()))
+}
+
+/// Whether members refuse a proposal anchored at GLOBAL frame `anchor` past
+/// [`MAX_PROOF_UNITS`]; never one that names no anchor (zero).
+pub fn proof_cap_binds_at(anchor: u64) -> bool {
+    // Not initialized: a test, judged as a test network is.
+    let from =
+        *PROOF_CAP_FRAME.get_or_init(|| proof_cap_frame_for(1, proof_cap_setting().as_deref()));
+    anchor != 0 && anchor >= from
+}
+
+/// What the operations of `bundle`, a canonical message bundle, count toward
+/// [`MAX_PROOF_UNITS`]. One that does not decode counts nothing: voters and
+/// admission refuse it by that.
+pub fn bundle_proof_units(bundle: &[u8]) -> usize {
+    quil_execution::message_envelope::CanonicalMessageBundle::from_canonical_bytes(bundle)
+        .map(|bundle| {
+            bundle
+                .requests
+                .iter()
+                .flatten()
+                .map(|request| {
+                    quil_execution::token_intrinsic::spend_entries::proof_units(
+                        request.inner_type_prefix,
+                        &request.inner_bytes,
+                    )
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// The proof units of `bundle`, a canonical message bundle, when no proposal
+/// anchored at GLOBAL frame `anchor` can carry it: it is past
+/// [`MAX_PROOF_UNITS`] by itself and members refuse it there.
+pub fn unproposable_proof_units(bundle: &[u8], anchor: u64) -> Option<usize> {
+    if !proof_cap_binds_at(anchor) {
+        return None;
+    }
+    Some(bundle_proof_units(bundle)).filter(|units| *units > MAX_PROOF_UNITS)
+}
 
 /// What decoding an application shard frame takes ([`check_frame`]).
 static APP_FRAME_COST: LazyLock<DecodeCost> = LazyLock::new(|| {
@@ -435,6 +529,33 @@ impl FrameItemBudget {
             .into_iter()
             .map(|requests| self.take(requests))
             .collect()
+    }
+}
+
+/// A proposal's running count of proof units, which keeps it within
+/// [`MAX_PROOF_UNITS`]. A bundle past that by itself is taken when no unit
+/// is, and then no other unit: below the proof cap frame members take such a
+/// proposal, and the bundle would else age out unproposed.
+#[derive(Debug, Default)]
+pub struct ProofUnitBudget {
+    units: usize,
+}
+
+impl ProofUnitBudget {
+    /// Takes room for a bundle of `units`, if the proposal has it.
+    pub fn take(&mut self, units: usize) -> bool {
+        let next = self.units.saturating_add(units);
+        if units > 0 && self.units > 0 && next > MAX_PROOF_UNITS {
+            return false;
+        }
+        self.units = next;
+        true
+    }
+
+    /// Which of bundles of `units` each, in order, the proposal takes: each
+    /// while it has room for it.
+    pub fn fit(&mut self, units: impl IntoIterator<Item = usize>) -> Vec<bool> {
+        units.into_iter().map(|units| self.take(units)).collect()
     }
 }
 
@@ -930,6 +1051,60 @@ mod tests {
         );
         let past = FrameItemBudget::within(MAX_APP_FRAME_ITEMS + 1).fit([MAX_APP_FRAME_ITEMS]);
         assert_eq!(past, [false], "a limit is at most the frame's");
+    }
+
+    /// The proof budget takes bundles in order while they fit, one past the
+    /// cap only by itself, and bundles without a proof always.
+    #[test]
+    fn proof_budget_keeps_a_proposal_within_the_cap() {
+        let fit = |units: &[usize]| ProofUnitBudget::default().fit(units.iter().copied());
+        assert_eq!(fit(&[60, 8, 4, 1, 0]), [true, false, true, false, true]);
+        assert_eq!(fit(&[MAX_PROOF_UNITS, 1]), [true, false]);
+        assert_eq!(
+            fit(&[0, MAX_PROOF_UNITS + 1, 1, 0]),
+            [true, true, false, true]
+        );
+        assert_eq!(fit(&[1, MAX_PROOF_UNITS + 1, 1]), [true, false, true]);
+    }
+
+    /// The proof cap frame is not scheduled on mainnet, whatever the
+    /// environment says, and a test network reads its setting.
+    #[test]
+    fn only_a_test_network_reads_the_proof_cap_setting() {
+        assert_eq!(MAINNET_PROOF_CAP_FRAME, None);
+        assert_eq!(PROOF_CAP_FRAME_SETTING, "QUIL_PROOF_CAP_FRAME");
+        for setting in [None, Some("0"), Some("7")] {
+            assert_eq!(proof_cap_frame_for(0, setting), u64::MAX);
+        }
+        assert_eq!(proof_cap_frame_for(1, Some("7")), 7);
+        assert_eq!(proof_cap_frame_for(1, None), 0);
+        assert_eq!(proof_cap_frame_for(1, Some("x")), 0);
+    }
+
+    /// A bundle is unproposable from the proof cap frame and past the cap
+    /// only; a proposal naming no anchor is never held to it.
+    #[test]
+    fn a_bundle_is_unproposable_past_the_cap_from_the_frame() {
+        std::env::set_var(PROOF_CAP_FRAME_SETTING, "100");
+        let transfers = |count: usize| {
+            let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
+            canonical(vec![
+                Some(CanonicalMessageRequest {
+                    inner_type_prefix: tp,
+                    inner_bytes: tp.to_be_bytes().to_vec(),
+                });
+                count
+            ])
+        };
+        let over = transfers(MAX_PROOF_UNITS + 1);
+        assert_eq!(unproposable_proof_units(&over, 100), Some(65));
+        assert_eq!(unproposable_proof_units(&over, 99), None);
+        assert_eq!(unproposable_proof_units(&over, 0), None);
+        assert_eq!(
+            unproposable_proof_units(&transfers(MAX_PROOF_UNITS), 100),
+            None
+        );
+        assert_eq!(bundle_proof_units(&[1, 2, 3]), 0);
     }
 
     /// Refusals are logged at the first, then once per interval with the
