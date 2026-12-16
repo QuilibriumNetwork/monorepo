@@ -10,6 +10,77 @@ use std::sync::mpsc;
 
 const GIB: u64 = 1 << 30;
 
+/// The lines of a test that drives a proof verifier's reservation of
+/// `bytes`, checked as it ends: a verifier's wait is the proof
+/// verifier's, logged as its checks' starvation, never as a storage
+/// job's. Every such test watches with this. Lines are told apart by
+/// their `bytes`, so other work in the test takes a size of its own.
+pub(crate) struct VerifierLines {
+    logs: crate::outage::test_logs::CapturedLogs,
+    bytes: u64,
+    _logging: tracing::subscriber::DefaultGuard,
+}
+
+impl VerifierLines {
+    /// Captures this thread's lines, and those of threads started with
+    /// [`carried`].
+    pub(crate) fn watch(bytes: u64) -> Self {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
+        Self {
+            logs,
+            bytes,
+            _logging,
+        }
+    }
+
+    pub(crate) fn logs(&self) -> &crate::outage::test_logs::CapturedLogs {
+        &self.logs
+    }
+
+    /// Fails the test if a storage job line names the verifier's bytes.
+    pub(crate) fn no_storage_job_line(&self) {
+        no_storage_job_line(&self.logs.lines_with("storage job").join("\n"), self.bytes);
+    }
+}
+
+impl Drop for VerifierLines {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.no_storage_job_line();
+        }
+    }
+}
+
+/// Fails the test if a storage job line in `text` names `bytes`, a
+/// verifier's reservation ([`VerifierLines`]).
+pub(crate) fn no_storage_job_line(text: &str, bytes: u64) {
+    let field = format!("bytes={bytes}");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("storage job"))
+        .filter(|line| line.split_whitespace().any(|word| word == field))
+        .collect();
+    assert!(
+        lines.is_empty(),
+        "verifier_logged_as_storage_job: {lines:?}"
+    );
+}
+
+/// `run`, logging where the thread that made it logs: a test's thread
+/// ([`VerifierLines`]) hands it to the threads it starts.
+pub(crate) fn carried<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    move || tracing::dispatcher::with_default(&dispatch, run)
+}
+
+/// A thread of this test, logging where the test does ([`carried`]).
+fn spawn<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::spawn(carried(run))
+}
+
 fn warning() -> HostMemory {
     HostMemory {
         pressure: Some(2),
@@ -79,7 +150,7 @@ impl Admission {
 /// its caller's deadline now; what it returns comes on the receiver.
 fn check(admission: &'static Admission, frame: FrameCheck) -> mpsc::Receiver<Option<Reservation>> {
     let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
+    spawn(move || {
         let _ = sender.send(admission.reserve_verifier(3 * GIB, Instant::now(), frame));
     });
     receiver
@@ -89,6 +160,7 @@ fn check(admission: &'static Admission, frame: FrameCheck) -> mpsc::Receiver<Opt
 /// available, and nothing holds memory. A frame's check runs alone.
 #[test]
 fn a_frames_check_runs_alone_when_nothing_holds_memory_and_none_is_available() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission = Box::leak(Box::new(strict(
         0,
         warning,
@@ -110,6 +182,7 @@ fn a_frames_check_runs_alone_when_nothing_holds_memory_and_none_is_available() {
 /// deadline: it never runs alone beyond the share, nor keeps a place.
 #[test]
 fn a_check_no_frame_waits_on_neither_runs_alone_nor_keeps_a_place() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission =
         Box::leak(Box::new(strict(0, warning, running, PROMPT_PLACE)));
     let started = Instant::now();
@@ -133,6 +206,7 @@ fn a_check_no_frame_waits_on_neither_runs_alone_nor_keeps_a_place() {
 /// once its place's wait ends, and is retried as before.
 #[test]
 fn a_frames_check_does_not_start_alone_at_critical_pressure() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission = Box::leak(Box::new(strict(
         0,
         critical,
@@ -153,6 +227,7 @@ fn a_frames_check_does_not_start_alone_at_critical_pressure() {
 /// once that memory is given back.
 #[test]
 fn a_frames_check_keeps_its_place_while_another_process_holds_memory() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let dir = tempfile::tempdir().unwrap();
     let mut storage = Admission::new(6, Box::new(|| Some(8 * GIB)));
     storage.strict_due = true;
@@ -189,6 +264,7 @@ fn a_frames_check_keeps_its_place_while_another_process_holds_memory() {
 /// The node stopping ends a frame's check waiting in its place.
 #[test]
 fn stopping_ends_a_frames_check_waiting_in_its_place() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission = Box::leak(Box::new(strict(0, critical, stop_asked, PLACE)));
     let receiver = check(admission, FrameCheck::Queued);
     assert!(
@@ -213,6 +289,7 @@ fn stopping_ends_a_frames_check_waiting_in_its_place() {
 /// blocks for memory, and the frame retries.
 #[test]
 fn a_frames_check_on_the_engines_thread_keeps_its_callers_deadline() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission =
         Box::leak(Box::new(strict(0, critical, running, PROMPT_PLACE)));
     let started = Instant::now();
@@ -242,6 +319,7 @@ fn flipping() -> HostMemory {
 /// alone once the pressure drops: the refusal ends with its cause.
 #[test]
 fn a_frames_check_refused_at_critical_pressure_runs_once_it_drops() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission = Box::leak(Box::new(strict(0, flipping, running, PLACE)));
     let receiver = check(admission, FrameCheck::Queued);
     assert!(
@@ -303,7 +381,7 @@ fn frame_waits(admission: &Admission) -> bool {
 /// up after [`HANG`]; what it returns comes on the receiver.
 fn due(admission: &'static Admission, bytes: u64) -> mpsc::Receiver<Option<Reservation>> {
     let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
+    spawn(move || {
         let until = Instant::now() + HANG;
         let expired = move || Instant::now() >= until;
         let _ = sender.send(admission.reserve_until(bytes, Urgency::Due, &expired));
@@ -383,6 +461,7 @@ pub(super) fn started(
 /// check no longer waits.
 #[test]
 fn work_due_now_waits_while_a_frames_check_waits_for_memory() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission =
         Box::leak(Box::new(strict(2 * GIB, warning, running, PLACE)));
     let first = admission
@@ -451,6 +530,7 @@ fn elsewhere(
 /// runs alone. Their work starts once the check no longer waits.
 #[test]
 fn work_due_now_elsewhere_waits_while_a_frames_check_waits_for_memory() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let dir = tempfile::tempdir().unwrap();
     let (storage, first, frame) = elsewhere(&dir, warning, running, PLACE);
     let second = due(storage, MIB);
@@ -518,6 +598,7 @@ fn ends(
 /// wait ending is the only end of the hold while a job holds memory.
 #[test]
 fn work_due_now_starts_once_a_frames_check_leaves_at_its_deadline() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission =
         Box::leak(Box::new(strict(2 * GIB, critical, running, DEADLINE_PLACE)));
     let _first = admission
@@ -539,6 +620,7 @@ fn work_due_now_starts_once_a_frames_check_leaves_at_its_deadline() {
 /// The node stopping ends a frame's check, and with it the hold.
 #[test]
 fn work_due_now_starts_once_stopping_ends_a_frames_check() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission =
         Box::leak(Box::new(strict(2 * GIB, critical, stop_asked, PLACE)));
     let _first = admission
@@ -561,6 +643,7 @@ fn work_due_now_starts_once_stopping_ends_a_frames_check() {
 /// on work due now here: its process's record says it no longer waits.
 #[test]
 fn work_due_now_elsewhere_starts_once_a_frames_check_leaves_at_its_deadline() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let dir = tempfile::tempdir().unwrap();
     let (storage, _first, frame) = elsewhere(&dir, critical, running, DEADLINE_PLACE);
     ends(
@@ -575,6 +658,7 @@ fn work_due_now_elsewhere_starts_once_a_frames_check_leaves_at_its_deadline() {
 /// Stopping a frame's check in another process ends the hold here.
 #[test]
 fn work_due_now_elsewhere_starts_once_stopping_ends_a_frames_check() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let dir = tempfile::tempdir().unwrap();
     let (storage, _first, frame) = elsewhere(&dir, critical, stop_asked, PLACE);
     ends(
@@ -591,6 +675,7 @@ fn work_due_now_elsewhere_starts_once_stopping_ends_a_frames_check() {
 /// host's others, which would drain their memory for nothing.
 #[test]
 fn a_frames_check_waiting_for_a_job_slot_holds_back_nothing_elsewhere() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let dir = tempfile::tempdir().unwrap();
     let mut storage = Admission::new(6, Box::new(|| Some(8 * GIB)));
     storage.strict_due = true;
@@ -656,6 +741,7 @@ fn first_granted(
 /// checks come first in line.
 #[test]
 fn work_due_now_held_back_by_a_stream_of_frames_checks_starts_at_the_bound() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission =
         Box::leak(Box::new(strict(7 * GIB, warning, running, PLACE)));
     let share = {
@@ -719,6 +805,7 @@ fn work_due_now_held_back_by_a_stream_of_frames_checks_starts_at_the_bound() {
 /// within the share; they start once it no longer waits.
 #[test]
 fn a_frames_check_waits_while_work_due_now_elsewhere_takes_its_place() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission = Box::leak(Box::new(strict(
         0,
         warning,
@@ -778,6 +865,7 @@ fn within(limit: Duration, what: &str, done: impl Fn() -> bool) {
 /// the record no longer says so.
 #[test]
 fn work_due_now_elsewhere_held_back_past_its_window_takes_its_place() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let (_dir, storage, verifier) = two_processes(&VERIFIER_AVAILABLE);
     let share = 8 * GIB * MEMORY_SHARE_PERCENT / 100;
     let first = storage.reserve(MIB);
@@ -829,6 +917,7 @@ fn work_due_now_elsewhere_held_back_past_its_window_takes_its_place() {
 /// check, which fits, would wait until that process's next reservation.
 #[test]
 fn a_frames_check_starts_once_the_only_work_due_now_past_its_window_gives_up() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let (_dir, storage, verifier) = two_processes(&GIVEN_UP_AVAILABLE);
     let share = 8 * GIB * MEMORY_SHARE_PERCENT / 100;
     let first = storage.reserve(MIB);
@@ -836,7 +925,7 @@ fn a_frames_check_starts_once_the_only_work_due_now_past_its_window_gives_up() {
     let second = past_the_window(&second_due(storage, share));
     // Fits only once the second job ends, and would fit alone.
     let (sender, third) = mpsc::channel();
-    std::thread::spawn(move || {
+    spawn(move || {
         let expired = || GIVE_UP.load(Ordering::SeqCst);
         let _ = sender.send(storage.reserve_until(share / 2 + 2 * MIB, Urgency::Due, &expired));
     });
@@ -898,7 +987,8 @@ fn two_processes(
     (dir, storage, verifier)
 }
 
-/// Work due now of half the storage process's `share` there, once the
+/// Work due now of just under half the storage process's `share` there
+/// (a check's size is the verifier's, [`VerifierLines`]), once the
 /// verifier's frame's check waits and its record says so: it fits beside
 /// a small job, so only that check holds it back.
 fn second_due(storage: &'static Admission, share: u64) -> mpsc::Receiver<Option<Reservation>> {
@@ -906,7 +996,7 @@ fn second_due(storage: &'static Admission, share: u64) -> mpsc::Receiver<Option<
         "setup: the frame's check waits in the verifier's process, and its record says so",
         || storage.ledger.get().unwrap().others().frame_waiting,
     );
-    let second = due(storage, share / 2);
+    let second = due(storage, share / 2 - MIB);
     held(
         storage,
         &second,
@@ -935,6 +1025,7 @@ fn past_the_window(second: &mpsc::Receiver<Option<Reservation>>) -> Reservation 
 /// alone once the one running ends.
 #[test]
 fn a_frames_check_runs_past_held_back_work_that_would_never_fit() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let admission: &'static Admission = Box::leak(Box::new(strict(0, warning, running, PLACE)));
     let first = returned(&check(admission, FrameCheck::Queued), "the first check")
         .expect("setup: the first check runs alone");
@@ -1045,6 +1136,7 @@ fn a_frames_check_alone_is_bounded_by_others_pressure_and_capacity() {
 /// this process's memory past physical memory.
 #[test]
 fn a_frames_check_runs_alone_only_within_the_hosts_capacity() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut roomy = strict(0, warning, running, PROMPT_PLACE);
     roomy.memory = eight_gib_capacity;
     let roomy: &'static Admission = Box::leak(Box::new(roomy));
@@ -1093,6 +1185,7 @@ const STARVED_BOUND: Duration = Duration::from_millis(300);
 /// next ones then run at once, until one fits the host's room again.
 #[test]
 fn a_starved_frames_check_runs_alone_past_the_hosts_room_until_one_fits() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut admission = strict(0, room, running, PLACE);
     admission.verifier_starved_warn = STARVED_BOUND;
     let admission: &'static Admission = Box::leak(Box::new(admission));
@@ -1142,6 +1235,7 @@ static STARVED_AVAILABLE: AtomicU64 = AtomicU64::new(0);
 /// ends it.
 #[test]
 fn a_starved_check_is_noted_until_one_is_admitted() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut admission = Admission::new(
         6,
         Box::new(|| Some(STARVED_AVAILABLE.load(Ordering::SeqCst))),
@@ -1191,6 +1285,7 @@ fn a_starved_check_is_noted_until_one_is_admitted() {
 /// and runs alone only once its own starvation reaches the bound.
 #[test]
 fn a_refused_check_no_frame_waits_on_starts_no_frames_escape() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut admission = strict(0, critical, running, PLACE);
     admission.verifier_starved_warn = STARVED_BOUND;
     let admission: &'static Admission = Box::leak(Box::new(admission));
@@ -1216,6 +1311,7 @@ fn a_refused_check_no_frame_waits_on_starts_no_frames_escape() {
 /// room at the bound: its escape keeps no gap.
 #[test]
 fn a_frames_check_asked_past_the_gap_runs_alone_at_the_bound() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let gap = Duration::from_millis(5);
     // Each ask comes further apart than the gap, well within the bound.
     let spacing = Duration::from_millis(20);
@@ -1261,6 +1357,7 @@ static WARM_AVAILABLE: AtomicU64 = AtomicU64::new(0);
 /// bound from its first refusal, runs alone.
 #[test]
 fn a_warm_admitted_keeps_a_frames_starvation() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut admission = Admission::new(6, Box::new(|| Some(WARM_AVAILABLE.load(Ordering::SeqCst))));
     admission.strict_due = true;
     admission.memory = critical;
@@ -1355,6 +1452,7 @@ const STARVED_LINE: &str = "proof checks starved:";
 /// A refused check's starvation warns only once it reaches the bound.
 #[test]
 fn a_starved_checks_warning_waits_for_its_bound() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut admission = strict(0, critical, running, PROMPT_PLACE);
     admission.verifier_starved_warn = STARVED_BOUND;
     let admission: &'static Admission = Box::leak(Box::new(admission));
@@ -1367,6 +1465,7 @@ fn a_starved_checks_warning_waits_for_its_bound() {
         );
     };
     let first = logged(refuse);
+    no_storage_job_line(&first, 3 * GIB);
     // Its starvation began before this: load only lengthens it.
     let refused = Instant::now();
     assert!(
@@ -1374,8 +1473,10 @@ fn a_starved_checks_warning_waits_for_its_bound() {
         "starved_warned_early: it warned before the bound: {first}"
     );
     std::thread::sleep((refused + STARVED_BOUND).saturating_duration_since(Instant::now()));
+    let second = logged(refuse);
+    no_storage_job_line(&second, 3 * GIB);
     assert_eq!(
-        logged(refuse).matches(STARVED_LINE).count(),
+        second.matches(STARVED_LINE).count(),
         1,
         "starved_never_warned: starved past the bound, it did not warn once"
     );
@@ -1386,6 +1487,7 @@ fn a_starved_checks_warning_waits_for_its_bound() {
 /// and the next frame's check neither warns nor runs alone past the room.
 #[test]
 fn an_abandoned_frames_starvation_is_forgotten() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let forget = 2 * STARVED_BOUND;
     let mut admission = strict(0, critical, running, PROMPT_PLACE);
     admission.verifier_starved_warn = STARVED_BOUND;
@@ -1412,6 +1514,7 @@ fn an_abandoned_frames_starvation_is_forgotten() {
     );
     let mut refused = false;
     let lines = logged(|| refused = ask());
+    no_storage_job_line(&lines, 3 * GIB);
     assert!(
         refused,
         "abandoned_frame_escaped: the next frame's check ran alone past the room at once"
@@ -1441,6 +1544,7 @@ const ESCAPE_ENDED_LINE: &str = "fit the host's room again: they no longer run a
 /// next one that does not fit waits for its starvation bound again.
 #[test]
 fn a_frames_escape_ends_when_one_fits_again() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut admission = strict(0, fits_again, running, PROMPT_PLACE);
     admission.verifier_starved_warn = STARVED_BOUND;
     admission.verifier_starved_gap = Duration::from_millis(5);
@@ -1463,6 +1567,7 @@ fn a_frames_escape_ends_when_one_fits_again() {
     FITS_AGAIN.store(2, Ordering::SeqCst);
     let mut granted = None;
     let lines = logged(|| granted = ask());
+    no_storage_job_line(&lines, 3 * GIB);
     assert!(granted.is_some(), "setup: within the room it runs alone");
     drop(granted);
     assert_eq!(
@@ -1486,6 +1591,7 @@ fn a_frames_escape_ends_when_one_fits_again() {
 /// runs at once too, not after its starvation bound again.
 #[test]
 fn a_sparse_frames_escape_lasts_until_one_fits() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let forget = 2 * STARVED_BOUND;
     let mut admission = strict(0, critical, running, PROMPT_PLACE);
     admission.verifier_starved_warn = STARVED_BOUND;
@@ -1515,6 +1621,7 @@ fn a_sparse_frames_escape_lasts_until_one_fits() {
 /// once per check.
 #[test]
 fn a_frames_escape_past_the_room_warns_once() {
+    let _lines = VerifierLines::watch(3 * GIB);
     let mut admission = strict(0, critical, running, PROMPT_PLACE);
     admission.verifier_starved_warn = Duration::ZERO;
     let admission: &'static Admission = Box::leak(Box::new(admission));
@@ -1527,6 +1634,7 @@ fn a_frames_escape_past_the_room_warns_once() {
             );
         }
     });
+    no_storage_job_line(&logs, 3 * GIB);
     assert_eq!(
         logs.matches("run alone past the host's room").count(),
         1,

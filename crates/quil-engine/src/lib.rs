@@ -89,6 +89,7 @@ pub mod storage_snapshot;
 pub mod thread_worker;
 pub mod time_reel;
 mod unheld_finalization;
+mod verifier_memory_wait;
 pub mod worker;
 pub mod worker_allocator;
 pub mod worker_consensus_storage;

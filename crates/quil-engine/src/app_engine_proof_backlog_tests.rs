@@ -85,6 +85,7 @@ fn a_proof_backlog_never_sends_a_finalized_frame_to_inline_verification() {
                 (offered || queue.pending(&frame), restarted)
             };
             let decision = deferrals.decide(
+                0,
                 &[shard],
                 1,
                 usize::from(!cached),
@@ -664,6 +665,9 @@ fn a_refused_proposal_warms_up_nothing() {
 #[test]
 fn a_frame_of_known_to_fit_operations_materializes_at_no_headroom() {
     let admission = crate::storage_jobs::Admission::strict_at_no_headroom_for_tests();
+    let _lines = crate::storage_jobs::VerifierLines::watch(3 << 30);
+    // The checks reserve on the engine's threads: they log here.
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let told = Arc::new(Mutex::new(Vec::new()));
     let seen = told.clone();
     let voter = voter_with(move |dir| {
@@ -679,9 +683,10 @@ fn a_frame_of_known_to_fit_operations_materializes_at_no_headroom() {
             .unwrap()
             .with_memory_admission(Arc::new(move |deadline, frame| {
                 seen.lock().unwrap().push(frame);
-                admission
-                    .reserve_verifier(3 << 30, deadline, frame)
-                    .map(|permit| Box::new(permit) as _)
+                tracing::dispatcher::with_default(&dispatch, || {
+                    admission.reserve_verifier(3 << 30, deadline, frame)
+                })
+                .map(|permit| Box::new(permit) as _)
             }));
         (worker, Vec::new())
     });

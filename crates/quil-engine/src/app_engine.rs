@@ -4866,7 +4866,8 @@ impl AppConsensusEngine {
     /// were estimated at `estimate_secs`, has waited `waited` for them on a
     /// background thread, with this process's proof queue (`queued_ahead`
     /// submissions ahead of the frame's) and slot count
-    /// ([`crate::admission_verify::ProofQueueWait`]).
+    /// ([`crate::admission_verify::ProofQueueWait`]); its check is keyed
+    /// on `memory_starved_secs` ([`proof_slots_check`]).
     fn warn_proof_deferral_overrun(
         &self,
         frame_number: u64,
@@ -4874,6 +4875,7 @@ impl AppConsensusEngine {
         waited: Duration,
         estimate_secs: f64,
         queued_ahead: usize,
+        memory_starved_secs: u64,
     ) {
         // The consensus path defers only proofs verifying on the queue.
         let proof_queue = crate::admission_verify::proof_queue_wait(queued_ahead, false);
@@ -4883,7 +4885,7 @@ impl AppConsensusEngine {
             frame = frame_number,
             operations,
             waited_secs = waited.as_secs(),
-            memory_starved_secs = crate::storage_jobs::verifier_starved_secs(),
+            memory_starved_secs,
             estimate_secs = estimate_secs.round() as u64,
             queued_ahead,
             queue_verifying = proof_queue.verifying,
@@ -4892,10 +4894,41 @@ impl AppConsensusEngine {
             proof_slots = %proof_queue.slots_text(),
             proof_slots_source = proof_queue.slots_source(),
             proof_slots_automatic = %proof_queue.automatic_text(),
-            check = proof_queue.check().map(tracing::field::display),
+            check = proof_slots_check(&proof_queue, memory_starved_secs)
+                .map(tracing::field::display),
             scope = "this process's proof worker",
             action = PROOF_WAIT_ACTION,
             "app-shard frame materialization still waits for its proof verification on a background thread"
+        );
+    }
+
+    /// Warn that frame `frame_number`'s `operations` proofs verify inline,
+    /// after `waited` in the background, for `reason`. Its check is keyed
+    /// on `memory_starved_secs` ([`proof_wait_check`]).
+    fn warn_verifying_inline(
+        &self,
+        frame_number: u64,
+        operations: usize,
+        waited: Option<Duration>,
+        reason: &str,
+        memory_starved_secs: u64,
+    ) {
+        let action = format!(
+            "this worker verifies the frame's proofs inline and pauses until they verify; \
+             if it repeats, {}",
+            proof_wait_check(memory_starved_secs)
+        );
+        warn!(
+            core_id = self.core_id,
+            filter = %hex::encode(&self.filter),
+            frame = frame_number,
+            operations,
+            waited_secs = waited.map_or(0, |w| w.as_secs()),
+            memory_starved_secs,
+            reason,
+            scope = "this worker",
+            action = action.as_str(),
+            "app-shard frame proofs did not verify in the background; verifying inline"
         );
     }
 
@@ -4979,6 +5012,7 @@ impl AppConsensusEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .decide(
+                self.core_id,
                 &self.filter,
                 frame_number,
                 unverified.len(),
@@ -5020,6 +5054,7 @@ impl AppConsensusEngine {
                         waited,
                         estimate_secs,
                         queued_ahead,
+                        crate::storage_jobs::verifier_starved_secs(),
                     );
                 }
                 Some(QuilError::ExecutionUnavailable(
@@ -5028,17 +5063,12 @@ impl AppConsensusEngine {
             }
             Deferral::Proceed { waited, inline } => {
                 match (inline, waited) {
-                    (Some(reason), waited) => warn!(
-                        core_id = self.core_id,
-                        filter = %hex::encode(&self.filter),
-                        frame = frame_number,
-                        operations = unverified.len(),
-                        waited_secs = waited.map_or(0, |w| w.as_secs()),
+                    (Some(reason), waited) => self.warn_verifying_inline(
+                        frame_number,
+                        unverified.len(),
+                        waited,
                         reason,
-                        scope = "this worker",
-                        action = "this worker verifies the frame's proofs inline and pauses until they verify; \
-                                  if it repeats, check the proof worker (proofWorker settings, CPU)",
-                        "app-shard frame proofs did not verify in the background; verifying inline"
+                        crate::storage_jobs::verifier_starved_secs(),
                     ),
                     (None, Some(waited)) => info!(
                         core_id = self.core_id,
@@ -7068,6 +7098,12 @@ impl AppConsensusEngine {
     /// then every [`PROOF_WAIT_REPEAT`] with the time waited; the frame's
     /// materialization logs its end.
     fn log_proof_wait(&mut self, now: std::time::Instant) {
+        self.log_proof_wait_starved(now, crate::storage_jobs::verifier_starved_secs());
+    }
+
+    /// [`Self::log_proof_wait`] with this process's proof checks starved
+    /// in their memory admission for `memory_starved_secs`.
+    fn log_proof_wait_starved(&mut self, now: std::time::Instant, memory_starved_secs: u64) {
         let Some(wait) = self.proof_wait.filter(|wait| {
             wait.logged
                 .is_none_or(|at| now.saturating_duration_since(at) >= PROOF_WAIT_REPEAT)
@@ -7101,27 +7137,39 @@ impl AppConsensusEngine {
             let action = format!("{PROOF_WAIT_ACTION}; {REPLAY_PROOF_WAIT_RECOVERY}");
             warn!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = wait.frame, operations,
                 waited_secs = waited.as_secs(),
-                memory_starved_secs = crate::storage_jobs::verifier_starved_secs(),
+                memory_starved_secs,
                 queued_ahead = proof_queue.queued_ahead, queue_verifying = proof_queue.verifying,
                 queue_threads = proof_queue.threads, queued = proof_queue.queued,
                 proof_slots = %proof_queue.slots_text(),
                 proof_slots_source = proof_queue.slots_source(),
                 proof_slots_automatic = %proof_queue.automatic_text(),
-                check = proof_queue.check().map(tracing::field::display),
+                check = proof_slots_check(&proof_queue, memory_starved_secs)
+                    .map(tracing::field::display),
                 refusal = proof_queue.refusal(),
                 cause = wait.cause(), class = crate::worker_execution::PROOF_VERIFICATION,
                 scope = "this process's proof worker",
                 action = action.as_str(),
                 "archive replay frame still waits for its proof verification");
         } else {
-            info!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = wait.frame, operations,
+            let action = format!(
+                "an expected wait: the frame is authenticated and committed, and materializes once its \
+                 proofs verify, without another archive fetch; its recovery defers meanwhile and counts no \
+                 failure; if it lasts hours, {}",
+                proof_wait_check(memory_starved_secs)
+            );
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                frame = wait.frame,
+                operations,
                 waited_secs = waited.as_secs(),
-                cause = wait.cause(), class = crate::worker_execution::PROOF_VERIFICATION,
+                memory_starved_secs,
+                cause = wait.cause(),
+                class = crate::worker_execution::PROOF_VERIFICATION,
                 scope = "this process's proof worker",
-                action = "an expected wait: the frame is authenticated and committed, and materializes once its \
-                    proofs verify, without another archive fetch; its recovery defers meanwhile and counts no \
-                    failure; if it lasts hours, check this node's CPU and proofWorker settings",
-                "archive replay frame waits for its proof verification");
+                action = action.as_str(),
+                "archive replay frame waits for its proof verification"
+            );
         }
         if let Some(wait) = self.proof_wait.as_mut() {
             wait.logged = Some(now);
@@ -16221,9 +16269,32 @@ fn proof_deferral_known(filter: &[u8], frame: u64) -> bool {
         .contains_key(&(filter.to_vec(), frame))
 }
 
+/// The oldest frame put off for background proof verification
+/// ([`oldest_proof_deferral`]): what the proof verifier holds back while it
+/// waits for memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldFrame {
+    pub(crate) core_id: u32,
+    pub(crate) filter: Vec<u8>,
+    pub(crate) frame: u64,
+    /// Frames put off in all, this one included.
+    pub(crate) frames: usize,
+}
+
+/// The frame put off longest for background proof verification in this
+/// process, if any ([`ProofDeferrals::oldest`]).
+pub(crate) fn oldest_proof_deferral() -> Option<HeldFrame> {
+    PROOF_DEFERRALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .oldest(std::time::Instant::now())
+}
+
 /// One frame put off for background proof verification.
 #[derive(Clone, Copy)]
 struct DeferredFrame {
+    /// The worker whose frame it is.
+    core_id: u32,
     /// When it was first put off.
     since: std::time::Instant,
     /// When it last asked; a frame not asking for [`PROOF_DEFERRAL_OVERRUN`]
@@ -16271,6 +16342,7 @@ impl ProofDeferrals {
     /// they are no longer verifying and the frame verifies inline).
     fn decide(
         &mut self,
+        core_id: u32,
         filter: &[u8],
         frame: u64,
         unverified: usize,
@@ -16314,6 +16386,7 @@ impl ProofDeferrals {
             self.entries.insert(
                 key,
                 DeferredFrame {
+                    core_id,
                     since: now,
                     asked: now,
                     restarts: 0,
@@ -16327,6 +16400,27 @@ impl ProofDeferrals {
         };
         self.entries.remove(&key);
         Deferral::Proceed { waited, inline }
+    }
+
+    /// The frame put off longest at `now`, by when it was first put off:
+    /// frame numbers of different shards do not compare. Counts only the
+    /// frames [`Self::decide`] still keeps (asked within
+    /// [`PROOF_DEFERRAL_OVERRUN`]).
+    fn oldest(&self, now: std::time::Instant) -> Option<HeldFrame> {
+        let asking = || {
+            self.entries.iter().filter(move |(_, entry)| {
+                now.saturating_duration_since(entry.asked) < PROOF_DEFERRAL_OVERRUN
+            })
+        };
+        let frames = asking().count();
+        asking()
+            .min_by_key(|(key, entry)| (entry.since, *key))
+            .map(|((filter, frame), entry)| HeldFrame {
+                core_id: entry.core_id,
+                filter: filter.clone(),
+                frame: *frame,
+                frames,
+            })
     }
 }
 
@@ -21130,8 +21224,42 @@ const PROOF_WAIT_ACTION: &str = "the frame is kept and materializes once its pro
     proof_slots_automatic is the count this process would size itself to with maxConcurrent \
     unset; queue_verifying, queue_threads (proof_slots less one, at least one), queued and \
     queued_ahead (ahead of this frame's) are this process's proof queue; check, when present, \
-    names a setting to change; memory_starved_secs is this process's time of proof checks \
+    names a setting to change, and is absent while memory_starved_secs is above 0; \
+    memory_starved_secs is this process's time of proof checks \
     starved in its memory admission across frames, never a wait for a proof worker slot";
+
+/// What a proof-verification wait's line says to check, keyed on its
+/// `memory_starved_secs` ([`crate::storage_jobs::verifier_starved_secs`]):
+/// above 0 the proof checks wait for this process's memory admission (on
+/// macOS each verifier child reserves its memory there before it starts),
+/// which CPU or proof worker slots do not relieve; at 0 they did not wait
+/// for memory, and CPU and the proofWorker settings bound them.
+fn proof_wait_check(memory_starved_secs: u64) -> &'static str {
+    if memory_starved_secs > 0 {
+        "check memory, not CPU: its proof checks wait for memory in this process's admission \
+         (memory_starved_secs); the 'proof checks starved' warning's limit says whether memory \
+         or a job slot binds"
+    } else {
+        "check this node's CPU and proofWorker settings: its proof checks did not wait for memory \
+         (memory_starved_secs 0)"
+    }
+}
+
+/// The proof worker setting a proof-wait warning's `check` names
+/// ([`crate::admission_verify::ProofQueueWait::check`]), only while
+/// `memory_starved_secs` is 0: above it the proof checks wait for this
+/// process's memory admission, which more proof worker slots do not
+/// relieve ([`proof_wait_check`]).
+fn proof_slots_check(
+    proof_queue: &crate::admission_verify::ProofQueueWait,
+    memory_starved_secs: u64,
+) -> Option<String> {
+    if memory_starved_secs > 0 {
+        None
+    } else {
+        proof_queue.check()
+    }
+}
 
 /// What the archive replay frame's proof-wait warning adds to
 /// [`PROOF_WAIT_ACTION`]: the shard recovery asks the engine to retry the
@@ -23505,6 +23633,91 @@ mod tests {
         }
     }
 
+    /// Whether a proof-wait line's `action` sends the operator to memory
+    /// or to CPU: (names memory, names CPU).
+    fn proof_wait_check_of(line: &str) -> (bool, bool) {
+        let action = action_of(line);
+        (
+            action.contains("check memory, not CPU"),
+            action.contains("check this node's CPU"),
+        )
+    }
+
+    /// A frame verifying its proofs inline names memory, not CPU, as what
+    /// to check when this process's proof checks are starved in their
+    /// memory admission (on macOS each verifier child reserves 3 GiB
+    /// there), and CPU, not memory, when they are not; its line carries
+    /// the memory_starved_secs it is keyed on.
+    #[test]
+    fn a_frame_verifying_inline_checks_memory_when_its_checks_starve() {
+        let warnings = capture_warnings();
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (engine, _handle, _events) = test_engine(registry);
+        for (starved, check) in [(0, (false, true)), (30, (true, false))] {
+            warnings.lock().unwrap().clear();
+            engine.warn_verifying_inline(
+                1,
+                2,
+                Some(Duration::from_secs(5)),
+                "its proofs could not be queued for background verification",
+                starved,
+            );
+            let text = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.contains("verifying inline"))
+                .unwrap_or_else(|| panic!("inline_not_warned: {text}"));
+            assert!(
+                line.contains(&format!(" memory_starved_secs={starved} ")),
+                "inline_starved_unlogged: {line}"
+            );
+            assert_eq!(
+                proof_wait_check_of(line),
+                check,
+                "inline_check_not_keyed_on_memory: starved {starved}: {line}"
+            );
+            assert_action_names_its_fields(line);
+        }
+    }
+
+    /// An archive replay frame's first, expected-wait line names memory,
+    /// not CPU, as what to check if it lasts when this process's proof
+    /// checks are starved in their memory admission, and CPU, not memory,
+    /// when they are not; it carries the memory_starved_secs it is keyed
+    /// on.
+    #[test]
+    fn a_replay_frames_expected_wait_checks_memory_when_its_checks_starve() {
+        let lines = capture_lines(tracing::Level::INFO);
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut engine, _handle, _events) = test_engine(registry);
+        let since = std::time::Instant::now();
+        for (starved, check) in [(0, (false, true)), (30, (true, false))] {
+            lines.lock().unwrap().clear();
+            engine.proof_wait = Some(ProofWait {
+                frame: 1,
+                since,
+                busy: false,
+                logged: None,
+            });
+            engine.log_proof_wait_starved(since, starved);
+            let text = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.contains("archive replay frame waits for its proof verification"))
+                .unwrap_or_else(|| panic!("replay_wait_not_logged: {text}"));
+            assert!(
+                line.contains(&format!(" memory_starved_secs={starved} ")),
+                "replay_starved_unlogged: {line}"
+            );
+            assert_eq!(
+                proof_wait_check_of(line),
+                check,
+                "replay_check_not_keyed_on_memory: starved {starved}: {line}"
+            );
+            assert_action_names_its_fields(line);
+        }
+    }
+
     /// The `action` field of a captured warning `line`.
     fn action_of(line: &str) -> &str {
         line.split("action=\"")
@@ -23537,6 +23750,7 @@ mod tests {
             PROOF_DEFERRAL_OVERRUN + Duration::from_secs(60),
             90.0,
             3,
+            0,
         );
         let text = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
         for (message, claims, recovery) in [
@@ -23629,6 +23843,7 @@ mod tests {
         let mut deferrals = ProofDeferrals::default();
         let mut decide = |after: u64| {
             deferrals.decide(
+                engine.core_id,
                 &engine.filter,
                 1,
                 2,
@@ -23659,7 +23874,7 @@ mod tests {
         else {
             panic!("a wait past {PROOF_DEFERRAL_OVERRUN:?} overran");
         };
-        engine.warn_proof_deferral_overrun(1, 2, waited, 90.0, 3);
+        engine.warn_proof_deferral_overrun(1, 2, waited, 90.0, 3, 0);
         let text = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
         let line = text
             .lines()
@@ -23722,6 +23937,7 @@ mod tests {
             PROOF_DEFERRAL_OVERRUN + Duration::from_secs(60),
             90.0,
             3,
+            0,
         );
         let text = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
         let check = "check=proofWorker.maxConcurrent=2 is below the 16 this process would \
@@ -23745,6 +23961,58 @@ mod tests {
                     && line.contains("proof_slots_source=\"proofWorker.maxConcurrent\"")
                     && line.contains("proof_slots_automatic=16 "),
                 "proof_wait_slots_unnamed: {line}"
+            );
+        }
+    }
+
+    /// With `proofWorker.maxConcurrent` below the process's own count but
+    /// its proof checks starved in their memory admission, neither
+    /// proof-wait warning names that setting: more proof worker slots do
+    /// not relieve a memory wait. Both carry the `memory_starved_secs`
+    /// the check is keyed on.
+    #[test]
+    fn both_proof_wait_warnings_name_no_slot_count_while_their_checks_starve_for_memory() {
+        crate::admission_verify::use_worker_slots(crate::admission_verify::WorkerSlots {
+            slots: 2,
+            configured: true,
+            automatic: Some(16),
+        });
+        let warnings = capture_warnings();
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut engine, _handle, _events) = test_engine(registry);
+        let since = std::time::Instant::now();
+        engine.proof_wait = Some(ProofWait {
+            frame: 1,
+            since,
+            busy: false,
+            logged: None,
+        });
+        engine.log_proof_wait_starved(since + PROOF_WAIT_REPEAT + Duration::from_secs(60), 5);
+        engine.warn_proof_deferral_overrun(
+            1,
+            2,
+            PROOF_DEFERRAL_OVERRUN + Duration::from_secs(60),
+            90.0,
+            3,
+            5,
+        );
+        let text = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        for message in [
+            "archive replay frame still waits for its proof verification",
+            "app-shard frame materialization still waits for its proof verification on a \
+             background thread",
+        ] {
+            let line = text
+                .lines()
+                .find(|line| line.contains(message))
+                .unwrap_or_else(|| panic!("proof_wait_not_warned: {message}: {text}"));
+            assert!(
+                line.contains(" memory_starved_secs=5 "),
+                "proof_wait_starved_unnamed: {line}"
+            );
+            assert!(
+                !line.contains("check=") && !line.contains("maxConcurrent=2"),
+                "slots_check_while_memory_starved: {line}"
             );
         }
     }
@@ -27796,6 +28064,41 @@ mod tests {
         assert!(!shield_proposed_elsewhere(&undecodable, 1, source));
     }
 
+    /// The oldest deferral is the frame put off first, whatever its shard's
+    /// frame number, among the frames still asking.
+    #[test]
+    fn the_oldest_proof_deferral_is_the_one_put_off_first() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let mut deferrals = ProofDeferrals::default();
+        let (early, late) = ([1u8; 4], [2u8; 4]);
+        deferrals.decide(1, &early, 1000, 1, true, false, at(0));
+        deferrals.decide(2, &late, 5, 1, true, false, at(10));
+        assert_eq!(
+            deferrals.oldest(at(20)),
+            Some(HeldFrame {
+                core_id: 1,
+                filter: early.to_vec(),
+                frame: 1000,
+                frames: 2,
+            }),
+            "oldest_by_frame_number"
+        );
+        // The early frame stops asking; the late one still asks.
+        deferrals.decide(2, &late, 5, 1, true, false, at(1000));
+        let later = at(PROOF_DEFERRAL_OVERRUN.as_secs() + 5);
+        assert_eq!(
+            deferrals.oldest(later),
+            Some(HeldFrame {
+                core_id: 2,
+                filter: late.to_vec(),
+                frame: 5,
+                frames: 1,
+            }),
+            "oldest_counts_a_frame_no_longer_asking"
+        );
+    }
+
     /// A frame whose proofs verify in the background is put off, and taken
     /// up once they are verified; it verifies inline when its verification
     /// cannot be queued or ends without a verdict too often. While they
@@ -27814,7 +28117,7 @@ mod tests {
         let filter = [7u8; 4];
         // Nothing to verify: materialize at once, nothing remembered.
         assert_eq!(
-            deferrals.decide(&filter, 1, 0, true, false, at(0)),
+            deferrals.decide(0, &filter, 1, 0, true, false, at(0)),
             Deferral::Proceed {
                 waited: None,
                 inline: None
@@ -27822,15 +28125,15 @@ mod tests {
         );
         // Verifying: wait, then proceed with the time waited once verified.
         assert_eq!(
-            deferrals.decide(&filter, 2, 1, true, false, at(0)),
+            deferrals.decide(0, &filter, 2, 1, true, false, at(0)),
             wait(true)
         );
         assert_eq!(
-            deferrals.decide(&filter, 2, 1, true, false, at(10)),
+            deferrals.decide(0, &filter, 2, 1, true, false, at(10)),
             wait(false)
         );
         assert_eq!(
-            deferrals.decide(&filter, 2, 0, true, false, at(200)),
+            deferrals.decide(0, &filter, 2, 0, true, false, at(200)),
             Deferral::Proceed {
                 waited: Some(std::time::Duration::from_secs(200)),
                 inline: None
@@ -27839,7 +28142,7 @@ mod tests {
         assert!(deferrals.entries.is_empty());
         // Not queued: inline at once.
         assert!(matches!(
-            deferrals.decide(&filter, 3, 1, false, false, at(0)),
+            deferrals.decide(0, &filter, 3, 1, false, false, at(0)),
             Deferral::Proceed {
                 inline: Some(_),
                 ..
@@ -27847,17 +28150,17 @@ mod tests {
         ));
         // Ended without a verdict more than the restart bound: inline.
         assert_eq!(
-            deferrals.decide(&filter, 4, 1, true, false, at(0)),
+            deferrals.decide(0, &filter, 4, 1, true, false, at(0)),
             wait(true)
         );
         for restart in 1..=MAX_DEFERRAL_RESTARTS {
             assert_eq!(
-                deferrals.decide(&filter, 4, 1, true, true, at(u64::from(restart))),
+                deferrals.decide(0, &filter, 4, 1, true, true, at(u64::from(restart))),
                 wait(false)
             );
         }
         assert!(matches!(
-            deferrals.decide(&filter, 4, 1, true, true, at(9)),
+            deferrals.decide(0, &filter, 4, 1, true, true, at(9)),
             Deferral::Proceed {
                 inline: Some("background verification ended without a verdict"),
                 ..
@@ -27867,12 +28170,12 @@ mod tests {
         // continues from its start, and ends with the verdict.
         let limit = PROOF_DEFERRAL_OVERRUN.as_secs();
         assert_eq!(
-            deferrals.decide(&filter, 5, 1, true, false, at(0)),
+            deferrals.decide(0, &filter, 5, 1, true, false, at(0)),
             wait(true)
         );
         let mut reported = Vec::new();
         for secs in (10..=3 * limit).step_by(10) {
-            match deferrals.decide(&filter, 5, 1, true, false, at(secs)) {
+            match deferrals.decide(0, &filter, 5, 1, true, false, at(secs)) {
                 Deferral::Wait {
                     first: false,
                     overrun,
@@ -27882,7 +28185,7 @@ mod tests {
         }
         assert_eq!(reported, vec![limit, 2 * limit, 3 * limit]);
         assert_eq!(
-            deferrals.decide(&filter, 5, 0, true, false, at(3 * limit + 5)),
+            deferrals.decide(0, &filter, 5, 0, true, false, at(3 * limit + 5)),
             Deferral::Proceed {
                 waited: Some(std::time::Duration::from_secs(3 * limit + 5)),
                 inline: None
@@ -27892,11 +28195,11 @@ mod tests {
         // A frame that stopped asking (materialized elsewhere, dropped) is
         // forgotten once it has not asked for an overrun.
         assert_eq!(
-            deferrals.decide(&filter, 6, 1, true, false, at(0)),
+            deferrals.decide(0, &filter, 6, 1, true, false, at(0)),
             wait(true)
         );
         assert_eq!(
-            deferrals.decide(&filter, 7, 1, true, false, at(limit)),
+            deferrals.decide(0, &filter, 7, 1, true, false, at(limit)),
             wait(true)
         );
         assert!(!deferrals.entries.contains_key(&(filter.to_vec(), 6)));
