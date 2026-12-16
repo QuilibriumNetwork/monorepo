@@ -23,14 +23,25 @@ fn proof(id: u32, epoch: u64, settles: bool) -> Vec<u8> {
 
 /// [`proof`] with `len` proof bytes.
 fn sized(id: u32, epoch: u64, settles: bool, len: usize) -> Vec<u8> {
+    of_shard(id, &member_of(id), epoch, settles, len)
+}
+
+/// The member [`proof`] `id` names.
+fn member_of(id: u32) -> [u8; 32] {
     let mut member = [0u8; 32];
     member[..4].copy_from_slice(&id.to_be_bytes());
+    member
+}
+
+/// [`sized`], for member `id`'s seat on `shard`.
+fn of_shard(id: u32, shard: &[u8], epoch: u64, settles: bool, len: usize) -> Vec<u8> {
+    let member = member_of(id);
     let mut bytes = vec![0u8; len];
     bytes[..4].copy_from_slice(&id.to_be_bytes());
     let proof = StorageEpochProof {
         member,
         seats: vec![SeatProof {
-            shard_filter: member.to_vec(),
+            shard_filter: shard.to_vec(),
             epoch,
             seals: !settles,
             settles,
@@ -564,13 +575,21 @@ fn a_finalized_frame_tells_the_collector_the_current_frame() {
     assert_eq!(mc.pending_count(1), held, "one seal left for it");
 }
 
-/// Other senders' share makes room for a proof due sooner as the active
-/// provers' does.
+/// Names member `id` the sender `id.to_be_bytes()` ([`fill`]'s other
+/// senders), whose seats owe every part its proofs claim.
+fn senders_are_members(mc: &MessageCollector) {
+    mc.set_sender_member(|peer| Some(member_of(u32::from_be_bytes(peer.try_into().ok()?))));
+    mc.set_seat_claims(|_| true);
+}
+
+/// Other senders' share makes room for a proof due sooner its member sends,
+/// as the active provers' does.
 #[test]
 fn an_other_senders_full_share_makes_room_for_a_proof_due_sooner() {
     let mc = knowing(now());
+    senders_are_members(&mc);
     let held = fill(&mc, 1, Provenance::Other, 1, late);
-    let outcome = mc.add_message_outcome_from(1, soon(101), Provenance::Other);
+    let outcome = mc.add_message_outcome_by(1, soon(101), Provenance::Other, &101u32.to_be_bytes());
     eprintln!("REACH seal-deadline other-evict outcome={outcome:?}");
     assert_eq!(
         outcome,
@@ -580,17 +599,18 @@ fn an_other_senders_full_share_makes_room_for_a_proof_due_sooner() {
     assert_eq!(mc.pending_count(1), held, "one seal left for it");
 }
 
-/// Another sender's proof over a frame's seal budget due sooner takes the
-/// room of one held due later, as any proof does: other senders' share
-/// holds one such proof by its bytes alone, so a far-window one keeps
-/// no sooner one out until it ends. Each carries the longest proof field
-/// a proof decodes with, so its window end is read: one longer decodes as
-/// no proof, and a proof of unknown window takes no room.
+/// Another sender's proof over a frame's seal budget due sooner, its
+/// member's, takes the room of one held due later, as any proof does: other
+/// senders' share holds one such proof by its bytes alone, so a far-window
+/// one keeps no sooner one out until it ends. Each carries the longest
+/// proof field a proof decodes with, so its window end is read: one longer
+/// decodes as no proof, and a proof of unknown window takes no room.
 #[test]
 fn an_other_senders_proof_over_a_frame_due_sooner_takes_a_later_ones_room() {
     let budget = quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME;
     let longest = MAX_PROOF_LEN as usize;
     let mc = knowing(now());
+    senders_are_members(&mc);
     let later = sized(1, EPOCH + 1, false, longest);
     let sooner = sized(2, EPOCH, true, longest);
     for message in [&later, &sooner] {
@@ -601,11 +621,12 @@ fn an_other_senders_proof_over_a_frame_due_sooner_takes_a_later_ones_room() {
         );
     }
     assert_eq!(
-        mc.add_message_outcome_by(1, later.clone(), Provenance::Other, b"o"),
+        mc.add_message_outcome_by(1, later.clone(), Provenance::Other, &1u32.to_be_bytes()),
         SubmitOutcome::Accepted,
         "another sender's proof over a frame's seal budget, due later, held first"
     );
-    let outcome = mc.add_message_outcome_by(1, sooner.clone(), Provenance::Other, b"p");
+    let outcome =
+        mc.add_message_outcome_by(1, sooner.clone(), Provenance::Other, &2u32.to_be_bytes());
     eprintln!("REACH seal-deadline other-oversize-evict outcome={outcome:?}");
     assert_eq!(
         outcome,
@@ -775,17 +796,18 @@ fn a_promotion_into_a_full_share_makes_room_for_a_proof_due_sooner() {
 }
 
 /// A sender over its share of held proofs makes no room in a full share:
-/// its proofs due sooner would otherwise drop every member's proof due
-/// later, one submit at a time. Its proofs within its share make room.
+/// its member's proofs due sooner would otherwise drop every member's proof
+/// due later, one submit at a time. Its proofs within its share make room.
 #[test]
 fn a_sender_over_its_share_makes_no_room() {
     let mc = knowing(now());
     let held = fill(&mc, 1, Provenance::Prover, 1, late);
-    let sender = b"one prover";
+    let sender = &101u32.to_be_bytes();
+    senders_are_members(&mc);
     let mut made_room = 0;
     let outcome = loop {
-        let outcome =
-            mc.add_message_outcome_by(1, soon(101 + made_room), Provenance::Prover, sender);
+        let seat = of_shard(101, &[made_room as u8; 32], EPOCH, true, LEN);
+        let outcome = mc.add_message_outcome_by(1, seat, Provenance::Prover, sender);
         if outcome != SubmitOutcome::Accepted || made_room == 8 {
             break outcome;
         }
@@ -835,7 +857,16 @@ fn a_promotion_over_its_senders_share_makes_no_room() {
             && refused == SubmitOutcome::Filtered(Refusal::ShareFull(Share::Sender)),
         "the prover holds its share of proofs due later"
     );
-    let filled = fill(&mc, 1, Provenance::Prover, 100, late);
+    // This node's proofs fill the room left: one more would drop one of
+    // the prover's, not vouched for.
+    let filled = SEAL_BYTES_HELD / late(1).len() - own as usize;
+    for id in 100..100 + filled as u32 {
+        assert_eq!(
+            mc.add_message_outcome_from(1, late(id), Provenance::Prover),
+            SubmitOutcome::Accepted,
+            "premise: room for this node's proof {id}"
+        );
+    }
     let late_held = || {
         (1..=own)
             .chain(100..100 + filled as u32)

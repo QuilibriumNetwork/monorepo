@@ -31,13 +31,18 @@ fn bundle(inner_type_prefix: u32, inner_bytes: Vec<u8>) -> Vec<u8> {
     .unwrap()
 }
 
+/// The member whose own signer key is `signer`, four bytes.
+fn member(signer: &[u8]) -> [u8; 32] {
+    let mut member = [0u8; 32];
+    member[..4].copy_from_slice(signer);
+    member
+}
+
 /// Member `id`'s seal proof for one seat of `epoch`, as small as one
 /// decodes: no shard filter and no proof bytes.
 fn tiny(id: u32, epoch: u64) -> Vec<u8> {
-    let mut member = [0u8; 32];
-    member[..4].copy_from_slice(&id.to_be_bytes());
     let proof = StorageEpochProof {
-        member,
+        member: member(&id.to_be_bytes()),
         seats: vec![SeatProof {
             epoch,
             seals: true,
@@ -77,6 +82,16 @@ fn global_collector() -> MessageCollector {
     mc
 }
 
+/// [`global_collector`], where a signer key names its [`member`] and every
+/// seat owes its proof: one its member's key sends is vouched for
+/// ([`CollectedMessage::vouched`]).
+fn knowing_members() -> MessageCollector {
+    let mc = global_collector();
+    mc.set_sender_member(|peer| Some(member(peer)));
+    mc.set_seat_claims(|_| true);
+    mc
+}
+
 /// Sends a rank's count of tiny proofs of `epoch` at `rank` as
 /// `provenance` delivers them, numbered from `first`, each signer key
 /// sending as many as a sender is held; returns how many were held and the
@@ -88,7 +103,19 @@ fn flood(
     epoch: u64,
     provenance: Provenance,
 ) -> (usize, u32) {
-    let per = SEALS_PER_SENDER as u32;
+    flood_by(mc, rank, first, epoch, provenance, SEALS_PER_SENDER as u32)
+}
+
+/// [`flood`], each signer key sending `per` proofs: at one, each is its
+/// own member's.
+fn flood_by(
+    mc: &MessageCollector,
+    rank: u64,
+    first: u32,
+    epoch: u64,
+    provenance: Provenance,
+    per: u32,
+) -> (usize, u32) {
     let count = MAX_MESSAGES_PER_RANK as u32;
     let held = (first..first + count)
         .filter(|id| {
@@ -133,17 +160,24 @@ fn tiny_proofs_from_minted_signers_leave_a_rank_room_for_a_header() {
     );
 }
 
-/// Tiny proofs due sooner take the room of the earlier rank's at the next
-/// rank, and that rank still leaves room for a shard header. Each one held
-/// there evicts one of the earlier rank's, whose windows end later: the
-/// share full by count, a proof due sooner still takes a place.
+/// Members' own tiny proofs due sooner take the room of the earlier rank's
+/// at the next rank, and that rank still leaves room for a shard header.
+/// Each one held there evicts one of the earlier rank's, whose windows end
+/// later: the share full by count, a proof vouched for due sooner still
+/// takes a place. One that only claims to be due sooner takes none.
 #[test]
 fn tiny_proofs_moving_up_a_rank_leave_it_room_for_a_header() {
     let len = assert_premise();
-    let mc = global_collector();
+    let mc = knowing_members();
     let (first, _) = flood(&mc, 1, 0, EPOCH, Provenance::Other);
     mc.note_finalized_frame(1);
-    let (held, signers) = flood(&mc, 2, 1 << 24, EPOCH - 1, Provenance::Other);
+    let (claims, _) = flood(&mc, 2, 1 << 25, EPOCH - 1, Provenance::Other);
+    assert_eq!(
+        (claims, mc.pending_count(1)),
+        (0, first),
+        "HELD-SEAL-RANK-CLAIM: {claims} proofs no member's key sent took the places of rank 1's"
+    );
+    let (held, signers) = flood_by(&mc, 2, 1 << 24, EPOCH - 1, Provenance::Other, 1);
     let (pending, below) = (mc.pending_count(2), mc.pending_count(1));
     eprintln!(
         "HELD-SEAL-FILL rank=2 held={held} pending={pending} rank1={below} len={len} \
@@ -163,20 +197,20 @@ fn tiny_proofs_moving_up_a_rank_leave_it_room_for_a_header() {
     );
 }
 
-/// Tiny proofs from active provers due sooner, at the next rank, each take
+/// Active provers' own tiny proofs due sooner, at the next rank, each take
 /// the place of one due later while the provers' share is full by its
 /// count: a share full by count alone keeps room for the proof due first.
 #[test]
 fn tiny_proofs_from_active_provers_moving_up_a_rank_take_the_places_of_later_ones() {
     let len = assert_premise();
-    let mc = global_collector();
+    let mc = knowing_members();
     let (first, _) = flood(&mc, 1, 0, EPOCH, Provenance::Prover);
     assert_eq!(
         first, SEALS_HELD,
         "premise: the provers' share holds its count of tiny proofs"
     );
     mc.note_finalized_frame(1);
-    let (held, signers) = flood(&mc, 2, 1 << 24, EPOCH - 1, Provenance::Prover);
+    let (held, signers) = flood_by(&mc, 2, 1 << 24, EPOCH - 1, Provenance::Prover, 1);
     let (pending, below) = (mc.pending_count(2), mc.pending_count(1));
     eprintln!(
         "HELD-SEAL-FILL rank=2 prover held={held} pending={pending} rank1={below} len={len} \

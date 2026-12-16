@@ -282,6 +282,7 @@ pub(crate) fn init(
             );
             quil_engine::execution_deferral::collector_verifier(manager, current, global, deferrals)
         });
+        read_seat_claims(&message_collector, exec_manager.clone());
         // A copy of a frame already held verified has only the signers it adds
         // verified, against their session.
         message_collector.set_certificate_committees(
@@ -392,4 +393,103 @@ pub(crate) fn init(
         prover_lifecycle,
         frame_materializer,
     })
+}
+
+/// Gives the GLOBAL collector, which feeds GLOBAL proposals, its read of
+/// committed state: a peer's storage epoch proof rides by the window end it
+/// claims, or makes room for it, only once `manager`'s state shows its
+/// member's seats owing what it claims.
+fn read_seat_claims(
+    collector: &quil_engine::message_collector::MessageCollector,
+    manager: Arc<quil_execution::ExecutionEngineManager>,
+) {
+    collector.set_seat_claims(move |message| manager.seat_claims_owed(message));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quil_execution::global_intrinsic::storage_epoch_proof::{
+        SeatProof, StorageEpochProof, TYPE_STORAGE_EPOCH_PROOF,
+    };
+    use quil_execution::global_intrinsic::storage_seat;
+    use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+
+    /// A message of `member`'s proof settling `epoch` on `filter`.
+    fn settlement(member: [u8; 32], filter: &[u8], epoch: u64) -> Vec<u8> {
+        let proof = StorageEpochProof {
+            member,
+            seats: vec![SeatProof {
+                shard_filter: filter.to_vec(),
+                epoch,
+                settles: true,
+                ..Default::default()
+            }],
+            proof: Vec::new(),
+        };
+        CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                inner_bytes: proof.to_canonical_bytes(),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// The GLOBAL collector reads a peer's seat claims from the execution
+    /// manager's committed state: without that read no peer's proof is
+    /// vouched for, and every member's proof due soon may be dropped for
+    /// one due later.
+    #[test]
+    fn the_global_collector_reads_seat_claims_from_state() {
+        let inclusion: Arc<dyn quil_types::crypto::InclusionProver> =
+            Arc::new(quil_types::crypto::NoopInclusionProver);
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_execution::hypergraph_state::InMemoryHypergraphStore::new()),
+            inclusion.clone(),
+        ));
+        let crypto = quil_execution::testing::NoopExecutionCrypto::new();
+        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            inclusion,
+            crypto.key_manager,
+            crdt.clone(),
+            crypto.circuit_compiler,
+            crypto.clock_store,
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            false,
+        ));
+        let (member, filter, epoch) = ([0x47u8; 32], vec![1u8; 35], 7);
+        let registered_at = (epoch - 1) * quil_types::consensus::epoch_length_frames() + 5;
+        let mut seat = storage_seat::Seat::new(member, filter.clone());
+        seat.register(epoch, &[vec![0]], registered_at);
+        assert!(seat.seal(epoch, registered_at + 2), "premise: sealed");
+        let at = registered_at + 3;
+        assert!(
+            seat.commit(epoch, at, at, at + 1, &[0], &[0; 32]),
+            "premise: a frame committed to settle"
+        );
+        let state = quil_execution::hypergraph_state::HypergraphState::new(crdt);
+        storage_seat::write(&state, registered_at + 2, &seat).unwrap();
+        // Staged in the CRDT, where a later read finds it.
+        state.commit().unwrap();
+        let (owed, unowed) = (
+            settlement(member, &filter, epoch),
+            settlement(member, &filter, epoch + 1),
+        );
+
+        let collector = quil_engine::message_collector::MessageCollector::new();
+        assert_eq!(collector.seat_claims_owed(&owed), None, "premise: unwired");
+        read_seat_claims(&collector, manager);
+        let read = (
+            collector.seat_claims_owed(&owed),
+            collector.seat_claims_owed(&unowed),
+        );
+        assert_eq!(
+            read,
+            (Some(true), Some(false)),
+            "SEAT-CLAIMS-WIRED: the GLOBAL collector reads no seat claims from state"
+        );
+    }
 }

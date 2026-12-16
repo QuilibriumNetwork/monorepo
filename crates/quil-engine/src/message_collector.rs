@@ -24,6 +24,8 @@ mod held_seal_rank_fill_tests;
 #[cfg(test)]
 mod held_seal_tests;
 #[cfg(test)]
+mod seal_claim_tests;
+#[cfg(test)]
 mod seal_deadline_tests;
 mod seal_room;
 #[cfg(test)]
@@ -124,10 +126,20 @@ struct CollectedMessage {
     seat_halves: usize,
     /// The member each of its storage epoch proofs names, if they name one.
     member: Option<[u8; 32]>,
-    /// That member delivered it as an active prover: its sender is one, and
-    /// the sender's authenticated identity names that member
-    /// ([`MessageCollector::set_sender_member`]).
-    own: bool,
+    /// For a held storage epoch proof: its window end and seats were
+    /// checked, not only claimed. It is this node's own, or its sender's
+    /// authenticated identity names the member it names
+    /// ([`MessageCollector::set_sender_member`]) and committed state shows
+    /// that member's seats owing each part it claims
+    /// ([`MessageCollector::set_seat_claims`]), checked before the buffers'
+    /// lock. Only such a proof drops another before that one's window ends
+    /// ([`evict_later_seals`]), keeps its room from one vouched for due
+    /// later ([`SealEnds`]), is carried past retention ([`age_ranks`]),
+    /// waits for room or passes a wait ([`seal_waiting::SealWaiting`]), and
+    /// rides by its window end and, an active prover's, its seats per byte
+    /// ([`MessageCollector::snapshot_for_proposal`]): any active prover
+    /// could claim a window ending soonest.
+    vouched: bool,
     /// For a storage epoch proof the GLOBAL collector files: its seats, for
     /// the window line ([`window_seats::seat_ids`]), read as it is filed.
     seats: window_seats::Seats,
@@ -244,7 +256,7 @@ impl CollectedMessage {
             window_end: kinds.window_end,
             seat_halves: kinds.seat_halves,
             member: kinds.member,
-            own: false,
+            vouched: false,
             seats: Default::default(),
             passed: None,
             sender: None,
@@ -270,7 +282,7 @@ impl CollectedMessage {
         copy.rank_sender = self.rank_sender;
         copy.sender = self.sender;
         copy.prover = self.prover;
-        copy.own = self.own;
+        copy.vouched = self.vouched;
         copy.deferred = self.deferred;
         copy.passed = self.passed;
         copy.carried = self.carried;
@@ -316,22 +328,32 @@ impl CollectedMessage {
     }
 
     /// The member whose proofs due at one frame this one may ride ahead of
-    /// by its seats per byte ([`denser`]): a proof its member delivered as
-    /// an active prover ([`Self::own`]), of at least
+    /// by its seats per byte ([`denser`]): a proof an active prover
+    /// delivered, vouched for ([`Self::vouched`]), of at least
     /// [`SEAT_DENSITY_MIN_BYTES`].
     fn density_member(&self) -> Option<[u8; 32]> {
-        self.member
-            .filter(|_| self.own && self.data.len() >= SEAT_DENSITY_MIN_BYTES)
+        self.member.filter(|_| {
+            self.vouched
+                && self.prover
+                && self.sender.is_some()
+                && self.data.len() >= SEAT_DENSITY_MIN_BYTES
+        })
     }
 
-    /// A held storage epoch proof of this node's provers, in the active
-    /// provers' share ([`Self::prover`]): its own ([`Self::sender`] none)
-    /// or one its member delivered as an active prover ([`Self::own`]).
-    /// Only such a proof waits for room
-    /// ([`seal_waiting::SealWaiting::refused`]) or makes passed-over proofs
-    /// due with it yield ([`evict_later_seals`]).
+    /// The window end a proposal takes it by: its own if vouched for
+    /// ([`Self::vouched`]), else none, so it rides after every proof
+    /// vouched for in its share.
+    fn vouched_end(&self) -> u64 {
+        self.window_end.filter(|_| self.vouched).unwrap_or(u64::MAX)
+    }
+
+    /// A held storage epoch proof in the active provers' share
+    /// ([`Self::prover`]) vouched for ([`Self::vouched`]): this node's own,
+    /// or one its member delivered with seats that owe it. Only such a
+    /// proof waits for room ([`seal_waiting::SealWaiting::refused`]) or
+    /// makes passed-over proofs due with it yield ([`evict_later_seals`]).
     fn may_wait(&self) -> bool {
-        self.held_seal() && self.prover && (self.sender.is_none() || self.own)
+        self.held_seal() && self.prover && self.vouched
     }
 
     /// A held storage epoch proof no member sends: larger than a proposal's
@@ -1449,7 +1471,7 @@ pub(crate) const SEAL_BYTES_PER_PROPOSAL: usize = 8 << 20;
 /// what two of this archive's own frames carry. A sender stops resending a
 /// proof once one archive accepts it, so a proof only this archive took
 /// rides only a frame this archive leads. A held proof whose window ends
-/// within [`carry_lead_frames`] stays until a frame carries it, a proof due
+/// within [`carry_lead_frames`] stays until a frame carries it, one vouched due
 /// sooner takes its room or its window ends
 /// ([`MessageCollector::prune_after_finalization`]); GLOBAL leaders take
 /// turns, so in a committee of up to five archives this one leads at least
@@ -1458,7 +1480,7 @@ pub(crate) const SEAL_BYTES_PER_PROPOSAL: usize = 8 << 20;
 /// (`STORAGE_SEAL_BYTES_PER_FRAME`). A proposal takes the held proof whose
 /// window ends soonest first, and of those first the ones an earlier
 /// proposal passed over, oldest first, so each one accepted rides in turn;
-/// when the share is full, a proof whose window ends sooner takes the room
+/// when the share is full, a proof vouched due sooner takes the room
 /// of those whose windows end latest ([`evict_later_seals`]), and the rest
 /// are refused retryably and their senders resend them. Held without
 /// a limit, during each epoch's proof wave they filled every rank buffer to
@@ -1553,6 +1575,11 @@ mod window_seats;
 /// more under the buffers' lock.
 const SEALS_EVICTED_PER_SUBMIT: usize = 16;
 
+/// Messages whose seat-claim verdict a collector remembers until the next
+/// frame finalizes ([`MessageCollector::seat_verdicts`]), 33 bytes each;
+/// past it they are read again on each copy.
+const SEAT_VERDICTS_REMEMBERED: usize = 1 << 14;
+
 /// The proposals of this node, each of its own frame, that must have passed
 /// over a held storage epoch proof ([`Passed`]) for it to yield its room to
 /// a proof due with it ([`evict_later_seals`]). A proposal takes the proofs
@@ -1571,26 +1598,34 @@ const SEAL_PASSES_TO_YIELD: u32 = 12;
 /// Make room in the share of held storage epoch proofs (`held`) that
 /// `message` counts toward, with `keep` bytes left free
 /// ([`seal_waiting::SealWaiting::keep`]), by dropping proofs of that share
-/// whose window has ended by `frame` (those first) or ends later than its
-/// own, latest first, then, for a proof of this node's provers
+/// whose window has ended by `frame` (those first), then, for a proof
+/// vouched for ([`CollectedMessage::vouched`]), those a proposal takes
+/// after it ([`CollectedMessage::vouched_end`]), latest first: every one
+/// not vouched for, whatever window it claims, then those vouched for due
+/// later, then, for one that may wait
 /// ([`CollectedMessage::may_wait`]), those due with it that at least
 /// [`SEAL_PASSES_TO_YIELD`] proposals passed over, newest first; `frame` is
 /// the next GLOBAL frame to finalize
 /// ([`MessageCollector::next_seal_frame`]). A proof due sooner rides first
 /// ([`MessageCollector::snapshot_for_proposal`]), and the sender of one with
 /// frames to spare has time to send it again: a member's worker sends its
-/// part again until its seat shows it settled or sealed. Drops nothing while
-/// `frame` is unknown (0, as after a restart): a window end alone, chosen by
-/// the sender, proves nothing then. Drops nothing either unless at most
-/// [`SEALS_EVICTED_PER_SUBMIT`] proofs make room, nothing with a window
-/// ending no later than `message`'s, and nothing for a proof whose own
-/// window has ended or is unknown. A held proof is never an included one: a
+/// part again until its seat shows it settled or sealed. A window end its
+/// sender only claims drops nothing before its window ends: any active
+/// prover could claim one due soonest, and nor does it keep its room from
+/// one vouched for. Drops nothing while `frame` is unknown (0, as after a
+/// restart), nor unless at most [`SEALS_EVICTED_PER_SUBMIT`] proofs make
+/// room, nothing vouched for with a window ending no later than
+/// `message`'s, and nothing for a proof whose own window has ended or is
+/// unknown. A held proof is never an included one: a
 /// finalized frame's messages leave the buffers
 /// ([`MessageCollector::mark_finalized`]). It reads each rank's index of
-/// held proofs by window end ([`SealEnds`]), so a submit with nothing to
-/// drop costs two lookups per rank held, and one that drops costs a lookup
-/// per proof dropped. Returns what it dropped, and adds the dropped proofs'
-/// seats to `dropped` ([`window_seats::Dropped`]).
+/// held proofs by window end ([`SealEnds`]), only the parts `message` may
+/// drop from, so a submit with nothing to drop costs two lookups per rank
+/// held, and one that drops costs a lookup per proof dropped, per proof not
+/// vouched for past its window offered twice and, for one that may wait,
+/// per proof due with it passed over fewer times. Returns
+/// what it dropped, and adds the dropped proofs' seats to `dropped`
+/// ([`window_seats::Dropped`]).
 fn evict_later_seals(
     buffers: &mut HashMap<u64, RankBuffer>,
     message: &CollectedMessage,
@@ -1620,7 +1655,7 @@ fn evict_later_seals(
     if need == 0 && need_count == 0 {
         return evicted;
     }
-    let yields = message.may_wait();
+    let (later, yields) = (message.vouched, message.may_wait());
     let mut victims = Vec::new();
     let mut freed = 0usize;
     {
@@ -1630,14 +1665,16 @@ fn evict_later_seals(
                 let victims = buffer
                     .shares
                     .seal_ends
-                    .victims(message.prover, frame, end)
-                    .filter(move |&(_, victim_end, _, arrival)| {
-                        victim_end != end
-                            || (yields
-                                && buffer.messages.get(&arrival).is_some_and(|m| {
-                                    m.passed
-                                        .is_some_and(|p| p.proposals >= SEAL_PASSES_TO_YIELD)
-                                }))
+                    .victims(message.prover, frame, end, later, yields)
+                    .filter(move |&(closed, victim_end, _, arrival)| {
+                        // One past its window was offered as such first.
+                        closed
+                            || buffer.messages.get(&arrival).is_some_and(|m| {
+                                !m.window_ended(frame)
+                                    && (victim_end != end
+                                        || m.passed
+                                            .is_some_and(|p| p.proposals >= SEAL_PASSES_TO_YIELD))
+                            })
                     });
                 (rank, buffer, victims.peekable())
             })
@@ -1700,6 +1737,17 @@ fn evict_later_seals(
     evicted
 }
 
+/// Count each held copy of `message` as vouched for, if it is
+/// ([`CollectedMessage::vouched`]): a copy another sender delivered first
+/// claims the same windows and seats.
+fn vouch_held(buffers: &mut HashMap<u64, RankBuffer>, message: &CollectedMessage) {
+    if message.vouched {
+        for buffer in buffers.values_mut() {
+            buffer.vouch(&message.hash);
+        }
+    }
+}
+
 /// How far past `frame`, the next GLOBAL frame to finalize, a held storage
 /// epoch proof's window may end for the collector to keep it past
 /// `RETENTION_WINDOW` ([`age_ranks`]): one epoch. Each frame that can carry
@@ -1714,12 +1762,13 @@ fn carry_lead_frames() -> u64 {
 }
 
 /// Drop the ranks of `buffers` below `cutoff`, `RETENTION_WINDOW` finalized
-/// frames old, but for their held storage epoch proofs whose window ends
-/// within [`carry_lead_frames`] of `frame`, while a frame is known (`frame`
-/// above 0): those move, in rank and arrival order, to the lowest of those
-/// ranks holding one, up to a rank's caps
-/// ([`MessageCollector::prune_after_finalization`]). Counts the held proofs
-/// dropped in `drops`, and adds their seats to `dropped`.
+/// frames old, but for their held storage epoch proofs vouched for
+/// ([`CollectedMessage::vouched`]) whose window ends within
+/// [`carry_lead_frames`] of `frame`, while a frame is known (`frame` above
+/// 0): any active prover could claim a window ending then. Those move, in
+/// rank and arrival order, to the lowest of those ranks holding one, up to
+/// a rank's caps ([`MessageCollector::prune_after_finalization`]). Counts
+/// the held proofs dropped in `drops`, and adds their seats to `dropped`.
 fn age_ranks(
     buffers: &mut HashMap<u64, RankBuffer>,
     cutoff: u64,
@@ -1753,6 +1802,7 @@ fn age_ranks(
             }
             let within_lead = message
                 .window_end
+                .filter(|_| message.vouched)
                 .is_some_and(|end| end <= frame.saturating_add(carry_lead_frames()));
             if frame == 0 || !within_lead {
                 drop_aged(drops, dropped, rank, message);
@@ -1931,17 +1981,32 @@ struct Shares {
 /// (window end, when the collector first took them, arrival), active
 /// provers' and others' apart: the proofs due latest and those past their
 /// window are found without reading every held message
-/// ([`evict_later_seals`], [`RankBuffer::take_closed_seals`]). A proof
-/// whose window is unknown counts as due last. A carry or rebase files a
-/// proof anew, so its arrival is no age ([`CollectedMessage::admitted`]).
+/// ([`evict_later_seals`], [`RankBuffer::take_closed_seals`]). Each is
+/// found by the window end a proposal takes it by
+/// ([`CollectedMessage::vouched_end`]), which alone decides what it drops
+/// and is dropped for, and by the window end its seats claim, which only
+/// finds it past that end: no frame from then on carries it, whoever
+/// claimed it. A proof whose window is unknown, or not vouched for, counts
+/// as due last. A carry or rebase files a proof anew, so its arrival is no
+/// age ([`CollectedMessage::admitted`]).
 #[derive(Default)]
 struct SealEnds {
-    prover: BTreeSet<(u64, u64, u64)>,
-    other: BTreeSet<(u64, u64, u64)>,
+    prover: ShareEnds,
+    other: ShareEnds,
+}
+
+/// One share's held storage epoch proofs, as (window end, when the
+/// collector first took them, arrival) ([`SealEnds`]).
+#[derive(Default)]
+struct ShareEnds {
+    /// By [`CollectedMessage::vouched_end`].
+    vouched: BTreeSet<(u64, u64, u64)>,
+    /// By the window end its seats claim ([`CollectedMessage::window_end`]).
+    claimed: BTreeSet<(u64, u64, u64)>,
 }
 
 impl SealEnds {
-    fn of(&self, prover: bool) -> &BTreeSet<(u64, u64, u64)> {
+    fn of(&self, prover: bool) -> &ShareEnds {
         if prover {
             &self.prover
         } else {
@@ -1949,7 +2014,7 @@ impl SealEnds {
         }
     }
 
-    /// The keys of `prover`'s share whose window ended by `frame`
+    /// The keys of `prover`'s share whose claimed window ended by `frame`
     /// ([`window_ended`]), due soonest first.
     fn ended(
         &self,
@@ -1957,62 +2022,83 @@ impl SealEnds {
         frame: u64,
     ) -> impl DoubleEndedIterator<Item = &(u64, u64, u64)> + '_ {
         self.of(prover)
+            .claimed
             .range(..=(frame, u64::MAX, u64::MAX))
             .filter(move |&&(end, _, _)| window_ended(end, frame))
     }
 
-    /// `message`'s key, held at `arrival`.
-    fn key(arrival: u64, message: &CollectedMessage) -> (u64, u64, u64) {
-        (
+    /// `message`'s keys, held at `arrival`: in [`ShareEnds::vouched`], then
+    /// in [`ShareEnds::claimed`].
+    fn keys(arrival: u64, message: &CollectedMessage) -> [(u64, u64, u64); 2] {
+        [
+            message.vouched_end(),
             message.window_end.unwrap_or(u64::MAX),
-            message.admitted,
-            arrival,
-        )
+        ]
+        .map(|end| (end, message.admitted, arrival))
     }
 
     /// Index `message`, held at `arrival`, if it is a held storage epoch
-    /// proof.
+    /// proof: by the window ends it has as now vouched for or not.
     fn add(&mut self, arrival: u64, message: &CollectedMessage) {
         if message.held_seal() {
-            let key = Self::key(arrival, message);
-            if message.prover {
-                self.prover.insert(key);
+            let ends = if message.prover {
+                &mut self.prover
             } else {
-                self.other.insert(key);
-            }
+                &mut self.other
+            };
+            let [vouched, claimed] = Self::keys(arrival, message);
+            ends.vouched.insert(vouched);
+            ends.claimed.insert(claimed);
         }
     }
 
+    /// Unindex `message`, held at `arrival`, as [`Self::add`] indexed it:
+    /// before its share or whether it is vouched for changes.
     fn remove(&mut self, arrival: u64, message: &CollectedMessage) {
         if message.held_seal() {
-            let key = Self::key(arrival, message);
-            if message.prover {
-                self.prover.remove(&key);
+            let ends = if message.prover {
+                &mut self.prover
             } else {
-                self.other.remove(&key);
-            }
+                &mut self.other
+            };
+            let [vouched, claimed] = Self::keys(arrival, message);
+            ends.vouched.remove(&vouched);
+            ends.claimed.remove(&claimed);
         }
     }
 
-    /// The proofs of the `prover` share whose window has ended at `frame`,
-    /// then those whose window ends after `end`, each latest first, then
-    /// those whose window ends at `end`, newest first, as (past its window,
-    /// window end, when first taken, arrival). `end` is after `frame`.
+    /// The proofs of the `prover` share whose claimed window has ended at
+    /// `frame`, then, if `later`, those a proposal takes after `end`
+    /// ([`CollectedMessage::vouched_end`]: every one not vouched for), each
+    /// latest first, then, if `due_with`, those vouched for whose window
+    /// ends at `end`, newest first, as (past its window, window end, when
+    /// first taken, arrival). `end` is after `frame`. A proof not vouched
+    /// for and past its claimed window comes again among the later ones.
+    /// Reads no part it was not asked for.
     fn victims(
         &self,
         prover: bool,
         frame: u64,
         end: u64,
+        later: bool,
+        due_with: bool,
     ) -> impl Iterator<Item = (bool, u64, u64, u64)> + '_ {
-        let ends = self.of(prover);
+        let ends = &self.of(prover).vouched;
         let closed = self.ended(prover, frame).rev();
-        let later = ends
-            .range((
-                std::ops::Bound::Excluded((end, u64::MAX, u64::MAX)),
-                std::ops::Bound::Unbounded,
-            ))
-            .rev();
-        let due_with = ends.range((end, 0, 0)..=(end, u64::MAX, u64::MAX)).rev();
+        let later = later
+            .then(|| {
+                ends.range((
+                    std::ops::Bound::Excluded((end, u64::MAX, u64::MAX)),
+                    std::ops::Bound::Unbounded,
+                ))
+                .rev()
+            })
+            .into_iter()
+            .flatten();
+        let due_with = due_with
+            .then(|| ends.range((end, 0, 0)..=(end, u64::MAX, u64::MAX)).rev())
+            .into_iter()
+            .flatten();
         let open = |&(end, admitted, arrival): &(u64, u64, u64)| (false, end, admitted, arrival);
         closed
             .map(|&(end, admitted, arrival)| (true, end, admitted, arrival))
@@ -2750,9 +2836,9 @@ impl RankBuffer {
     }
 
     /// Count the held storage epoch proof with `key` as an active prover's,
-    /// delivered by `sender` ([`CollectedMessage::sender`]), and as its
-    /// member's own if `own` ([`CollectedMessage::own`]).
-    fn promote_seal(&mut self, key: &[u8; 32], sender: Option<[u8; 32]>, own: bool) {
+    /// delivered by `sender` ([`CollectedMessage::sender`]), and as vouched
+    /// for if `vouched` ([`CollectedMessage::vouched`]).
+    fn promote_seal(&mut self, key: &[u8; 32], sender: Option<[u8; 32]>, vouched: bool) {
         let Some(&arrival) = self.seen.get(key) else {
             return;
         };
@@ -2763,9 +2849,35 @@ impl RankBuffer {
         self.shares.seal_ends.remove(arrival, message);
         message.prover = true;
         message.sender = sender;
-        message.own |= own;
+        message.vouched |= vouched;
         self.shares.add(message);
         self.shares.seal_ends.add(arrival, message);
+    }
+
+    /// Count the held message with `key` as vouched for
+    /// ([`CollectedMessage::vouched`]): a copy of it was. Its index by
+    /// window end takes it by its own from then on ([`SealEnds`]).
+    fn vouch(&mut self, key: &[u8; 32]) {
+        let Some(&arrival) = self.seen.get(key) else {
+            return;
+        };
+        let Some(message) = self.messages.get_mut(&arrival) else {
+            return;
+        };
+        if !message.vouched {
+            self.shares.seal_ends.remove(arrival, message);
+            message.vouched = true;
+            self.shares.seal_ends.add(arrival, message);
+        }
+    }
+
+    /// The held message with `key` is vouched for
+    /// ([`CollectedMessage::vouched`]).
+    fn holds_vouched(&self, key: &[u8; 32]) -> bool {
+        self.seen
+            .get(key)
+            .and_then(|arrival| self.messages.get(arrival))
+            .is_some_and(|message| message.vouched)
     }
 
     /// The seats read of the held message with `key` ([`window_seats`]).
@@ -3561,11 +3673,25 @@ pub struct MessageCollector {
     rejected_proofs: RwLock<Option<RejectedProofs>>,
     /// The member an authenticated sender is ([`Self::set_sender_member`]).
     sender_member: std::sync::OnceLock<SenderMember>,
+    /// Whether committed state shows a message's claimed seat parts owed
+    /// ([`Self::set_seat_claims`]).
+    seat_claims: std::sync::OnceLock<SeatClaims>,
+    /// Whether committed state showed each message's seat claims owed
+    /// ([`Self::vouches`]), by hash, with the frame finalized when read
+    /// ([`Self::finalized_frame`]): no copy reads them again until another
+    /// frame is, the only change to what committed state shows. The frame
+    /// only moves forward. At most [`SEAT_VERDICTS_REMEMBERED`].
+    seat_verdicts: std::sync::Mutex<(u64, HashMap<[u8; 32], bool>)>,
 }
 
 /// The member (prover address) an authenticated sender's identity names, if
 /// any ([`MessageCollector::set_sender_member`]).
 type SenderMember = Box<dyn Fn(&[u8]) -> Option<[u8; 32]> + Send + Sync>;
+
+/// Whether committed state shows every seat part a message's storage epoch
+/// proofs claim still owed by its member
+/// ([`MessageCollector::set_seat_claims`]).
+type SeatClaims = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// How often submits refused for a full rank buffer are logged while they
 /// continue: every submit path (peer messages, gRPC, the node's own ops)
@@ -4624,20 +4750,108 @@ impl MessageCollector {
             late_seals: Default::default(),
             rejected_proofs: RwLock::new(None),
             sender_member: std::sync::OnceLock::new(),
+            seat_claims: std::sync::OnceLock::new(),
+            seat_verdicts: Default::default(),
         }
     }
 
     /// How the node names the member (prover address) a sender is, by the
     /// sender's authenticated identity (a TLS client key or a gossip signer):
-    /// a held storage epoch proof that sender delivered as an active prover,
-    /// naming that member, is its member's own ([`CollectedMessage::own`]).
-    /// Without it, or for a sender it names no member, no proof is, and none
-    /// rides ahead of others due at the same frame by its seats per byte.
+    /// a held storage epoch proof that sender delivered naming that member
+    /// may be vouched for ([`Self::vouches`]). Without it, or for a sender it
+    /// names no member, no peer's proof is.
     pub fn set_sender_member(
         &self,
         member: impl Fn(&[u8]) -> Option<[u8; 32]> + Send + Sync + 'static,
     ) {
         let _ = self.sender_member.set(Box::new(member));
+    }
+
+    /// How the node reads, in committed state, whether every seat part a
+    /// message's storage epoch proofs claim is still owed by its member
+    /// (`ExecutionEngineManager::seat_claims_owed`): a peer's proof is
+    /// vouched for only if so ([`Self::vouches`]). Without it, no peer's
+    /// proof is.
+    pub fn set_seat_claims(&self, owed: impl Fn(&[u8]) -> bool + Send + Sync + 'static) {
+        let _ = self.seat_claims.set(Box::new(owed));
+    }
+
+    /// Whether `message`, from `sender`, is a held storage epoch proof
+    /// vouched for ([`CollectedMessage::vouched`]): this node's own, or one
+    /// naming the member `sender`'s authenticated identity names
+    /// ([`Self::set_sender_member`]) whose seats committed state shows
+    /// owing each part it claims ([`Self::set_seat_claims`]). Its window
+    /// end and seats follow from those parts alone. Reads committed state
+    /// only for a peer naming itself, not for a copy of a message held
+    /// vouched for, and once a finalized frame for each message
+    /// ([`Self::owed_now`]): a copy adds nothing to it, and each read costs
+    /// a seat read per seat its parts name.
+    fn vouches(&self, message: &CollectedMessage, sender: Sender<'_>) -> bool {
+        message.held_seal()
+            && self.sent_by_member(message, sender)
+            && (matches!(sender, Sender::Local)
+                || self.holds_vouched(&message.hash)
+                || self.owed_now(&message.hash, &message.data))
+    }
+
+    /// Whether committed state shows the seat claims of `message`, with
+    /// `hash`, owed ([`Self::seat_claims_owed`]), as it last showed them
+    /// since the last frame finalized ([`Self::seat_verdicts`]): a sender
+    /// resending a message refused or held unvouched costs a seat read per
+    /// seat it names once a frame, not on each resend, owed or not. A read
+    /// at a frame older than the one remembered is not kept.
+    fn owed_now(&self, hash: &[u8; 32], message: &[u8]) -> bool {
+        let frame = self
+            .finalized_frame
+            .load(std::sync::atomic::Ordering::Acquire);
+        if frame > 0 {
+            let verdicts = self.seat_verdicts.lock().unwrap();
+            if verdicts.0 == frame {
+                if let Some(&owed) = verdicts.1.get(hash) {
+                    return owed;
+                }
+            }
+        }
+        let owed = self.seat_claims_owed(message);
+        if let Some(owed) = owed.filter(|_| frame > 0) {
+            let mut verdicts = self.seat_verdicts.lock().unwrap();
+            if verdicts.0 < frame {
+                *verdicts = (frame, HashMap::new());
+            }
+            if verdicts.0 == frame && verdicts.1.len() < SEAT_VERDICTS_REMEMBERED {
+                verdicts.1.insert(*hash, owed);
+            }
+        }
+        owed == Some(true)
+    }
+
+    /// Whether committed state shows every seat part `message`'s storage
+    /// epoch proofs claim still owed by its member, as the node reads it
+    /// ([`Self::set_seat_claims`]); `None` while it reads none.
+    pub fn seat_claims_owed(&self, message: &[u8]) -> Option<bool> {
+        self.seat_claims.get().map(|owed| owed(message))
+    }
+
+    /// Whether a buffer holds the message with `key` vouched for.
+    fn holds_vouched(&self, key: &[u8; 32]) -> bool {
+        self.buffers
+            .read()
+            .unwrap()
+            .values()
+            .any(|b| b.holds_vouched(key))
+    }
+
+    /// Whether `sender` is this node or, by its authenticated identity
+    /// ([`Self::set_sender_member`]), the member `message` names.
+    fn sent_by_member(&self, message: &CollectedMessage, sender: Sender<'_>) -> bool {
+        match sender {
+            Sender::Local => true,
+            Sender::Unidentified => false,
+            Sender::Peer(peer) => {
+                message.member.is_some()
+                    && self.sender_member.get().and_then(|of| of(peer)) == message.member
+            }
+        }
     }
 
     /// The gate the node admits shard-frame verification tasks through, so a
@@ -5054,15 +5268,6 @@ impl MessageCollector {
             message.rank_sender = sender_share(sender);
         }
         message.prover = provenance == Provenance::Prover;
-        // A storage epoch proof its own member delivered as an active
-        // prover, by the sender's authenticated identity: only such a proof
-        // may ride ahead of others due at the same frame by its seats per
-        // byte ([`CollectedMessage::density_member`]).
-        if let (Sender::Peer(peer), Some(member)) = (sender, message.member) {
-            if message.prover && message.held_seal() {
-                message.own = self.sender_member.get().and_then(|of| of(peer)) == Some(member);
-            }
-        }
         if message.held_seal() {
             message.sender = seal_sender(sender);
         }
@@ -5092,6 +5297,9 @@ impl MessageCollector {
         if message.window_ended(frame) {
             return self.refuse_late_seal(&message, sender, frame);
         }
+        // Reads committed state: before the buffers' lock, and only for a
+        // proof that may still be held.
+        message.vouched = self.vouches(&message, sender);
 
         let carried = carried_headers(&message.data);
         // A shard frame header decodes with bytes appended or a field in a
@@ -5206,16 +5414,26 @@ impl MessageCollector {
         if !keys.is_empty() && self.carries_included(&keys) {
             return SubmitOutcome::Duplicate;
         }
-        if self
-            .buffers
-            .read()
-            .unwrap()
-            .values()
-            .any(|b| b.contains(&message.hash))
-        {
+        // Whether a copy is held, and one not vouched for.
+        let (held, unvouched) = {
+            let buffers = self.buffers.read().unwrap();
+            let mut copies = buffers
+                .values()
+                .filter(|b| b.contains(&message.hash))
+                .peekable();
+            (
+                copies.peek().is_some(),
+                copies.any(|b| !b.holds_vouched(&message.hash)),
+            )
+        };
+        if held {
             if message.prover && message.held_seal() && self.class_shares() {
                 let mut buffers = self.buffers.write().unwrap();
                 return self.promote_seal(&mut buffers, &message, sender);
+            }
+            // A copy every held copy of which is vouched for changes nothing.
+            if message.vouched && unvouched {
+                vouch_held(&mut self.buffers.write().unwrap(), &message);
             }
             return SubmitOutcome::Duplicate;
         }
@@ -5412,6 +5630,7 @@ impl MessageCollector {
             if message.prover {
                 return self.promote_seal(&mut buffers, &message, sender);
             }
+            vouch_held(&mut buffers, &message);
             return SubmitOutcome::Duplicate;
         }
         // Another copy of a precommit held, signed at another frame: GLOBAL
@@ -5482,7 +5701,7 @@ impl MessageCollector {
         if shared && over.is_none() {
             over = seals.over(&message, keep);
             // A full share of held storage epoch proofs makes room for one
-            // due sooner than some it holds, or due with some passed over,
+            // vouched due sooner than some it holds, or with some passed over,
             // if the rank can take it.
             let rank_room = buffers.get(&rank).is_none_or(|b| {
                 b.len() < MAX_MESSAGES_PER_RANK
@@ -5941,10 +6160,13 @@ impl MessageCollector {
         // rides ahead of those with frames to spare, and the collector holds
         // no more of them than its frames carry ([`SEAL_BYTES_HELD`]), so
         // each one accepted rides in turn. Taken newest first, those that
-        // later arrivals passed aged out. At an equal window end, those an
+        // later arrivals passed aged out. Only a proof vouched for rides by
+        // its window end ([`CollectedMessage::vouched_end`]); the rest of
+        // its share follow, as if due last: any active prover could claim a
+        // window ending soonest. At an equal window end, those an
         // earlier frame's proposal of this node passed over ([`Passed`]) go
-        // first, oldest first; then the oldest proof each member delivered
-        // itself as an active prover, of at least [`SEAT_DENSITY_MIN_BYTES`]
+        // first, oldest first; then the oldest proof vouched for of each
+        // member, of at least [`SEAT_DENSITY_MIN_BYTES`]
         // ([`CollectedMessage::density_member`]), those carrying more seats
         // per byte first ([`denser`]); then the rest, oldest first: at most
         // one proof per member and window end moves ahead of the others: one
@@ -5967,14 +6189,14 @@ impl MessageCollector {
                 continue;
             }
             if let Some(member) = m.density_member() {
-                let end = m.window_end.unwrap_or(u64::MAX);
+                let end = m.vouched_end();
                 let first = firsts.entry((m.prover, end, member)).or_insert(m.admitted);
                 *first = (*first).min(m.admitted);
             }
         }
         let first_own = |c: &Candidate| {
             c.2.density_member().is_some_and(|member| {
-                let end = c.2.window_end.unwrap_or(u64::MAX);
+                let end = c.2.vouched_end();
                 firsts.get(&(c.2.prover, end, member)) == Some(&c.2.admitted)
             })
         };
@@ -5987,12 +6209,7 @@ impl MessageCollector {
             .collect();
         seals.sort_unstable_by(|(a, a_first), (b, b_first)| {
             let key = |c: &Candidate, first: bool| {
-                (
-                    !c.2.prover,
-                    c.2.window_end.unwrap_or(u64::MAX),
-                    !passed_before(c.2),
-                    !first,
-                )
+                (!c.2.prover, c.2.vouched_end(), !passed_before(c.2), !first)
             };
             key(a, *a_first)
                 .cmp(&key(b, *b_first))
@@ -6340,8 +6557,9 @@ impl MessageCollector {
 
     /// Refuse `message`, a storage epoch proof whose window ended by
     /// `frame`, for good, counting it for its line ([`LateSeals`]). The
-    /// line names the member a proof names only for a proof that may wait
-    /// ([`CollectedMessage::may_wait`]), else its sender alone.
+    /// line names the member a proof names only for an active prover's
+    /// proof that member or this node sent ([`Self::sent_by_member`]), else
+    /// its sender alone.
     fn refuse_late_seal(
         &self,
         message: &CollectedMessage,
@@ -6349,7 +6567,9 @@ impl MessageCollector {
         frame: u64,
     ) -> SubmitOutcome {
         let late = LateSeal {
-            member: message.member.filter(|_| message.may_wait()),
+            member: message.member.filter(|_| {
+                message.held_seal() && message.prover && self.sent_by_member(message, sender)
+            }),
             sender: sender_label(sender),
             window_end: message.window_end.unwrap_or_default(),
             frame,
@@ -6389,8 +6609,8 @@ impl MessageCollector {
     /// A held storage epoch proof whose window ends within
     /// [`carry_lead_frames`] stays past the window while a frame is known
     /// (the shares bound what is held): it leaves when a frame carries it, a
-    /// proof due sooner takes its room ([`evict_later_seals`]) or its window
-    /// ends. Each pruned rank's such
+    /// proof vouched due sooner takes its room ([`evict_later_seals`]) or its
+    /// window ends. Each pruned rank's such
     /// proofs move, in order, to the oldest pruned rank holding one, so their
     /// turn is kept and at most one rank older than the window remains.
     /// Dropped with their rank after ten frames, proofs a frame of this
@@ -6540,7 +6760,7 @@ impl MessageCollector {
                     latest_skip = passed.map_or("", |passed| passed.skip.as_str()),
                     seal_max_bytes = SEAL_BYTES_HELD,
                     retention_frames = RETENTION_WINDOW,
-                    "message collector: held storage epoch proofs dropped without riding a frame; counts are since the previous line, active provers' and (other_*) other senders': aged_out had no known window, or one ending over an epoch ahead, and left with their rank after retention_frames finalized frames; evicted made room in a full share for proofs whose window ends sooner, and yielded, passed over by the proposals of yield_passes frames of this node, for a proof due with them; their senders send them again while their seats stay unsettled or unsealed; closed reached the end of their window, after which GLOBAL refuses them. passed_over counts active provers' proofs among them that a proposal of this node left for a later frame, passed_closed those of them closed. latest_* describe the last dropped, one passed over first: held at latest_rank, its window ending at latest_window_end (0 unknown), left by the proposals of latest_passed_by frames from latest_first_passed to latest_last_passed, the last for latest_skip (seal_budget: proofs due sooner or passed over before filled the frame's storage proof budget; proposal_full: the proposal's own budget). A warning means an active prover's proof was lost after its sender was told it was accepted: check that this archive leads its turns and that its proposals carry storage epoch proofs"
+                    "message collector: held storage epoch proofs dropped without riding a frame; counts are since the previous line, active provers' and (other_*) other senders': aged_out had no known window, one ending over an epoch ahead, or one unchecked (relayed by another sender, or its seats owe nothing it claims), and left with their rank after retention_frames finalized frames; evicted made room in a full share for checked proofs whose window ends sooner, and yielded, passed over by the proposals of yield_passes frames of this node, for a proof due with them; their senders send them again while their seats stay unsettled or unsealed; closed reached the end of their window, after which GLOBAL refuses them. passed_over counts active provers' proofs among them that a proposal of this node left for a later frame, passed_closed those of them closed. latest_* describe the last dropped, one passed over first: held at latest_rank, its window ending at latest_window_end (0 unknown), left by the proposals of latest_passed_by frames from latest_first_passed to latest_last_passed, the last for latest_skip (seal_budget: proofs due sooner or passed over before filled the frame's storage proof budget; proposal_full: the proposal's own budget). A warning means an active prover's proof was lost after its sender was told it was accepted: check that this archive leads its turns and that its proposals carry storage epoch proofs"
                 )
             };
         }
@@ -6578,6 +6798,7 @@ impl MessageCollector {
         message: &CollectedMessage,
         sender: Sender<'_>,
     ) -> SubmitOutcome {
+        vouch_held(buffers, message);
         let mut seals = Seals::held(buffers);
         let from_sender = SenderSeals::of(buffers, message);
         let Some(rank) = buffers
@@ -6653,7 +6874,7 @@ impl MessageCollector {
             }
             return SubmitOutcome::Filtered(Refusal::ShareFull(share));
         }
-        buffer.promote_seal(&message.hash, message.sender, message.own);
+        buffer.promote_seal(&message.hash, message.sender, message.vouched);
         // The held copy's seats, read when it was filed.
         if let Some(seats) = buffer.held_seats(&message.hash) {
             self.note_window_seats(SeatEvent::Admitted, true, seats);
@@ -9273,15 +9494,18 @@ mod tests {
         let mut held = CollectedMessage::new(b"held copy".to_vec());
         held.rank_sender = sender_share(Sender::Peer(b"peer"));
         held.prover = false;
-        held.own = true;
+        held.vouched = true;
         held.deferred = true;
         let union = held.with_signers(b"held copy with more signers".to_vec());
         assert!(
-            union.rank_sender == held.rank_sender && !union.prover && union.own && union.deferred,
-            "UNION RECORD LOST: sender kept {}, prover {}, own {}, deferred {}",
+            union.rank_sender == held.rank_sender
+                && !union.prover
+                && union.vouched
+                && union.deferred,
+            "UNION RECORD LOST: sender kept {}, prover {}, vouched {}, deferred {}",
             union.rank_sender == held.rank_sender,
             union.prover,
-            union.own,
+            union.vouched,
             union.deferred
         );
     }

@@ -1,9 +1,10 @@
 //! Whose storage epoch proof keeps room in a full share, or makes a held
 //! proof yield its room: this node's own, or one its member delivers as an
-//! active prover. Any other sender's proof is held or refused as the room
-//! left allows. A wait keeps room only for a proof due within an epoch, and
-//! ends once this node's proposals passed over it as many times as a held
-//! proof yields after; that proof waits no more before its window ends.
+//! active prover, its seats owing what it claims. Any other sender's proof
+//! is held or refused as the room left allows. A wait keeps room only for a
+//! proof due within an epoch, and ends once this node's proposals passed
+//! over it as many times as a held proof yields after; that proof waits no
+//! more before its window ends.
 
 use super::seal_starvation_tests::{archive, fill, settlement};
 use super::*;
@@ -193,6 +194,7 @@ fn a_proof_its_member_did_not_send_supersedes_no_waiting_proof() {
 fn a_proof_its_member_did_not_send_makes_no_held_proof_yield() {
     let mc = archive();
     mc.set_sender_member(|peer| (peer == b"m").then(|| member(601)));
+    mc.set_seat_claims(|_| true);
     let (held, _) = fill(&mc, 1, 650_000);
     let start = settlement_window(EPOCH).0 + 1;
     for frame in start..start + PASSES {
@@ -221,6 +223,7 @@ fn a_proof_its_member_did_not_send_makes_no_held_proof_yield() {
 fn a_proof_its_member_sends_as_an_active_prover_waits() {
     let mc = archive();
     mc.set_sender_member(|peer| (peer == b"m").then(|| member(1000)));
+    mc.set_seat_claims(|_| true);
     let held = fill_quietly(&mc);
     let large = settlement(1000, LARGE);
     let by = |peer: &[u8]| mc.add_message_outcome_by(1, large.clone(), Provenance::Prover, peer);

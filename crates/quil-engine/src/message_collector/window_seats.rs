@@ -402,13 +402,16 @@ pub(super) fn log_ended(ended: &[WindowCounts], applied: (usize, u64)) {
                  by its last state: refused_only refused for room, never held; evicted dropped for a \
                  proof due sooner; aged_out gone before the window end; closed held at it. Check this \
                  archive's share-full, dropped and aged-out lines, and other archives' lines for \
-                 window_end"
+                 window_end, the end each proof's seats claim, whether or not committed state \
+                 shows them owed"
             );
         } else {
             window_line!(
                 info,
                 "message collector: an ended window's storage epoch proof seats from active provers: \
-                 none lost; admitted were held here, unregistered_seats came from no active prover"
+                 none lost; admitted were held here, unregistered_seats came from no active prover; \
+                 window_end is the end each proof's seats claim, whether or not committed state \
+                 shows them owed"
             );
         }
     }

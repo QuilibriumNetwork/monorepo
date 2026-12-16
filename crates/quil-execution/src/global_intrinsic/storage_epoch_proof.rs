@@ -809,6 +809,80 @@ pub fn applied_seat_parts(
     parts
 }
 
+/// Whether `state` shows every seat part `message`'s storage epoch proofs
+/// claim still owed by the member each names: its seat exists, a seal's
+/// epoch uses hash storage proofs and its registration for that epoch is
+/// recorded, not empty and not sealed, and a settlement's epoch is sealed,
+/// still open and has frames committed to settle. Each part's
+/// window end follows from its epoch and kind alone, so a proof passing
+/// this claims windows its member's seats hold, though nothing here checks
+/// the proof bytes ([`check`] does). False for a message carrying any other
+/// request, a proof of no seat, or one it cannot read.
+pub fn seat_claims_owed(state: &crate::hypergraph_state::HypergraphState, message: &[u8]) -> bool {
+    claims_owed(message, |member, filter| {
+        super::storage_seat::read(state, member, filter)
+            .ok()
+            .flatten()
+    })
+}
+
+/// [`seat_claims_owed`], each seat read through `read` (`None`: no seat, or
+/// unreadable) once, however many parts claim it: a proof names a seat once,
+/// but each of a message's proofs, up to the most parts a sender may send,
+/// may name the same one.
+fn claims_owed(
+    message: &[u8],
+    mut read: impl FnMut(&[u8; 32], &[u8]) -> Option<super::storage_seat::Seat>,
+) -> bool {
+    use super::storage_seat::Outcome;
+    let mut seats = std::collections::HashMap::new();
+    let Ok(bundle) = crate::message_envelope::CanonicalMessageBundle::from_canonical_bytes(message)
+    else {
+        return false;
+    };
+    if bundle.requests.is_empty() {
+        return false;
+    }
+    for request in &bundle.requests {
+        let Some(request) = request
+            .as_ref()
+            .filter(|request| request.inner_type_prefix == TYPE_STORAGE_EPOCH_PROOF)
+        else {
+            return false;
+        };
+        let Ok(proof) = StorageEpochProof::from_canonical_bytes(&request.inner_bytes) else {
+            return false;
+        };
+        if proof.seats.is_empty() || super::persistent_storage::capacity_message(&proof) {
+            return false;
+        }
+        for part in &proof.seats {
+            let seat = match seats.entry((proof.member, part.shard_filter.clone())) {
+                std::collections::hash_map::Entry::Occupied(read) => read.into_mut(),
+                std::collections::hash_map::Entry::Vacant(unread) => {
+                    let Some(seat) = read(&proof.member, &part.shard_filter) else {
+                        return false;
+                    };
+                    unread.insert(seat)
+                }
+            };
+            let seal_owed = !part.seals
+                || quil_types::consensus::hash_storage_proofs_at(part.seal_epoch())
+                    && seat
+                        .slot(part.seal_epoch())
+                        .is_some_and(|slot| !slot.leaves.is_empty() && slot.sealed_at.is_none());
+            let settlement_owed = !part.settles
+                || seat.slot(part.epoch).is_some_and(|slot| {
+                    slot.is_sealed() && slot.outcome == Outcome::Open && slot.frames > 0
+                });
+            if !(part.seals || part.settles) || !seal_owed || !settlement_owed {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// What one seat's checks found besides its claim.
 struct SeatChecked {
     sealed: Vec<([u8; 32], quil_tries::VectorCommitmentTree)>,
@@ -1641,5 +1715,219 @@ mod tests {
             assert!(refused.contains(premise), "premise: {refused}");
             assert_eq!(refusal_kind(&refused), kind, "refusal kind: {refused}");
         }
+    }
+
+    /// A proof's seat parts count as owed only as its member's seats show
+    /// them: a seal of a recorded, unsealed registration in a hash-proof
+    /// epoch, a settlement of a sealed, open epoch with a frame committed.
+    /// A seat or epoch the member does not hold, a part already done, or
+    /// another member's seat makes the message's claims unowed, as does any
+    /// part of a bundle.
+    #[test]
+    fn seat_claims_owed_reads_the_members_seats() {
+        use crate::global_intrinsic::storage_seat;
+        use crate::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let state = crate::hypergraph_state::HypergraphState::new(std::sync::Arc::new(
+            quil_hypergraph::HypergraphCrdt::new(
+                std::sync::Arc::new(crate::hypergraph_state::InMemoryHypergraphStore::new()),
+                std::sync::Arc::new(quil_types::crypto::NoopInclusionProver),
+            ),
+        ));
+        // Hash storage proofs from epoch 1, as seals require.
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(1));
+        let length = quil_types::consensus::epoch_length_frames();
+        let member = [0x47u8; 32];
+        let epoch = 7;
+        let registered_at = (epoch - 1) * length + 5;
+        let (sealed, unsealed, unseated) = (vec![1u8; 35], vec![2u8; 35], vec![3u8; 35]);
+        let uncommitted = vec![4u8; 35];
+        let mut seat = storage_seat::Seat::new(member, uncommitted.clone());
+        seat.register(epoch, &[vec![0]], registered_at);
+        assert!(seat.seal(epoch, registered_at + 2));
+        storage_seat::write(&state, registered_at + 2, &seat).unwrap();
+        for (filter, seal) in [(&sealed, true), (&unsealed, false)] {
+            let mut seat = storage_seat::Seat::new(member, filter.clone());
+            seat.register(epoch, &[vec![0]], registered_at);
+            assert!(!seal || seat.seal(epoch, registered_at + 2));
+            // A sealed epoch with no frame committed has nothing to settle.
+            let at = registered_at + 3;
+            assert!(!seal || seat.commit(epoch, at, at, at + 1, &[0], &[0; 32]));
+            storage_seat::write(&state, registered_at + 2, &seat).unwrap();
+        }
+        // A part settling `epoch` on `filter`, or sealing it.
+        let part = |filter: &[u8], epoch: u64, seals: bool| SeatProof {
+            shard_filter: filter.to_vec(),
+            epoch: if seals { epoch - 2 } else { epoch },
+            seals,
+            settles: !seals,
+            ..Default::default()
+        };
+        let message = |proofs: Vec<StorageEpochProof>| {
+            CanonicalMessageBundle {
+                requests: proofs
+                    .iter()
+                    .map(|proof| {
+                        Some(CanonicalMessageRequest {
+                            inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                            inner_bytes: proof.to_canonical_bytes(),
+                        })
+                    })
+                    .collect(),
+                timestamp: 0,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let of = |member: [u8; 32], seats: Vec<SeatProof>| StorageEpochProof {
+            member,
+            seats,
+            proof: Vec::new(),
+        };
+        let owed = |proofs: Vec<StorageEpochProof>| seat_claims_owed(&state, &message(proofs));
+        let settles = part(&sealed, epoch, false);
+        let seals = part(&unsealed, epoch, true);
+        assert!(
+            owed(vec![of(member, vec![settles.clone()])]),
+            "an open settlement"
+        );
+        assert!(
+            owed(vec![of(member, vec![seals.clone()])]),
+            "an unsealed seal"
+        );
+        assert!(
+            owed(vec![
+                of(member, vec![settles.clone(), seals.clone()]),
+                of(member, vec![seals.clone()]),
+            ]),
+            "owed parts in two proofs"
+        );
+        let unowed = [
+            (
+                "an epoch the seat holds no slot of",
+                of(member, vec![part(&sealed, epoch + 1, false)]),
+            ),
+            (
+                "a seal already sealed",
+                of(member, vec![part(&sealed, epoch, true)]),
+            ),
+            (
+                "a settlement of an unsealed epoch",
+                of(member, vec![part(&unsealed, epoch, false)]),
+            ),
+            (
+                "a settlement of an epoch no frame committed to",
+                of(member, vec![part(&uncommitted, epoch, false)]),
+            ),
+            ("no seat", of(member, vec![part(&unseated, epoch, false)])),
+            (
+                "another member's seat",
+                of([0x48; 32], vec![settles.clone()]),
+            ),
+            ("no seats", of(member, Vec::new())),
+            (
+                "a part neither sealing nor settling",
+                of(
+                    member,
+                    vec![SeatProof {
+                        seals: false,
+                        ..seals.clone()
+                    }],
+                ),
+            ),
+            (
+                "one unowed part",
+                of(member, vec![settles.clone(), part(&unseated, epoch, true)]),
+            ),
+        ];
+        for (what, proof) in unowed {
+            assert!(!owed(vec![proof.clone()]), "SEAT-CLAIMS-OWED: {what}");
+            assert!(
+                !owed(vec![of(member, vec![settles.clone()]), proof]),
+                "SEAT-CLAIMS-OWED: {what}, bundled with an owed proof"
+            );
+        }
+        assert!(
+            !seat_claims_owed(&state, b"not a bundle"),
+            "an unreadable message"
+        );
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch + 1));
+        let before_hash_proofs = owed(vec![of(member, vec![seals.clone()])]);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert!(
+            !before_hash_proofs,
+            "SEAT-CLAIMS-OWED: a seal of an epoch before hash storage proofs"
+        );
+    }
+
+    /// Parts naming a seat already read, in another proof of the message,
+    /// read it no more: a sender's message of the most parts it may send,
+    /// its proofs all naming one seat, costs one read.
+    #[test]
+    fn seat_claims_owed_reads_each_seat_once() {
+        use crate::global_intrinsic::storage_seat;
+        use crate::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let state = crate::hypergraph_state::HypergraphState::new(std::sync::Arc::new(
+            quil_hypergraph::HypergraphCrdt::new(
+                std::sync::Arc::new(crate::hypergraph_state::InMemoryHypergraphStore::new()),
+                std::sync::Arc::new(quil_types::crypto::NoopInclusionProver),
+            ),
+        ));
+        // Hash storage proofs from epoch 1, as seals require.
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(1));
+        let length = quil_types::consensus::epoch_length_frames();
+        let member = [0x47u8; 32];
+        let epoch = 7;
+        let registered_at = (epoch - 1) * length + 5;
+        let (sealed, unsealed) = (vec![1u8; 35], vec![2u8; 35]);
+        for (filter, seal) in [(&sealed, true), (&unsealed, false)] {
+            let mut seat = storage_seat::Seat::new(member, filter.clone());
+            seat.register(epoch, &[vec![0]], registered_at);
+            assert!(!seal || seat.seal(epoch, registered_at + 2));
+            // A sealed epoch with no frame committed has nothing to settle.
+            let at = registered_at + 3;
+            assert!(!seal || seat.commit(epoch, at, at, at + 1, &[0], &[0; 32]));
+            storage_seat::write(&state, registered_at + 2, &seat).unwrap();
+        }
+        let settles = SeatProof {
+            shard_filter: sealed.clone(),
+            epoch,
+            settles: true,
+            ..Default::default()
+        };
+        let seals = SeatProof {
+            shard_filter: unsealed.clone(),
+            epoch: epoch - 2,
+            seals: true,
+            ..Default::default()
+        };
+        let message = CanonicalMessageBundle {
+            requests: (0..4u8)
+                .map(|i| {
+                    let proof = StorageEpochProof {
+                        member,
+                        seats: vec![settles.clone(), seals.clone()],
+                        proof: vec![i],
+                    };
+                    Some(CanonicalMessageRequest {
+                        inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                        inner_bytes: proof.to_canonical_bytes(),
+                    })
+                })
+                .collect(),
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let mut reads = 0;
+        let owed = claims_owed(&message, |member, filter| {
+            reads += 1;
+            storage_seat::read(&state, member, filter).ok().flatten()
+        });
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert!(owed, "premise: every part is owed");
+        assert_eq!(
+            reads, 2,
+            "SEAT-READ-ONCE: four proofs naming two seats read {reads} times"
+        );
     }
 }
