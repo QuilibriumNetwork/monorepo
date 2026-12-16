@@ -38,7 +38,7 @@ use rayon::prelude::*;
 use sha3::{Digest as _, Sha3_256};
 
 use crate::sdr::{self, SdrParams};
-use crate::storage_hash::{self as hash, Digest, Domain};
+use crate::storage_hash::{self as hash, Digest, Domain, Kernel};
 
 pub const NODE_BYTES: usize = hash::DIGEST_BYTES;
 pub type Node = [u8; NODE_BYTES];
@@ -154,6 +154,24 @@ fn bind(tree: Tree, n: u64, root: &Digest) -> Digest {
     absorber.finish()
 }
 
+/// [`parent_level`] hashed with `kernel`.
+fn parent_level_with(kernel: Kernel, level: &[Digest], height: usize) -> Vec<Digest> {
+    let Kernel::Avx2(token) = kernel.live() else {
+        return parent_level(level, height);
+    };
+    let mut out = vec![hash::ZERO; level.len().div_ceil(2)];
+    let block = parent_block(out.len(), kernel.lanes(), rayon::current_num_threads());
+    let (pairs, odd) = level.split_at(level.len() / 2 * 2);
+    out[..pairs.len() / 2]
+        .par_chunks_mut(block)
+        .zip(pairs.par_chunks(2 * block))
+        .for_each(|(out, pairs)| token.compress(pairs, &pairs[1..], 2, out, Domain::Node));
+    if let ([last], Some(parent)) = (odd, out.last_mut()) {
+        *parent = hash::compress(last, &empty_subtree(height), Domain::Node);
+    }
+    out
+}
+
 /// The level above `level`, which sits at `height`.
 fn parent_level(level: &[Digest], height: usize) -> Vec<Digest> {
     use p3_field::PackedValue;
@@ -211,10 +229,10 @@ fn parent_block(parents: usize, width: usize, threads: usize) -> usize {
 }
 
 /// The root of the subtree over `leaves`, `height` levels up.
-fn subtree_root(leaves: &[Digest], height: usize) -> Digest {
+fn subtree_root(kernel: Kernel, leaves: &[Digest], height: usize) -> Digest {
     let mut level = std::borrow::Cow::Borrowed(leaves);
     for h in 0..height {
-        level = parent_level(&level, h).into();
+        level = parent_level_with(kernel, &level, h).into();
     }
     level[0]
 }
@@ -236,6 +254,11 @@ impl MerkleTree {
 
     /// The tree over `leaves`, at least one.
     pub fn from_digests(leaves: Vec<Digest>) -> Self {
+        Self::from_digests_with(Kernel::Generic, leaves)
+    }
+
+    /// [`Self::from_digests`] hashed with `kernel`.
+    pub fn from_digests_with(kernel: Kernel, leaves: Vec<Digest>) -> Self {
         assert!(!leaves.is_empty(), "a storage tree needs a leaf");
         assert!(
             (leaves.len() as u64) < MAX_NODES,
@@ -245,7 +268,7 @@ impl MerkleTree {
         let n = leaves.len() as u64;
         let mut levels = vec![leaves];
         for height in 0..tree_depth(n) {
-            let next = parent_level(levels.last().expect("a level"), height);
+            let next = parent_level_with(kernel, levels.last().expect("a level"), height);
             levels.push(next);
         }
         Self { n, levels }
@@ -396,6 +419,16 @@ impl MerkleCap {
     pub fn from_reader(
         n: u64,
         height: usize,
+        read: impl FnMut(std::ops::Range<u64>) -> Option<Vec<Digest>>,
+    ) -> Option<Self> {
+        Self::from_reader_with(Kernel::Generic, n, height, read)
+    }
+
+    /// [`Self::from_reader`] hashed with `kernel`.
+    pub fn from_reader_with(
+        kernel: Kernel,
+        n: u64,
+        height: usize,
         mut read: impl FnMut(std::ops::Range<u64>) -> Option<Vec<Digest>>,
     ) -> Option<Self> {
         if n == 0 || n >= MAX_NODES {
@@ -421,30 +454,39 @@ impl MerkleCap {
             bottom.par_extend(
                 subtrees
                     .par_iter()
-                    .map(|leaves| subtree_root(leaves, height)),
+                    .map(|leaves| subtree_root(kernel, leaves, height)),
             );
         }
-        Some(Self::above(n, height, bottom))
+        Some(Self::above(kernel, n, height, bottom))
     }
 
     /// [`Self::from_reader`] over leaves already in memory: every subtree
     /// below the cap hashed in parallel, a subtree per task.
     pub fn from_digests(nodes: &[Digest], height: usize) -> Self {
+        Self::from_digests_with(Kernel::Generic, nodes, height)
+    }
+
+    /// [`Self::from_digests`] hashed with `kernel`.
+    pub fn from_digests_with(kernel: Kernel, nodes: &[Digest], height: usize) -> Self {
         let n = nodes.len() as u64;
         assert!(n != 0 && n < MAX_NODES, "nonempty bounded leaf");
         let height = height.min(tree_depth(n));
         let bottom = nodes
             .par_chunks(1 << height)
-            .map(|leaves| subtree_root(leaves, height))
+            .map(|leaves| subtree_root(kernel, leaves, height))
             .collect();
-        Self::above(n, height, bottom)
+        Self::above(kernel, n, height, bottom)
     }
 
     /// The cap over `bottom`, the roots of its subtrees of `2^height` leaves.
-    fn above(n: u64, height: usize, bottom: Vec<Digest>) -> Self {
+    fn above(kernel: Kernel, n: u64, height: usize, bottom: Vec<Digest>) -> Self {
         let mut levels = vec![bottom];
         for h in height..tree_depth(n) {
-            levels.push(parent_level(levels.last().expect("a level"), h));
+            levels.push(parent_level_with(
+                kernel,
+                levels.last().expect("a level"),
+                h,
+            ));
         }
         Self { n, height, levels }
     }
@@ -707,17 +749,12 @@ pub fn column_digest(labels: &[Node]) -> Option<Node> {
     Some(hash::to_bytes(&acc))
 }
 
-fn fold_layer(columns: &mut [Digest], layer: &[Digest]) {
-    let width = hash::packing_width() * 256;
+fn fold_layer(kernel: Kernel, columns: &mut [Digest], layer: &[Digest]) {
+    let width = kernel.lanes() * 256;
     columns
         .par_chunks_mut(width)
         .zip(layer.par_chunks(width))
-        .for_each(|(columns, layer)| {
-            // A small bounded buffer also avoids aliasing the input/output slices.
-            let mut output = vec![hash::ZERO; columns.len()];
-            hash::compress_many(columns, layer, &mut output, Domain::Column);
-            columns.copy_from_slice(&output);
-        });
+        .for_each(|(columns, layer)| hash::fold_with(kernel, columns, layer));
 }
 
 /// The leaf's data as serialized nodes: 30 bytes per node, zero-padded to at
@@ -964,7 +1001,23 @@ pub fn label_leaf_until(
     on_layer: &mut dyn FnMut(usize, &[Digest]),
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
-    label_leaf_resume(n, key, params, 0, &mut |_, _| false, on_layer, stop)
+    label_leaf_until_with(Kernel::Generic, n, key, params, on_layer, stop)
+}
+
+/// [`label_leaf_until`] with `kernel`, batched with other leaves under the
+/// same kernel. Should the kernel compute a wrong label, the batch is
+/// labelled again without it: `on_layer` then gets the layers again from the
+/// first, each replacing what it got before.
+pub fn label_leaf_until_with(
+    kernel: Kernel,
+    n: u64,
+    key: &[u8],
+    params: &SdrParams,
+    on_layer: &mut dyn FnMut(usize, &[Digest]),
+    stop: &dyn Fn() -> bool,
+) -> Option<(Vec<Digest>, Vec<Digest>)> {
+    let none = &mut |_: usize, _: &mut [Digest]| false;
+    label_leaf_resume_with(kernel, n, key, params, 0, none, on_layer, stop)
 }
 
 /// [`label_leaf_until`] going on from the first `kept` layers an earlier
@@ -975,6 +1028,31 @@ pub fn label_leaf_until(
 /// more than [`label_leaf_until`]: each layer is read into the buffer the
 /// layer below the next is kept in.
 pub fn label_leaf_resume(
+    n: u64,
+    key: &[u8],
+    params: &SdrParams,
+    kept: usize,
+    read_layer: &mut dyn FnMut(usize, &mut [Digest]) -> bool,
+    on_layer: &mut dyn FnMut(usize, &[Digest]),
+    stop: &dyn Fn() -> bool,
+) -> Option<(Vec<Digest>, Vec<Digest>)> {
+    label_leaf_resume_with(
+        Kernel::Generic,
+        n,
+        key,
+        params,
+        kept,
+        read_layer,
+        on_layer,
+        stop,
+    )
+}
+
+/// [`label_leaf_resume`] with `kernel`. Labels resumed from kept layers are
+/// computed one at a time, so only their column digests use it.
+#[allow(clippy::too_many_arguments)] // label_leaf_resume's, and the kernel
+pub fn label_leaf_resume_with(
+    kernel: Kernel,
     n: u64,
     key: &[u8],
     params: &SdrParams,
@@ -996,6 +1074,7 @@ pub fn label_leaf_resume(
     let n = n as usize;
     if params.optimized() {
         return crate::storage_labels_compute::label_resume(
+            kernel,
             n,
             hash::key_digest(key),
             params.layers,
@@ -1011,7 +1090,7 @@ pub fn label_leaf_resume(
         if stop() || !read_layer(layer, &mut below) {
             return None;
         }
-        fold_layer(&mut columns, &below);
+        fold_layer(kernel, &mut columns, &below);
     }
     let last = label_layers_until(
         n,
@@ -1020,7 +1099,7 @@ pub fn label_leaf_resume(
         kept,
         below,
         &mut |index, layer| {
-            fold_layer(&mut columns, layer);
+            fold_layer(kernel, &mut columns, layer);
             on_layer(index, layer);
         },
         stop,
@@ -1037,7 +1116,18 @@ pub fn encode_with_labels(
     last: &[Digest],
     comm_c: Node,
 ) -> Result<EncodedLeaf, String> {
-    encode_packed_with_labels(packed_data(data), n, last, comm_c)
+    encode_with_labels_with(Kernel::Generic, data, n, last, comm_c)
+}
+
+/// [`encode_with_labels`], its trees hashed with `kernel`.
+pub fn encode_with_labels_with(
+    kernel: Kernel,
+    data: &[u8],
+    n: u64,
+    last: &[Digest],
+    comm_c: Node,
+) -> Result<EncodedLeaf, String> {
+    encode_packed_with_labels(kernel, packed_data(data), n, last, comm_c)
 }
 
 /// [`encode_with_labels`] releasing its raw input before the replica and
@@ -1048,12 +1138,24 @@ pub fn encode_owned_with_labels(
     last: &[Digest],
     comm_c: Node,
 ) -> Result<EncodedLeaf, String> {
+    encode_owned_with_labels_with(Kernel::Generic, data, n, last, comm_c)
+}
+
+/// [`encode_owned_with_labels`], its trees hashed with `kernel`.
+pub fn encode_owned_with_labels_with(
+    kernel: Kernel,
+    data: Vec<u8>,
+    n: u64,
+    last: &[Digest],
+    comm_c: Node,
+) -> Result<EncodedLeaf, String> {
     let packed = packed_data(&data);
     drop(data);
-    encode_packed_with_labels(packed, n, last, comm_c)
+    encode_packed_with_labels(kernel, packed, n, last, comm_c)
 }
 
 fn encode_packed_with_labels(
+    kernel: Kernel,
     mut data: Vec<Digest>,
     n: u64,
     last: &[Digest],
@@ -1067,12 +1169,13 @@ fn encode_packed_with_labels(
         ));
     }
     data.resize(n as usize, hash::ZERO);
-    let data_cap = MerkleCap::from_digests(&data, seal_cap_height(n));
-    Ok(assemble(data, last, data_cap, comm_c))
+    let data_cap = MerkleCap::from_digests_with(kernel, &data, seal_cap_height(n));
+    Ok(assemble(kernel, data, last, data_cap, comm_c))
 }
 
 /// The replica, `data + last`, with its tree.
 fn assemble(
+    kernel: Kernel,
     mut data: Vec<Digest>,
     last: &[Digest],
     data_cap: MerkleCap,
@@ -1082,7 +1185,7 @@ fn assemble(
     data.par_iter_mut()
         .zip(last.par_iter())
         .for_each(|(d, l)| *d = hash::add(d, l));
-    let replica_cap = MerkleCap::from_digests(&data, CAP_HEIGHT);
+    let replica_cap = MerkleCap::from_digests_with(kernel, &data, CAP_HEIGHT);
     let replica = hash::digests_to_bytes(&data);
     EncodedLeaf {
         n,
@@ -1900,7 +2003,7 @@ mod profile_tests {
             let mut saved = Vec::new();
             let expected_last =
                 label_layers(n, &hash::key_digest(&key), &params, &mut |_, nodes| {
-                    fold_layer(&mut expected_columns, nodes);
+                    fold_layer(Kernel::Generic, &mut expected_columns, nodes);
                     saved.push(nodes.to_vec());
                 });
             let (last, columns) = label_leaf(n as u64, &key, &params, &mut |_, _| {});

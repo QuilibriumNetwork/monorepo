@@ -20,6 +20,8 @@ use p3_field::{Field, PackedValue, PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::{default_koalabear_poseidon2_24, KoalaBear, Poseidon2KoalaBear};
 use p3_symmetric::Permutation;
 
+pub use crate::storage_kernel::Kernel;
+
 pub type F = KoalaBear;
 pub const WIDTH: usize = 24;
 pub const RATE: usize = 16;
@@ -114,6 +116,40 @@ pub fn compress_many(left: &[Digest], right: &[Digest], out: &mut [Digest], doma
     }
     for i in packed_end..out.len() {
         out[i] = compress(&left[i], &right[i], domain);
+    }
+}
+
+/// [`compress_many`] with `kernel`.
+pub fn compress_many_with(
+    kernel: Kernel,
+    left: &[Digest],
+    right: &[Digest],
+    out: &mut [Digest],
+    domain: Domain,
+) {
+    assert_eq!(left.len(), right.len());
+    assert_eq!(left.len(), out.len());
+    match kernel.live() {
+        Kernel::Generic => compress_many(left, right, out, domain),
+        Kernel::Avx2(token) => token.compress(left, right, 1, out, domain),
+    }
+}
+
+/// Fold a layer's labels into the column digests of the same nodes.
+pub(crate) fn fold_with(kernel: Kernel, columns: &mut [Digest], layer: &[Digest]) {
+    assert_eq!(columns.len(), layer.len());
+    match kernel.live() {
+        Kernel::Generic => {
+            // A small bounded buffer: the output must not alias an input.
+            const BLOCK: usize = 1024;
+            let mut output = vec![ZERO; BLOCK.min(columns.len())];
+            for (columns, layer) in columns.chunks_mut(BLOCK).zip(layer.chunks(BLOCK)) {
+                let output = &mut output[..columns.len()];
+                compress_many(columns, layer, output, Domain::Column);
+                columns.copy_from_slice(output);
+            }
+        }
+        Kernel::Avx2(token) => token.fold(columns, layer),
     }
 }
 

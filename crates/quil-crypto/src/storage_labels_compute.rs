@@ -2,8 +2,9 @@
 //! Callbacks stay on the requesting thread; independent replicas occupy SIMD
 //! lanes. A cancelled lane never cancels another member's work.
 
+use crate::storage_kernel::Lane;
 use crate::{sdr, storage_hash as hash};
-use hash::{Digest, Domain, Packed, PackedDigest};
+use hash::{Digest, Domain, Kernel, Packed, PackedDigest};
 use p3_field::{PackedValue, PrimeCharacteristicRing};
 use std::{
     cell::Cell,
@@ -257,16 +258,9 @@ impl Columns {
         COMPUTE_COUNTS[3].fetch_add(1, Ordering::Relaxed);
         Ok(Self::Memory(vec![hash::ZERO; n]))
     }
-    fn update(&mut self, layer: &[Digest]) -> std::io::Result<()> {
+    fn update(&mut self, kernel: Kernel, layer: &[Digest]) -> std::io::Result<()> {
         match self {
-            Self::Memory(columns) => {
-                let mut output = vec![hash::ZERO; BLOCK.min(columns.len())];
-                for (left, right) in columns.chunks_mut(BLOCK).zip(layer.chunks(BLOCK)) {
-                    let output = &mut output[..left.len()];
-                    hash::compress_many(left, right, output, Domain::Column);
-                    left.copy_from_slice(output);
-                }
-            }
+            Self::Memory(columns) => hash::fold_with(kernel, columns, layer),
             Self::Disk { file, n } => {
                 if layer.len() != *n {
                     return Err(std::io::ErrorKind::InvalidData.into());
@@ -276,12 +270,11 @@ impl Columns {
                     let mut bytes = vec![0; labels.len() * hash::DIGEST_BYTES];
                     file.seek(SeekFrom::Start(offset))?;
                     file.read_exact(&mut bytes)?;
-                    let columns =
+                    let mut columns =
                         hash::digests_from_bytes(&bytes).ok_or(std::io::ErrorKind::InvalidData)?;
-                    let mut output = vec![hash::ZERO; labels.len()];
-                    hash::compress_many(&columns, labels, &mut output, Domain::Column);
+                    hash::fold_with(kernel, &mut columns, labels);
                     file.seek(SeekFrom::Start(offset))?;
-                    file.write_all(&hash::digests_to_bytes(&output))?;
+                    file.write_all(&hash::digests_to_bytes(&columns))?;
                 }
             }
         }
@@ -308,6 +301,7 @@ impl Columns {
 }
 
 struct Request {
+    kernel: Kernel,
     memory_budget: u64,
     layers: usize,
     n: usize,
@@ -324,7 +318,11 @@ impl Drop for Request {
 
 /// The caller owns its callback and cancellation check; no borrowed callback
 /// crosses a thread boundary. A zero-capacity channel bounds layer copies.
+///
+/// Labels batch with others of the same kernel. After a wrong label the
+/// batch is computed again without it, and `on_layer` gets every layer again.
 pub(crate) fn label(
+    kernel: Kernel,
     n: usize,
     key: Digest,
     layers: usize,
@@ -357,9 +355,8 @@ pub(crate) fn label(
     };
     static QUEUE: OnceLock<Mutex<Vec<Request>>> = OnceLock::new();
     let queue = QUEUE.get_or_init(Default::default);
-    let mut waiting = queue.lock().unwrap_or_else(|e| e.into_inner());
-    let launch = waiting.is_empty();
-    waiting.push(Request {
+    let request = Request {
+        kernel,
         memory_budget: memory_budget(),
         layers,
         n,
@@ -367,17 +364,15 @@ pub(crate) fn label(
         sender,
         cancelled,
         released,
-    });
-    drop(waiting);
-    if launch {
-        launch_worker(queue);
-    }
+    };
+    enqueue(queue, vec![request]);
     receive(n, layers, receiver, on_layer, stop)
 }
 
 /// Resume verified whole layers using the same bounded graph and columns as
 /// fresh workers. Kept layers fold once and are never handed to the writer again.
 pub(crate) fn label_resume(
+    kernel: Kernel,
     n: usize,
     key: Digest,
     layers: usize,
@@ -387,7 +382,7 @@ pub(crate) fn label_resume(
     stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Digest>, Vec<Digest>)> {
     if kept == 0 {
-        return label(n, key, layers, on_layer, stop);
+        return label(kernel, n, key, layers, on_layer, stop);
     }
     if stop() {
         return None;
@@ -404,7 +399,7 @@ pub(crate) fn label_resume(
         if stop() || !read_layer(layer, &mut prev) {
             return None;
         }
-        columns.update(&prev).ok()?;
+        columns.update(kernel, &prev).ok()?;
     }
     if kept == layers {
         return Some((prev, columns.finish().ok()?));
@@ -441,7 +436,7 @@ pub(crate) fn label_resume(
                 );
             }
         }
-        columns.update(&cur).ok()?;
+        columns.update(kernel, &cur).ok()?;
         on_layer(layer, &cur);
         std::mem::swap(&mut prev, &mut cur);
     }
@@ -450,33 +445,81 @@ pub(crate) fn label_resume(
     Some((prev, columns.finish().ok()?))
 }
 
+/// Queue `requests` for the worker, started unless one is already due.
+fn enqueue(queue: &'static Mutex<Vec<Request>>, requests: Vec<Request>) {
+    let mut waiting = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let launch = waiting.is_empty() && !requests.is_empty();
+    waiting.extend(requests);
+    drop(waiting);
+    if launch {
+        launch_worker(queue);
+    }
+}
+
 fn launch_worker(queue: &'static Mutex<Vec<Request>>) {
-    let spawned = std::thread::Builder::new().name("storage-labels".into()).spawn(move || {
-        std::thread::sleep(BATCH_WAIT);
-        let mut waiting = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if waiting.is_empty() { return; }
-        let first = waiting.remove(0);
-        let mut requests = vec![first];
-        let n = requests[0].n;
-        let mut index = 0;
-        while index < waiting.len() && requests.len() < hash::packing_width() {
-            let other = waiting[index].n;
-            if waiting[index].layers == requests[0].layers && n.max(other) - n.min(other) <= n.min(other) / 8 {
-                requests.push(waiting.remove(index));
-            } else { index += 1; }
-        }
-        let more = !waiting.is_empty();
-        drop(waiting);
-        // Queued work must not wait for this batch to finish: callers already
-        // hold their memory/core admission reservations.
-        if more { launch_worker(queue); }
-        if let Err(error) = compute(&requests) {
-            tracing::warn!(%error, "storage label scratch I/O failed; no incomplete labels accepted");
-        }
-    });
+    let spawned = std::thread::Builder::new()
+        .name("storage-labels".into())
+        .spawn(move || {
+            std::thread::sleep(BATCH_WAIT);
+            let mut waiting = queue.lock().unwrap_or_else(|e| e.into_inner());
+            if waiting.is_empty() {
+                return;
+            }
+            let first = waiting.remove(0);
+            let mut requests = vec![first];
+            let n = requests[0].n;
+            let kernel = requests[0].kernel;
+            let lanes = kernel.lanes();
+            let mut index = 0;
+            while index < waiting.len() && requests.len() < lanes {
+                let other = waiting[index].n;
+                if waiting[index].kernel.same(kernel)
+                    && waiting[index].layers == requests[0].layers
+                    && n.max(other) - n.min(other) <= n.min(other) / 8
+                {
+                    requests.push(waiting.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            let more = !waiting.is_empty();
+            drop(waiting);
+            // Queued work must not wait for this batch to finish: callers already
+            // hold their memory/core admission reservations.
+            if more {
+                launch_worker(queue);
+            }
+            run(queue, requests);
+        });
     if spawned.is_err() {
         queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+}
+
+/// Compute a batch; after a wrong label, queue it again without its kernel.
+fn run(queue: &'static Mutex<Vec<Request>>, mut requests: Vec<Request>) {
+    match compute(&requests) {
+        Ok(Ended::Done) => {}
+        Ok(Ended::WrongLabel) => {
+            requests.retain(|request| !request.cancelled.load(Ordering::Relaxed));
+            for request in &mut requests {
+                request.kernel = Kernel::Generic;
+            }
+            enqueue(queue, requests);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "storage label scratch I/O failed; no incomplete labels accepted");
+        }
+    }
+}
+
+/// How a batch ended.
+enum Ended {
+    /// Every lane is delivered or cancelled.
+    Done,
+    /// A label was not the generic one. The kernel is off, every lane's
+    /// request still open and its buffers released.
+    WrongLabel,
 }
 
 fn receive(
@@ -512,15 +555,20 @@ fn receive(
     }
 }
 
-fn compute(requests: &[Request]) -> std::io::Result<()> {
+fn compute(requests: &[Request]) -> std::io::Result<Ended> {
     let layers = requests[0].layers;
     debug_assert!(requests.iter().all(|request| request.layers == layers));
     let n = requests.iter().map(|r| r.n).max().unwrap_or(0);
     if requests.iter().all(|r| r.cancelled.load(Ordering::Relaxed)) {
-        return Ok(());
+        return Ok(Ended::Done);
     }
     if requests.len() == 1 {
-        return compute_scalar(&requests[0]);
+        return compute_scalar(&requests[0]).map(|()| Ended::Done);
+    }
+    let kernel = requests[0].kernel.live();
+    if requests.len() > kernel.lanes() {
+        // Another batch turned the kernel off since this one was formed.
+        return Ok(Ended::WrongLabel);
     }
     COMPUTE_COUNTS[5].fetch_add(1, Ordering::Relaxed);
     let mut graphs: Vec<_> = requests
@@ -567,7 +615,7 @@ fn compute(requests: &[Request]) -> std::io::Result<()> {
                 None,
             );
             if requests.iter().all(|r| r.cancelled.load(Ordering::Relaxed)) {
-                return Ok(());
+                return Ok(Ended::Done);
             }
             let rows: Vec<_> = graphs
                 .iter()
@@ -576,6 +624,22 @@ fn compute(requests: &[Request]) -> std::io::Result<()> {
                     None => Ok(Vec::new()),
                 })
                 .collect::<std::io::Result<_>>()?;
+            if let Kernel::Avx2(token) = kernel {
+                let mut lanes: Vec<Lane> = (requests.iter().zip(&rows).zip(&prev).zip(&mut cur))
+                    .map(|(((request, rows), below), layer)| Lane {
+                        key: &request.key,
+                        rows,
+                        below,
+                        layer,
+                    })
+                    .collect();
+                token.label_block(&mut lanes, layer, at);
+                if !labels_agree(&lanes, layer, at) {
+                    token.turn_off();
+                    return Ok(Ended::WrongLabel);
+                }
+                continue;
+            }
             for v in at..(at + BLOCK).min(n) {
                 let mut absorber = hash::PackedAbsorber::new(Domain::Label, 128);
                 absorber.absorb_digest(&key);
@@ -618,7 +682,7 @@ fn compute(requests: &[Request]) -> std::io::Result<()> {
             if request.cancelled.load(Ordering::Relaxed) {
                 continue;
             }
-            columns[lane].update(&cur[lane])?;
+            columns[lane].update(kernel, &cur[lane])?;
             let nodes = Arc::new(std::mem::take(&mut cur[lane]));
             let mut message = (layer, nodes.clone());
             let delivered = loop {
@@ -673,7 +737,30 @@ fn compute(requests: &[Request]) -> std::io::Result<()> {
         }
         request.released.store(true, Ordering::Release);
     }
-    Ok(())
+    Ok(Ended::Done)
+}
+
+/// Whether one node of each lane in the block starting at `at` has the label
+/// the generic hash gives it. Which node varies with the block, layer and
+/// lane. This finds a kernel that computes wrongly, not a single bad label.
+fn labels_agree(lanes: &[Lane], layer: usize, at: usize) -> bool {
+    lanes.iter().enumerate().all(|(index, lane)| {
+        let count = lane.rows.len() / 14;
+        if count == 0 {
+            return true;
+        }
+        let offset = (at / BLOCK * 509 + layer * 67 + index * 131) % count;
+        let (drg, expander) = lane.rows[offset * 14..(offset + 1) * 14].split_at(6);
+        let label = crate::storage_proof::label(
+            lane.key,
+            layer,
+            (at + offset) as u64,
+            &mut drg.iter().map(|&p| lane.layer[p as usize]),
+            &mut expander.iter().map(|&p| lane.below[p as usize]),
+            &sdr::SdrParams::default(),
+        );
+        label == lane.layer[at + offset]
+    })
 }
 
 fn release_cancelled(
@@ -735,7 +822,7 @@ fn compute_scalar(request: &Request) -> std::io::Result<()> {
                 );
             }
         }
-        columns.update(&cur)?;
+        columns.update(request.kernel, &cur)?;
         let nodes = Arc::new(cur);
         if request.sender.send((layer, nodes.clone())).is_err() {
             return Ok(());
@@ -799,6 +886,7 @@ mod tests {
             let mut disk_layers = Vec::new();
             let disk = with_memory_budget(0, || {
                 label(
+                    Kernel::Generic,
                     73,
                     key,
                     layers,
@@ -810,6 +898,7 @@ mod tests {
             let mut resident_layers = Vec::new();
             let resident = with_memory_budget(1 << 20, || {
                 label(
+                    Kernel::Generic,
                     73,
                     key,
                     layers,
@@ -822,6 +911,7 @@ mod tests {
             assert_eq!(disk_layers, resident_layers);
             let resumed = with_memory_budget(1 << 20, || {
                 label_resume(
+                    Kernel::Generic,
                     73,
                     key,
                     layers,
@@ -888,9 +978,13 @@ mod tests {
         let mut memory = Columns::Memory(vec![hash::ZERO; 73]);
         for layer in 0..11 {
             let labels = vec![hash::key_digest(&[layer; 32]); 73];
-            disk.update(&labels).unwrap();
-            memory.update(&labels).unwrap();
+            disk.update(Kernel::Generic, &labels).unwrap();
+            memory.update(Kernel::Generic, &labels).unwrap();
         }
         assert_eq!(disk.finish().unwrap(), memory.finish().unwrap());
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "storage_labels_kernel_tests.rs"]
+mod kernel_tests;

@@ -1521,3 +1521,90 @@ fn parent_blocks_give_every_thread_work_on_short_levels() {
     assert_eq!(parent_block(20_000_000, 8, 6), 2048, "BLOCKS-WHOLE");
     println!("REACH parent-block");
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn kernel_trees_and_encodings_equal_generic() {
+    use crate::storage_kernel::tests::{random_digests, unchecked};
+    let Some(kernel) = unchecked() else {
+        return;
+    };
+    for n in [1, 2, 3, 15, 16, 17, 33, 1023, 1024, 1025, 4097] {
+        let nodes = random_digests(n, n as u64);
+        let expected = MerkleTree::from_digests(nodes.clone());
+        let tree = MerkleTree::from_digests_with(kernel, nodes.clone());
+        assert!(tree.levels == expected.levels, "tree of {n}");
+        for height in [0, 3, CAP_HEIGHT] {
+            let expected = expected.cap(height);
+            let cap = MerkleCap::from_digests_with(kernel, &nodes, height);
+            assert!(cap == expected, "cap of {n} at {height}");
+            let read = MerkleCap::from_reader_with(kernel, n as u64, height, |range| {
+                Some(nodes[range.start as usize..range.end as usize].to_vec())
+            });
+            assert!(read == Some(expected), "cap read of {n} at {height}");
+        }
+        if n < MIN_NODES {
+            continue;
+        }
+        let raw = data((n - 1) * hash::DATA_BYTES_PER_NODE + 7, 5);
+        let expected = encode_with_labels(&raw, n as u64, &nodes, [3; 32]).unwrap();
+        for encoded in [
+            encode_with_labels_with(kernel, &raw, n as u64, &nodes, [3; 32]).unwrap(),
+            encode_owned_with_labels_with(kernel, raw.clone(), n as u64, &nodes, [3; 32]).unwrap(),
+        ] {
+            assert!(encoded.replica == expected.replica, "replica of {n}");
+            assert_eq!(encoded.registration_root(), expected.registration_root());
+            assert!(encoded.data_cap == expected.data_cap);
+            assert!(encoded.replica_cap == expected.replica_cap);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn members_labelling_together_with_a_kernel_get_the_generic_labels() {
+    let Some(kernel) = crate::storage_kernel::tests::unchecked() else {
+        return;
+    };
+    let n = 1100;
+    let batched = SdrParams {
+        layers: 3,
+        ..params()
+    };
+    // Another shape of graph is labelled alone; only its columns use the kernel.
+    let alone = SdrParams {
+        drg_degree: 2,
+        ..batched.clone()
+    };
+    for p in [batched, alone] {
+        let expected: Vec<_> = (0..8u8)
+            .map(|lane| label_leaf(n, &[lane; 32], &p, &mut |_, _| {}))
+            .collect();
+        for kernel in [kernel, Kernel::Generic] {
+            let labels: Vec<_> = std::thread::scope(|scope| {
+                let members: Vec<_> = (0..8u8)
+                    .map(|lane| {
+                        let p = &p;
+                        scope.spawn(move || {
+                            label_leaf_until_with(
+                                kernel,
+                                n,
+                                &[lane; 32],
+                                p,
+                                &mut |_, _| {},
+                                &|| false,
+                            )
+                        })
+                    })
+                    .collect();
+                members.into_iter().map(|m| m.join().unwrap()).collect()
+            });
+            for (lane, (labels, expected)) in labels.iter().zip(&expected).enumerate() {
+                assert!(
+                    labels.as_ref() == Some(expected),
+                    "labels of lane {lane} with {kernel:?}"
+                );
+            }
+        }
+    }
+}
