@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use quil_config::release_source::{owner_and_mode, Stat};
+
 use crate::system;
 
 const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/quilibrium-node.service";
@@ -190,14 +192,32 @@ pub fn restart_if_running() -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Without root, `sudo tee` writes the environment file into the install
+/// root `root` by path, and only root can take that directory back: fail
+/// if it exists and another account can write it or one above it (`stat`
+/// reads owners and modes).
+fn check_root_without_root(root: &Path, stat: Stat) -> anyhow::Result<()> {
+    let there = std::fs::symlink_metadata(root).is_ok();
+    if there && crate::install_tree::root_only_path(root, stat).is_none() {
+        anyhow::bail!(
+            "{} must be owned by root and writable only by root, as root writes the service's \
+             environment file there; run 'sudo qclient node service install', which takes it back",
+            root.display()
+        );
+    }
+    Ok(())
+}
+
 fn install() -> anyhow::Result<()> {
     println!(
         "Installing Quilibrium node service for {}...",
         system::os_type()
     );
     // The environment file goes into the install root.
-    if let Some(access) = crate::install_tree::as_root() {
-        crate::install_tree::take_root(&system::install_layout().root, access)?;
+    let root = &system::install_layout().root;
+    match crate::install_tree::as_root() {
+        Some(access) => crate::install_tree::take_root(root, access)?,
+        None => check_root_without_root(root, &owner_and_mode)?,
     }
     if system::os_type() == "darwin" {
         install_launchd()
@@ -992,5 +1012,22 @@ mod tests {
             lines.contains(&"EnvironmentFile=/var/quilibrium/quilibrium.env"),
             "{unit}"
         );
+    }
+
+    /// Without root, `node service install` writes nothing as root into an
+    /// install root that another account can write; one not made yet, or
+    /// root's, passes.
+    #[cfg(unix)]
+    #[test]
+    fn service_install_without_root_needs_a_root_owned_tree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let foreign = |path: &Path| Ok((u32::from(path == root), 0o755));
+        let result = check_root_without_root(&root, &foreign);
+        assert!(result.is_err(), "foreign_root_written");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("sudo qclient node service install"), "{err}");
+        check_root_without_root(&root, &|_| Ok((0, 0o755))).unwrap();
+        check_root_without_root(&root.join("none"), &foreign).unwrap();
     }
 }

@@ -1700,6 +1700,101 @@ mod tests {
         [(first, planted), (second, inode())]
     }
 
+    /// An update installs through a link at any directory of the tree, to
+    /// releases kept on another disk, over a binary there that another
+    /// account owns; the next one finds the release installed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_installs_through_a_linked_directory() {
+        use crate::commands::node::lifecycle::lock_install_tree;
+        use std::os::unix::fs::MetadataExt;
+        for rel in ["", "bin", "bin/node", "bin/qclient", "bin/node/2.1.0.25"] {
+            for custom in [false, true] {
+                let (signer, keys) = signers(&[7]);
+                let served = served(None, &[(1, &signer[0])]);
+                let mut source = loopback_source(serve(served.files.clone()).await, &keys, 1);
+                source.custom = custom;
+                let tmp = tempfile::TempDir::new().unwrap();
+                let base = std::fs::canonicalize(tmp.path()).unwrap();
+                let (root, disk) = (base.join("quilibrium"), base.join("disk"));
+                // Joined part by part, so an empty `rel` adds no slash.
+                let at = |root: &Path| root.iter().chain(Path::new(rel)).collect::<PathBuf>();
+                std::fs::create_dir_all(at(&disk)).unwrap();
+                std::fs::create_dir_all(at(&root).parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(at(&disk), at(&root)).unwrap();
+                for root in [&root, &disk] {
+                    let stored = ReleaseSource::custom("https://releases.example.org", &keys, None);
+                    let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+                    store_at(&path, Some(stored.unwrap()), &root_only, &[]).unwrap();
+                }
+                let file = root.join("bin/node/2.1.0.25").join(&served.base);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, "planted").unwrap();
+                // Held open, so its replacement cannot get its inode number.
+                let held = std::fs::File::open(&file).unwrap();
+                let planted = held.metadata().unwrap().ino();
+                let stat = |path: &Path| match std::fs::metadata(path)?.ino() == planted {
+                    true => Ok((u32::MAX - 1, 0o100755)), // a uid no process runs as
+                    false => root_only(path),
+                };
+                let access = crate::install_tree::Access {
+                    stat: &|path, _| root_only(path),
+                    lstat: &|path| std::fs::symlink_metadata(path).map(|meta| (0, meta.mode())),
+                    give_root: &|_, _| Ok(()),
+                };
+                for fresh in [true, false] {
+                    let lock = root.join(".auto-update.lock");
+                    let lock = lock_install_tree(&lock, true, Some(access));
+                    assert!(lock.is_ok(), "linked_update_refused: {rel:?}: {lock:?}");
+                    let installed = install_node(&source, &root, &stat).await;
+                    let installed = installed.map(|i| (i.fresh, i.path));
+                    assert!(
+                        matches!(&installed, Ok(i) if *i == (fresh, file.clone())),
+                        "linked_update_wrong: {rel:?}, custom {custom}, fresh {fresh}: \
+                         {installed:?}"
+                    );
+                    assert_eq!(std::fs::read(&file).unwrap(), b"node release");
+                    assert_eq!(std::fs::read_link(at(&root)).unwrap(), at(&disk));
+                }
+            }
+        }
+    }
+
+    /// A version directory linked to nothing, or to a directory another
+    /// account can replace, gets no release; the printed command removes
+    /// the link alone, and the retry installs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_release_is_not_written_through_an_unsafe_link() {
+        let (signer, keys) = signers(&[7]);
+        let served = served(None, &[(1, &signer[0])]);
+        let mut source = loopback_source(serve(served.files.clone()).await, &keys, 1);
+        source.custom = false;
+        for exists in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let (root, disk) = (base.join("quilibrium"), base.join("disk"));
+            let version = root.join("bin/node/2.1.0.25");
+            std::fs::create_dir_all(version.parent().unwrap()).unwrap();
+            if exists {
+                std::fs::create_dir(&disk).unwrap();
+            }
+            std::os::unix::fs::symlink(&disk, &version).unwrap();
+            let stat = |path: &Path| match path.starts_with(&disk) {
+                true => Ok((u32::MAX - 1, 0o40755)),
+                false => root_only(path),
+            };
+            let result = install_node(&source, &root, &stat).await.map(|i| i.path);
+            assert!(result.is_err(), "written_through_unsafe_link: {result:?}");
+            let err = result.unwrap_err().to_string();
+            let command = format!("run 'sudo rm {}'", version.display());
+            assert!(err.contains(&command), "{err}");
+            std::fs::remove_file(&version).unwrap();
+            assert!(install_node(&source, &root, &stat).await.unwrap().fresh);
+            assert_eq!(disk.exists(), exists);
+        }
+    }
+
     /// A linked, verified release whose binary another account owns is
     /// fetched again, not kept: that account can change it any time.
     #[cfg(unix)]

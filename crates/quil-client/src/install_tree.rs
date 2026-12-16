@@ -5,16 +5,15 @@
 //! step qclient takes it back: the install root, `bin/`, its release type
 //! directories and their version directories.
 //!
-//! Each directory is opened under its parent without following a link, and
-//! changed through that descriptor, from the top down: once a directory is
-//! root's, no one else can swap what is in it. Files keep their owner: a
-//! release binary another account owns is never used ([`is_own_file`]),
-//! but fetched again.
+//! Any of these may be a link, which keeps releases on another disk. Each
+//! is reached by walking its path from `/`, links included, through
+//! directories that only root can write, and changed through its
+//! descriptor, from the top down: once a directory is root's, no one else
+//! can swap what is in it. Files keep their owner: a release binary another
+//! account owns is never used ([`is_own_file`]), but fetched again.
 
-#[cfg(unix)]
-use std::ffi::OsStr;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use quil_config::release_source::Stat;
 
@@ -28,6 +27,8 @@ type DirStat<'a> = &'a dyn Fn(&Path, &File) -> std::io::Result<(u32, u32)>;
 #[derive(Clone, Copy)]
 pub(crate) struct Access<'a> {
     pub stat: DirStat<'a>,
+    /// The `(owner uid, mode)` of what is at a path; of a link, its own.
+    pub lstat: Stat<'a>,
     /// Give the open directory at a path to root.
     pub give_root: &'a dyn Fn(&Path, &File) -> std::io::Result<()>,
 }
@@ -39,6 +40,7 @@ pub(crate) fn as_root() -> Option<Access<'static>> {
     use std::os::unix::fs::MetadataExt;
     system::is_root().then_some(Access {
         stat: &|_, dir| dir.metadata().map(|meta| (meta.uid(), meta.mode())),
+        lstat: &|path| std::fs::symlink_metadata(path).map(|meta| (meta.uid(), meta.mode())),
         give_root: &|_, dir| std::os::unix::fs::fchown(dir, Some(0), Some(0)),
     })
 }
@@ -50,9 +52,16 @@ pub(crate) fn as_root() -> Option<Access<'static>> {
 }
 
 /// Whether only root can write what has this `(owner uid, mode)`.
-#[cfg(unix)]
 fn root_only((uid, mode): (u32, u32)) -> bool {
     uid == 0 && mode & 0o022 == 0
+}
+
+/// Where `path` leads, links resolved, if only root can write that and
+/// every directory above it (`stat` reads each one's owner and mode).
+pub(crate) fn root_only_path(path: &Path, stat: Stat) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let safe = real.ancestors().all(|p| stat(p).is_ok_and(root_only));
+    safe.then_some(real)
 }
 
 /// Whether the release binary at `path` is a regular file, not a link,
@@ -76,24 +85,10 @@ pub(crate) fn is_own_file(path: &Path, stat: Stat) -> bool {
 /// that only root can write the directories above it.
 #[cfg(unix)]
 pub(crate) fn take_root(root: &Path, access: Access) -> anyhow::Result<()> {
-    let (Some(above), Some(name)) = (root.parent(), root.file_name()) else {
-        anyhow::bail!("invalid install root {}", root.display());
-    };
-    let Some(parent) = open_above(above, root, access)? else {
-        return system::ensure_symlink_dir(root);
-    };
-    if let Ok(target) = std::fs::read_link(root) {
-        anyhow::bail!(
-            "{0} is a link to {1}, where qclient needs a directory: root does not install \
-             through it; run 'sudo rm {0} && sudo mv {1} {0}' and retry",
-            root.display(),
-            above.join(target).display()
-        );
+    if !take_dir(root, false, access)? {
+        system::ensure_symlink_dir(root)?;
     }
-    match open_dir(&parent, name, root)? {
-        Some(dir) => take_back(root, &dir, access),
-        None => system::ensure_symlink_dir(root),
-    }
+    Ok(())
 }
 
 /// Off unix there are no owners to set.
@@ -107,21 +102,15 @@ pub(crate) fn take_root(_root: &Path, _access: Access) -> anyhow::Result<()> {
 /// absent. [`take_root`] goes first.
 #[cfg(unix)]
 pub(crate) fn take_bin(root: &Path, versions: bool, access: Access) -> anyhow::Result<()> {
-    let top = File::open(root).map_err(|e| anyhow::anyhow!("open {}: {e}", root.display()))?;
-    let bin_path = root.join("bin");
-    let Some(bin) = open_dir(&top, "bin".as_ref(), &bin_path)? else {
-        return Ok(());
-    };
-    take_back(&bin_path, &bin, access)?;
-    if !versions {
+    let bin = root.join("bin");
+    if !take_dir(&bin, true, access)? || !versions {
         return Ok(());
     }
     for release_type in [system::RELEASE_TYPE_NODE, system::RELEASE_TYPE_QCLIENT] {
-        let path = bin_path.join(release_type);
-        let Some(dir) = open_dir(&bin, release_type.as_ref(), &path)? else {
+        let path = bin.join(release_type);
+        if !take_dir(&path, true, access)? {
             continue;
-        };
-        take_back(&path, &dir, access)?;
+        }
         let failed = |e: std::io::Error| anyhow::anyhow!("read {}: {e}", path.display());
         for entry in std::fs::read_dir(&path).map_err(failed)? {
             let entry = entry.map_err(failed)?;
@@ -129,11 +118,8 @@ pub(crate) fn take_bin(root: &Path, versions: bool, access: Access) -> anyhow::R
             let is_version = name
                 .to_str()
                 .is_some_and(crate::release::is_release_version);
-            if !is_version || entry.file_type().map_err(failed)?.is_file() {
-                continue;
-            }
-            if let Some(version) = open_dir(&dir, &name, &entry.path())? {
-                take_back(&entry.path(), &version, access)?;
+            if is_version && entry.path().is_dir() {
+                take_dir(&entry.path(), true, access)?;
             }
         }
     }
@@ -146,81 +132,200 @@ pub(crate) fn take_bin(_root: &Path, _versions: bool, _access: Access) -> anyhow
     Ok(())
 }
 
-/// Open the directory `above`, which holds the install root `root`,
-/// following links (macOS's `/var` is one) only out of directories that
-/// only root can write; `None` when it does not exist. Fails naming the
-/// first directory on the way that another account can write: they are the
-/// system's, so qclient does not change them.
+/// Take back the tree's directory at `path`, which may be a link; returns
+/// whether it exists. Refused, each with what clears it:
+/// - a directory on the way that another account can write: it is not the
+///   tree's, so qclient does not change it. Where `path` links there and
+///   `holds_releases` alone, a copy replaces the link instead;
+/// - a link to nothing, such as a disk that is not mounted;
+/// - another account's link to a directory that is not root's: root would
+///   take a directory that account chose, which may be a third one's.
 #[cfg(unix)]
-fn open_above(above: &Path, root: &Path, access: Access) -> anyhow::Result<Option<File>> {
+fn take_dir(path: &Path, holds_releases: bool, access: Access) -> anyhow::Result<bool> {
+    let walk = walk(path, access)?;
+    let is_link = std::fs::read_link(path).is_ok();
+    if !walk.open.is_empty() {
+        let found: Vec<String> = walk
+            .open
+            .iter()
+            .map(|(dir, uid, mode)| {
+                let mode = mode & 0o7777;
+                format!("{} (owner uid {uid}, mode {mode:o})", dir.display())
+            })
+            .collect();
+        let command = if holds_releases && is_link && walk.dir.is_some() {
+            let link = shell_word(path);
+            let copy = shell_word(&with_suffix(path, ".new"));
+            format!(
+                "sudo cp -a {} {copy} && sudo rm {link} && sudo mv {copy} {link}",
+                shell_word(&walk.at.join("."))
+            )
+        } else {
+            let dirs = shell_words(walk.open.iter().map(|(dir, ..)| dir));
+            let mut command = format!("sudo chown root {dirs} && sudo chmod go-w {dirs}");
+            if !walk.foreign_links.is_empty() {
+                command += " && sudo chown -h root ";
+                command += &shell_words(&walk.foreign_links);
+            }
+            command
+        };
+        anyhow::bail!(
+            "{} must be owned by root and writable only by root: qclient installs under {} as \
+             root; run '{command}' and retry",
+            found.join(", "),
+            path.display()
+        );
+    }
+    let Some((dir, owner)) = walk.dir else {
+        if is_link {
+            anyhow::bail!(
+                "{} links to {}, which does not exist: mount the disk it is on, or, if it is on \
+                 none, run 'sudo mkdir -p {}' and retry",
+                path.display(),
+                walk.at.display(),
+                shell_word(&walk.at)
+            );
+        }
+        return Ok(false);
+    };
+    if !root_only(owner) && !walk.foreign_links.is_empty() {
+        anyhow::bail!(
+            "{} leads to {}, which another account can write, through a link that is not root's; \
+             if releases belong there, run 'sudo chown -h root {}' and retry",
+            path.display(),
+            walk.at.display(),
+            shell_words(&walk.foreign_links)
+        );
+    }
+    take_back(&walk.at, &dir, access)?;
+    Ok(true)
+}
+
+/// `path` with `suffix` added to its last name.
+#[cfg(unix)]
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// `path` as one word of a shell command, in double quotes if it needs any.
+pub(crate) fn shell_word(path: &Path) -> String {
+    let path = path.display().to_string();
+    let plain = |c: char| c.is_alphanumeric() || "/._-+:@%,=".contains(c);
+    if path.chars().all(plain) {
+        return path;
+    }
+    let mut word = String::from('"');
+    for c in path.chars() {
+        if "\"\\$`".contains(c) {
+            word.push('\\');
+        }
+        word.push(c);
+    }
+    word + "\""
+}
+
+/// [`shell_word`] of each of `paths`, separated by spaces.
+#[cfg(unix)]
+fn shell_words<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> String {
+    let words: Vec<String> = paths.into_iter().map(|path| shell_word(path)).collect();
+    words.join(" ")
+}
+
+/// What [`walk`] found on the way to a path.
+#[cfg(unix)]
+struct Walk {
+    /// Where the path leads, links resolved; past the first directory that
+    /// does not exist, as the path spells it.
+    at: PathBuf,
+    /// The directory there, open, and its `(owner uid, mode)`; `None` when
+    /// it does not exist.
+    dir: Option<(File, (u32, u32))>,
+    /// Each directory on the way that another account can write, with its
+    /// owner uid and mode.
+    open: Vec<(PathBuf, u32, u32)>,
+    /// The links followed that another account owns.
+    foreign_links: Vec<PathBuf>,
+}
+
+/// Walk the absolute `path` from `/`, following links and noting each
+/// directory above its end that another account can write. When there is
+/// none, only root can change where the path leads.
+#[cfg(unix)]
+fn walk(path: &Path, access: Access) -> anyhow::Result<Walk> {
     use std::ffi::OsString;
+    use std::os::unix::fs::OpenOptionsExt;
     /// Links followed before the path counts as a loop, as Linux does.
     const MAX_LINKS: usize = 40;
     let parts = |path: &Path| -> Vec<OsString> {
         let parts = path.components().map(|c| c.as_os_str().to_owned());
         parts.rev().collect()
     };
-    let mut left = parts(above);
-    let mut at = std::path::PathBuf::from("/");
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let mut left = parts(path);
     let mut links = 0;
+    let mut walk = Walk {
+        at: PathBuf::from("/"),
+        dir: None,
+        open: Vec::new(),
+        foreign_links: Vec::new(),
+    };
     loop {
-        let dir = File::open(&at).map_err(|e| anyhow::anyhow!("open {}: {e}", at.display()))?;
-        let (uid, mode) =
+        let at = walk.at.clone();
+        let dir = options
+            .open(&at)
+            .map_err(|e| anyhow::anyhow!("open directory {}: {e}", at.display()))?;
+        let owner =
             (access.stat)(&at, &dir).map_err(|e| anyhow::anyhow!("stat {}: {e}", at.display()))?;
-        if !root_only((uid, mode)) {
-            anyhow::bail!(
-                "{0} must be owned by root and writable only by root (owner uid {uid}, mode \
-                 {1:o}): qclient installs under {2} as root; run 'sudo chown root {0} && sudo \
-                 chmod go-w {0}' and retry",
-                at.display(),
-                mode & 0o7777,
-                root.display()
-            );
-        }
         let Some(part) = left.pop() else {
-            return Ok(Some(dir));
+            walk.dir = Some((dir, owner));
+            return Ok(walk);
         };
+        if !root_only(owner) && !walk.open.iter().any(|(seen, ..)| *seen == at) {
+            walk.open.push((at.clone(), owner.0, owner.1));
+        }
         if part == ".." {
-            at.pop();
+            walk.at.pop();
             continue;
         }
         let next = at.join(&part);
         let meta = match std::fs::symlink_metadata(&next) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                walk.at = next;
+                walk.at.extend(left.iter().rev());
+                return Ok(walk);
+            }
             Err(e) => anyhow::bail!("stat {}: {e}", next.display()),
         };
         if meta.is_symlink() {
             links += 1;
             if links > MAX_LINKS {
-                anyhow::bail!("too many links above {}", root.display());
+                anyhow::bail!("too many links on the way to {}", path.display());
+            }
+            let (uid, _) = (access.lstat)(&next)
+                .map_err(|e| anyhow::anyhow!("stat {}: {e}", next.display()))?;
+            if uid != 0 {
+                walk.foreign_links.push(next.clone());
             }
             let target = std::fs::read_link(&next)
                 .map_err(|e| anyhow::anyhow!("read link {}: {e}", next.display()))?;
             left.extend(parts(&target));
+        } else if meta.is_dir() {
+            walk.at = next;
         } else {
-            at = next;
+            anyhow::bail!(
+                "{} is not a directory, and qclient needs one there; run 'sudo mv {} {}' and \
+                 retry",
+                next.display(),
+                shell_word(&next),
+                shell_word(&with_suffix(&next, ".old"))
+            );
         }
-    }
-}
-
-/// Open the directory `name` in `parent`, at `path`, following no link;
-/// `None` when it is absent. A link or file there is refused.
-#[cfg(unix)]
-fn open_dir(parent: &File, name: &OsStr, path: &Path) -> anyhow::Result<Option<File>> {
-    let error = match system::open_dir_at(parent, name) {
-        Ok(dir) => return Ok(Some(dir)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => e,
-    };
-    match std::fs::read_link(path) {
-        Ok(target) => anyhow::bail!(
-            "{0} is a link to {1}, where qclient needs a directory: root does not install \
-             through it; run 'sudo rm {0}' (which keeps {1}) and retry",
-            path.display(),
-            target.display()
-        ),
-        Err(_) => anyhow::bail!("open directory {}: {error}", path.display()),
     }
 }
 
@@ -235,16 +340,19 @@ fn take_back(path: &Path, dir: &File, access: Access) -> anyhow::Result<()> {
     if root_only((uid, mode)) {
         return Ok(());
     }
-    let taken = (access.give_root)(path, dir)
-        .and_then(|()| dir.set_permissions(std::fs::Permissions::from_mode(0o755)));
+    let given = match uid {
+        0 => Ok(()),
+        _ => (access.give_root)(path, dir),
+    };
+    let taken = given.and_then(|()| dir.set_permissions(std::fs::Permissions::from_mode(0o755)));
     let (now_uid, now_mode) = stat()?;
     if taken.is_err() || !root_only((now_uid, now_mode)) {
         anyhow::bail!(
-            "{0} stays writable by another account (owner uid {now_uid}, mode {1:o}{2}): root \
-             does not install in it; run 'sudo chown root {0} && sudo chmod 755 {0}' and retry",
+            "{} stays writable by another account (owner uid {now_uid}, mode {:o}), so root does \
+             not install in it: {}",
             path.display(),
             now_mode & 0o7777,
-            taken.err().map(|e| format!(", {e}")).unwrap_or_default()
+            not_taken(taken.err())
         );
     }
     println!(
@@ -255,28 +363,125 @@ fn take_back(path: &Path, dir: &File, access: Access) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Why root could not take a directory back, from the `error` it got, and
+/// what to change: the same chown by hand would fail too.
+#[cfg(unix)]
+fn not_taken(error: Option<std::io::Error>) -> String {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    match error {
+        Some(e) if e.kind() == ReadOnlyFilesystem => {
+            "its file system is mounted read-only; remount it writable and retry".to_string()
+        }
+        Some(e) if e.kind() != PermissionDenied => e.to_string(),
+        _ => "root may not change its owner here, as it runs without CAP_CHOWN (a container) or \
+              the file system keeps its own owners (a network mount that squashes root, a disk \
+              without unix owners); allow that, or keep the install tree on a local disk"
+            .to_string(),
+    }
+}
+
+/// Remove what another account put at the lock path `lock`, in the install
+/// root, which [`take_root`] took back: whoever can open the file can hold
+/// its lock for good. The next run to open the path creates root's own,
+/// which nothing removes, so two runs never hold different files.
+///
+/// Two runs may find the same foreign file. Each removes it only under a
+/// second lock, and only if it is still there then: else the slower one
+/// would remove the lock that the faster one created and holds.
+#[cfg(unix)]
+pub(crate) fn clear_foreign_lock(lock: &Path, access: Access) -> anyhow::Result<()> {
+    if !is_foreign_lock(lock, access)? {
+        return Ok(());
+    }
+    let Some(_replacing) = lock_replacement(lock, access)? else {
+        return Ok(());
+    };
+    let is_dir = std::fs::symlink_metadata(lock).is_ok_and(|meta| meta.is_dir());
+    if !is_foreign_lock(lock, access)? || is_dir {
+        return Ok(()); // replaced by another run, or refused when opened
+    }
+    std::fs::remove_file(lock).map_err(|e| anyhow::anyhow!("remove {}: {e}", lock.display()))?;
+    println!(
+        "Replaced {}: another account could hold it and stop every update",
+        lock.display()
+    );
+    Ok(())
+}
+
+/// Off unix there are no owners to check.
+#[cfg(not(unix))]
+pub(crate) fn clear_foreign_lock(_lock: &Path, _access: Access) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Whether something is at `lock` other than a regular file that only root
+/// can open.
+#[cfg(unix)]
+fn is_foreign_lock(lock: &Path, access: Access) -> anyhow::Result<bool> {
+    let found = std::fs::symlink_metadata(lock)
+        .and_then(|meta| (access.lstat)(lock).map(|owner| (meta.is_file(), owner)));
+    match found {
+        Ok((is_file, (uid, mode))) => Ok(!is_file || uid != 0 || mode & 0o077 != 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => anyhow::bail!("stat {}: {e}", lock.display()),
+    }
+}
+
+/// The lock held while a foreign file at `lock` is replaced: the first of
+/// `<lock>.1`, `<lock>.2`, ... that is not foreign itself, created if
+/// absent. Only root can write their directory now, so no name turns
+/// foreign any more, none is ever removed, and every run takes the same.
+/// Only another replacement can hold it, so this waits for its end.
+///
+/// `None` on a file system that does not keep a new file's owner and mode:
+/// a new lock there would count as foreign in each run, which would remove
+/// the one another run holds.
+#[cfg(unix)]
+fn lock_replacement(lock: &Path, access: Access) -> anyhow::Result<Option<File>> {
+    let mut number = 1u32;
+    loop {
+        let path = with_suffix(lock, &format!(".{number}"));
+        if is_foreign_lock(&path, access)? {
+            number += 1;
+            continue;
+        }
+        let file = crate::commands::node::lifecycle::open_lock(&path)?;
+        if is_foreign_lock(&path, access)? {
+            let _ = std::fs::remove_file(&path);
+            return Ok(None);
+        }
+        file.lock()
+            .map_err(|e| anyhow::anyhow!("lock {}: {e}", path.display()))?;
+        return Ok(Some(file));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::commands::node::lifecycle::lock_install_tree;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-    use std::path::PathBuf;
 
     const OPERATOR: u32 = 1000;
+    /// The install tree's directories, each of which may be a link.
+    const DIRS: [&str; 5] = ["", "bin", "bin/node", "bin/qclient", "bin/node/2.1.0.25"];
 
     /// An install tree in a temporary directory, its owners faked: those
-    /// in `owners` as listed, every other path root's. Modes are real in
-    /// the tree; above it every directory is 0755, or 0777 with
-    /// `open_above`.
+    /// in `owners`, by inode, as listed, everything else root's. Modes are
+    /// real below the temporary directory; that one and those above it are
+    /// root's with the mode `above`.
     struct Tree {
         _tmp: tempfile::TempDir,
+        base: PathBuf,
         root: PathBuf,
-        owners: RefCell<BTreeMap<PathBuf, u32>>,
+        owners: RefCell<BTreeMap<u64, u32>>,
+        above: Cell<u32>,
         /// The directories given to root, in order.
         given: RefCell<Vec<PathBuf>>,
-        open_above: bool,
+        /// The error that giving a directory to root gets.
+        refuse: Cell<Option<i32>>,
     }
 
     impl Tree {
@@ -286,57 +491,130 @@ mod tests {
             Self {
                 _tmp: tmp,
                 root: base.join("quilibrium"),
+                base,
                 owners: RefCell::default(),
+                above: Cell::new(0o755),
                 given: RefCell::default(),
-                open_above: false,
+                refuse: Cell::default(),
             }
         }
 
-        /// The path of `rel` in the tree; the root for an empty one.
-        fn path(&self, rel: &str) -> PathBuf {
-            match rel {
-                "" => self.root.clone(),
-                _ => self.root.join(rel),
+        fn set_owner(&self, path: &Path, uid: u32) {
+            let inode = std::fs::symlink_metadata(path).unwrap().ino();
+            self.owners.borrow_mut().insert(inode, uid);
+        }
+
+        /// Create the directory `path` and those above it, root's and 0755;
+        /// itself `uid`'s with `mode`.
+        fn dir(&self, path: &Path, uid: u32, mode: u32) {
+            let above: Vec<&Path> = path.ancestors().collect();
+            for dir in above.into_iter().rev().filter(|dir| !dir.exists()) {
+                std::fs::create_dir(dir).unwrap();
+                set_mode(dir, 0o755);
             }
+            set_mode(path, mode);
+            self.set_owner(path, uid);
         }
 
-        /// Create the directory `rel` of the tree, the operator's and
-        /// group-writable.
-        fn operators(&self, rel: &str) -> PathBuf {
-            let path = self.path(rel);
-            std::fs::create_dir_all(&path).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775)).unwrap();
-            self.owners.borrow_mut().insert(path.clone(), OPERATOR);
-            path
+        /// Link `link` to `target`, the link being `uid`'s.
+        fn link(&self, link: &Path, target: &Path, uid: u32) {
+            self.dir(link.parent().unwrap(), 0, 0o755);
+            symlink(target, link).unwrap();
+            self.set_owner(link, uid);
         }
 
-        fn stat(&self, path: &Path, dir: &File) -> std::io::Result<(u32, u32)> {
-            if !path.starts_with(&self.root) {
-                return Ok((0, if self.open_above { 0o40777 } else { 0o40755 }));
+        fn owner_mode(&self, path: &Path, meta: &std::fs::Metadata) -> (u32, u32) {
+            if path == self.base || !path.starts_with(&self.base) {
+                return (0, 0o40000 | self.above.get());
             }
-            let owner = self.owners.borrow().get(path).copied().unwrap_or(0);
-            Ok((owner, dir.metadata()?.mode()))
+            let owner = self.owners.borrow().get(&meta.ino()).copied();
+            (owner.unwrap_or(0), meta.mode())
         }
 
-        /// Lock the tree as root, where `give` says whether a directory
-        /// given to root becomes root's.
-        fn lock(&self, give: bool) -> anyhow::Result<File> {
+        fn lstat(&self, path: &Path) -> std::io::Result<(u32, u32)> {
+            Ok(self.owner_mode(path, &std::fs::symlink_metadata(path)?))
+        }
+
+        fn lock_path(&self) -> PathBuf {
+            self.root.join(".auto-update.lock")
+        }
+
+        /// Lock the tree as root.
+        fn lock(&self) -> anyhow::Result<File> {
+            self.lock_with(&|path| self.lstat(path))
+        }
+
+        /// [`Self::lock`], reading what is at a path with `lstat`.
+        fn lock_with(&self, lstat: Stat) -> anyhow::Result<File> {
             let access = Access {
-                stat: &|path, dir| self.stat(path, dir),
-                give_root: &|path, _| {
-                    if give {
-                        self.owners.borrow_mut().insert(path.to_path_buf(), 0);
-                        self.given.borrow_mut().push(path.to_path_buf());
+                stat: &|path, dir| Ok(self.owner_mode(path, &dir.metadata()?)),
+                lstat,
+                give_root: &|path, dir| {
+                    if let Some(code) = self.refuse.get() {
+                        return Err(std::io::Error::from_raw_os_error(code));
                     }
+                    self.owners.borrow_mut().insert(dir.metadata()?.ino(), 0);
+                    self.given.borrow_mut().push(path.to_path_buf());
                     Ok(())
                 },
             };
-            lock_install_tree(&self.root.join(".auto-update.lock"), true, Some(access))
+            lock_install_tree(&self.lock_path(), true, Some(access))
+        }
+
+        /// Run the command that `error` prints, then retry: its owner and
+        /// mode changes apply to this tree's owners.
+        fn retry_after_command(&self, error: &anyhow::Error) -> anyhow::Result<File> {
+            let error = error.to_string();
+            let command = error.split_once("run '").expect(&error).1;
+            let command = command.split_once("' and retry").expect(&error).0;
+            let log = self.base.join("commands.log");
+            let script = format!(
+                "umask 022\n\
+                 sudo() {{ \"$@\"; }}\n\
+                 chown() {{ printf '%s\\n' chown \"$@\" >> \"$LOG\"; }}\n\
+                 chmod() {{ printf '%s\\n' chmod \"$@\" >> \"$LOG\"; }}\n\
+                 {command}\n"
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("LOG", &log)
+                .status()
+                .unwrap();
+            assert!(status.success(), "command_fails: {command}");
+            let mut tool = "";
+            let words = std::fs::read_to_string(&log).unwrap_or_default();
+            for word in words.lines() {
+                let path = Path::new(word);
+                if word == "chown" || word == "chmod" {
+                    tool = word;
+                } else if !path.is_absolute() {
+                    continue;
+                } else if path == self.base || !path.starts_with(&self.base) {
+                    self.above.set(0o755);
+                } else if tool == "chown" {
+                    self.set_owner(path, 0);
+                } else {
+                    set_mode(path, mode(path) & !0o022);
+                }
+            }
+            self.lock()
+        }
+    }
+
+    /// The path of `rel` under `root`; `root` for an empty one.
+    fn under(root: &Path, rel: &str) -> PathBuf {
+        match rel {
+            "" => root.to_path_buf(),
+            _ => root.join(rel),
         }
     }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     /// The Go client gave the node release tree to the operator: it is
@@ -345,69 +623,337 @@ mod tests {
     #[test]
     fn a_tree_another_account_owns_is_taken_back() {
         let tree = Tree::new();
-        let dirs = ["", "bin", "bin/node", "bin/node/2.1.0.25"].map(|d| tree.operators(d));
-        let notes = tree.operators("bin/node/notes");
-        let held = tree.lock(true);
+        let dirs = ["", "bin", "bin/node", "bin/node/2.1.0.25"].map(|d| under(&tree.root, d));
+        let notes = tree.root.join("bin/node/notes");
+        for dir in dirs.iter().chain([&notes]) {
+            tree.dir(dir, OPERATOR, 0o775);
+        }
+        let held = tree.lock();
         assert_eq!(*tree.given.borrow(), dirs, "tree_not_taken_back: {held:?}");
         for dir in &dirs {
             assert_eq!(mode(dir), 0o755, "{}", dir.display());
         }
         assert_eq!(mode(&notes), 0o775);
         drop(held.unwrap());
-        assert!(tree.root.join(".auto-update.lock").is_file());
+        assert!(tree.lock_path().is_file());
         tree.given.borrow_mut().clear();
-        drop(tree.lock(true).unwrap());
+        drop(tree.lock().unwrap());
         assert!(tree.given.borrow().is_empty(), "a tree of root's is kept");
     }
 
-    /// A link where the tree has a directory is refused, naming it and the
-    /// command that clears it; what it links is not changed.
+    /// An operator keeps releases on another disk behind a link root made:
+    /// it is followed, and what it links taken back as any directory here.
     #[test]
-    fn a_link_in_the_tree_is_refused() {
-        for rel in ["", "bin", "bin/node", "bin/node/2.1.0.25"] {
+    fn a_link_to_another_disk_is_followed() {
+        for rel in DIRS {
             let tree = Tree::new();
-            let link = tree.path(rel);
-            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-            let elsewhere = tree.root.with_file_name("elsewhere");
-            std::fs::create_dir(&elsewhere).unwrap();
-            std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o775)).unwrap();
-            symlink(&elsewhere, &link).unwrap();
-            let result = tree.lock(true);
-            assert!(result.is_err(), "link_in_tree_followed: {rel:?}");
-            let err = result.unwrap_err().to_string();
-            assert!(
-                err.contains(&format!("sudo rm {}", link.display())),
-                "{err}"
-            );
-            assert_eq!(mode(&elsewhere), 0o775);
-            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+            let target = under(&tree.base.join("disk"), rel);
+            tree.dir(&target, OPERATOR, 0o775);
+            let link = under(&tree.root, rel);
+            tree.link(&link, &target, 0);
+            let held = tree.lock();
+            assert!(held.is_ok(), "link_in_tree_refused: {rel:?}: {held:?}");
+            assert_eq!(*tree.given.borrow(), [target.clone()], "{rel:?}");
+            assert_eq!(mode(&target), 0o755, "{rel:?}");
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
         }
     }
 
-    /// A directory that stays another account's is refused with the
-    /// command that gives it to root.
+    /// Another account's link in the tree, planted while the tree was its
+    /// own, may name a third account's directory: root does not take that
+    /// one until root owns the link. One to a directory of root's is
+    /// followed, as the Go client gave the operator such links too.
+    #[test]
+    fn a_planted_link_takes_no_other_directory() {
+        for rel in DIRS {
+            let tree = Tree::new();
+            let target = under(&tree.base.join("disk"), rel);
+            tree.dir(&target, OPERATOR + 1, 0o700);
+            tree.link(&under(&tree.root, rel), &target, OPERATOR);
+            let result = tree.lock();
+            assert!(
+                tree.given.borrow().is_empty() && mode(&target) == 0o700,
+                "planted_link_followed: {rel:?}: {result:?}"
+            );
+            let retry = tree.retry_after_command(&result.unwrap_err());
+            assert!(retry.is_ok(), "{rel:?}: {retry:?}");
+            assert_eq!(*tree.given.borrow(), [target], "{rel:?}");
+
+            let tree = Tree::new();
+            let target = under(&tree.base.join("disk"), rel);
+            tree.dir(&target, 0, 0o755);
+            tree.link(&under(&tree.root, rel), &target, OPERATOR);
+            let held = tree.lock();
+            assert!(held.is_ok(), "{rel:?}: {held:?}");
+        }
+    }
+
+    /// A link through directories another account can write is refused, as
+    /// that account can swap what it leads to. The printed command makes
+    /// the retry pass: a copy of the releases replaces a link in the tree,
+    /// while the install root, which may hold a node's store, stays where
+    /// it is and the directories above it become root's.
+    #[test]
+    fn a_link_through_another_accounts_directory_is_refused() {
+        for rel in DIRS {
+            let tree = Tree::new();
+            let disk = tree.base.join("op $disk");
+            tree.dir(&disk, OPERATOR, 0o775);
+            let mid = disk.join("mid");
+            tree.dir(&mid, OPERATOR, 0o755);
+            let target = under(&mid.join("quil"), rel);
+            tree.dir(&target, OPERATOR, 0o775);
+            std::fs::write(target.join("kept"), "kept").unwrap();
+            let link = under(&tree.root, rel);
+            tree.link(&link, &target, OPERATOR);
+            let result = tree.lock();
+            assert!(result.is_err(), "open_link_path_accepted: {rel:?}");
+            assert!(tree.given.borrow().is_empty(), "{rel:?}");
+            let retry = tree.retry_after_command(&result.unwrap_err());
+            assert!(retry.is_ok(), "{rel:?}: {retry:?}");
+            assert_eq!(std::fs::read(link.join("kept")).unwrap(), b"kept");
+            assert!(target.join("kept").exists(), "{rel:?}: moved");
+            assert_eq!(std::fs::read_link(&link).is_ok(), rel.is_empty());
+            let disk_owner = tree.lstat(&disk).unwrap().0;
+            assert_eq!(disk_owner == 0, rel.is_empty(), "{rel:?}");
+        }
+    }
+
+    /// A link to nothing is most likely to a disk that is not mounted:
+    /// refused saying so, and the link is kept. One to an old version's
+    /// directory stops nothing.
+    #[test]
+    fn a_link_to_nothing_is_refused() {
+        for rel in ["", "bin", "bin/node", "bin/qclient"] {
+            let tree = Tree::new();
+            let link = under(&tree.root, rel);
+            let target = tree.base.join("disk/quil");
+            tree.link(&link, &target, 0);
+            let result = tree.lock();
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains("mount the disk")),
+                "dangling_link_unexplained: {rel:?}: {result:?}"
+            );
+            let retry = tree.retry_after_command(&result.unwrap_err());
+            assert!(retry.is_ok(), "{rel:?}: {retry:?}");
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        }
+        let tree = Tree::new();
+        let link = tree.root.join("bin/node/2.1.0.24");
+        tree.link(&link, &tree.base.join("gone"), 0);
+        tree.lock().unwrap();
+    }
+
+    /// A file where the tree has a directory is refused, and the printed
+    /// command keeps it.
+    #[test]
+    fn a_file_in_place_of_a_directory_is_refused() {
+        for rel in ["", "bin", "bin/node"] {
+            let tree = Tree::new();
+            let file = under(&tree.root, rel);
+            tree.dir(file.parent().unwrap(), 0, 0o755);
+            std::fs::write(&file, "kept").unwrap();
+            let err = tree.lock().unwrap_err();
+            assert!(
+                err.to_string().contains("run 'sudo mv"),
+                "file_unexplained: {rel:?}: {err}"
+            );
+            let retry = tree.retry_after_command(&err);
+            assert!(retry.is_ok(), "{rel:?}: {retry:?}");
+            let old = format!("{}.old", file.display());
+            assert_eq!(std::fs::read(old).unwrap(), b"kept");
+        }
+    }
+
+    /// A directory that root cannot take back is refused with the reason,
+    /// not with the chown that just failed; once that is cleared, the retry
+    /// takes it.
     #[test]
     fn a_directory_that_stays_another_accounts_is_refused() {
+        for (code, cause) in [(libc::EPERM, "CAP_CHOWN"), (libc::EROFS, "read-only")] {
+            let tree = Tree::new();
+            let node = tree.root.join("bin/node");
+            tree.dir(&node, OPERATOR, 0o775);
+            tree.refuse.set(Some(code));
+            let result = tree.lock();
+            assert!(result.is_err(), "still_foreign_accepted: {result:?}");
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains(cause) && !err.contains("sudo chown"),
+                "failed_chown_advised: {err}"
+            );
+            tree.refuse.set(None);
+            drop(tree.lock().unwrap());
+            assert_eq!(*tree.given.borrow(), [node]);
+        }
+    }
+
+    /// Root's own directory that its group can write needs no new owner:
+    /// without CAP_CHOWN it is closed all the same.
+    #[test]
+    fn a_group_writable_directory_of_roots_needs_no_chown() {
         let tree = Tree::new();
-        let node = tree.operators("bin/node");
-        let result = tree.lock(false);
-        assert!(result.is_err(), "still_foreign_accepted: {result:?}");
-        let err = result.unwrap_err().to_string();
-        let command = format!("sudo chown root {0} && sudo chmod 755 {0}", node.display());
-        assert!(err.contains(&command), "{err}");
+        let node = tree.root.join("bin/node");
+        tree.dir(&node, 0, 0o775);
+        tree.refuse.set(Some(libc::EPERM));
+        let held = tree.lock();
+        assert!(held.is_ok(), "roots_directory_refused: {held:?}");
+        assert_eq!(mode(&node), 0o755);
     }
 
     /// Whoever can write a directory above the install root can replace
-    /// the root: refused before anything is created.
+    /// the root: refused before anything is created, naming every such
+    /// directory, so one command clears it.
     #[test]
     fn an_install_root_others_can_replace_is_refused() {
-        let mut tree = Tree::new();
-        tree.open_above = true;
-        let result = tree.lock(true);
+        let tree = Tree::new();
+        tree.above.set(0o777);
+        let result = tree.lock();
         assert!(result.is_err(), "open_parent_accepted: {result:?}");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("sudo chmod go-w"), "{err}");
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("sudo chmod go-w"), "{err}");
         assert!(!tree.root.exists());
+        let retry = tree.retry_after_command(&err);
+        assert!(retry.is_ok(), "{retry:?}");
+    }
+
+    /// Another account's lock file, or one it can open, is replaced, though
+    /// that account holds its lock: else no update would run again.
+    #[test]
+    fn a_lock_file_another_account_can_hold_is_replaced() {
+        for (case, uid, mode) in [("owner", OPERATOR, 0o600), ("mode", 0, 0o644)] {
+            let tree = Tree::new();
+            tree.dir(&tree.root, OPERATOR, 0o755);
+            // Its first replacement lock is planted and held too.
+            let guard = tree.root.join(".auto-update.lock.1");
+            let planted = [tree.lock_path(), guard].map(|path| {
+                let file = File::create(&path).unwrap();
+                set_mode(&path, mode);
+                tree.set_owner(&path, uid);
+                file.try_lock().unwrap();
+                file
+            });
+            let held = tree.lock();
+            assert!(held.is_ok(), "foreign_lock_kept_{case}: {held:?}");
+            let lock = std::fs::symlink_metadata(tree.lock_path()).unwrap();
+            assert_ne!(lock.ino(), planted[0].metadata().unwrap().ino());
+            assert_eq!(lock.mode() & 0o7777, 0o600);
+            let err = tree.lock().unwrap_err().to_string();
+            assert!(err.contains("another qclient"), "{err}");
+            drop(held);
+            drop(tree.lock().unwrap());
+        }
+    }
+
+    /// Two updates find the same foreign lock file. The first replaces it
+    /// and holds the new one before the second goes on: the second does not
+    /// remove that one too, and is refused.
+    #[test]
+    fn two_updates_replacing_a_lock_still_exclude_each_other() {
+        let tree = Tree::new();
+        tree.dir(&tree.root, 0, 0o755);
+        let path = tree.lock_path();
+        let planted = File::create(&path).unwrap();
+        tree.set_owner(&path, OPERATOR);
+        planted.try_lock().unwrap();
+        let first = RefCell::new(None);
+        let second = tree.lock_with(&|at| {
+            let found = tree.lstat(at);
+            if at == path && first.borrow().is_none() {
+                let held = tree.lock();
+                *first.borrow_mut() = Some(held);
+            }
+            found
+        });
+        let first = first.into_inner();
+        assert!(matches!(first, Some(Ok(_))), "foreign_lock_kept: {first:?}");
+        assert!(second.is_err(), "both_hold_the_lock");
+        let err = second.unwrap_err().to_string();
+        assert!(err.contains("another qclient"), "{err}");
+        let held = first.unwrap().unwrap().metadata().unwrap().ino();
+        assert_eq!(held, std::fs::symlink_metadata(&path).unwrap().ino());
+    }
+
+    /// The last look at a foreign lock file before it is removed is under
+    /// the replacement lock: no other run replaces it in between.
+    #[test]
+    fn a_lock_is_replaced_by_one_run_at_a_time() {
+        let tree = Tree::new();
+        tree.dir(&tree.root, 0, 0o755);
+        let path = tree.lock_path();
+        let planted = File::create(&path).unwrap();
+        tree.set_owner(&path, OPERATOR);
+        let looks = RefCell::new(Vec::new());
+        let held = tree.lock_with(&|at| {
+            if at == path {
+                let guard = File::open(tree.root.join(".auto-update.lock.1"));
+                let is_held = guard.map(|guard| guard.try_lock().is_err()).ok();
+                looks.borrow_mut().push(is_held);
+            }
+            tree.lstat(at)
+        });
+        assert!(held.is_ok(), "{held:?}");
+        assert_eq!(
+            *looks.borrow(),
+            [None, Some(true)],
+            "replacement_not_exclusive"
+        );
+        drop(planted);
+    }
+
+    /// Where a new file's mode is not kept, every lock looks like another
+    /// account's: it is used as it is, and updates still exclude each
+    /// other.
+    #[test]
+    fn a_lock_whose_mode_is_not_kept_is_not_replaced() {
+        let tree = Tree::new();
+        let loose = |at: &Path| tree.lstat(at).map(|(uid, mode)| (uid, mode | 0o055));
+        let first = tree.lock_with(&loose).unwrap();
+        let second = tree.lock_with(&loose);
+        assert!(second.is_err(), "modeless_lock_replaced");
+        drop(first);
+        tree.lock_with(&loose).unwrap();
+        assert_eq!(std::fs::read_dir(&tree.root).unwrap().count(), 1);
+    }
+
+    /// A link another account planted at the lock path does not stop
+    /// updates, and nothing is created where it leads.
+    #[test]
+    fn a_link_planted_at_the_lock_path_is_replaced() {
+        let tree = Tree::new();
+        let target = tree.base.join("planted");
+        tree.link(&tree.lock_path(), &target, OPERATOR);
+        let held = tree.lock();
+        assert!(held.is_ok(), "planted_lock_link_kept: {held:?}");
+        assert!(!target.exists());
+        let lock = std::fs::symlink_metadata(tree.lock_path()).unwrap();
+        assert!(lock.is_file());
+    }
+
+    /// A directory at the lock path is refused, and the printed command
+    /// clears it.
+    #[test]
+    fn a_directory_at_the_lock_path_is_refused() {
+        let tree = Tree::new();
+        tree.dir(&tree.lock_path().join("in it"), 0, 0o755);
+        let err = tree.lock().unwrap_err();
+        let retry = tree.retry_after_command(&err);
+        assert!(retry.is_ok(), "{retry:?}");
+    }
+
+    /// Where a path leads is root's only if each directory on the way, and
+    /// what it names, is.
+    #[test]
+    fn a_root_only_path_is_roots_all_the_way() {
+        let tree = Tree::new();
+        let dir = tree.base.join("disk/node");
+        tree.dir(&dir, 0, 0o755);
+        let link = tree.base.join("link");
+        symlink(&dir, &link).unwrap();
+        let stat = |path: &Path| tree.lstat(path);
+        assert_eq!(root_only_path(&link, &stat), Some(dir.clone()));
+        tree.set_owner(dir.parent().unwrap(), OPERATOR);
+        assert_eq!(root_only_path(&link, &stat), None, "foreign_parent_taken");
     }
 
     /// Only a regular file that root or this account alone can write is

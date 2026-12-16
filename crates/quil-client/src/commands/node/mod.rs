@@ -3,7 +3,10 @@
 //! The `manage` TUI, the `prover` subgroup (status/lifecycle) and the
 //! install/update/service/config/log subcommands (OS plumbing).
 
+use std::path::{Path, PathBuf};
+
 use clap::Subcommand;
+use quil_config::release_source::{owner_and_mode, Stat};
 
 use crate::context::GlobalArgs;
 use crate::release_source::ReleaseSourceArgs;
@@ -226,24 +229,47 @@ fn clean(global: &GlobalArgs, all: bool, logs: bool, node: bool) -> anyhow::Resu
         let _lock = data.exists().then(lifecycle::lock_host_tree).transpose()?;
         // Keep the version the current symlink points into.
         let current = std::fs::read_link(crate::system::default_node_symlink_path()).ok();
-        let mut removed = 0;
-        if data.exists() {
-            for entry in std::fs::read_dir(&data)? {
-                let path = entry?.path();
-                let is_current = current
-                    .as_ref()
-                    .map(|c| c.starts_with(&path) || c == &path)
-                    .unwrap_or(false);
-                if !is_current {
-                    if std::fs::remove_dir_all(&path).is_ok() {
-                        removed += 1;
-                    }
-                }
-            }
-        }
+        let removed = match data.exists() {
+            true => remove_old_versions(&data, current.as_deref())?,
+            false => 0,
+        };
         println!("Removed {removed} old version(s) from {}", data.display());
     }
     Ok(())
+}
+
+/// Remove the release versions in `data`, and what interrupted installs
+/// left of one, but that of the linked binary `current`; returns how many.
+/// Anything else stays: `data` may be a link to a directory that holds
+/// more than releases.
+fn remove_old_versions(data: &Path, current: Option<&Path>) -> anyhow::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(data)? {
+        let entry = entry?;
+        let path = entry.path();
+        let is_release = entry.file_name().to_str().is_some_and(|name| {
+            let staged = name.strip_prefix('.').and_then(|n| n.split_once(".stage-"));
+            crate::release::is_release_version(staged.map_or(name, |(version, _)| version))
+        });
+        let is_current = current.is_some_and(|c| c.starts_with(&path));
+        if is_release && !is_current && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// The file that root runs for the node binary `node`, links resolved;
+/// refused if another account can write it or a directory above it (`stat`
+/// reads owners and modes), as that account could make root run its own.
+fn check_root_runs(node: &Path, stat: Stat) -> anyhow::Result<PathBuf> {
+    crate::install_tree::root_only_path(node, stat).ok_or_else(|| {
+        anyhow::anyhow!(
+            "not running {} as root: another account can replace it; run 'qclient node info' \
+             without sudo, or install the node with 'sudo qclient node install'",
+            node.display()
+        )
+    })
 }
 
 /// `qclient node info [config]` — shell out to the node binary's
@@ -254,7 +280,10 @@ fn info(global: GlobalArgs, config: Option<&str>) -> anyhow::Result<()> {
         Some(name) if name != "default" => crate::system::node_config_home_dir()?.join(name),
         _ => crate::nodeconfig::default_node_config_dir(network)?,
     };
-    let node = crate::system::node_binary()?;
+    let mut node = crate::system::node_binary()?;
+    if crate::system::is_root() {
+        node = check_root_runs(&node, &owner_and_mode)?;
+    }
     let output = std::process::Command::new(&node)
         .arg("--node-info")
         .arg("--config")
@@ -267,4 +296,48 @@ fn info(global: GlobalArgs, config: Option<&str>) -> anyhow::Result<()> {
         anyhow::bail!("node --node-info exited with {}", output.status);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// `node clean` removes old releases and what interrupted installs left
+    /// of one, and keeps the linked release and every other directory.
+    #[test]
+    fn clean_removes_only_releases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data = tmp.path();
+        let old = ["2.1.0.23", "2.1.0.24", ".2.1.0.25.stage-00ff"];
+        for name in old.iter().chain(&["2.1.0.25", "photos", ".git"]) {
+            std::fs::create_dir(data.join(name)).unwrap();
+        }
+        let current = data.join("2.1.0.25/node-2.1.0.25-linux-amd64");
+        let removed = remove_old_versions(data, Some(&current)).unwrap();
+        assert!(data.join("photos").exists(), "other_directory_removed");
+        assert!(data.join(".git").exists() && data.join("2.1.0.25").exists());
+        assert_eq!(removed, old.len());
+        assert!(old.iter().all(|name| !data.join(name).exists()));
+    }
+
+    /// `sudo qclient node info` runs no file that another account can
+    /// replace, itself or through a directory above it, and runs the file
+    /// it checked, not the link to it.
+    #[test]
+    fn root_runs_only_a_node_of_its_own() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let node = dir.join("node");
+        std::fs::write(&node, "node").unwrap();
+        let link = dir.join("quilibrium-node");
+        std::os::unix::fs::symlink(&node, &link).unwrap();
+        for foreign in [&node, &dir] {
+            let stat = |path: &Path| Ok((u32::from(path == foreign), 0o755));
+            let err = check_root_runs(&link, &stat);
+            assert!(err.is_err(), "foreign_node_run_as_root: {err:?}");
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains("without sudo"), "{err}");
+        }
+        assert_eq!(check_root_runs(&link, &|_| Ok((0, 0o755))).unwrap(), node);
+    }
 }

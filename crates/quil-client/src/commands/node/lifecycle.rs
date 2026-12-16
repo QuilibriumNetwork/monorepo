@@ -18,13 +18,29 @@ use crate::{release, system};
 /// `qclient update` and `node auto-update enable` naming a source hold
 /// [`system::update_lock_path`] while they change the install or its
 /// release source, so auto-update runs (every 10 minutes) and manual runs
-/// never overlap. `path` must name a regular file: a link there is not
-/// followed and a FIFO is not waited on.
+/// never overlap.
 pub(crate) fn lock_node_updates(path: &Path) -> anyhow::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| anyhow::anyhow!("create {}: {e} (root required)", dir.display()))?;
     }
+    let file = open_lock(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "another qclient install, update or release source change is running (it \
+             holds {}); nothing done",
+            path.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            anyhow::bail!("lock {}: {e}", path.display())
+        }
+    }
+}
+
+/// Open the lock file at `path`, created 0600 if absent. It must be a
+/// regular file: a link there is not followed and a FIFO is not waited on.
+pub(crate) fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -35,9 +51,12 @@ pub(crate) fn lock_node_updates(path: &Path) -> anyhow::Result<std::fs::File> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let refused = || {
+        let is_dir = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
         anyhow::anyhow!(
-            "{0} is not a regular file; run 'sudo rm {0}' and retry",
-            path.display()
+            "{} is not a regular file; run 'sudo rm {}{}' and retry",
+            path.display(),
+            if is_dir { "-r " } else { "" },
+            install_tree::shell_word(path)
         )
     };
     let file = options
@@ -52,22 +71,13 @@ pub(crate) fn lock_node_updates(path: &Path) -> anyhow::Result<std::fs::File> {
     if !meta.is_file() {
         return Err(refused());
     }
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "another qclient install, update or release source change is running (it \
-             holds {}); nothing done",
-            path.display()
-        ),
-        Err(std::fs::TryLockError::Error(e)) => {
-            anyhow::bail!("lock {}: {e}", path.display())
-        }
-    }
+    Ok(file)
 }
 
 /// Take the update lock at `lock`, in the install root, and with `access`
-/// first take the install root back to root, then `bin/` and, with
-/// `versions`, the release directories in it ([`install_tree`]).
+/// first take the install root back to root and replace a lock file another
+/// account could hold, then take back `bin/` and, with `versions`, the
+/// release directories in it ([`install_tree`]).
 pub(crate) fn lock_install_tree(
     lock: &Path,
     versions: bool,
@@ -77,6 +87,7 @@ pub(crate) fn lock_install_tree(
         return lock_node_updates(lock);
     };
     install_tree::take_root(root, access)?;
+    install_tree::clear_foreign_lock(lock, access)?;
     let held = lock_node_updates(lock)?;
     install_tree::take_bin(root, versions, access)?;
     Ok(held)
@@ -218,16 +229,17 @@ fn link_startable(
     if !bin_path.exists() {
         anyhow::bail!("node binary not found: {}", bin_path.display());
     }
+    // Older than the linked one, when this is a rollback.
+    let reinstall = format!("'sudo qclient node install {version} --allow-downgrade'");
     if !install_tree::is_own_file(bin_path, stat) {
         anyhow::bail!(
             "refusing {}: another account can write it or it is a link; reinstall it with \
-             'sudo qclient node install {version}'",
+             {reinstall}",
             bin_path.display()
         );
     }
-    release::check_starts(bin_path, stat).map_err(|e| {
-        anyhow::anyhow!("{e}; or reinstall it with 'qclient node install {version}'")
-    })?;
+    release::check_starts(bin_path, stat)
+        .map_err(|e| anyhow::anyhow!("{e}; or reinstall it with {reinstall}"))?;
     crate::runtime_libs::check(bin_path)?;
     release::switch_symlink(bin_path, link)
 }
@@ -499,6 +511,7 @@ fn cron_enable(named: Option<ReleaseSource>) -> anyhow::Result<()> {
     let root = &system::install_layout().root;
     if let Some(access) = install_tree::as_root().filter(|_| root.exists()) {
         install_tree::take_root(root, access)?;
+        install_tree::clear_foreign_lock(&system::update_lock_path(), access)?;
         install_tree::take_bin(root, true, access)?;
     }
     let current = current_crontab();
@@ -1106,7 +1119,8 @@ mod tests {
             "linked_foreign_release: {result:?}"
         );
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("sudo qclient node install 2.1.0.25"), "{err}");
+        let command = "'sudo qclient node install 2.1.0.25 --allow-downgrade'";
+        assert!(err.contains(command), "rollback_command_fails: {err}");
     }
 
     /// `node uninstall` removes nothing while an update runs: the update

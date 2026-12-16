@@ -827,6 +827,7 @@ pub async fn download_and_install_in(
         check_libraries(&current, symlink)?;
     }
 
+    let write_dir = release_write_dir(&dest_dir, stat)?;
     if source.is_custom() {
         println!("Release source: {}", source.describe());
     }
@@ -841,17 +842,35 @@ pub async fn download_and_install_in(
     };
     let count = release.verify_with(&keys, source.quorum())?;
     println!("Signature quorum met ({count} valid)");
-    let bin_path = if source.is_custom() {
-        install_startable(&release, &dest_dir, stat)?
+    if source.is_custom() {
+        install_startable(&release, &write_dir, stat)?;
     } else {
-        release.write(&dest_dir).map_err(root_required)?
-    };
+        release.write(&write_dir).map_err(root_required)?;
+    }
 
-    check_libraries(&bin_path, symlink)?;
-    switch_symlink(&bin_path, symlink)?;
+    // By its path in the tree, as the next run looks for it.
+    check_libraries(&current, symlink)?;
+    switch_symlink(&current, symlink)?;
     Ok(Installed {
-        path: bin_path,
+        path: current,
         fresh: true,
+    })
+}
+
+/// Where the release directory `dest_dir` is written: itself or, for a
+/// link to another disk, the directory it leads to, if only root can write
+/// that and every directory above it (`stat` reads owners and modes).
+fn release_write_dir(dest_dir: &Path, stat: Stat) -> anyhow::Result<PathBuf> {
+    if std::fs::read_link(dest_dir).is_err() {
+        return Ok(dest_dir.to_path_buf());
+    }
+    crate::install_tree::root_only_path(dest_dir, stat).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} links to a directory that does not exist or that another account can replace; \
+             run 'sudo rm {}', which removes only the link, and retry",
+            dest_dir.display(),
+            crate::install_tree::shell_word(dest_dir)
+        )
     })
 }
 

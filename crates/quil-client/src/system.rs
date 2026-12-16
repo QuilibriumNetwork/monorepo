@@ -466,7 +466,7 @@ pub fn ensure_dir_owned_like_parent(dir: &Path) -> anyhow::Result<()> {
 /// Open the directory `name` in the open directory `parent`, following no
 /// link in its place.
 #[cfg(unix)]
-pub(crate) fn open_dir_at(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<File> {
+fn open_dir_at(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(name.as_bytes())?;
