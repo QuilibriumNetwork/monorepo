@@ -636,7 +636,7 @@ fn measure_with_store(
         protocol::verify(&epoch_claim, &packet.proof, &|id| {
             Ok(certificates.get(id).copied())
         })
-        .map_err(QuilError::InvalidArgument)?;
+        .map_err(|refused| QuilError::InvalidArgument(refused.what))?;
         timing.fresh_verify_seconds = start.elapsed().as_secs_f64();
         if sealed.len() > quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME.saturating_sub(4096) {
             return Err(unavailable(

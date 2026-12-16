@@ -278,7 +278,7 @@ fn a_refused_carrier_frees_its_unverified_place() {
     let mc = collector();
     let held = fill_count(&mc, 1);
     assert_eq!(
-        mc.remove_refused(&held[..1]),
+        mc.remove_refused(&held[..1], u64::MAX),
         1,
         "premise: one carrier left"
     );

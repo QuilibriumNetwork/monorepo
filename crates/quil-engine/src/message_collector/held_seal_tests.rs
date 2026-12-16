@@ -3,7 +3,7 @@
 //! whose window ends within an epoch outlives the retention window, and
 //! what is dropped or refused is counted once in bounded lines.
 
-use super::seat_density_tests::{collector, peer, seat, send, settling, sized, EPOCH, LEN};
+use super::seat_density_tests::{collector, member, peer, seat, send, settling, sized, EPOCH, LEN};
 use super::*;
 use crate::outage::test_logs::CapturedLogs;
 use quil_execution::global_intrinsic::storage_epoch_proof::SeatProof;
@@ -228,19 +228,19 @@ fn share_full_lines_count_every_refusal_once() {
 }
 
 /// A share-full line names the refused proof's share and first seat, and
-/// the held proofs a GLOBAL proposal already refused that were sent again:
-/// on mainnet about half of a median proposal's held proofs were ones
-/// GLOBAL refuses, holding the seal share full (2026-11-19).
+/// the held proofs a GLOBAL proposal refused for good that were sent again,
+/// here one a relay delivered: it has the room no prover's proof needs.
 #[test]
 fn a_share_full_line_names_the_seat_its_share_and_refused_held_bytes() {
     let logs = CapturedLogs::default();
     let _guard = logs.install();
     let mc = collector();
     let refused = settling(1, 1);
-    assert_eq!(send(&mc, 1, &refused), SubmitOutcome::Accepted);
-    mc.remove_refused(std::slice::from_ref(&refused));
+    let relayed = || mc.add_message_outcome_by(1, refused.clone(), Provenance::Other, b"relay");
+    assert_eq!(relayed(), SubmitOutcome::Accepted);
+    mc.remove_refused(std::slice::from_ref(&refused), u64::MAX);
     assert_eq!(
-        send(&mc, 1, &refused),
+        relayed(),
         SubmitOutcome::Accepted,
         "removed, its seat takes it again"
     );
@@ -594,21 +594,29 @@ fn refused_keys_forget_the_oldest_past_their_bound() {
     };
     let mut refused = RefusedKeys::default();
     for i in 0..REFUSED_KEYS_KEPT {
-        refused.note(key(i));
+        refused.note(key(i), 0);
     }
-    refused.note(key(0));
+    refused.note(key(0), 0);
     assert_eq!(refused.order.len(), REFUSED_KEYS_KEPT, "a key noted again");
-    refused.note(key(REFUSED_KEYS_KEPT));
+    refused.note(key(REFUSED_KEYS_KEPT), 0);
     assert_eq!(
         (refused.keys.len(), refused.order.len()),
         (REFUSED_KEYS_KEPT, REFUSED_KEYS_KEPT),
         "REFUSED-BOUND: the refused keys outgrew their bound"
     );
-    assert!(!refused.keys.contains(&key(0)), "the oldest is forgotten");
-    assert!(refused.keys.contains(&key(1)) && refused.keys.contains(&key(REFUSED_KEYS_KEPT)));
+    assert!(
+        !refused.keys.contains_key(&key(0)),
+        "the oldest is forgotten"
+    );
+    assert!(
+        refused.keys.contains_key(&key(1)) && refused.keys.contains_key(&key(REFUSED_KEYS_KEPT))
+    );
     assert_eq!(refused.order.front(), Some(&key(1)));
     assert!(
-        refused.order.iter().all(|key| refused.keys.contains(key)),
+        refused
+            .order
+            .iter()
+            .all(|key| refused.keys.contains_key(key)),
         "the set and its order name the same keys"
     );
 }
@@ -618,20 +626,26 @@ fn refused_keys_forget_the_oldest_past_their_bound() {
 /// are those of the messages it holds.
 fn held_exactly(mc: &MessageCollector) -> Vec<(u64, u64, [u8; 32])> {
     fn counts(shares: &Shares) -> String {
-        let mut senders: Vec<_> = shares.seal_senders.iter().collect();
-        senders.sort();
-        let mut seats: Vec<_> = shares.seal_seats.keys().collect();
-        seats.sort();
-        format!(
-            "{:?}",
-            (
-                shares.seals,
-                shares.seal_oversize,
-                senders,
-                seats,
-                &shares.seal_ends.prover,
-                &shares.seal_ends.other,
+        let counts = |shares: &SealShares| {
+            let mut senders: Vec<_> = shares.senders.iter().collect();
+            senders.sort();
+            let mut seats: Vec<_> = shares.seats.keys().collect();
+            seats.sort();
+            let mut keys: Vec<_> = shares.keys.iter().collect();
+            keys.sort();
+            format!(
+                "{:?}",
+                (shares.seals, shares.oversize, senders, seats, keys)
             )
+        };
+        let ends = [true, false].map(|prover| {
+            let every = shares.seal_ends.ended(prover, u64::MAX);
+            every.collect::<Vec<_>>()
+        });
+        format!(
+            "{} refused {} ends {ends:?}",
+            counts(&shares.seals),
+            counts(&shares.refused)
         )
     }
     let mut held = Vec::new();
@@ -682,7 +696,7 @@ fn seat0(len: usize) -> Vec<u8> {
 /// resend or a replay is.
 fn held_again(mc: &MessageCollector, bytes: &Vec<u8>) {
     assert_eq!(send(mc, 1, bytes), SubmitOutcome::Accepted);
-    assert_eq!(mc.remove_refused(std::slice::from_ref(bytes)), 1);
+    assert_eq!(mc.remove_refused(std::slice::from_ref(bytes), u64::MAX), 1);
     assert_eq!(
         send(mc, 1, bytes),
         SubmitOutcome::Accepted,
@@ -848,7 +862,10 @@ fn a_refused_proof_yields_to_its_senders_unrefused_proof_alone() {
     );
     let before = held_exactly(&mc);
     let refused = seat0(LEN - 2);
-    assert_eq!(mc.remove_refused(std::slice::from_ref(&refused)), 0);
+    assert_eq!(
+        mc.remove_refused(std::slice::from_ref(&refused), u64::MAX),
+        0
+    );
     assert_eq!(
         send(&mc, 1, &refused),
         SubmitOutcome::Filtered(Refusal::ShareFull(Share::Sender)),
@@ -909,7 +926,7 @@ fn refused_again(
     provenance: Provenance,
     bytes: &Vec<u8>,
 ) -> SubmitOutcome {
-    mc.remove_refused(std::slice::from_ref(bytes));
+    mc.remove_refused(std::slice::from_ref(bytes), u64::MAX);
     mc.add_message_outcome_by(1, bytes.clone(), provenance, &peer(id))
 }
 
@@ -1065,7 +1082,7 @@ fn a_refused_proof_keeps_no_waiting_room() {
         full(Share::SealsKept),
         "premise: the room freed is kept for the waiting proof"
     );
-    assert_eq!(mc.remove_refused(std::slice::from_ref(&waits)), 1);
+    assert_eq!(mc.remove_refused(std::slice::from_ref(&waits), u64::MAX), 1);
     assert_eq!(
         send(&mc, 900, &good),
         SubmitOutcome::Accepted,
@@ -1217,7 +1234,7 @@ fn refused_and_other_proofs_together_stay_within_every_cap() {
         let len = [2_000, 150_000, LEN, 2 * LEN, over][draw(5) as usize];
         let bytes = sized(id, vec![seat(draw(6) as u8, true, false)], len);
         if draw(2) == 0 {
-            mc.remove_refused(std::slice::from_ref(&bytes));
+            mc.remove_refused(std::slice::from_ref(&bytes), u64::MAX);
         }
         let provenance = [Provenance::Prover, Provenance::Other][draw(2) as usize];
         let before = held_exactly(&mc);
@@ -1238,4 +1255,53 @@ fn refused_and_other_proofs_together_stay_within_every_cap() {
     }
     eprintln!("REACH refused mix accepted={accepted} refused={refused}");
     assert!(accepted > 50 && refused > 50, "premise: both happen");
+}
+
+/// A registration of a seat after the frame a refusal for good was judged
+/// over ends it: the proof may have been made for that registration, by a
+/// node ahead of this one. Held when the registration is learned or sent
+/// after it, the proof then counts as any other. One of another seat, or
+/// one the refusal already saw, ends nothing.
+#[test]
+fn a_later_registration_ends_a_refusal_for_good() {
+    const JUDGED: u64 = 10;
+    let registered = |shard: u8, frame: u64| SeatPartChange {
+        member: member(1),
+        shard: vec![shard; 32],
+        kind: SeatPartKind::Registered,
+        epoch: EPOCH,
+        frame,
+    };
+    let (refused, next) = (seat0(LEN), seat0(LEN - 1));
+    for held in [true, false] {
+        for (change, ends) in [
+            (registered(0, JUDGED + 1), true),
+            (registered(0, JUDGED), false),
+            (registered(1, JUDGED + 1), false),
+        ] {
+            let mc = collector();
+            assert_eq!(send(&mc, 1, &refused), SubmitOutcome::Accepted);
+            let raw = std::slice::from_ref(&refused);
+            assert_eq!(mc.remove_refused(raw, JUDGED), 1);
+            if held {
+                assert_eq!(send(&mc, 1, &refused), SubmitOutcome::Accepted);
+            }
+            mc.learn_applied(std::slice::from_ref(&change));
+            if !held {
+                assert_eq!(send(&mc, 1, &refused), SubmitOutcome::Accepted);
+            }
+            within_caps(&mc);
+            let expected = if ends {
+                SubmitOutcome::Filtered(Refusal::ShareFull(Share::Sender))
+            } else {
+                SubmitOutcome::Accepted
+            };
+            assert_eq!(
+                send(&mc, 1, &next),
+                expected,
+                "REGISTERED-ENDS: {change:?}, held when it was learned: {held}"
+            );
+            within_caps(&mc);
+        }
+    }
 }

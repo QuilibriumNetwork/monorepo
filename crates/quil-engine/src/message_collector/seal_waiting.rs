@@ -61,18 +61,21 @@ pub(super) enum Found {
     Held { prover: bool },
     /// A finalized frame carried it: no frame carries it again.
     Included,
+    /// A GLOBAL proposal refused it for good.
+    Refused,
 }
 
 impl Found {
     /// The waiting proof needs no more room: a copy is held in the
-    /// provers' share, or a frame carried it. Another sender's copy held
+    /// provers' share, a frame carried it, or no frame will. Another
+    /// sender's copy held
     /// does not end it: promoting that copy still needs room in the
     /// provers' share.
     fn ends(self) -> bool {
         match self {
             Found::Absent => false,
             Found::Held { prover } => prover,
-            Found::Included => true,
+            Found::Included | Found::Refused => true,
         }
     }
 }
@@ -82,6 +85,8 @@ impl Found {
 enum Ended {
     /// It was held here, or a finalized frame carried it ([`Found::ends`]).
     Held,
+    /// A GLOBAL proposal refused it for good ([`Found::Refused`]).
+    Refused,
     /// Its sender did not send it again within [`SEAL_WAIT_STALE`].
     Stale,
     /// [`SEAL_WAIT_PASSES`] of this node's proposals passed over it: it
@@ -97,12 +102,18 @@ enum Ended {
 impl Ended {
     /// Every way a wait ends, as both its lines list them ([`ends_text`]).
     /// A new variant fails to compile in this match until it is listed.
-    const ALL: [Ended; 5] = {
+    const ALL: [Ended; 6] = {
         match Ended::Held {
-            Ended::Held | Ended::Closed | Ended::Stale | Ended::PassedOver | Ended::Superseded => {}
+            Ended::Held
+            | Ended::Refused
+            | Ended::Closed
+            | Ended::Stale
+            | Ended::PassedOver
+            | Ended::Superseded => {}
         }
         [
             Ended::Held,
+            Ended::Refused,
             Ended::Closed,
             Ended::Stale,
             Ended::PassedOver,
@@ -113,6 +124,7 @@ impl Ended {
     fn as_str(self) -> &'static str {
         match self {
             Ended::Held => "held",
+            Ended::Refused => "refused",
             Ended::Stale => "stale",
             Ended::PassedOver => "passed_over",
             Ended::Closed => "window_ended",
@@ -124,6 +136,7 @@ impl Ended {
     fn meaning(self) -> &'static str {
         match self {
             Ended::Held => "it was held here or a finalized frame carried it",
+            Ended::Refused => "a GLOBAL proposal refused it for good",
             Ended::Stale => "its sender sent it no more for stale_secs",
             Ended::PassedOver => {
                 "passes of this node's proposals passed over it while it was not held; it waits no more before its window ends"
@@ -282,8 +295,8 @@ impl SealWaiting {
         }
     }
 
-    /// End the wait if it is over: its proof held or carried
-    /// ([`Found::ends`]), its window ended at `frame`, or its sender
+    /// End the wait if it is over: its proof held, carried or refused for
+    /// good ([`Found::ends`]), its window ended at `frame`, or its sender
     /// stopped; and forget each passed-over proof whose window ended.
     /// Called on every consult, and right after a hold so its line times
     /// the wait.
@@ -293,7 +306,10 @@ impl SealWaiting {
         let Some(waiting) = self.waiting else {
             return;
         };
-        let why = if found(&waiting.hash).ends() {
+        let found = found(&waiting.hash);
+        let why = if found == Found::Refused {
+            Ended::Refused
+        } else if found.ends() {
             Ended::Held
         } else if super::window_ended(waiting.end, frame) {
             Ended::Closed

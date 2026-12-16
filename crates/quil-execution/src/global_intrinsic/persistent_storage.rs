@@ -309,21 +309,57 @@ pub fn prove(
     Ok(out)
 }
 
+/// Why an epoch proof was refused.
+#[derive(Debug)]
+pub struct Refused {
+    pub what: String,
+    /// What the proof proves is wrong whatever else GLOBAL records. A
+    /// certificate it needs, or its member's room for one, may come later.
+    pub lasting: bool,
+}
+
+impl Refused {
+    pub fn lasting(what: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            lasting: true,
+        }
+    }
+
+    fn for_now(what: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            lasting: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.what)
+    }
+}
+
 /// Verify native epoch updates and only those initial STARK certificates not
 /// already in trusted state. The result contains newly certified roots.
 pub fn verify(
     claim: &EpochClaim,
     bytes: &[u8],
     lookup: &dyn Fn(&[u8; 32]) -> std::result::Result<Option<sector::Certificate>, String>,
-) -> std::result::Result<Vec<sector::Certificate>, String> {
+) -> std::result::Result<Vec<sector::Certificate>, Refused> {
     if bytes.len() > MAX_BYTES {
-        return Err("persistent epoch proof too large".into());
+        return Err(Refused::lasting("persistent epoch proof too large"));
     }
     let mut bytes = bytes;
-    if take(&mut bytes, 4)? != MAGIC {
-        return Err("persistent epoch proof version".into());
+    if take(&mut bytes, 4).map_err(Refused::lasting)? != MAGIC {
+        return Err(Refused::lasting("persistent epoch proof version"));
     }
-    let count = u32::from_be_bytes(take(&mut bytes, 4)?.try_into().unwrap()) as usize;
+    let count = u32::from_be_bytes(
+        take(&mut bytes, 4)
+            .map_err(Refused::lasting)?
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let expected = claim
         .seats
         .iter()
@@ -331,7 +367,7 @@ pub fn verify(
         .filter(|l| l.persistent.is_some())
         .count();
     if count != expected || count == 0 {
-        return Err("persistent seal count".into());
+        return Err(Refused::lasting("persistent seal count"));
     }
     let mut checked = BTreeMap::new();
     let mut fresh = Vec::new();
@@ -341,29 +377,34 @@ pub fn verify(
                 continue;
             };
             if !quil_types::consensus::persistent_storage_at(seat.seal_epoch) {
-                return Err("persistent storage is inactive".into());
+                return Err(Refused::lasting("persistent storage is inactive"));
             }
             if root.registered() != leaf.registered {
-                return Err("persistent registration mismatch".into());
+                return Err(Refused::lasting("persistent registration mismatch"));
             }
-            let proof = read_lp(&mut bytes)?;
+            let proof = read_lp(&mut bytes).map_err(Refused::lasting)?;
             let certificate = root.certificate(leaf.n);
             if !certificate.valid() {
-                return Err("invalid sector capacity".into());
+                return Err(Refused::lasting("invalid sector capacity"));
             }
-            let known = checked.get(&root.sector).copied().or(lookup(&root.sector)?);
+            let known = checked
+                .get(&root.sector)
+                .copied()
+                .or(lookup(&root.sector).map_err(Refused::for_now)?);
             if let Some(known) = known {
                 if known != certificate {
-                    return Err("sector certificate was changed".into());
+                    return Err(Refused::for_now("sector certificate was changed"));
                 }
             } else {
                 if root.profile != sector::Profile::Eleven
                     && root.profile != quil_types::consensus::storage_seal_profile(seat.seal_epoch)
                 {
-                    return Err("sector proof profile is not activated for this epoch".into());
+                    return Err(Refused::for_now(
+                        "sector proof profile is not activated for this epoch",
+                    ));
                 }
                 if proof.is_empty() {
-                    return Err("uncertified labels".into());
+                    return Err(Refused::for_now("uncertified labels"));
                 }
                 quil_storage_stark::persistent::verify(
                     &claim.member,
@@ -373,12 +414,14 @@ pub fn verify(
                     &root,
                     &leaf.beacon,
                     proof,
-                )?;
+                )
+                .map_err(Refused::for_now)?;
                 fresh.push(certificate);
             }
             checked.insert(root.sector, certificate);
-            let proof = sector::decode_proof(read_lp(&mut bytes)?, leaf.n)
-                .ok_or("malformed persistent openings")?;
+            let proof =
+                sector::decode_proof(read_lp(&mut bytes).map_err(Refused::lasting)?, leaf.n)
+                    .ok_or_else(|| Refused::lasting("malformed persistent openings"))?;
             sector::verify(
                 &claim.member,
                 &leaf.leaf_id,
@@ -387,18 +430,19 @@ pub fn verify(
                 &root,
                 &leaf.beacon,
                 &proof,
-            )?;
+            )
+            .map_err(Refused::lasting)?;
         }
     }
-    let old = read_lp(&mut bytes)?;
+    let old = read_lp(&mut bytes).map_err(Refused::lasting)?;
     if !bytes.is_empty() {
-        return Err("trailing persistent proof bytes".into());
+        return Err(Refused::lasting("trailing persistent proof bytes"));
     }
     let claim = legacy(claim);
     if needs_legacy(&claim) {
-        claim.verify(old)?;
+        claim.verify(old).map_err(Refused::lasting)?;
     } else if !old.is_empty() {
-        return Err("unexpected settlement proof".into());
+        return Err(Refused::lasting("unexpected settlement proof"));
     }
     Ok(fresh)
 }
@@ -409,19 +453,23 @@ pub fn check(
     state: &HypergraphState,
     claim: &EpochClaim,
     bytes: &[u8],
-) -> std::result::Result<Vec<StateRecord>, String> {
+) -> std::result::Result<Vec<StateRecord>, Refused> {
     let certs = verify(claim, bytes, &|id| {
         certificate(state, &claim.member, id).map_err(|e| e.to_string())
     })?;
     let floor = quil_types::consensus::min_sector_nodes();
     if certs.iter().any(|cert| cert.n < floor) {
-        return Err(format!("sector is below the {floor}-node floor"));
+        return Err(Refused::for_now(format!(
+            "sector is below the {floor}-node floor"
+        )));
     }
     let count = if certs.is_empty() {
         None
     } else {
-        let room = sector_room_in(state, &claim.member).map_err(|e| e.to_string())?;
-        Some(room.admit(&claim.member, certs.len() as u64)?)
+        let room =
+            sector_room_in(state, &claim.member).map_err(|e| Refused::for_now(e.to_string()))?;
+        let count = room.admit(&claim.member, certs.len() as u64);
+        Some(count.map_err(Refused::for_now)?)
     };
     let mut records: Vec<_> = certs
         .into_iter()
@@ -441,22 +489,24 @@ pub fn check(
                 continue;
             };
             if !seen.insert((seat.seal_epoch, root.sector)) {
-                return Err("sector counted twice in one epoch".into());
+                return Err(Refused::lasting("sector counted twice in one epoch"));
             }
             let address = usage_address(&claim.member, &root.sector, seat.seal_epoch);
-            if let Some(tree) =
-                read(state, &address, &claim.member, &root.sector).map_err(|e| e.to_string())?
+            if let Some(tree) = read(state, &address, &claim.member, &root.sector)
+                .map_err(|e| Refused::for_now(e.to_string()))?
             {
-                let used =
-                    read_field(&tree, CLASS, "Usage").ok_or("invalid sector ownership record")?;
+                let used = read_field(&tree, CLASS, "Usage")
+                    .ok_or_else(|| Refused::for_now("invalid sector ownership record"))?;
                 let epoch = u64::from_be_bytes(
                     used.get(..8)
-                        .ok_or("short sector ownership record")?
+                        .ok_or_else(|| Refused::for_now("short sector ownership record"))?
                         .try_into()
                         .unwrap(),
                 );
                 if epoch >= seat.seal_epoch {
-                    return Err("sector is already allocated for this epoch".into());
+                    return Err(Refused::for_now(
+                        "sector is already allocated for this epoch",
+                    ));
                 }
             }
             let usage = [

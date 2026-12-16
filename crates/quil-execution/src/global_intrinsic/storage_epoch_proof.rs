@@ -94,6 +94,25 @@ pub fn refusal_kind(reason: &str) -> RefusalKind {
     .map_or(RefusalKind::Other, |(_, kind)| kind)
 }
 
+/// Before the frame a refusal for good names ([`refusal_lasts_from`]).
+const FOR_GOOD: &str = "; for good once frame ";
+
+/// The GLOBAL frame from which the refusal `reason` is for good: once it is
+/// final, no later frame accepts the proof while its seats keep their
+/// registrations. Only a proof that does not verify ([`REFUSED_INVALID`])
+/// for what it proves names one, the last its claim reads a beacon of: a
+/// branch without that frame may register other leaves or give another
+/// beacon. `None` for a refusal a later frame may mend: a part too early,
+/// a registration, snapshot or certificate GLOBAL has not recorded. One
+/// late or applied already names none either: the window's end and the
+/// applied part refuse those.
+pub fn refusal_lasts_from(reason: &str) -> Option<u64> {
+    let (_, invalid) = reason.split_once(REFUSED_INVALID)?;
+    let (_, frame) = invalid.rsplit_once(FOR_GOOD)?;
+    let digits = frame.bytes().take_while(u8::is_ascii_digit).count();
+    frame[..digits].parse().ok()
+}
+
 const MAX_SHARD_FILTER_LEN: u32 = 64;
 /// More than a seat commits in an epoch: one per app frame it proposed.
 pub const MAX_FRAMES: u32 = 1 << 16;
@@ -368,7 +387,9 @@ impl EpochClaim {
             .iter()
             .any(|seat| seat.seals.iter().any(|leaf| leaf.persistent.is_some()))
         {
-            return super::persistent_storage::verify(self, proof, &|_| Ok(None)).map(|_| ());
+            return super::persistent_storage::verify(self, proof, &|_| Ok(None))
+                .map(|_| ())
+                .map_err(|refused| refused.what);
         }
         quil_storage_stark::seal::verify_epoch(
             &self.statement(),
@@ -696,13 +717,21 @@ pub fn check(
         .seats
         .iter()
         .any(|seat| seat.seals.iter().any(|leaf| leaf.persistent.is_some()));
+    // The last frame the claim reads a beacon of.
+    let beacons = checked.iter().map(|seat| seat.beacon_frame).max();
+    let unverified = |error: super::persistent_storage::Refused| {
+        let lasts = beacons
+            .filter(|_| error.lasting)
+            .map(|frame| format!("{FOR_GOOD}{frame} is final"))
+            .unwrap_or_default();
+        invalid(format!("{REFUSED_INVALID}: {}{lasts}", error.what))
+    };
     let records = if persistent {
-        super::persistent_storage::check(state, &claim, &proof.proof)
-            .map_err(|error| invalid(format!("{REFUSED_INVALID}: {error}")))?
+        super::persistent_storage::check(state, &claim, &proof.proof).map_err(unverified)?
     } else {
         claim
             .verify(&proof.proof)
-            .map_err(|error| invalid(format!("{REFUSED_INVALID}: {error}")))?;
+            .map_err(|error| unverified(super::persistent_storage::Refused::lasting(error)))?;
         Vec::new()
     };
     Ok(Some(
@@ -888,6 +917,9 @@ struct SeatChecked {
     sealed: Vec<([u8; 32], quil_tries::VectorCommitmentTree)>,
     timely: u64,
     slowest_ms: i64,
+    /// The last frame its claim reads a beacon of: the one after the latest
+    /// registration it proves.
+    beacon_frame: u64,
 }
 
 /// One seat's part of [`check`]: its claim, read from committed state, once
@@ -951,6 +983,7 @@ fn check_seat(
         sealed: Vec::new(),
         timely: 0,
         slowest_ms: 0,
+        beacon_frame: 0,
     };
     if part.seals {
         if !quil_types::consensus::hash_storage_proofs_at(seal_epoch) {
@@ -990,6 +1023,7 @@ fn check_seat(
             )));
         }
         let beacon_frame = slot.registered_at + 1;
+        checked.beacon_frame = beacon_frame;
         if frame_number <= beacon_frame {
             return Err(invalid(format!(
                 "its beacon, frame {beacon_frame}, is not yet before this frame: {REFUSED_EARLY}"
@@ -1140,6 +1174,7 @@ fn check_seat(
                 slot.frames
             )));
         }
+        checked.beacon_frame = checked.beacon_frame.max(slot.registered_at + 1);
         for prefix in &slot.leaves {
             let leaf_id = super::leaf_id_bytes(&part.shard_filter, prefix);
             let (registration, _) = registration(&leaf_id, part.epoch)?;

@@ -10478,9 +10478,17 @@ mod tests {
                 proof
             };
             let bytes = sealing.to_canonical_bytes();
-            assert!(
-                gi.invoke_step(confirm_frame + 2, &bytes, &state).is_err(),
-                "no snapshot recorded for the shard"
+            let lasts = |frame: u64, proof: &StorageEpochProof| {
+                let refused = gi
+                    .invoke_step(frame, &proof.to_canonical_bytes(), &state)
+                    .expect_err("refused")
+                    .to_string();
+                epoch_proof::refusal_lasts_from(&refused)
+            };
+            assert_eq!(
+                lasts(confirm_frame + 2, &sealing),
+                None,
+                "no snapshot recorded for the shard: a later frame may record it"
             );
             let snapshot_address = storage_snapshot::snapshot_address(epoch, &filter).unwrap();
             state
@@ -10493,11 +10501,7 @@ mod tests {
                 )
                 .unwrap();
             let unbound = rebind(Vec::new());
-            assert!(
-                gi.invoke_step(confirm_frame + 2, &unbound.to_canonical_bytes(), &state)
-                    .is_err(),
-                "no binding"
-            );
+            assert_eq!(lasts(confirm_frame + 2, &unbound), None, "no binding");
             // The binding of data other than the snapshot's.
             let mut others = entries.clone();
             others[3].value[0] ^= 1;
@@ -10516,9 +10520,10 @@ mod tests {
                     .is_err(),
                 "a binding of other data"
             );
-            assert!(
-                gi.invoke_step(confirm_frame + 1, &bytes, &state).is_err(),
-                "before its beacon frame is past"
+            assert_eq!(
+                lasts(confirm_frame + 1, &sealing),
+                None,
+                "before its beacon frame is past: early, not for good"
             );
             let refused = |frame: u64, bytes: &[u8]| {
                 gi.invoke_step(frame, bytes, &state)
@@ -10542,10 +10547,10 @@ mod tests {
             );
             let mut tampered = sealing.clone();
             tampered.proof[100] ^= 1;
-            assert!(
-                gi.invoke_step(confirm_frame + 2, &tampered.to_canonical_bytes(), &state)
-                    .is_err(),
-                "a tampered proof"
+            assert_eq!(
+                lasts(confirm_frame + 2, &tampered),
+                Some(confirm_frame + 1),
+                "a tampered proof is refused for good once its beacon frame is final"
             );
 
             // A bundle of the seal and a proof of it and a seat on another

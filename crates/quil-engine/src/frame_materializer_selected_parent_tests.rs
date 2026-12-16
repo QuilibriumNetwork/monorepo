@@ -1031,7 +1031,8 @@ fn a_replayed_refused_seat_proof_yields_its_seat_to_the_next_proof() {
         "REPLAY-TEMPORARY: a refusal a later frame may mend cost a proof its seat"
     );
     assert_eq!(
-        rig.collector.remove_refused(std::slice::from_ref(&refused)),
+        rig.collector
+            .remove_refused(std::slice::from_ref(&refused), u64::MAX),
         1
     );
     assert_eq!(send(refused), SubmitOutcome::Accepted);
@@ -1041,6 +1042,49 @@ fn a_replayed_refused_seat_proof_yields_its_seat_to_the_next_proof() {
         "REPLAY-SEAT: a replayed refused proof kept its sender's next proof of the seat out"
     );
     assert_eq!(rig.collector.total_pending(), 1, "the replayed copy stayed");
+}
+
+/// A proposal records a refusal as for good only if it is, and only once
+/// the last frame it was judged over is final: one judged over a frame of
+/// the branch proposed on, which another may replace, is for now.
+#[test]
+fn a_proposal_records_only_final_refusals_as_for_good() {
+    use crate::message_collector::{Refusal, Share, SubmitOutcome};
+    use quil_execution::global_intrinsic::storage_epoch_proof::REFUSED_INVALID;
+    let kept_out = SubmitOutcome::Filtered(Refusal::ShareFull(Share::Sender));
+    let wrong = format!("{REFUSED_INVALID}: wrong openings");
+    for (reason, expected) in [
+        (
+            format!("{wrong}; for good once frame 0 is final"),
+            SubmitOutcome::Accepted,
+        ),
+        (
+            format!("{wrong}; for good once frame 1000000 is final"),
+            kept_out,
+        ),
+        (wrong.clone(), kept_out),
+    ] {
+        let rig = Rig::new();
+        install_archive_deps(&rig);
+        rig.collector.set_class_shares();
+        let parent = rig.deploy();
+        rig.put(&parent);
+        let refused = seat_settlement(1);
+        assert_eq!(
+            send_seat_proof(&rig, refused.clone()),
+            SubmitOutcome::Accepted
+        );
+        rig.leader.refuse_for(&refused, &reason);
+        assert!(propose_privately(&rig, &parent).is_empty());
+        assert!(rig.leader.refused_message(&refused).is_some());
+        assert_eq!(rig.collector.total_pending(), 0, "refused, it leaves");
+        assert_eq!(send_seat_proof(&rig, refused), SubmitOutcome::Accepted);
+        assert_eq!(
+            send_seat_proof(&rig, seat_settlement(2)),
+            expected,
+            "RECORDED-FINAL: {reason}"
+        );
+    }
 }
 
 #[test]
