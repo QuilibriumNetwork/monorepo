@@ -25,6 +25,8 @@ pub struct RocksHypergraphStore {
     index_opened_empty: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-utils"))]
     fail_commit: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-utils"))]
+    fail_snapshot: std::sync::atomic::AtomicBool,
 }
 
 /// Hypergraph records in an isolated execution branch. Use `forest()` to
@@ -341,6 +343,8 @@ impl RocksHypergraphStore {
             db,
             #[cfg(any(test, feature = "test-utils"))]
             fail_commit: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-utils"))]
+            fail_snapshot: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -348,6 +352,13 @@ impl RocksHypergraphStore {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_commit_for_test(&self, fail: bool) {
         self.fail_commit
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Fail each capture of a tree snapshot, as a registry refresh makes.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fail_snapshot_for_test(&self, fail: bool) {
+        self.fail_snapshot
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -2014,6 +2025,13 @@ impl RocksHypergraphStore {
     }
 
     fn capture_tree_snapshot_backend(&self) -> Result<Option<Arc<dyn SnapshotReadable>>> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if self
+            .fail_snapshot
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(QuilError::Store("injected snapshot failure".into()));
+        }
         let snap = RocksHypergraphSnapshot::capture(self.db.clone())?;
         Ok(Some(Arc::new(snap) as Arc<dyn SnapshotReadable>))
     }

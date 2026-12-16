@@ -41,7 +41,8 @@ pub struct Args {
     #[arg(long)]
     pub archive: bool,
 
-    /// Import a Pebble database export file into RocksDB
+    /// Import a Pebble database export file into RocksDB, then exit. Run
+    /// `--migrate-db` on that store next, before starting the node on it.
     #[arg(long)]
     pub import_db: Option<PathBuf>,
 
@@ -51,10 +52,12 @@ pub struct Args {
     #[arg(long)]
     pub verify_db: Option<PathBuf>,
 
-    /// Convert the node's current KZG state DB (config.db.path) into a fresh
-    /// JMT forest DB at the given destination path, then exit. The forest is
-    /// the hash-Merkle state tree; the destination MUST be a new/empty
-    /// path (its key-space collides with the source DB's).
+    /// Build the JMT state forest, the hash-Merkle state tree, inside the
+    /// store at the given path, then exit. Empty path uses config.db.path.
+    /// The store is changed in place: give the one that holds the state, not
+    /// a new one, with no node running on it. A store that already has the
+    /// forest is left as it is. After `--import-db`, run this before starting
+    /// the node.
     #[arg(long)]
     pub migrate_db: Option<PathBuf>,
 

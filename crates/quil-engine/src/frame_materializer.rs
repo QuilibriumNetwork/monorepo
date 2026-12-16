@@ -1845,10 +1845,11 @@ impl FrameMaterializer {
                             // tree lacks (e.g. populated via hypergraph sync).
                             Some(self.hypergraph_store.as_ref()),
                         );
-                        if let Some(evicted) = self
-                            .settle_duty(EVICTION, frame_number, evicted)?
-                            .filter(|evicted| !evicted.is_empty())
-                        {
+                        let evicted = self.settle_duty(EVICTION, frame_number, evicted)?;
+                        if evicted.as_ref().is_some_and(Vec::is_empty) {
+                            self.nothing_to_persist(frame_number, RegistryPass::Eviction);
+                        }
+                        if let Some(evicted) = evicted.filter(|evicted| !evicted.is_empty()) {
                             if self.persist_registry_pass(
                                 frame_number,
                                 &state,
@@ -2469,8 +2470,9 @@ impl FrameMaterializer {
             note(vec![e]);
             return Ok(false);
         }
-        // The refresh still runs after a failed flush step; the pass then
-        // reports every step that failed.
+        // The refresh still runs after a failed flush step. Each has its own
+        // duty: the next frame's census retries a refresh, and the writes a
+        // flush left in memory go with the next frame's commit.
         let mut failed = Vec::new();
         let global_addr = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
         if let Err(e) = self
@@ -2488,20 +2490,27 @@ impl FrameMaterializer {
             }
             failed.push(e);
         }
-        if let Err(error) = self.refresh_epoch_registry(frame_number, eviction_reg, pass.name()) {
-            if self.tentative_execution {
-                return Err(error);
-            }
-            self.last_eviction_pass_epoch
-                .store(u64::MAX, Ordering::SeqCst);
-            failed.push(error);
-            note(failed);
-            return Ok(false);
-        }
         if !self.tentative_execution {
             note(failed);
         }
-        Ok(true)
+        let refreshed = self.refresh_epoch_registry(frame_number, eviction_reg, pass.name());
+        let refreshed = self
+            .settle_duty(REGISTRY_REFRESH, frame_number, refreshed)?
+            .is_some();
+        if !refreshed {
+            self.last_eviction_pass_epoch
+                .store(u64::MAX, Ordering::SeqCst);
+        }
+        Ok(refreshed)
+    }
+
+    /// Ends `pass`'s persist failure when the pass succeeded with nothing to
+    /// write: it read the registry as of this frame's commit, so the writes
+    /// that had failed are in the store.
+    fn nothing_to_persist(&self, frame_number: u64, pass: RegistryPass) {
+        if !self.tentative_execution {
+            crate::bounded_warn::note_retry::<QuilError>(pass.persist_duty(), frame_number, None);
+        }
     }
 
     /// Settles a step whose failure the canonical path survives: a tentative
@@ -2546,6 +2555,9 @@ impl FrameMaterializer {
                 .store(u64::MAX, Ordering::SeqCst);
             return Ok(());
         };
+        if pass.is_empty() {
+            self.nothing_to_persist(frame_number, RegistryPass::SeniorityPenalty);
+        }
         let persisted = !pass.is_empty()
             && self.persist_registry_pass(
                 frame_number,
@@ -3632,7 +3644,8 @@ mod tests {
         assert_eq!(materializer.last_materialized_frame(), frame);
     }
 
-    /// A registry pass whose flush and refresh both fail reports both.
+    /// A registry pass whose flush and refresh both fail reports both, each
+    /// under its own duty.
     #[test]
     fn a_registry_pass_reports_every_step_that_failed() {
         let store = Arc::new(quil_hypergraph::testing::MemStore::new());
@@ -3670,11 +3683,231 @@ mod tests {
         assert!(!materializer
             .persist_registry_pass(1, &state, &registry, RegistryPass::Eviction)
             .unwrap());
-        let warned = logs.lines_with(RegistryPass::Eviction.persist_duty());
-        assert_eq!(warned.len(), 1, "{warned:?}");
-        for error in ["injected", "requires a consistent store snapshot"] {
+        for (duty, error) in [
+            (RegistryPass::Eviction.persist_duty(), "injected"),
+            (REGISTRY_REFRESH, "requires a consistent store snapshot"),
+        ] {
+            let warned = logs.lines_with(duty);
+            assert_eq!(warned.len(), 1, "LOST-ERROR {error}: {warned:?}");
             assert!(warned[0].contains(error), "LOST-ERROR {error}: {warned:?}");
         }
+    }
+
+    /// A materializer before `frame` over one in-memory store that holds a
+    /// prover and its allocation, with `fields` each, and `fresh` provers
+    /// active in the same shard.
+    fn registry_pass_fixture(
+        archive: bool,
+        frame: u64,
+        prover_fields: &[(&str, &[u8])],
+        alloc_fields: &[(&str, &[u8])],
+        fresh: u8,
+    ) -> (
+        Arc<quil_store::RocksHypergraphStore>,
+        Arc<ConcreteProverRegistry>,
+        FrameMaterializer,
+    ) {
+        use quil_execution::global_intrinsic::materialize::{
+            create_allocation_vertex_tree, create_prover_vertex_tree,
+        };
+        use quil_execution::global_schema::write_field;
+        use quil_execution::prover_registry::vertex_tree_to_blob;
+        let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.clone()));
+        let clock = Arc::new(quil_store::RocksClockStore::new(db));
+        let inclusion = Arc::new(quil_types::crypto::NoopInclusionProver);
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            inclusion.clone(),
+        ));
+        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            inclusion,
+            stubs.key_manager,
+            crdt.clone(),
+            stubs.circuit_compiler,
+            clock.clone(),
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            true,
+        ));
+        let shard = quil_types::store::ShardKey {
+            l1: [0; 3],
+            l2: [0xFF; 32],
+        };
+        let add = |prover: u8, fields: &[(&str, &[u8])], alloc: u8, held: &[(&str, &[u8])]| {
+            let prover = [prover; 32];
+            let mut info = create_prover_vertex_tree(&[0xCD; 57], 0).unwrap();
+            for (field, value) in fields {
+                write_field(&mut info, "prover:Prover", field, value).unwrap();
+            }
+            let mut allocation = create_allocation_vertex_tree(&prover, &[0x33; 64], 0).unwrap();
+            for (field, value) in held {
+                write_field(&mut allocation, "allocation:ProverAllocation", field, value).unwrap();
+            }
+            let txn = store.new_transaction(false).unwrap();
+            for (address, tree) in [(prover, info), ([alloc; 32], allocation)] {
+                let key = [[0xFF; 32], address].concat();
+                let blob = vertex_tree_to_blob(&tree);
+                store
+                    .save_vertex_underlying_txn(txn.as_ref(), "vertex", "adds", &shard, &key, &blob)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        };
+        add(0x57, prover_fields, 0xA5, alloc_fields);
+        let epoch = quil_types::consensus::epoch_for_frame(frame).to_be_bytes();
+        let active = frame.to_be_bytes();
+        for i in 0..fresh {
+            add(
+                0xB0 + i,
+                &[("Status", &[1])],
+                0xC0 + i,
+                &[
+                    ("Status", &[1]),
+                    ("LastActiveFrameNumber", &active),
+                    ("Epoch", &epoch),
+                ],
+            );
+        }
+        let registry = Arc::new(ConcreteProverRegistry::new());
+        let materializer = FrameMaterializer::new(
+            manager,
+            registry.clone(),
+            clock,
+            crdt,
+            store.clone(),
+            Arc::new(crate::rewards::OptRewardIssuance),
+            vec![1; 32],
+            archive,
+        )
+        .with_eviction_registry(registry.clone())
+        .with_evictions_enabled(true);
+        materializer.seed_cursor(frame - 1);
+        (store, registry, materializer)
+    }
+
+    fn empty_frame(frame_number: u64) -> quil_types::proto::global::GlobalFrame {
+        quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number,
+                output: vec![7; 516],
+                ..Default::default()
+            }),
+            requests: Vec::new(),
+        }
+    }
+
+    /// Each step that failed has one line under its own duty, and one for its
+    /// end once the next pass found nothing left to write.
+    fn assert_pass_ended(logs: &crate::outage::test_logs::CapturedLogs, pass: RegistryPass) {
+        for (duty, error) in [
+            (pass.persist_duty(), "injected final write failure"),
+            (REGISTRY_REFRESH, "injected snapshot failure"),
+        ] {
+            let failed = logs.lines_with(&format!("{duty} failed; retrying"));
+            let ended = logs.lines_with(&format!("{duty} succeeded after failures"));
+            assert_eq!(ended.len(), 1, "NO-END {duty}: {failed:?}");
+            assert_eq!(failed.len(), 1, "ONE-LINE {duty}: {failed:?}");
+            assert!(failed[0].contains(error), "OWN-ERROR {duty}: {failed:?}");
+        }
+        let persist = logs.lines_with(pass.persist_duty());
+        assert!(
+            persist.iter().all(|line| !line.contains("snapshot")),
+            "REFRESH-AS-PERSIST: {persist:?}"
+        );
+    }
+
+    /// A kick whose flush and refresh fail reaches the store with the next
+    /// commit. The next frame's pass then has nothing to write, which ends
+    /// the failure.
+    #[test]
+    fn a_failed_eviction_persist_ends_when_the_next_pass_is_empty() {
+        let frame = GLOBAL_EVICTION_ACTIVATION_FRAME + 100;
+        let epoch = quil_types::consensus::epoch_for_frame(frame).to_be_bytes();
+        let last_active = 100u64.to_be_bytes();
+        let (store, registry, materializer) = registry_pass_fixture(
+            true,
+            frame,
+            &[("Status", &[1])],
+            &[
+                ("Status", &[1]),
+                ("LastActiveFrameNumber", &last_active),
+                ("Epoch", &epoch),
+            ],
+            quil_types::consensus::MIN_SHARD_CONSENSUS_PROVERS as u8,
+        );
+        registry.refresh_from_store(store.as_ref()).unwrap();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        let halted = std::collections::HashMap::new();
+        let state =
+            quil_execution::hypergraph_state::HypergraphState::new(materializer.hypergraph.clone());
+        let kicked = registry
+            .evict_inactive_provers(frame, 360, &halted, &state, Some(store.as_ref()))
+            .unwrap();
+        assert_eq!(kicked.len(), 1, "{kicked:?}");
+        store.fail_commit_for_test(true);
+        store.fail_snapshot_for_test(true);
+        assert!(!materializer
+            .persist_registry_pass(frame, &state, &registry, RegistryPass::Eviction)
+            .unwrap());
+        let persist = RegistryPass::Eviction.persist_duty();
+        assert_eq!(logs.lines_with(persist).len(), 1, "the persist failed");
+        store.fail_commit_for_test(false);
+        store.fail_snapshot_for_test(false);
+        materializer.seed_cursor(frame);
+        materializer.materialize(&empty_frame(frame + 1)).unwrap();
+        let left = registry.find_eviction_candidates(frame + 1, 360, &halted);
+        assert!(left.is_empty(), "the kick is in the store: {left:?}");
+        assert_pass_ended(&logs, RegistryPass::Eviction);
+    }
+
+    /// A penalty whose flush and refresh fail reaches the store with the next
+    /// frame's commit. That frame's pass, on a regular node here, then has
+    /// nothing to write, which ends the failure.
+    #[test]
+    fn a_failed_penalty_persist_ends_when_the_next_pass_is_empty() {
+        use quil_types::consensus::{
+            epoch_start_frame, set_seniority_penalty_and_succession_epoch_for_thread,
+        };
+        let epoch = 940u64;
+        let frame = epoch_start_frame(epoch);
+        let seniority = 10_000u64.to_be_bytes();
+        let leave = (epoch_start_frame(epoch - 2) + 10).to_be_bytes();
+        let confirm = (epoch_start_frame(epoch - 1) + 5).to_be_bytes();
+        let joined = (epoch - 2).to_be_bytes();
+        let (store, registry, materializer) = registry_pass_fixture(
+            false,
+            frame,
+            &[("Status", &[1]), ("Seniority", &seniority)],
+            &[
+                ("Status", &[3]),
+                ("LeaveFrameNumber", &leave),
+                ("LeaveConfirmFrameNumber", &confirm),
+                ("Epoch", &joined),
+            ],
+            3,
+        );
+        registry.refresh_from_store(store.as_ref()).unwrap();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        set_seniority_penalty_and_succession_epoch_for_thread(Some(epoch));
+        store.fail_commit_for_test(true);
+        store.fail_snapshot_for_test(true);
+        materializer
+            .apply_seniority_penalties(frame, &registry)
+            .unwrap();
+        let persist = RegistryPass::SeniorityPenalty.persist_duty();
+        assert_eq!(logs.lines_with(persist).len(), 1, "the persist failed");
+        store.fail_commit_for_test(false);
+        store.fail_snapshot_for_test(false);
+        materializer.seed_cursor(frame);
+        let next = materializer.materialize(&empty_frame(frame + 1));
+        set_seniority_penalty_and_succession_epoch_for_thread(None);
+        next.unwrap();
+        let leaver = registry.get_prover_info(&[0x57; 32]).unwrap().unwrap();
+        assert_eq!(leaver.seniority, 2_800, "charged once, in the store");
+        assert_pass_ended(&logs, RegistryPass::SeniorityPenalty);
     }
 
     /// A prover root that stays apart from the network's warns once, not at

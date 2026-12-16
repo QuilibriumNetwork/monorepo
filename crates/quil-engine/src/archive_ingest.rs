@@ -3849,9 +3849,12 @@ impl ArchiveFrameVerifier {
         // (see `admit`): it gets every check but the quorum here, and is only
         // ever materialized once a certified frame links to it.
         let certified = has_certificate(frame);
-        // A line for each shard's certified frames and one for all the others:
-        // anyone can send an uncertified frame naming any shard, and one must
-        // not hide a certified frame's refusal.
+        // `certified` means only that a signature is present; nothing here has
+        // verified it. A line for each shard's signed frames and one for all
+        // the unsigned ones keeps an unsigned frame from hiding a signed one's
+        // refusal. A forged signature still can: such a frame takes the line of
+        // the shard it names, and while they keep coming a genuine refusal
+        // there may only be counted in that line, and shown at debug.
         let claimed = if certified { &address[..] } else { &[] };
         let due = |reason| crate::bounded_warn::due(reason, claimed, &[]);
         let validated = if certified {
