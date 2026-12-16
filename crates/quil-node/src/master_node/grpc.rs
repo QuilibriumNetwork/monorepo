@@ -2123,10 +2123,12 @@ fn submission_undelivered(domain: &[u8], reason: String) -> quil_rpc::SubmitRefu
 
 /// Refuse a shard submission no leader can propose any more, with the reason
 /// its sender needs: `payload` is a canonical bundle past the proofs a
-/// proposal may carry, and GLOBAL frame `frame` is at the proof cap frame.
+/// proposal may carry, and at GLOBAL frame `frame` a leader as far along as
+/// this node only anchors where voters refuse it
+/// (`never_proposable_proof_units`, the rule shards refuse arrivals by).
 /// No resend can make it fit.
 fn refuse_unproposable(payload: &[u8], frame: u64) -> Result<(), quil_rpc::SubmitRefusal> {
-    match quil_engine::frame_bound::unproposable_proof_units(payload, frame) {
+    match quil_engine::frame_bound::never_proposable_proof_units(payload, || frame) {
         None => Ok(()),
         Some(units) => Err(quil_rpc::SubmitRefusal::invalid(format!(
             "the bundle carries {units} proof units, past the {} a proposal may carry; \
@@ -8609,15 +8611,15 @@ mod shard_submission_tests {
             .to_canonical_bytes()
             .unwrap()
         };
-        let refusal = refuse_unproposable(&transfers(65), 100).unwrap_err();
+        let refusal = refuse_unproposable(&transfers(65), 104).unwrap_err();
         assert!(!refusal.retry);
         assert!(
             refusal.reason.contains("65 proof units, past the 64"),
             "{}",
             refusal.reason
         );
-        assert!(refuse_unproposable(&transfers(65), 99).is_ok());
-        assert!(refuse_unproposable(&transfers(64), 100).is_ok());
+        assert!(refuse_unproposable(&transfers(65), 103).is_ok());
+        assert!(refuse_unproposable(&transfers(64), 104).is_ok());
     }
 
     async fn start_node(config: &quil_config::P2PConfig) -> LoneNode {

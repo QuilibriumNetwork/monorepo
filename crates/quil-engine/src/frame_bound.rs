@@ -78,6 +78,9 @@ pub const MAX_APP_FRAME_DECODED: u64 = 64 << 20;
 /// nothing, so what a leader adds past its collected bundles keeps within it.
 pub const MAX_PROOF_UNITS: usize = 64;
 
+/// Why a voter refuses a proposal past [`MAX_PROOF_UNITS`].
+pub(crate) const PAST_PROOF_CAP: &str = "more proofs than a proposal may carry";
+
 /// The GLOBAL frame from which a voter refuses a proposal past
 /// [`MAX_PROOF_UNITS`], judged by the proposal's own GLOBAL anchor. A leader
 /// of an earlier build proposes past it, so on mainnet it waits for the
@@ -156,6 +159,19 @@ pub fn unproposable_proof_units(bundle: &[u8], anchor: u64) -> Option<usize> {
         return None;
     }
     Some(bundle_proof_units(bundle)).filter(|units| *units > MAX_PROOF_UNITS)
+}
+
+/// The proof units of `bundle`, a canonical message bundle, when a node
+/// whose latest GLOBAL frame is `latest` can propose it no more: it is past
+/// [`MAX_PROOF_UNITS`] by itself, and members refuse it at the lowest GLOBAL
+/// anchor the node still proposes at, `GLOBAL_ANCHOR_SAFETY_MARGIN` frames
+/// below `latest`. Up to then some proposal may carry it, so it is not
+/// refused. `latest` is read only for a bundle past the cap.
+pub fn never_proposable_proof_units(bundle: &[u8], latest: impl FnOnce() -> u64) -> Option<usize> {
+    let units = bundle_proof_units(bundle);
+    let margin = quil_execution::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
+    (units > MAX_PROOF_UNITS && proof_cap_binds_at(latest().saturating_sub(margin)))
+        .then_some(units)
 }
 
 /// What decoding an application shard frame takes ([`check_frame`]).
@@ -1105,6 +1121,16 @@ mod tests {
             None
         );
         assert_eq!(bundle_proof_units(&[1, 2, 3]), 0);
+
+        // A node at frame 103 still proposes at anchor 99.
+        assert_eq!(never_proposable_proof_units(&over, || 104), Some(65));
+        assert_eq!(never_proposable_proof_units(&over, || 103), None);
+        assert_eq!(never_proposable_proof_units(&over, || 3), None);
+        let at = transfers(MAX_PROOF_UNITS);
+        assert_eq!(
+            never_proposable_proof_units(&at, || unreachable!("read for a bundle within the cap")),
+            None
+        );
     }
 
     /// Refusals are logged at the first, then once per interval with the

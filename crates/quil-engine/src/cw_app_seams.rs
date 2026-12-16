@@ -1545,8 +1545,7 @@ impl AppSeamProposer {
                                         leader = %leader.map(hex::encode).unwrap_or_default(),
                                         action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
                               line with its shard and frame to the maintainer",
-                                        "refused to vote for a shard proposal: its contents do not match \
-                                         its declared roots");
+                                        "refused to vote for a shard proposal: {}", refusal_text(reason));
                                 }
                             }
                             self.note(Step::Verify, view, reason, detail);
@@ -3213,10 +3212,27 @@ pub fn activate_app_consensus_cw(
     })
 }
 
+/// What is wrong with a proposal whose check failed for `reason`, for the
+/// refusal's line.
+fn refusal_text(reason: &str) -> &'static str {
+    if reason == crate::frame_bound::PAST_PROOF_CAP {
+        "it carries more proofs than a proposal may"
+    } else {
+        "its contents do not match its declared roots"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use quil_types::crypto::Signer as _;
+
+    /// A proposal past the proof cap is not reported as a root mismatch.
+    #[test]
+    fn a_refusal_past_the_proof_cap_names_its_cause() {
+        assert!(refusal_text(crate::frame_bound::PAST_PROOF_CAP).contains("more proofs"));
+        assert!(refusal_text("fee total differs").contains("declared roots"));
+    }
 
     /// An application shard's certificates go out from `f+1` members over
     /// its gossip, with waits from the engine's `fetch_timeout`.
