@@ -42,7 +42,9 @@
 //! the window's end ([`settle_closing_frames`]), or past that wait, the
 //! first attempt does too. A settlement sent alone goes again every
 //! [`SETTLEMENT_RESEND_FRAMES`] GLOBAL frames until its slot shows it
-//! settled: an archive drops a submission no frame carried after that many.
+//! settled: an archive short of room may drop one before a frame carries it.
+//! One an archive took is held until this node's view of GLOBAL could show
+//! it recorded, a retry interval at most ([`settlement_held`]).
 //! The node proves a settlement sent alone within [`SETTLEMENT_GATHER`],
 //! beside any collection waiting for its seat, in one proof with the
 //! member's other settlements of its epoch sent alone then (in proofs of
@@ -753,11 +755,13 @@ pub fn part_jobs(seals: bool, settles: bool, settle_alone: bool) -> Vec<PartJob>
 }
 
 /// GLOBAL frames between sends of a settlement sent alone while its slot
-/// shows it owed ([`settlement_due`]): an archive drops a submission no
-/// GLOBAL frame carried after this many finalized frames
-/// (`message_collector::RETENTION_WINDOW`). Sent once a retry interval (48
-/// frames), every other send dropped by this node, a settlement was in
-/// archives' mempools for about 50 of its window's last 400 frames, and its
+/// shows it owed ([`settlement_due`]). An archive keeps one it took until a
+/// frame carries it or its window ends, unless the shares and caps that
+/// bound what it holds drop it first
+/// (`message_collector::MessageCollector::prune_after_finalization`). When
+/// archives dropped each after ten finalized frames, one sent once a retry
+/// interval (48 frames), every other send dropped by this node, was in
+/// their mempools for about 50 of its window's last 400 frames, and its
 /// seat expired (mainnet, 2026-11-08).
 pub const SETTLEMENT_RESEND_FRAMES: u64 = 10;
 
@@ -994,6 +998,195 @@ pub fn settlement_sent_alone_at(member: &[u8; 32], filter: &[u8], epoch: u64) ->
         .ok()?
         .get(&(*member, filter.to_vec(), epoch))
         .and_then(|sent| sent.alone_at)
+}
+
+/// The longest a settlement an archive took is held by the clock
+/// ([`settlement_held`]): [`crate::storage_snapshot::seal_retry_frames`] at
+/// mainnet's pace, for a node whose own GLOBAL head stands still. At a
+/// slower pace it ends the hold early, which costs one more copy.
+const TAKEN_HOLD: Duration = Duration::from_secs(600);
+
+/// This node's latest GLOBAL frame, and the frame whose state its committed
+/// view shows, `None` each while not known ([`set_global_progress`]).
+pub type GlobalProgress = Arc<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>;
+
+fn global_progress() -> &'static std::sync::RwLock<Option<GlobalProgress>> {
+    static PROGRESS: OnceLock<std::sync::RwLock<Option<GlobalProgress>>> = OnceLock::new();
+    PROGRESS.get_or_init(Default::default)
+}
+
+/// Read from `progress` how far this node's GLOBAL head and committed view
+/// are, to end the hold of a settlement an archive took
+/// ([`settlement_held`]). The node whose workers run apart notes only an
+/// epoch's start in [`crate::storage_snapshot::global_frame`].
+pub fn set_global_progress(progress: GlobalProgress) {
+    if let Ok(mut held) = global_progress().write() {
+        *held = Some(progress);
+    }
+}
+
+/// This node's latest GLOBAL frame and committed view
+/// ([`set_global_progress`]).
+fn head_and_view() -> (Option<u64>, Option<u64>) {
+    let progress = global_progress().read().ok().and_then(|held| held.clone());
+    let (head, view) = progress.map_or((None, None), |progress| progress());
+    (head.max(crate::storage_snapshot::global_frame()), view)
+}
+
+/// A settlement an archive took: this node's GLOBAL frame then, when, and
+/// the frame the first send held since was due at ([`settlement_held`]).
+struct TakenSettlement {
+    at: u64,
+    since: Instant,
+    held_from: Option<u64>,
+}
+
+fn taken_settlements() -> &'static Mutex<HashMap<SettlementKey, TakenSettlement>> {
+    static TAKEN: OnceLock<Mutex<HashMap<SettlementKey, TakenSettlement>>> = OnceLock::new();
+    TAKEN.get_or_init(Default::default)
+}
+
+/// Note that an archive took a proof carrying the settlements among
+/// `member`'s `seats` ([`note_archive_answer`]), as of now: taken again, a
+/// settlement is held from the later time, its sends held already kept.
+fn note_settlements_taken(member: &[u8; 32], seats: &[(Vec<u8>, u64, bool, bool)]) {
+    let (Some(at), _) = head_and_view() else {
+        return;
+    };
+    let newest = seats.iter().map(|seat| seat.1).max().unwrap_or(0);
+    let Ok(mut taken) = taken_settlements().lock() else {
+        return;
+    };
+    taken.retain(|(_, _, e), _| e.saturating_add(1) >= newest);
+    for (filter, epoch, _, _) in seats.iter().filter(|seat| seat.3) {
+        let key = (*member, filter.clone(), *epoch);
+        let held_from = taken.get(&key).and_then(|entry| entry.held_from);
+        taken.insert(
+            key,
+            TakenSettlement {
+                at,
+                since: Instant::now(),
+                held_from,
+            },
+        );
+    }
+}
+
+/// Why a settlement an archive took is no longer held
+/// ([`settlement_held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldEnd {
+    /// Its window's closing frames came: it waits for nothing.
+    Closing,
+    /// The committed view reaches [`SETTLEMENT_RESEND_FRAMES`] past the
+    /// taking: a frame with room for it would have carried it by then.
+    ViewRefreshed,
+    /// The view did not get there within a retry interval.
+    TimedOut,
+}
+
+/// Whether the hold of a settlement of `epoch`, taken by an archive at
+/// GLOBAL frame `at` and `waited` ago, is over with this node's GLOBAL head
+/// at `head` and its committed view at `view`, and why.
+fn hold_end(
+    epoch: u64,
+    at: u64,
+    head: u64,
+    view: Option<u64>,
+    waited: Duration,
+) -> Option<HoldEnd> {
+    let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    if head >= until.saturating_sub(settle_closing_frames()) {
+        Some(HoldEnd::Closing)
+    } else if view.is_some_and(|view| view >= at.saturating_add(SETTLEMENT_RESEND_FRAMES)) {
+        Some(HoldEnd::ViewRefreshed)
+    } else if head >= at.saturating_add(crate::storage_snapshot::seal_retry_frames())
+        || waited >= TAKEN_HOLD
+    {
+        Some(HoldEnd::TimedOut)
+    } else {
+        None
+    }
+}
+
+/// Whether `member`'s settlement of `epoch` on `filter`, due to go again
+/// ([`settlement_due`]), is held: an archive took it, and this node's
+/// committed view of GLOBAL, which may trail it by minutes, cannot show yet
+/// whether a frame recorded it. Sent again every
+/// [`SETTLEMENT_RESEND_FRAMES`] meanwhile, one settlement went out four
+/// times, each copy taken by every archive, and GLOBAL refuses each copy
+/// after the one it records (devnet, 2026-11-21). The hold asks for an early
+/// pull of that view, and ends by itself ([`hold_end`]): once the view
+/// reaches [`SETTLEMENT_RESEND_FRAMES`] past the taking (one it still shows
+/// owed was lost or refused, or waits for room in archives and may land
+/// yet, as beside any copy sent again), after
+/// [`crate::storage_snapshot::seal_retry_frames`] or [`TAKEN_HOLD`] without,
+/// and at the window's closing frames ([`settle_closing_frames`]). Each
+/// answer `false` after a hold means the settlement goes now; only another
+/// archive taking it holds it again. The sends held count toward halving
+/// its proofs as if made ([`count_held_sends`]), so a seat whose proofs
+/// GLOBAL refuses holds its peers back no longer than without holds.
+/// Known only in the process that talks to the archives: a cluster worker
+/// sends, and its master holds ([`deliver`]).
+pub fn settlement_held(member: &[u8; 32], filter: &[u8], epoch: u64) -> bool {
+    let (Some(head), view) = head_and_view() else {
+        return false;
+    };
+    let key = (*member, filter.to_vec(), epoch);
+    let Ok(mut taken) = taken_settlements().lock() else {
+        return false;
+    };
+    let Some(entry) = taken.get_mut(&key) else {
+        return false;
+    };
+    let (at, held_from) = (entry.at, entry.held_from);
+    let Some(end) = hold_end(epoch, at, head, view, entry.since.elapsed()) else {
+        entry.held_from = Some(held_from.unwrap_or(head));
+        drop(taken);
+        let through = at.saturating_add(SETTLEMENT_RESEND_FRAMES);
+        crate::global_view_refresh::shared().request(
+            crate::global_view_refresh::Reason::StorageRecordAwaited,
+            through,
+            Instant::now(),
+        );
+        if held_from.is_none() {
+            info!(member = %hex::encode(member), filter = %hex::encode(filter), epoch, taken_frame = at,
+                global_frame = head, committed_view = ?view, view_awaited = through,
+                held_until = at.saturating_add(crate::storage_snapshot::seal_retry_frames()),
+                "storage settlement not sent again yet: an archive took it and this node's view of GLOBAL cannot show \
+                 yet whether a frame recorded it; it goes again if the view reaches view_awaited with it still owed, \
+                 at held_until, or near its window's end");
+        }
+        return true;
+    };
+    taken.remove(&key);
+    drop(taken);
+    if let Some(from) = held_from {
+        count_held_sends(&key, head.saturating_sub(from));
+        info!(member = %hex::encode(member), filter = %hex::encode(filter), epoch, taken_frame = at,
+            global_frame = head, committed_view = ?view, ended = ?end,
+            "storage settlement goes again: an archive took it and this node's view of GLOBAL still shows it owed");
+    }
+    false
+}
+
+/// Count toward halving `key`'s proofs ([`BATCHED_SETTLEMENT_SENDS`]) the
+/// sends a hold skipped, `frames` GLOBAL frames from the first one held to
+/// its release: one at once and one every [`SETTLEMENT_RESEND_FRAMES`]
+/// after, but for the one the release makes, which counts as it is made.
+/// That one goes up to nine frames later than the last of those would have
+/// ([`Batching::lag`]): carried to the next hold, so that however holds
+/// begin and end they count as many sends as were due without them.
+fn count_held_sends(key: &SettlementKey, frames: u64) {
+    let Ok(mut batching) = batching().lock() else {
+        return;
+    };
+    if let Some(entry) = batching.get_mut(key) {
+        let due = frames.saturating_add(entry.lag);
+        let skipped = u32::try_from(due / SETTLEMENT_RESEND_FRAMES).unwrap_or(u32::MAX);
+        entry.sends = entry.sends.saturating_add(skipped);
+        entry.lag = due % SETTLEMENT_RESEND_FRAMES;
+    }
 }
 
 /// How a settlement a worker sent ended ([`settlement_outcomes`]).
@@ -2211,14 +2404,16 @@ fn settlement_gathers() -> &'static Mutex<HashMap<[u8; 32], SettlementGather>> {
 }
 /// How a settlement goes in proofs beside the member's others: the most
 /// seats such a proof may hold, its sends in proofs of that size, the
-/// seats of the last such proof made of it, and what the archives answered
-/// that proof.
+/// seats of the last such proof made of it, what the archives answered that
+/// proof, and the GLOBAL frames its sends run behind where they would be had
+/// none been held ([`count_held_sends`]).
 #[derive(Debug, Clone, Copy)]
 struct Batching {
     seats: usize,
     sends: u32,
     group: usize,
     heard: Heard,
+    lag: u64,
 }
 
 impl Batching {
@@ -2228,6 +2423,7 @@ impl Batching {
         sends: 0,
         group: usize::MAX,
         heard: Heard::MayHaveLanded,
+        lag: 0,
     };
 }
 
@@ -2395,11 +2591,16 @@ fn seal_proof_failed(keys: &[SettlementKey]) {
 /// refused for room every time goes with the member's other seals sent
 /// again then ([`proved_alone`]); once such a proof of several may have
 /// reached GLOBAL, each of its seals goes alone for the rest of its epoch.
+/// A settlement an archive took is held from going again
+/// ([`settlement_held`]).
 pub fn note_archive_answer(
     member: &[u8; 32],
     seats: &[(Vec<u8>, u64, bool, bool)],
     answer: ArchiveAnswer,
 ) {
+    if answer == ArchiveAnswer::Taken {
+        note_settlements_taken(member, seats);
+    }
     let newest = seats.iter().map(|seat| seat.1).max().unwrap_or(0);
     let several = seats.len() > 1;
     if let Some(mut retries) = seal_retries_since(newest) {
@@ -2512,7 +2713,8 @@ fn plan_settlements(mut parts: Vec<PreparedSeat>) -> (Vec<Vec<PreparedSeat>>, Al
             };
             if entry.sends >= BATCHED_SETTLEMENT_SENDS {
                 entry.seats = entry.seats.min(entry.group.div_ceil(2).max(1));
-                entry.sends = 0;
+                // Sends a hold skipped past the count are of the halves.
+                entry.sends -= BATCHED_SETTLEMENT_SENDS;
             }
         }
     }
@@ -2636,7 +2838,8 @@ fn gather(
 /// alone at once, replacing any collected copy. A settlement sent alone is
 /// proved within [`SETTLEMENT_GATHER`], with the member's other settlements
 /// sent alone then ([`gather_settlement`]), even while a collection waits
-/// for its seat's part, which then goes without it ([`claim_settlements`]).
+/// for its seat's part, which then goes without it ([`claim_settlements`]);
+/// one an archive took is dropped while held ([`settlement_held`]).
 pub fn deliver(message: SeatMessage, publish: Publish) {
     let (member, start) = {
         let Ok(mut collections) = collections().lock() else {
@@ -2646,6 +2849,9 @@ pub fn deliver(message: SeatMessage, publish: Publish) {
             SeatMessage::Part(seat) if seat.solo => {
                 if seat.part.settles && !seat.part.seals {
                     drop(collections);
+                    if settlement_held(&seat.member, &seat.part.shard_filter, seat.part.epoch) {
+                        return;
+                    }
                     gather_settlement(seat, publish);
                     return;
                 }
@@ -3096,6 +3302,7 @@ mod tests {
     }
     use super::*;
     use quil_execution::global_intrinsic::storage_epoch_proof::SealedLeaf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn seat(shard: u8, sealed: usize, solo: bool) -> PreparedSeat {
         let leaf = SealedLeaf {
@@ -4661,7 +4868,7 @@ mod tests {
     }
 
     /// A settlement sent alone goes out each time its worker sends it again,
-    /// ten GLOBAL frames later: an archive drops a submission no frame
+    /// ten GLOBAL frames later: archives then dropped a submission no frame
     /// carried after ten frames, and a node that dropped a copy sent within
     /// 720 s of the last (46 to 57 frames at mainnet's pace on 2026-11-08)
     /// left every other one of its worker's sends unsent; the seat expired.
@@ -5309,6 +5516,319 @@ mod tests {
     /// still to make and of the settlements to prove alone.
     fn sent(seats: Vec<PreparedSeat>) -> Option<(Vec<u8>, Vec<u8>)> {
         batch_to_send(seats).map(|(kept, apart)| (shards_of(&kept), shards_of(&apart)))
+    }
+
+    /// A hold of a settlement an archive took ends at whichever comes first:
+    /// the view reaching [`SETTLEMENT_RESEND_FRAMES`] past the taking, a retry
+    /// interval, [`TAKEN_HOLD`] of wall time, and its window's closing
+    /// frames. Its last frame held and first frame free, for each.
+    #[test]
+    fn a_taken_settlements_hold_ends_at_the_view_a_retry_interval_and_the_closing_frames() {
+        let epoch = 1500;
+        let (from, until) =
+            quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let (at, retry) = (from + 5, crate::storage_snapshot::seal_retry_frames());
+        let closing = until - settle_closing_frames();
+        let end = |at, head, view, secs| hold_end(epoch, at, head, view, Duration::from_secs(secs));
+        assert_eq!(
+            (
+                end(at, at + 20, Some(at + 9), 1),
+                end(at, at + 20, Some(at + 10), 1)
+            ),
+            (None, Some(HoldEnd::ViewRefreshed)),
+            "HOLD-VIEW: the hold does not end exactly once the view could show the settlement recorded"
+        );
+        assert_eq!(
+            (
+                end(at, at + retry - 1, None, 1),
+                end(at, at + retry, Some(at), 1)
+            ),
+            (None, Some(HoldEnd::TimedOut)),
+            "HOLD-FRAMES: the hold does not end exactly a retry interval after the taking"
+        );
+        assert_eq!(
+            (end(at, at, None, 599), end(at, at, None, 600)),
+            (None, Some(HoldEnd::TimedOut)),
+            "HOLD-CLOCK: the hold does not end by the clock while GLOBAL's head stands still"
+        );
+        assert_eq!(
+            (
+                end(closing - 5, closing - 1, None, 1),
+                end(closing - 5, closing, None, 1)
+            ),
+            (None, Some(HoldEnd::Closing)),
+            "HOLD-CLOSING: the hold does not end at the window's closing frames"
+        );
+    }
+
+    /// This node's GLOBAL head, and the frame its committed view shows, as
+    /// the returned cells say.
+    fn progress_at(head: u64, view: u64) -> Arc<(AtomicU64, AtomicU64)> {
+        let cells = Arc::new((AtomicU64::new(head), AtomicU64::new(view)));
+        let read = cells.clone();
+        set_global_progress(Arc::new(move || {
+            (
+                Some(read.0.load(Ordering::SeqCst)),
+                Some(read.1.load(Ordering::SeqCst)),
+            )
+        }));
+        cells
+    }
+
+    /// Only a settlement an archive took is held: one refused for now, or
+    /// unanswered, goes again at its resend. Released, it goes once, and is
+    /// held again only once an archive takes it again.
+    #[test]
+    fn only_a_settlement_an_archive_took_is_held_and_a_release_lasts_until_it_is_taken_again() {
+        let epoch = 1500;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let progress = progress_at(from + 1, from);
+        let seats = settlements_of(61, &[(1, epoch), (2, epoch)]);
+        let member = seats[0].member;
+        let held = |shard: u8| settlement_held(&member, &[shard], epoch);
+        made_and_answered_each(
+            seats[1..].to_vec(),
+            &[ArchiveAnswer::RefusedForRoom, ArchiveAnswer::Unknown],
+        );
+        assert!(
+            !held(1) && !held(2),
+            "HOLD-REFUSED: a settlement no archive took is held"
+        );
+        made_and_answered(seats[..1].to_vec(), ArchiveAnswer::Taken);
+        progress.0.store(from + 11, Ordering::SeqCst);
+        assert!(
+            held(1) && held(1),
+            "HOLD-TAKEN: a settlement an archive took goes again before the view could show it"
+        );
+        assert!(!held(2), "HOLD-REFUSED: another seat's settlement is held");
+        progress.1.store(from + 11, Ordering::SeqCst);
+        assert!(
+            !held(1) && !held(1),
+            "HOLD-RELEASED: still owed in a view that could show it, the settlement does not go"
+        );
+        made_and_answered(seats[..1].to_vec(), ArchiveAnswer::Taken);
+        assert!(
+            held(1),
+            "HOLD-AGAIN: taken again, the settlement is not held again"
+        );
+    }
+
+    /// The sends a hold skipped count toward halving the settlement's
+    /// proofs: with its view still, a seat whose proofs GLOBAL refuses
+    /// leaves its peers as soon as it did when sent every ten frames.
+    #[test]
+    fn the_sends_a_hold_skipped_count_toward_halving_its_proofs() {
+        let epoch = 1500;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let progress = progress_at(from, from);
+        let seats = settlements_of(62, &[(1, epoch), (2, epoch)]);
+        let key = settlement_key(&seats[0]);
+        let member = seats[0].member;
+        assert_eq!(
+            made_and_answered(seats, ArchiveAnswer::Taken),
+            vec![vec![1, 2]],
+            "premise: one proof of both"
+        );
+        let sends = || batching().lock().unwrap()[&key].sends;
+        let before = sends();
+        progress.0.store(from + 10, Ordering::SeqCst);
+        assert!(settlement_held(&member, &[1], epoch), "premise: held");
+        progress.0.store(
+            from + crate::storage_snapshot::seal_retry_frames(),
+            Ordering::SeqCst,
+        );
+        assert!(!settlement_held(&member, &[1], epoch), "premise: released");
+        assert_eq!(
+            sends() - before,
+            3,
+            "HOLD-HALVING: the sends at 10, 20 and 30 frames the hold skipped do not count"
+        );
+    }
+
+    /// `seats`, sent at `sent` and taken there after `answered` frames, held
+    /// once due again and released at `release`, where they are sent again.
+    fn held_and_sent_again(
+        progress: &(AtomicU64, AtomicU64),
+        seats: &[PreparedSeat],
+        (sent, answered, release): (u64, u64, u64),
+    ) -> Vec<Vec<u8>> {
+        let held = || {
+            seats
+                .iter()
+                .filter(|seat| {
+                    settlement_held(&seat.member, &seat.part.shard_filter, seat.part.epoch)
+                })
+                .count()
+        };
+        progress.0.store(sent + answered, Ordering::SeqCst);
+        let proofs = made_and_answered(seats.to_vec(), ArchiveAnswer::Taken);
+        progress
+            .0
+            .store(sent + SETTLEMENT_RESEND_FRAMES, Ordering::SeqCst);
+        assert_eq!(held(), seats.len(), "premise: held once due again");
+        progress.0.store(release, Ordering::SeqCst);
+        progress.1.store(release, Ordering::SeqCst);
+        assert_eq!(held(), 0, "premise: released at {release}");
+        proofs
+    }
+
+    /// The sends counted of a settlement sent at 0, held and sent again at
+    /// each frame of `releases` after the last, the last included.
+    fn counted_through_holds(member: u8, releases: &[u64]) -> u32 {
+        let epoch = 1500;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let progress = progress_at(from, 0);
+        let seats = settlements_of(member, &[(1, epoch), (2, epoch)]);
+        let mut sent = from;
+        for &frames in releases {
+            progress.1.store(0, Ordering::SeqCst);
+            held_and_sent_again(&progress, &seats, (sent, 1, sent + frames));
+            sent += frames;
+        }
+        made_and_answered(seats.clone(), ArchiveAnswer::Taken);
+        let counted = batching().lock().unwrap()[&settlement_key(&seats[0])].sends;
+        counted - 1
+    }
+
+    /// A settlement taken a frame after it went and held counts, once sent
+    /// again, the sends due every ten frames from its first: counted from
+    /// the taking and rounded down, the one due at ten frames was lost.
+    #[test]
+    fn a_held_settlement_counts_the_sends_due_since_it_went() {
+        for (member, release) in [(71, 19), (72, 20), (73, 29), (74, 39), (75, 40)] {
+            assert_eq!(
+                u64::from(counted_through_holds(member, &[release])),
+                release / SETTLEMENT_RESEND_FRAMES,
+                "HOLD-COUNT: released {release} frames after its send, a settlement counts other sends than were due"
+            );
+        }
+    }
+
+    /// The frames a release comes after the last send due count in the next
+    /// hold: 19 frames each, three holds count five sends, not three.
+    #[test]
+    fn holds_carry_the_frames_their_releases_come_late() {
+        assert_eq!(
+            (
+                counted_through_holds(76, &[19, 19]),
+                counted_through_holds(77, &[19, 19, 19]),
+                counted_through_holds(78, &[11, 19, 11]),
+            ),
+            (3, 5, 4),
+            "HOLD-CARRY: holds in a row count other sends than were due in their frames"
+        );
+    }
+
+    /// Sends a hold skipped past the count that halves a settlement's proofs
+    /// count toward halving them again.
+    #[test]
+    fn sends_held_past_the_halving_count_toward_the_next() {
+        let progress = progress_at(0, 0);
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(1500);
+        let seats = settlements_of(79, &[(1, 1500), (2, 1500), (3, 1500), (4, 1500)]);
+        for _ in 1..BATCHED_SETTLEMENT_SENDS - 1 {
+            made_and_answered(seats.clone(), ArchiveAnswer::Taken);
+        }
+        // The fifth send; those due at 10, 20 and 30 frames were held.
+        let whole = held_and_sent_again(&progress, &seats, (from, 1, from + 40));
+        let halves = made_and_answered(seats.clone(), ArchiveAnswer::Taken);
+        assert_eq!(
+            (whole, halves),
+            (vec![vec![1, 2, 3, 4]], vec![vec![1, 2], vec![3, 4]]),
+            "premise: halved at its sixth send"
+        );
+        assert_eq!(
+            batching().lock().unwrap()[&settlement_key(&seats[0])].sends,
+            3,
+            "HOLD-SURPLUS: the sends held past the halving do not count toward the next"
+        );
+    }
+
+    /// Taken again while held, as by a copy still on its way, a settlement
+    /// keeps the sends held until then.
+    #[test]
+    fn a_settlement_taken_again_while_held_keeps_its_held_sends() {
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(1500);
+        let progress = progress_at(from + 1, 0);
+        let seats = settlements_of(80, &[(1, 1500), (2, 1500)]);
+        let (key, member) = (settlement_key(&seats[0]), seats[0].member);
+        made_and_answered(seats, ArchiveAnswer::Taken);
+        progress.0.store(from + 10, Ordering::SeqCst);
+        assert!(settlement_held(&member, &[1], 1500), "premise: held");
+        progress.0.store(from + 15, Ordering::SeqCst);
+        note_archive_answer(
+            &member,
+            &[(vec![1], 1500, false, true)],
+            ArchiveAnswer::Taken,
+        );
+        assert!(settlement_held(&member, &[1], 1500), "premise: held still");
+        progress.0.store(from + 30, Ordering::SeqCst);
+        progress.1.store(from + 30, Ordering::SeqCst);
+        assert!(!settlement_held(&member, &[1], 1500), "premise: released");
+        assert_eq!(
+            batching().lock().unwrap()[&key].sends,
+            3,
+            "HOLD-RETAKEN: the sends held before the settlement was taken again do not count"
+        );
+    }
+
+    /// [`a_refused_seat_holds_its_peers_back_less_than_their_window`] with
+    /// every send taken a frame later, held, and released 19 frames after
+    /// it: every settlement still goes alone before the closing frames.
+    #[test]
+    fn a_refused_seat_held_after_each_send_holds_its_peers_back_less_than_their_window() {
+        let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(1500);
+        let parts: Vec<(u8, u64)> = (0..109).map(|shard| (shard, 1500)).collect();
+        let seats = settlements_of(0xb8, &parts);
+        let closing = until - settle_closing_frames();
+        let mut sent = from + crate::storage_snapshot::seal_retry_frames();
+        let progress = progress_at(sent, 0);
+        let mut largest = 0;
+        while sent + 19 < closing {
+            progress.1.store(0, Ordering::SeqCst);
+            let proofs = held_and_sent_again(&progress, &seats, (sent, 1, sent + 19));
+            let most = proofs.iter().map(Vec::len).max().unwrap_or(0);
+            largest = largest.max(most);
+            if most == 1 {
+                break;
+            }
+            sent += 19;
+        }
+        assert!(
+            largest > 16,
+            "the settlements went in groups of {largest} at most: the test proves nothing"
+        );
+        let last = made_and_answered(seats, ArchiveAnswer::Taken);
+        assert!(
+            last.iter().all(|proof| proof.len() == 1),
+            "HOLD-WINDOW: settlements still went beside others at frame {sent}, {} frames before the closing ones",
+            closing - sent
+        );
+    }
+
+    /// The node drops a held settlement a worker sends it alone: a cluster
+    /// worker does not hear the archives' answers, its node does.
+    #[test]
+    fn the_node_drops_a_held_settlement_sent_alone() {
+        let epoch = 1500;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let progress = progress_at(from, from);
+        let seats = settlements_of(63, &[(1, epoch)]);
+        let member = seats[0].member;
+        made_and_answered(seats.clone(), ArchiveAnswer::Taken);
+        progress.0.store(from + 10, Ordering::SeqCst);
+        let gathering = || settlement_gathers().lock().unwrap().contains_key(&member);
+        deliver(SeatMessage::Part(seats[0].clone()), Arc::new(|_| {}));
+        assert!(
+            !gathering(),
+            "HOLD-NODE: the node proves and sends a settlement again while it is held"
+        );
+        progress.1.store(from + 10, Ordering::SeqCst);
+        deliver(SeatMessage::Part(seats[0].clone()), Arc::new(|_| {}));
+        assert!(
+            gathering(),
+            "HOLD-RELEASED: the node drops a settlement no longer held"
+        );
     }
 
     /// Committed GLOBAL state showing `member`'s settlements of `epoch` on

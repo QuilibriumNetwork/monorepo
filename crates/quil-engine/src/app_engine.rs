@@ -4563,6 +4563,15 @@ impl StorageEpochCheck {
                 std::time::Instant::now(),
             );
         }
+        // One an archive took is not sent again before this node's view could
+        // show it recorded. Due with its seal, it goes to the node, which
+        // drops it while held: this attempt is claimed for the seal.
+        if seal.is_none()
+            && (resend || attempt_due)
+            && crate::storage_epoch_batch::settlement_held(&member, shard, epoch)
+        {
+            return;
+        }
         let attempt = if resend {
             attempts.max(1)
         } else {
@@ -24954,10 +24963,10 @@ mod tests {
     }
 
     /// A settlement sent alone goes again every ten GLOBAL frames while its
-    /// slot shows it owed, and not sooner: an archive drops a submission no
-    /// frame carried after ten frames. Sent once a retry interval (48
-    /// frames), a settlement was in archives' mempools for about 50 of its
-    /// window's last 400 frames, and its seat expired (mainnet, 2026-11-08).
+    /// slot shows it owed, and not sooner. When archives dropped a submission
+    /// no frame carried after ten frames, one sent once a retry interval (48
+    /// frames) was in their mempools for about 50 of its window's last 400
+    /// frames, and its seat expired (mainnet, 2026-11-08).
     #[tokio::test]
     async fn a_settlement_sent_alone_goes_again_every_ten_global_frames_and_not_sooner() {
         let (engine, published, (from, _)) = engine_owing_a_settlement(5, true, true);
@@ -24977,6 +24986,45 @@ mod tests {
         assert_eq!(
             again, 2,
             "a settlement sent alone was not sent again ten GLOBAL frames later, while an archive dropped it: unsent"
+        );
+    }
+
+    /// A settlement an archive took is not sent again while this node's view
+    /// cannot show whether GLOBAL recorded it, and goes again a retry
+    /// interval later if the view still shows it owed: one went out four
+    /// times, each copy taken by every archive, while its node's view stood
+    /// still (devnet, 2026-11-21).
+    #[tokio::test]
+    async fn a_settlement_an_archive_took_waits_for_the_view_and_goes_again_at_the_timeout() {
+        use crate::storage_epoch_batch::{note_archive_answer, ArchiveAnswer};
+        let (engine, published, (from, _)) = engine_owing_a_settlement(5, false, false);
+        let retry = crate::storage_snapshot::seal_retry_frames();
+        let alone_at = from + retry;
+        settle_at(&engine, &[alone_at]);
+        let first = settlements_sent_alone(&published);
+        crate::storage_snapshot::note_global_frame(alone_at);
+        note_archive_answer(
+            &[1; 32],
+            &[(engine.filter.clone(), 5, false, true)],
+            ArchiveAnswer::Taken,
+        );
+        for frame in [alone_at + 10, alone_at + 20, alone_at + retry - 1] {
+            crate::storage_snapshot::note_global_frame(frame);
+            settle_at(&engine, &[frame]);
+        }
+        let held = settlements_sent_alone(&published);
+        crate::storage_snapshot::note_global_frame(alone_at + retry);
+        settle_at(&engine, &[alone_at + retry]);
+        let after = settlements_sent_alone(&published);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(first, 1, "premise: the settlement goes alone");
+        assert_eq!(
+            held, 1,
+            "TAKEN-RESENT: a settlement an archive took went again before the view could show it recorded"
+        );
+        assert_eq!(
+            after, 2,
+            "TAKEN-LOST: a settlement still owed a retry interval after an archive took it did not go again"
         );
     }
 
