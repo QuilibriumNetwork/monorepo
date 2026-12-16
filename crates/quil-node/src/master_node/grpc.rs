@@ -2770,6 +2770,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             settled_at(&state, member, filter, epoch)
         },
     ));
+    // One an archive took goes again only once that state could show it.
+    let (head, committed) = (clock_store.clone(), committed_global_frame.clone());
+    quil_engine::storage_epoch_batch::set_global_progress(Arc::new(move || {
+        (head.get_latest_frame_number(), committed())
+    }));
     let grpc_server = quil_rpc::GlobalRpcServer::new(
         Arc::new(cached_lookup),
     )

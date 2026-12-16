@@ -756,6 +756,11 @@ struct WindowTally {
     delivered_later: u64,
     /// The most sends one proof took ([`SubmitRetryQueue::count_send`]).
     max_sends: u64,
+    /// Sends an archive took of a proof one took before, and their bytes:
+    /// GLOBAL refuses each copy after the one it records, and a frame that
+    /// carries one spends those bytes.
+    duplicates: u64,
+    duplicate_bytes: u64,
     /// The last send no archive took: its refusals (`[<archive>: <reason>;
     /// ..]`), and whether every archive refused it for room.
     last_refusal: Option<(String, bool)>,
@@ -779,15 +784,19 @@ struct WindowTally {
 }
 
 impl WindowTally {
-    /// Count a send of a proof whose bytes have now gone `sends` times,
-    /// `first_taken` if this is the first of them an archive took
+    /// Count a send of a proof of `bytes` bytes, which have now gone `sends`
+    /// times, `first_taken` if this is the first of them an archive took
     /// ([`SubmitRetryQueue::count_send`]), answered by `delivery`.
-    fn count_send(&mut self, sends: u64, first_taken: bool, delivery: &Delivery) {
+    fn count_send(&mut self, sends: u64, first_taken: bool, bytes: usize, delivery: &Delivery) {
         self.sent += 1;
         if sends == 1 {
             self.proofs += 1;
         }
         self.max_sends = self.max_sends.max(sends);
+        if delivery.accepted > 0 && !first_taken {
+            self.duplicates += 1;
+            self.duplicate_bytes += bytes as u64;
+        }
         if first_taken {
             if sends == 1 {
                 self.delivered_first += 1;
@@ -1274,13 +1283,16 @@ impl SubmitRetryQueue {
                     $level!(epoch, window_end, published = t.published, folded = t.folded,
                         sent = t.sent, proofs = t.proofs, delivered_first = t.delivered_first,
                         delivered_later = t.delivered_later, max_sends = t.max_sends,
+                        duplicates = t.duplicates, duplicate_bytes = t.duplicate_bytes,
                         accepted = t.accepted, refused = t.refused,
                         refused_for_good = t.refused_for_good, undelivered = t.undelivered,
                         dropped = t.dropped, settled = t.settled, late = t.late, last_refusal, whose = t.whose(),
                         "storage epoch proofs of a window that ended: published by this node's workers (folded: sent again while \
                          the retry queue held their seats, so they went at its next round instead of at once), sends to the \
                          archives, distinct proofs sent, of them taken at their first send or only after more, the most sends \
-                         one proof took, sends an archive took, sends every archive refused for now or for good, proofs \
+                         one proof took, copies an archive took of a proof one took before and their bytes (a GLOBAL frame \
+                         that carries one spends them for nothing), sends an archive took, sends every archive refused for \
+                         now or for good, proofs \
                          undelivered when the window ended (late: handed over after it), proofs a full retry queue dropped, \
                          proofs not sent or dropped as they held a seat this node's view showed settled, closed or sealed \
                          (GLOBAL refuses them whole), the last refusal, and whose problem a loss is. Settlement shows in each \
@@ -1620,6 +1632,7 @@ fn resent(
     }
     if let Some(proof) = &pending[index].proof {
         note_answer(proof, delivery, false);
+        let bytes = pending[index].bytes.len();
         let (sends, first_taken) = queue.count_send(
             &proof_digest(&pending[index].bytes),
             proof.window_end,
@@ -1627,7 +1640,7 @@ fn resent(
             delivery.accepted > 0,
         );
         queue.tally(proof.window_end, |t| {
-            t.count_send(sends, first_taken, delivery);
+            t.count_send(sends, first_taken, bytes, delivery);
             if delivery.accepted > 0 {
                 t.accepted += 1;
             } else if delivery.retry > 0 {
@@ -2216,7 +2229,7 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 if unsent {
                     return;
                 }
-                t.count_send(sends, first_taken, &delivery);
+                t.count_send(sends, first_taken, bytes, &delivery);
                 if grpc_ok_count > 0 {
                     t.accepted += 1;
                 } else if resent {
@@ -2243,7 +2256,7 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 }
                 let superseded = self.retry_queue.delivered(proof);
                 info!(member, ?shards, ?epochs, bytes, accepted = grpc_ok_count, archives = archive_count,
-                    secs = started.elapsed().as_secs_f64(), window_end, %frames_left, superseded,
+                    duplicate = !first_taken, secs = started.elapsed().as_secs_f64(), window_end, %frames_left, superseded,
                     "storage epoch proof delivered");
             } else if queued && unsent {
                 info!(member, ?shards, ?epochs, bytes, archives = archive_count, refusals = %refusals(&delivery),
@@ -5685,6 +5698,37 @@ mod tests {
                 .iter()
                 .all(|field| has_field(&lines[0], field)),
             "TALLY-FIRST: proofs taken at their first send are not counted so: {lines:?}"
+        );
+    }
+
+    /// A copy an archive took of a proof one took before counts in its
+    /// window's line, with its bytes.
+    #[tokio::test]
+    async fn a_window_counts_the_copies_taken_of_a_proof_already_taken_and_their_bytes() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let logs = Logs::capture();
+        let (archive, counts) = counting_archive(Duration::ZERO).await;
+        let (_, view) = settled_view();
+        let transport = transport_to(Some(archive), view).await;
+        let proof = storage_proof_bundle(1, &[(24, 1604, false, true)], 64);
+        for _ in 0..3 {
+            let _ = transport.publish_prover_bundle(proof.clone()).await;
+        }
+        assert_eq!(
+            counts.taken.load(Ordering::SeqCst),
+            3,
+            "premise: every copy taken"
+        );
+        let window_end = StorageProofSubmission::of(&proof).unwrap().window_end;
+        transport.retry_queue.report_windows(Some(window_end));
+        let lines = window_lines(&logs);
+        let bytes = format!("duplicate_bytes={}", 2 * proof.len());
+        assert!(
+            lines.len() == 1
+                && ["proofs=1", "accepted=3", "duplicates=2", bytes.as_str()]
+                    .iter()
+                    .all(|field| has_field(&lines[0], field)),
+            "TALLY-DUPLICATES: copies of a proof already taken are not counted with their bytes: {lines:?}"
         );
     }
 
