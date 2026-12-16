@@ -547,7 +547,7 @@ fn a_seat_proof_a_proposal_refuses_frees_its_senders_seat() {
     );
 }
 
-/// A message that is not a canonical bundle, which a private proposal
+/// A bundle whose operation does not decode, which a private proposal
 /// discards, leaves the public mempool too: discarded from the proposal's
 /// copy alone, every later proposal copied and discarded it again.
 #[test]
@@ -557,10 +557,15 @@ fn a_malformed_input_a_proposal_discards_leaves_the_public_pool() {
     let parent = rig.deploy();
     rig.put(&parent);
     let context = rig.context(&parent);
-    let mut malformed = seat_settlement(1);
-    malformed.push(0);
+    // The bundle is canonical, its operation has a byte too many.
+    let mut malformed =
+        quil_execution::message_envelope::CanonicalMessageBundle::from_canonical_bytes(
+            &seat_settlement(1),
+        )
+        .unwrap();
+    malformed.requests[0].as_mut().unwrap().inner_bytes.push(0);
     assert_eq!(
-        send_seat_proof(&rig, malformed),
+        send_seat_proof(&rig, malformed.to_canonical_bytes().unwrap()),
         SubmitOutcome::Accepted,
         "the mempool holds a message it cannot decode"
     );

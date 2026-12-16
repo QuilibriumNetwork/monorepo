@@ -217,6 +217,11 @@ struct Passed {
 
 impl CollectedMessage {
     fn new(data: Vec<u8>) -> Self {
+        Self::keyed(message_key(&data), data)
+    }
+
+    /// `data`, whose [`message_key`] is `hash`.
+    fn keyed(hash: [u8; 32], data: Vec<u8>) -> Self {
         let mut checks = extract_shard_frame_checks(&data);
         let proof = !checks.is_empty();
         let shard = if checks.len() == 1 {
@@ -242,7 +247,7 @@ impl CollectedMessage {
             Class::Other
         };
         Self {
-            hash: message_key(&data),
+            hash,
             data,
             shard,
             proof,
@@ -1154,6 +1159,8 @@ pub(crate) fn carries_capacity_message(data: &[u8]) -> bool {
 /// requests without its timestamp, so a copy of the same requests sent again
 /// (a seal republished every minute, a header resent) is the same message and
 /// leaves with it. Nothing executes the timestamp. Anything else is its bytes.
+/// A bundle not in its canonical encoding has the key of the one it decodes
+/// to, so only [`admission_key`] decides what is held.
 fn message_key(data: &[u8]) -> [u8; 32] {
     use quil_execution::message_envelope::CanonicalMessageBundle;
     match CanonicalMessageBundle::from_canonical_bytes(data) {
@@ -1165,6 +1172,25 @@ fn message_key(data: &[u8]) -> [u8; 32] {
         }
         Err(_) => sha256(data),
     }
+}
+
+/// [`message_key`] of a message to admit, or `None` for a bundle that does not
+/// re-encode to its own bytes: bytes after its timestamp, or after a request's
+/// payload within the request's length. No GLOBAL leader carries one
+/// (`GlobalLeaderProvider::prove_next_state`), and every node encodes bundles
+/// canonically. The encoding the key is taken over is the one compared, so the
+/// check costs one comparison more than the key.
+fn admission_key(data: &[u8]) -> Option<[u8; 32]> {
+    use quil_execution::message_envelope::CanonicalMessageBundle;
+    let Ok(mut bundle) = CanonicalMessageBundle::from_canonical_bytes(data) else {
+        return Some(sha256(data));
+    };
+    // The key's encoding differs from the bundle's own only in the timestamp,
+    // its last eight bytes.
+    bundle.timestamp = 0;
+    let bytes = bundle.to_canonical_bytes().ok()?;
+    let body = bytes.len() - std::mem::size_of::<i64>();
+    (bytes.len() == data.len() && bytes[..body] == data[..body]).then(|| sha256(&bytes))
 }
 
 /// Maximum number of finalized message hashes retained for the
@@ -2971,6 +2997,8 @@ pub enum Refusal {
     /// arrived while every verification slot was taken, or while another
     /// copy's verdict was slow: only theirs are held unverified.
     VerifierBusy,
+    /// A message bundle not in its canonical encoding ([`admission_key`]).
+    NotCanonical,
 }
 
 impl Refusal {
@@ -3016,6 +3044,7 @@ impl Refusal {
             Self::AppliedSeatPart => "storage epoch proof seals or settles a seat part a finalized GLOBAL frame already applied, so GLOBAL refuses it whole",
             Self::WindowEnded => "storage epoch proof whose window ended by the next GLOBAL frame to finalize, so GLOBAL refuses it whole",
             Self::VerifierBusy => "shard frame not verifiable now: every verification slot is busy, and this node holds frames unverified only from active provers",
+            Self::NotCanonical => "message bundle not in its canonical encoding: bytes after its timestamp or inside a request",
         }
     }
 
@@ -5252,6 +5281,16 @@ impl MessageCollector {
             }
         }
 
+        // Before any lookup or verification: what is held has the bytes its
+        // key stands for.
+        let Some(key) = admission_key(&data) else {
+            tracing::debug!(
+                bytes = data.len(),
+                "message collector: submit refused — message bundle not in its canonical encoding"
+            );
+            return SubmitOutcome::Filtered(Refusal::NotCanonical);
+        };
+
         // Execution does not verify this op: only a message nothing else may
         // carry stops here. No duty, frame or reader waits on one, so refusing
         // it for good stalls nothing; a verifier that accepts one lifts this.
@@ -5260,7 +5299,7 @@ impl MessageCollector {
             return SubmitOutcome::Filtered(Refusal::InvalidAltShardUpdate);
         }
 
-        let mut message = CollectedMessage::new(data);
+        let mut message = CollectedMessage::keyed(key, data);
         if let Some(parts) = message.capacity.as_mut() {
             parts.share = capacity_share(&parts.member, sender);
         }
@@ -13553,6 +13592,50 @@ mod tests {
              genuine one, and {} remain held",
             carried.len(),
             mc.total_pending()
+        );
+    }
+
+    /// A bundle with bytes its decoder passes over is refused, after its
+    /// timestamp or inside a request; a copy differing only by timestamp is
+    /// still the same message.
+    #[test]
+    fn a_bundle_not_in_its_canonical_encoding_is_refused() {
+        let genuine = canonical_bundle();
+        let mc = MessageCollector::new();
+        let refused = SubmitOutcome::Filtered(Refusal::NotCanonical);
+        assert_eq!(
+            mc.add_message_outcome(1, with_a_byte_appended(&genuine)),
+            refused,
+            "NONCANONICAL HELD: a byte after the timestamp"
+        );
+        // The request's length counts one byte past its payload.
+        let request = &genuine[12..genuine.len() - 8];
+        let mut slack = genuine[..8].to_vec();
+        slack.extend_from_slice(&(request.len() as u32 + 1).to_be_bytes());
+        slack.extend_from_slice(request);
+        slack.push(0);
+        slack.extend_from_slice(&genuine[genuine.len() - 8..]);
+        assert_eq!(message_key(&slack), message_key(&genuine));
+        assert_eq!(
+            mc.add_message_outcome(1, slack),
+            refused,
+            "NONCANONICAL HELD: a byte inside a request"
+        );
+        assert_eq!(mc.total_pending(), 0);
+        assert!(!Refusal::NotCanonical.retryable());
+        assert_eq!(admission_key(&genuine), Some(message_key(&genuine)));
+        assert_eq!(
+            mc.add_message_outcome(1, genuine.clone()),
+            SubmitOutcome::Accepted
+        );
+        let mut later = genuine.clone();
+        let at = later.len() - 8;
+        later[at..].copy_from_slice(&2i64.to_be_bytes());
+        assert_eq!(mc.add_message_outcome(1, later), SubmitOutcome::Duplicate);
+        // Not a bundle at all: held by its bytes.
+        assert_eq!(
+            mc.add_message_outcome(1, b"other".to_vec()),
+            SubmitOutcome::Accepted
         );
     }
 

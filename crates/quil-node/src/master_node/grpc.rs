@@ -624,7 +624,7 @@ fn node_service_bind(configured: String, allow_remote: bool) -> NodeServiceBind 
 const SUBMIT_REFUSAL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The message collector's refusal reasons, as the summary names them.
-const SUBMIT_REFUSAL_NAMES: [&str; 14] = [
+const SUBMIT_REFUSAL_NAMES: [&str; 15] = [
     "prover_only",
     "unknown_shard",
     "rank_full",
@@ -639,6 +639,7 @@ const SUBMIT_REFUSAL_NAMES: [&str; 14] = [
     "window_ended",
     "seal_room_kept",
     "verifier_busy",
+    "not_canonical",
 ];
 
 fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usize {
@@ -666,6 +667,7 @@ fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usiz
         Refusal::ShareFull(_) => 2,
         Refusal::WindowEnded => 11,
         Refusal::VerifierBusy => 13,
+        Refusal::NotCanonical => 14,
     }
 }
 
@@ -840,7 +842,8 @@ fn log_submit_refusals(summary: &SubmitRefusalSummary, executed: u64, head: u64)
             latest_reason,
             "gRPC submits refused by the message collector since {window}: {counts}; submitters \
              are told why and retry awaiting_execution ones; unknown_shard and \
-             invalid_shard_frame are the senders' unless this node's execution trails its head"
+             invalid_shard_frame are the senders' unless this node's execution trails its head; \
+             not_canonical is always the sender's"
         );
     }
 }
@@ -8260,7 +8263,7 @@ mod rpc_bound_tests {
         assert_eq!(
             refusals.record(Refusal::InvalidShardFrame, "a".into(), start),
             Some(SubmitRefusalSummary {
-                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 capacity_full: 0,
                 latest_peer: "a".into(),
                 latest_reason: Refusal::InvalidShardFrame.reason(),
@@ -8281,13 +8284,43 @@ mod rpc_bound_tests {
                 start + SUBMIT_REFUSAL_REPORT_INTERVAL
             ),
             Some(SubmitRefusalSummary {
-                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 capacity_full: 0,
                 latest_peer: "b".into(),
                 latest_reason: Refusal::RankFull.reason(),
                 since_previous: Some(SUBMIT_REFUSAL_REPORT_INTERVAL),
             })
         );
+    }
+
+    /// A bundle not in its canonical encoding is counted in a slot of its
+    /// own, and its sender is told why and not to send it again.
+    #[test]
+    fn a_noncanonical_bundle_is_counted_and_its_sender_told() {
+        use quil_engine::message_collector::{MessageCollector, SubmitOutcome};
+        use quil_execution::message_envelope::CanonicalMessageBundle;
+        let mut bytes = CanonicalMessageBundle {
+            requests: vec![None],
+            timestamp: 1,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        bytes.push(0);
+        let outcome = MessageCollector::new().add_message_outcome(1, bytes);
+        let SubmitOutcome::Filtered(refusal) = outcome else {
+            panic!("NONCANONICAL HELD: {outcome:?}");
+        };
+        let summary = SubmitRefusals::new()
+            .record(refusal, "a".into(), Instant::now())
+            .expect("the first refusal is logged");
+        let slot = SUBMIT_REFUSAL_NAMES
+            .iter()
+            .position(|name| *name == "not_canonical")
+            .unwrap();
+        assert_eq!(summary.counts[slot], 1);
+        assert_eq!(summary.counts.iter().sum::<u64>(), 1);
+        assert!(submit_refusal_reason(refusal, 5, 6, 7).contains("not in its canonical encoding"));
+        assert!(!refusal.retryable());
     }
 
     /// What one refusal over `share` comes to: the slot it is counted in, and
