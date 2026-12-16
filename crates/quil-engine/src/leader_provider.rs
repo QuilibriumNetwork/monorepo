@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use quil_consensus::leader_provider::LeaderProvider;
 use quil_consensus::models::{Identity, State};
+use quil_execution::global_intrinsic::storage_epoch_proof::refusal_lasts_from;
 use quil_types::consensus::{DifficultyAdjuster, ProverRegistry};
 use quil_types::crypto::{FrameProver, InclusionProver, Signer};
 use quil_types::error::{QuilError, Result};
@@ -101,10 +102,11 @@ struct RejectedMessages {
     copies: std::collections::HashMap<[u8; 32], CopyRefusal>,
     #[cfg(test)]
     reused: usize,
-    /// Messages whose validation reports this node unable to judge them
+    /// Messages whose validation a test decides: refused for the text given,
+    /// or reported beyond this node to judge
     /// ([`GlobalLeaderProvider::hold_unverifiable`]).
     #[cfg(test)]
-    unverifiable: std::collections::HashSet<[u8; 32]>,
+    staged: std::collections::HashMap<[u8; 32], Option<String>>,
 }
 
 /// GLOBAL frames a seal copy's refusal stands while the sources of the seals
@@ -132,10 +134,13 @@ impl RejectedMessages {
         self.context = context;
     }
 
-    /// A test made validation report this node unable to judge `hash`.
+    /// What a test made validation of `hash` report.
     #[cfg(test)]
-    fn unverifiable(&self, hash: &[u8; 32]) -> bool {
-        self.unverifiable.contains(hash)
+    fn staged(&self, hash: &[u8; 32]) -> Option<QuilError> {
+        Some(match self.staged.get(hash)? {
+            Some(reason) => QuilError::InvalidArgument(reason.clone()),
+            None => QuilError::ExecutionUnavailable("a test holds it unverifiable".into()),
+        })
     }
 
     fn refused(&mut self, hash: &[u8; 32]) -> Option<String> {
@@ -743,9 +748,10 @@ fn reason_bucket(error: &str) -> String {
 /// yet be abandoned. So a message whose seat parts `applied_of` reads all
 /// sit above both that frame and the finalized one stays in the mempool,
 /// until that frame finalizes ([`MessageCollector::learn_published`]) or
-/// is abandoned and the message validates. Every other message leaves it
-/// ([`MessageCollector::remove_refused`]), and the parts at or below both
-/// are learned ([`MessageCollector::learn_committed`]): they re-teach a
+/// is abandoned and the message validates. Every other message leaves it,
+/// none remembered as refused: those refused for good left before
+/// ([`MessageCollector::remove_refused`]). The parts at or below both
+/// are learned ([`MessageCollector::learn_committed`]), which re-teaches a
 /// mempool that restarted and never saw those frames applied. A leader
 /// over the mempool itself (`mempool` `None`) drops all of `invalid`.
 pub(crate) fn release_applied(
@@ -769,9 +775,9 @@ pub(crate) fn release_applied(
                 })
                 .map(|(raw, _)| raw.clone())
                 .collect();
-            mempool.learn_committed(&parts, base) + mempool.remove_refused(&leaving)
+            mempool.learn_committed(&parts, base) + mempool.remove_counted(&leaving)
         }
-        None => collector.learn_committed(&parts, u64::MAX) + collector.remove_refused(invalid),
+        None => collector.learn_committed(&parts, u64::MAX) + collector.remove_counted(invalid),
     }
 }
 
@@ -907,10 +913,18 @@ impl GlobalLeaderProvider {
         let hash = <[u8; 32]>::from(Sha256::digest(raw));
         let mut rejected = self.rejected.lock().unwrap();
         if unverifiable {
-            rejected.unverifiable.insert(hash);
+            rejected.staged.insert(hash, None);
         } else {
-            rejected.unverifiable.remove(&hash);
+            rejected.staged.remove(&hash);
         }
+    }
+
+    /// Make validation refuse `raw` for `reason`.
+    #[cfg(test)]
+    pub(crate) fn refuse_for(&self, raw: &[u8], reason: &str) {
+        let hash = <[u8; 32]>::from(Sha256::digest(raw));
+        let staged = Some(reason.to_string());
+        self.rejected.lock().unwrap().staged.insert(hash, staged);
     }
 
     /// How many messages were dropped on a remembered refusal.
@@ -976,11 +990,10 @@ impl GlobalLeaderProvider {
     /// and the public collector it copied. Dropped from the copy alone, a
     /// message stayed held for every later proposal to copy and drop again,
     /// a storage epoch proof with its sender's seat to its window's end.
-    /// Each collector remembers them as refused for its share-full line.
     fn drop_messages(&self, raw: &[Vec<u8>]) {
-        self.message_collector.remove_refused(raw);
+        self.message_collector.remove(raw);
         if let Some((mempool, _)) = &self.mempool {
-            mempool.remove_refused(raw);
+            mempool.remove(raw);
         }
     }
 
@@ -1743,6 +1756,14 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 // With each message's collection index, to restore that order.
                 let mut valid: Vec<(usize, Vec<u8>)> = Vec::with_capacity(handoff.remaining());
                 let mut invalid: Vec<Vec<u8>> = Vec::new();
+                // Those of them no later frame accepts, judged over the frame
+                // `final_frame` at the latest: the published base of an
+                // execution branch, whose own frames may be abandoned.
+                let mut refused_for_good: Vec<Vec<u8>> = Vec::new();
+                let final_frame = match &self.mempool {
+                    Some((_, base)) => *base,
+                    None => frame_number.saturating_sub(1),
+                };
                 // Categorized drop breakdown: `"<msg_type> :: <reason>" -> count`,
                 // logged with the summary below. The per-message reason is otherwise
                 // debug-only, hiding WHICH message types + reasons dominate the drops
@@ -1878,15 +1899,12 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                     }
                     let started = std::time::Instant::now();
                     #[cfg(test)]
-                    let unverifiable = self.rejected.lock().unwrap().unverifiable(&hash);
+                    let staged = self.rejected.lock().unwrap().staged(&hash);
                     #[cfg(not(test))]
-                    let unverifiable = false;
-                    let outcome = if unverifiable {
-                        Err(QuilError::ExecutionUnavailable(
-                            "a test holds it unverifiable".into(),
-                        ))
-                    } else {
-                        validator.validate_message(frame_number, &global_addr, &raw)
+                    let staged = None;
+                    let outcome = match staged {
+                        Some(error) => Err(error),
+                        None => validator.validate_message(frame_number, &global_addr, &raw),
                     };
                     let ms = started.elapsed().as_millis() as u64;
                     let entry = validation_ms
@@ -1925,6 +1943,9 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         Err(e) => {
                             let error = e.to_string();
                             crate::storage_proof_refusal::note(frame_number, &raw, &error);
+                            if refusal_lasts_from(&error).is_some_and(|from| from <= final_frame) {
+                                refused_for_good.push(raw.clone());
+                            }
                             let reason = reason_bucket(&error);
                             *drop_reasons
                                 .entry(format!("{} :: {}", msg_type(&raw), reason))
@@ -2137,6 +2158,11 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         .map(|(k, n)| format!("{n}× {k}"))
                         .collect::<Vec<_>>()
                         .join(" | ");
+                    let mempool = match &self.mempool {
+                        Some((mempool, _)) => mempool,
+                        None => &self.message_collector,
+                    };
+                    let left_for_good = mempool.remove_refused(&refused_for_good, final_frame);
                     let left_mempool = release_applied(
                         &self.message_collector,
                         self.mempool
@@ -2153,7 +2179,8 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         } else {
                             "global mempool"
                         },
-                        left_mempool,
+                        left_mempool = left_mempool + left_for_good,
+                        refused_for_good = refused_for_good.len(),
                         by_reason = %by_reason,
                         "dropped protocol-invalid messages",
                     );

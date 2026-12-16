@@ -18,7 +18,7 @@ pub(super) const EPOCH: u64 = 1478;
 pub(super) const LEN: usize = 650_000;
 
 /// Member `id`'s address.
-fn member(id: u32) -> [u8; 32] {
+pub(super) fn member(id: u32) -> [u8; 32] {
     let mut member = [0u8; 32];
     member[..4].copy_from_slice(&id.to_be_bytes());
     member

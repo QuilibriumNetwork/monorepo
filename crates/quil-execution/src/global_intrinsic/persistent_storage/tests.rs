@@ -121,9 +121,10 @@ fn certified_labels_do_not_skip_fresh_possession_or_allow_double_use() {
         opened: Vec::new(),
     };
     let bytes = prove(&claim, &[witness.clone()]).unwrap();
+    let uncertified = verify(&claim, &bytes, &|_| Ok(None)).unwrap_err();
     assert!(
-        verify(&claim, &bytes, &|_| Ok(None)).is_err(),
-        "a local flag cannot certify labels"
+        !uncertified.lasting,
+        "a local flag cannot certify labels, a later certificate does: {uncertified}"
     );
     let state = state();
     let cert = root.certificate(32);
@@ -149,13 +150,18 @@ fn certified_labels_do_not_skip_fresh_possession_or_allow_double_use() {
     assert!(check(&state, &duplicate, &packet).is_err());
     let mut bad = bytes.clone();
     bad.push(0);
-    assert!(verify(&claim, &bad, &|_| Ok(Some(cert))).is_err());
+    let trailing = verify(&claim, &bad, &|_| Ok(Some(cert))).unwrap_err();
+    assert!(trailing.lasting, "{trailing}");
     let mut bad = bytes.clone();
     bad[7] ^= 1;
     assert!(verify(&claim, &bad, &|_| Ok(Some(cert))).is_err());
     let mut changed = cert;
     changed.columns[0] ^= 1;
-    assert!(verify(&claim, &bytes, &|_| Ok(Some(changed))).is_err());
+    // The certificate of a branch another may replace, or a lookup that
+    // failed, says nothing of the proof.
+    let changed = verify(&claim, &bytes, &|_| Ok(Some(changed)));
+    let unread = verify(&claim, &bytes, &|_| Err("unread".into()));
+    assert!(!changed.unwrap_err().lasting && !unread.unwrap_err().lasting);
     quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1501));
     assert!(verify(&claim, &bytes, &|_| Ok(Some(cert))).is_err());
     gates(false);
@@ -719,7 +725,11 @@ fn epoch_proof_fresh_certificates_count_against_the_cap() {
     let (member, _) = member_at(&state, 41, 0, 8);
     let (claim, bytes, cert) = fresh_epoch_proof(member);
     let refused = check(&state, &claim, &bytes).unwrap_err();
-    assert!(refused.contains("certified sectors"), "{refused}");
+    assert!(refused.what.contains("certified sectors"), "{refused}");
+    assert!(
+        !refused.lasting,
+        "a member's count of certificates may fall"
+    );
     hold(&state, member, 7);
     let records = check(&state, &claim, &bytes).unwrap();
     assert_eq!(records.len(), 3, "certificate, count and usage");
@@ -740,7 +750,7 @@ fn epoch_proof_fresh_certificates_keep_the_floor() {
     let (claim, bytes, _) = fresh_epoch_proof(member);
     quil_types::consensus::set_min_sector_nodes_for_thread(Some(64));
     let refused = check(&state, &claim, &bytes).unwrap_err();
-    assert!(refused.contains("64-node floor"), "{refused}");
+    assert!(refused.what.contains("64-node floor"), "{refused}");
     gates(false);
 }
 
@@ -1060,6 +1070,7 @@ fn new_profiles_are_gated_and_known_legacy_capacity_survives_profile_changes() {
         let bytes = prove(&claim, &[witness]).unwrap();
         assert!(verify(&claim, &bytes, &|_| Ok(None))
             .unwrap_err()
+            .what
             .contains("not activated"));
         quil_types::consensus::set_storage_seal_profile_for_thread(Some(profile));
         assert_eq!(
