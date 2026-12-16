@@ -3,8 +3,13 @@
 //! the rest collected, and a voter refuses more from the proof cap frame.
 //! The tests of a leader and a voter use no name the cap adds.
 use super::proof_backlog_tests::{busy_voter, proposal, BusyVoter};
-use super::shield_hold_tests::{bundle, half, rig, turn, Proofs, Rig};
-use quil_execution::token_engine::{TYPE_LATTICE_SHIELD, TYPE_LATTICE_TRANSACTION};
+use super::shield_hold_tests::{
+    bundle, formed_batch_shield_with, formed_shield, formed_shield_with, half, rig, turn, Proofs,
+    Rig,
+};
+use quil_execution::token_engine::{
+    TYPE_LATTICE_MINT_CLAIM, TYPE_LATTICE_SHIELD, TYPE_LATTICE_TRANSACTION,
+};
 use quil_types::consensus::{ProverAllocationInfo, ProverInfo, ProverStatus};
 use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
 
@@ -78,6 +83,12 @@ fn anchor_at(rig: &Rig, frame: u64) {
         seniority: 0,
         delegate_address: vec![],
     });
+    global_frame(rig, frame);
+    assert_eq!(rig.leader.committee_anchor_gfn(), frame, "setup: anchor");
+}
+
+/// Store GLOBAL frame `frame`, the latest.
+fn global_frame(rig: &Rig, frame: u64) {
     let store = &rig.leader.global_anchor_store;
     let txn = store.new_transaction(false).unwrap();
     store
@@ -94,7 +105,6 @@ fn anchor_at(rig: &Rig, frame: u64) {
         )
         .unwrap();
     txn.commit().unwrap();
-    assert_eq!(rig.leader.committee_anchor_gfn(), frame, "setup: anchor");
 }
 
 /// Of 65 collected bundles with one proof each, a leader proposes 64. The
@@ -282,4 +292,209 @@ fn a_voter_takes_any_proofs_below_the_proof_cap_frame() {
         Ok(()),
         "VOTER-GATE: refused below the frame"
     );
+}
+
+/// The `n`th bundle of `count` requests that carry no proof, of a type the
+/// frame's encoding keeps whole, so a finalized frame's copy matches it.
+fn proofless(n: u32, count: usize) -> Vec<u8> {
+    bundle(
+        (0..count as u32)
+            .map(|i| {
+                let mut inner = TYPE_LATTICE_MINT_CLAIM.to_be_bytes().to_vec();
+                inner.extend_from_slice(b"QCT3MC\0\x02");
+                inner.extend_from_slice(&[0; 32]);
+                inner.extend_from_slice(&quil_execution::domains::QUIL_TOKEN);
+                inner.extend_from_slice(&n.to_be_bytes());
+                inner.extend_from_slice(&i.to_be_bytes());
+                inner
+            })
+            .collect(),
+    )
+}
+
+/// The canonical bytes of each bundle the leader proposes in its turn at
+/// `rank`, which then leave the pool as a finalized frame's do.
+fn taken(rig: &Rig, rank: u64) -> Vec<Vec<u8>> {
+    proposed(rig, rank);
+    let taken: Vec<Vec<u8>> = rig
+        .leader
+        .frame_requests
+        .lock()
+        .unwrap()
+        .values()
+        .flatten()
+        .map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).unwrap())
+        .collect();
+    rig.collector.mark_finalized(&taken);
+    taken
+}
+
+/// What a leader proposes over its turns at `ranks`, each more than the
+/// collector's retention after the last, of `bundles` one peer relayed.
+fn taken_over(ranks: &[u64], bundles: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+    let rig = rig(half(false), Proofs::Unconfigured);
+    for bundle in bundles {
+        assert!(rig
+            .collector
+            .add_message_newest_by(bundle.clone(), b"a relay"));
+    }
+    let turns: Vec<Vec<Vec<u8>>> = ranks.iter().map(|rank| taken(&rig, *rank)).collect();
+    assert!(
+        turns.iter().flatten().all(|taken| bundles.contains(taken)),
+        "setup: a frame's copy of a bundle is the collected one, so finalizing it removes it"
+    );
+    turns
+}
+
+/// More proofs than two proposals take, and a leader whose turns are 19
+/// ranks apart: each turn proposes the next 64 in the order they arrived,
+/// and none ages out between the turns.
+#[tokio::test]
+async fn bundles_past_the_proofs_wait_for_turns_far_apart() {
+    let bundles: Vec<Vec<u8>> = (0..130)
+        .map(|n| bundle(vec![carrier(TRANSFER, n)]))
+        .collect();
+    let turns = taken_over(&[1, 20, 39], &bundles);
+    assert_eq!(
+        turns.iter().map(Vec::len).collect::<Vec<_>>(),
+        [64, 64, 2],
+        "CARRY-UNITS: a bundle past the proofs aged out between two turns"
+    );
+    assert!(
+        turns.concat() == bundles,
+        "CARRY-UNITS: bundles proposed out of order"
+    );
+}
+
+/// The same for bundles past the bundles and requests a frame may carry.
+#[tokio::test]
+async fn bundles_past_the_items_wait_for_turns_far_apart() {
+    let more_than_half = crate::frame_bound::MAX_COLLECTED_ITEMS / 2 + 1;
+    let bundles: Vec<Vec<u8>> = (0..3).map(|n| proofless(n, more_than_half)).collect();
+    let turns = taken_over(&[1, 20, 39], &bundles);
+    assert_eq!(
+        turns.iter().map(Vec::len).collect::<Vec<_>>(),
+        [1, 1, 1],
+        "CARRY-ITEMS: a bundle past the items aged out between two turns"
+    );
+    assert!(
+        turns.concat() == bundles,
+        "CARRY-ITEMS: bundles proposed out of order"
+    );
+}
+
+/// Bundles that different limits hold back in one turn keep the order they
+/// arrived in: the next turn proposes them in it.
+#[tokio::test]
+async fn what_two_limits_hold_back_keeps_its_order() {
+    let more_than_half = crate::frame_bound::MAX_COLLECTED_ITEMS / 2 + 1;
+    let mut bundles: Vec<Vec<u8>> = (0..2).map(|n| proofless(n, more_than_half)).collect();
+    bundles.extend((0..66).map(|n| bundle(vec![carrier(TRANSFER, n)])));
+    let turns = taken_over(&[1, 2], &bundles);
+    assert_eq!(
+        turns.iter().map(Vec::len).collect::<Vec<_>>(),
+        [65, 3],
+        "setup: the first turn holds one bundle for its items and two for their proofs"
+    );
+    assert!(
+        turns[1] == [&bundles[1..2], &bundles[66..]].concat(),
+        "CARRY-ORDER: what two limits held back changed places"
+    );
+}
+
+/// A bundle past the cap whose proofs this node has not verified, ahead of
+/// another: from the proof cap frame it is dropped before it can take the
+/// verification budget, and the other rides the same proposal.
+#[tokio::test]
+async fn a_bundle_past_the_cap_takes_no_verification_budget() {
+    cap_from(100);
+    let rig = rig(half(false), Proofs::Accepting);
+    anchor_at(&rig, 100);
+    // Measure what an operation of this size takes to verify here, so that
+    // one is known to fit the budget and 65 are not.
+    let measured = formed_shield(&rig);
+    let size = measured.len();
+    let manager = rig.leader.execution_engine.clone().unwrap();
+    manager.preverify_bundles(&[(
+        quil_execution::domains::QUIL_TOKEN.to_vec(),
+        bundle(vec![measured]),
+    )]);
+    let budget = manager.token_verification_budget().unwrap();
+    assert!(
+        quil_execution::ExecutionEngineManager::verification_known_to_fit(size, budget)
+            && quil_execution::ExecutionEngineManager::estimated_verify_secs(size) * 65.0 > budget,
+        "setup: one operation fits the budget of {budget} s and 65 do not"
+    );
+    // Copies of one shield told apart by their proofs, each of which costs
+    // a verification: the collector takes one statement per coin.
+    let shield = |n: u8| formed_shield_with(&rig, 2, &[n]);
+    let large = bundle((1..=65).map(shield).collect());
+    assert_eq!(
+        manager
+            .unverified_confidential_operations(&[(
+                quil_execution::domains::QUIL_TOKEN.to_vec(),
+                large.clone(),
+            )])
+            .len(),
+        65,
+        "setup: each operation of the large bundle is still to verify"
+    );
+    assert!(rig.collector.add_message(0, large));
+    // One bundle behind it: a proposal takes the first of any cost, so a
+    // loaded host that measured a slow verification changes nothing.
+    assert!(rig.collector.add_message(0, bundle(vec![shield(101)])));
+    assert_eq!(
+        proposed(&rig, 1),
+        [1],
+        "EARLY-DROP: a bundle members refuse delayed the bundle behind it"
+    );
+    assert_eq!(rig.collector.total_pending(), 1);
+}
+
+/// A well-formed bundle of nine batch shields: 72 proof units.
+fn nine_batch_shields(rig: &Rig) -> Vec<u8> {
+    use quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES;
+    bundle(
+        (0..9)
+            .map(|n| formed_batch_shield_with(rig, [5; IDENTITY_BYTES], &[n]))
+            .collect(),
+    )
+}
+
+/// Once this node can only anchor proposals at the proof cap frame and
+/// past it, an arriving bundle past the cap is neither collected nor
+/// queued for verification.
+#[tokio::test]
+async fn a_bundle_past_the_cap_is_refused_on_arrival() {
+    cap_from(100);
+    let mut rig = rig(half(false), Proofs::Absent);
+    global_frame(&rig, 104);
+    let large = nine_batch_shields(&rig);
+    rig.engine.handle_prover_message(&large);
+    let seen = crate::admission_verify::arrival(&crate::admission_verify::digest(&large));
+    assert!(
+        rig.collector.total_pending() == 0 && seen.is_none(),
+        "ARRIVAL: a bundle no proposal can carry was taken: {} collected, {seen:?}",
+        rig.collector.total_pending()
+    );
+}
+
+/// While this node can still anchor a proposal below the proof cap frame,
+/// an arriving bundle past the cap is taken as before, and proposed at such
+/// an anchor.
+#[tokio::test]
+async fn a_bundle_past_the_cap_still_arrives_below_the_frame() {
+    cap_from(100);
+    let mut rig = rig(half(false), Proofs::Unconfigured);
+    anchor_at(&rig, 99);
+    global_frame(&rig, 103);
+    assert_eq!(rig.leader.committee_anchor_gfn(), 99, "setup: anchor");
+    let large = bundle((0..65).map(|n| carrier(TRANSFER, n)).collect());
+    rig.engine.handle_prover_message(&large);
+    assert_eq!(
+        rig.collector.total_pending(),
+        1,
+        "ARRIVAL-GATE: refused while a proposal could carry it"
+    );
+    assert_eq!(proposed(&rig, 1), [65]);
 }

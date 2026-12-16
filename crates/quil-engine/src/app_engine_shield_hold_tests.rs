@@ -28,6 +28,9 @@ pub(super) enum Proofs {
     /// A policy over a worker that rejects a proof holding
     /// [`REFUTED_PROOF`] and fails on any other, giving it no verdict.
     Refuting,
+    /// A policy over a worker that accepts any proof after 0.3 s, one at a
+    /// time.
+    Accepting,
 }
 
 /// What a proof holds for the [`Proofs::Refuting`] worker to reject it.
@@ -92,6 +95,12 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
                 .unwrap()
                 .with_concurrency(8)
                 .unwrap()
+        } else if proofs == Proofs::Accepting {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("accepting-worker");
+            std::fs::write(&script, "#!/bin/sh\ncat > /dev/null\nsleep 0.3\nexit 80\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            WorkerVerifier::new(script, 1, std::time::Duration::from_secs(30)).unwrap()
         } else if proofs == Proofs::Busy {
             let path = dir.join("slots");
             let worker = worker
@@ -245,13 +254,13 @@ fn junk_transfer(n: u64, pad: usize) -> Vec<u8> {
 /// signed by that key. Its proof is not valid, as a replayed one's is not.
 /// A coin's content address is a BN254 element (big-endian, below
 /// `0x3064..`), so every legacy coin lies in `half(false)`.
-fn formed_shield(rig: &Rig) -> Vec<u8> {
+pub(super) fn formed_shield(rig: &Rig) -> Vec<u8> {
     formed_shield_with(rig, 2, &[])
 }
 
 /// [`formed_shield`] of the same coin and key, its statement told apart by
 /// `opening` (its output's opening seed) and its proof by `proof_tail`.
-fn formed_shield_with(rig: &Rig, opening: u8, proof_tail: &[u8]) -> Vec<u8> {
+pub(super) fn formed_shield_with(rig: &Rig, opening: u8, proof_tail: &[u8]) -> Vec<u8> {
     use quil_lattice_ct::confidential::{
         relation::membership::IDENTITY_BYTES,
         shield::{Shield, ShieldStatement},
@@ -412,7 +421,7 @@ pub(super) fn bundle(requests: Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 /// `count` requests of a type no converter reads, told apart by `n`.
-fn unconverted(n: u32, count: usize) -> Vec<Vec<u8>> {
+pub(super) fn unconverted(n: u32, count: usize) -> Vec<Vec<u8>> {
     (0..count as u32)
         .map(|i| {
             let mut inner = 0x0000_0201u32.to_be_bytes().to_vec();
