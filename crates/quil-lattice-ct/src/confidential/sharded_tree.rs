@@ -355,6 +355,20 @@ pub fn subtree_paths(
     leaves: &[(u64, Node)],
     targets: &[u64],
 ) -> Result<(Node, Vec<AuthPath>), TreeError> {
+    subtree_paths_from(context, level, leaves, |leaf| Ok(leaf.clone()), targets)
+}
+
+/// [`subtree_paths`] over leaves in the caller's own form: `decode` turns
+/// one into its node as the fold reaches it, so a caller holding packed
+/// leaves never has them all unpacked at once. An error from it ends the
+/// fold.
+pub fn subtree_paths_from<L>(
+    context: &[u8; 32],
+    level: usize,
+    leaves: &[(u64, L)],
+    decode: impl Fn(&L) -> Result<Node, TreeError>,
+    targets: &[u64],
+) -> Result<(Node, Vec<AuthPath>), TreeError> {
     if level > MAX_DEPTH {
         return Err(TreeError::Depth);
     }
@@ -378,26 +392,28 @@ pub fn subtree_paths(
             right: vec![false; level],
         })
         .collect();
-    let root = fold_range(&key, &zeros, leaves, level, 0, targets, &mut paths);
+    let root = fold_range(&key, &zeros, leaves, &decode, level, 0, targets, &mut paths)?;
     Ok((root, paths))
 }
 
 /// The node `level` levels up whose leaves start at `base`, recording each
 /// target's sibling at the level below on the way back up.
-fn fold_range(
+#[allow(clippy::too_many_arguments)] // one recursion's state, split nowhere else
+fn fold_range<L>(
     key: &MembershipKey,
     zeros: &[Node],
-    leaves: &[(u64, Node)],
+    leaves: &[(u64, L)],
+    decode: &impl Fn(&L) -> Result<Node, TreeError>,
     level: usize,
     base: u64,
     targets: &[u64],
     paths: &mut [AuthPath],
-) -> Node {
+) -> Result<Node, TreeError> {
     if leaves.is_empty() {
-        return zeros[level].clone();
+        return Ok(zeros[level].clone());
     }
     if level == 0 {
-        return leaves[0].1.clone();
+        return decode(&leaves[0].1);
     }
     let middle = base + (1u64 << (level - 1));
     let split = leaves.partition_point(|(index, _)| *index < middle);
@@ -405,20 +421,22 @@ fn fold_range(
         key,
         zeros,
         &leaves[..split],
+        decode,
         level - 1,
         base,
         targets,
         paths,
-    );
+    )?;
     let right = fold_range(
         key,
         zeros,
         &leaves[split..],
+        decode,
         level - 1,
         middle,
         targets,
         paths,
-    );
+    )?;
     for (target, path) in targets.iter().zip(paths.iter_mut()) {
         if *target >= base && *target - base < (1u64 << level) {
             let is_right = *target >= middle;
@@ -430,7 +448,7 @@ fn fold_range(
             };
         }
     }
-    key.parent(&left, &right)
+    Ok(key.parent(&left, &right))
 }
 
 /// The whole application's tree, built from every shard's coins. Used by a

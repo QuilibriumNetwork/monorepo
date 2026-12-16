@@ -460,13 +460,13 @@ impl SubtreeLookup {
 }
 
 /// A scanned coin under a subtree a witness rebuild needs: its packed leaf
-/// and what places it.
-#[derive(Clone)]
+/// and what places it. The leaf (4,864 bytes) is boxed, so ordering and
+/// regrouping the coins moves no leaf.
 struct KeptCoin {
     subtree: usize,
     position: u64,
     frame: u64,
-    leaf: [u8; quil_lattice_ct::confidential::relation::membership::NODE_BYTES],
+    leaf: Box<[u8; quil_lattice_ct::confidential::relation::membership::NODE_BYTES]>,
 }
 
 /// The coins a subtree's report covers, from the scanned coins under it.
@@ -674,7 +674,9 @@ async fn hash_kept(
                 subtree,
                 position: coin.position,
                 frame: coin.frame,
-                leaf: committed_leaf(&key, &coin.output.owner, &coin.output.commitment).to_bytes(),
+                leaf: Box::new(
+                    committed_leaf(&key, &coin.output.owner, &coin.output.commitment).to_bytes(),
+                ),
             })
             .collect()
     })
@@ -4091,7 +4093,9 @@ impl RecipientWallet {
     )> {
         use quil_execution::token_intrinsic::coin_blocks;
         use quil_lattice_ct::confidential::{
-            coin_tree::AuthPath, relation::membership::Node, sharded_tree,
+            coin_tree::{AuthPath, TreeError},
+            relation::membership::Node,
+            sharded_tree,
         };
         let mut placed = Vec::with_capacity(coins.len());
         for (i, found) in positions.into_iter().enumerate() {
@@ -4133,23 +4137,22 @@ impl RecipientWallet {
             let mut paths: Vec<Option<AuthPath>> = placed.iter().map(|_| None).collect();
             let wanted: std::collections::BTreeSet<usize> =
                 placed.iter().map(|(subtree, _)| *subtree).collect();
+            // The leaves are most of a rebuild's memory: each subtree takes
+            // its own out of the scan's, and the fold unpacks them one by one.
+            let mut members: std::collections::BTreeMap<usize, Vec<KeptCoin>> = Default::default();
+            for coin in kept {
+                if wanted.contains(&coin.subtree) {
+                    members.entry(coin.subtree).or_default().push(coin);
+                }
+            }
             for subtree_at in wanted {
                 let subtree = &subtrees[subtree_at];
                 let mask = (1u64 << subtree.level) - 1;
-                let members: Vec<KeptCoin> = kept
-                    .iter()
-                    .filter(|coin| coin.subtree == subtree_at)
-                    .cloned()
+                let members = members.remove(&subtree_at).unwrap_or_default();
+                let leaves: Vec<_> = covered_coins(members, subtree.coins)?
+                    .into_iter()
+                    .map(|coin| (coin.position & mask, coin.leaf))
                     .collect();
-                let covered = covered_coins(members, subtree.coins)?;
-                let leaves = covered
-                    .iter()
-                    .map(|coin| {
-                        Node::from_bytes(&coin.leaf)
-                            .map(|leaf| (coin.position & mask, leaf))
-                            .map_err(|e| anyhow::anyhow!("kept leaf: {e:?}"))
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?;
                 let targets: Vec<(usize, u64)> = placed
                     .iter()
                     .enumerate()
@@ -4166,9 +4169,14 @@ impl RecipientWallet {
                     .into());
                 }
                 let locals: Vec<u64> = targets.iter().map(|(_, local)| *local).collect();
-                let (rebuilt, inner) =
-                    sharded_tree::subtree_paths(&context, subtree.level, &leaves, &locals)
-                        .map_err(|e| anyhow::anyhow!("subtree rebuild: {e:?}"))?;
+                let (rebuilt, inner) = sharded_tree::subtree_paths_from(
+                    &context,
+                    subtree.level,
+                    &leaves,
+                    |leaf| Node::from_bytes(&leaf[..]).map_err(|_| TreeError::Encoding),
+                    &locals,
+                )
+                .map_err(|e| anyhow::anyhow!("subtree rebuild: {e:?}"))?;
                 if rebuilt != subtree.root {
                     return Err(StaleWitness(
                         "the scanned coins do not rebuild their subtree's reported root".into(),
