@@ -474,7 +474,8 @@ async fn next_prover_tree_pull(
                 match refresh.decide(view, head, std::time::Instant::now()) {
                     Decision::Idle => {}
                     Decision::Pull(pull) => {
-                        info!(reason = pull.reason.as_str(), through = pull.through, committed_view = ?view,
+                        info!(reason = pull.reason.as_str(), through = pull.through,
+                            waiting = ?refresh.waiting(pull.reason), committed_view = ?view,
                             head = ?head, "early prover tree sync started");
                         periodic.reset();
                         return Some(pull);

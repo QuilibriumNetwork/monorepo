@@ -22,7 +22,11 @@
 //! pulls are capped per epoch, with sub-caps for seals and successors; they
 //! start [`MIN_GAP`] after the previous pull ended, except once for each frame
 //! a waiting seal needs.
+//!
+//! A request the head can serve is not held back by later ones it cannot
+//! serve yet: up to [`EARLIER_PER_EPOCH`] pulls an epoch go for it at once.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -59,6 +63,18 @@ pub const STORAGE_PER_EPOCH: u32 = 12;
 /// a script sending many cannot spend the pulls of the epoch's handoffs. Each
 /// is one more read from an archive.
 pub const OPERATOR_PER_EPOCH: u32 = 4;
+
+/// Pulls per epoch for a frame the head can serve while a later request of
+/// the same reason waits for a later head. They count against no other budget:
+/// charged to [`STORAGE_PER_EPOCH`], the requests of twenty seats spend it by
+/// the middle of a 720-frame epoch and later ones wait for the periodic pull.
+/// Once these are spent, such a frame waits for the latest one. Each is one
+/// more read from an archive.
+pub const EARLIER_PER_EPOCH: u32 = 4;
+
+/// Frames one reason keeps waiting at most; past them, the highest two become
+/// one.
+const MAX_WAITING: usize = 64;
 
 /// How often the sync task checks whether an early pull is due.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -129,15 +145,53 @@ pub enum Decision {
     },
 }
 
+/// The frames one reason's requests wait for.
+#[derive(Debug, Default)]
+struct Waiting(BTreeSet<u64>);
+
+impl Waiting {
+    fn ask(&mut self, through: u64) {
+        self.0.insert(through);
+        if self.0.len() > MAX_WAITING {
+            let highest = self.0.pop_last();
+            self.0.pop_last();
+            self.0.extend(highest);
+        }
+    }
+
+    fn highest(&self) -> Option<u64> {
+        self.0.last().copied()
+    }
+
+    /// Drop the frames a view at `view` holds.
+    fn settle(&mut self, view: u64) {
+        self.0.retain(|through| *through > view);
+    }
+
+    /// The highest frame past `view` that a pull reaching `reach` serves, and
+    /// whether a later one keeps waiting. With `earlier` unset, none is due
+    /// while a later one waits.
+    fn due(&self, view: u64, reach: u64, earlier: bool) -> Option<(u64, bool)> {
+        let later = self.highest()? > reach;
+        if later && !earlier {
+            return None;
+        }
+        let served = self.0.iter().rev().find(|through| **through <= reach)?;
+        (*served > view).then_some((*served, later))
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Set once this process's sync task honours requests.
     epoch_length: Option<u64>,
+    /// The highest frame a seal asked for: each asks for the frame below the
+    /// head, which a pull reaches at once, so none waits behind a later one.
     seal: Option<u64>,
-    successor: Option<u64>,
+    successor: Waiting,
     successor_asked: Option<Instant>,
-    storage: Option<u64>,
-    operator: Option<u64>,
+    storage: Waiting,
+    operator: Waiting,
     /// The frame the pull in progress reaches.
     running: Option<u64>,
     last_end: Option<Instant>,
@@ -147,6 +201,7 @@ struct State {
     seal_used: u32,
     storage_used: u32,
     operator_used: u32,
+    earlier_used: u32,
     /// The highest seal frame a pull already skipped the gap for.
     seal_skipped: Option<u64>,
     /// Spent budgets reported this epoch: all early pulls, the successors',
@@ -210,9 +265,11 @@ impl ViewRefresh {
         let Some(length) = state.epoch_length else {
             return false;
         };
-        let slot = match reason {
+        match reason {
             Reason::EpochBoundary => return false,
-            Reason::SealBeforeClosingRequest => &mut state.seal,
+            Reason::SealBeforeClosingRequest => {
+                state.seal = Some(state.seal.map_or(through, |frame| frame.max(through)));
+            }
             Reason::SealedSessionAwaitsSuccessor => {
                 if state
                     .successor_asked
@@ -221,13 +278,11 @@ impl ViewRefresh {
                     return false;
                 }
                 state.successor_asked = Some(now);
-                &mut state.successor
+                state.successor.ask(through);
             }
-            Reason::StorageRecordAwaited => &mut state.storage,
-            Reason::OperatorOpSent => &mut state.operator,
-        };
-        let wanted = slot.map_or(through, |frame| frame.max(through));
-        *slot = Some(wanted);
+            Reason::StorageRecordAwaited => state.storage.ask(through),
+            Reason::OperatorOpSent => state.operator.ask(through),
+        }
         if let Some(reach) = state.running {
             return reach >= through;
         }
@@ -243,7 +298,7 @@ impl ViewRefresh {
             && (reason != Reason::OperatorOpSent || state.operator_used < OPERATOR_PER_EPOCH)
             && (reason != Reason::SealBeforeClosingRequest
                 || (state.seal_used < SEAL_PER_EPOCH
-                    && (gap_over || state.seal_skipped.map_or(true, |skipped| wanted > skipped))))
+                    && (gap_over || state.seal > state.seal_skipped)))
     }
 
     /// This process's prover registry now reflects the state after GLOBAL
@@ -282,16 +337,29 @@ impl ViewRefresh {
         self.lock().committed
     }
 
-    /// The pending request of `reason`, if any.
+    /// The highest frame `reason`'s pending requests wait for, if any.
     pub fn requested(&self, reason: Reason) -> Option<u64> {
         let state = self.lock();
         match reason {
             Reason::EpochBoundary => None,
             Reason::SealBeforeClosingRequest => state.seal,
-            Reason::SealedSessionAwaitsSuccessor => state.successor,
-            Reason::StorageRecordAwaited => state.storage,
-            Reason::OperatorOpSent => state.operator,
+            Reason::SealedSessionAwaitsSuccessor => state.successor.highest(),
+            Reason::StorageRecordAwaited => state.storage.highest(),
+            Reason::OperatorOpSent => state.operator.highest(),
         }
+    }
+
+    /// Every frame `reason`'s pending requests wait for, lowest first.
+    pub fn waiting(&self, reason: Reason) -> Vec<u64> {
+        let state = self.lock();
+        let waiting = match reason {
+            Reason::EpochBoundary => return Vec::new(),
+            Reason::SealBeforeClosingRequest => return state.seal.into_iter().collect(),
+            Reason::SealedSessionAwaitsSuccessor => &state.successor,
+            Reason::StorageRecordAwaited => &state.storage,
+            Reason::OperatorOpSent => &state.operator,
+        };
+        waiting.0.iter().copied().collect()
     }
 
     /// Drop the requests a committed view at `view` satisfies.
@@ -299,16 +367,10 @@ impl ViewRefresh {
         let mut guard = self.lock();
         let state = &mut *guard;
         state.committed = Some(state.committed.map_or(view, |seen| seen.max(view)));
-        for slot in [
-            &mut state.seal,
-            &mut state.successor,
-            &mut state.storage,
-            &mut state.operator,
-        ] {
-            if slot.is_some_and(|through| through <= view) {
-                *slot = None;
-            }
-        }
+        state.seal = state.seal.filter(|through| *through > view);
+        state.successor.settle(view);
+        state.storage.settle(view);
+        state.operator.settle(view);
     }
 
     /// A pull reaching `reach` started (periodic or early).
@@ -356,11 +418,16 @@ impl ViewRefresh {
             state.seal_used = 0;
             state.storage_used = 0;
             state.operator_used = 0;
+            state.earlier_used = 0;
             state.reported = [false; 5];
         }
         let boundary = epoch * length;
         let pending =
             |slot: Option<u64>| slot.filter(|through| *through > view && *through <= reach);
+        let earlier_left = state.earlier_used < EARLIER_PER_EPOCH;
+        let due = |waiting: &Waiting| waiting.due(view, reach, earlier_left);
+        // Whether a later request of the same reason keeps waiting.
+        let mut earlier = false;
         let wanted = if view < boundary {
             EarlyPull {
                 reason: Reason::EpochBoundary,
@@ -371,17 +438,20 @@ impl ViewRefresh {
                 reason: Reason::SealBeforeClosingRequest,
                 through,
             }
-        } else if let Some(through) = pending(state.successor) {
+        } else if let Some((through, later)) = due(&state.successor) {
+            earlier = later;
             EarlyPull {
                 reason: Reason::SealedSessionAwaitsSuccessor,
                 through,
             }
-        } else if let Some(through) = pending(state.storage) {
+        } else if let Some((through, later)) = due(&state.storage) {
+            earlier = later;
             EarlyPull {
                 reason: Reason::StorageRecordAwaited,
                 through,
             }
-        } else if let Some(through) = pending(state.operator) {
+        } else if let Some((through, later)) = due(&state.operator) {
+            earlier = later;
             EarlyPull {
                 reason: Reason::OperatorOpSent,
                 through,
@@ -403,6 +473,10 @@ impl ViewRefresh {
         if !gap_over && seal_skip.is_none() {
             return Decision::Idle;
         }
+        if earlier {
+            state.earlier_used += 1;
+            return Decision::Pull(wanted);
+        }
         let successor = wanted.reason == Reason::SealedSessionAwaitsSuccessor;
         let seal = wanted.reason == Reason::SealBeforeClosingRequest;
         let storage = wanted.reason == Reason::StorageRecordAwaited;
@@ -412,16 +486,16 @@ impl ViewRefresh {
         let spent = if state.used >= MAX_PER_EPOCH {
             Some((0, MAX_PER_EPOCH))
         } else if successor && state.successor_used >= SUCCESSOR_PER_EPOCH {
-            state.successor = None;
+            state.successor = Waiting::default();
             Some((1, SUCCESSOR_PER_EPOCH))
         } else if seal && state.seal_used >= SEAL_PER_EPOCH {
             state.seal = None;
             Some((2, SEAL_PER_EPOCH))
         } else if storage && state.storage_used >= STORAGE_PER_EPOCH {
-            state.storage = None;
+            state.storage = Waiting::default();
             Some((3, STORAGE_PER_EPOCH))
         } else if operator && state.operator_used >= OPERATOR_PER_EPOCH {
-            state.operator = None;
+            state.operator = Waiting::default();
             Some((4, OPERATOR_PER_EPOCH))
         } else {
             None
@@ -584,7 +658,6 @@ mod tests {
         let mut now = Instant::now();
         let view = 922330;
         assert!(refresh.request(SNAPSHOT, 922340, now));
-        assert!(refresh.request(SNAPSHOT, 922338, now), "requests add up");
         assert_eq!(refresh.requested(SNAPSHOT), Some(922340));
         assert_eq!(
             refresh.decide(Some(view), Some(922340), now),
@@ -665,6 +738,209 @@ mod tests {
             pulls, 9,
             "one pull per gap (every other frame here) while the record is awaited"
         );
+    }
+
+    /// The times of a regular node on a 60-frame test network: the view at
+    /// 993, a record that frame 997 shows, and another seat that sends its
+    /// seal again every four frames and asks for the frame four past it. The
+    /// head can always serve 997 and never the latest request.
+    #[test]
+    fn reproduces_an_earlier_record_held_back_by_later_requests() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = ViewRefresh::default();
+        refresh.enable(60);
+        let start = Instant::now();
+        let view = 993u64;
+        refresh.begin(view);
+        refresh.end(start);
+        refresh.settle(view);
+        refresh.request(STORAGE, 997, start);
+        let mut pulled = None;
+        for head in 994..=1020u64 {
+            let now = start + Duration::from_millis(2_600) * (head - view) as u32;
+            let sent = view + (head - view - 1) / 4 * 4;
+            refresh.request(STORAGE, sent + 4, now);
+            if let Decision::Pull(pull) = refresh.decide(Some(view), Some(head), now) {
+                pulled = Some((head, pull));
+                break;
+            }
+        }
+        let Some((head, pull)) = pulled else {
+            panic!("STARVED: no pull for frame 997 before its window closed at 1020");
+        };
+        assert_eq!(head, 1001, "the first frame past the gap");
+        assert_eq!(pull.reason, STORAGE);
+        assert!((997..head).contains(&pull.through), "{pull:?}");
+    }
+
+    /// A view that holds the earlier frame leaves the later request waiting.
+    #[test]
+    fn a_later_request_keeps_waiting_once_the_view_holds_an_earlier_one() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let now = Instant::now();
+        let view = 922330;
+        for through in [922340, 922334, 922337] {
+            refresh.request(STORAGE, through, now);
+        }
+        assert_eq!(refresh.waiting(STORAGE), [922334, 922337, 922340]);
+        assert_eq!(
+            refresh.decide(Some(view), Some(922336), now),
+            pull(STORAGE, 922334)
+        );
+        refresh.begin(922335);
+        refresh.end(now);
+        refresh.settle(922335);
+        assert_eq!(
+            refresh.waiting(STORAGE),
+            [922337, 922340],
+            "LATER-DROPPED: the view does not hold them"
+        );
+        assert_eq!(
+            refresh.decide(Some(922335), Some(922341), now + MIN_GAP / 2),
+            Decision::Idle,
+            "the gap spaces these pulls too"
+        );
+        assert_eq!(
+            refresh.decide(Some(922335), Some(922341), now + MIN_GAP),
+            pull(STORAGE, 922340),
+            "one pull serves every frame it reaches"
+        );
+    }
+
+    /// Operator operations sent one after the other, and sealed sessions
+    /// asking each minute while GLOBAL frames take longer than that, hold
+    /// back no earlier request either.
+    #[test]
+    fn earlier_operator_and_successor_requests_are_not_held_back() {
+        for reason in [Reason::OperatorOpSent, SUCCESSOR] {
+            let refresh = enabled();
+            let now = Instant::now();
+            refresh.request(reason, 922334, now);
+            refresh.request(reason, 922340, now + SUCCESSOR_INTERVAL);
+            assert_eq!(
+                refresh.decide(Some(922330), Some(922335), now + SUCCESSOR_INTERVAL),
+                pull(reason, 922334),
+                "HELD-BACK: {}",
+                reason.as_str()
+            );
+        }
+    }
+
+    /// Twenty seats on a 720-frame epoch send their seals two or three
+    /// ten-second frames apart, each asking for the frame four past its own:
+    /// a later request always waits. The first are served at once, within
+    /// [`EARLIER_PER_EPOCH`]; then requests share the latest one's pull, as
+    /// without earlier pulls, and the storage budget is whole for the rest
+    /// of the epoch.
+    #[test]
+    fn many_seats_pull_earlier_within_a_share_that_leaves_the_storage_budget_whole() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let start = Instant::now();
+        let base = 922330u64;
+        let at = |head: u64| start + Duration::from_secs(10) * (head - base) as u32;
+        let sends: Vec<u64> = (0..20).map(|seat| base + seat * 12 / 5).collect();
+        let last = sends[19] + 4;
+        let (mut view, mut earlier, mut shared) = (base, Vec::new(), Vec::new());
+        for head in base + 1..=last + 1 {
+            for sent in sends.iter().filter(|sent| **sent < head) {
+                if sent + 4 > view {
+                    refresh.request(STORAGE, sent + 4, at(head));
+                }
+            }
+            if let Decision::Pull(pull) = refresh.decide(Some(view), Some(head), at(head)) {
+                if refresh.requested(STORAGE) >= Some(head) {
+                    earlier.push(pull.through);
+                } else {
+                    shared.push(pull.through);
+                }
+                view = head - 1;
+                refresh.begin(view);
+                refresh.end(at(head));
+                refresh.settle(view);
+            }
+        }
+        assert_eq!(earlier.first(), Some(&(base + 4)));
+        assert_eq!(
+            earlier.len() as u32,
+            EARLIER_PER_EPOCH,
+            "SHARE: earlier pulls {earlier:?}"
+        );
+        assert_eq!(shared, [last], "the rest share the latest one's pull");
+        // One storage pull is spent; the others remain.
+        let mut head = last + 1;
+        for n in 1..STORAGE_PER_EPOCH {
+            head += 10;
+            refresh.request(STORAGE, head - 1, at(head));
+            assert_eq!(
+                refresh.decide(Some(view), Some(head), at(head)),
+                pull(STORAGE, head - 1),
+                "CHARGED: storage pull {} of {STORAGE_PER_EPOCH}",
+                n + 1
+            );
+            view = head - 1;
+            refresh.settle(view);
+        }
+        head += 10;
+        refresh.request(STORAGE, head - 1, at(head));
+        assert!(matches!(
+            refresh.decide(Some(view), Some(head), at(head)),
+            Decision::Exhausted {
+                max: STORAGE_PER_EPOCH,
+                ..
+            }
+        ));
+    }
+
+    /// With the earlier pulls spent, a frame the head can serve waits for the
+    /// latest one, which still pulls; the next epoch has its own.
+    #[test]
+    fn earlier_pulls_spent_leave_the_latest_request_its_pull() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let mut now = Instant::now();
+        let mut view = 922330;
+        let ask = |view: u64, now: Instant| {
+            refresh.request(STORAGE, view + 1, now);
+            refresh.request(STORAGE, view + 9, now);
+            refresh.decide(Some(view), Some(view + 2), now)
+        };
+        for _ in 0..EARLIER_PER_EPOCH {
+            assert_eq!(ask(view, now), pull(STORAGE, view + 1));
+            view += 1;
+            now += MIN_GAP;
+        }
+        assert_eq!(
+            ask(view, now),
+            Decision::Idle,
+            "UNBOUNDED: the share is spent"
+        );
+        assert_eq!(
+            refresh.decide(Some(view), Some(view + 10), now),
+            pull(STORAGE, view + 9)
+        );
+        let next = (922320 / EPOCH + 1) * EPOCH;
+        assert_eq!(
+            ask(next, now),
+            pull(STORAGE, next + 1),
+            "NOT-RESET: a new epoch has its own share"
+        );
+    }
+
+    #[test]
+    fn waiting_frames_are_bounded_and_keep_the_lowest_and_the_highest() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let now = Instant::now();
+        let first = 922330;
+        for through in first..first + 200 {
+            refresh.request(STORAGE, through, now);
+        }
+        let waiting = refresh.waiting(STORAGE);
+        assert_eq!(waiting.len(), MAX_WAITING, "UNBOUNDED-FRAMES");
+        assert_eq!(waiting[0], first);
+        assert_eq!(refresh.requested(STORAGE), Some(first + 199));
     }
 
     #[test]
