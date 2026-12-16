@@ -47,6 +47,8 @@ pub struct ExecutionEngineManager {
     /// vertices visible to `prover_registry::refresh_from_store` and
     /// to peer HyperSync.
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    /// Checks signatures for the engines and [`Self::precommit_signed`].
+    key_manager: Arc<dyn quil_types::crypto::KeyManager>,
     /// The shard grid store (`None` for app-shard-only managers). Held so
     /// [`Self::refresh_shard_prefixes`] can re-read the grid after a split/merge
     /// flip and re-attribute the CRDT's per-app prefix sets + size buckets.
@@ -477,6 +479,7 @@ impl ExecutionEngineManager {
         Ok(Self {
             engines: RwLock::new(engines),
             crdt: context.crdt,
+            key_manager: self.key_manager.clone(),
             shards_store,
             global_quil_fee: RwLock::new(*self.global_quil_fee.read().map_err(|_| {
                 QuilError::ExecutionUnavailable("fee snapshot lock poisoned".into())
@@ -1650,7 +1653,7 @@ impl ExecutionEngineManager {
                     crdt.clone(),
                     hypergraph_config_resolver,
                 )
-                .with_key_manager(key_manager);
+                .with_key_manager(key_manager.clone());
                 hypergraph.set_global_clock_store(clock_store.clone());
                 hypergraph
             }),
@@ -1659,6 +1662,7 @@ impl ExecutionEngineManager {
         Self {
             engines: RwLock::new(engines),
             crdt,
+            key_manager,
             shards_store: shards_store_for_manager,
             global_quil_fee: RwLock::new(None),
             global_venue_fee: RwLock::new(None),
@@ -1795,6 +1799,18 @@ impl ExecutionEngineManager {
     pub fn seat_claims_owed(&self, message: &[u8]) -> bool {
         let state = crate::hypergraph_state::HypergraphState::new(self.crdt());
         crate::global_intrinsic::storage_epoch_proof::seat_claims_owed(&state, message)
+    }
+
+    /// Whether a GLOBAL message is a bundle of one precommit signed by the
+    /// member it names, by its key in this state
+    /// ([`crate::global_intrinsic::persistent_storage::precommit_signed`]).
+    pub fn precommit_signed(&self, message: &[u8]) -> bool {
+        let state = crate::hypergraph_state::HypergraphState::new(self.crdt());
+        crate::global_intrinsic::persistent_storage::precommit_signed(
+            &state,
+            message,
+            self.key_manager.as_ref(),
+        )
     }
 
     /// Reads the engines until the returned guard drops, as a gossip

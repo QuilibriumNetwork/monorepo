@@ -23,6 +23,9 @@ mod held_carry_tests;
 mod held_seal_rank_fill_tests;
 #[cfg(test)]
 mod held_seal_tests;
+mod precommit_copy;
+#[cfg(test)]
+mod precommit_copy_tests;
 #[cfg(test)]
 mod seal_claim_tests;
 #[cfg(test)]
@@ -526,9 +529,8 @@ struct CapacityParts {
     /// The share of a rank it is charged to: its member's, from its sender
     /// ([`capacity_share`]).
     share: [u8; 32],
-    /// For a bundle of one precommit, which precommit it is
-    /// ([`precommit_identity`]).
-    precommit: Option<[u8; 32]>,
+    /// The precommit of a bundle of one.
+    precommit: Option<precommit_copy::Precommit>,
 }
 
 /// The storage epoch proofs a bundle carries.
@@ -691,11 +693,7 @@ fn storage_kinds_with(data: &[u8], seats: bool) -> StorageKinds {
             kinds.capacity = Some(CapacityParts {
                 member: proof.member,
                 share: capacity_share(&proof.member, Sender::Local),
-                precommit: if only {
-                    precommit_identity(&proof)
-                } else {
-                    None
-                },
+                precommit: if only { single_precommit(&proof) } else { None },
             });
         }
     }
@@ -712,19 +710,29 @@ fn storage_kinds_with(data: &[u8], seats: bool) -> StorageKinds {
 /// executes as a no-op or meets an occupied slot (2026-11-08: about 10
 /// precommits per GLOBAL frame from one member with 21 sectors).
 fn precommit_identity(
-    proof: &quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof,
-) -> Option<[u8; 32]> {
-    use quil_execution::global_intrinsic::persistent_storage::CapacityMessage;
-    let message = CapacityMessage::decode(proof).ok()?;
-    if !message.proof.is_empty() {
-        return None;
-    }
+    message: &quil_execution::global_intrinsic::persistent_storage::CapacityMessage,
+) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(b"quil/collector/precommit/v1");
     h.update(message.member);
     h.update(message.epoch.to_be_bytes());
     h.update(message.certificate.to_bytes());
-    Some(h.finalize().into())
+    h.finalize().into()
+}
+
+/// The precommit `proof` is, if a capacity message and no certificate.
+fn single_precommit(
+    proof: &quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof,
+) -> Option<precommit_copy::Precommit> {
+    use quil_execution::global_intrinsic::persistent_storage::CapacityMessage;
+    let message = CapacityMessage::decode(proof).ok()?;
+    message.proof.is_empty().then(|| {
+        precommit_copy::Precommit::new(
+            precommit_identity(&message),
+            message.signed_at,
+            message.refused_from(),
+        )
+    })
 }
 
 /// Which seat part a storage epoch proof proves: its member, shard, epoch
@@ -2095,8 +2103,9 @@ struct Shares {
     /// ([`CapacityParts::share`]).
     capacity: (usize, usize),
     members: HashMap<[u8; 32], (usize, usize)>,
-    /// The precommits held ([`precommit_identity`]), with their copies.
-    precommits: HashMap<[u8; 32], usize>,
+    /// The precommits held ([`precommit_identity`]), with the keys of their
+    /// copies.
+    precommits: HashMap<[u8; 32], Vec<[u8; 32]>>,
     /// Storage epoch proofs ([`CollectedMessage::held_seal`]).
     seals: SealShares,
     /// Those a GLOBAL proposal refused for good, apart
@@ -2587,8 +2596,11 @@ impl Shares {
             let member = self.members.entry(parts.share).or_default();
             member.0 += 1;
             member.1 += len;
-            if let Some(precommit) = parts.precommit {
-                *self.precommits.entry(precommit).or_default() += 1;
+            if let Some(precommit) = &parts.precommit {
+                self.precommits
+                    .entry(precommit.identity)
+                    .or_default()
+                    .push(message.hash);
             }
         }
         if let Some(sender) = message.rank_sender {
@@ -2641,11 +2653,11 @@ impl Shares {
                     self.members.remove(&parts.share);
                 }
             }
-            if let Some(precommit) = parts.precommit {
-                if let Some(copies) = self.precommits.get_mut(&precommit) {
-                    *copies -= 1;
-                    if *copies == 0 {
-                        self.precommits.remove(&precommit);
+            if let Some(precommit) = &parts.precommit {
+                if let Some(copies) = self.precommits.get_mut(&precommit.identity) {
+                    copies.retain(|key| *key != message.hash);
+                    if copies.is_empty() {
+                        self.precommits.remove(&precommit.identity);
                     }
                 }
             }
@@ -3965,6 +3977,11 @@ pub struct MessageCollector {
     /// frame is, the only change to what committed state shows. The frame
     /// only moves forward. At most [`SEAT_VERDICTS_REMEMBERED`].
     seat_verdicts: std::sync::Mutex<(u64, HashMap<[u8; 32], bool>)>,
+    /// Whether a message's precommit is signed
+    /// ([`Self::set_precommit_signed`]).
+    precommit_signed: std::sync::OnceLock<precommit_copy::PrecommitSigned>,
+    /// The precommit copies each sender had checked in vain.
+    unsigned_copies: std::sync::Mutex<precommit_copy::UnsignedCopies>,
 }
 
 /// The member (prover address) an authenticated sender's identity names, if
@@ -5044,6 +5061,8 @@ impl MessageCollector {
             sender_member: std::sync::OnceLock::new(),
             seat_claims: std::sync::OnceLock::new(),
             seat_verdicts: Default::default(),
+            precommit_signed: std::sync::OnceLock::new(),
+            unsigned_copies: Default::default(),
         }
     }
 
@@ -5066,6 +5085,22 @@ impl MessageCollector {
     /// proof is.
     pub fn set_seat_claims(&self, owed: impl Fn(&[u8]) -> bool + Send + Sync + 'static) {
         let _ = self.seat_claims.set(Box::new(owed));
+    }
+
+    /// How the node checks, by the member's key in committed state, that a
+    /// message's precommit is signed
+    /// (`ExecutionEngineManager::precommit_signed`): a signed copy takes the
+    /// place of a held one that is not, or is too old. Without it the first
+    /// copy of a precommit held keeps every other out.
+    pub fn set_precommit_signed(&self, signed: impl Fn(&[u8]) -> bool + Send + Sync + 'static) {
+        let _ = self.precommit_signed.set(Box::new(signed));
+    }
+
+    /// Whether the member `message`'s precommit names signed it, as the node
+    /// checks it ([`Self::set_precommit_signed`]); `None` while it checks
+    /// none.
+    pub fn precommit_signed(&self, message: &[u8]) -> Option<bool> {
+        self.precommit_signed.get().map(|signed| signed(message))
     }
 
     /// Whether `message`, from `sender`, is a held storage epoch proof
@@ -5884,6 +5919,7 @@ impl MessageCollector {
             .then(|| self.rejected_proofs.read().unwrap().clone())
             .flatten()
             .and_then(|make| make());
+        self.check_copies(&message, sender);
         #[cfg(test)]
         run_file_gap_hook();
         // The seats it carries, for the window line ([`window_seats`]): read
@@ -5939,17 +5975,14 @@ impl MessageCollector {
             vouch_held(&mut buffers, &message);
             return SubmitOutcome::Duplicate;
         }
-        // Another copy of a precommit held, signed at another frame: GLOBAL
-        // records one, so this adds nothing. A copy that fails validation
-        // leaves, and the member's next poll sends one again.
-        if let Some(precommit) = message.capacity.as_ref().and_then(|c| c.precommit) {
-            if buffers
-                .values()
-                .any(|b| b.shares.precommits.contains_key(&precommit))
-            {
-                return SubmitOutcome::Duplicate;
-            }
-        }
+        // Another copy of a precommit held: GLOBAL records one, so this adds
+        // nothing unless it is signed and the held one is not known to be, or
+        // is too old ([`precommit_copy`]). Then it takes the held one's place,
+        // which that one gets back if this is refused below.
+        let displaced = match self.displace_copy(&mut buffers, &message) {
+            Ok(displaced) => displaced,
+            Err(outcome) => return outcome,
+        };
         // A coin's owner has one shield of it pending here at a time
         // ([`ShieldClaims`]); checked and recorded under the buffers' lock, so
         // two shields of a coin arriving together cannot both be held.
@@ -6067,12 +6100,18 @@ impl MessageCollector {
             if share.waits() && !refused {
                 self.seal_refused(&buffers, &message, seal_frame);
             }
+            if let Some(displaced) = displaced {
+                displaced.put_back(&mut buffers);
+            }
             return SubmitOutcome::Filtered(Refusal::ShareFull(share));
         }
         if buffer.over_sender_share(&message) {
             // Refused as a full rank. Gossip delivers a bundle once, so one
             // relayed here is lost to this mempool; other nodes may hold it.
             self.note_sender_full(Instant::now(), rank, sender);
+            if let Some(displaced) = displaced {
+                displaced.put_back(&mut buffers);
+            }
             return SubmitOutcome::Filtered(Refusal::RankFull);
         }
         // Nothing refuses it now: the proofs refused for good leave the room
@@ -6132,6 +6171,9 @@ impl MessageCollector {
                         ranks_held,
                     },
                 );
+                if let Some(displaced) = displaced {
+                    displaced.put_back(&mut buffers);
+                }
                 SubmitOutcome::Filtered(Refusal::RankFull)
             }
         }
