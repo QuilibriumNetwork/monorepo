@@ -1823,7 +1823,7 @@ impl RefreshGate {
             scope = "this node",
             "prover registry refresh took over 30 s; readers kept the previous registry \
              meanwhile. serial_wait_ms is the wait behind another refresh, read_ms the store \
-             read (a second read, reads=2, runs under the registry lock after an edit), \
+             read (repeated, reads over 1, when the registry was edited meanwhile), \
              write_wait_ms the wait for readers to release the registry; a slow read with few \
              vertices points at this node's store"
         );
@@ -1880,7 +1880,7 @@ struct RefreshTiming {
     serial_wait: std::time::Duration,
     /// Reading the store, both reads together.
     read: std::time::Duration,
-    /// 2 when an edit overlapped the first read.
+    /// Over 1 when an edit overlapped a read.
     reads: u32,
     /// Prover vertices the reads visited.
     vertices: usize,
@@ -1890,6 +1890,54 @@ struct RefreshTiming {
     provers: usize,
     /// The cache already held rows read at a later state, and was kept.
     kept_newer: bool,
+}
+
+/// How [`SharedProverRegistry::refresh_from_capture`] brought the registry up
+/// to date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegistryRefresh {
+    /// Whether it read only the rows written since the previous scan.
+    pub written_rows: bool,
+    /// Registry rows read from the store, over every read.
+    pub rows_read: usize,
+    /// How long the install held the registry lock, stopping its readers.
+    pub lock_held: std::time::Duration,
+}
+
+impl RegistryRefresh {
+    /// The refresh's mode, for logs.
+    pub fn mode(&self) -> &'static str {
+        if self.written_rows {
+            "written rows"
+        } else {
+            "full"
+        }
+    }
+}
+
+/// Reads of one [`SharedProverRegistry::refresh_from_capture`] before it
+/// gives up on a cache edited during each.
+const CAPTURE_READS: u32 = 3;
+
+/// What one read of a capture found, ready to install.
+enum CaptureRead {
+    Every(Box<InMemoryProverRegistry>),
+    Written {
+        /// The scan of the cache the changes apply to.
+        base: ScanPoint,
+        point: ScanPoint,
+        changes: Vec<registry_rows::Change>,
+        /// A copy of the cache's rows, when another registry shares them.
+        own_rows: Option<Arc<registry_rows::RegistryRows>>,
+    },
+}
+
+enum CaptureInstall {
+    Done,
+    /// Another write reached the cache during the read.
+    Overlapped,
+    /// The written rows cannot reproduce a full read (no `adds` row left).
+    NeedsEveryRow,
 }
 
 pub(crate) struct PreparedRegistryAdoption<'a> {
@@ -2416,34 +2464,214 @@ impl SharedProverRegistry {
     /// `hg_store` taken earlier: a caller that captured the store as one
     /// write left it reads that state, whatever was written since. A cache
     /// that already holds rows read at a later state of the same database
-    /// is kept, so readers never go back to an older registry. When another
-    /// write reached the cache during the read, `hg_store` is read again
-    /// under the lock, as [`Self::refresh_from_store`] does.
+    /// is kept, so readers never go back to an older registry.
+    ///
+    /// Reads only the rows `written_since(database, sequence)` lists since
+    /// the cache's scan ([`quil_forest::CoordinatedDb::watched_rows_since`]),
+    /// each as `snapshot` holds it, which leaves what reading every row
+    /// would. Every row is read when they cannot be listed, the cache holds
+    /// no row scan of this database (the first load) or was edited directly,
+    /// or `snapshot` is older than the cache. Both reads run without the
+    /// registry lock, which is held only to install their result. When
+    /// another write reached the cache meanwhile, the read repeats from a new
+    /// capture of `hg_store`, up to [`CAPTURE_READS`] in all; an error leaves
+    /// the cache as it was.
     pub fn refresh_from_capture(
         &self,
         hg_store: &dyn HypergraphStore,
         snapshot: &dyn SnapshotReadable,
-    ) -> QuilResult<()> {
+        written_since: impl Fn(u64, u64) -> Option<Vec<Vec<u8>>>,
+    ) -> QuilResult<RegistryRefresh> {
         self.check_execution_store(hg_store.backing_store_identity())?;
         if self.execution_binding.is_some() {
-            return self.refresh_from_store(hg_store);
+            self.refresh_from_store(hg_store)?;
+            return Ok(RegistryRefresh {
+                rows_read: self.read(|r| r.resource_usage.vertices),
+                ..RegistryRefresh::default()
+            });
         }
         let before = self.snapshot_local_prover();
-        self.install_read(
-            || {
-                let mut fresh = InMemoryProverRegistry::new();
-                fresh.refresh_from_snapshot(snapshot)?;
-                Ok(fresh)
-            },
-            || {
-                let mut fresh = InMemoryProverRegistry::new();
-                fresh.refresh(hg_store)?;
-                Ok(fresh)
-            },
-        )?;
+        let started = std::time::Instant::now();
+        let _serial = self
+            .refresh
+            .serial
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut timing = RefreshTiming {
+            serial_wait: started.elapsed(),
+            ..RefreshTiming::default()
+        };
+        let mut refresh = RegistryRefresh::default();
+        let mut recaptured: Option<Arc<dyn SnapshotReadable>> = None;
+        let mut every_row = false;
+        loop {
+            let view = recaptured.as_deref().unwrap_or(snapshot);
+            // Counted before the cache is looked at: an edit after this
+            // repeats the read.
+            let edits = self.refresh.edits();
+            let read_started = std::time::Instant::now();
+            let (read, rows) = self.read_capture(view, &written_since, every_row)?;
+            timing.read += read_started.elapsed();
+            timing.reads += 1;
+            timing.vertices += rows;
+            refresh.written_rows = matches!(read, CaptureRead::Written { .. });
+            match self.install_capture(read, edits, &mut timing, &mut refresh.lock_held)? {
+                CaptureInstall::Done => break,
+                CaptureInstall::NeedsEveryRow => every_row = true,
+                CaptureInstall::Overlapped if timing.reads < CAPTURE_READS => {
+                    recaptured = Some(hg_store.capture_tree_snapshot()?.ok_or_else(|| {
+                        QuilError::Store(
+                            "prover registry requires a consistent store snapshot".into(),
+                        )
+                    })?);
+                }
+                CaptureInstall::Overlapped => {
+                    return Err(QuilError::ExecutionUnavailable(format!(
+                        "prover registry changed during each of {CAPTURE_READS} reads"
+                    )));
+                }
+            }
+        }
+        refresh.rows_read = timing.vertices;
+        self.note_initial_load();
+        timing.total = started.elapsed();
+        self.refresh.report(&timing);
         let after = self.snapshot_local_prover();
         log_local_prover_diff(before.as_ref(), after.as_ref());
-        Ok(())
+        Ok(refresh)
+    }
+
+    /// Read what brings the cache to `view`, without its lock, and how many
+    /// rows that read: the rows written since its scan, or every row.
+    fn read_capture(
+        &self,
+        view: &dyn SnapshotReadable,
+        written_since: &impl Fn(u64, u64) -> Option<Vec<Vec<u8>>>,
+        every_row: bool,
+    ) -> QuilResult<(CaptureRead, usize)> {
+        if let Some(point) = view.scan_point() {
+            let (base, committee, shared) = {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+                (
+                    guard
+                        .scanned
+                        .filter(|s| s.database == point.database && s.from <= point.from),
+                    guard.committee_rows_indexed(),
+                    guard
+                        .rows
+                        .as_ref()
+                        .filter(|rows| Arc::strong_count(rows) > 1)
+                        .cloned(),
+                )
+            };
+            // Listed after the capture, so every write up to it is listed;
+            // a later one is listed too, and read as the capture holds it.
+            // The first listing starts the journal: ask before a full read
+            // as well, so the next refresh can list what followed this one.
+            let keys = written_since(point.database, base.unwrap_or(point).from);
+            if let (Some(base), Some(committee), Some(keys), false) =
+                (base, committee, keys, every_row)
+            {
+                let written = registry_rows::rows_of_keys(keys);
+                let changes = registry_rows::read_changes(
+                    view,
+                    &written,
+                    RegistryLimits::UNBOUNDED,
+                    committee,
+                    None,
+                    None,
+                )?;
+                let rows = written
+                    .values()
+                    .map(|w| usize::from(w.adds) + usize::from(w.removes))
+                    .sum();
+                // The install changes the rows in place. Copy rows another
+                // registry shares here, not under the lock.
+                let own_rows = shared
+                    .filter(|_| !changes.is_empty())
+                    .map(|rows| Arc::new(registry_rows::RegistryRows::clone(&rows)));
+                return Ok((
+                    CaptureRead::Written {
+                        base,
+                        point,
+                        changes,
+                        own_rows,
+                    },
+                    rows,
+                ));
+            }
+        }
+        let mut fresh = InMemoryProverRegistry::new();
+        fresh.refresh_from_snapshot(view)?;
+        let rows = fresh.resource_usage.vertices;
+        Ok((CaptureRead::Every(Box::new(fresh)), rows))
+    }
+
+    /// Install `read`, made when `edits` edits had reached the cache. Adds
+    /// the time the registry lock was held to `held`.
+    fn install_capture(
+        &self,
+        read: CaptureRead,
+        edits: u64,
+        timing: &mut RefreshTiming,
+        held: &mut std::time::Duration,
+    ) -> QuilResult<CaptureInstall> {
+        let wait_started = std::time::Instant::now();
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+        timing.write_wait += wait_started.elapsed();
+        let locked = std::time::Instant::now();
+        let edited = self.refresh.edits() != edits;
+        // Freed after the lock is released: millions of rows take a while.
+        let mut replaced = None;
+        let installed = match read {
+            CaptureRead::Every(fresh) => {
+                timing.kept_newer = guard.scanned_after(&fresh);
+                if timing.kept_newer {
+                    CaptureInstall::Done
+                } else if edited {
+                    replaced = Some(fresh);
+                    CaptureInstall::Overlapped
+                } else {
+                    let mut fresh = fresh;
+                    std::mem::swap(&mut *guard, &mut *fresh);
+                    replaced = Some(fresh);
+                    CaptureInstall::Done
+                }
+            }
+            // A catch-up moves the scan without counting as an edit.
+            CaptureRead::Written { base, .. } if edited || guard.scanned != Some(base) => {
+                CaptureInstall::Overlapped
+            }
+            CaptureRead::Written {
+                point,
+                changes,
+                own_rows,
+                ..
+            } => {
+                if let Some(rows) = own_rows {
+                    guard.rows = Some(rows);
+                }
+                if changes.is_empty()
+                    || guard.apply_changes(changes, RegistryLimits::UNBOUNDED, None)?
+                {
+                    guard.scanned = Some(point);
+                    CaptureInstall::Done
+                } else {
+                    CaptureInstall::NeedsEveryRow
+                }
+            }
+        };
+        timing.provers = guard.distinct_provers();
+        *held += locked.elapsed();
+        drop(guard);
+        drop(replaced);
+        Ok(installed)
     }
 
     /// Install the registry `read` builds from the store. Reading every
@@ -2452,22 +2680,12 @@ impl SharedProverRegistry {
     /// stopped for that long. When another write reached the cache during
     /// the read, `read` runs again under the lock, as before. Readers see
     /// the old cache until the install, so the initial load is reported
-    /// only once the read registry is installed.
+    /// only once the read registry is installed. Keeps a cache whose rows
+    /// were read at a later state of the same database than the read's, and
+    /// warns when the whole refresh took over [`SLOW_REFRESH`].
     fn refresh_canonical(
         &self,
         read: impl Fn() -> QuilResult<InMemoryProverRegistry>,
-    ) -> QuilResult<RefreshTiming> {
-        self.install_read(&read, &read)
-    }
-
-    /// [`Self::refresh_canonical`], reading with `again` when an edit
-    /// overlapped `first`. Keeps a cache whose rows were read at a later
-    /// state of the same database than the read's, and warns when the
-    /// whole refresh took over [`SLOW_REFRESH`].
-    fn install_read(
-        &self,
-        first: impl FnOnce() -> QuilResult<InMemoryProverRegistry>,
-        again: impl FnOnce() -> QuilResult<InMemoryProverRegistry>,
     ) -> QuilResult<RefreshTiming> {
         let started = std::time::Instant::now();
         let _serial = self
@@ -2482,7 +2700,7 @@ impl SharedProverRegistry {
         };
         let edits = self.refresh.edits();
         let read_started = std::time::Instant::now();
-        let fresh = first()?;
+        let fresh = read()?;
         timing.read = read_started.elapsed();
         timing.vertices = fresh.resource_usage.vertices;
         {
@@ -2496,7 +2714,7 @@ impl SharedProverRegistry {
                 fresh
             } else {
                 let reread_started = std::time::Instant::now();
-                let fresh = again()?;
+                let fresh = read()?;
                 timing.reads = 2;
                 timing.read += reread_started.elapsed();
                 timing.vertices += fresh.resource_usage.vertices;
@@ -4670,7 +4888,7 @@ mod tests {
         shared.refresh_from_store(store.as_ref()).unwrap();
         assert_eq!(shared.read(|r| r.distinct_provers()), 2);
         shared
-            .refresh_from_capture(store.as_ref(), older.as_ref())
+            .refresh_from_capture(store.as_ref(), older.as_ref(), |_, _| None)
             .unwrap();
         assert_eq!(
             shared.read(|r| r.distinct_provers()),
@@ -4682,7 +4900,7 @@ mod tests {
         let newer = store.capture_tree_snapshot().unwrap().unwrap();
         seed_prover(&store, &shard, 0x14, 0);
         shared
-            .refresh_from_capture(store.as_ref(), newer.as_ref())
+            .refresh_from_capture(store.as_ref(), newer.as_ref(), |_, _| None)
             .unwrap();
         assert_eq!(
             shared.read(|r| r.distinct_provers()),
@@ -9320,6 +9538,7 @@ mod tests {
     }
     include!("prover_registry_penalties_tests.rs");
     include!("registry_rows_tests.rs");
+    include!("registry_capture_tests.rs");
     #[test]
     fn sealed_storage_membership_has_no_empty_committee_bypass() {
         quil_types::consensus::set_sealed_storage_epoch_for_thread(Some(1393));

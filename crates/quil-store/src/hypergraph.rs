@@ -371,6 +371,18 @@ impl RocksHypergraphStore {
         self.db.clone()
     }
 
+    /// The prover registry rows this database wrote after `sequence`, for a
+    /// registry last read at that sequence of `database`. `None`, never an
+    /// empty list, when they cannot all be listed: another database, or a
+    /// journal that does not reach back that far. Starts the journal.
+    pub fn prover_rows_since(&self, database: u64, sequence: u64) -> Option<Vec<Vec<u8>>> {
+        let (prefixes, width) = crate::encoding::prover_registry_row_watch();
+        if self.db.instance() != database || !self.db.watches_all(&prefixes) {
+            return None;
+        }
+        self.db.watched_rows_since(sequence, width).ok()?
+    }
+
     // (helper `prefix_range_upper_bound` is a free function below the impl)
 
     /// Whether this DB already contains JMT forest data (any key under

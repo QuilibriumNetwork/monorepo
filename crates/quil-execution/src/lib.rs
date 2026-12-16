@@ -60,7 +60,8 @@ pub use manager::{
     ExecutionBranchLimits, ExecutionEngineManager, ExecutionForkContext, ExecutionPublicationGuard,
 };
 pub use prover_registry::{
-    EvictionCandidate, InMemoryProverRegistry, RegistryLimits, RegistryUsage, SharedProverRegistry,
+    EvictionCandidate, InMemoryProverRegistry, RegistryLimits, RegistryRefresh, RegistryUsage,
+    SharedProverRegistry,
 };
 
 /// Well-known domain addresses for execution engines.
