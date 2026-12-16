@@ -147,9 +147,8 @@ impl FrameMaterializer {
         // All execution barriers were released before these callbacks, including
         // on an authenticated replay after a previous commit or restart.
         if let Some(refresh) = &self.shard_admission_refresh {
-            if let Err(error) = refresh(number) {
-                warn!(frame = number, %error, "committed shard admission refresh failed; will retry next frame");
-            }
+            let refreshed = refresh(number);
+            crate::bounded_warn::note_retry(ADMISSION_REFRESH, number, refreshed.as_ref().err());
         }
         if let Some(current) = &self.current_frame {
             current.materialize(number);

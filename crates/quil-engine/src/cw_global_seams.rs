@@ -208,6 +208,13 @@ const VOTE_DEFER: std::time::Duration = std::time::Duration::from_millis(200);
 /// decided long ago.
 const VOTE_WAIT_VIEWS: u64 = 16;
 
+/// The frame writes of GLOBAL consensus, as [`crate::bounded_warn`] reports
+/// them.
+const PROPOSAL_BODY: &str = "store of a GLOBAL proposal's body (this member abstains)";
+const NOTARIZED_CANDIDATE: &str = "store of a notarized GLOBAL frame as a candidate";
+const FINALIZED_CANDIDATE: &str = "store of a finalized GLOBAL frame as a candidate";
+const FINALIZED_FRAME: &str = "store of a finalized GLOBAL frame";
+
 /// How often a proposal that keeps finding a source in use is logged again.
 /// A view's proposal retries each second for up to 20 s.
 const PROPOSAL_BUSY_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -995,9 +1002,15 @@ impl GlobalSeamProposer {
     }
 
     fn persist_candidate(&self, frame: &GlobalFrame) -> bool {
-        self.clock_store.put_global_clock_frame_candidate(frame, &NoopTxn)
-            .inspect_err(|error| tracing::warn!(%error, "cw global: could not persist proposal body; abstaining"))
-            .is_ok()
+        let persisted = self
+            .clock_store
+            .put_global_clock_frame_candidate(frame, &NoopTxn);
+        crate::bounded_warn::note_retry(
+            PROPOSAL_BODY,
+            frame.header.as_ref().map_or(0, |h| h.frame_number),
+            persisted.as_ref().err(),
+        );
+        persisted.is_ok()
     }
 }
 
@@ -1041,12 +1054,20 @@ impl GlobalProposer for GlobalSeamProposer {
             Ok(prepared) => prepared,
             Err(error) if quil_execution::source_busy(&error) => return None, // retried by `propose_retry`
             Err(error) => {
-                tracing::warn!(view = context.view, parent = number, %error, "selected GLOBAL parent execution unavailable");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "selected GLOBAL parent execution unavailable",
+                    &[],
+                    &[],
+                ) {
+                    tracing::warn!(attempts, view = context.view, parent = number, %error, "selected GLOBAL parent execution unavailable");
+                }
                 return None;
             }
         };
         let state = prepared.prove(&self.filter)
-            .inspect_err(|error| tracing::warn!(view = context.view, %error, "private GLOBAL proposal failed")).ok()?;
+            .inspect_err(|error| if let Some(attempts) = crate::bounded_warn::due("private GLOBAL proposal failed", &[], &[]) {
+                tracing::warn!(attempts, view = context.view, %error, "private GLOBAL proposal failed");
+            }).ok()?;
         let frame = global_frame_from_state(&state);
         let header = frame.header.as_ref()?;
         let state_matches = prepared.matches_child(header);
@@ -1055,13 +1076,18 @@ impl GlobalProposer for GlobalSeamProposer {
             .verifier
             .verify_global_requests_root(header, &frame.requests);
         if !state_matches || !proof_matches || !body_matches {
-            tracing::warn!(
-                view = context.view,
-                state_matches,
-                proof_matches,
-                body_matches,
-                "private GLOBAL proposal does not reproduce selected parent state or valid input"
-            );
+            if let Some(attempts) =
+                crate::bounded_warn::due("private GLOBAL proposal does not reproduce", &[], &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    view = context.view,
+                    state_matches,
+                    proof_matches,
+                    body_matches,
+                    "private GLOBAL proposal does not reproduce selected parent state or valid input"
+                );
+            }
             return None;
         }
         // Preparing and proving take seconds; the waits above were checked
@@ -1258,7 +1284,13 @@ impl GlobalProposer for GlobalSeamProposer {
                 return Err(self.defer_vote(context.view, Deferral::OwnExecution))
             }
             Err(error) => {
-                tracing::warn!(view = context.view, parent = number, %error, "selected GLOBAL verification parent unavailable");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "selected GLOBAL verification parent unavailable",
+                    &[],
+                    &[],
+                ) {
+                    tracing::warn!(attempts, view = context.view, parent = number, %error, "selected GLOBAL verification parent unavailable");
+                }
                 return Ok(false);
             }
         };
@@ -1275,9 +1307,15 @@ impl GlobalProposer for GlobalSeamProposer {
             // reconcile, targeting their root; otherwise it could never vote
             // again (the reconcile would target a stale header root).
             if let Some(declared) = prepared.divergent_parent_root(header) {
-                tracing::warn!(view = context.view, frame = header.frame_number,
-                    declared = %hex::encode(&declared),
-                    "cw verify: unreceipted local prover tree differs from the proposal's parent — reconciling toward it");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "cw verify: unreceipted local prover tree differs",
+                    &[],
+                    &[],
+                ) {
+                    tracing::warn!(attempts, view = context.view, frame = header.frame_number,
+                        declared = %hex::encode(&declared),
+                        "cw verify: unreceipted local prover tree differs from the proposal's parent — reconciling toward it");
+                }
                 if let Some(cb) = self.on_prover_fork.as_ref() {
                     cb(declared);
                 }
@@ -1409,13 +1447,20 @@ impl GlobalProposer for GlobalSeamProposer {
                 // loop with no on-disk signal. Common causes: "needs sync"
                 // (local parent frame identity ≠ the consensus parent) or "not a
                 // prover".
-                tracing::warn!(
-                    view,
-                    prior_frame_number,
-                    parent = %hex::encode(&prior_state_id),
-                    error = %e,
-                    "cw propose: prove_next_state failed — cannot build a proposal (view nullifies)"
-                );
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "cw propose: prove_next_state failed — cannot build",
+                    &[],
+                    &[],
+                ) {
+                    tracing::warn!(
+                        attempts,
+                        view,
+                        prior_frame_number,
+                        parent = %hex::encode(&prior_state_id),
+                        error = %e,
+                        "cw propose: prove_next_state failed — cannot build a proposal (view nullifies)"
+                    );
+                }
                 return None;
             }
         };
@@ -1423,10 +1468,17 @@ impl GlobalProposer for GlobalSeamProposer {
         let frame = global_frame_from_state(&state);
         let header = frame.header.as_ref()?;
         if header.rank != view || header.parent_selector != parent_digest.as_ref() {
-            tracing::warn!(
-                view,
-                "cw propose: assembled frame changed the selected view or parent"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "cw propose: assembled frame changed the selected",
+                &[],
+                &[],
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    "cw propose: assembled frame changed the selected view or parent"
+                );
+            }
             return None;
         }
         let digest = frame_digest(header)?;
@@ -1452,31 +1504,48 @@ impl GlobalProposer for GlobalSeamProposer {
         }
         let Some(bytes) = bytes else {
             // Block not yet delivered — nullify rather than vote blind.
-            tracing::warn!(view, "cw verify: block not delivered (nullify)");
+            if let Some(attempts) =
+                crate::bounded_warn::due("cw verify: block not delivered", &[], &[])
+            {
+                tracing::warn!(attempts, view, "cw verify: block not delivered (nullify)");
+            }
             return false;
         };
         let Ok(frame) = decode_global_frame(&bytes) else {
-            tracing::warn!(view, "cw verify: undecodable block (nullify)");
+            if let Some(attempts) =
+                crate::bounded_warn::due("cw verify: undecodable block", &[], &[])
+            {
+                tracing::warn!(attempts, view, "cw verify: undecodable block (nullify)");
+            }
             return false;
         };
         let Some(header) = frame.header.as_ref() else {
             return false;
         };
         if header.rank != view || header.parent_selector != parent.as_ref() {
-            tracing::warn!(
-                view,
-                rank = header.rank,
-                "cw verify: view or parent mismatch (nullify)"
-            );
+            if let Some(attempts) =
+                crate::bounded_warn::due("cw verify: view or parent mismatch", &[], &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    rank = header.rank,
+                    "cw verify: view or parent mismatch (nullify)"
+                );
+            }
             return false;
         }
         // The digest must bind to this frame's identity.
         if frame_digest(header) != Some(digest) {
-            tracing::warn!(
-                view,
-                frame = header.frame_number,
-                "cw verify: digest mismatch (nullify)"
-            );
+            if let Some(attempts) = crate::bounded_warn::due("cw verify: digest mismatch", &[], &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    "cw verify: digest mismatch (nullify)"
+                );
+            }
             return false;
         }
         // Structural + VDF/BLS validation.
@@ -1497,11 +1566,18 @@ impl GlobalProposer for GlobalSeamProposer {
                     .verifier
                     .verify_global_requests_root(header, &frame.requests)
                 {
-                    tracing::warn!(
-                        view,
-                        frame = header.frame_number,
-                        "cw verify: request body does not match certified requests_root (nullify)"
-                    );
+                    if let Some(attempts) = crate::bounded_warn::due(
+                        "cw verify: request body does not match certified",
+                        &[],
+                        &[],
+                    ) {
+                        tracing::warn!(
+                            attempts,
+                            view,
+                            frame = header.frame_number,
+                            "cw verify: request body does not match certified requests_root (nullify)"
+                        );
+                    }
                     return false;
                 }
                 // VERIFY THE PROVER ROOT AGAINST LOCAL STATE BEFORE SIGNING. The
@@ -1520,14 +1596,19 @@ impl GlobalProposer for GlobalSeamProposer {
                     match self.leader_provider.local_prover_root(n) {
                         Some(local) if local == header.prover_tree_commitment => {}
                         Some(local) => {
-                            tracing::warn!(
-                                view,
-                                frame = n,
-                                local = %hex::encode(&local),
-                                declared = %hex::encode(&header.prover_tree_commitment),
-                                "cw verify: prover_tree_commitment != local computation \
-                                 (prover-tree FORK) — nullify"
-                            );
+                            if let Some(attempts) =
+                                crate::bounded_warn::due("cw verify: prover-tree fork", &[], &[])
+                            {
+                                tracing::warn!(
+                                    attempts,
+                                    view,
+                                    frame = n,
+                                    local = %hex::encode(&local),
+                                    declared = %hex::encode(&header.prover_tree_commitment),
+                                    "cw verify: prover_tree_commitment != local computation \
+                                     (prover-tree FORK) — nullify"
+                                );
+                            }
                             // Route this vote-time fork detection to the archive
                             // prover-tree reconcile: no frame will materialize during
                             // the halt to set the mismatch flag the reconcile gates
@@ -1544,12 +1625,19 @@ impl GlobalProposer for GlobalSeamProposer {
                             return false;
                         }
                         None => {
-                            tracing::warn!(
-                                view,
-                                frame = n,
-                                "cw verify: cannot reproduce prover root — parent (N-1) not \
-                                 materialized locally (lag) — nullify",
-                            );
+                            if let Some(attempts) = crate::bounded_warn::due(
+                                "cw verify: parent not materialized",
+                                &[],
+                                &[],
+                            ) {
+                                tracing::warn!(
+                                    attempts,
+                                    view,
+                                    frame = n,
+                                    "cw verify: cannot reproduce prover root — parent (N-1) not \
+                                     materialized locally (lag) — nullify",
+                                );
+                            }
                             return false;
                         }
                     }
@@ -1559,13 +1647,20 @@ impl GlobalProposer for GlobalSeamProposer {
                     match self.leader_provider.local_world_state_size(n) {
                         Some(local) if local == header.world_state_size => {}
                         other => {
-                            tracing::warn!(
-                                view,
-                                frame = n,
-                                local = ?other,
-                                declared = header.world_state_size,
-                                "cw verify: world_state_size != local recorded size at N-1 — nullify"
-                            );
+                            if let Some(attempts) = crate::bounded_warn::due(
+                                "cw verify: world_state_size != local recorded size",
+                                &[],
+                                &[],
+                            ) {
+                                tracing::warn!(
+                                    attempts,
+                                    view,
+                                    frame = n,
+                                    local = ?other,
+                                    declared = header.world_state_size,
+                                    "cw verify: world_state_size != local recorded size at N-1 — nullify"
+                                );
+                            }
                             return false;
                         }
                     }
@@ -1581,7 +1676,11 @@ impl GlobalProposer for GlobalSeamProposer {
                 true
             }
             other => {
-                tracing::warn!(view, frame = header.frame_number, result = ?other, "cw verify: validate failed (nullify)");
+                if let Some(attempts) =
+                    crate::bounded_warn::due("cw verify: validate failed", &[], &[])
+                {
+                    tracing::warn!(attempts, view, frame = header.frame_number, result = ?other, "cw verify: validate failed (nullify)");
+                }
                 false
             }
         }
@@ -1723,15 +1822,27 @@ impl FrameFinalizer for GlobalSeamFinalizer {
                 &frame.requests,
             )
         {
-            tracing::warn!(view, "cw notarize: frame differs from reported proposal");
+            if let Some(attempts) = crate::bounded_warn::due(
+                "cw notarize: frame differs from reported proposal",
+                &[],
+                &[],
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    "cw notarize: frame differs from reported proposal"
+                );
+            }
             return;
         }
-        if let Err(e) = self
+        let stored = self
             .clock_store
-            .put_global_clock_frame_candidate(&frame, &NoopTxn)
-        {
-            tracing::warn!(error = %e, "put candidate frame failed");
-        }
+            .put_global_clock_frame_candidate(&frame, &NoopTxn);
+        crate::bounded_warn::note_retry(
+            NOTARIZED_CANDIDATE,
+            header.frame_number,
+            stored.as_ref().err(),
+        );
     }
 
     fn on_finalized(
@@ -1748,10 +1859,15 @@ impl FrameFinalizer for GlobalSeamFinalizer {
         // so retain the context-free body re-bind check below at the persistence
         // boundary regardless of `_locally_verified`.
         let Some(bytes) = bytes else {
-            tracing::warn!(
-                view,
-                "cw finalize: finalized block body not held locally; relying on peers"
-            );
+            if let Some(attempts) =
+                crate::bounded_warn::due("cw finalize: finalized block body not held", &[], &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    "cw finalize: finalized block body not held locally; relying on peers"
+                );
+            }
             // Proposals and votes above it wait for its body or publication.
             if let Ok(mut unheld) = self.unheld.lock() {
                 unheld.note(view, digest, cert, now);
@@ -1827,14 +1943,34 @@ impl GlobalSeamFinalizer {
         cert: Option<Vec<u8>>,
     ) -> bool {
         let Ok(mut frame) = decode_global_frame(bytes) else {
-            tracing::warn!(view, "cw finalize: finalized block body does not decode");
+            if let Some(attempts) = crate::bounded_warn::due(
+                "cw finalize: finalized block body does not decode",
+                &[],
+                &[],
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    "cw finalize: finalized block body does not decode"
+                );
+            }
             return false;
         };
         let Some(header) = frame.header.as_ref() else {
             return false;
         };
         if header.rank != view || frame_digest(header) != Some(digest) {
-            tracing::warn!(view, "cw finalize: frame differs from finalized proposal");
+            if let Some(attempts) = crate::bounded_warn::due(
+                "cw finalize: frame differs from finalized proposal",
+                &[],
+                &[],
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    "cw finalize: frame differs from finalized proposal"
+                );
+            }
             return false;
         }
         // Re-bind the body to the header at FINALIZE, not just at verify. The
@@ -1845,10 +1981,17 @@ impl GlobalSeamFinalizer {
         if let Some(h) = frame.header.as_ref() {
             if !crate::frame_validator::global_frame_body_matches_requests_root(h, &frame.requests)
             {
-                tracing::warn!(
-                    frame = h.frame_number,
-                    "cw finalize: request body does not match certified requests_root — dropping"
-                );
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "cw finalize: request body does not match certified",
+                    &[],
+                    &[],
+                ) {
+                    tracing::warn!(
+                        attempts,
+                        frame = h.frame_number,
+                        "cw finalize: request body does not match certified requests_root — dropping"
+                    );
+                }
                 return false;
             }
         }
@@ -1882,12 +2025,14 @@ impl GlobalSeamFinalizer {
             // canonical clock, head and gossip wait for atomic publication.
             // A failed durable write still queues it: publication is atomic,
             // and only restart recovery depends on the candidate.
-            if let Err(e) = self
+            let stored = self
                 .clock_store
-                .put_global_clock_frame_candidate(&frame, &NoopTxn)
-            {
-                tracing::warn!(error = %e, frame = frame_number, "persist finalized candidate failed");
-            }
+                .put_global_clock_frame_candidate(&frame, &NoopTxn);
+            crate::bounded_warn::note_retry(
+                FINALIZED_CANDIDATE,
+                frame_number,
+                stored.as_ref().err(),
+            );
             pipeline.offer(frame.clone());
             let _ = self.mat_job_tx.send((frame, frame_number));
             return true;
@@ -1916,17 +2061,23 @@ impl GlobalSeamFinalizer {
             tracing::error!(frame = frame_number, view,
                 "finalized GLOBAL frame differs from the canonical record at its height; replacing the record");
         } else if self.pipeline.is_some() {
-            tracing::warn!(
-                frame = frame_number,
-                view,
-                "finalized GLOBAL frame beyond the admission window: writing it canonically"
-            );
+            if let Some(attempts) =
+                crate::bounded_warn::due("finalized GLOBAL frame beyond the admission", &[], &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    frame = frame_number,
+                    view,
+                    "finalized GLOBAL frame beyond the admission window: writing it canonically"
+                );
+            }
         }
         // Durable commit, bump head atomics and gossip (proposer only), then
         // hand off to the materialize worker (non-blocking send; the worker
         // materializes in finalize order).
-        if let Err(e) = self.clock_store.put_global_clock_frame(&frame, &NoopTxn) {
-            tracing::warn!(error = %e, "put finalized frame failed");
+        let stored = self.clock_store.put_global_clock_frame(&frame, &NoopTxn);
+        crate::bounded_warn::note_retry(FINALIZED_FRAME, frame_number, stored.as_ref().err());
+        if stored.is_err() {
             return false;
         }
         self.announcer.announce(&frame);
@@ -2480,6 +2631,38 @@ mod ingress_tests {
         bytes.extend_from_slice(&(bundle.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&bundle);
         (digest, bytes)
+    }
+
+    /// One line for a refusal that repeats with each proposal, not one each.
+    #[test]
+    fn a_repeated_proposal_refusal_is_one_line() {
+        let proposer = GlobalSeamProposer::new(
+            Arc::new(NoProposal),
+            Arc::new(GlobalFrameVerifier::new(Arc::new(
+                quil_crypto::WesolowskiFrameProver::new(2048),
+            ))),
+            vec![],
+            Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            None,
+        );
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        let any = digest_from_identity([7; 32]);
+        for view in 0..5 {
+            assert!(!GlobalProposer::verify(
+                &proposer,
+                view,
+                any,
+                any,
+                Some(vec![1])
+            ));
+        }
+        let refusals = logs.lines_with("undecodable block");
+        assert_eq!(
+            refusals.len(),
+            1,
+            "UNBOUNDED-WARN GLOBAL refusal: {refusals:?}"
+        );
     }
 
     /// A committee member's block of zero-length requests decodes into one

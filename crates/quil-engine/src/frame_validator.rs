@@ -432,11 +432,16 @@ impl GlobalFrameVerifier {
                 );
             }
             Err(e) => {
-                warn!(
-                    frame = header.frame_number,
-                    error = %e,
-                    "frame VDF proof invalid"
-                );
+                if let Some(attempts) =
+                    crate::bounded_warn::due("frame VDF proof invalid", &[], &[])
+                {
+                    warn!(
+                        attempts,
+                        frame = header.frame_number,
+                        error = %e,
+                        "frame VDF proof invalid"
+                    );
+                }
                 return Ok(false);
             }
         }
@@ -463,10 +468,17 @@ impl GlobalFrameVerifier {
                         self.committee_for_frame(header.frame_number).0,
                         cert,
                     );
-                    warn!(
-                        frame = header.frame_number,
+                    if let Some(attempts) = crate::bounded_warn::due(
                         "global CW finalization cert verification failed",
-                    );
+                        &[],
+                        &[],
+                    ) {
+                        warn!(
+                            attempts,
+                            frame = header.frame_number,
+                            "global CW finalization cert verification failed",
+                        );
+                    }
                     return Ok(false);
                 }
                 debug!(
@@ -530,7 +542,15 @@ impl GlobalFrameVerifier {
                     ) {
                         debug!(frame = header.frame_number, "BLS signature valid");
                     } else {
-                        warn!(frame = header.frame_number, "BLS signature INVALID");
+                        if let Some(attempts) =
+                            crate::bounded_warn::due("BLS signature INVALID", &[], &[])
+                        {
+                            warn!(
+                                attempts,
+                                frame = header.frame_number,
+                                "BLS signature INVALID"
+                            );
+                        }
                         return Ok(false);
                     }
                 }

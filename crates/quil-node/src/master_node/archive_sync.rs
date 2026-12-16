@@ -8,6 +8,25 @@ use quil_keys::KeyManager as _;
 
 use quil_lifecycle::Supervisor;
 
+/// The retried duties of this file, as `bounded_warn` reports them. The
+/// reconciles' positions are their sync numbers, the others' GLOBAL frames.
+const VERIFIED_REFRESH: &str =
+    "prover registry refresh after a verified sync (the worker pass waits for it)";
+const WORKER_PASS: &str = "worker reconciliation after a verified sync";
+const STORE_CAPTURE: &str = "store capture for the prover registry refresh";
+const INLINE_SHARD_CHANGES: &str = "shard splits and merges due at a GLOBAL frame";
+const ADMISSION_REFRESH: &str = "shard admission refresh";
+const INLINE_COMMIT: &str = "hypergraph commit of a GLOBAL frame";
+const INLINE_REFRESH: &str = "prover registry refresh after a GLOBAL frame";
+const INLINE_PROCESSING: &str = "execution of a GLOBAL frame by the poller";
+const WORKER_ALLOCATION: &str = "worker allocation at a GLOBAL frame";
+const FRAME_INGEST: &str = "ingest of the application frames a GLOBAL frame waits for";
+const VIEW_KEPT: &str = "hold on the GLOBAL view from before a sync \
+     (committee-session reads may be refused while the sync installs)";
+const CURSOR_RECORD: &str = "record of a verified sync's GLOBAL cursor \
+     (committee-session reads keep the view from before the sync)";
+const SHARD_INFO: &str = "shard info refresh";
+
 /// Keep the authenticated frame paired with its root while an asynchronous
 /// registry sync runs. A later received header can belong to another root.
 #[derive(Clone)]
@@ -257,22 +276,31 @@ impl SyncReconciles {
         let refresh = self.registry.refresh.clone();
         let refreshed = tokio::task::spawn_blocking(move || refresh(capture.as_ref())).await;
         pass.refresh_ms = started.elapsed().as_millis() as u64;
-        let (registry_sync, refresh_ms) = (pass.registry_sync, pass.refresh_ms);
+        let registry_sync = pass.registry_sync;
         match refreshed {
             Ok(Ok(())) => {
                 (self.registry.noted)(registry_sync, pass.anchor.cursor);
+                quil_engine::bounded_warn::note_retry(
+                    VERIFIED_REFRESH,
+                    registry_sync,
+                    None::<&quil_types::error::QuilError>,
+                );
                 true
             }
             Ok(Err(error)) => {
-                warn!(%error, registry_sync, refresh_ms,
-                    "reconcile: prover registry refresh failed; the registry and the worker pass \
-                     wait for the next verified sync");
+                quil_engine::bounded_warn::note_retry(
+                    VERIFIED_REFRESH,
+                    registry_sync,
+                    Some(&error),
+                );
                 false
             }
             Err(error) => {
-                warn!(%error, registry_sync, refresh_ms,
-                    "reconcile: prover registry refresh task failed; the registry and the worker \
-                     pass wait for the next verified sync");
+                quil_engine::bounded_warn::note_retry(
+                    VERIFIED_REFRESH,
+                    registry_sync,
+                    Some(&error),
+                );
                 false
             }
         }
@@ -333,18 +361,27 @@ impl SyncReconciles {
             let outcome = tokio::task::spawn_blocking(move || run(&anchor)).await;
             let registry_sync = pass.registry_sync;
             match outcome {
-                Ok(Ok(Some(frame))) => info!(
-                    frame,
-                    registry_sync,
-                    refresh_ms = pass.refresh_ms,
-                    duration_ms = started.elapsed().as_millis() as u64,
-                    "worker reconciliation completed after verified registry refresh"
-                ),
+                Ok(Ok(Some(frame))) => {
+                    quil_engine::bounded_warn::note_retry(
+                        WORKER_PASS,
+                        registry_sync,
+                        None::<&quil_types::error::QuilError>,
+                    );
+                    info!(
+                        frame,
+                        registry_sync,
+                        refresh_ms = pass.refresh_ms,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "worker reconciliation completed after verified registry refresh"
+                    );
+                }
                 Ok(Ok(None)) => {}
-                Ok(Err(error)) => warn!(%error, registry_sync,
-                    "worker reconciliation after registry refresh failed; retrying on next sync"),
-                Err(error) => warn!(%error, registry_sync,
-                    "worker reconciliation after registry refresh task failed; retrying on next sync"),
+                Ok(Err(error)) => {
+                    quil_engine::bounded_warn::note_retry(WORKER_PASS, registry_sync, Some(&error))
+                }
+                Err(error) => {
+                    quil_engine::bounded_warn::note_retry(WORKER_PASS, registry_sync, Some(&error))
+                }
             }
             (self.after_pass)();
             let Some(next) = self.next_pass() else {
@@ -388,14 +425,12 @@ async fn settle_verified_sync(
     mut pass: SyncPass,
     defer: bool,
 ) -> Option<bool> {
-    let capture = match capture {
-        Ok(capture) => capture,
-        Err(error) => {
-            warn!(%error, registry_sync = pass.registry_sync,
-                "reconcile: could not capture the store for the prover registry refresh");
-            return None;
-        }
-    };
+    quil_engine::bounded_warn::note_retry(
+        STORE_CAPTURE,
+        pass.registry_sync,
+        capture.as_ref().err(),
+    );
+    let capture = capture.ok()?;
     if defer && reconciles.owes(&pass.anchor) {
         pass.capture = Some(capture);
         return Some(reconciles.owe(pass));
@@ -1851,7 +1886,13 @@ async fn run_state_jump(
             // per-shard roots, so the generation anchor is the pin we use.)
             let anchor = hdr.prover_tree_commitment.clone();
             if anchor.is_empty() {
-                warn!(%addr, target, "state-jump: peer head has no prover_tree_commitment anchor — skipping");
+                if let Some(attempts) = quil_engine::bounded_warn::due(
+                    "state-jump: peer head has no",
+                    &[],
+                    addr.as_bytes(),
+                ) {
+                    warn!(attempts, %addr, target, "state-jump: peer head has no prover_tree_commitment anchor — skipping");
+                }
                 continue;
             }
             info!(%addr, local_head, target, "state-jump: syncing FULL state pinned to frame N");
@@ -1895,11 +1936,23 @@ async fn run_state_jump(
             {
                 Ok(Some(g)) => g,
                 Ok(None) => {
-                    warn!(%addr, target, "state-jump: peer cannot serve the authenticated prover-tree anchor version — trying another peer");
+                    if let Some(attempts) = quil_engine::bounded_warn::due(
+                        "state-jump: peer cannot serve the authenticated",
+                        &[],
+                        addr.as_bytes(),
+                    ) {
+                        warn!(attempts, %addr, target, "state-jump: peer cannot serve the authenticated prover-tree anchor version — trying another peer");
+                    }
                     continue;
                 }
                 Err(e) => {
-                    warn!(%addr, error = %e, "state-jump: prover tree sync failed — trying another peer");
+                    if let Some(attempts) = quil_engine::bounded_warn::due(
+                        "state-jump: prover tree sync failed — trying",
+                        &[],
+                        addr.as_bytes(),
+                    ) {
+                        warn!(attempts, %addr, error = %e, "state-jump: prover tree sync failed — trying another peer");
+                    }
                     continue;
                 }
             };
@@ -2005,14 +2058,26 @@ async fn run_state_jump(
                                     shard_count += 1;
                                 }
                                 Err(e) => {
-                                    warn!(%addr, error = %e, app = %hex::encode(l2), "state-jump: app unified-tree trust sync failed — aborting, retrying another peer");
+                                    if let Some(attempts) = quil_engine::bounded_warn::due(
+                                        "state-jump: app unified-tree trust sync failed",
+                                        l2,
+                                        addr.as_bytes(),
+                                    ) {
+                                        warn!(attempts, %addr, error = %e, app = %hex::encode(l2), "state-jump: app unified-tree trust sync failed — aborting, retrying another peer");
+                                    }
                                     aborted = true;
                                     break 'apps;
                                 }
                             }
                         }
                         Err(e) => {
-                            warn!(%addr, error = %e, app = %hex::encode(l2), "state-jump: app unified-tree sync failed — aborting, retrying another peer");
+                            if let Some(attempts) = quil_engine::bounded_warn::due(
+                                "state-jump: app unified-tree sync failed",
+                                l2,
+                                addr.as_bytes(),
+                            ) {
+                                warn!(attempts, %addr, error = %e, app = %hex::encode(l2), "state-jump: app unified-tree sync failed — aborting, retrying another peer");
+                            }
                             aborted = true;
                             break 'apps;
                         }
@@ -2032,12 +2097,22 @@ async fn run_state_jump(
             // at `target` instead would mark `target` applied while the state is one
             // frame behind, forking the next produced `prover_tree_commitment`.
             if let Err(e) = clock_store.put_global_frame(&head, None) {
-                warn!(error = %e, target, "state-jump: store head frame failed — aborting");
+                if let Some(attempts) = quil_engine::bounded_warn::due(
+                    "state-jump: store head frame failed — aborting",
+                    &[],
+                    &[],
+                ) {
+                    warn!(attempts, error = %e, target, "state-jump: store head frame failed — aborting");
+                }
                 return None;
             }
             let cursor_frame = prover_pinned_frame.min(target);
             if let Err(e) = clock_store.put_global_materialized_cursor(cursor_frame) {
-                warn!(error = %e, "state-jump: cursor advance failed");
+                if let Some(attempts) =
+                    quil_engine::bounded_warn::due("state-jump: cursor advance failed", &[], &[])
+                {
+                    warn!(attempts, error = %e, "state-jump: cursor advance failed");
+                }
             }
             // Refresh the prover registry from the freshly-synced prover tree.
             let pr = prover_registry.clone();
@@ -2045,11 +2120,23 @@ async fn run_state_jump(
             match tokio::task::spawn_blocking(move || pr.refresh_from_store(hs.as_ref())).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    warn!(%error, "state-jump: prover registry refresh failed");
+                    if let Some(attempts) = quil_engine::bounded_warn::due(
+                        "state-jump: prover registry refresh failed",
+                        &[],
+                        &[],
+                    ) {
+                        warn!(attempts, %error, "state-jump: prover registry refresh failed");
+                    }
                     return None;
                 }
                 Err(error) => {
-                    warn!(%error, "state-jump: prover registry refresh task failed");
+                    if let Some(attempts) = quil_engine::bounded_warn::due(
+                        "state-jump: prover registry refresh task failed",
+                        &[],
+                        &[],
+                    ) {
+                        warn!(attempts, %error, "state-jump: prover registry refresh task failed");
+                    }
                     return None;
                 }
             }
@@ -2076,12 +2163,17 @@ async fn run_state_jump(
         if !retry {
             return None;
         }
-        warn!(
-            local_head,
-            best_jumpable,
-            reachable,
-            "state-jump: far behind (or no usable peer reached) but no jump completed this pass — retrying",
-        );
+        if let Some(attempts) =
+            quil_engine::bounded_warn::due("state-jump: no jump completed this pass", &[], &[])
+        {
+            warn!(
+                attempts,
+                local_head,
+                best_jumpable,
+                reachable,
+                "state-jump: far behind (or no usable peer reached) but no jump completed this pass — retrying",
+            );
+        }
         tokio::select! {
             _ = cancel.cancelled() => return None,
             _ = tokio::time::sleep(STATE_JUMP_RETRY_BACKOFF) => {}
@@ -3361,6 +3453,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             &num_bigint::BigInt::from(1),
                         ) {
                             Ok((applied, skipped)) => {
+                                quil_engine::bounded_warn::note_retry(
+                                    INLINE_PROCESSING,
+                                    frame_num,
+                                    None::<&quil_types::error::QuilError>,
+                                );
                                 if applied > 0 || skipped > 0 {
                                     info!(
                                         frame = frame_num,
@@ -3401,32 +3498,41 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     // here has shards_store+shards_db wired (init_engines), so this
                                     // records + applies deterministically, converging the reg to the
                                     // archive's committed topology. (No-op when nothing is due.)
-                                    if let Err(e) = exec_mgr_for_poller
-                                        .apply_global_due_shard_changes(frame_num)
-                                    {
-                                        warn!(error = %e, frame = frame_num,
-                                    "apply_due_shard_changes (inline) failed");
-                                    }
+                                    let applied = exec_mgr_for_poller
+                                        .apply_global_due_shard_changes(frame_num);
+                                    quil_engine::bounded_warn::note_retry(
+                                        INLINE_SHARD_CHANGES,
+                                        frame_num,
+                                        applied.as_ref().err(),
+                                    );
                                     // This node executes GLOBAL itself, so its shards
                                     // store is the topology: admit the new shards now,
                                     // not at a remote refresh that may never succeed.
-                                    if let Err(error) = mc_for_poller.refresh_valid_shard_addresses(
+                                    let admitted = mc_for_poller.refresh_valid_shard_addresses(
                                         shards_store_for_poller.as_ref(),
                                         frame_num,
-                                    ) {
-                                        warn!(frame = frame_num, %error, "shard admission refresh failed; will retry next frame");
-                                    }
-                                    if let Err(e) = exec_mgr_for_poller.commit_frame(frame_num) {
-                                        warn!(error = %e, frame = frame_num, "hypergraph commit failed");
-                                    }
+                                    );
+                                    quil_engine::bounded_warn::note_retry(
+                                        ADMISSION_REFRESH,
+                                        frame_num,
+                                        admitted.as_ref().err(),
+                                    );
+                                    let committed = exec_mgr_for_poller.commit_frame(frame_num);
+                                    quil_engine::bounded_warn::note_retry(
+                                        INLINE_COMMIT,
+                                        frame_num,
+                                        committed.as_ref().err(),
+                                    );
                                     let refreshed = {
                                         let _refresh =
                                             probe::section(ProbeSection::ProverRegistryRefresh);
                                         pr_for_poller.refresh_from_store(hg_for_poller.as_ref())
                                     };
-                                    if let Err(error) = refreshed {
-                                        warn!(frame = frame_num, %error, "inline prover registry refresh failed");
-                                    }
+                                    quil_engine::bounded_warn::note_retry(
+                                        INLINE_REFRESH,
+                                        frame_num,
+                                        refreshed.as_ref().err(),
+                                    );
                                     // Keep the CRDT's per-app shard sets in sync with the
                                     // shards store so a split applied this frame (at an
                                     // epoch boundary) is reflected in the NEXT frame's app
@@ -3439,7 +3545,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 }
                             }
                             Err(e) => {
-                                warn!(frame = frame_num, error = %e, "frame processing failed");
+                                quil_engine::bounded_warn::note_retry(
+                                    INLINE_PROCESSING,
+                                    frame_num,
+                                    Some(&e),
+                                );
                             }
                         }
                     } // end inline-processing fallback (no serial materializer wired)
@@ -3456,9 +3566,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             let _reconcile = probe::section(ProbeSection::AllocationReconcile);
                             wa_for_poller.on_new_frame_by("frame poller", frame_num)
                         };
-                        if let Err(e) = reconciled {
-                            tracing::warn!(error = %e, "worker allocation failed");
-                        }
+                        quil_engine::bounded_warn::note_retry(
+                            WORKER_ALLOCATION,
+                            frame_num,
+                            reconciled.as_ref().err(),
+                        );
                     }
 
                     // Advance the lifecycle's "verified frame" marker. The
@@ -4714,12 +4826,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         // Never execute a body its header does not
                                         // commit; retried, and warned, once a minute.
                                         if !quil_engine::frame_validator::archive_global_body_authenticated(&frame) {
-                                            warn!(
-                                                frame = frame_number,
-                                                scope = "this node",
-                                                action = "report it with this line: the stored GLOBAL record must be replaced from an archive",
-                                                "GLOBAL execution waits: the stored record's requests do not match its requests_root"
-                                            );
+                                            if let Some(attempts) = quil_engine::bounded_warn::due("GLOBAL execution waits: the stored record's", &[], &[]) {
+                                                warn!(
+                                                    attempts,
+                                                    frame = frame_number,
+                                                    scope = "this node",
+                                                    action = "report it with this line: the stored GLOBAL record must be replaced from an archive",
+                                                    "GLOBAL execution waits: the stored record's requests do not match its requests_root"
+                                                );
+                                            }
                                             break Ok(Some(std::time::Duration::from_secs(60)));
                                         }
                                         // The application frames this frame rewards
@@ -4729,11 +4844,10 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             let ready = ingest(&frame);
                                             catch_up.note_ingest(std::time::Instant::now(), matches!(ready, Ok(true)));
                                             match ready {
-                                                Ok(true) => {}
+                                                Ok(true) => quil_engine::bounded_warn::note_retry(FRAME_INGEST, frame_number, None::<&quil_types::error::QuilError>),
                                                 Ok(false) => break Ok(Some(std::time::Duration::from_secs(1))),
                                                 Err(error) => {
-                                                    warn!(frame = frame_number, %error,
-                                                        "GLOBAL frame waits: its application frames could not be ingested");
+                                                    quil_engine::bounded_warn::note_retry(FRAME_INGEST, frame_number, Some(&error));
                                                     break Ok(Some(std::time::Duration::from_secs(5)));
                                                 }
                                             }
@@ -5540,10 +5654,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 continue;
                             }
                             if sync_archive_mode && mismatch_recovery {
-                                warn!(
-                                    "archive prover root diverged from network — \
-                                     reconciling via peer prover-tree sync"
-                                );
+                                if let Some(attempts) = quil_engine::bounded_warn::due("archive prover root diverged from network", &[], &[]) {
+                                    warn!(
+                                        attempts,
+                                        "archive prover root diverged from network — \
+                                         reconciling via peer prover-tree sync"
+                                    );
+                                }
                                 // A converged reconcile moves the cursor to the head
                                 // without executing the frames between (below), so the
                                 // shard grid stays where it was. Refuse when those
@@ -5632,11 +5749,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             // when the pass ends. Watched from here, the view is
                             // kept though no read came before the sync.
                             if record_view {
-                                if let Err(error) = sync_crdt.watch_whole_view(&[0xffu8; 32]) {
-                                    warn!(%error, registry_sync,
-                                        "could not keep the committed GLOBAL view from before this sync; \
-                                         committee-session reads may be refused while it installs");
-                                }
+                                let kept = sync_crdt.watch_whole_view(&[0xffu8; 32]);
+                                quil_engine::bounded_warn::note_retry(VIEW_KEPT, registry_sync, kept.as_ref().err());
                             }
                             let view_reads = sync_crdt.whole_view_reads(&[0xffu8; 32]);
                             // Each archive pulled from under a pace watchdog; one
@@ -5696,24 +5810,21 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             })
                                             .await;
                                             match recorded {
-                                                Ok(Ok(checkpoint)) => info!(registry_sync,
-                                                    from = ?checkpoint.previous, to = frame,
-                                                    withheld = checkpoint.held,
-                                                    since_sync_ms = synced_at.elapsed().as_millis() as u64,
-                                                    "recorded the GLOBAL cursor of the verified prover tree \
-                                                     sync; committee-session reads see the synced state"),
+                                                Ok(Ok(checkpoint)) => {
+                                                    quil_engine::bounded_warn::note_retry(CURSOR_RECORD, registry_sync, None::<&quil_types::error::QuilError>);
+                                                    info!(registry_sync,
+                                                        from = ?checkpoint.previous, to = frame,
+                                                        withheld = checkpoint.held,
+                                                        since_sync_ms = synced_at.elapsed().as_millis() as u64,
+                                                        "recorded the GLOBAL cursor of the verified prover tree \
+                                                         sync; committee-session reads see the synced state");
+                                                }
                                                 Ok(Err(error)) => {
-                                                    warn!(%error, frame, registry_sync,
-                                                        "could not record the authenticated GLOBAL cursor; \
-                                                         committee-session reads keep the view from before \
-                                                         this sync until a later verified sync records it");
+                                                    quil_engine::bounded_warn::note_retry(CURSOR_RECORD, registry_sync, Some(&error));
                                                     continue;
                                                 }
                                                 Err(error) => {
-                                                    warn!(%error, frame, registry_sync,
-                                                        "recording the authenticated GLOBAL cursor failed; \
-                                                         committee-session reads keep the view from before \
-                                                         this sync until a later verified sync records it");
+                                                    quil_engine::bounded_warn::note_retry(CURSOR_RECORD, registry_sync, Some(&error));
                                                     continue;
                                                 }
                                             }
@@ -5838,11 +5949,14 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                                  shard grid` line with other archives",
                                                             );
                                                         }
-                                                        Err(e) => warn!(
-                                                            error = %e,
-                                                            cursor = vf,
-                                                            "reconcile: cursor advance failed",
-                                                        ),
+                                                        Err(e) => if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: cursor advance failed", &[], &[]) {
+                                                            warn!(
+                                                                attempts,
+                                                                error = %e,
+                                                                cursor = vf,
+                                                                "reconcile: cursor advance failed",
+                                                            );
+                                                        },
                                                     }
                                                 }
                                             }
@@ -5874,16 +5988,21 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         break; // converged onto the finalized lineage — stop trying peers
                                     }
                                     Err(e) => {
-                                        warn!(peer = %addr, error = %e, "incremental prover tree sync failed — trying next peer");
+                                        if let Some(attempts) = quil_engine::bounded_warn::due("incremental prover tree sync failed — trying next", &[], addr.as_bytes()) {
+                                            warn!(attempts, peer = %addr, error = %e, "incremental prover tree sync failed — trying next peer");
+                                        }
                                         crate::prover_tree_syncer_prod::source_failed(addr);
                                     }
                                 }
                             }
                             if !reconcile_converged {
-                                warn!(
-                                    peers = reconcile_peers.len(),
-                                    "reconcile: no reachable peer holds the finalized prover root this round — will retry next cycle"
-                                );
+                                if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: no reachable peer holds the finalized", &[], &[]) {
+                                    warn!(
+                                        attempts,
+                                        peers = reconcile_peers.len(),
+                                        "reconcile: no reachable peer holds the finalized prover root this round — will retry next cycle"
+                                    );
+                                }
                             }
                             if record_view {
                                 let reads = sync_crdt.whole_view_reads(&[0xffu8; 32]).since(view_reads);
@@ -5894,9 +6013,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 let prior_view_age_secs = match sync_crdt.prior_view_age(&[0xffu8; 32]) {
                                     Ok(age) => age.map(|age| age.as_secs()),
                                     Err(error) => {
-                                        warn!(%error, registry_sync,
-                                            "could not read how long the committed GLOBAL view from before \
-                                             a sync has been kept; its age is left out of the reconcile's end line");
+                                        if let Some(attempts) = quil_engine::bounded_warn::due("could not read how long the committed GLOBAL view", &[], &[]) {
+                                            warn!(attempts, %error, registry_sync,
+                                                "could not read how long the committed GLOBAL view from before \
+                                                 a sync has been kept; its age is left out of the reconcile's end line");
+                                        }
                                         None
                                     }
                                 };
@@ -5906,15 +6027,17 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 if reads.refused == 0
                                     && prior_view_age_secs.is_some_and(|age| age > epoch_secs)
                                 {
-                                    warn!(registry_sync, converged = reconcile_converged, duration_ms,
-                                        prior_view_reads = reads.prior, prior_view_age_secs = ?prior_view_age_secs,
-                                        epoch_secs,
-                                        "prover registry reconcile ended; committee-session reads have been served \
-                                         the committed GLOBAL view from before a sync for over an epoch: syncs keep \
-                                         failing to record their cursor, and the kept view holds a store snapshot \
-                                         open (disk use; compaction keeps what it supersedes). Check this node's archive sync \
-                                         warnings (archives unreachable or too slow, cursor record failures); the \
-                                         next recorded sync releases it");
+                                    if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: committee reads from before a sync", &[], &[]) {
+                                        warn!(attempts, registry_sync, converged = reconcile_converged, duration_ms,
+                                            prior_view_reads = reads.prior, prior_view_age_secs = ?prior_view_age_secs,
+                                            epoch_secs,
+                                            "prover registry reconcile ended; committee-session reads have been served \
+                                             the committed GLOBAL view from before a sync for over an epoch: syncs keep \
+                                             failing to record their cursor, and the kept view holds a store snapshot \
+                                             open (disk use; compaction keeps what it supersedes). Check this node's archive sync \
+                                             warnings (archives unreachable or too slow, cursor record failures); the \
+                                             next recorded sync releases it");
+                                    }
                                 } else if reads.refused == 0 {
                                     info!(registry_sync, converged = reconcile_converged, duration_ms,
                                         prior_view_reads = reads.prior, prior_view_age_secs = ?prior_view_age_secs,
@@ -5922,14 +6045,16 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                          a committed GLOBAL view throughout, prior_view_reads of them the one \
                                          from before its sync");
                                 } else {
-                                    warn!(registry_sync, converged = reconcile_converged, duration_ms,
-                                        prior_view_reads = reads.prior, refused_reads = reads.refused,
-                                        prior_view_age_secs = ?prior_view_age_secs,
-                                        "prover registry reconcile ended; committee-session reads were refused \
-                                         while its sync installed: no committed GLOBAL view from before it was \
-                                         kept, as after a restart during a sync. Members waited for their parent \
-                                         and may have refused proposals as 'parent unavailable'; the next \
-                                         recorded sync ends it");
+                                    if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: committee reads refused", &[], &[]) {
+                                        warn!(attempts, registry_sync, converged = reconcile_converged, duration_ms,
+                                            prior_view_reads = reads.prior, refused_reads = reads.refused,
+                                            prior_view_age_secs = ?prior_view_age_secs,
+                                            "prover registry reconcile ended; committee-session reads were refused \
+                                             while its sync installed: no committed GLOBAL view from before it was \
+                                             kept, as after a restart during a sync. Members waited for their parent \
+                                             and may have refused proposals as 'parent unavailable'; the next \
+                                             recorded sync ends it");
+                                    }
                                 }
                             }
                             let committed_view = sync_cs.get_global_materialized_cursor();
@@ -6049,17 +6174,25 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     .collect(),
                             );
                             last_refresh_frame = now_frame.max(1);
+                            quil_engine::bounded_warn::note_retry(
+                                SHARD_INFO,
+                                0,
+                                None::<&quil_types::error::QuilError>,
+                            );
                             // Archives publish admission topology from the
                             // serial materializer after each durable commit.
                             // Keeping one writer avoids a slow periodic read
                             // replacing a newly split grid with an older set.
                             if !archive_mode {
-                                if let Err(error) = mc_for_refresh.refresh_valid_shard_addresses(
+                                let admitted = mc_for_refresh.refresh_valid_shard_addresses(
                                     shards_store_for_refresh.as_ref(),
                                     now_frame,
-                                ) {
-                                    warn!(%error, "shard admission refresh failed");
-                                }
+                                );
+                                quil_engine::bounded_warn::note_retry(
+                                    ADMISSION_REFRESH,
+                                    now_frame,
+                                    admitted.as_ref().err(),
+                                );
                             }
                             info!(
                                 shards = count,
@@ -6082,7 +6215,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             );
                         }
                         Err(e) => {
-                            warn!(error = %e, "shard_info refresh failed (will retry)");
+                            quil_engine::bounded_warn::note_retry(SHARD_INFO, 0, Some(&e));
                         }
                     }
                 }
@@ -7465,6 +7598,30 @@ mod validation_tests {
                 2100 + sync
             );
         }
+    }
+
+    /// A store that cannot be captured after a sync warns once, not at each
+    /// sync.
+    #[tokio::test]
+    async fn a_store_capture_that_keeps_failing_is_one_line() {
+        let reconciles = SyncReconciles::new(
+            false,
+            Arc::new(|anchor: &RegistrySyncAnchor| Ok(anchor.cursor)),
+            Arc::new(|| {}),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let logs = crate::util::log_capture::Capture::default();
+        let _installed = logs.install();
+        for sync in 1..=5 {
+            let mut pass = sync_pass(2100 + sync);
+            pass.registry_sync = sync;
+            let capture: quil_types::error::Result<Arc<dyn quil_types::store::SnapshotReadable>> =
+                Err(quil_types::error::QuilError::Store("unreadable".into()));
+            let settled = settle_verified_sync(&reconciles, capture, pass, false).await;
+            assert!(settled.is_none(), "premise: the sync owes its refresh");
+        }
+        let warned = logs.lines_with("WARN");
+        assert_eq!(warned.len(), 1, "UNBOUNDED-WARN store capture: {warned:?}");
     }
 
     /// The initial sync's refresh notes the committed view where this node's

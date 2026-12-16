@@ -473,3 +473,21 @@ async fn a_global_sync_completing_after_the_start_attempt_it_refused_wakes_the_r
          after it, not at once"
     );
 }
+
+/// A shard clock write that keeps failing warns once, not at each retry.
+#[tokio::test]
+async fn a_shard_clock_write_that_keeps_failing_is_one_line() {
+    let mut engine = engine_on(Arc::new(quil_store::testing::InMemoryClockStore::new()));
+    engine.pending_follower_clock = Some((2, Default::default()));
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _installed = logs.install();
+    for _ in 0..5 {
+        engine.try_materialize_follower_frames().await;
+        assert!(
+            engine.pending_follower_clock.is_some(),
+            "premise: it failed"
+        );
+    }
+    let warned = logs.lines_with("WARN");
+    assert_eq!(warned.len(), 1, "UNBOUNDED-WARN clock write: {warned:?}");
+}

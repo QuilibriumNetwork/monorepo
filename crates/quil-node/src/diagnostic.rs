@@ -261,7 +261,9 @@ pub(crate) fn run_import(
             "{:.2}",
             result.data_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         ),
-        "import complete — start the node normally (without --import-db)"
+        store = %db_path.display(),
+        "import complete — next run the node with `--migrate-db` on this store, which builds the \
+         state forest the import does not, then start it without either option"
     );
     Ok(())
 }

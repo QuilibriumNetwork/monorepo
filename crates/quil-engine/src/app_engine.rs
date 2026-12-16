@@ -51,6 +51,23 @@ const MAX_APP_MESSAGES_PER_RANK: usize = 100;
 /// Consecutive `commit_frame` failures on a received frame before it's
 /// dropped and repaired via a shard sync instead of retried-from-zero.
 const MAX_MATERIALIZE_RETRIES: u32 = 3;
+
+/// The duties [`bounded_warn`] follows per shard. A failed write or execution
+/// holds the cursor, so the condition ends once the cursor passes its frame.
+const MATERIALIZE: &str = "shard frame materialization (the cursor is held at the frame before)";
+const CLOCK_HEAD: &str = "shard clock head write (the frame is kept and written again)";
+const CLOCK_FINALIZED: &str = "finalized shard frame write";
+const CLOCK_IMPLIED: &str =
+    "write of a shard frame its certified descendant makes final (it waits for catch-up)";
+const COIN_DELIVERIES: &str = "coin delivery collection for a proposal";
+const SHARD_SNAPSHOT: &str = "shard root snapshot for sync clients";
+const OWN_STORE_SYNC: &str = "copy of the shard's data into the worker's own store";
+const SELF_SEAL: &str = "storage self-seal (a frame proposed without it earns no storage reward)";
+const CONSENSUS_START: &str = "shard consensus start";
+const LEGACY_HISTORY: &str = "discard of the legacy app history";
+const EXECUTION_HEADER: &str = "read of the finalized header a received frame executes under";
+const REQUESTS_ROOT: &str = "requests root of a received frame";
+const SYNC_CHECKPOINT: &str = "shard sync checkpoint (the shard stays not ready)";
 /// Longest one materialization waits for the GLOBAL frames its reward
 /// citations name ([`AppConsensusEngine::fetch_cited_global_frames`]); one
 /// fetch from the master is bounded at 12 s.
@@ -2273,19 +2290,41 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                                 canonical_requests.push(canon);
                                 request_bundles.push(bundle);
                             }
-                            Err(e) => warn!(error = %e, "dropping un-encodable coin delivery"),
+                            Err(e) => {
+                                if let Some(attempts) = bounded_warn::due(
+                                    "dropping un-encodable coin delivery",
+                                    &self.filter,
+                                    &[],
+                                ) {
+                                    warn!(attempts, error = %e, "dropping un-encodable coin delivery");
+                                }
+                            }
                         }
                     }
+                    bounded_warn::note_shard_retry(
+                        COIN_DELIVERIES,
+                        &self.filter,
+                        frame_number,
+                        None::<&QuilError>,
+                    );
                     info!(
                         frame = frame_number,
                         deliveries = count,
                         "proposing coin deliveries"
                     );
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!(frame = frame_number, error = %e, "coin delivery collection failed")
-                }
+                Ok(_) => bounded_warn::note_shard_retry(
+                    COIN_DELIVERIES,
+                    &self.filter,
+                    frame_number,
+                    None::<&QuilError>,
+                ),
+                Err(e) => bounded_warn::note_shard_retry(
+                    COIN_DELIVERIES,
+                    &self.filter,
+                    frame_number,
+                    Some(&e),
+                ),
             }
         }
         // Stash the bundles so the engine can retrieve them at
@@ -2400,12 +2439,13 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 // (binding a real point-in-time DB snapshot) so sync clients
                 // pinning this header get root-consistent CRDT data.
                 if out[0].iter().any(|b| *b != 0) {
-                    if let Err(e) = hg.publish_snapshot_capturing(out[0].clone(), frame_number) {
-                        warn!(
-                            filter = hex::encode(&self.filter),
-                            frame = frame_number,
-                            error = %e,
-                            "failed to capture snapshot for published shard root"
+                    let published = hg.publish_snapshot_capturing(out[0].clone(), frame_number);
+                    {
+                        bounded_warn::note_shard_retry(
+                            SHARD_SNAPSHOT,
+                            &self.filter,
+                            frame_number,
+                            published.as_ref().err(),
                         );
                     }
                 }
@@ -2616,15 +2656,27 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                             &self.filter,
                             anchor_gfn,
                         ) {
-                            Ok(n) if n > 0 => tracing::info!(
-                                frame = frame_number,
-                                copied = n,
-                                "worker-side shard-data sync into own store"
-                            ),
-                            Err(e) => {
-                                warn!(frame = frame_number, error = %e, "worker shard sync failed")
+                            Ok(n) => {
+                                bounded_warn::note_shard_retry(
+                                    OWN_STORE_SYNC,
+                                    &self.filter,
+                                    frame_number,
+                                    None::<&QuilError>,
+                                );
+                                if n > 0 {
+                                    tracing::info!(
+                                        frame = frame_number,
+                                        copied = n,
+                                        "worker-side shard-data sync into own store"
+                                    );
+                                }
                             }
-                            _ => {}
+                            Err(e) => bounded_warn::note_shard_retry(
+                                OWN_STORE_SYNC,
+                                &self.filter,
+                                frame_number,
+                                Some(&e),
+                            ),
                         }
                     }
                     // (2) SDR-seal from the worker's OWN crdt into its OWN replica_store,
@@ -2637,7 +2689,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         &self.filter,
                         frame_number,
                     );
-                    if let Err(e) = crate::app_shard_metadata::compute_storage_confirm(
+                    let sealed = crate::app_shard_metadata::compute_storage_confirm(
                         own_crdt,
                         &replica_store,
                         &[self.filter.clone()],
@@ -2647,9 +2699,13 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         &quil_crypto::sdr::SdrParams::default(),
                         frame_number,
                         &[],
-                    ) {
-                        warn!(frame = frame_number, error = %e, "storage self-seal failed");
-                    }
+                    );
+                    bounded_warn::note_shard_retry(
+                        SELF_SEAL,
+                        &self.filter,
+                        frame_number,
+                        sealed.as_ref().err(),
+                    );
                     // (3) attest from the worker's OWN replicas.
                     opening_blob = crate::app_shard_metadata::build_vote_openings(
                         own_crdt,
@@ -2713,16 +2769,30 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                                 "app-shard proof: storage attestation generated + attached to frame header"
                             );
                         } else {
-                            warn!(
-                                frame = frame_number,
-                                "app-shard proof: vote-openings decoded EMPTY — frame carries NO storage attestation (the global storage gate will withhold this shard's reward)"
-                            );
+                            if let Some(attempts) = bounded_warn::due(
+                                "storage attestation: openings decoded empty",
+                                &self.filter,
+                                &[],
+                            ) {
+                                warn!(
+                                    attempts,
+                                    frame = frame_number,
+                                    "app-shard proof: vote-openings decoded EMPTY — frame carries NO storage attestation (the global storage gate will withhold this shard's reward)"
+                                );
+                            }
                         }
                     } else {
-                        warn!(
-                            frame = frame_number,
-                            "app-shard proof: build_vote_openings produced nothing (no readable replicas for this shard) — frame carries NO storage attestation (the global storage gate will withhold this shard's reward)"
-                        );
+                        if let Some(attempts) = bounded_warn::due(
+                            "storage attestation: no readable replicas",
+                            &self.filter,
+                            &[],
+                        ) {
+                            warn!(
+                                attempts,
+                                frame = frame_number,
+                                "app-shard proof: build_vote_openings produced nothing (no readable replicas for this shard) — frame carries NO storage attestation (the global storage gate will withhold this shard's reward)"
+                            );
+                        }
                     }
                 }
             }
@@ -6605,6 +6675,9 @@ impl AppConsensusEngine {
     }
 
     fn set_materialized_frame(&mut self, n: u64) {
+        for duty in [MATERIALIZE, CLOCK_IMPLIED] {
+            bounded_warn::note_shard_retry(duty, &self.filter, n, None::<&QuilError>);
+        }
         let prev = self.last_materialized_frame;
         self.execution.materialized(n);
         self.last_materialized_frame = n;
@@ -6710,6 +6783,12 @@ impl AppConsensusEngine {
         self.note_replay_cost(&crate::replay_split::ReplayCosts::store_write(
             started.elapsed(),
         ));
+        bounded_warn::note_shard_retry(
+            CLOCK_HEAD,
+            &self.filter,
+            frame_number,
+            committed.as_ref().err(),
+        );
         committed
     }
 
@@ -6937,8 +7016,14 @@ impl AppConsensusEngine {
         {
             Ok(()) => true,
             Err(error) => {
-                warn!(frame = frame.header.as_ref().map_or(0, |header| header.frame_number), %error,
-                    "storage history of a frame final through its child unavailable; validating it without possession");
+                if let Some(attempts) = bounded_warn::due(
+                    "storage history of a frame final through its child",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(attempts, frame = frame.header.as_ref().map_or(0, |header| header.frame_number), %error,
+                        "storage history of a frame final through its child unavailable; validating it without possession");
+                }
                 false
             }
         };
@@ -7220,8 +7305,14 @@ impl AppConsensusEngine {
         {
             Ok(()) => true,
             Err(error) => {
-                warn!(frame = number, %error,
-                    "storage history of a frame GLOBAL committed unavailable; validating it without possession");
+                if let Some(attempts) = bounded_warn::due(
+                    "storage history of a frame GLOBAL committed",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(attempts, frame = number, %error,
+                        "storage history of a frame GLOBAL committed unavailable; validating it without possession");
+                }
                 false
             }
         };
@@ -8347,10 +8438,16 @@ impl AppConsensusEngine {
         let reanchor = match self.owed_reanchor_now() {
             Ok(reanchor) => reanchor,
             Err(error) => {
-                warn!(core_id = self.core_id, filter = hex::encode(&self.filter), error = %error, scope = "this node",
-                    action = "nothing was installed; the next start check reads the marker again; report it with \
-                        this line if it persists",
-                    "archive sync completion rejected: the shard re-anchor marker is unreadable");
+                if let Some(attempts) = bounded_warn::due(
+                    "archive sync completion rejected: the shard",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), error = %error, scope = "this node",
+                        action = "nothing was installed; the next start check reads the marker again; report it with \
+                            this line if it persists",
+                        "archive sync completion rejected: the shard re-anchor marker is unreadable");
+                }
                 return false;
             }
         };
@@ -8364,8 +8461,12 @@ impl AppConsensusEngine {
                     self.fence_reanchor
                         .refused(std::time::Instant::now(), error.to_string());
                 }
-                warn!(core_id = self.core_id, filter = hex::encode(&self.filter), error = %error,
-                    "archive sync completion rejected");
+                if let Some(attempts) =
+                    bounded_warn::due("archive sync completion rejected", &self.filter, &[])
+                {
+                    warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), error = %error,
+                        "archive sync completion rejected");
+                }
                 return false;
             }
         };
@@ -8384,25 +8485,36 @@ impl AppConsensusEngine {
             match self.rebase_for_reanchor(marker, anchor_n, predecessor.as_ref()) {
                 Ok(owed) => owed_for = owed,
                 Err(error) => {
-                    warn!(core_id = self.core_id, filter = hex::encode(&self.filter), generation = marker.generation,
-                        fence = marker.fence, anchor_frame = anchor_n, %error, scope = "this node",
-                        action = "the trees hold the archive's state for the anchor and the re-anchor stays owed; \
-                            the next attempt repeats the rebase; report it with this line if it persists",
-                        "shard re-anchor rebase failed; the next attempt repeats it");
+                    if let Some(attempts) = bounded_warn::due(
+                        "shard re-anchor rebase failed; the next attempt",
+                        &self.filter,
+                        &[],
+                    ) {
+                        warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), generation = marker.generation,
+                            fence = marker.fence, anchor_frame = anchor_n, %error, scope = "this node",
+                            action = "the trees hold the archive's state for the anchor and the re-anchor stays owed; \
+                                the next attempt repeats the rebase; report it with this line if it persists",
+                            "shard re-anchor rebase failed; the next attempt repeats it");
+                    }
                     return false;
                 }
             }
         }
         if synced_to > 0 {
             let predecessor = predecessor.expect("validated above");
-            if let Err(error) = self.commit_shard_clock_head(&predecessor, synced_to) {
-                warn!(core_id = self.core_id, synced_to, error = %error,
-                    "app-shard bootstrap clock persistence failed");
+            if self
+                .commit_shard_clock_head(&predecessor, synced_to)
+                .is_err()
+            {
                 return false;
             }
             if let Err(error) = self.reconcile_with_sync(synced_to).await {
-                warn!(core_id = self.core_id, synced_to, error = %error,
-                    "app-shard bootstrap checkpoint failed");
+                if let Some(attempts) =
+                    bounded_warn::due("app-shard bootstrap checkpoint failed", &self.filter, &[])
+                {
+                    warn!(attempts, core_id = self.core_id, synced_to, error = %error,
+                        "app-shard bootstrap checkpoint failed");
+                }
                 return false;
             }
         }
@@ -8410,8 +8522,14 @@ impl AppConsensusEngine {
         // joining member at clock/cursor zero, proposing frame 1 again while
         // existing members are already at 1 and require frame 2.
         if let Err(error) = self.replay_archive_frame(anchor, Vec::new()).await {
-            warn!(core_id = self.core_id, anchor_frame = anchor_n, %error,
-                "app-shard bootstrap anchor replay failed");
+            if let Some(attempts) = bounded_warn::due(
+                "app-shard bootstrap anchor replay failed",
+                &self.filter,
+                &[],
+            ) {
+                warn!(attempts, core_id = self.core_id, anchor_frame = anchor_n, %error,
+                    "app-shard bootstrap anchor replay failed");
+            }
             return false;
         }
         info!(
@@ -8881,8 +8999,10 @@ impl AppConsensusEngine {
                                 // sync asks again once the install is in.
                                 Err(error) if global_sync_in_progress(&error) => Err(error),
                                 Err(error) => {
-                                    warn!(core_id = self.core_id, filter = hex::encode(&self.filter), error = %error,
-                                        "archive sync anchor rejected before tree writes");
+                                    if let Some(attempts) = bounded_warn::due("archive sync anchor rejected before tree writes", &self.filter, &[]) {
+                                        warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), error = %error,
+                                            "archive sync anchor rejected before tree writes");
+                                    }
                                     if reanchoring {
                                         self.fence_reanchor.refused(std::time::Instant::now(), error.to_string());
                                     }
@@ -8897,10 +9017,10 @@ impl AppConsensusEngine {
                         }
                         Some(AppEngineMessage::ShardSyncCompleted { synced_to_frame }) => {
                             if let Err(error) = self.reconcile_with_sync(synced_to_frame).await {
-                                warn!(core_id = self.core_id, synced_to_frame, error = %error,
-                                    "shard sync checkpoint failed; readiness not advanced");
+                                bounded_warn::note_shard_retry(SYNC_CHECKPOINT, &self.filter, synced_to_frame, Some(&error));
                                 continue;
                             }
+                            bounded_warn::note_shard_retry(SYNC_CHECKPOINT, &self.filter, synced_to_frame, None::<&QuilError>);
                             // Covered data is now staged — un-gate propose/vote.
                             self.inherit_pending.store(false, std::sync::atomic::Ordering::Release);
                             self.data_ready.store(true, std::sync::atomic::Ordering::Release);
@@ -9012,14 +9132,14 @@ impl AppConsensusEngine {
                                 match started {
                                     Ok(handle) => {
                                         self.cw_handle = Some(handle);
+                                        bounded_warn::note_shard_retry(CONSENSUS_START, &self.filter, 0, None::<&QuilError>);
                                         info!(core_id = self.core_id, filter = hex::encode(&self.filter),
                                             "shard commonware-simplex consensus running after transport readiness");
                                     }
                                     Err(e) if refused_while_joining(&e, &self.start_context)
                                         || quil_types::consensus::committee_handoff_policy().is_some() =>
                                         self.note_start_refused(&e, std::time::Instant::now()),
-                                    Err(e) => warn!(core_id = self.core_id, error = %e,
-                                        "failed to start shard simplex after transport readiness — will retry"),
+                                    Err(e) => bounded_warn::note_shard_retry(CONSENSUS_START, &self.filter, 0, Some(&e)),
                                 }
                             }
                         }
@@ -9067,9 +9187,8 @@ impl AppConsensusEngine {
                         self.try_materialize_follower_frames().await;
                     }
                     self.heal_disagreeing_pre_state();
-                    if let Err(error) = self.discard_legacy_history_if_due().await {
-                        warn!(core_id = self.core_id, %error, "legacy app history could not be discarded; will retry");
-                    }
+                    let discarded = self.discard_legacy_history_if_due().await;
+                    bounded_warn::note_shard_retry(LEGACY_HISTORY, &self.filter, 0, discarded.as_ref().err());
                     // The epoch proof job also runs from here, not only when a
                     // frame materializes: a joiner materializes nothing before
                     // consensus starts, and a stalled committee nothing at all,
@@ -9175,6 +9294,7 @@ impl AppConsensusEngine {
                             match self.start_consensus_cw((bls_signer_factory)()).await {
                                 Ok(handle) => {
                                     self.cw_handle = Some(handle);
+                                    bounded_warn::note_shard_retry(CONSENSUS_START, &self.filter, 0, None::<&QuilError>);
                                     info!(
                                         core_id = self.core_id,
                                         filter = hex::encode(&self.filter),
@@ -9183,7 +9303,7 @@ impl AppConsensusEngine {
                                     );
                                 }
                                 Err(e) => {
-                                    warn!(core_id = self.core_id, error = %e, "committee rebuild failed — will retry");
+                                    bounded_warn::note_shard_retry(CONSENSUS_START, &self.filter, 0, Some(&e));
                                 }
                             }
                         } else if let Some(head) = self.adopted_genesis_superseded() {
@@ -9201,8 +9321,11 @@ impl AppConsensusEngine {
                                 }
                             }
                             match self.start_consensus_cw((bls_signer_factory)()).await {
-                                Ok(handle) => self.cw_handle = Some(handle),
-                                Err(e) => warn!(core_id = self.core_id, error = %e, "app consensus restart failed — will retry"),
+                                Ok(handle) => {
+                                    self.cw_handle = Some(handle);
+                                    bounded_warn::note_shard_retry(CONSENSUS_START, &self.filter, 0, None::<&QuilError>);
+                                }
+                                Err(e) => bounded_warn::note_shard_retry(CONSENSUS_START, &self.filter, 0, Some(&e)),
                             }
                         }
                     }
@@ -9432,7 +9555,13 @@ impl AppConsensusEngine {
                 publish(drained.bytes);
             }
             Some(Err(error)) => {
-                warn!(core_id = self.core_id, error = %error, "seal drain headers unavailable; submitting the seal alone");
+                if let Some(attempts) = bounded_warn::due(
+                    "seal drain headers unavailable; submitting the",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(attempts, core_id = self.core_id, error = %error, "seal drain headers unavailable; submitting the seal alone");
+                }
                 self.execution.seal_submitted(0, "unavailable", 0);
                 self.seal_follow.published("unavailable", 0);
                 let now = std::time::Instant::now();
@@ -12396,6 +12525,32 @@ impl AppConsensusEngine {
         .await;
     }
 
+    /// Stage `frame` in the shard clock store, in a transaction of its own.
+    fn stage_clock_frame(
+        &self,
+        selector: &[u8],
+        frame: &quil_types::proto::global::AppShardFrame,
+    ) -> Result<()> {
+        let txn = self.clock_store.new_transaction(false)?;
+        self.clock_store
+            .stage_shard_clock_frame(selector, frame, txn.as_ref())?;
+        txn.commit()
+    }
+
+    /// Commit the staged frame `frame_number` to the shard clock store, in a
+    /// transaction of its own.
+    fn commit_clock_frame(&self, selector: &[u8], frame_number: u64, backfill: bool) -> Result<()> {
+        let txn = self.clock_store.new_transaction(false)?;
+        self.clock_store.commit_shard_clock_frame(
+            &self.filter,
+            frame_number,
+            selector,
+            txn.as_ref(),
+            backfill,
+        )?;
+        txn.commit()
+    }
+
     /// [`Self::apply_implied_ancestors`] for the frames a finalized seal
     /// makes final (`AppSeamFinalizer::seal_implied`), whose last is the
     /// sealed checkpoint frame itself: committed before the seal is
@@ -12431,10 +12586,17 @@ impl AppConsensusEngine {
             let Ok(frame) = <quil_types::proto::global::AppShardFrame as prost::Message>::decode(
                 bytes.as_slice(),
             ) else {
-                warn!(
-                    core_id = self.core_id,
-                    "implied app frame: undecodable — none applied"
-                );
+                if let Some(attempts) = bounded_warn::due(
+                    "implied app frame: undecodable — none applied",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        core_id = self.core_id,
+                        "implied app frame: undecodable — none applied"
+                    );
+                }
                 return;
             };
             ancestors.push((frame, verified));
@@ -12458,13 +12620,20 @@ impl AppConsensusEngine {
                     )
                 });
             if !links || !valid || !self.body_matches_requests_root(frame) {
-                warn!(
-                    core_id = self.core_id,
-                    frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
-                    links,
-                    valid,
-                    "implied app frame failed authentication — none applied"
-                );
+                if let Some(attempts) = bounded_warn::due(
+                    "implied app frame failed authentication — none",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        core_id = self.core_id,
+                        frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
+                        links,
+                        valid,
+                        "implied app frame failed authentication — none applied"
+                    );
+                }
                 return;
             }
         }
@@ -12481,31 +12650,16 @@ impl AppConsensusEngine {
                 .map(|h| h.to_vec())
                 .unwrap_or_default();
             let committed = self
-                .clock_store
-                .new_transaction(false)
-                .ok()
-                .and_then(|txn| {
-                    self.clock_store
-                        .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
-                        .ok()?;
-                    txn.commit().ok()?;
-                    let txn = self.clock_store.new_transaction(false).ok()?;
-                    self.clock_store
-                        .commit_shard_clock_frame(
-                            &self.filter,
-                            frame_number,
-                            &selector,
-                            txn.as_ref(),
-                            true,
-                        )
-                        .ok()?;
-                    txn.commit().ok()
-                });
-            if committed.is_none() {
-                warn!(
-                    core_id = self.core_id,
-                    frame = frame_number,
-                    "implied app frame: clock commit failed — later ones wait for catch-up"
+                .stage_clock_frame(&selector, &frame)
+                .and_then(|()| self.commit_clock_frame(&selector, frame_number, true));
+            if let Err(error) = committed {
+                // Its end is the cursor's ([`Self::set_materialized_frame`]):
+                // the certified descendant stored next is no sign of it.
+                bounded_warn::note_shard_retry(
+                    CLOCK_IMPLIED,
+                    &self.filter,
+                    frame_number,
+                    Some(&error),
                 );
                 return;
             }
@@ -12534,8 +12688,12 @@ impl AppConsensusEngine {
                         if !quil_execution::token_intrinsic::is_proof_verification_pending(&error)
                             && !awaits_data_import(&error)
                         {
-                            warn!(core_id = self.core_id, frame = frame_number, %error,
-                                "implied app frame materialize failed (cursor held; will retry)");
+                            bounded_warn::note_shard_retry(
+                                MATERIALIZE,
+                                &self.filter,
+                                frame_number,
+                                Some(&error),
+                            );
                         }
                         self.finalized_requests_roots
                             .entry(frame_number)
@@ -12789,7 +12947,11 @@ impl AppConsensusEngine {
         {
             Ok(f) => f,
             Err(e) => {
-                warn!(core_id = self.core_id, error = %e, "cw finalized frame: undecodable");
+                if let Some(attempts) =
+                    bounded_warn::due("cw finalized frame: undecodable", &self.filter, &[])
+                {
+                    warn!(attempts, core_id = self.core_id, error = %e, "cw finalized frame: undecodable");
+                }
                 return;
             }
         };
@@ -12879,12 +13041,17 @@ impl AppConsensusEngine {
         // substituted body stalls at worst — recoverable via catch-up — whereas
         // materializing it would be an unrecoverable state divergence.)
         if !self.body_matches_requests_root(&frame) {
-            warn!(
-                core_id = self.core_id,
-                frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
-                "cw finalized frame: requests_root mismatch (carried body does not \
-                 match the certified root) — dropping (post-verification body swap)",
-            );
+            if let Some(attempts) =
+                bounded_warn::due("finalized body does not match its root", &self.filter, &[])
+            {
+                warn!(
+                    attempts,
+                    core_id = self.core_id,
+                    frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
+                    "cw finalized frame: requests_root mismatch (carried body does not \
+                     match the certified root) — dropping (post-verification body swap)",
+                );
+            }
             return;
         }
         if !implied.is_empty() {
@@ -12930,29 +13097,16 @@ impl AppConsensusEngine {
         let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output)
             .map(|h| h.to_vec())
             .unwrap_or_default();
-        if let Ok(txn) = self.clock_store.new_transaction(false) {
-            if let Err(e) =
-                self.clock_store
-                    .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
-            {
-                warn!(core_id = self.core_id, frame = frame_number, error = %e, "cw stage shard frame failed");
-            } else {
-                let _ = txn.commit();
-            }
-        }
-        if let Ok(txn) = self.clock_store.new_transaction(false) {
-            if let Err(e) = self.clock_store.commit_shard_clock_frame(
-                &self.filter,
-                frame_number,
-                &selector,
-                txn.as_ref(),
-                false,
-            ) {
-                warn!(core_id = self.core_id, frame = frame_number, error = %e, "cw commit shard frame failed");
-            } else {
-                let _ = txn.commit();
-            }
-        }
+        // The head commit is attempted whatever the stage did; the frame is
+        // stored only when both succeeded.
+        let staged = self.stage_clock_frame(&selector, &frame);
+        let committed = self.commit_clock_frame(&selector, frame_number, false);
+        bounded_warn::note_shard_retry(
+            CLOCK_FINALIZED,
+            &self.filter,
+            frame_number,
+            bounded_warn::joined([staged.err(), committed.err()].into_iter().flatten()).as_ref(),
+        );
 
         if frame_number <= self.last_materialized_frame || self.execution_engine.is_none() {
             // Already materialized (or nothing to apply); still (re)publish below.
@@ -13015,8 +13169,12 @@ impl AppConsensusEngine {
                     if !quil_execution::token_intrinsic::is_proof_verification_pending(&e)
                         && !awaits_data_import(&e)
                     {
-                        warn!(core_id = self.core_id, frame = frame_number, error = %e,
-                            "cw-finalized materialize failed (cursor held; will retry)");
+                        bounded_warn::note_shard_retry(
+                            MATERIALIZE,
+                            &self.filter,
+                            frame_number,
+                            Some(&e),
+                        );
                     }
                     self.finalized_requests_roots
                         .entry(frame_number)
@@ -13993,9 +14151,7 @@ impl AppConsensusEngine {
     /// [`Self::try_materialize_follower_frames`] without the prewarm's step.
     async fn materialize_follower_frames(&mut self) {
         if let Some((height, frame)) = self.pending_follower_clock.as_ref() {
-            if let Err(error) = self.commit_shard_clock_head(frame, *height) {
-                warn!(core_id = self.core_id, frame = *height, error = %error,
-                    "follower clock retry failed");
+            if self.commit_shard_clock_head(frame, *height).is_err() {
                 return;
             }
             self.received_full_frames.remove(height);
@@ -14022,26 +14178,37 @@ impl AppConsensusEngine {
             // hold a borrow of `frame.header` across the awaits below.
             // Execution metadata must come from the finalized clock header;
             // matching request bytes alone does not authenticate the wire header.
-            let trusted_header = match self.clock_store.get_shard_clock_frame(
+            let trusted_header =
+                match self
+                    .clock_store
+                    .get_shard_clock_frame(&self.filter, next, false)
+                {
+                    Ok(f) => match f.header {
+                        Some(h)
+                            if h.frame_number == next
+                                && h.address == self.app_address
+                                && h.requests_root == trusted_root =>
+                        {
+                            h
+                        }
+                        _ => break,
+                    },
+                    Err(e) => {
+                        bounded_warn::note_shard_retry(
+                            EXECUTION_HEADER,
+                            &self.filter,
+                            next,
+                            Some(&e),
+                        );
+                        break;
+                    }
+                };
+            bounded_warn::note_shard_retry(
+                EXECUTION_HEADER,
                 &self.filter,
                 next,
-                false,
-            ) {
-                Ok(f) => match f.header {
-                    Some(h)
-                        if h.frame_number == next
-                            && h.address == self.app_address
-                            && h.requests_root == trusted_root =>
-                    {
-                        h
-                    }
-                    _ => break,
-                },
-                Err(e) => {
-                    warn!(core_id=self.core_id, frame=next, error=%e, "finalized execution header unavailable");
-                    break;
-                }
-            };
+                None::<&QuilError>,
+            );
             let fee_multiplier_vote = trusted_header.fee_multiplier_vote;
             let header_difficulty = trusted_header.difficulty;
             let global_frame_number = trusted_header.global_frame_number;
@@ -14060,11 +14227,18 @@ impl AppConsensusEngine {
                     .collect()
             };
             if canonical.len() != frame.requests.len() {
-                warn!(
-                    core_id = self.core_id,
-                    frame = next,
-                    "received frame has un-re-encodable requests; rejecting"
-                );
+                if let Some(attempts) = bounded_warn::due(
+                    "received frame has un-re-encodable requests",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        core_id = self.core_id,
+                        frame = next,
+                        "received frame has un-re-encodable requests; rejecting"
+                    );
+                }
                 self.received_full_frames.remove(&next);
                 break;
             }
@@ -14074,17 +14248,24 @@ impl AppConsensusEngine {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    warn!(core_id = self.core_id, frame = next, error = %e,
-                        "requests_root recompute failed");
+                    bounded_warn::note_shard_retry(REQUESTS_ROOT, &self.filter, next, Some(&e));
                     break;
                 }
             };
+            bounded_warn::note_shard_retry(REQUESTS_ROOT, &self.filter, next, None::<&QuilError>);
             if recomputed != trusted_root {
-                warn!(
-                    core_id = self.core_id,
-                    frame = next,
-                    "received frame requests_root mismatch with finalized header — rejecting"
-                );
+                if let Some(attempts) = bounded_warn::due(
+                    "received frame requests_root mismatch with",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        core_id = self.core_id,
+                        frame = next,
+                        "received frame requests_root mismatch with finalized header — rejecting"
+                    );
+                }
                 self.received_full_frames.remove(&next);
                 break;
             }
@@ -14116,9 +14297,7 @@ impl AppConsensusEngine {
                     // received via frame-sync WITHOUT running its own finalize
                     // handler for them, so nothing else writes the clock head —
                     // leaving mat > clock and triggering a re-propose/nullify storm.
-                    if let Err(error) = self.commit_shard_clock_head(&frame, next) {
-                        warn!(core_id = self.core_id, frame = next, error = %error,
-                            "follower clock persistence failed after state commit; queued for retry");
+                    if self.commit_shard_clock_head(&frame, next).is_err() {
                         self.pending_follower_clock = Some((next, frame));
                         return;
                     }
@@ -14175,14 +14354,20 @@ impl AppConsensusEngine {
                     // authoritative repair path (a shard sync), which
                     // rebuilds state from an archive rather than from
                     // this (apparently un-committable) full frame.
-                    let attempts = self
+                    let replays = self
                         .materialize_failures
                         .entry(next)
                         .and_modify(|n| *n += 1)
                         .or_insert(1);
-                    if *attempts >= MAX_MATERIALIZE_RETRIES {
-                        warn!(core_id = self.core_id, frame = next, attempts = *attempts, error = %e,
-                            "materialize of received shard frame failed repeatedly — dropping frame, requesting shard sync");
+                    if *replays >= MAX_MATERIALIZE_RETRIES {
+                        if let Some(attempts) = bounded_warn::due(
+                            "materialize of received shard frame failed",
+                            &self.filter,
+                            &[],
+                        ) {
+                            warn!(attempts, core_id = self.core_id, frame = next, replays = *replays, error = %e,
+                                "materialize of received shard frame failed repeatedly — dropping frame, requesting shard sync");
+                        }
                         self.received_full_frames.remove(&next);
                         self.materialize_failures.remove(&next);
                         let _ = self.event_tx.send(AppEngineEvent::AncestorSyncRequested {
@@ -14190,8 +14375,7 @@ impl AppConsensusEngine {
                             missing_frames: vec![next],
                         });
                     } else {
-                        warn!(core_id = self.core_id, frame = next, attempts = *attempts, error = %e,
-                            "materialize of received shard frame failed — will retry");
+                        bounded_warn::note_shard_retry(MATERIALIZE, &self.filter, next, Some(&e));
                     }
                     break;
                 }
@@ -14272,12 +14456,19 @@ impl AppConsensusEngine {
         ) {
             Ok(f) => f,
             Err(e) => {
-                warn!(
-                    core_id = self.core_id,
-                    parent_rank,
-                    error = %e,
-                    "failed to decode parent frame for sealing"
-                );
+                if let Some(attempts) = bounded_warn::due(
+                    "failed to decode parent frame for sealing",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        core_id = self.core_id,
+                        parent_rank,
+                        error = %e,
+                        "failed to decode parent frame for sealing"
+                    );
+                }
                 self.pending_certified_parents.remove(&parent_rank);
                 self.retry_parent_seals.remove(&parent_rank);
                 return;
@@ -14307,13 +14498,20 @@ impl AppConsensusEngine {
         // it for retry after the follower/shard-sync path fills the gap. Materializing
         // N+k on state missing N..N+k-1 would silently skip their mutations.
         if header.frame_number > self.last_materialized_frame + 1 {
-            warn!(
-                core_id = self.core_id,
-                parent_rank,
-                frame = header.frame_number,
-                cursor = self.last_materialized_frame,
-                "certified parent ahead of cursor; deferring sealing until catch-up",
-            );
+            if let Some(attempts) = bounded_warn::due(
+                "certified parent ahead of cursor; deferring",
+                &self.filter,
+                &[],
+            ) {
+                warn!(
+                    attempts,
+                    core_id = self.core_id,
+                    parent_rank,
+                    frame = header.frame_number,
+                    cursor = self.last_materialized_frame,
+                    "certified parent ahead of cursor; deferring sealing until catch-up",
+                );
+            }
             return;
         } else if header.frame_number == self.last_materialized_frame + 1 {
             // Scalars up front so no borrow of `self`/`frame` survives
@@ -14357,24 +14555,30 @@ impl AppConsensusEngine {
                         if !quil_execution::token_intrinsic::is_proof_verification_pending(&e)
                             && !awaits_data_import(&e)
                         {
-                            warn!(
-                                core_id = self.core_id,
-                                parent_rank,
-                                frame = frame_number,
-                                error = %e,
-                                "app-shard materialize failed; retaining certified parent for retry"
+                            bounded_warn::note_shard_retry(
+                                MATERIALIZE,
+                                &self.filter,
+                                frame_number,
+                                Some(&e),
                             );
                         }
                         return;
                     }
                 }
             } else {
-                warn!(
-                    core_id = self.core_id,
-                    parent_rank,
-                    frame = frame_number,
-                    "cannot seal certified parent without execution state"
-                );
+                if let Some(attempts) = bounded_warn::due(
+                    "cannot seal certified parent without execution",
+                    &self.filter,
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        core_id = self.core_id,
+                        parent_rank,
+                        frame = frame_number,
+                        "cannot seal certified parent without execution state"
+                    );
+                }
                 return;
             }
         }
@@ -14384,8 +14588,7 @@ impl AppConsensusEngine {
         // committed storage, so staging and committing in one transaction left
         // the sealed parent uncommitted, with its staged copy stored forever.
         let frame_number = header.frame_number;
-        if let Err(e) = self.commit_shard_clock_head(&frame, frame_number) {
-            warn!(core_id = self.core_id, parent_rank, error = %e, "failed to persist sealed parent");
+        if self.commit_shard_clock_head(&frame, frame_number).is_err() {
             return;
         }
 
@@ -15183,7 +15386,7 @@ pub(crate) fn build_requests_root_check(
             if !frame.requests.is_empty()
                 && drain.as_ref().is_some_and(|drain| drain.drains_at(header.global_frame_number, crate::shard_drain::DrainRole::Voter))
             {
-                tracing::warn!(frame = header.frame_number, anchor = header.global_frame_number,
+                tracing::debug!(frame = header.frame_number, anchor = header.global_frame_number,
                     "cw app verify: a retiring shard's proposal carries requests inside its drain");
                 return Err(("requests inside the drain", format!("anchor {}", header.global_frame_number)));
             }
@@ -15272,7 +15475,7 @@ pub(crate) fn build_requests_root_check(
                     }
                 }
                 if header.state_roots.len() != 4 {
-                    tracing::warn!(
+                    tracing::debug!(
                         frame = n, roots = header.state_roots.len(),
                         "cw app verify: header.state_roots not 4 phases — nullify",
                     );
@@ -15300,7 +15503,7 @@ pub(crate) fn build_requests_root_check(
                         local = zero.clone();
                     }
                     if local != header.state_roots[i] {
-                        tracing::warn!(
+                        tracing::debug!(
                             frame = n,
                             phase = i,
                             "cw app verify: state_roots mismatch vs local \
@@ -15326,7 +15529,7 @@ pub(crate) fn build_requests_root_check(
                 ) {
                     Some(local_total) if local_total == declared => {}
                     other => {
-                        tracing::warn!(
+                        tracing::debug!(
                             frame = n, declared, local = ?other,
                             "cw app verify: fee_total does not match the locally \
                              materialized previous frame — nullify",
@@ -15341,7 +15544,7 @@ pub(crate) fn build_requests_root_check(
                 ) {
                     Some(local) if local == header.settlements => {}
                     other => {
-                        tracing::warn!(
+                        tracing::debug!(
                             frame = n,
                             declared_bytes = header.settlements.len(),
                             local_bytes = ?other.as_ref().map(Vec::len),
@@ -15359,7 +15562,7 @@ pub(crate) fn build_requests_root_check(
                 ) {
                     Some(local) if local == header.accumulator => {}
                     other => {
-                        tracing::warn!(
+                        tracing::debug!(
                             frame = n,
                             declared_bytes = header.accumulator.len(),
                             local_bytes = ?other.as_ref().map(Vec::len),
@@ -15376,7 +15579,7 @@ pub(crate) fn build_requests_root_check(
                 ) {
                     Some(local) if local == header.spends => {}
                     other => {
-                        tracing::warn!(
+                        tracing::debug!(
                             frame = n,
                             declared_bytes = header.spends.len(),
                             local_bytes = ?other.as_ref().map(Vec::len),
@@ -15608,7 +15811,11 @@ pub(crate) fn record_fee_total(
 ) {
     update_outflow(outflows, frame_number, |o| o.fee_total = Some(fee_total));
     if let Err(error) = clock_store.put_shard_frame_fee_total(filter, frame_number, fee_total) {
-        warn!(frame = frame_number, error = %error, "failed to persist shard frame fee total");
+        if let Some(attempts) =
+            bounded_warn::due("failed to persist shard frame fee total", filter, &[])
+        {
+            warn!(attempts, frame = frame_number, error = %error, "failed to persist shard frame fee total");
+        }
     }
 }
 
@@ -17038,12 +17245,20 @@ pub(crate) fn record_frame_settlements(
             // the cap and receipts are unique by spent images). Leaving the
             // record unknown makes this member nullify rather than relay a
             // different window.
-            warn!(frame = frame_number, error = %error, "noncanonical settlement entries not recorded");
+            if let Some(attempts) =
+                bounded_warn::due("noncanonical settlement entries not recorded", filter, &[])
+            {
+                warn!(attempts, frame = frame_number, error = %error, "noncanonical settlement entries not recorded");
+            }
             return;
         }
     };
     if let Err(error) = clock_store.put_shard_frame_settlements(filter, frame_number, &bytes) {
-        warn!(frame = frame_number, error = %error, "failed to persist shard frame settlements");
+        if let Some(attempts) =
+            bounded_warn::due("failed to persist shard frame settlements", filter, &[])
+        {
+            warn!(attempts, frame = frame_number, error = %error, "failed to persist shard frame settlements");
+        }
     }
     update_outflow(outflows, frame_number, |o| o.settlements = Some(entries));
 }
@@ -17156,7 +17371,13 @@ pub(crate) fn record_frame_accumulator(
     if let Err(error) =
         clock_store.put_shard_frame_accumulator(filter, frame_number, &digest, report)
     {
-        warn!(frame = frame_number, error = %error, "failed to persist shard frame accumulator report");
+        if let Some(attempts) = bounded_warn::due(
+            "failed to persist shard frame accumulator report",
+            filter,
+            &[],
+        ) {
+            warn!(attempts, frame = frame_number, error = %error, "failed to persist shard frame accumulator report");
+        }
         return;
     }
     update_outflow(outflows, frame_number, |o| o.accumulator = Some(digest));
@@ -17297,7 +17518,13 @@ pub(crate) fn adopt_certified_settlements(
     {
         Ok(frames) => frames,
         Err(error) => {
-            warn!(frame = header.frame_number, error = %error, "cw finalized frame: malformed certified settlement relay");
+            if let Some(attempts) = bounded_warn::due(
+                "cw finalized frame: malformed certified settlement",
+                &header.address,
+                &[],
+            ) {
+                warn!(attempts, frame = header.frame_number, error = %error, "cw finalized frame: malformed certified settlement relay");
+            }
             return;
         }
     };
@@ -17337,12 +17564,20 @@ pub(crate) fn record_frame_spends(
     let bytes = match spend_relay::encode_frame_entries(entries) {
         Ok(bytes) => bytes,
         Err(error) => {
-            warn!(frame = frame_number, error = %error, "noncanonical spend entries not recorded");
+            if let Some(attempts) =
+                bounded_warn::due("noncanonical spend entries not recorded", filter, &[])
+            {
+                warn!(attempts, frame = frame_number, error = %error, "noncanonical spend entries not recorded");
+            }
             return;
         }
     };
     if let Err(error) = clock_store.put_shard_frame_spends(filter, frame_number, &bytes) {
-        warn!(frame = frame_number, error = %error, "failed to persist shard frame spends");
+        if let Some(attempts) =
+            bounded_warn::due("failed to persist shard frame spends", filter, &[])
+        {
+            warn!(attempts, frame = frame_number, error = %error, "failed to persist shard frame spends");
+        }
     }
     update_outflow(outflows, frame_number, |o| {
         o.spends = Some(entries.to_vec())
@@ -17360,7 +17595,13 @@ pub(crate) fn adopt_certified_spends(
     let certified = match spend_relay::decode_relay(header.frame_number, &header.spends) {
         Ok(frames) => frames,
         Err(error) => {
-            warn!(frame = header.frame_number, error = %error, "cw finalized frame: malformed certified spend relay");
+            if let Some(attempts) = bounded_warn::due(
+                "cw finalized frame: malformed certified spend",
+                &header.address,
+                &[],
+            ) {
+                warn!(attempts, frame = header.frame_number, error = %error, "cw finalized frame: malformed certified spend relay");
+            }
             return;
         }
     };
@@ -33205,54 +33446,55 @@ mod tests {
         );
     }
 
-    /// A member built frame 3 on a notarized frame 2 that never finalized on
-    /// its own; 3's finalization makes 2 final. Otherwise GLOBAL halts
-    /// because no member ever commits 2.
-    #[tokio::test]
-    async fn a_certified_frame_brings_the_notarized_parent_it_makes_final() {
-        use prost::Message;
-        let build = |events| {
-            let private = [7; 57];
-            let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
-            let (manager, crdt) = app_test_manager();
-            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-            let deps = AppEngineDeps {
-                delivery_frame_source: None,
-                clock_store: clock.clone(),
-                global_anchor_store: None,
-                global_hypergraph: None,
-                prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
-                frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
-                message_collector: Arc::new(MessageCollector::new()),
-                fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
-                local_prover_address: vec![1; 32],
-                local_bls_pubkey: vec![],
-                bls_signer: Box::new(
-                    quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap(),
-                ),
-                reward_greedy: false,
-                min_active_provers_for_propose: 1,
-                coverage_publish: None,
-                hypergraph: Some(crdt),
-                storage_source_hypergraph: None,
-                topology: None,
-                execution_engine: Some(manager),
-                inclusion_prover: None,
-                kv_db: None,
-                db_config: Default::default(),
-                unified_cutover_hook: None,
-            };
-            let (engine, _handle) = AppConsensusEngine::new(
-                1,
-                quil_execution::domains::QUIL_TOKEN.to_vec(),
-                deps,
-                events,
-            );
-            (engine, clock)
+    /// An engine on the QUIL shard with the clock store it writes to.
+    fn engine_with_clock(
+        events: mpsc::UnboundedSender<AppEngineEvent>,
+    ) -> (
+        AppConsensusEngine,
+        Arc<quil_store::testing::InMemoryClockStore>,
+    ) {
+        let private = [7; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let (manager, crdt) = app_test_manager();
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let deps = AppEngineDeps {
+            delivery_frame_source: None,
+            clock_store: clock.clone(),
+            global_anchor_store: None,
+            global_hypergraph: None,
+            prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            message_collector: Arc::new(MessageCollector::new()),
+            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+            local_prover_address: vec![1; 32],
+            local_bls_pubkey: vec![],
+            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
+            reward_greedy: false,
+            min_active_provers_for_propose: 1,
+            coverage_publish: None,
+            hypergraph: Some(crdt),
+            storage_source_hypergraph: None,
+            topology: None,
+            execution_engine: Some(manager),
+            inclusion_prover: None,
+            kv_db: None,
+            db_config: Default::default(),
+            unified_cutover_hook: None,
         };
-        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
-        let (events, mut received) = mpsc::unbounded_channel();
-        let (mut engine, clock) = build(events);
+        let (engine, _handle) = AppConsensusEngine::new(
+            1,
+            quil_execution::domains::QUIL_TOKEN.to_vec(),
+            deps,
+            events,
+        );
+        (engine, clock)
+    }
+
+    /// Frames 1 to 3 of `filter`, each linked to the one before it.
+    async fn three_linked_frames(
+        engine: &AppConsensusEngine,
+        filter: &[u8],
+    ) -> Vec<quil_types::proto::global::AppShardFrame> {
         let mut frames: Vec<quil_types::proto::global::AppShardFrame> = Vec::new();
         for number in 1..=3u64 {
             let parent = frames
@@ -33263,7 +33505,8 @@ mod tests {
                         .to_vec()
                 })
                 .unwrap_or_default();
-            let mut frame = bootstrap_frame(filter.clone(), number, vec![number as u8; 32], parent);
+            let mut frame =
+                bootstrap_frame(filter.to_vec(), number, vec![number as u8; 32], parent);
             let header = frame.header.as_mut().unwrap();
             header.rank = number;
             header.requests_root = engine
@@ -33272,6 +33515,92 @@ mod tests {
                 .unwrap();
             frames.push(frame);
         }
+        frames
+    }
+
+    /// The finalized frame's clock writes end their condition only once both
+    /// its stage and its head commit are in the store.
+    #[tokio::test]
+    async fn a_finalized_frames_lost_clock_commit_is_warned() {
+        use prost::Message;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (events, _received) = mpsc::unbounded_channel();
+        let (mut engine, clock) = engine_with_clock(events);
+        let frames = three_linked_frames(&engine, &filter).await;
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        // The stage's commit fails; the head commit after it succeeds.
+        clock.fail_clock_transaction(0, 1);
+        engine
+            .handle_cw_finalized_frame(&frames[0].encode_to_vec(), &[], true, Vec::new())
+            .await;
+        assert!(
+            clock.get_shard_clock_frame(&filter, 1, false).is_ok(),
+            "premise: the head commit was still attempted"
+        );
+        let lines = logs.lines_with(CLOCK_FINALIZED);
+        assert_eq!(lines.len(), 1, "LOST-COMMIT: {lines:?}");
+        assert!(
+            lines[0].contains("failed; retrying") && lines[0].contains("injected"),
+            "{lines:?}"
+        );
+        engine
+            .handle_cw_finalized_frame(&frames[1].encode_to_vec(), &[], true, Vec::new())
+            .await;
+        let lines = logs.lines_with(CLOCK_FINALIZED);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("succeeded after failures"), "{lines:?}");
+    }
+
+    /// An implied frame's failed write ends when the cursor reaches it, not
+    /// when the certified frame it arrived with is stored.
+    #[tokio::test]
+    async fn an_implied_frames_failed_write_ends_at_the_cursor() {
+        use prost::Message;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (events, _received) = mpsc::unbounded_channel();
+        let (mut engine, clock) = engine_with_clock(events);
+        let frames = three_linked_frames(&engine, &filter).await;
+        engine
+            .handle_cw_finalized_frame(&frames[0].encode_to_vec(), &[], true, Vec::new())
+            .await;
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        clock.fail_clock_transaction(0, 1);
+        engine
+            .handle_cw_finalized_frame(
+                &frames[2].encode_to_vec(),
+                &[],
+                true,
+                vec![(frames[1].encode_to_vec(), true)],
+            )
+            .await;
+        assert!(
+            clock.get_shard_clock_frame(&filter, 3, false).is_ok(),
+            "premise: the certified frame is stored"
+        );
+        assert_eq!(engine.last_materialized_frame, 1, "premise: 2 was not");
+        let failed = logs.lines_with("failed; retrying");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("injected"), "{failed:?}");
+        let ended = logs.lines_with("succeeded after failures");
+        assert!(ended.is_empty(), "FALSE-END implied: {ended:?}");
+        engine.set_materialized_frame(2);
+        let ended = logs.lines_with("succeeded after failures");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+    }
+
+    /// A member built frame 3 on a notarized frame 2 that never finalized on
+    /// its own; 3's finalization makes 2 final. Otherwise GLOBAL halts
+    /// because no member ever commits 2.
+    #[tokio::test]
+    async fn a_certified_frame_brings_the_notarized_parent_it_makes_final() {
+        use prost::Message;
+        let build = engine_with_clock;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (mut engine, clock) = build(events);
+        let frames = three_linked_frames(&engine, &filter).await;
         engine
             .handle_cw_finalized_frame(&frames[0].encode_to_vec(), &[], true, Vec::new())
             .await;

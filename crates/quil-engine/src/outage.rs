@@ -133,10 +133,18 @@ pub(crate) mod test_logs {
     impl CapturedLogs {
         /// Install a subscriber that writes this thread's info and above here.
         pub(crate) fn install(&self) -> tracing::subscriber::DefaultGuard {
+            self.install_at(tracing::Level::INFO)
+        }
+
+        /// [`Self::install`] for `level` and above.
+        pub(crate) fn install_at(
+            &self,
+            level: tracing::Level,
+        ) -> tracing::subscriber::DefaultGuard {
             let logs = self.clone();
             tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::INFO)
+                    .with_max_level(level)
                     .with_ansi(false)
                     .with_writer(move || logs.clone())
                     .finish(),

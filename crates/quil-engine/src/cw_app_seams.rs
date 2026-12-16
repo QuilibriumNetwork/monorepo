@@ -220,6 +220,10 @@ pub type AppRequestsRootCheck = Arc<
     dyn Fn(&quil_types::proto::global::AppShardFrame) -> Result<(), CheckRefusal> + Send + Sync,
 >;
 
+/// The duty of recording a finalized shard frame before its delivery, which
+/// goes ahead without the record.
+const FINALIZED_RECORD: &str = "finalized shard frame record (the frame is delivered without it)";
+
 /// Why a proposal failed an [`AppRequestsRootCheck`]: a short reason, counted
 /// per session ([`Liveness`]), and its specifics.
 pub type CheckRefusal = (&'static str, String);
@@ -653,7 +657,9 @@ impl<P> PersistingSeals<P> {
             Some(bodies) => bodies
                 .persist(digest, bytes)
                 .inspect_err(|error| {
-                    tracing::warn!(%error, "cw app: could not persist a terminal seal; abstaining");
+                    if let Some(attempts) = crate::bounded_warn::due("cw app: could not persist a terminal seal", bodies.directory.as_os_str().as_encoded_bytes(), &[]) {
+                        tracing::warn!(attempts, %error, "cw app: could not persist a terminal seal; abstaining");
+                    }
                 })
                 .is_ok(),
             None => true,
@@ -833,7 +839,13 @@ impl AppSeamProposer {
         match bodies.persist(digest, bytes) {
             Ok(()) => true,
             Err(error) => {
-                tracing::warn!(%error, "cw app: could not persist a sealed proposal body; abstaining");
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "cw app: could not persist a sealed proposal body",
+                    bodies.directory.as_os_str().as_encoded_bytes(),
+                    &[],
+                ) {
+                    tracing::warn!(attempts, %error, "cw app: could not persist a sealed proposal body; abstaining");
+                }
                 false
             }
         }
@@ -1154,7 +1166,13 @@ impl AppSeamProposer {
                         format!("parent frame {prior_frame_number}: {error}"),
                     );
                 } else {
-                    tracing::warn!(view, prior_frame_number, %error, "cw app propose: prove_next_state failed — skipping turn");
+                    if let Some(attempts) = crate::bounded_warn::due(
+                        "prove_next_state failed — skipping turn",
+                        &self.filter,
+                        &[],
+                    ) {
+                        tracing::warn!(attempts, view, prior_frame_number, %error, "cw app propose: prove_next_state failed — skipping turn");
+                    }
                     self.note(
                         Step::Propose,
                         view,
@@ -1168,11 +1186,16 @@ impl AppSeamProposer {
 
         // The engine assembles the FULL frame (header + recorded requests).
         let Some(frame) = (self.assemble)(&state) else {
-            tracing::warn!(
-                view,
-                prior_frame_number,
-                "cw app propose: frame assembly failed — skipping turn"
-            );
+            if let Some(attempts) =
+                crate::bounded_warn::due("frame assembly failed — skipping turn", &self.filter, &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    prior_frame_number,
+                    "cw app propose: frame assembly failed — skipping turn"
+                );
+            }
             self.note(
                 Step::Propose,
                 view,
@@ -1194,10 +1217,17 @@ impl AppSeamProposer {
             || header.rank != view
             || header.parent_selector != parent_digest.as_ref()
         {
-            tracing::warn!(
-                view,
-                "cw app propose: assembled frame changed the selected shard, view or parent"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "assembled frame changed the selected shard, view",
+                &self.filter,
+                &[],
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    "cw app propose: assembled frame changed the selected shard, view or parent"
+                );
+            }
             self.note(
                 Step::Propose,
                 view,
@@ -1251,10 +1281,16 @@ impl AppSeamProposer {
             return false;
         };
         let Some(frame) = decode_app_frame(&bytes) else {
-            tracing::warn!(view, filter = %hex::encode(&self.filter), bytes = bytes.len(),
-                leader = %leader.map(hex::encode).unwrap_or_default(), action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: its block does not decode");
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: its block does not decode",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(attempts, view, filter = %hex::encode(&self.filter), bytes = bytes.len(),
+                    leader = %leader.map(hex::encode).unwrap_or_default(), action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: its block does not decode");
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1271,16 +1307,23 @@ impl AppSeamProposer {
             || header.rank != view
             || header.parent_selector != parent.as_ref()
         {
-            tracing::warn!(
-                view,
-                rank = header.rank,
-                frame = header.frame_number,
-                filter = %hex::encode(&self.filter),
-                leader = %leader.map(hex::encode).unwrap_or_default(),
-                action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: it names another shard, view or parent"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: it names another shard, view or parent",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    rank = header.rank,
+                    frame = header.frame_number,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: it names another shard, view or parent"
+                );
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1307,10 +1350,16 @@ impl AppSeamProposer {
         if let Some(leader) =
             leader.filter(|leader| hash_storage && header.prover.as_slice() != leader)
         {
-            tracing::warn!(view, frame = header.frame_number, prover = %hex::encode(&header.prover),
-                leader = %hex::encode(leader), filter = %hex::encode(&self.filter), action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: it names another proposer than the view's leader");
+            if let Some(attempts) = crate::bounded_warn::due(
+                "it names another proposer than the view's leader",
+                &self.filter,
+                &leader[..],
+            ) {
+                tracing::warn!(attempts, view, frame = header.frame_number, prover = %hex::encode(&header.prover),
+                    leader = %hex::encode(leader), filter = %hex::encode(&self.filter), action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: it names another proposer than the view's leader");
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1320,16 +1369,23 @@ impl AppSeamProposer {
             return false;
         }
         if let Some(latest) = self.validator.unanchored_after_activation(&frame) {
-            tracing::warn!(
-                view,
-                frame = header.frame_number,
-                latest_global = latest,
-                filter = %hex::encode(&self.filter),
-                leader = %leader.map(hex::encode).unwrap_or_default(),
-                action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: it names no GLOBAL anchor, which GLOBAL requires now"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: it names no GLOBAL anchor, which GLOBAL requires now",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    latest_global = latest,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: it names no GLOBAL anchor, which GLOBAL requires now"
+                );
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1342,18 +1398,25 @@ impl AppSeamProposer {
             return false;
         }
         if let Some(latest) = self.validator.fee_vote_out_of_bounds_now(&frame) {
-            tracing::warn!(
-                view,
-                frame = header.frame_number,
-                fee_vote = header.fee_multiplier_vote,
-                anchor = header.global_frame_number,
-                latest_global = latest,
-                filter = %hex::encode(&self.filter),
-                leader = %leader.map(hex::encode).unwrap_or_default(),
-                action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: its fee vote is outside the bounds every leader computes"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: its fee vote is outside the bounds every leader computes",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    fee_vote = header.fee_multiplier_vote,
+                    anchor = header.global_frame_number,
+                    latest_global = latest,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: its fee vote is outside the bounds every leader computes"
+                );
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1366,18 +1429,25 @@ impl AppSeamProposer {
             return false;
         }
         if let Some(latest) = self.validator.config_replay_stale_now(&frame) {
-            tracing::warn!(
-                view,
-                frame = header.frame_number,
-                anchor = header.global_frame_number,
-                latest_global = latest,
-                filter = %hex::encode(&self.filter),
-                leader = %leader.map(hex::encode).unwrap_or_default(),
-                action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: anchored before the config replay frame, it carries a \
-                 deploy or an owner's update"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: config replay",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    anchor = header.global_frame_number,
+                    latest_global = latest,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: anchored before the config replay frame, it carries a \
+                     deploy or an owner's update"
+                );
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1390,18 +1460,25 @@ impl AppSeamProposer {
             return false;
         }
         if let Some(latest) = self.validator.cross_domain_compute_now(&frame) {
-            tracing::warn!(
-                view,
-                frame = header.frame_number,
-                anchor = header.global_frame_number,
-                latest_global = latest,
-                filter = %hex::encode(&self.filter),
-                leader = %leader.map(hex::encode).unwrap_or_default(),
-                action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: anchored before the compute domain frame, it runs a \
-                 compute op naming another application"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: cross-domain compute",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    anchor = header.global_frame_number,
+                    latest_global = latest,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: anchored before the compute domain frame, it runs a \
+                     compute op naming another application"
+                );
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1414,15 +1491,22 @@ impl AppSeamProposer {
             return false;
         }
         if app_frame_digest(&frame) != Some(digest) {
-            tracing::warn!(
-                view,
-                frame = header.frame_number,
-                filter = %hex::encode(&self.filter),
-                leader = %leader.map(hex::encode).unwrap_or_default(),
-                action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                "refused to vote for a shard proposal: its block does not match the proposed digest"
-            );
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: its block does not match the proposed digest",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: its block does not match the proposed digest"
+                );
+            }
             self.note(
                 Step::Verify,
                 view,
@@ -1451,13 +1535,19 @@ impl AppSeamProposer {
                                 tracing::debug!(view, frame = header.frame_number, reason, %detail,
                                     "cw app verify: not at the parent frame — nullify");
                             } else {
-                                tracing::warn!(view, frame = header.frame_number, reason, %detail,
-                                    filter = %hex::encode(&self.filter),
-                                    leader = %leader.map(hex::encode).unwrap_or_default(),
-                                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                                    "refused to vote for a shard proposal: its contents do not match \
-                                     its declared roots");
+                                if let Some(attempts) = crate::bounded_warn::due(
+                                    reason,
+                                    &self.filter,
+                                    leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+                                ) {
+                                    tracing::warn!(attempts, view, frame = header.frame_number, reason, %detail,
+                                        filter = %hex::encode(&self.filter),
+                                        leader = %leader.map(hex::encode).unwrap_or_default(),
+                                        action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                                        "refused to vote for a shard proposal: its contents do not match \
+                                         its declared roots");
+                                }
                             }
                             self.note(Step::Verify, view, reason, detail);
                             return false;
@@ -1494,12 +1584,18 @@ impl AppSeamProposer {
                     tracing::debug!(view, frame = header.frame_number, reason, %detail,
                         "cw app verify: validate failed");
                 } else {
-                    tracing::warn!(view, frame = header.frame_number, reason, %detail,
-                        filter = %hex::encode(&self.filter),
-                        leader = %leader.map(hex::encode).unwrap_or_default(),
-                        action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                          line with its shard and frame to the maintainer",
-                        "refused to vote for a shard proposal: frame validation failed");
+                    if let Some(attempts) = crate::bounded_warn::due(
+                        reason,
+                        &self.filter,
+                        leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+                    ) {
+                        tracing::warn!(attempts, view, frame = header.frame_number, reason, %detail,
+                            filter = %hex::encode(&self.filter),
+                            leader = %leader.map(hex::encode).unwrap_or_default(),
+                            action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                            "refused to vote for a shard proposal: frame validation failed");
+                    }
                 }
                 self.note(
                     Step::Verify,
@@ -2139,17 +2235,30 @@ impl AppSeamFinalizer {
     }
 
     /// Record `implied` durably before it goes to the engine: a restart
-    /// between the send and the engine's commit must not lose them.
-    fn persist_implied(&self, implied: &[(AppShardFrame, bool, Vec<u8>)]) {
+    /// between the send and the engine's commit must not lose them. Returns
+    /// the writes that failed.
+    fn persist_implied(&self, implied: &[(AppShardFrame, bool, Vec<u8>)]) -> Vec<std::io::Error> {
         let Some(records) = self.finalized_records.as_ref() else {
-            return;
+            return Vec::new();
         };
-        for (frame, verified, bytes) in implied {
-            let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
-            if let Err(error) = records.persist_implied(number, *verified, bytes) {
-                tracing::warn!(frame = number, %error, "could not record an implied app frame; delivering it anyway");
-            }
-        }
+        implied
+            .iter()
+            .filter_map(|(frame, verified, bytes)| {
+                let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                records.persist_implied(number, *verified, bytes).err()
+            })
+            .collect()
+    }
+
+    /// Note one outcome for all the records of a delivery through `number`:
+    /// a later record written does not stand for one that was not.
+    fn note_records(&self, number: u64, failed: Vec<std::io::Error>) {
+        crate::bounded_warn::note_shard_retry(
+            FINALIZED_RECORD,
+            &self.filter,
+            number,
+            crate::bounded_warn::joined(failed).as_ref(),
+        );
     }
 
     /// The engine's materialized cursor, or, for a host without one, the
@@ -2186,9 +2295,13 @@ impl AppSeamFinalizer {
             // the sink; elsewhere the reserved encoding can never be delivered,
             // and kept, it would hold back every later finalization.
             let Some(on_sealed) = self.on_sealed.as_ref() else {
-                tracing::warn!(filter = %hex::encode(&self.filter), view,
-                    digest = %hex::encode(&digest.0[..4]), checkpoint = seal.checkpoint.frame,
-                    "dropping a finalized terminal seal this legacy consensus instance cannot deliver: a peer proposed a seal outside a session and the committee finalized it; report this line");
+                if let Some(attempts) =
+                    crate::bounded_warn::due("finalized terminal seal dropped", &self.filter, &[])
+                {
+                    tracing::warn!(attempts, filter = %hex::encode(&self.filter), view,
+                        digest = %hex::encode(&digest.0[..4]), checkpoint = seal.checkpoint.frame,
+                        "dropping a finalized terminal seal this legacy consensus instance cannot deliver: a peer proposed a seal outside a session and the committee finalized it; report this line");
+                }
                 pending.remove(&digest);
                 return Ok(());
             };
@@ -2206,10 +2319,13 @@ impl AppSeamFinalizer {
                     .store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let implied = self.seal_implied(&seal);
-            self.persist_implied(&implied);
+            let failed = self.persist_implied(&implied);
             let through = implied
                 .last()
                 .and_then(|(frame, _, _)| frame.header.as_ref().map(|h| h.frame_number));
+            if let (Some(_), Some(number)) = (self.finalized_records.as_ref(), through) {
+                self.note_records(number, failed);
+            }
             if !implied.is_empty() {
                 tracing::info!(checkpoint = seal.checkpoint.frame, implied = implied.len(),
                     "finalized seal makes its notarized checkpoint final; delivering it with the seal");
@@ -2244,10 +2360,13 @@ impl AppSeamFinalizer {
             let _write = quil_types::thread_probe::section(
                 quil_types::thread_probe::Section::FinalizedRecordWrite,
             );
-            self.persist_implied(&implied);
-            if let Err(error) = records.persist(number, cert, locally_verified, &bytes) {
-                tracing::warn!(frame = number, %error, "could not record a finalized app frame; delivering it anyway");
-            }
+            let mut failed = self.persist_implied(&implied);
+            failed.extend(
+                records
+                    .persist(number, cert, locally_verified, &bytes)
+                    .err(),
+            );
+            self.note_records(number, failed);
         }
         if !implied.is_empty() {
             tracing::info!(
@@ -3621,6 +3740,37 @@ mod tests {
         let (_, restarted) = implied_host(&directory, 1, again.clone());
         assert_eq!(restarted.replay_finalized_records().unwrap(), 1);
         assert_eq!(*again.lock().unwrap(), vec![(3, vec![3], vec![2])]);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// An ancestor's record that fails is not reported as written because its
+    /// descendant's was.
+    #[test]
+    fn a_failed_ancestor_record_is_not_ended_by_its_descendants() {
+        let directory = test_directory("implied-record-fails");
+        let frames = linked_frames(1, 3);
+        let delivered: Delivered = Default::default();
+        let (store, finalizer) = implied_host(&directory, 1, delivered.clone());
+        for frame in &frames[1..] {
+            store.seal(app_frame_digest(frame).unwrap(), encode_app_frame(frame));
+        }
+        // A directory in the record's place refuses the write.
+        let records = FinalizedRecords::open(directory.clone()).unwrap();
+        std::fs::create_dir(records.implied_path(2)).unwrap();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        finalizer.on_finalized(
+            13,
+            app_frame_digest(&frames[2]).unwrap(),
+            None,
+            Some(vec![3]),
+            true,
+        );
+        assert_eq!(*delivered.lock().unwrap(), vec![(3, vec![3], vec![2])]);
+        assert!(records.path(3).is_file(), "the certified record is written");
+        let lines = logs.lines_with(FINALIZED_RECORD);
+        assert_eq!(lines.len(), 1, "FALSE-END record: {lines:?}");
+        assert!(lines[0].contains("failed; retrying"), "{lines:?}");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -6401,7 +6551,12 @@ mod tests {
             "before the epoch"
         );
         put_global(first);
-        assert!(!proposer.verify(43, parent, digest, Some(encode_app_frame(&frame))));
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let installed = logs.install();
+        for _ in 0..5 {
+            assert!(!proposer.verify(43, parent, digest, Some(encode_app_frame(&frame))));
+        }
+        drop(installed);
         liveness.settle(Step::Verify, 43, false);
         assert_eq!(
             liveness
@@ -6409,6 +6564,12 @@ mod tests {
                 .refused
                 .get("frame names no GLOBAL anchor"),
             Some(&1)
+        );
+        let refusals = logs.lines_with("it names no GLOBAL anchor");
+        assert_eq!(
+            refusals.len(),
+            1,
+            "UNBOUNDED-WARN shard refusal: {refusals:?}"
         );
         quil_types::consensus::set_required_anchor_epoch_for_thread(None);
     }
