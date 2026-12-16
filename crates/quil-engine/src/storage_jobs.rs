@@ -89,6 +89,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use quil_crypto::storage_hash::Kernel;
+use quil_crypto::storage_proof::{BatchId, Labeller};
 use quil_types::error::{QuilError, Result};
 use tracing::{info, warn};
 
@@ -1627,6 +1629,17 @@ impl Reservation {
         self.admission.changed.notify_all();
     }
 
+    /// What a leaf labelled under this reservation is labelled with: one
+    /// labelled ahead may be batched with others, this reservation knowing
+    /// with which ([`Admission::pauses`]); one due now never is.
+    pub fn labeller(&self) -> Labeller {
+        let kernel = Kernel::detect();
+        match self.admission.state().yielding.get(&self.ticket) {
+            Some(yielding) => Labeller::batched(kernel, &yielding.batch),
+            None => Labeller::alone(kernel),
+        }
+    }
+
     /// Whether labelling ahead holding this reservation pauses now: a leaf
     /// is labelled now, and [`ahead_beside_due`] leaves labelled ahead
     /// more urgent or more advanced go on beside it.
@@ -1875,9 +1888,14 @@ impl Waiting {
     }
 }
 
+/// The leaves the host's other processes label ahead.
+fn others_ahead(state: &State) -> usize {
+    usize::try_from(state.others.ahead).unwrap_or(usize::MAX)
+}
+
 /// A reservation held for work ahead that gives its memory back when asked
 /// ([`State::yielding`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Yielding {
     rank: u8,
     bytes: u64,
@@ -1889,6 +1907,24 @@ struct Yielding {
     to: Option<YieldedTo>,
     /// Whether it is work ahead in parallel ([`ahead_in_parallel`]).
     parallel: bool,
+    /// The batch its leaf is labelled in ([`Reservation::labeller`]).
+    batch: BatchId,
+}
+
+/// A running job of labelling ahead: a leaf's ticket, or the batch that
+/// labels several leaves together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum AheadJob {
+    Batch(u64),
+    Leaf(u64),
+}
+
+impl Yielding {
+    fn job(&self, ticket: u64) -> AheadJob {
+        self.batch
+            .get()
+            .map_or(AheadJob::Leaf(ticket), AheadJob::Batch)
+    }
 }
 
 /// How a waiting reservation was passed by later ones that fit while it did
@@ -2391,7 +2427,9 @@ impl Admission {
                 waited = true;
                 let (labelling, cap) = (
                     self.ahead_holding(&state, parallel),
-                    self.ahead_cap(&state, parallel),
+                    self.beside_due_cap(&state)
+                        .unwrap_or(usize::MAX)
+                        .min(self.ahead_cap(&state, parallel)),
                 );
                 let look = state.last_look;
                 if yields && urgency == Urgency::Ahead && self.ahead_full(&state, parallel) {
@@ -2653,6 +2691,7 @@ impl Admission {
                             asked: false,
                             to: None,
                             parallel: waiting.parallel,
+                            batch: BatchId::default(),
                         },
                     );
                 }
@@ -2857,18 +2896,18 @@ impl Admission {
             .yielding
             .iter()
             .filter(|(_, yielding)| yielding.rank > head)
-            .map(|(&ticket, &yielding)| (ticket, yielding))
+            .map(|(&ticket, yielding)| (ticket, yielding.clone()))
             .collect();
         if candidates.is_empty() {
             return;
         }
         // Those asked already first: they are leaving.
-        candidates.sort_by_key(|&(ticket, yielding)| {
+        candidates.sort_by_key(|(ticket, yielding)| {
             (
                 !yielding.asked,
                 std::cmp::Reverse(yielding.rank),
                 yielding.millionths,
-                std::cmp::Reverse(ticket),
+                std::cmp::Reverse(*ticket),
             )
         });
         let wanted: Vec<(u64, bool, bool)> = state
@@ -2882,6 +2921,7 @@ impl Admission {
         let (labelling, cap) = (state.yielding.len(), self.ahead_cap(state, true));
         let capped = self.ahead_holding(state, false);
         let capped_cap = self.ahead_cap(state, false);
+        let beside_due = self.beside_due_cap(state);
         // Whether the first `count` wanted fit once `freed` bytes of `jobs`
         // holders, `capped_jobs` of them counted against [`AHEAD_JOBS`],
         // are given back. Labelling ahead wanted beyond its cap also needs
@@ -2892,6 +2932,13 @@ impl Admission {
                 .filter(|&&(_, yields, _)| yields)
                 .count();
             if labelling_wanted > 0 && labelling.saturating_sub(jobs) + labelling_wanted > cap {
+                return false;
+            }
+            let running = |leaving| self.ahead_running(state, leaving);
+            if labelling_wanted > 0
+                && beside_due
+                    .is_some_and(|cap| running(&candidates[..jobs]) + labelling_wanted > cap)
+            {
                 return false;
             }
             let capped_wanted = wanted[..count]
@@ -2931,7 +2978,7 @@ impl Admission {
         };
         let (mut jobs, mut capped_jobs, mut freed) = (0, 0, 0u64);
         let mut newly: Vec<u64> = Vec::new();
-        for &(ticket, yielding) in &candidates {
+        for (ticket, yielding) in &candidates {
             if fit(jobs, capped_jobs, freed, count) {
                 break;
             }
@@ -2939,7 +2986,7 @@ impl Admission {
             capped_jobs += usize::from(!yielding.parallel);
             freed = freed.saturating_add(yielding.bytes);
             if !yielding.asked {
-                newly.push(ticket);
+                newly.push(*ticket);
             }
         }
         if newly.is_empty() {
@@ -2978,8 +3025,7 @@ impl Admission {
     /// How many leaves labelled ahead may hold memory at once: in parallel
     /// ([`ahead_in_parallel`]) every slot, counting all work ahead; else
     /// [`ahead_jobs_for`], counting only work ahead not in parallel
-    /// ([`Self::ahead_holding`]). [`ahead_beside_due`] while a leaf is
-    /// labelled now ([`Reservation::labelling_now`]). Less the leaves the
+    /// ([`Self::ahead_holding`]). Less the leaves the
     /// host's other processes label ahead ([`State::others`]), of either
     /// class: their records do not tell them apart.
     fn ahead_cap(&self, state: &State, parallel: bool) -> usize {
@@ -2988,13 +3034,24 @@ impl Admission {
         } else {
             self.ahead_jobs.min(self.parallel_ahead_jobs)
         };
-        let cap = if state.labelling_now > 0 {
-            cap.min(self.ahead_beside_due)
-        } else {
-            cap
-        };
-        let others = usize::try_from(state.others.ahead).unwrap_or(usize::MAX);
-        cap.saturating_sub(others)
+        cap.saturating_sub(others_ahead(state))
+    }
+
+    /// How many jobs of labelling ahead ([`AheadJob`]) may run beside a leaf
+    /// labelled now ([`ahead_beside_due`]), less the other processes'
+    /// leaves; `None` while none is ([`Reservation::labelling_now`]).
+    fn beside_due_cap(&self, state: &State) -> Option<usize> {
+        (state.labelling_now > 0).then(|| self.ahead_beside_due.saturating_sub(others_ahead(state)))
+    }
+
+    /// The jobs of labelling ahead holding memory once `leaving` gave theirs
+    /// back: leaves labelled in one batch are one.
+    fn ahead_running(&self, state: &State, leaving: &[(u64, Yielding)]) -> usize {
+        let jobs: HashSet<AheadJob> = (state.yielding.iter())
+            .filter(|(ticket, _)| leaving.iter().all(|(left, _)| left != *ticket))
+            .map(|(&ticket, held)| held.job(ticket))
+            .collect();
+        jobs.len()
     }
 
     /// Work ahead holding memory that counts against [`Self::ahead_cap`]
@@ -3016,14 +3073,17 @@ impl Admission {
     fn ahead_full(&self, state: &State, parallel: bool) -> bool {
         state.yielding.len() >= self.ahead_cap(state, true)
             || self.ahead_holding(state, parallel) >= self.ahead_cap(state, parallel)
+            || (self.beside_due_cap(state)).is_some_and(|cap| self.ahead_running(state, &[]) >= cap)
     }
 
     /// Whether the labelling ahead holding `ticket` pauses
     /// ([`Reservation::wait_while_paused`]): a leaf is labelled now and
     /// [`ahead_beside_due`] leaves labelled ahead go on before it, the
     /// more urgent first, then the more advanced
-    /// ([`Reservation::progress`]). Never one asked to give its memory back:
-    /// it is leaving.
+    /// ([`Reservation::progress`]). Leaves labelled in one batch are one job,
+    /// as urgent as its most urgent leaf, so they pause together: each waits
+    /// for the others at every layer. Never one asked to give its memory
+    /// back: it is leaving.
     fn pauses(&self, state: &State, ticket: u64) -> bool {
         if state.labelling_now == 0 {
             return false;
@@ -3031,15 +3091,17 @@ impl Admission {
         let Some(own) = state.yielding.get(&ticket).filter(|own| !own.asked) else {
             return false;
         };
-        let key =
-            |ticket: u64, held: &Yielding| (held.rank, std::cmp::Reverse(held.millionths), ticket);
-        let own = key(ticket, own);
-        state
-            .yielding
-            .iter()
-            .filter(|&(&other, held)| !held.asked && key(other, held) < own)
-            .count()
-            >= self.ahead_beside_due
+        let own = own.job(ticket);
+        let mut jobs: HashMap<AheadJob, _> = HashMap::new();
+        for (&ticket, held) in state.yielding.iter().filter(|(_, held)| !held.asked) {
+            let place = (held.rank, std::cmp::Reverse(held.millionths), ticket);
+            let first = jobs.entry(held.job(ticket)).or_insert(place);
+            *first = place.min(*first);
+        }
+        let Some(own) = jobs.get(&own) else {
+            return false;
+        };
+        jobs.values().filter(|place| *place < own).count() >= self.ahead_beside_due
     }
 
     /// Whether the waiting reservation `ticket`, which does not fit, holds
@@ -5467,6 +5529,170 @@ mod tests {
         );
         drop(due);
         assert!(!could_wait.paused());
+    }
+
+    /// An admission that lets `jobs` jobs of labelling ahead go on beside a
+    /// leaf labelled now, and labels eight leaves ahead without one.
+    fn admission_beside_due(jobs: usize) -> &'static Admission {
+        let mut sized = Admission::new(16, Box::new(|| Some(1 << 50)));
+        sized.ahead_jobs = 8;
+        sized.ahead_beside_due = jobs;
+        Box::leak(Box::new(sized))
+    }
+
+    /// `reservation`'s batch, as its labeller joins it.
+    fn batch_of(admission: &'static Admission, reservation: &Reservation) -> BatchId {
+        admission.state().yielding[&reservation.ticket]
+            .batch
+            .clone()
+    }
+
+    /// Leaves labelled in one batch count as one job beside a leaf labelled
+    /// now, as urgent as the most urgent of them, and pause or go on whole;
+    /// a leaf that leaves the batch, or one asked to give its memory back,
+    /// holds up none of the others.
+    #[test]
+    fn storage_kernel_schedule_pauses_a_batch_whole() {
+        let admission = admission_beside_due(1);
+        let leaves: Vec<Reservation> = (0..4u32)
+            .map(|leaf| {
+                let held = reserve_now(admission, GIB, ahead(false, 1, u64::from(leaf)));
+                held.progress(u64::from(9 - leaf), 10);
+                held
+            })
+            .collect();
+        let batches: Vec<BatchId> = (leaves.iter())
+            .map(|leaf| batch_of(admission, leaf))
+            .collect();
+        let paused = || -> Vec<bool> { leaves.iter().map(Reservation::paused).collect() };
+        let due = labelling_now(admission, GIB);
+        assert_eq!(paused(), [false, true, true, true]);
+        // The most advanced leaf's batch goes on, its last leaf with it.
+        BatchId::join(&[&batches[0], &batches[3]]);
+        BatchId::join(&[&batches[1], &batches[2]]);
+        assert_eq!(
+            paused(),
+            [false, true, true, false],
+            "WHOLE: a batch does not pause or go on as one job"
+        );
+        batches[3].leave();
+        assert_eq!(
+            paused(),
+            [false, true, true, true],
+            "LEFT: a leaf out of the batch is still counted in it"
+        );
+        // One asked to give its memory back is leaving: it neither pauses
+        // nor gives its batch its place.
+        BatchId::join(&[&batches[0], &batches[3]]);
+        let ticket = leaves[0].ticket;
+        admission.state().yielding.get_mut(&ticket).unwrap().asked = true;
+        assert_eq!(
+            paused(),
+            [false, false, false, true],
+            "ASKED: a leaf giving its memory back keeps its batch's place"
+        );
+        drop(due);
+        assert_eq!(paused(), [false; 4]);
+    }
+
+    /// Beside a leaf labelled now, labelling ahead starts while fewer jobs
+    /// than may go on hold memory, a batch being one of them.
+    #[test]
+    fn storage_kernel_schedule_starts_beside_a_batch_as_beside_one_job() {
+        let admission = admission_beside_due(2);
+        let leaves = [0, 1, 2].map(|leaf| reserve_now(admission, GIB, ahead(false, 1, leaf)));
+        let batches = [0, 1, 2].map(|leaf| batch_of(admission, &leaves[leaf]));
+        BatchId::join(&batches.each_ref());
+        let due = labelling_now(admission, GIB);
+        let second = hold_yielding(admission, GIB, ahead(false, 1, 3));
+        assert!(
+            second.granted.recv_timeout(SOON).is_ok(),
+            "ONE-JOB: three leaves of one batch take more than one job's place"
+        );
+        let third = hold_yielding(admission, GIB, ahead(false, 1, 4));
+        assert!(
+            third.granted.recv_timeout(NOT_YET).is_err(),
+            "a third job starts beside the leaf labelled now"
+        );
+        drop(due);
+        assert!(third.granted.recv_timeout(SOON).is_ok());
+        drop((leaves, second.release, third.release));
+    }
+
+    /// Leaves labelled ahead under reservations of their own are batched,
+    /// those due now never: the kernel's schedule at every width, beside a
+    /// leaf labelled now, with a leaf paused, given up and gone on.
+    #[test]
+    fn storage_kernel_schedule_batches_by_reservation() {
+        use quil_crypto::storage_proof::{label_leaf, label_leaf_until_with};
+        const NODES: u64 = 96;
+        let params = quil_crypto::sdr::SdrParams::default();
+        let key = |leaf: u64| [leaf as u8; 32];
+        // One for each leaf of the widest batch, then the one due now.
+        const DUE: u64 = 8;
+        let generic: Vec<_> = (0..=DUE)
+            .map(|leaf| label_leaf(NODES, &key(leaf), &params, &mut |_, _| {}))
+            .collect();
+        for width in 1..=8u64 {
+            let admission = admission_beside_due(1);
+            let leaves: Vec<Reservation> = (0..width)
+                .map(|leaf| reserve_now(admission, GIB, ahead(false, 1, leaf)))
+                .collect();
+            let given_up = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let ahead_labels: Vec<_> = (leaves.iter().zip(0u64..))
+                    .map(|(held, leaf)| {
+                        let (given_up, params, last) = (&given_up, &params, leaf + 1 == width);
+                        scope.spawn(move || {
+                            let stop = || {
+                                held.wait_while_paused(&|| false);
+                                last && width > 2 && given_up.load(Ordering::SeqCst)
+                            };
+                            label_leaf_until_with(
+                                &held.labeller(),
+                                NODES,
+                                &key(leaf),
+                                params,
+                                &mut |_| given_up.store(true, Ordering::SeqCst),
+                                &stop,
+                            )
+                        })
+                    })
+                    .collect();
+                // Asked for while they run, it ends with them paused.
+                let due = labelling_now(admission, GIB);
+                let labeller = due.labeller();
+                assert!(
+                    format!("{labeller:?}").contains("batch: None"),
+                    "DUE-ALONE: a label due now may be batched"
+                );
+                let labels = label_leaf_until_with(
+                    &labeller,
+                    NODES,
+                    &key(DUE),
+                    &params,
+                    &mut |_| {},
+                    &|| false,
+                );
+                assert!(labels.as_ref() == Some(&generic[DUE as usize]));
+                drop(due);
+                for (leaf, labels) in (0u64..).zip(ahead_labels) {
+                    let labels = labels.join().unwrap();
+                    if width > 2 && leaf + 1 == width && labels.is_none() {
+                        continue;
+                    }
+                    assert!(
+                        labels.as_ref() == Some(&generic[leaf as usize]),
+                        "LANE: leaf {leaf} of {width} did not end with its own labels"
+                    );
+                }
+            });
+            let state = admission.state();
+            assert!(
+                (state.yielding.values()).all(|held| held.batch.get().is_none()),
+                "BATCH-ENDED: a leaf stays in a batch that ended"
+            );
+        }
     }
 
     /// Labelling ahead that pauses beside a leaf labelled now still gives its

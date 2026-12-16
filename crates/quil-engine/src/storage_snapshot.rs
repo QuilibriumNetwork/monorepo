@@ -29,6 +29,8 @@
 
 use std::sync::Arc;
 
+use quil_crypto::storage_hash::Kernel;
+use quil_crypto::storage_proof::Labeller;
 use quil_execution::global_intrinsic::storage_snapshot::Source;
 use quil_hypergraph::HypergraphCrdt;
 use quil_store::replica_store::{ReplicaStore, StoredFrom};
@@ -1383,7 +1385,8 @@ fn encode_member_until(
         );
         let mut data = Some(data);
         let from_kept = ahead.and_then(|(kept, last)| {
-            quil_crypto::storage_proof::encode_owned_with_labels(
+            quil_crypto::storage_proof::encode_owned_with_labels_with(
+                Kernel::detect(),
                 data.take().expect("snapshot payload"),
                 kept.n,
                 &last,
@@ -1471,24 +1474,36 @@ fn encode_member_until(
                     None => {
                         // As by a process that keeps no labels
                         // (`quil_crypto::storage_proof::encode_leaf`).
-                        let Some((last, columns)) = quil_crypto::storage_proof::label_leaf_until(
-                            exact,
-                            &quil_crypto::sdr::replica_key(member, &leaf_id, captured.epoch),
-                            &params,
-                            &mut |_, _| {},
-                            stop,
-                        ) else {
+                        let Some((last, columns)) =
+                            quil_crypto::storage_proof::label_leaf_until_with(
+                                &Labeller::alone(Kernel::detect()),
+                                exact,
+                                &quil_crypto::sdr::replica_key(member, &leaf_id, captured.epoch),
+                                &params,
+                                &mut |_| {},
+                                stop,
+                            )
+                        else {
                             progress.end(stop_outcome());
                             return Err(stopped());
                         };
-                        let comm_c = quil_crypto::storage_proof::MerkleTree::from_digests(columns)
-                            .commitment(quil_crypto::storage_proof::Tree::Column);
+                        let comm_c = quil_crypto::storage_proof::MerkleTree::from_digests_with(
+                            Kernel::detect(),
+                            columns,
+                        )
+                        .commitment(quil_crypto::storage_proof::Tree::Column);
                         (exact, last, comm_c)
                     }
                 };
                 let fresh = captured.leaf_data(prefix)?;
-                quil_crypto::storage_proof::encode_owned_with_labels(fresh, n, &last, comm_c)
-                    .map_err(QuilError::Internal)?
+                quil_crypto::storage_proof::encode_owned_with_labels_with(
+                    Kernel::detect(),
+                    fresh,
+                    n,
+                    &last,
+                    comm_c,
+                )
+                .map_err(QuilError::Internal)?
             }
         };
         drop(data);
