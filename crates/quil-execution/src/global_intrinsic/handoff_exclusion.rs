@@ -8,7 +8,8 @@
 //! session with a nullify ([`super::presence::protected`]): either counts
 //! as present here. A stalled session's members often only nullify, since
 //! no proposal they accept reaches them; those who send nothing at all are
-//! the absent. At the first maintenance
+//! the absent. Only a member that owed the epoch duty can be absent from it
+//! ([`liable`]). At the first maintenance
 //! pass of an epoch ([`evaluate`]), a session that stalled through the
 //! previous epoch, below its quorum, and whose present members would reach
 //! quorum of its committee without the members it holds no vote of, has
@@ -43,12 +44,16 @@
 //! [`super::presence_exclusion_frame`].
 
 use quil_cw_consensus::handoff::{put_bytes, Cursor, Session, MAX_FILTER_BYTES};
+use quil_types::consensus::{
+    epoch_for_frame, epoch_start_frame, EffectiveStatus, ProverAllocationInfo, ProverStatus,
+};
 use quil_types::error::{QuilError, Result};
 
 use super::{
     head, presence, read, session_tip_frame, status, write, Records, Status, TYPE_PRESENCE_REPORT,
 };
 use crate::hypergraph_state::HypergraphState;
+use crate::prover_registry::{leaver_seated, CommittedProverScan};
 
 /// The smallest committee an exclusion may leave: the consensus minimum.
 pub const MIN_COMMITTEE: usize = quil_types::consensus::MIN_SHARD_CONSENSUS_PROVERS as usize;
@@ -85,9 +90,81 @@ pub fn quorum(members: usize) -> usize {
 }
 
 /// Whether the epoch's exclusion pass runs at GLOBAL frame `frame`: its
-/// first maintenance pass, from [`super::presence_exclusion_frame`].
+/// first maintenance pass, once the whole previous epoch, which it judges,
+/// lies at or after [`super::presence_exclusion_frame`]. Nullifies are
+/// refused before that frame, so a gate inside the judged epoch would make a
+/// member that only nullified look absent.
 pub fn evaluates(frame: u64) -> bool {
-    frame >= super::presence_exclusion_frame() && super::schedule::first_pass_of_epoch(frame)
+    super::schedule::first_pass_of_epoch(frame)
+        && epoch_for_frame(frame)
+            .checked_sub(1)
+            .is_some_and(|judged| epoch_start_frame(judged) >= super::presence_exclusion_frame())
+}
+
+/// The filters the exclusion pass visits: those of the committed
+/// allocations, sorted. The shard grid is a local record outside every
+/// committed root, so two nodes with equal state could judge different
+/// sessions by it. A decision needs an eligible prover, hence an allocation
+/// on the session's filter: none is missed here.
+pub fn allocated_filters(scan: &CommittedProverScan) -> Vec<Vec<u8>> {
+    scan.allocations
+        .iter()
+        .map(|(_, alloc)| &alloc.confirmation_filter)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// Whether a session member without a presence mark in `epoch` owed the
+/// session duty in it, by `alloc`, its committed allocation on the session's
+/// filter at the epoch's end. A member is liable unless the allocation
+/// proves it owed nothing: it was paused throughout, its seat had lapsed or
+/// its notice had run out by the epoch's first frame, or it was kicked or
+/// moved. A pause or a leave during the epoch does not excuse it, nor does a
+/// join after its first frame, which overwrites the record of the seat the
+/// session was formed with. One rule for whatever follows from absence.
+pub fn liable(alloc: &ProverAllocationInfo, epoch: u64) -> bool {
+    let first = epoch_start_frame(epoch);
+    let next = epoch_start_frame(epoch.saturating_add(1));
+    // A kick stores the status byte of a refused join; its frame tells them
+    // apart.
+    match alloc.status {
+        ProverStatus::Kicked | ProverStatus::Historic | ProverStatus::Unknown => return false,
+        ProverStatus::Rejected if alloc.kick_frame_number > 0 => return false,
+        _ => {}
+    }
+    // The frame its latest pause ended at, by a resume or a leave.
+    let returned = if alloc.status == ProverStatus::Paused {
+        u64::MAX
+    } else if alloc.resume_frame_number >= alloc.pause_frame_number {
+        alloc.resume_frame_number
+    } else {
+        alloc.leave_frame_number
+    };
+    if alloc.pause_frame_number <= first && returned >= next {
+        return false;
+    }
+    if alloc.join_frame_number > first {
+        return true;
+    }
+    match alloc.status {
+        // Paused during the epoch, or paused before it and back: as if active.
+        ProverStatus::Active | ProverStatus::Paused => {
+            let seat = ProverAllocationInfo {
+                status: ProverStatus::Active,
+                ..alloc.clone()
+            };
+            seat.effective_status(first) == EffectiveStatus::Active
+        }
+        // Its notice is duty, its last epoch included. One that leaves after
+        // the epoch's end but before this pass was current for the epoch.
+        ProverStatus::Leaving => {
+            alloc.effective_status(first) == EffectiveStatus::Leaving
+                && (leaver_seated(alloc, first) || alloc.epoch >= epoch)
+        }
+        _ => false,
+    }
 }
 
 /// A member's exclusion from the sessions of one filter.
@@ -282,24 +359,28 @@ fn skip(frame: u64, filter: &[u8], session: &Session, present: usize, reason: &'
 /// record for the previous epoch, decide whether excluding its absent
 /// members unlocks quorum, and return those sessions with their committees
 /// and strikes. Writes nothing: [`super::schedule::fence_absent`] fences
-/// each and records its strikes together, or neither. `desired` gives a
-/// filter's eligible provers, as the membership pass seats them.
+/// each and records its strikes together, or neither. `filters` are the
+/// scan's ([`allocated_filters`]); `desired` gives a filter's eligible
+/// provers less its silent exclusions, as the membership pass seats them.
 ///
 /// A session is considered only if its executed tip did not advance, nor
 /// the session start, after the previous epoch's first frame, if it is
 /// active or closing for a membership change, and if its present members
 /// (notarize or nullify) do not exceed its quorum but are a strict majority
 /// of its members. Its successor's committee is then `desired`
-/// less the members already excluded and those of its members without a
-/// presence mark; eligible provers that are not its members are kept but not
-/// counted present. The absent members are struck only if that committee
-/// has at least [`MIN_COMMITTEE`] members and its present members reach its
-/// quorum, and only if some eligible member is absent. A skipped session
-/// logs its reason; an excluding one is logged with its fence.
+/// less the members already excluded and the absent: those of its members
+/// without a presence mark that owed the epoch duty ([`liable`]), eligible
+/// still or not, so that a pause or a leave escapes no strike. Eligible
+/// provers that are not its members, and unmarked members that owed nothing,
+/// are kept but not counted present. The absent members are struck only if
+/// that committee has at least [`MIN_COMMITTEE`] members and its present
+/// members reach its quorum, and only if some member is absent. A skipped
+/// session logs its reason; an excluding one is logged with its fence.
 pub fn evaluate(
     state: &HypergraphState,
     frame: u64,
     filters: &[Vec<u8>],
+    scan: &CommittedProverScan,
     desired: &mut dyn FnMut(&[u8]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Vec<Decision>> {
     let mut decisions = Vec::new();
@@ -401,15 +482,26 @@ pub fn evaluate(
                 .ok()
                 .map(|index| marks[index])
         };
-        let mut committee = Vec::with_capacity(eligible.len());
+        let owed: std::collections::HashSet<&[u8]> = scan
+            .allocations
+            .iter()
+            .filter(|(_, alloc)| alloc.confirmation_filter == *filter && liable(alloc, previous))
+            .filter_map(|(address, _)| scan.public_key(address))
+            .collect();
+        let excluded = |member: &[u8]| -> Result<bool> {
+            Ok(exclusion(state, filter, member)?.is_some_and(|excluded| excluded.covers(epoch)))
+        };
         let mut absent = Vec::new();
-        for member in eligible {
-            if exclusion(state, filter, &member)?.is_some_and(|excluded| excluded.covers(epoch)) {
-                continue;
+        for (member, &marked) in session.members.iter().zip(&marks) {
+            if !marked && owed.contains(member.as_slice()) && !excluded(member)? {
+                absent.push(member.clone());
             }
-            match mark(member.as_slice()) {
-                Some(false) => absent.push(member),
-                _ => committee.push(member),
+        }
+        let mut committee = Vec::with_capacity(eligible.len());
+        for member in eligible {
+            // Session members are sorted, and so are the absent.
+            if absent.binary_search(&member).is_err() && !excluded(&member)? {
+                committee.push(member);
             }
         }
         if absent.is_empty() {
@@ -418,7 +510,7 @@ pub fn evaluate(
                 filter,
                 &session,
                 voters,
-                "no eligible member is absent",
+                "no member that owed the epoch duty is absent",
             );
             continue;
         }

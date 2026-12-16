@@ -5853,14 +5853,19 @@ impl GlobalIntrinsic {
                 timed_prover_scan(self.prover_registry.as_deref(), hg, &timing.scan)?,
             );
             let mut desired = |filter: &[u8]| -> Result<Vec<Vec<u8>>> {
-                Ok(super::handoff::schedule::desired_members(
-                    scan,
-                    filter,
-                    frame_number,
-                ))
+                let desired = super::handoff::schedule::desired_members(scan, filter, frame_number);
+                super::handoff::silence::seated(state, frame_number, filter, desired, scan)
             };
+            // The committed allocations' filters, not the local grid's.
+            let allocated = super::handoff::exclusion::allocated_filters(scan);
             let checkpoint = state.changeset_len();
-            match super::handoff::exclusion::evaluate(state, frame_number, &filters, &mut desired) {
+            match super::handoff::exclusion::evaluate(
+                state,
+                frame_number,
+                &allocated,
+                scan,
+                &mut desired,
+            ) {
                 Ok(decisions) => absent = decisions,
                 Err(error) if matches!(error, QuilError::InvalidArgument(_)) => {
                     state.rollback_to(checkpoint);

@@ -4,6 +4,9 @@
 use super::*;
 use crate::global_intrinsic::handoff::exclusion::{self, Exclusion};
 use crate::global_intrinsic::handoff::presence;
+use crate::global_intrinsic::intrinsic::GlobalIntrinsic;
+use crate::prover_registry::CommittedProverScan;
+use quil_types::consensus::{ProverAllocationInfo, ProverStatus};
 
 /// Presence reports, records, exclusion and fenced successors from current
 /// eligibility active for the test's thread, and inactive again after.
@@ -191,11 +194,47 @@ impl Shard {
         }
     }
 
-    /// The exclusion pass alone at `frame`, with `desired` eligible.
-    fn evaluate(&self, frame: u64, desired: &[Vec<u8>]) -> Vec<exclusion::Decision> {
-        let desired = desired.to_vec();
-        let mut eligible = |_: &[u8]| -> Result<Vec<Vec<u8>>> { Ok(desired.clone()) };
-        exclusion::evaluate(&self.state, frame, &[self.filter.clone()], &mut eligible).unwrap()
+    /// A scan with an Active allocation of each of `members` on the filter,
+    /// current for good.
+    fn scan(&self, members: &[Vec<u8>]) -> CommittedProverScan {
+        let keys: Vec<_> = members
+            .iter()
+            .map(|member| {
+                FalconPrivateKey::from_bytes(self.signer_of(member).private_key(), member).unwrap()
+            })
+            .collect();
+        scan_of(&[(self.filter.as_slice(), keys.as_slice())])
+    }
+
+    /// Change member `index`'s allocation in `scan`.
+    fn set(
+        &self,
+        scan: &mut CommittedProverScan,
+        index: usize,
+        change: impl Fn(&mut ProverAllocationInfo),
+    ) {
+        let address =
+            quil_crypto::poseidon::hash_bytes_to_32(&self.session.members[index]).unwrap();
+        let (_, alloc) = scan
+            .allocations
+            .iter_mut()
+            .find(|(prover, _)| prover.as_slice() == &address[..])
+            .unwrap();
+        change(alloc);
+    }
+
+    /// The exclusion pass alone at `frame`, over `scan`.
+    fn judge(&self, frame: u64, scan: &CommittedProverScan) -> Vec<exclusion::Decision> {
+        let mut eligible = |filter: &[u8]| -> Result<Vec<Vec<u8>>> {
+            Ok(schedule::desired_members(scan, filter, frame))
+        };
+        let filters = [self.filter.clone()];
+        exclusion::evaluate(&self.state, frame, &filters, scan, &mut eligible).unwrap()
+    }
+
+    /// [`Self::judge`] with only `eligible` allocated.
+    fn evaluate(&self, frame: u64, eligible: &[Vec<u8>]) -> Vec<exclusion::Decision> {
+        self.judge(frame, &self.scan(eligible))
     }
 
     /// The first maintenance pass of an epoch at `frame`, as GLOBAL runs it
@@ -214,7 +253,8 @@ impl Shard {
         let mut desired = |filter: &[u8]| -> Result<Vec<Vec<u8>>> {
             Ok(schedule::desired_members(&scan, filter, frame))
         };
-        let decisions = exclusion::evaluate(&self.state, frame, &filters, &mut desired).unwrap();
+        let decisions =
+            exclusion::evaluate(&self.state, frame, &filters, &scan, &mut desired).unwrap();
         let fenced = schedule::fence_absent(&self.state, frame, &decisions).unwrap();
         let mut seated = |filter: &[u8]| -> Result<Vec<Vec<u8>>> {
             exclusion::seated(
@@ -1058,12 +1098,33 @@ fn only_a_majority_of_present_members_excludes_the_rest() {
 }
 
 /// No early fence without an exclusion: a stalled session whose only
-/// missing member is no longer eligible is left to the membership pass.
+/// missing member left before the epoch is left to the membership pass; one
+/// that left during the epoch owed it duty, and is struck with a fence.
 #[test]
-fn no_early_fence_without_an_absent_eligible_member() {
+fn a_missing_member_is_struck_only_if_it_left_during_the_epoch() {
     let _gates = Gates::on();
     let shard = Shard::new(5);
     shard.mark(FIRST, &[0, 1, 2, 3]);
+    let left = |leave: u64, confirm: u64| {
+        let mut scan = shard.scan(&shard.session.members);
+        shard.set(&mut scan, 4, |alloc| {
+            alloc.status = ProverStatus::Leaving;
+            alloc.leave_frame_number = leave;
+            alloc.leave_confirm_frame_number = confirm;
+        });
+        scan
+    };
+    let p = epoch_start(FIRST);
+    let before = left(p - 900, p - 500);
+    let during = left(p - 100, p + 400);
+    for scan in [&before, &during] {
+        assert_eq!(
+            schedule::desired_members(scan, &shard.filter, boundary()),
+            shard.members(0..4),
+            "gone at the boundary either way"
+        );
+    }
+    assert!(shard.judge(boundary(), &before).is_empty());
     let eligible: Vec<quil_crypto::FalconSigner> = shard
         .members(0..4)
         .iter()
@@ -1072,7 +1133,13 @@ fn no_early_fence_without_an_absent_eligible_member() {
             quil_crypto::FalconSigner::from_bytes(signer.private_key(), signer.public_key())
         })
         .collect();
-    assert!(shard.evaluate(boundary(), &shard.members(0..4)).is_empty());
+    // Struck only if its seat ended during the epoch.
+    let decisions = shard.judge(boundary(), &during);
+    assert_eq!(decisions.len(), 1, "it left during the epoch");
+    assert_eq!(
+        (&decisions[0].excluded, &decisions[0].committee),
+        (&shard.members(4..5), &shard.members(0..4))
+    );
     let (decisions, fenced) = shard.pass(boundary(), &eligible);
     assert!(decisions.is_empty());
     assert_eq!(fenced, 0);
@@ -1256,4 +1323,654 @@ fn the_exclusion_quorum_is_n3f1() {
             "{members} members"
         );
     }
+}
+
+/// A gate that opens inside an epoch: nullifies were refused until then, so
+/// the first boundary judges no one; the first epoch reported in full is
+/// judged.
+#[test]
+fn an_epoch_the_gate_opened_in_is_not_judged() {
+    let _gates = Gates::on();
+    let shard = Shard::new(7);
+    shard.mark(FIRST, &[0, 1, 2, 3]);
+    set_presence_exclusion_frame_for_thread(Some(epoch_start(FIRST) + 300));
+    assert!(
+        shard
+            .evaluate(boundary(), &shard.session.members)
+            .is_empty(),
+        "an epoch reported in part was judged"
+    );
+    set_presence_exclusion_frame_for_thread(Some(epoch_start(FIRST)));
+    assert_eq!(
+        shard
+            .evaluate(boundary(), &shard.session.members)
+            .iter()
+            .map(|decision| decision.excluded.clone())
+            .collect::<Vec<_>>(),
+        vec![shard.members(4..7)],
+        "open from the epoch's first frame, the epoch is judged"
+    );
+}
+
+/// An honest boundary is left alone: every member voted, or those without a
+/// mark owed the epoch nothing.
+#[test]
+fn an_honest_boundary_is_not_judged() {
+    let _gates = Gates::on();
+    let full = Shard::new(7);
+    full.mark(FIRST, &[0, 1, 2, 3, 4, 5, 6]);
+    let (decisions, fenced) = full.pass(boundary(), &full.signers);
+    assert!(decisions.is_empty());
+    assert_eq!(fenced, 0);
+    assert_eq!(
+        head(&full.state, &full.filter).unwrap().unwrap(),
+        full.session
+    );
+    assert_eq!(status(&full.state, &full.id()).unwrap(), Status::Active);
+    // One paused before the epoch, one gone before it; five of seven voted.
+    let exits = Shard::new(7);
+    exits.mark(FIRST, &[0, 1, 2, 3, 4]);
+    let first = epoch_start(FIRST);
+    let mut scan = exits.scan(&exits.session.members);
+    exits.set(&mut scan, 5, |alloc| {
+        alloc.status = ProverStatus::Paused;
+        alloc.pause_frame_number = first - 50;
+    });
+    exits.set(&mut scan, 6, |alloc| {
+        alloc.status = ProverStatus::Leaving;
+        alloc.leave_frame_number = first - 900;
+        alloc.leave_confirm_frame_number = first - 500;
+    });
+    assert!(
+        exits.judge(boundary(), &scan).is_empty(),
+        "members that owed nothing were judged"
+    );
+}
+
+/// Who a stalled session's unmarked member is held liable by: its committed
+/// allocation. Beside member 5, an ordinary absentee, member 6's allocation
+/// takes each state in turn: liable, it is struck and left out, whether or
+/// not it is still eligible; else it is not struck, and is seated if it is
+/// eligible again.
+#[test]
+fn an_unmarked_member_is_judged_by_the_duty_it_owed() {
+    use crate::prover_registry::set_leaver_currency_frame_for_thread;
+    struct Currency;
+    impl Drop for Currency {
+        fn drop(&mut self) {
+            set_leaver_currency_frame_for_thread(None);
+        }
+    }
+    let _gates = Gates::on();
+    let _currency = Currency;
+    set_leaver_currency_frame_for_thread(Some(0));
+    let shard = Shard::new(7);
+    shard.mark(FIRST, &[0, 1, 2, 3, 4]);
+    let p = epoch_start(FIRST);
+    type Row = (
+        &'static str,
+        bool,
+        bool,
+        Box<dyn Fn(&mut ProverAllocationInfo)>,
+    );
+    let row = |name, liable, seated, change: Box<dyn Fn(&mut ProverAllocationInfo)>| -> Row {
+        (name, liable, seated, change)
+    };
+    let rows: Vec<Row> = vec![
+        row(
+            "active and current",
+            true,
+            false,
+            Box::new(|a| a.epoch = FIRST + 1),
+        ),
+        row(
+            "current for the epoch, lapsed after it",
+            true,
+            false,
+            Box::new(|a| a.epoch = FIRST),
+        ),
+        row(
+            "lapsed before the epoch",
+            false,
+            false,
+            Box::new(|a| a.epoch = FIRST - 1),
+        ),
+        row(
+            "paused before the epoch",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Paused;
+                a.pause_frame_number = p - 1;
+            }),
+        ),
+        row(
+            "paused at its first frame",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Paused;
+                a.pause_frame_number = p;
+            }),
+        ),
+        row(
+            "paused before the epoch, resumed in it",
+            true,
+            false,
+            Box::new(move |a| {
+                a.pause_frame_number = p - 10;
+                a.resume_frame_number = p + 100;
+            }),
+        ),
+        row(
+            "paused in the epoch",
+            true,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Paused;
+                a.pause_frame_number = p + 1;
+            }),
+        ),
+        row(
+            "serving its notice's last epoch",
+            true,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Leaving;
+                a.leave_frame_number = p - 100;
+                a.leave_confirm_frame_number = p + 400;
+                a.epoch = FIRST - 1;
+            }),
+        ),
+        row(
+            "leaving in the epoch",
+            true,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Leaving;
+                a.leave_frame_number = p + 10;
+                a.epoch = FIRST;
+            }),
+        ),
+        row(
+            "departed by the epoch",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Leaving;
+                a.leave_frame_number = p - 900;
+                a.leave_confirm_frame_number = p - 500;
+            }),
+        ),
+        row(
+            "lapsed before the epoch, leaving in it",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Leaving;
+                a.leave_frame_number = p + 10;
+                a.epoch = FIRST - 1;
+            }),
+        ),
+        row(
+            "rejoined in the epoch",
+            true,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Joining;
+                a.join_frame_number = p + 5;
+                a.epoch = 0;
+            }),
+        ),
+        row(
+            "rejoined before the epoch, seated after it",
+            false,
+            true,
+            Box::new(move |a| {
+                a.join_frame_number = p - 300;
+                a.join_confirm_frame_number = p + 100;
+                a.epoch = FIRST + 1;
+            }),
+        ),
+        row(
+            "refused a join made in the epoch",
+            true,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Rejected;
+                a.join_frame_number = p + 5;
+                a.join_reject_frame_number = p + 400;
+            }),
+        ),
+        row(
+            "refused a join made before the epoch",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Rejected;
+                a.join_frame_number = p - 300;
+                a.join_reject_frame_number = p + 100;
+            }),
+        ),
+        row(
+            "kicked",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Rejected;
+                a.join_frame_number = p + 5;
+                a.kick_frame_number = p + 200;
+            }),
+        ),
+        row(
+            "moved to another shard",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Historic;
+                a.join_frame_number = p + 5;
+            }),
+        ),
+    ];
+    let expect = |name: &str, liable: bool, seated: bool, scan: &CommittedProverScan| {
+        let decisions = shard.judge(boundary(), scan);
+        assert_eq!(decisions.len(), 1, "{name}: member 5 is absent");
+        let absent = if liable { 5..7 } else { 5..6 };
+        assert_eq!(
+            decisions[0].excluded,
+            shard.members(absent),
+            "{name}: wrong members struck"
+        );
+        let mut committee = shard.members(0..5);
+        committee.extend(seated.then(|| shard.session.members[6].clone()));
+        assert_eq!(
+            decisions[0].committee, committee,
+            "{name}: wrong successor committee"
+        );
+    };
+    for (name, liable, seated, change) in &rows {
+        let mut scan = shard.scan(&shard.session.members);
+        shard.set(&mut scan, 6, change);
+        expect(name, *liable, *seated, &scan);
+    }
+    expect(
+        "no allocation",
+        false,
+        false,
+        &shard.scan(&shard.members(0..6)),
+    );
+}
+
+/// GLOBAL's own maintenance pass over committed prover records and the local
+/// shard grid ([`GlobalIntrinsic::apply_due_shard_changes`]).
+struct Chain {
+    _db: Arc<quil_store::RocksDb>,
+    crdt: Arc<HypergraphCrdt>,
+    intrinsic: GlobalIntrinsic,
+    policy: Option<quil_types::consensus::CommitteeHandoffPolicy>,
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        quil_types::consensus::set_committee_handoff_policy(self.policy);
+    }
+}
+
+struct AcceptAll;
+impl quil_types::crypto::KeyManager for AcceptAll {
+    fn validate_signature(
+        &self,
+        _: quil_types::crypto::KeyType,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Prover `n`'s key. No test of a [`Chain`] signs with it, and a fixed key
+/// gives a fixed state root.
+fn chain_key(n: u8) -> Vec<u8> {
+    vec![n; quil_crypto::FALCON_PUBLIC_KEY_LEN]
+}
+
+impl Chain {
+    /// An empty GLOBAL state under `policy` after its flag day, whose shard
+    /// grid has the root shards of `grid`.
+    fn new(policy: quil_types::consensus::CommitteeHandoffPolicy, grid: &[[u8; 32]]) -> Self {
+        let previous = quil_types::consensus::committee_handoff_policy();
+        quil_types::consensus::set_committee_handoff_policy(Some(policy));
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let (_, state) = make_state(&db);
+        let crdt = state.crdt().clone();
+        let shards: Arc<dyn quil_types::store::ShardsStore> =
+            Arc::new(quil_store::RocksShardsStore::new(db.inner()));
+        let txn = quil_types::store::KvDb::new_batch(db.as_ref(), false).unwrap();
+        for app in grid {
+            let mut shard_key =
+                quil_hypergraph::addressing::get_bloom_filter_indices(app, 256, 3).to_vec();
+            shard_key.extend_from_slice(app);
+            shards
+                .put_app_shard(
+                    txn.as_ref(),
+                    &quil_types::store::ShardInfo {
+                        shard_key,
+                        prefix: vec![],
+                        size: vec![],
+                        data_shards: 0,
+                        commitment: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        let intrinsic = GlobalIntrinsic::new(Arc::new(AcceptAll))
+            .with_shards_store(shards)
+            .with_shards_db(db.clone())
+            .with_hypergraph(crdt.clone());
+        let chain = Self {
+            _db: db,
+            crdt,
+            intrinsic,
+            policy: previous,
+        };
+        let state = chain.state();
+        super::super::record_flag_day(&state, 1).unwrap();
+        chain.commit(&state, 1);
+        chain
+    }
+
+    fn state(&self) -> HypergraphState {
+        HypergraphState::new(self.crdt.clone())
+    }
+
+    /// Commit `state` as GLOBAL frame `frame`.
+    fn commit(&self, state: &HypergraphState, frame: u64) {
+        state.commit().unwrap();
+        state.abort();
+        self.crdt.commit(frame).unwrap();
+    }
+
+    /// The prover tree's committed phase roots. Read from the tree: a commit
+    /// returns the roots of the shards it wrote, so none for a pass that
+    /// wrote nothing.
+    fn roots(&self) -> Vec<[u8; 32]> {
+        (0..4)
+            .map(|phase| {
+                self.crdt
+                    .current_forest_phase_root(&[0xff; 32], phase)
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// Write prover `n` with an Active allocation on `filter`, current for
+    /// good, with `fields` set besides.
+    fn seat(
+        &self,
+        state: &HypergraphState,
+        frame: u64,
+        n: u8,
+        filter: &[u8],
+        fields: &[(&str, u64)],
+    ) {
+        use super::super::super::materialize;
+        use crate::global_schema::write_field;
+        use crate::hypergraph_state::hyperedge_adds_discriminator;
+        use crate::prover_registry::vertex_tree_to_blob;
+        let class = "allocation:ProverAllocation";
+        let adds = vertex_adds_discriminator().unwrap();
+        let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
+        let key = chain_key(n);
+        let address = materialize::prover_address_from_pubkey(&key).unwrap();
+        let mut prover = materialize::create_prover_vertex_tree(&key, 5).unwrap();
+        write_field(&mut prover, "prover:Prover", "Status", &[1]).unwrap();
+        state
+            .set(domain, &address, &adds, frame, vertex_tree_to_blob(&prover))
+            .unwrap();
+        let mut allocation =
+            materialize::create_allocation_vertex_tree(&address, filter, 1).unwrap();
+        write_field(&mut allocation, class, "Status", &[1]).unwrap();
+        write_field(&mut allocation, class, "Epoch", &1_000_000u64.to_be_bytes()).unwrap();
+        for (name, value) in fields {
+            if *name == "Status" {
+                write_field(&mut allocation, class, name, &[*value as u8]).unwrap();
+            } else {
+                write_field(&mut allocation, class, name, &value.to_be_bytes()).unwrap();
+            }
+        }
+        let at = materialize::allocation_address(&key, filter).unwrap();
+        state
+            .set(domain, &at, &adds, frame, vertex_tree_to_blob(&allocation))
+            .unwrap();
+        let edge =
+            materialize::build_prover_allocation_hyperedge_blob(&address, &[(at, &allocation)])
+                .unwrap();
+        state
+            .set(
+                domain,
+                &address,
+                &hyperedge_adds_discriminator().unwrap(),
+                frame,
+                edge,
+            )
+            .unwrap();
+    }
+
+    /// Seat provers `members` on `filter`, form its first session in the
+    /// first frame of `epoch`, and mark those at `present` (member indexes)
+    /// in it.
+    fn stall(
+        &self,
+        epoch: u64,
+        filter: &[u8],
+        members: std::ops::RangeInclusive<u8>,
+        present: &[usize],
+    ) {
+        let start = epoch_start(epoch);
+        let state = self.state();
+        for n in members {
+            self.seat(&state, start - 1, n, filter, &[]);
+        }
+        self.commit(&state, start - 1);
+        let state = self.state();
+        let scan = CommittedProverScan::scan(&self.crdt);
+        let policy = quil_types::consensus::committee_handoff_policy().unwrap();
+        let filters = [filter.to_vec()];
+        assert_eq!(
+            schedule::reconcile_membership(&state, start, &policy, &filters, &scan).unwrap(),
+            1
+        );
+        self.commit(&state, start);
+        let state = self.state();
+        let session = self.head(filter);
+        let mut marks = vec![false; session.members.len()];
+        for &index in present {
+            marks[index] = true;
+        }
+        presence::set_marks(&state, start + 1, b"presence", &session, epoch, &marks).unwrap();
+        self.commit(&state, start + 1);
+    }
+
+    /// GLOBAL's maintenance pass at `frame`, committed; the prover tree's
+    /// roots after it.
+    fn pass(&self, frame: u64) -> Vec<[u8; 32]> {
+        let state = self.state();
+        self.intrinsic
+            .apply_due_shard_changes(frame, &state)
+            .unwrap();
+        self.commit(&state, frame);
+        self.roots()
+    }
+
+    fn head(&self, filter: &[u8]) -> Session {
+        head(&self.state(), filter).unwrap().unwrap()
+    }
+
+    fn excluded(&self, filter: &[u8], n: u8) -> Option<Exclusion> {
+        exclusion::exclusion(&self.state(), filter, &chain_key(n)).unwrap()
+    }
+}
+
+fn chain_keys(provers: impl IntoIterator<Item = u8>) -> Vec<Vec<u8>> {
+    provers.into_iter().map(chain_key).collect()
+}
+
+/// Sessions and membership from the first frame on, the flag day behind.
+fn chain_policy() -> quil_types::consensus::CommitteeHandoffPolicy {
+    quil_types::consensus::CommitteeHandoffPolicy {
+        legacy_history: quil_types::consensus::LegacyHistory::Discard,
+        membership_boundary_frame: 0,
+        first_session_boundary_frame: 0,
+        ..policy()
+    }
+}
+
+/// A prover left out of the shard as silent is not seated again by the
+/// presence exclusion's early fence.
+#[test]
+fn a_silently_excluded_prover_is_not_seated_by_an_early_fence() {
+    use crate::global_intrinsic::handoff::silence::{self, Settings};
+    struct Silence;
+    impl Drop for Silence {
+        fn drop(&mut self) {
+            silence::set_settings_for_thread(None);
+            quil_types::consensus::set_signed_frame_activation_frame_for_thread(None);
+        }
+    }
+    let _gates = Gates::on();
+    let _silence = Silence;
+    quil_types::consensus::set_signed_frame_activation_frame_for_thread(Some(0));
+    silence::set_settings_for_thread(Some(Settings {
+        frame: 0,
+        window: silence::WINDOW_FRAMES,
+        evidence: silence::EVIDENCE_SHARDS,
+    }));
+    let filter = [0x31; 32];
+    let chain = Chain::new(chain_policy(), &[filter]);
+    chain.stall(FIRST, &filter, 1..=5, &[0, 1, 2, 3]);
+    // Prover 6 is eligible, and excluded as silent since before the epoch.
+    let state = chain.state();
+    let frame = epoch_start(FIRST) + 2;
+    chain.seat(&state, frame, 6, &filter, &[]);
+    let mut key = Vec::new();
+    quil_cw_consensus::handoff::put_bytes(&mut key, &filter).unwrap();
+    key.extend_from_slice(&chain_key(6));
+    let mut record = vec![1u8];
+    record.extend_from_slice(&(epoch_start(FIRST) - 8).to_be_bytes());
+    record.extend_from_slice(&0u64.to_be_bytes());
+    write(&state, frame, b"silent-exclusion", &key, &record).unwrap();
+    chain.commit(&state, frame);
+    assert!(silence::exclusion(&chain.state(), &filter, &chain_key(6))
+        .unwrap()
+        .is_some_and(|excluded| excluded.in_effect(0)));
+    chain.pass(boundary());
+    assert!(chain.excluded(&filter, 5).is_some(), "the absent is struck");
+    let successor = chain.head(&filter);
+    assert_eq!(successor.generation, 2);
+    assert_eq!(
+        successor.members,
+        chain_keys(1..=4),
+        "the silently excluded prover was seated"
+    );
+}
+
+/// The exclusion pass takes its shards from committed allocations: a node
+/// whose local grid misses a shard decides as the others, to the same root.
+/// An allocation on a filter no session can have does not stop the pass.
+#[test]
+fn equal_state_decides_alike_whatever_the_local_grid() {
+    let _gates = Gates::on();
+    let filter = [0x31; 32];
+    let run = |grid: &[[u8; 32]]| {
+        let chain = Chain::new(chain_policy(), grid);
+        chain.stall(FIRST, &filter, 1..=7, &[0, 1, 2, 3]);
+        let state = chain.state();
+        let frame = epoch_start(FIRST) + 2;
+        let overlong = vec![0x32; quil_cw_consensus::handoff::MAX_FILTER_BYTES + 4];
+        chain.seat(&state, frame, 8, &overlong, &[]);
+        chain.commit(&state, frame);
+        let scan = CommittedProverScan::scan(&chain.crdt);
+        assert!(
+            exclusion::allocated_filters(&scan).contains(&overlong),
+            "the pass does not visit the overlong filter"
+        );
+        let root = chain.pass(boundary());
+        let struck: Vec<u8> = (1..=7)
+            .filter(|&n| chain.excluded(&filter, n).is_some())
+            .collect();
+        (struck, chain.head(&filter).members, root)
+    };
+    let (complete, missing) = (run(&[filter]), run(&[]));
+    assert_eq!(
+        (complete.0.clone(), complete.1.clone()),
+        (vec![5, 6, 7], chain_keys(1..=4)),
+        "the pass excluded nobody"
+    );
+    assert_eq!(
+        missing, complete,
+        "the store missing the grid row decided otherwise"
+    );
+}
+
+/// Nothing changes on mainnet, whose exclusion frame is not set: its passes
+/// through a boundary at which a session stalled by absence, with a member
+/// that paused and one that joined in the epoch, and a stalled shard outside
+/// the local grid, commit the roots they did before the exclusion judged
+/// duty, recorded here from that build.
+#[test]
+fn a_mainnet_boundary_commits_what_it_did() {
+    const ROOT: &str = "2f6d8f97ecf3f29e1f6b601a7ab7aa30bf68729414f54e848a1b4f22225014d5";
+    let previous = quil_types::consensus::committee_handoff_policy();
+    quil_types::consensus::init_committee_handoff_for_network(0);
+    let mainnet = quil_types::consensus::committee_handoff_policy().unwrap();
+    quil_types::consensus::set_committee_handoff_policy(previous);
+    let epoch = 1_700;
+    let run = || {
+        let (filter, off_grid) = ([0x31; 32], [0x33; 32]);
+        let chain = Chain::new(mainnet, &[filter]);
+        chain.stall(epoch, &filter, 1..=7, &[0, 1, 2, 3]);
+        chain.stall(epoch, &off_grid, 11..=17, &[0, 1, 2, 3]);
+        let state = chain.state();
+        let frame = epoch_start(epoch) + 100;
+        chain.seat(
+            &state,
+            frame,
+            7,
+            &filter,
+            &[("Status", 2), ("PauseFrameNumber", frame)],
+        );
+        chain.seat(&state, frame, 8, &filter, &[]);
+        chain.commit(&state, frame);
+        let boundary = epoch_start(epoch + 1);
+        let before = chain.roots();
+        let mut passes = Vec::new();
+        for frame in [
+            boundary,
+            boundary + schedule::SESSION_PASS_FRAMES,
+            epoch_start(epoch + 2),
+            epoch_start(epoch + 3),
+        ] {
+            passes.push(chain.pass(frame));
+        }
+        assert_ne!(passes[0], before, "the boundary pass wrote nothing");
+        let roots = passes.concat().concat();
+        let struck = (1..=17).filter(|&n| {
+            chain.excluded(&filter, n).is_some() || chain.excluded(&off_grid, n).is_some()
+        });
+        (
+            struck.count(),
+            hex::encode(quil_crypto::poseidon::hash_bytes_to_32(&roots).unwrap()),
+        )
+    };
+    let (struck, root) = run();
+    assert_eq!(struck, 0, "mainnet excludes nobody");
+    assert_eq!(root, ROOT, "the boundary's committed roots changed");
+    // The same boundary with the exclusion on: the roots can tell.
+    let _gates = Gates::on();
+    let (struck, judged) = run();
+    assert!(struck > 0);
+    assert_ne!(judged, ROOT);
 }
