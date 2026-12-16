@@ -960,6 +960,25 @@ impl TokenCtx {
         .await
     }
 
+    /// Where the node's GLOBAL judgement and shield admission are read: the
+    /// submitting node's peer listener, asked as that node. A `--config` that
+    /// is only a copied old identity names neither the running node's
+    /// listener nor its network key.
+    #[cfg(feature = "native-proof")]
+    pub(crate) fn health_source(
+        &self,
+    ) -> Result<crate::commands::node::diagnostics::HealthSource, String> {
+        let loaded;
+        let config = if self.submit_config_dir == self.config_dir {
+            &self.node_config
+        } else {
+            loaded = crate::nodeconfig::load_existing_node_config(&self.submit_config_dir, true)
+                .map_err(|e| format!("{e:#}"))?;
+            &loaded
+        };
+        crate::commands::node::diagnostics::HealthSource::for_node(config, &self.submit_key_manager)
+    }
+
     /// Refuse, before anything is built, a submission the submitting node
     /// would reject: one signed by a config other than that node's own. Says
     /// nothing when the node cannot be asked or reports no peer ID; the

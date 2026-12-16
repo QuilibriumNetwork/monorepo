@@ -8288,10 +8288,7 @@ async fn submit_shield_all(
         paths,
         announce,
         submissions: Vec::new(),
-        health: crate::commands::node::diagnostics::HealthSource::for_node(
-            &tc.node_config,
-            &tc.key_manager,
-        ),
+        health: tc.health_source(),
         proved: None,
         started: std::time::Instant::now(),
         record,

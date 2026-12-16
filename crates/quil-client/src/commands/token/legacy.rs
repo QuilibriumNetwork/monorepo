@@ -1094,10 +1094,7 @@ pub(crate) fn shields_closed(
 /// When the node cannot say, go ahead: admission still refuses them.
 #[cfg(feature = "native-proof")]
 pub(crate) async fn ensure_shields_active(tc: &TokenCtx, batch: bool) -> anyhow::Result<()> {
-    let Ok(source) = crate::commands::node::diagnostics::HealthSource::for_node(
-        &tc.node_config,
-        &tc.key_manager,
-    ) else {
+    let Ok(source) = tc.health_source() else {
         return Ok(());
     };
     let Ok(Some(health)) = source.read().await else {
