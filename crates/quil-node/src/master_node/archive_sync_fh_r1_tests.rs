@@ -255,7 +255,7 @@ pub(super) struct Rig {
     executor: Arc<GlobalParentExecutor>,
     verifier: Arc<GlobalFrameVerifier>,
     pub(super) source: Arc<FrameMaterializer>,
-    genesis: GlobalFrame,
+    pub(super) genesis: GlobalFrame,
 }
 
 impl Rig {

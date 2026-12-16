@@ -885,29 +885,39 @@ impl RocksClockStore {
     /// Missing ranges at or above `from`, including below the first record
     /// found. No range is reported above the last record. Key-only.
     pub fn find_global_frame_record_gaps_from(&self, from: u64) -> Vec<(u64, u64)> {
+        self.find_global_frame_record_gaps_within(from, u64::MAX, u64::MAX)
+    }
+
+    /// Missing ranges that start in `from..until`, lowest first, each reported
+    /// whole. The scan ends at `until`, or with the range that brings the
+    /// missing records found to `enough`. Key-only.
+    pub fn find_global_frame_record_gaps_within(
+        &self,
+        from: u64,
+        until: u64,
+        enough: u64,
+    ) -> Vec<(u64, u64)> {
         // Frame record key = [CLOCK_FRAME, CLOCK_GLOBAL_FRAME, frame(8 BE)];
         // take the 2-byte type prefix so the scan covers exactly the frame
         // records (request/candidate keys use different second bytes).
         let start = encoding::clock_global_frame_key(from);
         let prefix = &start[..2];
         let mut gaps = Vec::new();
-        let floor = from.max(1);
-        let mut prev: Option<u64> = None;
+        let mut next = from.max(1);
+        let mut missing = 0;
         let mut it = self.db.raw_iterator();
         it.seek(&start);
-        while let Some(k) = it.key() {
+        while next < until && missing < enough {
+            let Some(k) = it.key() else { break };
             if !k.starts_with(prefix) || k.len() < 10 {
                 break;
             }
             let n = u64::from_be_bytes(k[2..10].try_into().unwrap());
-            if let Some(p) = prev {
-                if n > p + 1 {
-                    gaps.push((p + 1, n - 1));
-                }
-            } else if n > floor {
-                gaps.push((floor, n - 1));
+            if n > next {
+                gaps.push((next, n - 1));
+                missing += n - next;
             }
-            prev = Some(n);
+            next = n.saturating_add(1).max(next);
             it.next();
         }
         gaps
@@ -1447,6 +1457,15 @@ mod tests {
         );
         assert!(s.find_global_frame_record_gaps_from(9).is_empty());
         assert!(s.find_global_frame_record_gaps_from(11).is_empty());
+        // A range that starts below the end is whole; one that starts at it
+        // is left out, and `enough` ends the scan with the range reaching it.
+        let within =
+            |from, until, enough| s.find_global_frame_record_gaps_within(from, until, enough);
+        assert_eq!(within(1, 8, 9), vec![(4, 4), (7, 8)]);
+        assert_eq!(within(1, 7, 9), vec![(4, 4)]);
+        assert_eq!(within(1, 11, 1), vec![(4, 4)]);
+        assert_eq!(within(1, 11, 2), vec![(4, 4), (7, 8)]);
+        assert!(within(4, 4, 9).is_empty());
     }
 
     #[test]
