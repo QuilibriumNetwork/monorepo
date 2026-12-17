@@ -584,7 +584,10 @@ pub fn admit_bundle(
     }
     claim.check_binding(&bundle_context(bundle)?)?;
     if BigInt::from(claim.settlement) < required {
-        if required > payment.multiplier * BigInt::from(cost) {
+        // The floor is the same at every fee vote: a payment under it is not
+        // refused only at this one, even where the growth costs more.
+        let floor = required_settlement(&BigInt::from(0), cost, creations, floor_basis.as_ref());
+        if BigInt::from(claim.settlement) < floor {
             return Err(invalid("settlement below the application creation floor"));
         }
         return Err(super::below_dynamic_cost(
@@ -1151,6 +1154,22 @@ mod tests {
         anchor: u64,
         basis: Option<u128>,
     ) -> std::result::Result<(), String> {
+        let error = refusal_at(rest, settlement, anchor, basis, 2);
+        if error.is_execution_unavailable() && error.to_string().contains("record consumption") {
+            Ok(())
+        } else {
+            Err(error.to_string())
+        }
+    }
+
+    /// What [`admit_priced`] judges, at `multiplier` units per byte.
+    fn refusal_at(
+        rest: &CanonicalMessageBundle,
+        settlement: u128,
+        anchor: u64,
+        basis: Option<u128>,
+        multiplier: u64,
+    ) -> QuilError {
         set_app_creation_floor_frame_for_thread(Some(FLOOR_FRAME));
         let mut bundle = rest.clone();
         bundle.requests[0] = Some(CanonicalMessageRequest {
@@ -1170,7 +1189,7 @@ mod tests {
                 network: &[1; 32],
                 global_bound: Some(anchor),
                 frame_number: anchor + 1,
-                multiplier: &BigInt::from(2),
+                multiplier: &BigInt::from(multiplier),
                 basis,
                 shard: quil_types::execution::ShardPath::WHOLE,
             },
@@ -1180,11 +1199,7 @@ mod tests {
         )
         .unwrap_err();
         println!("REACH creation-floor admit");
-        if error.is_execution_unavailable() && error.to_string().contains("record consumption") {
-            Ok(())
-        } else {
-            Err(error.to_string())
-        }
+        error
     }
 
     fn rest_of(requests: Vec<Option<CanonicalMessageRequest>>) -> CanonicalMessageBundle {
@@ -1237,6 +1252,30 @@ mod tests {
             admit_priced(&two, 2 * FLOOR, FLOOR_FRAME + 5, Some(BASIS)),
             Ok(())
         );
+    }
+
+    /// A floor between a deploy's prices at the lowest and the highest fee
+    /// vote: no vote takes a payment under it, so a leader's high vote must
+    /// not keep one; a payment at the floor waits for a lower vote.
+    #[test]
+    fn a_deploy_below_the_floor_is_not_kept_for_a_lower_vote() {
+        use crate::token_intrinsic::is_refused_only_at_this_vote;
+        let compute = crate::compute_intrinsic::config::TYPE_COMPUTE_DEPLOY;
+        let rest = rest_of(vec![request(compute, 100)]);
+        let bytes = growth_of(&rest) / 2;
+        let floor = bytes * 100;
+        let judge =
+            |settlement, vote| refusal_at(&rest, settlement, FLOOR_FRAME, Some(floor * 4), vote);
+        assert!(judge(floor, 90).is_execution_unavailable(), "FLOOR SETUP");
+        assert!(is_refused_only_at_this_vote(&judge(floor, 110), 110));
+        for under in [bytes * 90, floor - 1] {
+            assert!(judge(under, 90).to_string().contains("creation floor"));
+            let high = judge(under, 110);
+            assert!(
+                !is_refused_only_at_this_vote(&high, 110),
+                "FEE-FLOOR-KEPT: {under} under a floor of {floor} is taken at no vote: {high}"
+            );
+        }
     }
 
     #[test]
