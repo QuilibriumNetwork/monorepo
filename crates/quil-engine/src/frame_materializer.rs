@@ -58,35 +58,8 @@ const REQUEST_OUTCOMES: &str = "record of a GLOBAL frame's request outcomes";
 const ADMISSION_REFRESH: &str = "shard admission refresh after a GLOBAL commit";
 const REGISTRY_REFRESH: &str = "prover registry refresh (eviction waits for it)";
 const ORPHAN_JOINS: &str = "prune of orphan joins";
-const EVICTION: &str = "eviction of inactive provers";
 const ALT_SHARD_UPDATES: &str = "record of alt shard updates";
 const PROVER_SNAPSHOT: &str = "prover root snapshot for sync clients";
-const SENIORITY_PENALTIES: &str =
-    "seniority penalty pass (the prover root may differ from the network's until it succeeds)";
-
-/// A pass that writes to the prover registry's state after a commit.
-#[derive(Clone, Copy)]
-enum RegistryPass {
-    Eviction,
-    SeniorityPenalty,
-}
-
-impl RegistryPass {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Eviction => "eviction",
-            Self::SeniorityPenalty => "seniority penalty",
-        }
-    }
-
-    /// The duty of persisting its writes.
-    fn persist_duty(self) -> &'static str {
-        match self {
-            Self::Eviction => "flush of the eviction pass to the prover registry",
-            Self::SeniorityPenalty => "flush of the seniority penalty pass to the prover registry",
-        }
-    }
-}
 
 /// What [`keep_committed_prover_rows`] did with a CRDT.
 #[derive(Debug, PartialEq, Eq)]
@@ -423,13 +396,23 @@ pub struct FrameMaterializer {
     /// and is only flipped on by tests that exercise the kick path.
     evictions_enabled: bool,
 
-    /// Epoch of the last inline eviction/registry-refresh pass. The expensive
+    /// Epoch of the last inline registry refresh. The expensive
     /// `refresh_from_store` full-scan + `find_eviction_candidates` census now run
     /// INLINE only once per epoch boundary (allocations are epoch-stable, so
     /// per-frame freshness buys nothing — the recv-loop + archive poller keep the
     /// shared registry epoch-fresh for consensus on the same cadence). `u64::MAX`
-    /// = "no pass yet", so the first frame after boot always refreshes.
+    /// = "no refresh yet", so the first frame after boot, a failed refresh or a
+    /// reset refreshes. This re-arms the read-only refresh only: the epoch's
+    /// state-mutating pass (seniority penalties, evictions) runs at the epoch's
+    /// first frame and nowhere else (see `epoch_boundary_pass_due`).
     last_eviction_pass_epoch: AtomicU64,
+
+    /// The frame a local fault holds at its epoch boundary pass (`u64::MAX`:
+    /// none), the in-place retries of it so far, and what the retries keep
+    /// ([`Self::retry_held_boundary_pass`]).
+    held_boundary_frame: AtomicU64,
+    held_boundary_retries: AtomicU64,
+    held_boundary: std::sync::Mutex<HeldBoundaryState>,
 
     /// MAINNET-ONLY 2.1.0.25 frozen-era recovery (see `FROZEN_ERA_RECOVERY_*`).
     /// When true, frames in `[FROZEN_ERA_RECOVERY_START..FROZEN_ERA_RECOVERY_CUTOFF)`
@@ -506,6 +489,68 @@ pub struct FrameMaterializer {
 /// targets can be reviewed before any prover is kicked. Eviction is
 /// consensus-state-mutating, so every archive shares this constant.
 pub const GLOBAL_EVICTION_ACTIVATION_FRAME: u64 = 674_570;
+
+/// Tries of one epoch boundary pass step before the frame fails: the pass
+/// must run on its boundary frame's state, so it is never deferred.
+const BOUNDARY_PASS_ATTEMPTS: u32 = 5;
+/// Wait after the first failed try, doubled after each further one (3.75 s
+/// over the [`BOUNDARY_PASS_ATTEMPTS`] tries).
+const BOUNDARY_PASS_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+/// Wait before the first in-place retry of a frame held at its boundary
+/// pass ([`FrameMaterializer::retry_held_boundary_pass`]), doubled after
+/// each retry that fails, up to [`BOUNDARY_PASS_HOLD_MAX_WAIT`].
+pub const BOUNDARY_PASS_HOLD_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait between in-place retries of a held boundary pass.
+pub const BOUNDARY_PASS_HOLD_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// What an operator does about a boundary pass held by a local fault.
+/// Never to remove a damaged marker: the pass would run again on a state it
+/// may already have changed, and evict more than the network did (evictions
+/// are capped per pass).
+const BOUNDARY_PASS_RUNBOOK: &str = "fix the store fault the error names; GLOBAL execution \
+    retries in place. A malformed boundary pass marker does not clear: stop the node and \
+    resync its GLOBAL state from another archive";
+
+/// What [`FrameMaterializer::retry_held_boundary_pass`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldBoundary {
+    /// No frame is held at its boundary pass in this process.
+    NotHeld,
+    /// The held frame's pass ran: execution goes on after this frame.
+    Recovered(RecoveredBoundary),
+    /// Not retried yet, or the fault remains: retry after this wait.
+    Retry(std::time::Duration),
+    /// The pass's own writes are staged in this process after their flush
+    /// failed: only a restart recovers the frame.
+    Restart,
+}
+
+/// A frame held at its epoch boundary pass that recovered in place, with the
+/// bundles its execution consumed and the seat parts it applied, which the
+/// failed execution call could not return: the caller's mempool learns them
+/// as for a frame that completed. Empty when the hold began at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveredBoundary {
+    pub frame: u64,
+    /// As [`MaterializeResult::finalized_bundles`].
+    pub finalized_bundles: Vec<Vec<u8>>,
+    /// As [`MaterializeResult::skipped_bundles`].
+    pub skipped_bundles: Vec<Vec<u8>>,
+    /// As [`MaterializeResult::seat_parts`].
+    pub seat_parts: Vec<quil_types::execution::SeatPartChange>,
+}
+
+/// What a frame held at its epoch boundary pass keeps for its in-place
+/// retries.
+#[derive(Debug, Default)]
+struct HeldBoundaryState {
+    /// No retry before this instant: the backoff, however often a new frame
+    /// signal asks.
+    next_try: Option<std::time::Instant>,
+    /// A failed flush of the pass's own writes left them staged.
+    own_writes_staged: bool,
+    /// What the held frame's execution consumed and applied.
+    recovered: RecoveredBoundary,
+}
 
 // ── 2.1.0.25 frozen-era recovery (flag-day) ──────────────────────────────────
 // The archive fleet's materializers wedged at the fork (frame 669975): a fresh
@@ -611,6 +656,9 @@ impl FrameMaterializer {
             eviction_grace_frames: 360,
             evictions_enabled: false,
             last_eviction_pass_epoch: AtomicU64::new(u64::MAX),
+            held_boundary_frame: AtomicU64::new(u64::MAX),
+            held_boundary_retries: AtomicU64::new(0),
+            held_boundary: std::sync::Mutex::new(HeldBoundaryState::default()),
             frozen_era_recovery_enabled: false,
             unified_cutover_consolidate: None,
             prover_tree_reset: None,
@@ -1562,6 +1610,19 @@ impl FrameMaterializer {
             info!(frame = frame_number, ms = mat_start.elapsed().as_millis() as u64,
                 "MAT stage: apply_due_shard_changes done (delta = split/merge reassign + grid flip)");
         }
+        // The epoch boundary pass starts with no stage done: its marker lands
+        // in this frame's state batch, with the cursor, so a restart before
+        // the pass finds every stage owed, and a damaged earlier marker is
+        // replaced.
+        if self.epoch_boundary_pass_due(frame_number) {
+            let state =
+                quil_execution::hypergraph_state::HypergraphState::new(self.hypergraph.clone());
+            quil_execution::prover_registry::open_boundary_pass(
+                &state,
+                quil_types::consensus::epoch_for_frame(frame_number),
+            );
+            state.commit()?;
+        }
         // Only this commit's parts: the sum is this thread's.
         let _ = quil_hypergraph::take_commit_timing();
         if let Err(e) = self
@@ -1658,20 +1719,44 @@ impl FrameMaterializer {
         }
         // The epoch census and penalties need the registry as of this commit.
         // Archives can usually bring it current from just the changed rows.
+        //
+        // The epoch's state-mutating pass (seniority penalties, evictions) runs
+        // only at the epoch's first frame, on that frame's committed state. A
+        // refresh at a later frame (after a boot, a failed refresh or a reset)
+        // stays read-only: a pass there would read more absence than the
+        // boundary did and decide differently from the nodes that ran it at
+        // the boundary (a prover-root split).
         let cur_eviction_epoch = quil_types::consensus::epoch_for_frame(frame_number);
-        let mut run_eviction_pass =
-            self.last_eviction_pass_epoch.load(Ordering::SeqCst) != cur_eviction_epoch;
+        let at_epoch_boundary =
+            frame_number == quil_types::consensus::epoch_start_frame(cur_eviction_epoch);
+        let boundary_pass_due = self.epoch_boundary_pass_due(frame_number);
+        let mut run_eviction_pass = at_epoch_boundary
+            || self.last_eviction_pass_epoch.load(Ordering::SeqCst) != cur_eviction_epoch;
         if run_eviction_pass {
             if let Some(eviction_reg) = self.eviction_registry.as_ref() {
-                let refreshed = self.refresh_epoch_registry(frame_number, eviction_reg, "census");
-                match self.settle_duty(REGISTRY_REFRESH, frame_number, refreshed)? {
-                    Some(()) => self
-                        .last_eviction_pass_epoch
-                        .store(cur_eviction_epoch, Ordering::SeqCst),
-                    // The state/cursor batch is already committed. Retain the
-                    // prior cache, retry its refresh on the next frame and
-                    // never evict from an incomplete or stale census.
-                    None => run_eviction_pass = false,
+                if boundary_pass_due {
+                    // The pass needs this frame's state: retried on it, and
+                    // held on a fault.
+                    let refreshed = self.boundary_refresh(frame_number, eviction_reg);
+                    self.keep_held_bundles(
+                        frame_number,
+                        refreshed,
+                        &finalized_bundles,
+                        &skipped_bundles,
+                        &seat_parts,
+                    )?;
+                } else {
+                    let refreshed =
+                        self.refresh_epoch_registry(frame_number, eviction_reg, "census");
+                    match self.settle_duty(REGISTRY_REFRESH, frame_number, refreshed)? {
+                        Some(()) => self
+                            .last_eviction_pass_epoch
+                            .store(cur_eviction_epoch, Ordering::SeqCst),
+                        // The state/cursor batch is already committed. Retain the
+                        // prior cache, retry its refresh on the next frame and
+                        // never evict from an incomplete or stale census.
+                        None => run_eviction_pass = false,
+                    }
                 }
             }
         }
@@ -1685,10 +1770,17 @@ impl FrameMaterializer {
         // every node that executes GLOBAL frames applies them, from the
         // registry it just refreshed from committed state, so regular nodes
         // reach the archives' prover root instead of resyncing to it. A no-op
-        // until the penalty epoch.
-        if run_eviction_pass {
+        // until the penalty epoch, and at every frame but the epoch's first.
+        if run_eviction_pass && at_epoch_boundary {
             if let Some(eviction_reg) = self.eviction_registry.as_ref() {
-                self.apply_seniority_penalties(frame_number, eviction_reg)?;
+                let penalties = self.apply_seniority_penalties(frame_number, eviction_reg);
+                self.keep_held_bundles(
+                    frame_number,
+                    penalties,
+                    &finalized_bundles,
+                    &skipped_bundles,
+                    &seat_parts,
+                )?;
             }
         }
 
@@ -1798,8 +1890,7 @@ impl FrameMaterializer {
                     // this pass kicks (or would kick, while `enabled` is
                     // false); `stalled` lists the exempt stalled shards as
                     // filter:active/fresh.
-                    let enabled =
-                        self.evictions_enabled && frame_number >= GLOBAL_EVICTION_ACTIVATION_FRAME;
+                    let enabled = self.evictions_active(frame_number);
                     let kicks = scan
                         .candidates
                         .iter()
@@ -1830,67 +1921,15 @@ impl FrameMaterializer {
                         %stalled,
                         "eviction candidate scan (census-based)"
                     );
-                    if enabled {
-                        // Activated: kick the selected allocations
-                        // (Status=4 + KickFrameNumber on each allocation).
-                        let state = quil_execution::hypergraph_state::HypergraphState::new(
-                            self.hypergraph.clone(),
-                        );
-                        let evicted = eviction_reg.evict_inactive_provers(
+                    if enabled && at_epoch_boundary {
+                        let evicted = self.evict_at_epoch_boundary(frame_number, eviction_reg);
+                        self.keep_held_bundles(
                             frame_number,
-                            self.eviction_grace_frames,
-                            &decision_halt,
-                            &state,
-                            // Flat-keyspace fallback for vertices the CRDT
-                            // tree lacks (e.g. populated via hypergraph sync).
-                            Some(self.hypergraph_store.as_ref()),
-                        );
-                        let evicted = self.settle_duty(EVICTION, frame_number, evicted)?;
-                        if evicted.as_ref().is_some_and(Vec::is_empty) {
-                            self.nothing_to_persist(frame_number, RegistryPass::Eviction);
-                        }
-                        if let Some(evicted) = evicted.filter(|evicted| !evicted.is_empty()) {
-                            if self.persist_registry_pass(
-                                frame_number,
-                                &state,
-                                eviction_reg,
-                                RegistryPass::Eviction,
-                            )? {
-                                // Persistence probe: after the flush+refresh the
-                                // just-kicked allocations must no longer be eviction
-                                // candidates — their vertex is now Status=4, which
-                                // the registry no longer reads as active. If any
-                                // still appear, the kick did not reach the backing
-                                // store (or was reverted by a later sync) — surface it.
-                                let recheck = eviction_reg.find_eviction_candidates(
-                                    frame_number,
-                                    self.eviction_grace_frames,
-                                    &decision_halt,
-                                );
-                                let still_present = recheck
-                                    .iter()
-                                    .filter(|a| evicted.iter().any(|e| e.same_allocation(a)))
-                                    .count();
-                                let provers = evicted
-                                    .iter()
-                                    .map(|e| e.prover_address.as_slice())
-                                    .collect::<std::collections::BTreeSet<_>>()
-                                    .len();
-                                let allocations = evicted
-                                    .iter()
-                                    .map(describe_eviction)
-                                    .collect::<Vec<_>>()
-                                    .join(",");
-                                info!(
-                                    frame = frame_number,
-                                    count = evicted.len(),
-                                    provers,
-                                    still_candidates = still_present,
-                                    %allocations,
-                                    "evicted inactive allocations (still_candidates>0 ⇒ kick did not persist)"
-                                );
-                            }
-                        }
+                            evicted,
+                            &finalized_bundles,
+                            &skipped_bundles,
+                            &seat_parts,
+                        )?;
                     } else if !scan.candidates.is_empty() {
                         // Identified but not evicted: name the gate that holds.
                         // Runs once per eviction pass, like the scan line above.
@@ -1899,6 +1938,15 @@ impl FrameMaterializer {
                                 frame = frame_number,
                                 count = scan.candidates.len(),
                                 "eviction candidates identified — evictions disabled on this node, not evicting"
+                            );
+                        } else if enabled {
+                            let next_pass_frame =
+                                quil_types::consensus::epoch_start_frame(cur_eviction_epoch + 1);
+                            info!(
+                                frame = frame_number,
+                                count = scan.candidates.len(),
+                                next_pass_frame,
+                                "eviction candidates identified — evictions run only at an epoch's first frame, not evicting here"
                             );
                         } else {
                             info!(
@@ -1922,88 +1970,14 @@ impl FrameMaterializer {
             }
         }
 
-        // 7. Persist alt shard updates
-        let persisted = self.persist_alt_shard_updates(frame_number, frame);
-        self.settle_duty(ALT_SHARD_UPDATES, frame_number, persisted)?;
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: eviction + persist_alt done (delta = eviction scan + alt-shard)"
-            );
-        }
-
-        // 8. Compute post-materialization prover root
-        let post_root = if self.tentative_execution {
-            self.hypergraph.commit(frame_number + 1)?;
-            self.hypergraph
-                .current_forest_phase_root(&[0xff; 32], 0)?
-                .to_vec()
-        } else {
-            self.compute_local_prover_root(frame_number + 1)
-        };
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: compute_local_prover_root done (delta = the SECOND full commit(N+1))"
-            );
-        }
-
-        self.finish_execution_checkpoint(execution_checkpoint)?;
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: execution checkpoint done (delta = its state hash and receipt write)"
-            );
-        }
-
-        // 9. Update state
-        self.last_materialized_frame
-            .store(frame_number, Ordering::SeqCst);
-        if !self.tentative_execution {
-            // One aggregated line per epoch for the seniority penalties
-            // (#976) of the epoch before, not one per prover or frame.
-            quil_execution::seniority_penalty_log::end_frame(frame_number);
-        }
-
-        // Capture this frame's prover-shard root the moment materialization of
-        // it completes (forest reflects exactly `frame_number`). The verify for
-        // the NEXT frame reads `[frame_number]` from here rather than doing a live
-        // read that a concurrent materialize path can race forward.
-        {
-            let mroot = if self.tentative_execution {
-                post_root.clone()
-            } else {
-                self.read_local_prover_root()
-            };
-            // Record this frame's deterministic post-state prover root so the
-            // leader can bind `prover_root_at(N)` as frame N+1's PARENT commitment
-            // and every follower can cross-check its own N-1 root — neither reading
-            // the racy live forest. Single source of truth, network-identical.
-            self.hypergraph.record_prover_root(frame_number, mroot);
-        }
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: prover root recorded (delta = the live prover root read)"
-            );
-        }
-        // Take in the rows this frame wrote, so the next capture (a proposal,
-        // a vote or an atomic attempt) copies the registry instead of reading
-        // every prover row again (~10 s on a mainnet archive).
-        if !self.tentative_execution {
-            self.catch_up_registry(frame_number);
-        }
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: registry caught up (delta = the rows this frame wrote, re-read or kept)"
-            );
-        }
+        // 7-9. Everything after the registry pass, shared with the recovery
+        // of an unfinished execution.
+        let post_root = self.complete_frame(
+            frame_number,
+            Some(frame),
+            mat_stage_timing.then_some(mat_start),
+            || self.finish_execution_checkpoint(execution_checkpoint),
+        )?;
 
         // Prover-shard reads the kept rows answered (`row_hits`) or left to
         // the store (`row_misses`) since this frame began, on any thread;
@@ -2108,6 +2082,83 @@ impl FrameMaterializer {
             prover_ops,
             execution,
         })
+    }
+
+    /// Complete `frame_number` once its state batch and registry pass landed:
+    /// its alt shard records (`frame` holds them), the next height's commit
+    /// with its sync snapshot, the end of its unfinished-execution marker
+    /// (`settle`), the cursor, the epoch's penalty lines, and the prover root
+    /// and world size the next frame is proposed and voted over. Every path
+    /// that completes a frame on this state runs this, so a step added here
+    /// reaches [`Self::materialize`] and
+    /// [`Self::recover_unfinished_execution`] alike; an atomic publication
+    /// adopts what a branch recorded here. Returns the post-state prover
+    /// root. `timed` logs each step's time since it.
+    fn complete_frame(
+        &self,
+        frame_number: u64,
+        frame: Option<&quil_types::proto::global::GlobalFrame>,
+        timed: Option<std::time::Instant>,
+        settle: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let stage = |done: &str| {
+            if let Some(start) = timed {
+                info!(
+                    frame = frame_number,
+                    ms = start.elapsed().as_millis() as u64,
+                    "MAT stage: {done}"
+                );
+            }
+        };
+        if let Some(frame) = frame {
+            let persisted = self.persist_alt_shard_updates(frame_number, frame);
+            self.settle_duty(ALT_SHARD_UPDATES, frame_number, persisted)?;
+        }
+        stage("eviction + persist_alt done (delta = eviction scan + alt-shard)");
+
+        let post_root = if self.tentative_execution {
+            self.hypergraph.commit(frame_number + 1)?;
+            self.hypergraph
+                .current_forest_phase_root(&[0xff; 32], 0)?
+                .to_vec()
+        } else {
+            self.compute_local_prover_root(frame_number + 1)
+        };
+        stage("compute_local_prover_root done (delta = the SECOND full commit(N+1))");
+
+        settle()?;
+        stage("execution checkpoint done (delta = its state hash and receipt write)");
+
+        self.last_materialized_frame
+            .fetch_max(frame_number, Ordering::SeqCst);
+        if !self.tentative_execution {
+            // One aggregated line per epoch for the seniority penalties
+            // (#976) of the epoch before, not one per prover or frame.
+            quil_execution::seniority_penalty_log::end_frame(frame_number);
+        }
+
+        // Record this frame's deterministic post-state prover root the moment
+        // its state is complete (the forest reflects exactly `frame_number`),
+        // so the leader can bind `prover_root_at(N)` as frame N+1's PARENT
+        // commitment and every follower can cross-check its own N-1 root,
+        // neither reading the live forest, which a concurrent path can race
+        // forward. Single source of truth, network-identical.
+        let recorded = if self.tentative_execution {
+            post_root.clone()
+        } else {
+            self.read_local_prover_root()
+        };
+        self.hypergraph.record_prover_root(frame_number, recorded);
+        stage("prover root recorded (delta = the live prover root read)");
+
+        // Take in the rows this frame wrote, so the next capture (a proposal,
+        // a vote or an atomic attempt) copies the registry instead of reading
+        // every prover row again (~10 s on a mainnet archive).
+        if !self.tentative_execution {
+            self.catch_up_registry(frame_number);
+        }
+        stage("registry caught up (delta = the rows this frame wrote, re-read or kept)");
+        Ok(post_root)
     }
 
     /// Compute the local prover tree root for a given frame number,
@@ -2436,88 +2487,6 @@ impl FrameMaterializer {
         Ok(())
     }
 
-    /// Extract AltShardUpdate messages from the frame and persist each
-    /// to the hypergraph store under its poseidon-hashed BLS public key
-    /// (the shard address). Mirrors Go's `persistAltShardUpdates` at
-    /// `node/consensus/global/frame_materializer.go:348-432`.
-    ///
-    /// Called before materialization so the commits are visible to
-    /// subsequent state reads within the same frame.
-    /// Persist the registry pass's writes to `state` (kicks, penalties)
-    /// durably and refresh the registry from them. Returns whether the
-    /// refresh succeeded; failures retry the pass on the next frame.
-    ///
-    /// `commit_frame` already ran earlier this frame (before the pass), so
-    /// the writes are only staged in the CRDT. Until they are committed, the
-    /// background refresh_from_store would revert the cache and the same pass
-    /// would repeat every frame (no visible effect). Commit the frame again: a
-    /// commit writes each shard with staged writes, also when this frame
-    /// number has a recorded root, which is deleted first. Then refresh so the
-    /// registry cache + shard summaries reflect the writes.
-    fn persist_registry_pass(
-        &self,
-        frame_number: u64,
-        state: &quil_execution::hypergraph_state::HypergraphState,
-        eviction_reg: &ConcreteProverRegistry,
-        pass: RegistryPass,
-    ) -> Result<bool> {
-        let note = |errors: Vec<QuilError>| {
-            crate::bounded_warn::note_retry(
-                pass.persist_duty(),
-                frame_number,
-                crate::bounded_warn::joined(errors).as_ref(),
-            )
-        };
-        if let Err(e) = state.commit() {
-            if self.tentative_execution {
-                return Err(e);
-            }
-            note(vec![e]);
-            return Ok(false);
-        }
-        // The refresh still runs after a failed flush step. Each has its own
-        // duty: the next frame's census retries a refresh, and the writes a
-        // flush left in memory go with the next frame's commit.
-        let mut failed = Vec::new();
-        let global_addr = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
-        if let Err(e) = self
-            .hypergraph
-            .invalidate_domain_shard_commit(frame_number, &global_addr)
-        {
-            if self.tentative_execution {
-                return Err(e);
-            }
-            failed.push(e);
-        }
-        if let Err(e) = self.execution_manager.commit_frame(frame_number) {
-            if self.tentative_execution {
-                return Err(e);
-            }
-            failed.push(e);
-        }
-        if !self.tentative_execution {
-            note(failed);
-        }
-        let refreshed = self.refresh_epoch_registry(frame_number, eviction_reg, pass.name());
-        let refreshed = self
-            .settle_duty(REGISTRY_REFRESH, frame_number, refreshed)?
-            .is_some();
-        if !refreshed {
-            self.last_eviction_pass_epoch
-                .store(u64::MAX, Ordering::SeqCst);
-        }
-        Ok(refreshed)
-    }
-
-    /// Ends `pass`'s persist failure when the pass succeeded with nothing to
-    /// write: it read the registry as of this frame's commit, so the writes
-    /// that had failed are in the store.
-    fn nothing_to_persist(&self, frame_number: u64, pass: RegistryPass) {
-        if !self.tentative_execution {
-            crate::bounded_warn::note_retry::<QuilError>(pass.persist_duty(), frame_number, None);
-        }
-    }
-
     /// Settles a step whose failure the canonical path survives: a tentative
     /// execution returns the error, since its delta must be complete; the
     /// canonical one notes the outcome as `duty`'s and goes on, with `None`
@@ -2535,41 +2504,283 @@ impl FrameMaterializer {
         Ok(outcome.ok())
     }
 
-    /// Apply the seniority penalties (#976) due at this epoch-boundary pass
-    /// (halt-risk departures, absence evictions) and persist them like
-    /// evictions; absence charges happen in GLOBAL execution itself. Before
-    /// `MAINNET_SENIORITY_PENALTY_EPOCH` it neither reads nor writes state
-    /// and logs nothing. One line per pass after that, naming every charge.
-    fn apply_seniority_penalties(
+    /// Flush the CRDT writes a stage of the epoch boundary pass committed
+    /// (kicks, penalties, its stage marker) to the store. `commit_frame`
+    /// already ran this frame, before the pass, so they are only staged in
+    /// the CRDT. Commit the frame again: a commit writes each shard with
+    /// staged writes, also when this frame number has a recorded root, which
+    /// is deleted first. A failure is returned, never swallowed: the frame
+    /// must not complete, clearing its unfinished-execution marker, while the
+    /// pass exists only in memory.
+    fn flush_boundary_pass(&self, frame_number: u64) -> Result<()> {
+        let global_addr = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
+        self.hypergraph
+            .invalidate_domain_shard_commit(frame_number, &global_addr)?;
+        self.execution_manager.commit_frame(frame_number)
+    }
+
+    /// Whether evictions mutate state at `frame_number` (enabled on this
+    /// node and past their activation frame), at its epoch's first frame.
+    fn evictions_active(&self, frame_number: u64) -> bool {
+        self.evictions_enabled && frame_number >= GLOBAL_EVICTION_ACTIVATION_FRAME
+    }
+
+    /// Whether `frame_number` is an epoch's first frame at which this node
+    /// runs a state-mutating registry pass: seniority penalties (every node
+    /// that executes GLOBAL frames, from their epoch) or evictions (archives
+    /// with evictions active). Only then does a local fault hold execution
+    /// here instead of deferring: the pass cannot run later in the epoch.
+    fn epoch_boundary_pass_due(&self, frame_number: u64) -> bool {
+        let epoch = quil_types::consensus::epoch_for_frame(frame_number);
+        self.eviction_registry.is_some()
+            && frame_number == quil_types::consensus::epoch_start_frame(epoch)
+            && (quil_types::consensus::seniority_penalties_at(epoch)
+                || (self.archive_mode && self.evictions_active(frame_number)))
+    }
+
+    /// Whether `error`, from a step of the epoch boundary pass, is a local
+    /// fault, which a later try may clear. Only the pass's named refusals
+    /// ([`QuilError::StateRefused`]: an allocation vertex missing, a vertex
+    /// field it cannot write) are refusals the committed state alone yields,
+    /// the same on every node that holds it; every other error, whatever its
+    /// kind (a store, I/O, a lock, a damaged local record), is local.
+    fn boundary_fault_is_local(error: &QuilError) -> bool {
+        !error.is_state_refused()
+    }
+
+    /// This process's record of the frame held at its boundary pass.
+    fn held_boundary_state(&self) -> std::sync::MutexGuard<'_, HeldBoundaryState> {
+        self.held_boundary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `outcome` of a step of the epoch boundary pass inside the execution
+    /// of `frame_number`, which consumed `finalized` and `skipped` and applied
+    /// `seat_parts`: on a hold, they are kept for the frame's in-place
+    /// recovery.
+    fn keep_held_bundles<T>(
+        &self,
+        frame_number: u64,
+        outcome: Result<T>,
+        finalized: &[Vec<u8>],
+        skipped: &[Vec<u8>],
+        seat_parts: &[quil_types::execution::SeatPartChange],
+    ) -> Result<T> {
+        if outcome.is_err() && self.held_boundary_frame.load(Ordering::SeqCst) == frame_number {
+            let mut held = self.held_boundary_state();
+            held.recovered.finalized_bundles = finalized.to_vec();
+            held.recovered.skipped_bundles = skipped.to_vec();
+            held.recovered.seat_parts = seat_parts.to_vec();
+        }
+        outcome
+    }
+
+    /// Flush the writes of a step of the epoch boundary pass
+    /// ([`Self::flush_boundary_pass`]), tried as [`Self::boundary_attempts`]
+    /// tries it. A hold on it leaves the writes staged in this process.
+    fn flush_boundary_step(&self, frame_number: u64, step: &str) -> Result<()> {
+        let flushed = self.boundary_attempts(frame_number, step, || {
+            self.flush_boundary_pass(frame_number)
+        });
+        if flushed.is_err() && self.held_boundary_frame.load(Ordering::SeqCst) == frame_number {
+            self.held_boundary_state().own_writes_staged = true;
+        }
+        flushed
+    }
+
+    /// Run `attempt`, one step of the epoch boundary pass at `frame_number`,
+    /// on the same committed boundary state: the frame lock is held, so
+    /// nothing else executes meanwhile. A local fault is tried again,
+    /// [`BOUNDARY_PASS_ATTEMPTS`] times in all; then the frame fails and is
+    /// held (its unfinished-execution marker stays), and
+    /// [`Self::retry_held_boundary_pass`] retries it in place. A refusal of
+    /// the state itself is returned at once: every node computes it alike,
+    /// and the caller records it. A tentative attempt fails at once: its
+    /// owner discards it and runs the frame again.
+    fn boundary_attempts<T>(
+        &self,
+        frame_number: u64,
+        step: &str,
+        mut attempt: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let epoch = quil_types::consensus::epoch_for_frame(frame_number);
+        let mut failures = 0u32;
+        loop {
+            match attempt() {
+                Ok(value) => {
+                    if failures > 0 {
+                        info!(
+                            frame = frame_number,
+                            epoch,
+                            step,
+                            failures,
+                            "epoch boundary pass recovered on its boundary state"
+                        );
+                    }
+                    return Ok(value);
+                }
+                Err(error)
+                    if self.tentative_execution || !Self::boundary_fault_is_local(&error) =>
+                {
+                    return Err(error)
+                }
+                Err(error) => {
+                    failures += 1;
+                    if failures >= BOUNDARY_PASS_ATTEMPTS {
+                        // A new hold waits before its first in-place retry;
+                        // a retry that fails sets its own wait.
+                        if self
+                            .held_boundary_frame
+                            .swap(frame_number, Ordering::SeqCst)
+                            != frame_number
+                        {
+                            *self.held_boundary_state() = HeldBoundaryState {
+                                next_try: Some(
+                                    std::time::Instant::now() + BOUNDARY_PASS_HOLD_FIRST_WAIT,
+                                ),
+                                ..HeldBoundaryState::default()
+                            };
+                        }
+                        error!(frame = frame_number, epoch, step, failures, %error, scope = "this node",
+                            action = BOUNDARY_PASS_RUNBOOK,
+                            "epoch boundary pass failed; GLOBAL execution holds this frame and retries it in place rather than diverge from the network");
+                        return Err(error);
+                    }
+                    warn!(frame = frame_number, epoch, step, failures, %error, scope = "this node",
+                        action = "none while a retry can succeed",
+                        "epoch boundary pass failed; retrying on the same boundary state");
+                    std::thread::sleep(BOUNDARY_PASS_BACKOFF * (1u32 << (failures - 1)));
+                }
+            }
+        }
+    }
+
+    /// Run stage `stage` of the epoch boundary pass at `frame_number` once,
+    /// on the boundary state: `decide` stages the stage's writes in the given
+    /// state, which commits them to the CRDT with the stage's marker bit, and
+    /// the writes are then flushed to the store. A stage the marker records
+    /// as done for this epoch (by a run before a restart) runs no more; a
+    /// recorded eviction stage implies the penalty stage before it. A stage
+    /// that decides nothing is recorded too. A stage the committed state
+    /// itself refuses (alike on every node) is recorded done with nothing
+    /// applied, and the frame goes on, in a branch as in place (a branch
+    /// records it in its own state only); a local fault holds the frame
+    /// ([`Self::boundary_attempts`]).
+    fn boundary_stage<T: Default>(
+        &self,
+        frame_number: u64,
+        stage: u8,
+        step: &str,
+        mut decide: impl FnMut(&quil_execution::hypergraph_state::HypergraphState) -> Result<T>,
+    ) -> Result<T> {
+        use quil_execution::hypergraph_state::HypergraphState;
+        use quil_execution::prover_registry::{
+            boundary_pass_stages, boundary_stage_done, boundary_stage_refused, note_boundary_pass,
+        };
+        let epoch = quil_types::consensus::epoch_for_frame(frame_number);
+        let decided = self.boundary_attempts(frame_number, step, || {
+            let state = HypergraphState::new(self.hypergraph.clone());
+            if boundary_stage_done(boundary_pass_stages(&state, epoch)?, stage) {
+                return Ok(None);
+            }
+            let value = decide(&state)?;
+            // Its writes and its marker reach the CRDT together or not at all.
+            note_boundary_pass(&state, epoch, stage)?;
+            #[cfg(test)]
+            tests::before_boundary_stage_commit()?;
+            state.commit()?;
+            Ok(Some(value))
+        });
+        let value = match decided {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(T::default()),
+            Err(error) if !Self::boundary_fault_is_local(&error) => {
+                self.boundary_attempts(frame_number, step, || {
+                    let state = HypergraphState::new(self.hypergraph.clone());
+                    note_boundary_pass(&state, epoch, stage | boundary_stage_refused(stage))?;
+                    state.commit()
+                })?;
+                // A branch executes the frame once per proposal and vote: its
+                // line counts only for the execution that commits.
+                if self.execution_role.committed() {
+                    warn!(frame = frame_number, epoch, step, %error, scope = "every node holding this state",
+                        action = "report it with this line: the stage's rule fails on this state",
+                        "epoch boundary pass stage refused by the committed state; recorded as done with nothing applied, as on every node");
+                }
+                T::default()
+            }
+            Err(error) => return Err(error),
+        };
+        self.flush_boundary_step(frame_number, step)?;
+        Ok(value)
+    }
+
+    /// The registry refresh that opens the epoch boundary pass at
+    /// `frame_number`, on its committed state. No refresh error is a refusal
+    /// of the state ([`QuilError::StateRefused`] names only the stages'
+    /// refusals): every one is a local fault, which holds the frame.
+    fn boundary_refresh(
         &self,
         frame_number: u64,
         eviction_reg: &ConcreteProverRegistry,
     ) -> Result<()> {
         let epoch = quil_types::consensus::epoch_for_frame(frame_number);
+        self.boundary_attempts(frame_number, "registry refresh", || {
+            self.refresh_epoch_registry(frame_number, eviction_reg, "census")
+        })?;
+        // Ends a refresh failure an earlier frame left open.
+        self.settle_duty(REGISTRY_REFRESH, frame_number, Ok(()))?;
+        self.last_eviction_pass_epoch.store(epoch, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Refresh the registry from the store after a boundary stage wrote, so
+    /// the next stage and the frames after read its writes. A fault holds
+    /// the frame, as at [`Self::boundary_refresh`].
+    fn refresh_after_boundary_stage(
+        &self,
+        frame_number: u64,
+        eviction_reg: &ConcreteProverRegistry,
+        step: &str,
+    ) -> Result<()> {
+        self.boundary_attempts(frame_number, step, || {
+            self.refresh_epoch_registry(frame_number, eviction_reg, step)
+        })
+    }
+
+    /// Apply the seniority penalties (#976) due at this epoch's first frame
+    /// (halt-risk departures, absence evictions) as a stage of the boundary
+    /// pass ([`Self::boundary_stage`]); absence charges happen in GLOBAL
+    /// execution itself. Before `MAINNET_SENIORITY_PENALTY_EPOCH` it neither
+    /// reads nor writes state and logs nothing. The pass is logged and its
+    /// charges reach the registry cache once, after it landed.
+    fn apply_seniority_penalties(
+        &self,
+        frame_number: u64,
+        eviction_reg: &ConcreteProverRegistry,
+    ) -> Result<()> {
+        use quil_execution::prover_registry::BOUNDARY_PASS_PENALTIES;
+        let epoch = quil_types::consensus::epoch_for_frame(frame_number);
         if !quil_types::consensus::seniority_penalties_at(epoch) {
             return Ok(());
         }
-        let state = quil_execution::hypergraph_state::HypergraphState::new(self.hypergraph.clone());
-        let applied = eviction_reg.apply_seniority_penalties(
+        let pass = self.boundary_stage(
             frame_number,
-            &state,
-            Some(self.hypergraph_store.as_ref()),
-        );
-        let Some(pass) = self.settle_duty(SENIORITY_PENALTIES, frame_number, applied)? else {
-            self.last_eviction_pass_epoch
-                .store(u64::MAX, Ordering::SeqCst);
-            return Ok(());
-        };
-        if pass.is_empty() {
-            self.nothing_to_persist(frame_number, RegistryPass::SeniorityPenalty);
+            BOUNDARY_PASS_PENALTIES,
+            "seniority penalties",
+            |state| {
+                eviction_reg.decide_seniority_penalties(
+                    frame_number,
+                    state,
+                    Some(self.hypergraph_store.as_ref()),
+                )
+            },
+        )?;
+        if !pass.is_empty() {
+            eviction_reg.note_seniority_penalties(frame_number, &pass)?;
+            self.refresh_after_boundary_stage(frame_number, eviction_reg, "seniority penalties")?;
         }
-        let persisted = !pass.is_empty()
-            && self.persist_registry_pass(
-                frame_number,
-                &state,
-                eviction_reg,
-                RegistryPass::SeniorityPenalty,
-            )?;
         // Per-prover detail at debug only: the charges reach the operator in
         // the aggregated per-epoch lines (`seniority_penalty_log`).
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -2587,13 +2798,189 @@ impl FrameMaterializer {
                 .join(",");
             debug!(frame = frame_number, epoch, departures = pass.departures.len(),
                 halt_risk_leaves = pass.penalties.len(), absence_evictions = pass.evicted.len(),
-                persisted, %penalties, %evicted,
+                %penalties, %evicted,
                 "seniority penalty pass (penalties as prover:filter:charged:leave_frame:remaining, \
                  evictions as prover:filter:missed committee frames)");
         }
         Ok(())
     }
 
+    /// Kick the inactive allocations the census selects at this epoch's
+    /// first frame (Status=4 + KickFrameNumber on each allocation) as a stage
+    /// of the boundary pass ([`Self::boundary_stage`]): once, as an eviction
+    /// stage already recorded for this epoch kicks nothing again. Each try
+    /// decides into its own state; the kicks reach the registry cache once,
+    /// after the stage landed, so a retried try selects what the first did.
+    fn evict_at_epoch_boundary(
+        &self,
+        frame_number: u64,
+        eviction_reg: &ConcreteProverRegistry,
+    ) -> Result<()> {
+        use quil_execution::prover_registry::BOUNDARY_PASS_EVICTIONS;
+        // Census-only decision input (see the scan in `materialize`).
+        let decision_halt: std::collections::HashMap<Vec<u8>, u64> =
+            std::collections::HashMap::new();
+        let evicted = self.boundary_stage(
+            frame_number,
+            BOUNDARY_PASS_EVICTIONS,
+            "evictions",
+            |state| {
+                eviction_reg.evict_inactive_provers(
+                    frame_number,
+                    self.eviction_grace_frames,
+                    &decision_halt,
+                    state,
+                    // Flat-keyspace fallback for vertices the CRDT
+                    // tree lacks (e.g. populated via hypergraph sync).
+                    Some(self.hypergraph_store.as_ref()),
+                )
+            },
+        )?;
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        eviction_reg.note_evictions(frame_number, &evicted)?;
+        self.refresh_after_boundary_stage(frame_number, eviction_reg, "evictions")?;
+        // Persistence probe: after the flush+refresh the
+        // just-kicked allocations must no longer be eviction
+        // candidates — their vertex is now Status=4, which
+        // the registry no longer reads as active. If any
+        // still appear, the kick did not reach the backing
+        // store (or was reverted by a later sync) — surface it.
+        let recheck = eviction_reg.find_eviction_candidates(
+            frame_number,
+            self.eviction_grace_frames,
+            &decision_halt,
+        );
+        let still_present = recheck
+            .iter()
+            .filter(|a| evicted.iter().any(|e| e.same_allocation(a)))
+            .count();
+        let provers = evicted
+            .iter()
+            .map(|e| e.prover_address.as_slice())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let allocations = evicted
+            .iter()
+            .map(describe_eviction)
+            .collect::<Vec<_>>()
+            .join(",");
+        info!(
+            frame = frame_number,
+            count = evicted.len(),
+            provers,
+            still_candidates = still_present,
+            %allocations,
+            "evicted inactive allocations (still_candidates>0 ⇒ kick did not persist)"
+        );
+        Ok(())
+    }
+
+    /// At startup, before anything executes: run the epoch boundary pass of
+    /// `frame_number`, a boundary frame whose state batch landed before the
+    /// process stopped, on that committed state. Its stages the boundary-pass
+    /// marker records as done are skipped, so this runs what the stopped
+    /// process had not finished (the whole pass, or what followed a stage
+    /// that landed). A local fault keeps GLOBAL execution held
+    /// ([`Self::retry_held_boundary_pass`]).
+    fn boundary_pass_after_restart(&self, frame_number: u64) -> Result<()> {
+        if !self.epoch_boundary_pass_due(frame_number) {
+            return Ok(());
+        }
+        let Some(eviction_reg) = self.eviction_registry.as_ref() else {
+            return Ok(());
+        };
+        let epoch = quil_types::consensus::epoch_for_frame(frame_number);
+        self.boundary_refresh(frame_number, eviction_reg)?;
+        self.apply_seniority_penalties(frame_number, eviction_reg)?;
+        if self.archive_mode && self.evictions_active(frame_number) {
+            self.evict_at_epoch_boundary(frame_number, eviction_reg)?;
+        }
+        warn!(
+            frame = frame_number,
+            epoch,
+            "ran the epoch boundary pass at startup: the process stopped after the boundary \
+             frame committed, before its pass finished"
+        );
+        Ok(())
+    }
+
+    /// Retry, in place, the frame a local fault holds at its epoch boundary
+    /// pass ([`Self::boundary_attempts`]): resolve its unfinished execution
+    /// ([`Self::recover_unfinished_execution`]), which runs the pass's
+    /// missing stages on that frame's state. No retry runs before its wait
+    /// has passed, however often this is called: the first waits
+    /// [`BOUNDARY_PASS_HOLD_FIRST_WAIT`], and each retry that fails warns
+    /// with the frame and the error and doubles the wait, up to
+    /// [`BOUNDARY_PASS_HOLD_MAX_WAIT`]; it never stops retrying while the
+    /// fault lasts. Mutations staged by another component (a commit in
+    /// progress) are waited out the same way. The pass's own writes, staged
+    /// after their flush failed, can only be recovered by a restart, which
+    /// runs the pass at startup.
+    pub fn retry_held_boundary_pass(&self) -> HeldBoundary {
+        let frame = self.held_boundary_frame.load(Ordering::SeqCst);
+        if frame == u64::MAX {
+            return HeldBoundary::NotHeld;
+        }
+        {
+            let held = self.held_boundary_state();
+            let now = std::time::Instant::now();
+            if let Some(wait) = held
+                .next_try
+                .and_then(|at| at.checked_duration_since(now))
+                .filter(|wait| !wait.is_zero())
+            {
+                return HeldBoundary::Retry(wait);
+            }
+            if held.own_writes_staged && self.hypergraph.has_staged_mutations() {
+                error!(frame, scope = "this node",
+                    action = "restart the node: the pass then runs at startup on this frame's state",
+                    "epoch boundary pass held with its own writes staged in this process after their flush failed; only a restart recovers it");
+                return HeldBoundary::Restart;
+            }
+        }
+        match self.recover_unfinished_execution() {
+            Ok(_) => {
+                let retries = self.held_boundary_retries.swap(0, Ordering::SeqCst);
+                self.held_boundary_frame.store(u64::MAX, Ordering::SeqCst);
+                let held = std::mem::take(&mut *self.held_boundary_state());
+                info!(
+                    frame,
+                    retries, "epoch boundary pass recovered in place; GLOBAL execution resumes"
+                );
+                HeldBoundary::Recovered(RecoveredBoundary {
+                    frame,
+                    ..held.recovered
+                })
+            }
+            Err(error) => {
+                let retries = self.held_boundary_retries.fetch_add(1, Ordering::SeqCst) + 1;
+                let wait = BOUNDARY_PASS_HOLD_FIRST_WAIT
+                    .saturating_mul(1u32 << retries.min(6))
+                    .min(BOUNDARY_PASS_HOLD_MAX_WAIT);
+                self.held_boundary_state().next_try = Some(std::time::Instant::now() + wait);
+                warn!(frame, retries, wait_s = wait.as_secs(), %error, scope = "this node",
+                    action = BOUNDARY_PASS_RUNBOOK,
+                    "epoch boundary pass still held; GLOBAL execution retries it in place");
+                HeldBoundary::Retry(wait)
+            }
+        }
+    }
+
+    /// The frame held at its epoch boundary pass in this process, if any
+    /// ([`Self::retry_held_boundary_pass`]).
+    pub fn boundary_held_frame(&self) -> Option<u64> {
+        Some(self.held_boundary_frame.load(Ordering::SeqCst)).filter(|frame| *frame != u64::MAX)
+    }
+
+    /// Extract AltShardUpdate messages from the frame and persist each
+    /// to the hypergraph store under its poseidon-hashed BLS public key
+    /// (the shard address). Mirrors Go's `persistAltShardUpdates` at
+    /// `node/consensus/global/frame_materializer.go:348-432`.
+    ///
+    /// Called before materialization so the commits are visible to
+    /// subsequent state reads within the same frame.
     fn persist_alt_shard_updates(
         &self,
         frame_number: u64,
@@ -3041,13 +3428,28 @@ impl FrameMaterializer {
     /// (the "parent N-1 not materialized" wedge at the head after a restart). The
     /// forest reflects state through `last_materialized`, so `compute_shard_root`
     /// IS that frame's recorded root — seed it. Call once at startup after seeding
-    /// the cursor. No-op at genesis.
+    /// the cursor. No-op at genesis, and while the cursor's frame is
+    /// unfinished: its forest may lack the frame's registry pass, and the
+    /// recovery that completes the frame records its root.
     pub fn record_current_prover_root(&self) {
         let frame = self.last_materialized_frame.load(Ordering::SeqCst);
         if frame == 0 {
             return;
         }
         let _forest_guard = self.hypergraph.lock_forest_writes();
+        match self.unfinished_execution_frame() {
+            Ok(unfinished) if unfinished != Some(frame) => {}
+            unfinished => {
+                warn!(
+                    frame,
+                    ?unfinished,
+                    scope = "this node",
+                    action = "none if its recovery is logged next; else see the recovery error",
+                    "prover root of the cursor's frame not recorded: its execution is unfinished"
+                );
+                return;
+            }
+        }
         let global_shard = quil_types::store::ShardKey {
             l1: [0u8; 3],
             l2: [0xffu8; 32],
@@ -3367,6 +3769,25 @@ mod tests {
         assert_eq!(keep_committed_prover_rows(&memory), RowsSetup::Skipped);
     }
 
+    /// A fault a test injects into each boundary stage try on this thread,
+    /// once the try decided, before its commit.
+    pub(super) type StageCommitFault = Box<dyn FnMut() -> Result<()>>;
+
+    thread_local! {
+        static STAGE_COMMIT_FAULT: std::cell::RefCell<Option<StageCommitFault>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Inject `fault` into each boundary stage try on this thread, or none.
+    pub(super) fn set_stage_commit_fault(fault: Option<StageCommitFault>) {
+        STAGE_COMMIT_FAULT.with(|slot| *slot.borrow_mut() = fault);
+    }
+
+    /// Run the fault a test injected before a boundary stage try's commit.
+    pub(super) fn before_boundary_stage_commit() -> Result<()> {
+        STAGE_COMMIT_FAULT.with(|fault| fault.borrow_mut().as_mut().map_or(Ok(()), |fault| fault()))
+    }
+
     /// Each root is checked, and each length a commit holds passes.
     #[test]
     fn an_alt_shard_update_is_storable_only_with_all_four_roots_storable() {
@@ -3649,270 +4070,28 @@ mod tests {
         assert_eq!(materializer.last_materialized_frame(), frame);
     }
 
-    /// A registry pass whose flush and refresh both fail reports both, each
-    /// under its own duty.
+    /// A registry refresh that failed at an earlier frame ends at the
+    /// boundary pass's refresh.
     #[test]
-    fn a_registry_pass_reports_every_step_that_failed() {
-        let store = Arc::new(quil_hypergraph::testing::MemStore::new());
-        let prover = Arc::new(quil_types::crypto::NoopInclusionProver);
-        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            store.clone(),
-            prover.clone(),
-        ));
-        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
-        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
-            prover,
-            stubs.key_manager,
-            crdt.clone(),
-            stubs.circuit_compiler,
-            stubs.clock_store.clone(),
-            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
-            true,
-        ));
-        let registry = Arc::new(ConcreteProverRegistry::new());
-        let materializer = FrameMaterializer::new(
-            manager,
-            registry.clone(),
-            stubs.clock_store,
-            crdt.clone(),
-            store.clone(),
-            Arc::new(crate::rewards::OptRewardIssuance),
-            vec![1; 32],
-            true,
-        );
-        let state = quil_execution::hypergraph_state::HypergraphState::new(crdt);
-        // The store has no snapshot to refresh from, so the refresh fails too.
-        store.fail_commit_setup(true, true);
-        let logs = crate::outage::test_logs::CapturedLogs::default();
-        let _installed = logs.install();
-        assert!(!materializer
-            .persist_registry_pass(1, &state, &registry, RegistryPass::Eviction)
-            .unwrap());
-        for (duty, error) in [
-            (RegistryPass::Eviction.persist_duty(), "injected"),
-            (REGISTRY_REFRESH, "requires a consistent store snapshot"),
-        ] {
-            let warned = logs.lines_with(duty);
-            assert_eq!(warned.len(), 1, "LOST-ERROR {error}: {warned:?}");
-            assert!(warned[0].contains(error), "LOST-ERROR {error}: {warned:?}");
-        }
-    }
-
-    /// A materializer before `frame` over one in-memory store that holds a
-    /// prover and its allocation, with `fields` each, and `fresh` provers
-    /// active in the same shard.
-    fn registry_pass_fixture(
-        archive: bool,
-        frame: u64,
-        prover_fields: &[(&str, &[u8])],
-        alloc_fields: &[(&str, &[u8])],
-        fresh: u8,
-    ) -> (
-        Arc<quil_store::RocksHypergraphStore>,
-        Arc<ConcreteProverRegistry>,
-        FrameMaterializer,
-    ) {
-        use quil_execution::global_intrinsic::materialize::{
-            create_allocation_vertex_tree, create_prover_vertex_tree,
-        };
-        use quil_execution::global_schema::write_field;
-        use quil_execution::prover_registry::vertex_tree_to_blob;
+    fn a_failed_registry_refresh_ends_at_the_boundary_refresh() {
         let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
-        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.clone()));
-        let clock = Arc::new(quil_store::RocksClockStore::new(db));
-        let inclusion = Arc::new(quil_types::crypto::NoopInclusionProver);
-        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            store.clone(),
-            inclusion.clone(),
-        ));
-        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
-        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
-            inclusion,
-            stubs.key_manager,
-            crdt.clone(),
-            stubs.circuit_compiler,
-            clock.clone(),
-            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
-            true,
-        ));
-        let shard = quil_types::store::ShardKey {
-            l1: [0; 3],
-            l2: [0xFF; 32],
-        };
-        let add = |prover: u8, fields: &[(&str, &[u8])], alloc: u8, held: &[(&str, &[u8])]| {
-            let prover = [prover; 32];
-            let mut info = create_prover_vertex_tree(&[0xCD; 57], 0).unwrap();
-            for (field, value) in fields {
-                write_field(&mut info, "prover:Prover", field, value).unwrap();
-            }
-            let mut allocation = create_allocation_vertex_tree(&prover, &[0x33; 64], 0).unwrap();
-            for (field, value) in held {
-                write_field(&mut allocation, "allocation:ProverAllocation", field, value).unwrap();
-            }
-            let txn = store.new_transaction(false).unwrap();
-            for (address, tree) in [(prover, info), ([alloc; 32], allocation)] {
-                let key = [[0xFF; 32], address].concat();
-                let blob = vertex_tree_to_blob(&tree);
-                store
-                    .save_vertex_underlying_txn(txn.as_ref(), "vertex", "adds", &shard, &key, &blob)
-                    .unwrap();
-            }
-            txn.commit().unwrap();
-        };
-        add(0x57, prover_fields, 0xA5, alloc_fields);
-        let epoch = quil_types::consensus::epoch_for_frame(frame).to_be_bytes();
-        let active = frame.to_be_bytes();
-        for i in 0..fresh {
-            add(
-                0xB0 + i,
-                &[("Status", &[1])],
-                0xC0 + i,
-                &[
-                    ("Status", &[1]),
-                    ("LastActiveFrameNumber", &active),
-                    ("Epoch", &epoch),
-                ],
-            );
-        }
-        let registry = Arc::new(ConcreteProverRegistry::new());
-        let materializer = FrameMaterializer::new(
-            manager,
-            registry.clone(),
-            clock,
-            crdt,
-            store.clone(),
-            Arc::new(crate::rewards::OptRewardIssuance),
-            vec![1; 32],
-            archive,
-        )
-        .with_eviction_registry(registry.clone())
-        .with_evictions_enabled(true);
-        materializer.seed_cursor(frame - 1);
-        (store, registry, materializer)
-    }
-
-    fn empty_frame(frame_number: u64) -> quil_types::proto::global::GlobalFrame {
-        quil_types::proto::global::GlobalFrame {
-            header: Some(quil_types::proto::global::GlobalFrameHeader {
-                frame_number,
-                output: vec![7; 516],
-                ..Default::default()
-            }),
-            requests: Vec::new(),
-        }
-    }
-
-    /// Each step that failed has one line under its own duty, and one for its
-    /// end once the next pass found nothing left to write.
-    fn assert_pass_ended(logs: &crate::outage::test_logs::CapturedLogs, pass: RegistryPass) {
-        for (duty, error) in [
-            (pass.persist_duty(), "injected final write failure"),
-            (REGISTRY_REFRESH, "injected snapshot failure"),
-        ] {
-            let failed = logs.lines_with(&format!("{duty} failed; retrying"));
-            let ended = logs.lines_with(&format!("{duty} succeeded after failures"));
-            assert_eq!(ended.len(), 1, "NO-END {duty}: {failed:?}");
-            assert_eq!(failed.len(), 1, "ONE-LINE {duty}: {failed:?}");
-            assert!(failed[0].contains(error), "OWN-ERROR {duty}: {failed:?}");
-        }
-        let persist = logs.lines_with(pass.persist_duty());
-        assert!(
-            persist.iter().all(|line| !line.contains("snapshot")),
-            "REFRESH-AS-PERSIST: {persist:?}"
-        );
-    }
-
-    /// A kick whose flush and refresh fail reaches the store with the next
-    /// commit. The next frame's pass then has nothing to write, which ends
-    /// the failure.
-    #[test]
-    fn a_failed_eviction_persist_ends_when_the_next_pass_is_empty() {
-        let frame = GLOBAL_EVICTION_ACTIVATION_FRAME + 100;
-        let epoch = quil_types::consensus::epoch_for_frame(frame).to_be_bytes();
-        let last_active = 100u64.to_be_bytes();
-        let (store, registry, materializer) = registry_pass_fixture(
-            true,
-            frame,
-            &[("Status", &[1])],
-            &[
-                ("Status", &[1]),
-                ("LastActiveFrameNumber", &last_active),
-                ("Epoch", &epoch),
-            ],
-            quil_types::consensus::MIN_SHARD_CONSENSUS_PROVERS as u8,
-        );
-        registry.refresh_from_store(store.as_ref()).unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db));
+        let (materializer, registry) = boundary_pass_materializer_over(store.clone());
+        let boundary = quil_types::consensus::epoch_start_frame(940);
         let logs = crate::outage::test_logs::CapturedLogs::default();
         let _installed = logs.install();
-        let halted = std::collections::HashMap::new();
-        let state =
-            quil_execution::hypergraph_state::HypergraphState::new(materializer.hypergraph.clone());
-        let kicked = registry
-            .evict_inactive_provers(frame, 360, &halted, &state, Some(store.as_ref()))
-            .unwrap();
-        assert_eq!(kicked.len(), 1, "{kicked:?}");
-        store.fail_commit_for_test(true);
         store.fail_snapshot_for_test(true);
-        assert!(!materializer
-            .persist_registry_pass(frame, &state, &registry, RegistryPass::Eviction)
-            .unwrap());
-        let persist = RegistryPass::Eviction.persist_duty();
-        assert_eq!(logs.lines_with(persist).len(), 1, "the persist failed");
-        store.fail_commit_for_test(false);
+        let failed = materializer.refresh_epoch_registry(boundary - 1, &registry, "census");
+        assert!(materializer
+            .settle_duty(REGISTRY_REFRESH, boundary - 1, failed)
+            .unwrap()
+            .is_none());
         store.fail_snapshot_for_test(false);
-        materializer.seed_cursor(frame);
-        materializer.materialize(&empty_frame(frame + 1)).unwrap();
-        let left = registry.find_eviction_candidates(frame + 1, 360, &halted);
-        assert!(left.is_empty(), "the kick is in the store: {left:?}");
-        assert_pass_ended(&logs, RegistryPass::Eviction);
-    }
-
-    /// A penalty whose flush and refresh fail reaches the store with the next
-    /// frame's commit. That frame's pass, on a regular node here, then has
-    /// nothing to write, which ends the failure.
-    #[test]
-    fn a_failed_penalty_persist_ends_when_the_next_pass_is_empty() {
-        use quil_types::consensus::{
-            epoch_start_frame, set_seniority_penalty_and_succession_epoch_for_thread,
-        };
-        let epoch = 940u64;
-        let frame = epoch_start_frame(epoch);
-        let seniority = 10_000u64.to_be_bytes();
-        let leave = (epoch_start_frame(epoch - 2) + 10).to_be_bytes();
-        let confirm = (epoch_start_frame(epoch - 1) + 5).to_be_bytes();
-        let joined = (epoch - 2).to_be_bytes();
-        let (store, registry, materializer) = registry_pass_fixture(
-            false,
-            frame,
-            &[("Status", &[1]), ("Seniority", &seniority)],
-            &[
-                ("Status", &[3]),
-                ("LeaveFrameNumber", &leave),
-                ("LeaveConfirmFrameNumber", &confirm),
-                ("Epoch", &joined),
-            ],
-            3,
-        );
-        registry.refresh_from_store(store.as_ref()).unwrap();
-        let logs = crate::outage::test_logs::CapturedLogs::default();
-        let _installed = logs.install();
-        set_seniority_penalty_and_succession_epoch_for_thread(Some(epoch));
-        store.fail_commit_for_test(true);
-        store.fail_snapshot_for_test(true);
-        materializer
-            .apply_seniority_penalties(frame, &registry)
-            .unwrap();
-        let persist = RegistryPass::SeniorityPenalty.persist_duty();
-        assert_eq!(logs.lines_with(persist).len(), 1, "the persist failed");
-        store.fail_commit_for_test(false);
-        store.fail_snapshot_for_test(false);
-        materializer.seed_cursor(frame);
-        let next = materializer.materialize(&empty_frame(frame + 1));
-        set_seniority_penalty_and_succession_epoch_for_thread(None);
-        next.unwrap();
-        let leaver = registry.get_prover_info(&[0x57; 32]).unwrap().unwrap();
-        assert_eq!(leaver.seniority, 2_800, "charged once, in the store");
-        assert_pass_ended(&logs, RegistryPass::SeniorityPenalty);
+        materializer.boundary_refresh(boundary, &registry).unwrap();
+        let failed = logs.lines_with(&format!("{REGISTRY_REFRESH} failed; retrying"));
+        assert_eq!(failed.len(), 1, "ONE-LINE: {failed:?}");
+        let ended = logs.lines_with(&format!("{REGISTRY_REFRESH} succeeded after failures"));
+        assert_eq!(ended.len(), 1, "NO-END: {failed:?}");
     }
 
     /// A prover root that stays apart from the network's warns once, not at
@@ -4449,5 +4628,738 @@ mod tests {
 
         // Sanity: QUIL_TOKEN_UNITS matches Go's 8_000_000_000.
         assert_eq!(QUIL_TOKEN_UNITS, 8_000_000_000u64);
+    }
+
+    /// A materializer over an in-memory store with a prover registry for its
+    /// epoch boundary pass, and the store, for failure injection.
+    fn boundary_pass_materializer() -> (FrameMaterializer, Arc<quil_hypergraph::testing::MemStore>)
+    {
+        let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+        let (materializer, _) = boundary_pass_materializer_over(store.clone());
+        (materializer, store)
+    }
+
+    /// An archive's materializer over `store`, and the registry its epoch
+    /// boundary pass reads.
+    fn boundary_pass_materializer_over(
+        store: Arc<dyn HypergraphStore>,
+    ) -> (FrameMaterializer, Arc<ConcreteProverRegistry>) {
+        let prover = Arc::new(quil_types::crypto::NoopInclusionProver);
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            prover.clone(),
+        ));
+        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            prover,
+            stubs.key_manager,
+            crdt.clone(),
+            stubs.circuit_compiler,
+            stubs.clock_store.clone(),
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            true,
+        ));
+        let registry = Arc::new(ConcreteProverRegistry::new());
+        let materializer = FrameMaterializer::new(
+            manager,
+            registry.clone(),
+            stubs.clock_store,
+            crdt,
+            store,
+            Arc::new(crate::rewards::OptRewardIssuance),
+            vec![1; 32],
+            true,
+        )
+        .with_eviction_registry(registry.clone());
+        (materializer, registry)
+    }
+
+    /// The boundary pass marker's stage bits for `epoch`, as committed to
+    /// `materializer`'s CRDT.
+    fn boundary_stages(materializer: &FrameMaterializer, epoch: u64) -> u8 {
+        let state =
+            quil_execution::hypergraph_state::HypergraphState::new(materializer.hypergraph.clone());
+        quil_execution::prover_registry::boundary_pass_stages(&state, epoch).unwrap()
+    }
+
+    /// A boundary stage is recorded done even when it decides nothing, so a
+    /// restart never decides it again on later state; a recorded eviction
+    /// stage implies the penalty stage that runs before it; and a stage the
+    /// committed state itself refuses, alike on every node, is recorded done
+    /// with nothing applied at once, instead of holding the frame.
+    #[test]
+    fn boundary_stages_are_recorded_done_when_empty_or_refused() {
+        use quil_execution::prover_registry::{
+            BOUNDARY_PASS_EVICTIONS, BOUNDARY_PASS_PENALTIES, BOUNDARY_PASS_PENALTIES_REFUSED,
+        };
+        use quil_types::consensus::epoch_start_frame;
+        let (materializer, _store) = boundary_pass_materializer();
+        let mut decisions = 0u32;
+        let empty: Vec<u8> = materializer
+            .boundary_stage(
+                epoch_start_frame(940),
+                BOUNDARY_PASS_PENALTIES,
+                "test",
+                |_| {
+                    decisions += 1;
+                    Ok(Vec::new())
+                },
+            )
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            boundary_stages(&materializer, 940),
+            BOUNDARY_PASS_PENALTIES,
+            "DIVERGES: a stage that decided nothing left no record; a restart decides it again"
+        );
+        let again: Vec<u8> = materializer
+            .boundary_stage(
+                epoch_start_frame(940),
+                BOUNDARY_PASS_PENALTIES,
+                "test",
+                |_| {
+                    decisions += 1;
+                    Ok(vec![1])
+                },
+            )
+            .unwrap();
+        assert!(
+            again.is_empty(),
+            "DIVERGES: a stage recorded done when empty or refused was offered again"
+        );
+        assert_eq!(decisions, 1, "DIVERGES: a recorded stage ran again");
+
+        let _: Vec<u8> = materializer
+            .boundary_stage(
+                epoch_start_frame(941),
+                BOUNDARY_PASS_EVICTIONS,
+                "test",
+                |_| Ok(Vec::new()),
+            )
+            .unwrap();
+        let mut after_evictions = false;
+        let _: Vec<u8> = materializer
+            .boundary_stage(
+                epoch_start_frame(941),
+                BOUNDARY_PASS_PENALTIES,
+                "test",
+                |_| {
+                    after_evictions = true;
+                    Ok(Vec::new())
+                },
+            )
+            .unwrap();
+        assert!(
+            !after_evictions,
+            "DIVERGES: the penalty stage ran after the eviction stage it precedes had landed"
+        );
+
+        let mut tries = 0u32;
+        let refused: Vec<u8> = materializer
+            .boundary_stage(
+                epoch_start_frame(942),
+                BOUNDARY_PASS_PENALTIES,
+                "test",
+                |_| {
+                    tries += 1;
+                    Err(QuilError::StateRefused("injected refusal".into()))
+                },
+            )
+            .expect("DIVERGES: a stage the committed state refuses held its frame");
+        assert!(refused.is_empty());
+        assert_eq!(tries, 1, "a refusal of the state is not tried again");
+        assert_eq!(
+            boundary_stages(&materializer, 942),
+            BOUNDARY_PASS_PENALTIES | BOUNDARY_PASS_PENALTIES_REFUSED
+        );
+        assert_eq!(
+            materializer.held_boundary_frame.load(Ordering::SeqCst),
+            u64::MAX,
+            "nothing held"
+        );
+    }
+
+    /// A local fault at a boundary pass step is tried again on the same
+    /// state, and a fault that clears within the tries lets the frame go on;
+    /// one that outlasts them fails the frame and holds it for its in-place
+    /// retry.
+    #[test]
+    fn a_local_fault_at_the_boundary_pass_is_retried_then_held() {
+        let (materializer, _store) = boundary_pass_materializer();
+        let frame = quil_types::consensus::epoch_start_frame(940);
+        let mut tries = 0u32;
+        let cleared = materializer.boundary_attempts(frame, "test", || {
+            tries += 1;
+            if tries < BOUNDARY_PASS_ATTEMPTS {
+                Err(QuilError::Store("injected local fault".into()))
+            } else {
+                Ok(tries)
+            }
+        });
+        assert_eq!(cleared.unwrap(), BOUNDARY_PASS_ATTEMPTS);
+        assert_eq!(
+            materializer.held_boundary_frame.load(Ordering::SeqCst),
+            u64::MAX
+        );
+        let mut tries = 0u32;
+        let held = materializer.boundary_attempts(frame, "test", || -> Result<()> {
+            tries += 1;
+            Err(QuilError::Store("injected local fault".into()))
+        });
+        assert!(held.is_err());
+        assert_eq!(tries, BOUNDARY_PASS_ATTEMPTS);
+        assert_eq!(
+            materializer.held_boundary_frame.load(Ordering::SeqCst),
+            frame,
+            "DIVERGES: a held frame was not recorded for its in-place retry"
+        );
+    }
+
+    /// A boundary stage's flush that fails is returned, never swallowed: the
+    /// frame must not complete, clearing its unfinished-execution marker,
+    /// while the pass exists only in memory. A stage whose flush fails holds
+    /// its frame with its writes staged here, and once its wait passed the
+    /// in-place retry asks for the restart that recovers them.
+    #[test]
+    fn a_failed_boundary_flush_fails_its_frame() {
+        use quil_execution::prover_registry::{
+            note_boundary_pass, open_boundary_pass, BOUNDARY_PASS_PENALTIES,
+        };
+        let (materializer, store) = boundary_pass_materializer();
+        let frame = quil_types::consensus::epoch_start_frame(940);
+        let state =
+            quil_execution::hypergraph_state::HypergraphState::new(materializer.hypergraph.clone());
+        note_boundary_pass(&state, 940, BOUNDARY_PASS_PENALTIES).unwrap();
+        state.commit().unwrap();
+        store.fail_commit_setup(true, false);
+        assert!(
+            materializer.flush_boundary_pass(frame).is_err(),
+            "DIVERGES: a failed flush of the boundary pass was swallowed"
+        );
+        store.fail_commit_setup(false, false);
+        materializer.flush_boundary_pass(frame).unwrap();
+
+        let frame = quil_types::consensus::epoch_start_frame(941);
+        let state =
+            quil_execution::hypergraph_state::HypergraphState::new(materializer.hypergraph.clone());
+        open_boundary_pass(&state, 941);
+        state.commit().unwrap();
+        store.fail_commit_setup(true, false);
+        let staged =
+            materializer.boundary_stage(frame, BOUNDARY_PASS_PENALTIES, "test", |_| Ok(vec![1u8]));
+        assert!(
+            staged.is_err(),
+            "DIVERGES: a boundary stage completed while its flush failed: {staged:?}"
+        );
+        assert_eq!(materializer.boundary_held_frame(), Some(frame));
+        assert!(materializer.hypergraph.has_staged_mutations());
+        let HeldBoundary::Retry(wait) = materializer.retry_held_boundary_pass() else {
+            panic!("a held frame waits before its first retry");
+        };
+        std::thread::sleep(wait);
+        assert_eq!(
+            materializer.retry_held_boundary_pass(),
+            HeldBoundary::Restart,
+            "only a restart recovers the stage's own staged writes"
+        );
+        store.fail_commit_setup(false, false);
+    }
+
+    /// A store fault inside a boundary stage's decision (here the flat-store
+    /// read of a departing allocation the CRDT lacks) is a local fault,
+    /// whatever error kind carries it: the stage holds its frame with
+    /// nothing recorded, and never records a refusal that the nodes whose
+    /// store reads succeed do not record. Once the fault clears, the stage
+    /// decides and charges as on every node.
+    #[test]
+    fn a_store_fault_inside_a_boundary_decision_holds_its_frame() {
+        use quil_execution::global_intrinsic::materialize::{
+            create_allocation_vertex_tree, create_prover_vertex_tree,
+        };
+        use quil_execution::global_schema::write_field;
+        use quil_execution::prover_registry::{vertex_tree_to_blob, BOUNDARY_PASS_PENALTIES};
+        use quil_types::consensus::epoch_start_frame;
+        let epoch = 940u64;
+        let boundary = epoch_start_frame(epoch);
+        let (materializer, _store) = boundary_pass_materializer();
+        // Prover 0x57 (seniority 10_000), whose confirmed leave departs at
+        // the boundary, in the flat keyspace only.
+        let filter = vec![0x35u8; 64];
+        let paddr = [0x57u8; 32];
+        let mut prover = create_prover_vertex_tree(&[0xCDu8; 57], 0).unwrap();
+        write_field(&mut prover, "prover:Prover", "Status", &[1]).unwrap();
+        write_field(
+            &mut prover,
+            "prover:Prover",
+            "Seniority",
+            &10_000u64.to_be_bytes(),
+        )
+        .unwrap();
+        let cls = "allocation:ProverAllocation";
+        let mut alloc = create_allocation_vertex_tree(&paddr, &filter, 0).unwrap();
+        write_field(&mut alloc, cls, "Status", &[3]).unwrap();
+        let leave = epoch_start_frame(epoch - 2) + 10;
+        let confirm = epoch_start_frame(epoch - 1) + 5;
+        write_field(&mut alloc, cls, "LeaveFrameNumber", &leave.to_be_bytes()).unwrap();
+        write_field(
+            &mut alloc,
+            cls,
+            "LeaveConfirmFrameNumber",
+            &confirm.to_be_bytes(),
+        )
+        .unwrap();
+        write_field(&mut alloc, cls, "Epoch", &(epoch - 2).to_be_bytes()).unwrap();
+        let shard = quil_types::store::ShardKey {
+            l1: [0; 3],
+            l2: [0xFF; 32],
+        };
+        // The registry reads both from a store of its own; the decision reads
+        // them from `flat`, whose reads fail on demand.
+        let rocks = quil_store::RocksDb::open_in_memory().unwrap();
+        let registry_store = quil_store::RocksHypergraphStore::new(rocks.inner());
+        let flat = quil_hypergraph::testing::MemStore::new();
+        let registry_txn = registry_store.new_transaction(false).unwrap();
+        let flat_txn = flat.new_transaction(false).unwrap();
+        for (addr, blob) in [
+            (paddr, vertex_tree_to_blob(&prover)),
+            ([0xA7u8; 32], vertex_tree_to_blob(&alloc)),
+        ] {
+            let mut vk = vec![0xFFu8; 32];
+            vk.extend_from_slice(&addr);
+            registry_store
+                .save_vertex_underlying_txn(
+                    registry_txn.as_ref(),
+                    "vertex",
+                    "adds",
+                    &shard,
+                    &vk,
+                    &blob,
+                )
+                .unwrap();
+            flat.save_vertex_underlying(flat_txn.as_ref(), "vertex", "adds", &shard, &vk, &blob)
+                .unwrap();
+        }
+        registry_txn.commit().unwrap();
+        flat_txn.commit().unwrap();
+        let registry = quil_execution::prover_registry::SharedProverRegistry::new();
+        registry.refresh_from_store(&registry_store).unwrap();
+        let stage = || {
+            materializer.boundary_stage(
+                boundary,
+                BOUNDARY_PASS_PENALTIES,
+                "seniority penalties",
+                |state| {
+                    registry.decide_seniority_penalties(
+                        boundary,
+                        state,
+                        Some(&flat as &dyn HypergraphStore),
+                    )
+                },
+            )
+        };
+        quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(epoch));
+        flat.fail_vertex_reads(Some("adds"));
+        let held = stage();
+        flat.fail_vertex_reads(None);
+        let recorded = boundary_stages(&materializer, epoch);
+        let retried = stage();
+        quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+        if let Ok(pass) = held {
+            panic!(
+                "DIVERGES: a store fault inside the boundary decision was recorded as the state's refusal: {pass:?}"
+            );
+        }
+        assert_eq!(
+            recorded, 0,
+            "DIVERGES: a stage held by a store fault was recorded"
+        );
+        assert_eq!(materializer.boundary_held_frame(), Some(boundary));
+        let pass = retried.expect("the stage runs once its fault cleared");
+        assert_eq!(
+            (pass.departures.len(), pass.penalties.len()),
+            (1, 1),
+            "the decision reads the departing allocation from the flat store"
+        );
+        assert_eq!(
+            boundary_stages(&materializer, epoch),
+            BOUNDARY_PASS_PENALTIES
+        );
+    }
+
+    /// A frame held at its epoch boundary pass inside its own execution
+    /// keeps the bundles that execution consumed, and its in-place recovery
+    /// hands them back, so the caller takes them out of the mempool as for a
+    /// frame that completed. No retry runs before its wait has passed,
+    /// however often one is asked for. (This store keeps no execution
+    /// checkpoint, so the recovery has nothing to run again.)
+    #[test]
+    fn a_held_boundary_frame_waits_out_its_backoff_and_hands_back_its_bundles() {
+        let (materializer, _store) = boundary_pass_materializer();
+        let epoch = 940u64;
+        let boundary = quil_types::consensus::epoch_start_frame(epoch);
+        let bundle = quil_types::proto::global::MessageBundle::default();
+        let consumed = crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(
+            &bundle,
+            Some(boundary),
+        )
+        .unwrap();
+        let frame = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: boundary,
+                difficulty: 200_000,
+                ..Default::default()
+            }),
+            requests: vec![bundle],
+        };
+        materializer.seed_cursor(boundary - 1);
+        // The registry refresh that opens the pass cannot read this store,
+        // which takes no snapshots: a local fault that lasts.
+        quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(epoch));
+        let executed = materializer.materialize(&frame);
+        quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+        assert!(
+            executed.is_err(),
+            "SETUP: the boundary pass must hold its frame"
+        );
+        assert_eq!(
+            materializer.boundary_held_frame(),
+            Some(boundary),
+            "SETUP: held"
+        );
+        let early = materializer.retry_held_boundary_pass();
+        let HeldBoundary::Retry(wait) = early else {
+            panic!("BACKOFF_IGNORED: a held frame was retried before its wait passed: {early:?}");
+        };
+        assert!(wait <= BOUNDARY_PASS_HOLD_FIRST_WAIT);
+        std::thread::sleep(wait);
+        let recovered = match materializer.retry_held_boundary_pass() {
+            HeldBoundary::Recovered(recovered) => recovered,
+            other => panic!("the held frame recovers once its wait passed: {other:?}"),
+        };
+        let mut handed = recovered.finalized_bundles.clone();
+        handed.extend(recovered.skipped_bundles.iter().cloned());
+        assert_eq!(recovered.frame, boundary);
+        assert_eq!(
+            handed,
+            vec![consumed],
+            "BUNDLES_LOST: the held frame's consumed bundles were not handed back"
+        );
+        assert_eq!(materializer.boundary_held_frame(), None);
+    }
+
+    /// A hold keeps the seat parts its frame applied, for the mempool to
+    /// learn once the frame recovered.
+    #[test]
+    fn a_held_boundary_frame_hands_back_the_seat_parts_it_applied() {
+        use quil_types::execution::{SeatPartChange, SeatPartKind};
+        let (materializer, _store) = boundary_pass_materializer();
+        let boundary = quil_types::consensus::epoch_start_frame(940);
+        let parts = vec![SeatPartChange {
+            member: [7; 32],
+            shard: vec![1; 35],
+            kind: SeatPartKind::Sealed,
+            epoch: 940,
+            frame: boundary,
+        }];
+        let held = materializer.boundary_attempts(boundary, "test", || -> Result<()> {
+            Err(QuilError::Store("injected local fault".into()))
+        });
+        assert!(materializer
+            .keep_held_bundles(boundary, held, &[], &[], &parts)
+            .is_err());
+        std::thread::sleep(BOUNDARY_PASS_HOLD_FIRST_WAIT);
+        let HeldBoundary::Recovered(recovered) = materializer.retry_held_boundary_pass() else {
+            panic!("the held frame recovers once its wait passed");
+        };
+        assert_eq!(
+            recovered.seat_parts, parts,
+            "SEATS_LOST: the held frame's applied seat parts were not handed back"
+        );
+    }
+
+    /// A stage the committed state itself refuses through one of the pass's
+    /// named refusals is recorded refused, with nothing applied, and its
+    /// frame goes on: every node holding that state computes the same. Here
+    /// a departing allocation, or its prover, holds keys under the field the
+    /// pass writes there, so the field cannot be written.
+    #[test]
+    fn a_field_the_pass_cannot_write_is_recorded_refused_and_the_frame_goes_on() {
+        use quil_execution::global_intrinsic::materialize::{
+            create_allocation_vertex_tree, create_prover_vertex_tree,
+        };
+        use quil_execution::global_schema::{field_key, write_field};
+        use quil_execution::prover_registry::{
+            vertex_tree_to_blob, BOUNDARY_PASS_PENALTIES, BOUNDARY_PASS_PENALTIES_REFUSED,
+        };
+        use quil_types::consensus::epoch_start_frame;
+        let epoch = 940u64;
+        let boundary = epoch_start_frame(epoch);
+        let cls = "allocation:ProverAllocation";
+        // Two keys one byte longer than the field's own and under it: the
+        // field's key ends inside the prefix of the branch they share.
+        let unwritable = |tree: &mut quil_tries::VectorCommitmentTree, class: &str, field: &str| {
+            let key = field_key(class, field).unwrap();
+            for tail in [0x00u8, 0x04] {
+                let mut under = key.clone();
+                under.push(tail);
+                tree.insert(&under, &[1], &[], &num_bigint::BigInt::from(1u64))
+                    .unwrap();
+            }
+        };
+        for damaged in ["allocation", "prover"] {
+            let (materializer, _store) = boundary_pass_materializer();
+            // Prover 0x57, whose confirmed leave departs at the boundary.
+            let filter = vec![0x35u8; 64];
+            let paddr = [0x57u8; 32];
+            let mut prover = create_prover_vertex_tree(&[0xCDu8; 57], 0).unwrap();
+            write_field(&mut prover, "prover:Prover", "Status", &[1]).unwrap();
+            write_field(
+                &mut prover,
+                "prover:Prover",
+                "Seniority",
+                &10_000u64.to_be_bytes(),
+            )
+            .unwrap();
+            let mut alloc = create_allocation_vertex_tree(&paddr, &filter, 0).unwrap();
+            write_field(&mut alloc, cls, "Status", &[3]).unwrap();
+            let leave = epoch_start_frame(epoch - 2) + 10;
+            let confirm = epoch_start_frame(epoch - 1) + 5;
+            write_field(&mut alloc, cls, "LeaveFrameNumber", &leave.to_be_bytes()).unwrap();
+            write_field(
+                &mut alloc,
+                cls,
+                "LeaveConfirmFrameNumber",
+                &confirm.to_be_bytes(),
+            )
+            .unwrap();
+            write_field(&mut alloc, cls, "Epoch", &(epoch - 2).to_be_bytes()).unwrap();
+            if damaged == "prover" {
+                unwritable(&mut prover, "prover:Prover", "Seniority");
+            } else {
+                unwritable(&mut alloc, cls, "LeavePenaltyFrameNumber");
+            }
+            let shard = quil_types::store::ShardKey {
+                l1: [0; 3],
+                l2: [0xFF; 32],
+            };
+            let rocks = quil_store::RocksDb::open_in_memory().unwrap();
+            let store = quil_store::RocksHypergraphStore::new(rocks.inner());
+            let txn = store.new_transaction(false).unwrap();
+            for (addr, blob) in [
+                (paddr, vertex_tree_to_blob(&prover)),
+                ([0xA7u8; 32], vertex_tree_to_blob(&alloc)),
+            ] {
+                let mut vk = vec![0xFFu8; 32];
+                vk.extend_from_slice(&addr);
+                store
+                    .save_vertex_underlying_txn(txn.as_ref(), "vertex", "adds", &shard, &vk, &blob)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            let registry = quil_execution::prover_registry::SharedProverRegistry::new();
+            registry.refresh_from_store(&store).unwrap();
+            quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+                epoch,
+            ));
+            let pass = materializer.boundary_stage(
+                boundary,
+                BOUNDARY_PASS_PENALTIES,
+                "seniority penalties",
+                |state| {
+                    registry.decide_seniority_penalties(
+                        boundary,
+                        state,
+                        Some(&store as &dyn HypergraphStore),
+                    )
+                },
+            );
+            quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+            let pass = pass.unwrap_or_else(|error| {
+                panic!("DIVERGES: a named refusal (the {damaged} vertex) held its frame: {error}")
+            });
+            assert!(pass.is_empty(), "nothing applied");
+            assert_eq!(
+                boundary_stages(&materializer, epoch),
+                BOUNDARY_PASS_PENALTIES | BOUNDARY_PASS_PENALTIES_REFUSED,
+                "the refusal is recorded (the {damaged} vertex)"
+            );
+            assert_eq!(
+                materializer.boundary_held_frame(),
+                None,
+                "the frame goes on"
+            );
+        }
+    }
+
+    /// An eviction stage try that fails once it decided (its commit, here)
+    /// is tried again on the same boundary state, and the retry kicks what
+    /// an uninterrupted node kicks: the kicks reach the registry cache only
+    /// once the stage landed, never from a try. Were a try to take its kicks
+    /// into the cache, the retry would select the rest and land another set.
+    #[test]
+    fn a_retried_eviction_stage_kicks_what_an_uninterrupted_one_kicks() {
+        use quil_execution::global_intrinsic::materialize::{
+            create_allocation_vertex_tree, create_prover_vertex_tree, STATUS_KICKED,
+        };
+        use quil_execution::global_schema::{read_field, write_field};
+        use quil_execution::prover_registry::{
+            rebuild_vertex_tree_from_blob, vertex_tree_to_blob, BOUNDARY_PASS_EVICTIONS,
+        };
+        let frame = quil_types::consensus::EVICTION_INACTIVITY_START_FRAME + 900;
+        let epoch = quil_types::consensus::epoch_for_frame(frame);
+        let grace = 500u64;
+        let cls = "allocation:ProverAllocation";
+        let address = |tag: u8, hi: u8, lo: u8| {
+            let mut address = [tag; 32];
+            address[30] = hi;
+            address[31] = lo;
+            address
+        };
+        // 20 provers whose allocations on two filters are stale, and 40
+        // fresh members of both: 40 candidates, of which the per-pass cap
+        // kicks 25.
+        let filters = [vec![0x61u8; 64], vec![0x62u8; 64]];
+        let mut vertices: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+        let mut stale: Vec<[u8; 32]> = Vec::new();
+        for (tag, count, last_active) in [(0x11u8, 20u8, 100u64), (0x5A, 40, frame)] {
+            for i in 0..count {
+                let paddr = address(tag, 0, i);
+                let mut prover = create_prover_vertex_tree(&[0xCDu8; 57], 0).unwrap();
+                write_field(&mut prover, "prover:Prover", "Status", &[1]).unwrap();
+                write_field(
+                    &mut prover,
+                    "prover:Prover",
+                    "KickFrameNumber",
+                    &0u64.to_be_bytes(),
+                )
+                .unwrap();
+                vertices.push((paddr, vertex_tree_to_blob(&prover)));
+                for (k, filter) in (1u8..).zip(&filters) {
+                    let aaddr = address(tag, k, i);
+                    let mut alloc = create_allocation_vertex_tree(&paddr, filter, 0).unwrap();
+                    write_field(&mut alloc, cls, "Status", &[1]).unwrap();
+                    write_field(
+                        &mut alloc,
+                        cls,
+                        "LastActiveFrameNumber",
+                        &last_active.to_be_bytes(),
+                    )
+                    .unwrap();
+                    write_field(&mut alloc, cls, "Epoch", &epoch.to_be_bytes()).unwrap();
+                    vertices.push((aaddr, vertex_tree_to_blob(&alloc)));
+                    if tag == 0x11 {
+                        stale.push(aaddr);
+                    }
+                }
+            }
+        }
+        let shard = quil_types::store::ShardKey {
+            l1: [0; 3],
+            l2: [0xFF; 32],
+        };
+        // A node: its materializer and the registry its eviction stage
+        // decides on, refreshed from a store of its own; the stage reads the
+        // vertices from the materializer's store.
+        let node = || {
+            let (mut materializer, store) = boundary_pass_materializer();
+            materializer.eviction_grace_frames = grace;
+            let rocks = quil_store::RocksDb::open_in_memory().unwrap();
+            let registry_store = quil_store::RocksHypergraphStore::new(rocks.inner());
+            let registry_txn = registry_store.new_transaction(false).unwrap();
+            let flat_txn = store.new_transaction(false).unwrap();
+            for (addr, blob) in &vertices {
+                let mut vk = vec![0xFFu8; 32];
+                vk.extend_from_slice(addr);
+                registry_store
+                    .save_vertex_underlying_txn(
+                        registry_txn.as_ref(),
+                        "vertex",
+                        "adds",
+                        &shard,
+                        &vk,
+                        blob,
+                    )
+                    .unwrap();
+                store
+                    .save_vertex_underlying(flat_txn.as_ref(), "vertex", "adds", &shard, &vk, blob)
+                    .unwrap();
+            }
+            registry_txn.commit().unwrap();
+            flat_txn.commit().unwrap();
+            let registry = materializer.eviction_registry.clone().unwrap();
+            registry.refresh_from_store(&registry_store).unwrap();
+            (materializer, registry)
+        };
+        let candidates = move |registry: &Arc<ConcreteProverRegistry>| {
+            registry
+                .find_eviction_candidates(frame, grace, &std::collections::HashMap::new())
+                .len()
+        };
+        // The stale allocations the committed state holds kicked.
+        let kicked = |materializer: &FrameMaterializer| {
+            let state = quil_execution::hypergraph_state::HypergraphState::new(
+                materializer.hypergraph.clone(),
+            );
+            let va_disc = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+            stale
+                .iter()
+                .filter(|addr| {
+                    state
+                        .get(&quil_execution::domains::GLOBAL, &addr[..], &va_disc)
+                        .unwrap()
+                        .and_then(|blob| {
+                            read_field(&rebuild_vertex_tree_from_blob(&blob), cls, "Status")
+                        })
+                        .is_some_and(|status| status == [STATUS_KICKED])
+                })
+                .copied()
+                .collect::<Vec<_>>()
+        };
+
+        // The refresh after the stage cannot read these stores (they take no
+        // snapshots), so each node holds its frame there; the stage and its
+        // note in the cache came before it.
+        let (uninterrupted, registry) = node();
+        assert_eq!(candidates(&registry), 40, "SETUP: 40 candidates");
+        let _ = uninterrupted.evict_at_epoch_boundary(frame, &registry);
+        let expected = kicked(&uninterrupted);
+        assert_eq!(expected.len(), 25, "SETUP: the cap kicks 25");
+
+        let (materializer, registry) = node();
+        // At each try's commit, the candidates the cache still lists; the
+        // first try's commit fails.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let fault: StageCommitFault = {
+            let (registry, seen) = (registry.clone(), seen.clone());
+            Box::new(move || {
+                seen.borrow_mut().push(candidates(&registry));
+                if seen.borrow().len() == 1 {
+                    return Err(QuilError::Store("injected boundary commit fault".into()));
+                }
+                Ok(())
+            })
+        };
+        set_stage_commit_fault(Some(fault));
+        let _ = materializer.evict_at_epoch_boundary(frame, &registry);
+        set_stage_commit_fault(None);
+        assert_eq!(
+            kicked(&materializer),
+            expected,
+            "DIVERGES: a retried eviction stage kicked another set than an uninterrupted one"
+        );
+        assert_eq!(
+            *seen.borrow(),
+            vec![40, 40],
+            "DIVERGES: an eviction try took its kicks into the registry cache before its stage landed"
+        );
+        assert_ne!(
+            boundary_stages(&materializer, epoch) & BOUNDARY_PASS_EVICTIONS,
+            0
+        );
+        assert_eq!(
+            candidates(&registry),
+            15,
+            "the kicks reach the registry cache once the stage landed"
+        );
     }
 }

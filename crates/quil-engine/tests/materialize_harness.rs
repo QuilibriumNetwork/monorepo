@@ -15,13 +15,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use quil_engine::frame_materializer::{FrameMaterializer, GLOBAL_EVICTION_ACTIVATION_FRAME};
+use quil_engine::frame_maintenance::{GlobalMaintenance, PROVER_RESET_V3_MARKER_KEY};
+use quil_engine::frame_materializer::{
+    FrameMaterializer, HeldBoundary, UnfinishedExecution, GLOBAL_EVICTION_ACTIVATION_FRAME,
+};
 use quil_execution::global_intrinsic::materialize::{
     create_allocation_vertex_tree, create_prover_vertex_tree,
 };
 use quil_execution::global_schema::{read_field, write_field};
 use quil_execution::prover_registry::{
     rebuild_vertex_tree_from_blob, vertex_tree_to_blob, SharedProverRegistry,
+    BOUNDARY_PASS_PENALTIES,
 };
 use quil_types::consensus::ProverRegistry;
 use quil_types::crypto::{InclusionProver, NoopInclusionProver};
@@ -39,6 +43,7 @@ pub struct MaterializeHarness {
     pub registry: Arc<SharedProverRegistry>,
     pub materializer: FrameMaterializer,
     pub prover_address: Vec<u8>,
+    inclusion_prover: Arc<dyn InclusionProver>,
 }
 
 impl MaterializeHarness {
@@ -72,29 +77,7 @@ impl MaterializeHarness {
         let registry = Arc::new(SharedProverRegistry::new());
         let prover_address = vec![0x01u8; 32];
 
-        // Deterministic shard-size source from the shards store, exactly as
-        // production wires it (filter = L2 ++ prefix-byte).
-        let shard_size_source = {
-            let ss = shards_store.clone();
-            Arc::new(move || {
-                let mut out: HashMap<Vec<u8>, u64> = HashMap::new();
-                if let Ok(shards) = ss.range_app_shards() {
-                    for s in shards {
-                        let l2_start = if s.shard_key.len() >= 3 { 3 } else { 0 };
-                        let mut filter = s.shard_key[l2_start..].to_vec();
-                        for p in &s.prefix {
-                            filter.push(*p as u8);
-                        }
-                        if filter.is_empty() {
-                            continue;
-                        }
-                        let has = s.size.iter().any(|&b| b != 0);
-                        out.insert(filter, if has { 1 } else { 0 });
-                    }
-                }
-                out
-            }) as Arc<dyn Fn() -> HashMap<Vec<u8>, u64> + Send + Sync>
-        };
+        let shard_size_source = shards_store_sizes(&shards_store);
 
         let materializer = FrameMaterializer::new(
             exec_manager,
@@ -121,7 +104,77 @@ impl MaterializeHarness {
             registry,
             materializer,
             prover_address,
+            inclusion_prover,
         }
+    }
+
+    /// A materializer over this harness's state, stores and registry, wired
+    /// as [`Self::new`] wires one, as a process restarted on them builds it:
+    /// nothing kept in memory from before (the materialized frame, the epoch
+    /// of the last registry refresh).
+    pub fn restarted_materializer(&self, archive_mode: bool) -> FrameMaterializer {
+        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+        let exec_manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            self.inclusion_prover.clone(),
+            stubs.key_manager.clone(),
+            self.crdt.clone(),
+            stubs.circuit_compiler.clone(),
+            self.clock_store.clone() as Arc<dyn ClockStore>,
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            true,
+        ));
+        FrameMaterializer::new(
+            exec_manager,
+            self.registry.clone() as Arc<dyn ProverRegistry>,
+            self.clock_store.clone() as Arc<dyn ClockStore>,
+            self.crdt.clone(),
+            self.hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
+            Arc::new(quil_engine::rewards::OptRewardIssuance),
+            self.prover_address.clone(),
+            archive_mode,
+        )
+        .with_eviction_registry(self.registry.clone())
+        .with_shard_size_source(shards_store_sizes(&self.shards_store))
+        .with_evictions_enabled(true)
+    }
+
+    /// Write `value` at the raw store key `key`, as a committed record.
+    pub fn put_record(&self, key: &[u8], value: &[u8]) {
+        use quil_types::store::HypergraphStore as _;
+        let txn = self.hg_store.new_transaction(false).unwrap();
+        txn.set(key, value).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Delete the raw store key `key`.
+    pub fn delete_record(&self, key: &[u8]) {
+        use quil_types::store::HypergraphStore as _;
+        let txn = self.hg_store.new_transaction(false).unwrap();
+        txn.delete(key).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// The committed record at the raw store key `key`.
+    pub fn record(&self, key: &[u8]) -> Option<Vec<u8>> {
+        use quil_types::store::HypergraphStore as _;
+        let txn = self.hg_store.new_transaction(false).unwrap();
+        let value = txn.get(key).unwrap();
+        txn.abort().unwrap();
+        value
+    }
+
+    /// Leave the frame at the durable cursor unfinished, as a process does
+    /// that stops after the frame's state batch landed, before the frame
+    /// completed: its unfinished-execution marker names the frame. The
+    /// frame's completion receipt names the same frame, in the same encoding.
+    pub fn mark_unfinished_execution(&self) {
+        let receipt = self
+            .record(&quil_store::encoding::global_execution_checkpoint_key())
+            .expect("the frame left its completion receipt");
+        self.put_record(
+            &quil_store::encoding::global_execution_pending_key(),
+            &receipt,
+        );
     }
 
     /// Write a vertex blob straight into the FLAT per-vertex keyspace — the
@@ -148,6 +201,32 @@ impl MaterializeHarness {
             .refresh_from_store(self.hg_store.as_ref())
             .unwrap();
     }
+}
+
+/// Deterministic shard-size source from the shards store, exactly as
+/// production wires it (filter = L2 ++ prefix-byte).
+fn shards_store_sizes(
+    shards_store: &Arc<quil_store::RocksShardsStore>,
+) -> Arc<dyn Fn() -> HashMap<Vec<u8>, u64> + Send + Sync> {
+    let ss = shards_store.clone();
+    Arc::new(move || {
+        let mut out: HashMap<Vec<u8>, u64> = HashMap::new();
+        if let Ok(shards) = ss.range_app_shards() {
+            for s in shards {
+                let l2_start = if s.shard_key.len() >= 3 { 3 } else { 0 };
+                let mut filter = s.shard_key[l2_start..].to_vec();
+                for p in &s.prefix {
+                    filter.push(*p as u8);
+                }
+                if filter.is_empty() {
+                    continue;
+                }
+                let has = s.size.iter().any(|&b| b != 0);
+                out.insert(filter, if has { 1 } else { 0 });
+            }
+        }
+        out
+    })
 }
 
 /// Build an Active prover vertex blob whose only allocation is Active and
@@ -222,6 +301,18 @@ fn active_recent_prover(prover_addr: &[u8; 32], filter: &[u8], frame: u64) -> (V
     (vertex_tree_to_blob(&prover), vertex_tree_to_blob(&alloc))
 }
 
+/// The first frame of the epoch the eviction fixtures are current in, the
+/// only frame of that epoch at which evictions run.
+fn eviction_boundary() -> u64 {
+    let epoch = quil_types::consensus::epoch_for_frame(GLOBAL_EVICTION_ACTIVATION_FRAME + 100);
+    let frame = quil_types::consensus::epoch_start_frame(epoch);
+    assert!(
+        frame >= GLOBAL_EVICTION_ACTIVATION_FRAME,
+        "the fixtures' epoch starts after the eviction activation"
+    );
+    frame
+}
+
 fn frame_at(n: u64) -> GlobalFrame {
     GlobalFrame {
         header: Some(GlobalFrameHeader {
@@ -265,7 +356,7 @@ fn materialize_evicts_inactive_prover_present_only_in_flat_store() {
     h.seed_flat_vertex(&prover_addr, &prover_blob);
     h.seed_flat_vertex(&[0xA5u8; 32], &alloc_blob);
 
-    let frame = GLOBAL_EVICTION_ACTIVATION_FRAME + 100;
+    let frame = eviction_boundary();
     // Seed MIN_SHARD_CONSENSUS_PROVERS fresh-active fillers, so evicting the
     // target leaves the shard at its floor (eviction never takes a shard
     // below MIN_SHARD_CONSENSUS_PROVERS effectively-active allocations).
@@ -354,7 +445,7 @@ fn two_nodes_with_divergent_coverage_evict_identically() {
     // (2 < MIN_SHARD_CONSENSUS_PROVERS), regardless of any coverage-halt entry.
     let filter_y = vec![0x44u8; 64];
 
-    let frame = GLOBAL_EVICTION_ACTIVATION_FRAME + 100;
+    let frame = eviction_boundary();
     // Seed BOTH nodes with byte-identical committed state.
     let seed_node = |node: &MaterializeHarness| -> Vec<Vec<u8>> {
         let xs = vec![seed_idle_prover(node, 0x10, 0x90, &filter_x)];
@@ -445,9 +536,85 @@ fn two_nodes_with_divergent_coverage_evict_identically() {
     }
 }
 
+/// Evictions run at their epoch's first frame only. A node that boots (or
+/// retries a failed registry refresh) later in the epoch refreshes its
+/// registry but kicks nothing: the absence it reads there is not what the
+/// nodes that ran the pass at the boundary read, so a kick there would split
+/// the prover root.
+#[test]
+fn an_eviction_pass_runs_only_at_its_epochs_first_frame() {
+    let h = MaterializeHarness::new(true, Arc::new(NoopInclusionProver));
+    let filter = vec![0x36u8; 64];
+    let frame = eviction_boundary() + 30;
+    let idle = seed_idle_prover(&h, 0x12, 0x92, &filter);
+    for i in 0..quil_types::consensus::MIN_SHARD_CONSENSUS_PROVERS as u8 {
+        let faddr = [0xB0u8 + i; 32];
+        let (fp, fa) = active_recent_prover(&faddr, &filter, frame);
+        h.seed_flat_vertex(&faddr, &fp);
+        h.seed_flat_vertex(&[0xC0u8 + i; 32], &fa);
+    }
+    h.refresh_registry();
+    let candidate = || {
+        h.registry
+            .find_eviction_candidates(frame, 360, &HashMap::new())
+            .iter()
+            .any(|a| a.prover_address == idle)
+    };
+    assert!(candidate(), "the idle allocation is a candidate");
+    // A fresh materializer: the first frame after a boot, 30 frames into the
+    // epoch.
+    materialize_synced(&h.materializer, &frame_at(frame)).expect("materialize");
+    assert!(
+        candidate(),
+        "DIVERGES: a pass 30 frames into its epoch (after a boot) kicked an allocation"
+    );
+}
+
 // =====================================================================
 // Seniority penalties (#976): inert until their epoch
 // =====================================================================
+
+/// Seed prover 0x57 (seniority 10_000), whose confirmed leave departs at the
+/// first frame of `epoch` and leaves its shard with three provers: a
+/// halt-risk departure that the epoch's boundary pass charges, from the
+/// penalty epoch, leaving a seniority of 2_800.
+fn seed_departure(node: &MaterializeHarness, epoch: u64) {
+    let departure = quil_types::consensus::epoch_start_frame(epoch);
+    let filter = vec![0x35u8; 64];
+    let paddr = [0x57u8; 32];
+    let mut prover = create_prover_vertex_tree(&[0xCDu8; 57], 0).unwrap();
+    write_field(&mut prover, "prover:Prover", "Status", &[STATUS_ACTIVE]).unwrap();
+    write_field(
+        &mut prover,
+        "prover:Prover",
+        "Seniority",
+        &10_000u64.to_be_bytes(),
+    )
+    .unwrap();
+    let cls = "allocation:ProverAllocation";
+    let mut alloc = create_allocation_vertex_tree(&paddr, &filter, 0).unwrap();
+    write_field(&mut alloc, cls, "Status", &[3u8]).unwrap();
+    let leave = quil_types::consensus::epoch_start_frame(epoch - 2) + 10;
+    let confirm = quil_types::consensus::epoch_start_frame(epoch - 1) + 5;
+    write_field(&mut alloc, cls, "LeaveFrameNumber", &leave.to_be_bytes()).unwrap();
+    write_field(
+        &mut alloc,
+        cls,
+        "LeaveConfirmFrameNumber",
+        &confirm.to_be_bytes(),
+    )
+    .unwrap();
+    write_field(&mut alloc, cls, "Epoch", &(epoch - 2).to_be_bytes()).unwrap();
+    node.seed_flat_vertex(&paddr, &vertex_tree_to_blob(&prover));
+    node.seed_flat_vertex(&[0xA7u8; 32], &vertex_tree_to_blob(&alloc));
+    for i in 0..3u8 {
+        let faddr = [0xB0u8 + i; 32];
+        let (fp, fa) = active_recent_prover(&faddr, &filter, departure);
+        node.seed_flat_vertex(&faddr, &fp);
+        node.seed_flat_vertex(&[0xC0u8 + i; 32], &fa);
+    }
+    node.refresh_registry();
+}
 
 /// Nodes with byte-identical committed state, in which a confirmed leave
 /// departs at an epoch boundary and leaves its shard with three provers.
@@ -461,42 +628,7 @@ fn seniority_penalties_leave_the_prover_root_unchanged_before_their_epoch() {
     let epoch = 940u64;
     let departure = quil_types::consensus::epoch_start_frame(epoch);
     assert!(departure > GLOBAL_EVICTION_ACTIVATION_FRAME);
-    let filter = vec![0x35u8; 64];
-    let seed = |node: &MaterializeHarness| {
-        let paddr = [0x57u8; 32];
-        let mut prover = create_prover_vertex_tree(&vec![0xCDu8; 57], 0).unwrap();
-        write_field(&mut prover, "prover:Prover", "Status", &[STATUS_ACTIVE]).unwrap();
-        write_field(
-            &mut prover,
-            "prover:Prover",
-            "Seniority",
-            &10_000u64.to_be_bytes(),
-        )
-        .unwrap();
-        let cls = "allocation:ProverAllocation";
-        let mut alloc = create_allocation_vertex_tree(&paddr, &filter, 0).unwrap();
-        write_field(&mut alloc, cls, "Status", &[3u8]).unwrap();
-        let leave = quil_types::consensus::epoch_start_frame(epoch - 2) + 10;
-        let confirm = quil_types::consensus::epoch_start_frame(epoch - 1) + 5;
-        write_field(&mut alloc, cls, "LeaveFrameNumber", &leave.to_be_bytes()).unwrap();
-        write_field(
-            &mut alloc,
-            cls,
-            "LeaveConfirmFrameNumber",
-            &confirm.to_be_bytes(),
-        )
-        .unwrap();
-        write_field(&mut alloc, cls, "Epoch", &(epoch - 2).to_be_bytes()).unwrap();
-        node.seed_flat_vertex(&paddr, &vertex_tree_to_blob(&prover));
-        node.seed_flat_vertex(&[0xA7u8; 32], &vertex_tree_to_blob(&alloc));
-        for i in 0..3u8 {
-            let faddr = [0xB0u8 + i; 32];
-            let (fp, fa) = active_recent_prover(&faddr, &filter, departure);
-            node.seed_flat_vertex(&faddr, &fp);
-            node.seed_flat_vertex(&[0xC0u8 + i; 32], &fa);
-        }
-        node.refresh_registry();
-    };
+    let seed = |node: &MaterializeHarness| seed_departure(node, epoch);
     let root_after = |archive: bool, penalty_epoch: Option<u64>| -> (Vec<u8>, u64) {
         let node = MaterializeHarness::new(archive, Arc::new(NoopInclusionProver));
         seed(&node);
@@ -542,6 +674,419 @@ fn seniority_penalties_leave_the_prover_root_unchanged_before_their_epoch() {
         root_after(false, Some(epoch)),
         (charged_root, 2_800),
         "a regular node reaches the archive's root"
+    );
+}
+
+// =====================================================================
+// The epoch's registry pass: at its boundary, once (restart, failure, reset)
+// =====================================================================
+
+/// The epoch of the departure fixture ([`seed_departure`]).
+const DEPARTURE_EPOCH: u64 = 940;
+
+/// The departing prover's seniority, as the registry reads it.
+fn departing_seniority(node: &MaterializeHarness) -> u64 {
+    node.registry
+        .get_prover_info(&[0x57u8; 32])
+        .unwrap()
+        .unwrap()
+        .seniority
+}
+
+/// [`active_recent_prover`] whose allocation missed `missed` consecutive
+/// frames of its committee (`AbsentFrameCount`), as GLOBAL execution counts.
+fn absent_prover(
+    prover_addr: &[u8; 32],
+    filter: &[u8],
+    frame: u64,
+    missed: u64,
+) -> (Vec<u8>, Vec<u8>) {
+    let (prover, alloc) = active_recent_prover(prover_addr, filter, frame);
+    let mut alloc = rebuild_vertex_tree_from_blob(&alloc);
+    write_field(
+        &mut alloc,
+        "allocation:ProverAllocation",
+        "AbsentFrameCount",
+        &missed.to_be_bytes(),
+    )
+    .unwrap();
+    (prover, vertex_tree_to_blob(&alloc))
+}
+
+/// A process that stopped after its boundary frame's state batch landed,
+/// before the frame's registry pass, runs that pass at startup on the state
+/// the frame committed: the pass runs at no other frame. It runs once: the
+/// node reaches the prover root and the charge of a node that ran the
+/// boundary without stopping, at the boundary and at the next frame.
+#[test]
+fn a_restart_after_the_boundary_commit_runs_the_boundary_pass_once() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let state_of = |node: &MaterializeHarness| (prover_root(node), departing_seniority(node));
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+
+    let uninterrupted = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&uninterrupted, DEPARTURE_EPOCH);
+    materialize_synced(&uninterrupted.materializer, &frame_at(boundary)).expect("boundary");
+    let at_boundary = state_of(&uninterrupted);
+    assert_eq!(
+        at_boundary.1, 2_800,
+        "the boundary pass charges the departure"
+    );
+    uninterrupted
+        .materializer
+        .materialize(&frame_at(boundary + 1))
+        .expect("next frame");
+    let at_next = state_of(&uninterrupted);
+
+    // The boundary frame's state batch lands without its pass (penalties
+    // off while it executes), and the frame stays unfinished: the process
+    // stopped between the two.
+    let stopped = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&stopped, DEPARTURE_EPOCH);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    materialize_synced(&stopped.materializer, &frame_at(boundary)).expect("state batch");
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    stopped.mark_unfinished_execution();
+    assert_eq!(departing_seniority(&stopped), 10_000, "nothing charged");
+
+    let restarted = stopped.restarted_materializer(false);
+    assert_eq!(
+        restarted
+            .recover_unfinished_execution()
+            .expect("startup recovery"),
+        Some(UnfinishedExecution::Applied(boundary))
+    );
+    assert_eq!(
+        state_of(&stopped),
+        at_boundary,
+        "DIVERGES: startup left the boundary pass of a frame whose state batch landed unrun"
+    );
+    restarted
+        .materialize(&frame_at(boundary + 1))
+        .expect("next frame");
+    let next = state_of(&stopped);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    assert_eq!(
+        next, at_next,
+        "DIVERGES: the boundary pass ran again after its startup run"
+    );
+}
+
+/// A boundary pass marker damaged before the boundary is replaced by the
+/// boundary frame's own state batch, which opens the epoch's pass with no
+/// stage done: the pass runs, and records its stage.
+#[test]
+fn a_damaged_marker_before_the_boundary_is_replaced_and_the_pass_runs() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let node = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&node, DEPARTURE_EPOCH);
+    node.put_record(
+        &quil_store::encoding::global_boundary_pass_key(),
+        &[0xEE; 3],
+    );
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    let result = materialize_synced(&node.materializer, &frame_at(boundary));
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    if let Err(error) = result {
+        panic!("DIVERGES: a marker damaged before the boundary held it: {error}");
+    }
+    assert_eq!(departing_seniority(&node), 2_800, "the pass ran");
+    let mut recorded = DEPARTURE_EPOCH.to_be_bytes().to_vec();
+    recorded.push(BOUNDARY_PASS_PENALTIES);
+    assert_eq!(
+        node.record(&quil_store::encoding::global_boundary_pass_key()),
+        Some(recorded)
+    );
+}
+
+/// A boundary pass held by a local fault (here its marker damaged after the
+/// boundary frame's state batch landed) fails its frame after its tries,
+/// with nothing applied, and no later frame executes in its place. The held
+/// frame is retried in place, each failed retry waiting longer; once the
+/// fault clears, the pass runs once and the node reaches the root of a node
+/// that ran the boundary without a fault.
+#[test]
+fn a_held_boundary_pass_recovers_in_place_once_its_fault_clears() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let marker = quil_store::encoding::global_boundary_pass_key();
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    let uninterrupted = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&uninterrupted, DEPARTURE_EPOCH);
+    materialize_synced(&uninterrupted.materializer, &frame_at(boundary)).expect("boundary");
+    let at_boundary = (
+        prover_root(&uninterrupted),
+        departing_seniority(&uninterrupted),
+    );
+
+    // The boundary frame's state batch landed (penalties off while it ran),
+    // the process stopped, and the marker was damaged since.
+    let held = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&held, DEPARTURE_EPOCH);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    materialize_synced(&held.materializer, &frame_at(boundary)).expect("state batch");
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    held.mark_unfinished_execution();
+    held.put_record(&marker, &[0xEE; 3]);
+    let restarted = held.restarted_materializer(false);
+    let started = std::time::Instant::now();
+    match restarted.recover_unfinished_execution() {
+        Ok(outcome) => {
+            panic!("DIVERGES: startup completed a frame whose boundary pass could not run: {outcome:?}")
+        }
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("malformed epoch boundary pass marker"),
+            "{error}"
+        ),
+    }
+    // Five tries, the wait between them doubling from 250 ms.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(3_750),
+        "not tried again on its boundary state"
+    );
+    assert_eq!(departing_seniority(&held), 10_000, "nothing applied");
+    assert!(held
+        .record(&quil_store::encoding::global_execution_pending_key())
+        .is_some());
+    match restarted.materialize(&frame_at(boundary + 1)) {
+        Err(error) if error.to_string().contains("recovery before retry") => {}
+        other => panic!(
+            "DIVERGES: a frame after a held boundary pass executed: {:?}",
+            other.map(|_| ())
+        ),
+    }
+    // The first retry waits; once its wait passed it runs, fails while the
+    // fault lasts, and doubles the wait.
+    let HeldBoundary::Retry(first) = restarted.retry_held_boundary_pass() else {
+        panic!("DIVERGES: a held frame is not retried in place");
+    };
+    std::thread::sleep(first);
+    let wait = match restarted.retry_held_boundary_pass() {
+        HeldBoundary::Retry(wait) => wait,
+        other => panic!("DIVERGES: a held frame was not retried while its fault lasts: {other:?}"),
+    };
+    assert!(wait >= std::time::Duration::from_secs(2));
+    held.delete_record(&marker);
+    std::thread::sleep(wait);
+    let retried = restarted.retry_held_boundary_pass();
+    let recovered = (prover_root(&held), departing_seniority(&held));
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    assert!(
+        matches!(&retried, HeldBoundary::Recovered(r) if r.frame == boundary),
+        "DIVERGES: the held frame did not recover in place once its fault cleared: {retried:?}"
+    );
+    assert_eq!(
+        recovered, at_boundary,
+        "DIVERGES: the pass recovered in place does not reach the uninterrupted root"
+    );
+    assert_eq!(restarted.retry_held_boundary_pass(), HeldBoundary::NotHeld);
+}
+
+/// A held boundary pass whose in-place retry finds mutations another
+/// component staged (a commit in progress) waits for them as for any local
+/// fault, instead of stopping the node: they are not the pass's own. Once
+/// they are gone, the retry recovers the frame to the uninterrupted root.
+#[test]
+fn a_held_boundary_pass_waits_out_mutations_another_component_staged() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let marker = quil_store::encoding::global_boundary_pass_key();
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    let uninterrupted = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&uninterrupted, DEPARTURE_EPOCH);
+    materialize_synced(&uninterrupted.materializer, &frame_at(boundary)).expect("boundary");
+    let at_boundary = (
+        prover_root(&uninterrupted),
+        departing_seniority(&uninterrupted),
+    );
+
+    // Held at startup, as in the test above; then the fault clears while
+    // another component has a write staged.
+    let held = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&held, DEPARTURE_EPOCH);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    materialize_synced(&held.materializer, &frame_at(boundary)).expect("state batch");
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    held.mark_unfinished_execution();
+    held.put_record(&marker, &[0xEE; 3]);
+    let restarted = held.restarted_materializer(false);
+    assert!(
+        restarted.recover_unfinished_execution().is_err(),
+        "DIVERGES: startup completed a frame whose boundary pass could not run"
+    );
+    held.delete_record(&marker);
+    let other = quil_execution::hypergraph_state::HypergraphState::new(held.crdt.clone());
+    let va = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+    let blob = vertex_tree_to_blob(&create_prover_vertex_tree(&[0xEEu8; 57], 0).unwrap());
+    other
+        .set(
+            &quil_execution::domains::GLOBAL,
+            &[0x99u8; 32],
+            &va,
+            boundary,
+            blob,
+        )
+        .unwrap();
+    other.commit().unwrap();
+    assert!(held.crdt.has_staged_mutations());
+
+    let HeldBoundary::Retry(first) = restarted.retry_held_boundary_pass() else {
+        panic!("a held frame waits before its first retry");
+    };
+    std::thread::sleep(first);
+    let wait = match restarted.retry_held_boundary_pass() {
+        HeldBoundary::Retry(wait) => wait,
+        other => panic!(
+            "STAGED_EXIT: a held frame stopped the node over mutations it did not stage: {other:?}"
+        ),
+    };
+    held.crdt.discard_staged_mutations().unwrap();
+    std::thread::sleep(wait);
+    let retried = restarted.retry_held_boundary_pass();
+    let recovered = (prover_root(&held), departing_seniority(&held));
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    assert!(
+        matches!(&retried, HeldBoundary::Recovered(r) if r.frame == boundary),
+        "the held frame recovers once the staged mutations are gone: {retried:?}"
+    );
+    assert_eq!(recovered, at_boundary);
+}
+
+/// An archive's boundary pass has two stages, penalties then evictions, each
+/// recorded when it lands. A process that stopped after the penalty stage
+/// landed (a regular node runs only that stage) runs the eviction stage at
+/// startup as an archive, and reaches the root of an archive that ran both
+/// without stopping.
+#[test]
+fn a_restart_between_the_boundary_stages_runs_the_missing_stage() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let filter = vec![0x39u8; 64];
+    let seed = |node: &MaterializeHarness| {
+        seed_departure(node, DEPARTURE_EPOCH);
+        // An allocation inactive since frame 100, renewed for this epoch.
+        let idle = [0x49u8; 32];
+        let (pb, ab) = active_recent_prover(&idle, &filter, boundary);
+        let mut alloc = rebuild_vertex_tree_from_blob(&ab);
+        write_field(
+            &mut alloc,
+            "allocation:ProverAllocation",
+            "LastActiveFrameNumber",
+            &100u64.to_be_bytes(),
+        )
+        .unwrap();
+        node.seed_flat_vertex(&idle, &pb);
+        node.seed_flat_vertex(&[0xA9u8; 32], &vertex_tree_to_blob(&alloc));
+        for i in 0..quil_types::consensus::MIN_SHARD_CONSENSUS_PROVERS as u8 {
+            let faddr = [0xD0u8 + i; 32];
+            let (fp, fa) = active_recent_prover(&faddr, &filter, boundary);
+            node.seed_flat_vertex(&faddr, &fp);
+            node.seed_flat_vertex(&[0xE0u8 + i; 32], &fa);
+        }
+        node.refresh_registry();
+    };
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    let both = MaterializeHarness::new(true, Arc::new(NoopInclusionProver));
+    seed(&both);
+    materialize_synced(&both.materializer, &frame_at(boundary)).expect("boundary");
+    let expected = prover_root(&both);
+
+    let stopped = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed(&stopped);
+    materialize_synced(&stopped.materializer, &frame_at(boundary)).expect("penalty stage");
+    assert_ne!(
+        prover_root(&stopped),
+        expected,
+        "DIVERGES: the eviction stage did not run after the penalty stage landed in its pass"
+    );
+    stopped.mark_unfinished_execution();
+    let restarted = stopped.restarted_materializer(true);
+    let recovered = restarted
+        .recover_unfinished_execution()
+        .expect("startup recovery");
+    let root = prover_root(&stopped);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    assert_eq!(recovered, Some(UnfinishedExecution::Applied(boundary)));
+    assert_eq!(
+        root, expected,
+        "DIVERGES: startup after the penalty stage landed did not run the missing eviction stage"
+    );
+}
+/// A prover-tree reset executed inside an epoch re-arms the registry
+/// refresh, which reads the state at the reset frame: that refresh is
+/// read-only. A pass there would evict, on the absence counted since the
+/// boundary, an allocation the boundary pass kept and a node that synced
+/// across the reset keeps.
+#[test]
+fn a_reset_inside_an_epoch_runs_no_registry_pass() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let reset = boundary + 30;
+    std::env::set_var("QUIL_PROVER_RESET_V3_FRAME", reset.to_string());
+    assert_eq!(
+        quil_execution::global_intrinsic::materialize::quil_prover_reset_v3_frame(),
+        reset,
+        "the reset frame is read once, after it is set"
+    );
+    let filter = vec![0x38u8; 64];
+    let absent = [0x47u8; 32];
+    let root_after_reset_frame = |executes_reset: bool| -> Vec<u8> {
+        let node = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+        for i in 0..5u8 {
+            let faddr = [0xB0u8 + i; 32];
+            let (fp, fa) = active_recent_prover(&faddr, &filter, boundary);
+            node.seed_flat_vertex(&faddr, &fp);
+            node.seed_flat_vertex(&[0xC0u8 + i; 32], &fa);
+        }
+        let seed_absent = |missed: u64| {
+            let (pb, ab) = absent_prover(&absent, &filter, boundary, missed);
+            node.seed_flat_vertex(&absent, &pb);
+            node.seed_flat_vertex(&[0xA8u8; 32], &ab);
+        };
+        // One frame short of the eviction count at the boundary: kept.
+        seed_absent(quil_types::consensus::ABSENCE_EVICTION_FRAMES - 1);
+        node.refresh_registry();
+        // The reset ran before (its marker is set): here it only refreshes.
+        node.put_record(PROVER_RESET_V3_MARKER_KEY, &[1]);
+        let materializer = node.restarted_materializer(false);
+        let materializer = if executes_reset {
+            materializer.with_global_maintenance(GlobalMaintenance::new(
+                1,
+                String::new(),
+                Vec::new(),
+            ))
+        } else {
+            materializer
+        };
+        materialize_synced(&materializer, &frame_at(boundary)).expect("boundary");
+        // GLOBAL execution counted the frames since the boundary as missed.
+        seed_absent(quil_types::consensus::ABSENCE_EVICTION_FRAMES + 29);
+        materialize_synced(&materializer, &frame_at(reset)).expect("reset frame");
+        prover_root(&node)
+    };
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    let synced_across = root_after_reset_frame(false);
+    let executed = root_after_reset_frame(true);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    assert_eq!(
+        executed, synced_across,
+        "DIVERGES: a reset inside the epoch ran a registry pass that evicted an allocation the boundary pass kept"
     );
 }
 

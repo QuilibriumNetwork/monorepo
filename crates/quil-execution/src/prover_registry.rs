@@ -54,7 +54,12 @@ pub use registry_rows::KnownRow;
 use registry_rows::RegistryRows;
 #[path = "prover_registry_penalties.rs"]
 mod penalties;
-pub use penalties::{LeaveDeparture, SeniorityPenalty, SeniorityPenaltyPass};
+pub use penalties::{
+    boundary_pass_stages, boundary_stage_done, boundary_stage_refused, note_boundary_pass,
+    open_boundary_pass, LeaveDeparture, SeniorityPenalty, SeniorityPenaltyPass,
+    BOUNDARY_PASS_EVICTIONS, BOUNDARY_PASS_EVICTIONS_REFUSED, BOUNDARY_PASS_PENALTIES,
+    BOUNDARY_PASS_PENALTIES_REFUSED,
+};
 
 /// BN254 scalar field modulus, same as `iden3-crypto/ff.Modulus()`.
 /// Used for the modular-distance sort that picks "next prover" order.
@@ -3007,7 +3012,10 @@ impl SharedProverRegistry {
     /// Caller responsibilities:
     /// - Only run on archive nodes (Go gates this on `ArchiveMode`)
     /// - Only run when no shard halt is active (Go gates on `!anyHalted`)
-    /// - Commit the state changeset after this call returns
+    /// - Commit the state changeset after this call returns, then take the
+    ///   kicks into the cache with [`Self::note_evictions`]: this decides
+    ///   into `state` alone, so a try whose state is discarded leaves no
+    ///   trace
     pub fn evict_inactive_provers(
         &self,
         frame_number: u64,
@@ -3032,10 +3040,11 @@ impl SharedProverRegistry {
         // SORTED list, so taking the first N yields the same set on every
         // archive, and any subset of it still respects the shard floor.
         let candidates: Vec<(EvictionCandidate, Option<Vec<u8>>)> = {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            // A local fault, not a refusal of the state (the boundary pass
+            // holds its frame on it).
+            let guard = self.inner.read().map_err(|_| {
+                QuilError::ExecutionUnavailable("prover registry lock poisoned".into())
+            })?;
             guard
                 .find_eviction_candidates(frame_number, inactivity_threshold, shard_halt_durations)
                 .into_iter()
@@ -3054,7 +3063,8 @@ impl SharedProverRegistry {
     }
 
     /// Kick each selected allocation vertex (Status=4, KickFrameNumber=frame)
-    /// in `state`, and mark it no longer active in the cache. `vertex` is the
+    /// in `state` alone: the cache is not touched until the caller notes the
+    /// kicks that landed ([`Self::note_evictions`]). `vertex` is the
     /// allocation's vertex address; a candidate without one, or whose vertex
     /// is in neither the CRDT nor the flat store, is skipped. Returns the
     /// allocations kicked.
@@ -3098,7 +3108,10 @@ impl SharedProverRegistry {
                 &mut alloc_tree,
                 frame_number,
             )
-            .map_err(|e| QuilError::Internal(format!("evict: kick allocation: {e}")))?;
+            .map_err(|e| {
+                penalties::BoundaryRefusal::VertexFieldUnwritable
+                    .error(format!("evict: kick allocation: {e}"))
+            })?;
             state.set(
                 domain,
                 &alloc_addr,
@@ -3109,33 +3122,46 @@ impl SharedProverRegistry {
             evicted.push(candidate);
         }
 
-        // Cache update: the kicked allocations are no longer active. Byte 4
-        // decodes as `Rejected` on the next refresh, so record the same here.
-        if !evicted.is_empty() {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
-            self.refresh.note_edit();
-            for candidate in &evicted {
-                if let Some(info) = guard.prover_cache.get_mut(&candidate.prover_address) {
-                    for alloc in info.allocations.iter_mut() {
-                        if alloc.confirmation_filter == candidate.confirmation_filter
-                            && alloc.status == ProverStatus::Active
-                        {
-                            alloc.status = ProverStatus::Rejected;
-                            alloc.kick_frame_number = frame_number;
-                        }
+        Ok(evicted)
+    }
+
+    /// Take the allocations a landed eviction kicked
+    /// ([`Self::evict_inactive_provers`], the penalty pass's absence
+    /// evictions) into the cache: they are no longer active. Byte 4 decodes
+    /// as `Rejected` on the next refresh, so record the same here. Called
+    /// once the state holding the kicks landed, never for a discarded try: a
+    /// retry deciding on a cache that already lost them would select fewer,
+    /// another set than the nodes whose first try landed.
+    pub fn note_evictions(
+        &self,
+        frame_number: u64,
+        evicted: &[EvictionCandidate],
+    ) -> QuilResult<()> {
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| QuilError::ExecutionUnavailable("prover registry lock poisoned".into()))?;
+        self.refresh.note_edit();
+        for candidate in evicted {
+            if let Some(info) = guard.prover_cache.get_mut(&candidate.prover_address) {
+                for alloc in info.allocations.iter_mut() {
+                    if alloc.confirmation_filter == candidate.confirmation_filter
+                        && alloc.status == ProverStatus::Active
+                    {
+                        alloc.status = ProverStatus::Rejected;
+                        alloc.kick_frame_number = frame_number;
                     }
                 }
-                if let Some(filters) = guard.address_to_filters.get_mut(&candidate.prover_address) {
-                    filters.retain(|f| f != &candidate.confirmation_filter);
-                }
             }
-            guard.diverged = true;
+            if let Some(filters) = guard.address_to_filters.get_mut(&candidate.prover_address) {
+                filters.retain(|f| f != &candidate.confirmation_filter);
+            }
         }
-
-        Ok(evicted)
+        guard.diverged = true;
+        Ok(())
     }
 
     /// Access the inner registry under a read lock. Use sparingly —
@@ -8514,8 +8540,10 @@ mod tests {
             0u64.to_be_bytes().to_vec()
         );
 
-        // The in-memory registry reflects the same: prover kept, shard-A
-        // allocation no longer active, shard-B allocation untouched.
+        // Once the kick is noted, the in-memory registry reflects the same:
+        // prover kept, shard-A allocation no longer active, shard-B
+        // allocation untouched.
+        shared.note_evictions(frame, &evicted).unwrap();
         let info = shared
             .get_prover_info(&[0x57u8; 32])
             .unwrap()
@@ -8606,6 +8634,7 @@ mod tests {
         assert_eq!(provers.len(), 13);
         assert_eq!(evicted[24].prover_address, vec![12u8; 32]);
         assert_eq!(evicted[24].confirmation_filter, filter_a);
+        shared.note_evictions(frame, &evicted).unwrap();
         assert_eq!(
             shared.find_eviction_candidates(frame, 500, &halts).len(),
             15

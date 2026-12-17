@@ -72,6 +72,12 @@ pub const CONSENSUS_APP_REANCHOR: u8 = 0x08;
 /// cursor stayed, at that cursor. The state those frames claim is gone, so a
 /// later binding re-anchors the shard rather than replay onto nothing.
 pub const CONSENSUS_APP_LINEAGE_DROPPED: u8 = 0x09;
+/// `[CONSENSUS, 0x0A]` → the GLOBAL epoch whose boundary registry pass this
+/// store committed (8-byte BE epoch), then one byte naming its stages done
+/// (bit 0 seniority penalties, bit 1 evictions). Each stage writes it in the
+/// batch of its own writes, so a restart between the boundary frame's commit
+/// and its pass can tell which stages are still owed.
+pub const CONSENSUS_GLOBAL_BOUNDARY_PASS: u8 = 0x0A;
 pub const MIGRATION: u8 = 0xF0;
 pub const WORKER: u8 = 0xFF;
 
@@ -1121,6 +1127,10 @@ pub fn global_execution_checkpoint_key() -> Vec<u8> {
 
 pub fn global_execution_pending_key() -> Vec<u8> {
     vec![CONSENSUS, CONSENSUS_GLOBAL_EXECUTION_PENDING]
+}
+
+pub fn global_boundary_pass_key() -> Vec<u8> {
+    vec![CONSENSUS, CONSENSUS_GLOBAL_BOUNDARY_PASS]
 }
 
 pub fn app_history_recovery_key(filter: &[u8], session: &[u8; 32]) -> Vec<u8> {
