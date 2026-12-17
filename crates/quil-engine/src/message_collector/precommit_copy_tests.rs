@@ -17,6 +17,12 @@ const MEMBER: [u8; 32] = [7; 32];
 /// The first byte of a signature the stand-in finds signed.
 const SIGNED: u8 = 1;
 
+/// What a copy comes to once its sender's checks are spent.
+const UNCHECKED: SubmitOutcome = SubmitOutcome::Filtered(Refusal::PrecommitUnchecked);
+
+/// The checks one sender causes in a frame at most.
+const CHECKS: usize = 32;
+
 /// [`MEMBER`]'s precommit of `sector` signed at `signed_at`, with a
 /// signature of byte `signature`.
 fn precommit_of(sector: u8, signed_at: u64, signature: u8) -> Vec<u8> {
@@ -255,7 +261,8 @@ fn copies_beside_a_signed_one_cost_one_check() {
     for id in 2..60 {
         assert_eq!(
             by(&mc, 1, forged(101, id), b"other"),
-            SubmitOutcome::Duplicate
+            SubmitOutcome::Duplicate,
+            "PRECOMMIT-REMEMBERED: the held copy was checked again"
         );
         assert_eq!(
             by(&mc, 1, precommit_of(1, 101, SIGNED), b"member"),
@@ -283,7 +290,11 @@ fn forged_copies_buy_a_bounded_number_of_checks() {
     let flood = |peer: &[u8]| {
         let before = checks.load(Ordering::SeqCst);
         for id in 3..=60 {
-            assert_eq!(by(&mc, 1, forged(100, id), peer), SubmitOutcome::Duplicate);
+            let outcome = by(&mc, 1, forged(100, id), peer);
+            assert!(
+                [SubmitOutcome::Duplicate, UNCHECKED].contains(&outcome),
+                "a forged copy came to {outcome:?}"
+            );
         }
         checks.load(Ordering::SeqCst) - before
     };
@@ -359,4 +370,172 @@ fn a_copy_filed_during_the_checks_is_looked_at_again() {
         "PRECOMMIT-LOOKED-AGAIN: a copy displaced a signed one filed since the check"
     );
     assert!(held(&mc) == [first]);
+}
+
+/// Two signed copies dated at or past their window's last frame, which no
+/// frame takes, do not displace each other in turn, and neither keeps out one
+/// a frame takes.
+#[test]
+fn copies_dated_past_their_window_do_not_take_turns() {
+    let end = quil_types::consensus::capacity_precommit_end(1500);
+    let (mc, checks) = global(end - 5);
+    let first = signed(end);
+    assert_eq!(
+        by(&mc, 1, first.clone(), b"member"),
+        SubmitOutcome::Accepted
+    );
+    for turn in 0..100 {
+        by(&mc, 1, signed(end + 1 - turn % 2), b"member");
+    }
+    let spent = checks.load(Ordering::SeqCst);
+    assert!(
+        spent <= CHECKS,
+        "PRECOMMIT-TURNS: copies no frame takes bought {spent} checks in a frame"
+    );
+    assert!(
+        held(&mc) == [first],
+        "PRECOMMIT-DATED-PAST: a copy no frame takes displaced another"
+    );
+    let own = signed(end - 4);
+    assert_eq!(
+        by(&mc, 1, own.clone(), b"member"),
+        SubmitOutcome::Accepted,
+        "PRECOMMIT-DATED-PAST: a copy no frame takes kept out one a frame does"
+    );
+    assert!(held(&mc) == [own]);
+}
+
+/// Signed copies each dated late enough to displace the one before cost
+/// their sender its checks of the frame and no more; the copy refused then is
+/// taken once another frame finalized.
+#[test]
+fn signed_copies_of_rising_dates_buy_a_bounded_number_of_checks() {
+    let (mc, checks) = global(100);
+    let dated = |turn: u64| signed(101 + 11 * turn);
+    let outcomes: Vec<_> = (0..100)
+        .map(|turn| by(&mc, 1, dated(turn), b"member"))
+        .collect();
+    let spent = checks.load(Ordering::SeqCst);
+    assert!(
+        spent <= CHECKS,
+        "PRECOMMIT-RISING: signed copies bought {spent} checks in a frame"
+    );
+    assert_eq!(outcomes[1], SubmitOutcome::Accepted, "premise");
+    assert_eq!(
+        outcomes[99], UNCHECKED,
+        "PRECOMMIT-TOLD: a copy refused unchecked read as held"
+    );
+    mc.note_finalized_frame(101);
+    assert_eq!(by(&mc, 1, dated(99), b"member"), SubmitOutcome::Accepted);
+}
+
+/// A signed copy refused for its sender's full share costs a check each time
+/// it is sent, within its sender's checks.
+#[test]
+fn a_copy_refused_for_room_buys_a_bounded_number_of_checks() {
+    let (mc, checks) = global(100);
+    for sector in 2..2 + CAPACITY_MESSAGES_PER_MEMBER as u8 {
+        assert_eq!(
+            by(&mc, 1, precommit_of(sector, 100, SIGNED), b"member"),
+            SubmitOutcome::Accepted
+        );
+    }
+    let first = forged(100, 2);
+    assert_eq!(by(&mc, 1, first.clone(), b"other"), SubmitOutcome::Accepted);
+    assert_eq!(
+        by(&mc, 1, signed(100), b"member"),
+        SubmitOutcome::Filtered(Refusal::ShareFull(Share::Member)),
+        "premise"
+    );
+    for _ in 0..100 {
+        by(&mc, 1, signed(100), b"member");
+    }
+    let spent = checks.load(Ordering::SeqCst);
+    assert!(
+        spent <= CHECKS,
+        "PRECOMMIT-NO-ROOM: a copy refused for room bought {spent} checks in a frame"
+    );
+    assert!(held(&mc).contains(&first));
+}
+
+/// A member's honest sends of a frame, each replacing a forged copy, stay
+/// within its checks: about 10, at two checks each.
+#[test]
+fn a_members_sends_of_a_frame_replace_forged_copies() {
+    let (mc, checks) = global(100);
+    for sector in 1..=10 {
+        assert_eq!(
+            by(&mc, 1, precommit_of(sector, 100, 2), b"other"),
+            SubmitOutcome::Accepted
+        );
+    }
+    for sector in 1..=10 {
+        assert_eq!(
+            by(&mc, 1, precommit_of(sector, 100, SIGNED), b"member"),
+            SubmitOutcome::Accepted,
+            "PRECOMMIT-HONEST: the member's own copy of sector {sector} did not go in"
+        );
+    }
+    assert_eq!(checks.load(Ordering::SeqCst), 20);
+}
+
+/// Members whose copies name themselves take none of the other senders'
+/// places: however many send, another sender still has a copy checked.
+#[test]
+fn members_take_no_other_senders_place() {
+    let mc = MessageCollector::new();
+    mc.set_class_shares();
+    mc.note_finalized_frame(100);
+    mc.set_precommit_signed(is_signed);
+    mc.set_sender_member(|peer| peer.starts_with(b"member").then_some(MEMBER));
+    assert_eq!(
+        by(&mc, 1, forged(100, 2), b"other"),
+        SubmitOutcome::Accepted
+    );
+    for peer in 0..100u8 {
+        let outcome = by(&mc, 1, forged(100, 3), &[b"member", &[peer][..]].concat());
+        assert_eq!(outcome, SubmitOutcome::Duplicate);
+    }
+    assert_eq!(
+        by(&mc, 1, signed(100), b"unbound"),
+        SubmitOutcome::Accepted,
+        "PRECOMMIT-PLACES: members' own copies took the other senders' places"
+    );
+}
+
+/// An async caller is told to admit a copy off its runtime when that would
+/// check a signature, and only then.
+#[test]
+fn a_caller_is_told_when_a_copy_has_signatures_checked() {
+    let (mc, checks) = global(100);
+    let off = |data: &[u8], peer: &[u8]| mc.requires_verification_by(data, peer);
+    assert!(!off(&signed(100), b"member"), "nothing is held");
+    let first = forged(100, 2);
+    by(&mc, 1, first.clone(), b"other");
+    assert!(!off(&first, b"other"), "the held copy itself");
+    assert!(!off(&signed(80), b"member"), "a copy too old");
+    assert!(
+        !off(&precommit_of(2, 100, SIGNED), b"member"),
+        "another precommit"
+    );
+    assert!(
+        off(&signed(100), b"member"),
+        "PRECOMMIT-OFF-RUNTIME: a copy whose signature is checked is admitted inline"
+    );
+    for id in 3..=60 {
+        by(&mc, 1, forged(100, id), b"other");
+    }
+    assert!(!off(&forged(100, 61), b"other"), "its checks are spent");
+    assert!(off(&signed(100), b"member"), "the member has its own");
+    by(&mc, 1, signed(100), b"member");
+    let spent = checks.load(Ordering::SeqCst);
+    assert!(
+        !off(&signed(101), b"member"),
+        "a signed and fresh one is held"
+    );
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        spent,
+        "looking costs no check"
+    );
 }

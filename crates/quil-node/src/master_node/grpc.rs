@@ -624,7 +624,7 @@ fn node_service_bind(configured: String, allow_remote: bool) -> NodeServiceBind 
 const SUBMIT_REFUSAL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The message collector's refusal reasons, as the summary names them.
-const SUBMIT_REFUSAL_NAMES: [&str; 15] = [
+const SUBMIT_REFUSAL_NAMES: [&str; 16] = [
     "prover_only",
     "unknown_shard",
     "rank_full",
@@ -640,6 +640,7 @@ const SUBMIT_REFUSAL_NAMES: [&str; 15] = [
     "seal_room_kept",
     "verifier_busy",
     "not_canonical",
+    "precommit_unchecked",
 ];
 
 fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usize {
@@ -668,6 +669,7 @@ fn submit_refusal_slot(refusal: quil_engine::message_collector::Refusal) -> usiz
         Refusal::WindowEnded => 11,
         Refusal::VerifierBusy => 13,
         Refusal::NotCanonical => 14,
+        Refusal::PrecommitUnchecked => 15,
     }
 }
 
@@ -841,9 +843,9 @@ fn log_submit_refusals(summary: &SubmitRefusalSummary, executed: u64, head: u64)
             %latest_peer,
             latest_reason,
             "gRPC submits refused by the message collector since {window}: {counts}; submitters \
-             are told why and retry awaiting_execution ones; unknown_shard and \
-             invalid_shard_frame are the senders' unless this node's execution trails its head; \
-             not_canonical is always the sender's"
+             are told why and retry awaiting_execution and precommit_unchecked ones; \
+             unknown_shard and invalid_shard_frame are the senders' unless this node's execution \
+             trails its head; not_canonical is always the sender's"
         );
     }
 }
@@ -2437,9 +2439,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 // frame number, larger by the genesis offset) put messages
                 // out of the collect range, so they never landed.
                 let rank = submit_cf.effective_rank();
-                // Shard frames are verified before they are held; that runs on
-                // the blocking pool, not the runtime that delivers consensus.
-                let outcome = if submit_mc.requires_verification(&data) {
+                // Shard frames are verified before they are held, and a copy of
+                // a held precommit has signatures checked; that runs on the
+                // blocking pool, not the runtime that delivers consensus.
+                let outcome = if submit_mc.requires_verification_by(&data, &auth.peer_id.to_bytes())
+                {
                     // Held back for a slot rather than refused: the submitter
                     // retries only when every archive refuses.
                     let wait = std::time::Duration::from_secs(5);
@@ -2448,7 +2452,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         .await
                     else {
                         return Err(SubmitRefusal::retry_later(
-                            "shard-frame verification is saturated",
+                            "message verification is saturated",
                         ));
                     };
                     let collector = submit_mc.clone();
@@ -8273,7 +8277,7 @@ mod rpc_bound_tests {
         assert_eq!(
             refusals.record(Refusal::InvalidShardFrame, "a".into(), start),
             Some(SubmitRefusalSummary {
-                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                counts: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 capacity_full: 0,
                 latest_peer: "a".into(),
                 latest_reason: Refusal::InvalidShardFrame.reason(),
@@ -8294,7 +8298,7 @@ mod rpc_bound_tests {
                 start + SUBMIT_REFUSAL_REPORT_INTERVAL
             ),
             Some(SubmitRefusalSummary {
-                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                counts: [0, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 capacity_full: 0,
                 latest_peer: "b".into(),
                 latest_reason: Refusal::RankFull.reason(),
@@ -8331,6 +8335,30 @@ mod rpc_bound_tests {
         assert_eq!(summary.counts.iter().sum::<u64>(), 1);
         assert!(submit_refusal_reason(refusal, 5, 6, 7).contains("not in its canonical encoding"));
         assert!(!refusal.retryable());
+    }
+
+    /// A precommit copy refused for its sender's checks is counted in a slot
+    /// of its own, and its sender is told why and to send it again.
+    #[test]
+    fn an_unchecked_precommit_is_counted_and_its_sender_told() {
+        use quil_engine::message_collector::MessageCollector;
+        let refusal = Refusal::PrecommitUnchecked;
+        let summary = SubmitRefusals::new()
+            .record(refusal, "a".into(), Instant::now())
+            .expect("the first refusal is logged");
+        let slot = SUBMIT_REFUSAL_NAMES
+            .iter()
+            .position(|name| *name == "precommit_unchecked")
+            .unwrap();
+        assert_eq!(summary.counts[slot], 1);
+        assert_eq!(summary.counts.iter().sum::<u64>(), 1);
+        let mc = MessageCollector::new();
+        let reply = super::submit_refusal_reply(&mc, refusal, 5, (6, 7), Instant::now());
+        assert!(
+            reply.retry && reply.reason.contains("no signature check left"),
+            "PRECOMMIT-TOLD: the sender is not told to send it again: {}",
+            reply.reason
+        );
     }
 
     /// What one refusal over `share` comes to: the slot it is counted in, and

@@ -735,6 +735,23 @@ fn single_precommit(
     })
 }
 
+/// The precommit a bundle of one carries, with the member it names.
+fn lone_precommit(data: &[u8]) -> Option<([u8; 32], precommit_copy::Precommit)> {
+    use quil_execution::global_intrinsic::persistent_storage::capacity_message;
+    use quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof;
+    use quil_execution::message_envelope::CanonicalMessageBundle;
+    if !carries_storage_epoch_proof(data) {
+        return None;
+    }
+    let bundle = CanonicalMessageBundle::from_canonical_bytes(data).ok()?;
+    let [Some(request)] = bundle.requests.as_slice() else {
+        return None;
+    };
+    let proof = StorageEpochProof::from_canonical_bytes(&request.inner_bytes).ok()?;
+    let precommit = capacity_message(&proof).then(|| single_precommit(&proof))??;
+    Some((proof.member, precommit))
+}
+
 /// Which seat part a storage epoch proof proves: its member, shard, epoch
 /// and parts (sealing, settling). A seat's seal and its settlement may go
 /// in proofs of their own, so each is a seat part of its own.
@@ -3264,6 +3281,10 @@ pub enum Refusal {
     VerifierBusy,
     /// A message bundle not in its canonical encoding ([`admission_key`]).
     NotCanonical,
+    /// A copy of a held precommit whose signature would decide between the
+    /// two, from a sender with no check left until the next frame finalizes
+    /// ([`precommit_copy`]).
+    PrecommitUnchecked,
 }
 
 impl Refusal {
@@ -3310,6 +3331,7 @@ impl Refusal {
             Self::WindowEnded => "storage epoch proof whose window ended by the next GLOBAL frame to finalize, so GLOBAL refuses it whole",
             Self::VerifierBusy => "shard frame not verifiable now: every verification slot is busy, and this node holds frames unverified only from active provers",
             Self::NotCanonical => "message bundle not in its canonical encoding: bytes after its timestamp or inside a request",
+            Self::PrecommitUnchecked => "another copy of this precommit is held, and this sender has no signature check left until the next GLOBAL frame finalizes",
         }
     }
 
@@ -3322,6 +3344,7 @@ impl Refusal {
                 | Self::AwaitingExecution
                 | Self::ShieldClaimed
                 | Self::VerifierBusy
+                | Self::PrecommitUnchecked
         )
     }
 }
@@ -3981,7 +4004,7 @@ pub struct MessageCollector {
     /// ([`Self::set_precommit_signed`]).
     precommit_signed: std::sync::OnceLock<precommit_copy::PrecommitSigned>,
     /// The precommit copies each sender had checked in vain.
-    unsigned_copies: std::sync::Mutex<precommit_copy::UnsignedCopies>,
+    copy_checks: std::sync::Mutex<precommit_copy::CopyChecks>,
 }
 
 /// The member (prover address) an authenticated sender's identity names, if
@@ -5062,7 +5085,7 @@ impl MessageCollector {
             seat_claims: std::sync::OnceLock::new(),
             seat_verdicts: Default::default(),
             precommit_signed: std::sync::OnceLock::new(),
-            unsigned_copies: Default::default(),
+            copy_checks: Default::default(),
         }
     }
 
@@ -5218,6 +5241,14 @@ impl MessageCollector {
     /// who delivered the bundle.
     pub fn set_shard_frame_verifier_with_provenance(&self, verifier: ProvenanceShardFrameVerifier) {
         *self.shard_frame_verifier.write().unwrap() = Some(verifier);
+    }
+
+    /// Admitting `data` from `peer` would verify what it carries: shard frames
+    /// ([`Self::requires_verification`]) or a precommit's signature
+    /// ([`precommit_copy`]). A caller on an async runtime admits it off the
+    /// runtime.
+    pub fn requires_verification_by(&self, data: &[u8], peer: &[u8]) -> bool {
+        self.requires_verification(data) || self.requires_copy_check(data, peer)
     }
 
     /// `data` carries shard frames this collector would verify before holding
@@ -5919,7 +5950,9 @@ impl MessageCollector {
             .then(|| self.rejected_proofs.read().unwrap().clone())
             .flatten()
             .and_then(|make| make());
-        self.check_copies(&message, sender);
+        if let Err(refusal) = self.check_copies(&message, sender) {
+            return SubmitOutcome::Filtered(refusal);
+        }
         #[cfg(test)]
         run_file_gap_hook();
         // The seats it carries, for the window line ([`window_seats`]): read
