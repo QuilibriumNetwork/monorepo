@@ -2585,6 +2585,14 @@ fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
 /// A rig whose genesis pays for each of `bundles`, and those bundles as
 /// its mempool takes them. A bundle is the lengths of its deploys' names.
 fn rig_with_paid_bundles(bundles: &[&[usize]]) -> (Rig, Vec<Vec<u8>>) {
+    let own: Vec<_> = (0..bundles.len()).collect();
+    rig_with_bundles_paid_by(bundles, &own)
+}
+
+/// [`rig_with_paid_bundles`], bundle `at` paid by the settlement record
+/// `receipts[at]`, pre-funded where bundles share it.
+fn rig_with_bundles_paid_by(bundles: &[&[usize]], receipts: &[usize]) -> (Rig, Vec<Vec<u8>>) {
+    let claimant = quil_crypto::FalconSigner::generate();
     let paid: Vec<PaidDeploy> = bundles
         .iter()
         .enumerate()
@@ -2607,7 +2615,13 @@ fn rig_with_paid_bundles(bundles: &[&[usize]]) -> (Rig, Vec<Vec<u8>>) {
                     }
                 })
                 .collect();
-            PaidDeploy::paying(&deploys, [0x60 + at as u8; 32])
+            let paid = PaidDeploy::paying(&deploys, [0x60 + receipts[at] as u8; 32]);
+            let citing = receipts.iter().filter(|r| **r == receipts[at]).count();
+            if citing > 1 {
+                paid.prefunded_by(&claimant)
+            } else {
+                paid
+            }
         })
         .collect();
     let signer = Arc::new(quil_crypto::FalconSigner::generate());
@@ -2633,6 +2647,7 @@ fn rig_with_paid_bundles(bundles: &[&[usize]]) -> (Rig, Vec<Vec<u8>>) {
 
 /// What executing `frame` on `parent` adds to a branch: delta bytes and
 /// entries. Every message it carries must change state.
+#[track_caller]
 fn writes_of(rig: &Rig, parent: &GlobalFrame, frame: &GlobalFrame) -> (usize, usize) {
     let mut wide = limits();
     wide.execution.state.overlay.max_delta_bytes = 1 << 30;
@@ -2648,7 +2663,22 @@ fn writes_of(rig: &Rig, parent: &GlobalFrame, frame: &GlobalFrame) -> (usize, us
     };
     let (before, _) = execute(parent);
     let (after, processed) = execute(frame);
-    assert_eq!(processed, frame.requests.len(), "every message executes");
+    let outcomes = branch
+        .execution()
+        .clock_store()
+        .get_global_clock_frame_outcomes(frame.header.as_ref().unwrap().frame_number)
+        .unwrap();
+    let refused: Vec<_> = outcomes
+        .iter()
+        .enumerate()
+        .filter(|(_, outcome)| !outcome.error.is_empty())
+        .map(|(at, outcome)| format!("message {at}: {}", outcome.error))
+        .collect();
+    assert_eq!(
+        processed,
+        frame.requests.len(),
+        "every message executes; refused: {refused:?}"
+    );
     (
         after.delta_bytes - before.delta_bytes,
         after.delta_entries - before.delta_entries,
@@ -2731,6 +2761,57 @@ fn a_message_past_the_write_budget_does_not_keep_the_light_ones_out() {
         raw,
         "the heavy message stays pending"
     );
+}
+
+/// Two heavy messages paid by one settlement record: the trial refuses the
+/// second, which then writes nothing. Weighed by that, it took the place of
+/// the first in the proof that followed, ran, and emptied the proposal.
+#[test]
+fn a_message_refused_in_the_trial_is_not_weighed_as_light() {
+    let many = [0usize; 64];
+    let (rig, raw) = rig_with_bundles_paid_by(&[&[0], &[0], &[0], &many, &many], &[0, 1, 2, 3, 3]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let collect = |messages: &[Vec<u8>]| {
+        for message in messages {
+            assert!(rig.collector.add_message(1, message.clone()));
+        }
+        proposed_frame(&rig, &rig.executor, &parent)
+    };
+    let light = collect(&raw[..3]);
+    let one_heavy = collect(&raw[3..4]);
+    let full = collect(&raw[4..]);
+    assert_eq!(carried(&full.requests), raw);
+    let (light_bytes, _) = writes_of(&rig, &parent, &light);
+    let (heavy_bytes, _) = writes_of(&rig, &parent, &one_heavy);
+    let mut second = light.clone();
+    second.requests.push(full.requests[4].clone());
+    let (second_bytes, _) = writes_of(&rig, &parent, &second);
+    let cap = heavy_bytes / 2;
+    eprintln!("REACH light {light_bytes}, with either heavy one {heavy_bytes} and {second_bytes}, cap {cap}");
+    assert!(light_bytes * 2 < cap && second_bytes > cap);
+
+    let mut branch = rig.source.capture_execution_branch(limits()).unwrap();
+    for frame in [&parent, &full] {
+        let clock = branch.execution().clock_store().clone();
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        branch.materialize(frame).unwrap();
+    }
+    let refused: Vec<_> = branch.bundle_writes().iter().map(Option::is_none).collect();
+    assert_eq!(refused, [false, false, false, false, true]);
+
+    let capped = Arc::new(capped_executor(&rig, cap));
+    for _ in 0..3 {
+        let trimmed = proposed_frame(&rig, &capped, &parent);
+        assert_eq!(
+            carried(&trimmed.requests),
+            raw[..3].to_vec(),
+            "REFUSED-WEIGHT: a message the trial refused was weighed as light"
+        );
+    }
+    assert_eq!(rig.collector.collect_for_rank(1), raw, "both stay pending");
 }
 
 /// The same where the entry cap is the one passed, by a message of many

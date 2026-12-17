@@ -187,14 +187,18 @@ impl MaterializerBranch {
     }
 
     /// What each bundle of the last frame executed here staged, in the
-    /// frame's order, for as many as its execution finished.
-    pub(super) fn bundle_writes(&self) -> Vec<quil_hypergraph::StagedWrites> {
+    /// frame's order, for as many as its execution finished; `None` for one
+    /// it refused.
+    pub(super) fn bundle_writes(&self) -> Vec<Option<quil_hypergraph::StagedWrites>> {
         self.materializer
             .bundle_marks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .windows(2)
-            .map(|marks| marks[1].since(marks[0]))
+            .map(|marks| {
+                let ((before, refused), (after, refused_after)) = (marks[0], marks[1]);
+                (refused == refused_after).then(|| after.since(before))
+            })
             .collect()
     }
 

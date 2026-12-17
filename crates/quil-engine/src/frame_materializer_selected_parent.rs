@@ -143,8 +143,10 @@ struct WriteExcess {
     /// The refusing cap's error.
     refused_by: String,
     /// Each message's part of the writes the passed budget counts, in the
-    /// frame's order.
-    weights: Vec<u64>,
+    /// frame's order; `None` for one the trial refused. What that one writes
+    /// is unknown: it can have been refused for a message before it that the
+    /// next proof leaves out.
+    weights: Vec<Option<u64>>,
     /// The message whose execution met the refusing cap, when one did: its
     /// part of the writes was not measured.
     stopped_at: Option<usize>,
@@ -172,25 +174,30 @@ impl WriteExcess {
 
     /// Messages whose own part of the writes is past the budget.
     fn past_budget_alone(&self) -> usize {
-        let total = self.weights.iter().sum::<u64>() as f64;
+        let total = self.weights.iter().flatten().sum::<u64>() as f64;
         self.fits.map_or(0, |fits| {
             let budget = total * fits;
-            self.weights.iter().filter(|&&w| w as f64 > budget).count()
+            self.weights
+                .iter()
+                .flatten()
+                .filter(|&&w| w as f64 > budget)
+                .count()
         })
     }
 }
 
 /// The positions in `weights`, ascending, whose sum stays within `share` of
 /// the total, each taken in order when it still fits: one that does not
-/// keeps no later one out. Never `left_out`. When none fits, the lightest of
-/// several.
-fn fitting(weights: &[u64], share: f64, left_out: Option<usize>) -> Vec<usize> {
+/// keeps no later one out. Never `left_out`, nor one of unknown weight. When
+/// none fits, the lightest of several, one of unknown weight last.
+fn fitting(weights: &[Option<u64>], share: f64, left_out: Option<usize>) -> Vec<usize> {
     if weights.len() < 2 {
         return Vec::new();
     }
-    let mut room = (weights.iter().sum::<u64>() as f64 * share) as u64;
+    let mut room = (weights.iter().flatten().sum::<u64>() as f64 * share) as u64;
     let mut kept = Vec::new();
     for (at, &weight) in weights.iter().enumerate() {
+        let Some(weight) = weight else { continue };
         if Some(at) != left_out && weight <= room {
             room -= weight;
             kept.push(at);
@@ -200,7 +207,7 @@ fn fitting(weights: &[u64], share: f64, left_out: Option<usize>) -> Vec<usize> {
         kept.extend(
             (0..weights.len())
                 .filter(|&at| Some(at) != left_out)
-                .min_by_key(|&at| weights[at]),
+                .min_by_key(|&at| weights[at].unwrap_or(u64::MAX)),
         );
     }
     kept
@@ -688,15 +695,19 @@ impl PreparedGlobalParent {
             .iter()
             .enumerate()
             .map(|(at, bundle)| {
-                let staged = writes.get(at).copied().unwrap_or_default();
-                if by_entries {
+                // One the trial did not reach is weighed by its size alone.
+                let staged = writes
+                    .get(at)
+                    .copied()
+                    .unwrap_or(Some(Default::default()))?;
+                Some(if by_entries {
                     staged.count.saturating_add(1)
                 } else {
                     // The frame's own record holds the message.
                     (prost::Message::encoded_len(bundle) as u64)
                         .saturating_add(staged.bytes)
                         .saturating_add(staged.count.saturating_mul(STAGED_WRITE_BYTES))
-                }
+                })
             })
             .collect();
         let stopped_at = trial
@@ -1720,21 +1731,35 @@ mod authenticated_ancestor_tests {
 mod trim_tests {
     use super::{fitting, WriteExcess};
 
+    fn measured(weights: &[u64]) -> Vec<Option<u64>> {
+        weights.iter().copied().map(Some).collect()
+    }
+
+    #[test]
+    fn a_message_of_unknown_weight_rides_only_when_no_other_can() {
+        assert_eq!(fitting(&[Some(100), None, Some(1)], 0.5, None), [2]);
+        assert_eq!(fitting(&[None, Some(100)], 0.5, None), [1]);
+        assert_eq!(fitting(&[Some(100), None], 0.5, Some(0)), [1]);
+    }
+
     #[test]
     fn a_message_that_does_not_fit_keeps_no_later_one_out() {
-        assert_eq!(fitting(&[100, 1, 1, 100, 1], 0.1, None), [1, 2, 4]);
-        assert_eq!(fitting(&[10, 10, 10, 10], 0.5, None), [0, 1]);
+        assert_eq!(
+            fitting(&measured(&[100, 1, 1, 100, 1]), 0.1, None),
+            [1, 2, 4]
+        );
+        assert_eq!(fitting(&measured(&[10, 10, 10, 10]), 0.5, None), [0, 1]);
     }
 
     #[test]
     fn when_none_fits_the_lightest_of_several_is_tried() {
         assert_eq!(
-            fitting(&[9, 5, 7], 0.01, None),
+            fitting(&measured(&[9, 5, 7]), 0.01, None),
             [1],
             "LIGHTEST: none was tried"
         );
-        assert_eq!(fitting(&[9, 5, 7], 0.01, Some(1)), [2]);
-        assert!(fitting(&[5], 0.9, None).is_empty());
+        assert_eq!(fitting(&measured(&[9, 5, 7]), 0.01, Some(1)), [2]);
+        assert!(fitting(&measured(&[5]), 0.9, None).is_empty());
         assert!(fitting(&[], 0.9, None).is_empty());
     }
 
@@ -1744,14 +1769,14 @@ mod trim_tests {
             delta_entries: 0,
             fits: None,
             refused_by: "overlay record byte limit".into(),
-            weights: weights.to_vec(),
+            weights: measured(weights),
             stopped_at,
         }
     }
 
     #[test]
     fn a_refused_trial_leaves_the_heaviest_out_even_where_it_fits() {
-        assert_eq!(fitting(&[4, 3, 3, 3], 0.5, None), [0]);
+        assert_eq!(fitting(&measured(&[4, 3, 3, 3]), 0.5, None), [0]);
         assert_eq!(
             refused(&[4, 3, 3, 3], None).fitting(0),
             [1, 2],

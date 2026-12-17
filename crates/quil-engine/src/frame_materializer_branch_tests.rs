@@ -267,6 +267,31 @@ impl PaidDeploy {
         Self { deploys, claim }
     }
 
+    /// The same paid by a pre-funded record: it names `claimant`, not one
+    /// bundle, so several bundles may cite it and the first to run uses it up.
+    fn prefunded_by(mut self, claimant: &quil_crypto::FalconSigner) -> Self {
+        use quil_execution::token_intrinsic::settlement_claim::claimant_message;
+        let claim = &mut self.claim;
+        claim.claimant_signature = claimant
+            .sign_with_domain(
+                &claimant_message(
+                    &claim.network,
+                    &claim.application,
+                    &claim.receipt,
+                    &claim.context,
+                ),
+                &quil_lattice_ct::confidential::transfer::parameter_context(
+                    &claim.network,
+                    &claim.application,
+                ),
+            )
+            .unwrap();
+        claim.context = [0; 32];
+        claim.claimant_key_type = claimant.key_type() as u32;
+        claim.claimant_public_key = claimant.public_key().to_vec();
+        self
+    }
+
     /// Write the GLOBAL settlement record (a fixture's seed).
     fn seed(&self, crdt: &Arc<quil_hypergraph::HypergraphCrdt>) {
         let record = quil_execution::token_intrinsic::settlement_record::create_record(
