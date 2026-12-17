@@ -91,14 +91,16 @@ pub fn quorum(members: usize) -> usize {
 
 /// Whether the epoch's exclusion pass runs at GLOBAL frame `frame`: its
 /// first maintenance pass, once the whole previous epoch, which it judges,
-/// lies at or after [`super::presence_exclusion_frame`]. Nullifies are
-/// refused before that frame, so a gate inside the judged epoch would make a
-/// member that only nullified look absent.
+/// lies at or after [`super::presence_exclusion_frame`] and
+/// [`super::presence_credit_frame`]. Nullifies are refused before the first
+/// and no report is recorded before the second, so a gate inside the judged
+/// epoch would make a member that voted only before it look absent.
 pub fn evaluates(frame: u64) -> bool {
+    let recorded = super::presence_exclusion_frame().max(super::presence_credit_frame());
     super::schedule::first_pass_of_epoch(frame)
         && epoch_for_frame(frame)
             .checked_sub(1)
-            .is_some_and(|judged| epoch_start_frame(judged) >= super::presence_exclusion_frame())
+            .is_some_and(|judged| epoch_start_frame(judged) >= recorded)
 }
 
 /// The filters the exclusion pass visits: those of the committed
@@ -119,11 +121,16 @@ pub fn allocated_filters(scan: &CommittedProverScan) -> Vec<Vec<u8>> {
 /// Whether a session member without a presence mark in `epoch` owed the
 /// session duty in it, by `alloc`, its committed allocation on the session's
 /// filter at the epoch's end. A member is liable unless the allocation
-/// proves it owed nothing: it was paused throughout, its seat had lapsed or
-/// its notice had run out by the epoch's first frame, or it was kicked or
-/// moved. A pause or a leave during the epoch does not excuse it, nor does a
-/// join after its first frame, which overwrites the record of the seat the
-/// session was formed with. One rule for whatever follows from absence.
+/// proves it owed nothing: it was paused from before the epoch to its end,
+/// its seat had lapsed or its notice had run out by the epoch's first frame,
+/// its join was confirmed only during the epoch, so active only after it, or
+/// it was kicked or moved. A pause or a leave during the epoch does not
+/// excuse it, nor does a join, which overwrites the record of the seat the
+/// session was formed with: a member that had departed before the epoch and
+/// rejoins during it is therefore liable too. The epoch's first pass seats
+/// by the allocations stored through the frame before, so what happens in
+/// the epoch's first frame happens during it. One rule for whatever follows
+/// from absence.
 pub fn liable(alloc: &ProverAllocationInfo, epoch: u64) -> bool {
     let first = epoch_start_frame(epoch);
     let next = epoch_start_frame(epoch.saturating_add(1));
@@ -142,11 +149,25 @@ pub fn liable(alloc: &ProverAllocationInfo, epoch: u64) -> bool {
     } else {
         alloc.leave_frame_number
     };
-    if alloc.pause_frame_number <= first && returned >= next {
+    if alloc.pause_frame_number < first && returned >= next {
         return false;
     }
-    if alloc.join_frame_number > first {
+    if alloc.join_frame_number >= first {
         return true;
+    }
+    // Not active before the next epoch, even if it has paused or left since.
+    if alloc.join_confirm_frame_number >= first && alloc.join_confirm_frame_number > 0 {
+        return false;
+    }
+    // A leave is refused in the epoch after it was made, so one refused in
+    // this epoch was notice at its first frame. The member may have made
+    // another since, which overwrote the frame of the first.
+    if alloc.leave_reject_frame_number >= first {
+        let on_notice = ProverAllocationInfo {
+            leave_frame_number: first.saturating_sub(1),
+            ..alloc.clone()
+        };
+        return leaver_seated(&on_notice, first);
     }
     match alloc.status {
         // Paused during the epoch, or paused before it and back: as if active.

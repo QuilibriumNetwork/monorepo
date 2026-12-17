@@ -982,7 +982,8 @@ pub fn set_presence_credit_frame_for_thread(frame: Option<u64>) {
 /// mark their signers protected from exclusion and earn no credit; and it
 /// accepts presence claims, an excluded member's way back
 /// ([`exclusion::PresenceClaim`]). It reads the records kept from the
-/// [`presence_credit_frame`], so it should not precede that frame. Consensus-affecting for GLOBAL: every
+/// [`presence_credit_frame`], so it judges no epoch that began before that
+/// frame ([`exclusion::evaluates`]). Consensus-affecting for GLOBAL: every
 /// archive and GLOBAL prover must run a build with it before the frame,
 /// and app provers date an early fence by the frame GLOBAL records for it
 /// (`schedule::fence_frame`). The wire codec accepts a claim and a nullify
