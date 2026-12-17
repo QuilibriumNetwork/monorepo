@@ -215,6 +215,26 @@ impl HypergraphState {
         ))
     }
 
+    /// The bytes last written at a vertex address, by this message or
+    /// before it, also where a removal record hides the vertex from `get`.
+    pub(crate) fn get_written_vertex(
+        &self,
+        domain: &[u8],
+        address: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let add = vertex_adds_discriminator()?;
+        for change in self.changeset.lock().unwrap().iter().rev() {
+            let ExecutionChange::State(change) = change else {
+                continue;
+            };
+            if change.domain == domain && change.address == address && change.discriminator == add {
+                return Ok(Some(change.value.clone()));
+            }
+        }
+        self.crdt
+            .get_written_vertex_checked(&location_from_domain_address(domain, address)?)
+    }
+
     /// Resolve GLOBAL vertex adds just as `get` does. One reverse pass
     /// supplies the latest message-local write for each requested address.
     pub(crate) fn global_vertex_batch(

@@ -572,6 +572,12 @@ async fn node_main() -> anyhow::Result<ExitCode> {
         app_creation_floor_frame = %if app_creation_floor_from == u64::MAX { "never".to_string() } else { app_creation_floor_from.to_string() },
         "deploys pay at least a quarter of the PoMW basis per application they create"
     );
+    let marker_read_from =
+        quil_execution::token_intrinsic::settlement_claim::init_marker_read_frame(args.network);
+    info!(
+        marker_read_frame = %if marker_read_from == u64::MAX { "never".to_string() } else { marker_read_from.to_string() },
+        "settlement claims look their marker up among the written vertices"
+    );
     let compute_domain_from =
         quil_execution::compute_domain::init_compute_domain_frame(args.network);
     info!(
