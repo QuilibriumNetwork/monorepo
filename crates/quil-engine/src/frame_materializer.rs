@@ -323,6 +323,9 @@ pub struct FrameMaterializer {
     /// What its executions are for, as execution timing logs them. In
     /// place unless the branch constructor's caller names another role.
     execution_role: crate::execution_summary::ExecutionRole,
+    /// What this thread had staged as the last tentative execution reached
+    /// each bundle, and after its last one ([`Self::bundle_writes`]).
+    bundle_marks: std::sync::Mutex<Vec<quil_hypergraph::StagedWrites>>,
     /// Immutable policy; receives this materializer's providers on every call.
     global_maintenance: Option<crate::frame_maintenance::GlobalMaintenance>,
     /// Execution manager for processing frame requests.
@@ -636,6 +639,7 @@ impl FrameMaterializer {
             frame_execution: std::sync::Mutex::new(()),
             tentative_execution: false,
             execution_role: crate::execution_summary::ExecutionRole::InPlace,
+            bundle_marks: Default::default(),
             global_maintenance: None,
             execution_manager,
             prover_registry,
@@ -1313,7 +1317,16 @@ impl FrameMaterializer {
                 process_us,
             );
         };
+        let mark_writes = || {
+            if self.tentative_execution {
+                self.bundle_marks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(quil_hypergraph::staged_writes_on_this_thread());
+            }
+        };
         for bundle in &frame.requests {
+            mark_writes();
             // Per-bundle routing address. Default: the global engine
             // (0xff). At/after the fork, a DATA op (token transfer /
             // hypergraph / compute op) that targets an UNCOVERED shard
@@ -1545,6 +1558,7 @@ impl FrameMaterializer {
                 }
             }
         }
+        mark_writes();
         drop(archive_reads);
         let (sections, activity) = sections.finish_with_activity();
         let executed = execution_started.elapsed();

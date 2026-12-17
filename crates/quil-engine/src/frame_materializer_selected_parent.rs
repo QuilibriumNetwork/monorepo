@@ -15,9 +15,25 @@ use std::time::{Duration, Instant};
 /// `max_frame_bytes` of [`GlobalParentLimits`]).
 pub const MAX_GLOBAL_FRAME_BYTES: usize = 16 << 20;
 
-/// Proofs of one proposal: as collected, trimmed in proportion to its
-/// writes, then without messages.
+/// Proofs of one proposal: as collected, with the messages whose writes
+/// fit, then without messages. Each but the last is executed on trial.
 const MAX_PROPOSAL_PROOFS: usize = 3;
+
+/// The part of one frame's write budget a trimmed proposal aims for, as
+/// each message's part of the writes is an estimate.
+const TRIM_MARGIN: f64 = 0.9;
+
+/// The part of a frame's writes its trimmed proposal keeps when a cap
+/// refused the trial, which then measured no total.
+const REFUSED_TRIAL_SHARE: f64 = 0.5;
+
+/// Delta bytes one staged write costs besides its id and value: its leaf,
+/// the tree nodes above it and its sizes.
+const STAGED_WRITE_BYTES: u64 = 1024;
+
+/// Most times a trimmed proposal's aim is halved ([`GlobalParentExecutor`]'s
+/// `trim_halvings`).
+const MAX_TRIM_HALVINGS: u32 = 16;
 
 /// How long an executed proposal or vote waits for a finalized frame's
 /// running ingest, to tell whether it changes what the execution read
@@ -116,14 +132,85 @@ impl GlobalParentLimits {
     }
 }
 
-/// How far a proved frame's writes exceed one frame's budget: what it
-/// added, at least, when the ancestry's own cap refused it.
-#[derive(Clone, Copy, Debug)]
+/// Why a proved frame is past one frame's budget: what it added, or the cap
+/// that refused its trial.
+#[derive(Clone, Debug)]
 struct WriteExcess {
     delta_bytes: usize,
     delta_entries: usize,
-    /// The share of its writes that fit.
-    fits: f64,
+    /// The share of its writes that fit; `None` when a cap refused the trial.
+    fits: Option<f64>,
+    /// The refusing cap's error.
+    refused_by: String,
+    /// Each message's part of the writes the passed budget counts, in the
+    /// frame's order.
+    weights: Vec<u64>,
+    /// The message whose execution met the refusing cap, when one did: its
+    /// part of the writes was not measured.
+    stopped_at: Option<usize>,
+}
+
+impl WriteExcess {
+    /// The messages to prove the frame again with, in its order, aiming for
+    /// what fits halved `halvings` times. After a refused trial the message
+    /// that met the cap is left out, or else the one that wrote most: one
+    /// record alone can pass a cap.
+    fn fitting(&self, halvings: u32) -> Vec<usize> {
+        let share = self
+            .fits
+            .map_or(REFUSED_TRIAL_SHARE, |fits| fits * TRIM_MARGIN)
+            / f64::from(1u32 << halvings.min(MAX_TRIM_HALVINGS));
+        let left_out = self.heaviest().filter(|_| self.fits.is_none());
+        fitting(&self.weights, share, left_out)
+    }
+
+    /// The message that met the refusing cap, or else wrote most.
+    fn heaviest(&self) -> Option<usize> {
+        self.stopped_at
+            .or_else(|| (0..self.weights.len()).max_by_key(|&at| self.weights[at]))
+    }
+
+    /// Messages whose own part of the writes is past the budget.
+    fn past_budget_alone(&self) -> usize {
+        let total = self.weights.iter().sum::<u64>() as f64;
+        self.fits.map_or(0, |fits| {
+            let budget = total * fits;
+            self.weights.iter().filter(|&&w| w as f64 > budget).count()
+        })
+    }
+}
+
+/// The positions in `weights`, ascending, whose sum stays within `share` of
+/// the total, each taken in order when it still fits: one that does not
+/// keeps no later one out. Never `left_out`. When none fits, the lightest of
+/// several.
+fn fitting(weights: &[u64], share: f64, left_out: Option<usize>) -> Vec<usize> {
+    if weights.len() < 2 {
+        return Vec::new();
+    }
+    let mut room = (weights.iter().sum::<u64>() as f64 * share) as u64;
+    let mut kept = Vec::new();
+    for (at, &weight) in weights.iter().enumerate() {
+        if Some(at) != left_out && weight <= room {
+            room -= weight;
+            kept.push(at);
+        }
+    }
+    if kept.is_empty() {
+        kept.extend(
+            (0..weights.len())
+                .filter(|&at| Some(at) != left_out)
+                .min_by_key(|&at| weights[at]),
+        );
+    }
+    kept
+}
+
+/// Whether `error`, from executing a frame in an overlay, is one of the
+/// per-frame caps members execute it under too, rather than something this
+/// node lacks.
+fn refused_by_a_cap(error: &str) -> bool {
+    error.contains(" limit") || error.contains("budget exceeded")
 }
 
 fn unavailable(message: &str) -> QuilError {
@@ -213,6 +300,10 @@ pub struct GlobalParentExecutor {
     authenticated: std::sync::Mutex<AuthenticatedAncestors>,
     /// Used and replaced only under the execution lease.
     executed: std::sync::Mutex<Option<ExecutedAncestry>>,
+    /// How often the aim of a trimmed proposal is halved: once more after
+    /// each proposal that was still past the budget when trimmed, and so
+    /// went out empty; none once a proposal fits as collected.
+    trim_halvings: Arc<std::sync::atomic::AtomicU32>,
     /// Highest frame whose certified finalization waits to be published here
     /// ([`Self::note_finalized`]).
     finalized: std::sync::atomic::AtomicU64,
@@ -372,6 +463,8 @@ pub(crate) struct PreparedGlobalParent {
     started: Instant,
     max_elapsed: Duration,
     limits: GlobalParentLimits,
+    /// The executor's ([`GlobalParentExecutor`]).
+    trim_halvings: Arc<std::sync::atomic::AtomicU32>,
     /// The parent is a certified canonical head without a receipt (an older
     /// store); a child's certificate authenticates its state before publication.
     receipt_less_base: bool,
@@ -488,27 +581,45 @@ impl PreparedGlobalParent {
                 break;
             }
             let Some(excess) = self.write_excess(&frame) else {
+                if proof == 1 {
+                    self.trim_halvings.store(0, Ordering::Relaxed);
+                }
                 break;
             };
-            let limit = if proof + 1 < MAX_PROPOSAL_PROOFS {
-                ((carried as f64 * excess.fits * 0.9) as usize).min(carried - 1)
+            let halvings = self.trim_halvings.load(Ordering::Relaxed);
+            let kept = if proof + 1 < MAX_PROPOSAL_PROOFS {
+                excess.fitting(halvings)
             } else {
-                0
+                self.trim_halvings
+                    .store((halvings + 1).min(MAX_TRIM_HALVINGS), Ordering::Relaxed);
+                Vec::new()
             };
+            let messages: Vec<Vec<u8>> = frame
+                .requests
+                .iter()
+                .map(|bundle| canonical_request(bundle, header.frame_number + 1))
+                .collect();
+            let heaviest = excess.heaviest().map(|at| &messages[at]);
             let budget = self.limits.branch.execution.state.overlay;
             tracing::warn!(
                 frame = header.frame_number + 1,
                 rank = self.context.view,
                 carried,
-                limit,
+                kept = kept.len(),
                 delta_bytes = excess.delta_bytes,
                 max_delta_bytes = budget.max_delta_bytes,
                 delta_entries = excess.delta_entries,
                 max_delta_entries = budget.max_delta_entries,
-                check = "no action: the deferred messages stay pending for a later frame; report repeats",
-                "GLOBAL proposal exceeds one frame's write budget; proving it again with fewer messages",
+                refused_by = %excess.refused_by,
+                past_budget_alone = excess.past_budget_alone(),
+                heaviest = %heaviest.map_or(String::new(), |raw| crate::execution_summary::bundle_kind(raw)),
+                heaviest_hash = %heaviest.map_or(String::new(), |raw| {
+                    hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(raw)[..8])
+                }),
+                check = "no action: the messages left out stay pending for a later frame; report repeats, with the heaviest message",
+                "GLOBAL proposal exceeds one frame's write budget; proving it again with the messages that fit",
             );
-            leader.limit_messages(limit);
+            leader.carry_only(kept.iter().map(|&at| messages[at].as_slice()));
             self.check()?;
             state = prove()?;
         }
@@ -520,8 +631,8 @@ impl PreparedGlobalParent {
     /// budget, executed in a child of this branch; `None` when it fits or
     /// the trial could not tell (the frame is then proposed as proved).
     /// Measured above the executed ancestry, the delta leaves out rewrites
-    /// of keys it holds, which the margin of [`Self::prove`] covers. A
-    /// trial refused by the ancestry's own cap fits nothing.
+    /// of keys it holds, which [`TRIM_MARGIN`] covers. Any cap that refuses
+    /// the trial refuses the frame to members executing it as a parent.
     fn write_excess(&self, frame: &GlobalFrame) -> Option<WriteExcess> {
         let budget = self.limits.branch.execution.state.overlay;
         let before = self.branch.storage_usage();
@@ -533,30 +644,32 @@ impl PreparedGlobalParent {
                 .put_global_clock_frame(frame, txn.as_ref())
                 .map_err(|e| e.to_string())?;
             txn.commit().map_err(|e| e.to_string())?;
-            trial.materialize(frame).map_err(|e| e.to_string())?;
-            Ok(trial.storage_usage())
+            trial.materialize(frame).map_err(|e| e.to_string())
         });
-        match outcome {
-            Ok(after) => {
-                let delta_bytes = after.delta_bytes.saturating_sub(before.delta_bytes);
-                let delta_entries = after.delta_entries.saturating_sub(before.delta_entries);
-                (delta_bytes > budget.max_delta_bytes || delta_entries > budget.max_delta_entries)
-                    .then(|| WriteExcess {
-                        delta_bytes,
-                        delta_entries,
-                        fits: (budget.max_delta_bytes as f64 / delta_bytes.max(1) as f64)
-                            .min(budget.max_delta_entries as f64 / delta_entries.max(1) as f64),
-                    })
-            }
-            Err(error) if error.contains("overlay delta") => {
-                let ancestry = self.limits.ancestry_branch().execution.state.overlay;
-                Some(WriteExcess {
-                    delta_bytes: ancestry.max_delta_bytes.saturating_sub(before.delta_bytes),
-                    delta_entries: ancestry
-                        .max_delta_entries
-                        .saturating_sub(before.delta_entries),
-                    fits: 0.0,
-                })
+        let after = trial.as_ref().map_or(before, |trial| trial.storage_usage());
+        let delta_bytes = after.delta_bytes.saturating_sub(before.delta_bytes);
+        let delta_entries = after.delta_entries.saturating_sub(before.delta_entries);
+        let (bytes_fit, entries_fit) = (
+            budget.max_delta_bytes as f64 / delta_bytes.max(1) as f64,
+            budget.max_delta_entries as f64 / delta_entries.max(1) as f64,
+        );
+        let (fits, refused_by, by_entries) = match outcome {
+            Ok(_) if bytes_fit >= 1.0 && entries_fit >= 1.0 => return None,
+            Ok(_) => (
+                Some(bytes_fit.min(entries_fit)),
+                String::new(),
+                entries_fit < bytes_fit,
+            ),
+            // A store error can hide the cap behind it, which leaves the
+            // overlay failed.
+            Err(error)
+                if refused_by_a_cap(&error)
+                    || trial
+                        .as_ref()
+                        .is_ok_and(|trial| !trial.execution().overlay().execution_healthy()) =>
+            {
+                let by_entries = error.contains("entry limit");
+                (None, error, by_entries)
             }
             Err(error) => {
                 tracing::debug!(
@@ -564,10 +677,48 @@ impl PreparedGlobalParent {
                     %error,
                     "GLOBAL proposal write trial failed; proposing it as proved",
                 );
-                None
+                return None;
             }
-        }
+        };
+        let writes = trial
+            .as_ref()
+            .map_or(Vec::new(), |trial| trial.bundle_writes());
+        let weights = frame
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(at, bundle)| {
+                let staged = writes.get(at).copied().unwrap_or_default();
+                if by_entries {
+                    staged.count.saturating_add(1)
+                } else {
+                    // The frame's own record holds the message.
+                    (prost::Message::encoded_len(bundle) as u64)
+                        .saturating_add(staged.bytes)
+                        .saturating_add(staged.count.saturating_mul(STAGED_WRITE_BYTES))
+                }
+            })
+            .collect();
+        let stopped_at = trial
+            .as_ref()
+            .ok()
+            .and_then(|trial| trial.stopped_at(frame.requests.len()));
+        Some(WriteExcess {
+            delta_bytes,
+            delta_entries,
+            fits,
+            refused_by,
+            weights,
+            stopped_at,
+        })
     }
+}
+
+/// `bundle` as the mempool holds it; empty when it does not encode, which
+/// matches no message.
+fn canonical_request(bundle: &quil_types::proto::global::MessageBundle, frame: u64) -> Vec<u8> {
+    crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(bundle, Some(frame))
+        .unwrap_or_default()
 }
 
 impl GlobalParentExecutor {
@@ -910,6 +1061,7 @@ impl GlobalParentExecutor {
             active: Arc::new(AtomicBool::new(false)),
             authenticated: Default::default(),
             executed: Default::default(),
+            trim_halvings: Default::default(),
             finalized: std::sync::atomic::AtomicU64::new(0),
             ingest: Default::default(),
             #[cfg(test)]
@@ -1364,6 +1516,7 @@ impl GlobalParentExecutor {
             started,
             max_elapsed: self.limits.max_elapsed,
             limits: self.limits,
+            trim_halvings: self.trim_halvings.clone(),
             receipt_less_base,
             receipted_base,
             #[cfg(test)]
@@ -1560,5 +1713,58 @@ mod authenticated_ancestor_tests {
         );
         let bytes: usize = kept.frames.iter().map(|(_, _, bytes)| bytes).sum();
         assert_eq!(kept.bytes, bytes);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::{fitting, WriteExcess};
+
+    #[test]
+    fn a_message_that_does_not_fit_keeps_no_later_one_out() {
+        assert_eq!(fitting(&[100, 1, 1, 100, 1], 0.1, None), [1, 2, 4]);
+        assert_eq!(fitting(&[10, 10, 10, 10], 0.5, None), [0, 1]);
+    }
+
+    #[test]
+    fn when_none_fits_the_lightest_of_several_is_tried() {
+        assert_eq!(
+            fitting(&[9, 5, 7], 0.01, None),
+            [1],
+            "LIGHTEST: none was tried"
+        );
+        assert_eq!(fitting(&[9, 5, 7], 0.01, Some(1)), [2]);
+        assert!(fitting(&[5], 0.9, None).is_empty());
+        assert!(fitting(&[], 0.9, None).is_empty());
+    }
+
+    fn refused(weights: &[u64], stopped_at: Option<usize>) -> WriteExcess {
+        WriteExcess {
+            delta_bytes: 0,
+            delta_entries: 0,
+            fits: None,
+            refused_by: "overlay record byte limit".into(),
+            weights: weights.to_vec(),
+            stopped_at,
+        }
+    }
+
+    #[test]
+    fn a_refused_trial_leaves_the_heaviest_out_even_where_it_fits() {
+        assert_eq!(fitting(&[4, 3, 3, 3], 0.5, None), [0]);
+        assert_eq!(
+            refused(&[4, 3, 3, 3], None).fitting(0),
+            [1, 2],
+            "REFUSED-HEAVIEST: it was kept"
+        );
+    }
+
+    #[test]
+    fn a_refused_trial_leaves_out_the_message_that_met_the_cap() {
+        assert_eq!(
+            refused(&[9, 1, 1], Some(1)).fitting(0),
+            [2],
+            "MET-CAP: the message that met the cap was kept"
+        );
     }
 }

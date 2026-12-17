@@ -864,20 +864,24 @@ pub struct GlobalLeaderProvider {
     /// or below both ([`release_applied`]). `None` for a leader over the
     /// mempool itself.
     mempool: Option<(Arc<MessageCollector>, u64)>,
-    /// At most this many messages ride the proposal
-    /// ([`Self::limit_messages`]); `usize::MAX` for no limit.
-    message_limit: std::sync::atomic::AtomicUsize,
+    /// The only messages that may ride the proposal, by hash
+    /// ([`Self::carry_only`]); `None` for no restriction.
+    carried_only: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>>,
 }
 
 impl GlobalLeaderProvider {
-    /// Prove later proposals with at most the first `limit` of the messages
-    /// they would carry. The rest are not refused: they stay pending, in
-    /// this leader's copy and the public mempool, for a later frame. The
-    /// selected-parent executor trims a proposal whose execution would
-    /// exceed the per-frame write budget parent execution allows.
-    pub(crate) fn limit_messages(&self, limit: usize) {
-        self.message_limit
-            .store(limit, std::sync::atomic::Ordering::Relaxed);
+    /// Prove later proposals with no message but those of `messages`
+    /// (canonical bytes), in the order they would ride. The rest are not
+    /// refused: they stay pending, in this leader's copy and the public
+    /// mempool, for a later frame. The selected-parent executor trims a
+    /// proposal whose execution would exceed the per-frame write budget
+    /// parent execution allows.
+    pub(crate) fn carry_only<'a>(&self, messages: impl IntoIterator<Item = &'a [u8]>) {
+        let hashes = messages
+            .into_iter()
+            .map(|raw| Sha256::digest(raw).into())
+            .collect();
+        *self.carried_only.lock().unwrap() = Some(hashes);
     }
 
     pub(crate) fn matches_execution_source(
@@ -1028,7 +1032,7 @@ impl GlobalLeaderProvider {
             proof_settlement: None,
             pool: None,
             mempool: None,
-            message_limit: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            carried_only: std::sync::Mutex::new(None),
         }
     }
 
@@ -2189,21 +2193,19 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
             }
             None => handoff.first_copies(),
         };
-        // A trimmed proposal carries the leading messages only; the order
-        // above keeps what rides first and capacity last.
+        // A trimmed proposal carries the messages chosen to fit, in the
+        // order above.
         let mut messages = messages;
-        let limit = self
-            .message_limit
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if messages.len() > limit {
+        if let Some(only) = self.carried_only.lock().unwrap().as_ref() {
+            let offered = messages.len();
+            messages.retain(|raw| only.contains(&<[u8; 32]>::from(Sha256::digest(raw))));
             tracing::debug!(
                 frame = frame_number,
                 rank,
-                carried = limit,
-                deferred = messages.len() - limit,
+                carried = messages.len(),
+                deferred = offered - messages.len(),
                 "GLOBAL proposal trimmed to its write budget; the rest stay pending",
             );
-            messages.truncate(limit);
         }
 
         match &self.pool {

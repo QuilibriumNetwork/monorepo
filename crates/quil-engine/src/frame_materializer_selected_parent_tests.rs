@@ -2794,6 +2794,47 @@ fn a_proposal_past_the_record_cap_is_trimmed_to_one_members_execute() {
     assert_eq!(rig.collector.collect_for_rank(1), raw);
 }
 
+/// What a frame writes besides its messages makes each message's estimated
+/// part too large, so a trimmed proposal can still be past the budget and
+/// go out empty. The next one aims lower, until one carries what fits.
+#[test]
+fn a_proposal_still_past_the_budget_when_trimmed_aims_lower_the_next_time() {
+    let bundles: [&[usize]; 8] = [&[0]; 8];
+    let (rig, raw) = rig_with_paid_bundles(&bundles);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    // What a frame of the first message, of the first two and of all writes.
+    let mut writes = Vec::new();
+    for (at, message) in raw.iter().enumerate() {
+        assert!(rig.collector.add_message(1, message.clone()));
+        if [1, 2, raw.len()].contains(&(at + 1)) {
+            let frame = proposed_frame(&rig, &rig.executor, &parent);
+            assert_eq!(carried(&frame.requests), raw[..=at]);
+            writes.push(writes_of(&rig, &parent, &frame).0);
+        }
+    }
+    let (one, two, all) = (writes[0], writes[1], writes[2]);
+    // One message fits and two do not, though by their parts of the whole
+    // frame's writes two do.
+    let cap = two - two / 20;
+    eprintln!("REACH one {one}, two {two}, all {all}, cap {cap}");
+    assert!(one <= cap, "one message fits");
+    let capped = Arc::new(capped_executor(&rig, cap));
+    let counts: Vec<usize> = (0..4)
+        .map(|_| {
+            let frame = proposed_frame(&rig, &capped, &parent);
+            assert!(writes_of(&rig, &parent, &frame).0 <= cap);
+            frame.requests.len()
+        })
+        .collect();
+    eprintln!("REACH carried {counts:?}");
+    assert_eq!(counts[0], 0, "the first trim is still past the budget");
+    assert!(
+        counts[3] > 0,
+        "TRIM-AIM: every proposal stayed empty although a message fits"
+    );
+}
+
 fn certify(frame: &mut GlobalFrame, signer: &quil_crypto::FalconSigner, epoch: u64) {
     certify_parent(frame, signer, epoch, 0);
 }
@@ -3570,5 +3611,57 @@ fn a_branch_leader_takes_a_proof_its_base_applied_from_the_mempool() {
         rig.collector.total_pending(),
         0,
         "BRANCH-RELEASE: a proof of a seal the executed base applied stayed in the mempool"
+    );
+}
+
+/// A cap met while a message executes names that message, whose writes the
+/// trial could not measure; a frame that ends names none.
+#[test]
+fn a_stopped_execution_names_the_message_that_met_the_cap() {
+    let many = [0usize; 24];
+    let bundles: [&[usize]; 3] = [&[200_000], &many, &[0]];
+    let (rig, raw) = rig_with_paid_bundles(&bundles);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), raw);
+    let on_parent = |max_read_operations| {
+        let mut capped = limits();
+        capped.execution.state.overlay.max_read_operations = max_read_operations;
+        let mut branch = rig.source.capture_execution_branch(capped).unwrap();
+        let clock = branch.execution().clock_store().clone();
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(&parent, txn.as_ref()).unwrap();
+        clock.put_global_clock_frame(&full, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        branch.materialize(&parent).unwrap();
+        branch
+    };
+    let mut whole = on_parent(10_000_000);
+    let before = whole.storage_usage().read_operations;
+    whole.materialize(&full).unwrap();
+    assert_eq!(whole.stopped_at(full.requests.len()), None);
+    assert_eq!(whole.bundle_writes().len(), full.requests.len());
+    let reads = whole.storage_usage().read_operations - before;
+    // Execution reads as each message runs, the second one most; the flush
+    // at the frame's end reads too, and stops inside none.
+    let stops: Vec<_> = (1..16)
+        .map(|part| {
+            let mut branch = on_parent(before + reads * part / 16);
+            let error = branch.materialize(&full).unwrap_err().to_string();
+            assert!(error.contains(" limit"), "{error}");
+            let stopped = branch.stopped_at(full.requests.len());
+            if let Some(at) = stopped {
+                assert_eq!(branch.bundle_writes().len(), at);
+            }
+            stopped
+        })
+        .collect();
+    assert!(
+        stops.contains(&Some(1)),
+        "STOPPED-AT: no cap named the message that met it: {reads} reads, {stops:?}"
     );
 }

@@ -306,6 +306,50 @@ pub fn commit_lock_wait_on_this_thread() -> std::time::Duration {
     COMMIT_LOCK_WAIT.with(std::cell::Cell::get)
 }
 
+/// Mutations staged in a CRDT, and the bytes of their ids and values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagedWrites {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+impl StagedWrites {
+    /// What was staged since `earlier`.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            count: self.count.saturating_sub(earlier.count),
+            bytes: self.bytes.saturating_sub(earlier.bytes),
+        }
+    }
+}
+
+thread_local! {
+    static STAGED_WRITES: std::cell::Cell<StagedWrites> =
+        const { std::cell::Cell::new(StagedWrites { count: 0, bytes: 0 }) };
+}
+
+/// What this thread has staged, in total, in any CRDT. The difference across
+/// the execution of one message is what that message wrote.
+pub fn staged_writes_on_this_thread() -> StagedWrites {
+    STAGED_WRITES.with(std::cell::Cell::get)
+}
+
+fn note_staged_writes(mutations: &[Mutation<'_>]) {
+    let mut staged = staged_writes_on_this_thread();
+    for mutation in mutations {
+        let bytes = match mutation {
+            Mutation::AddVertex(_, data) | Mutation::AddHyperedge(_, data) => 64 + data.len(),
+            Mutation::RemoveVertex(_) | Mutation::RemoveHyperedge(_) => 64,
+            Mutation::Record(record) => {
+                record.key.len() + record.value.as_ref().map_or(0, |value| value.len())
+            }
+        };
+        staged.count = staged.count.saturating_add(1);
+        staged.bytes = staged.bytes.saturating_add(bytes as u64);
+    }
+    STAGED_WRITES.with(|total| total.set(staged));
+}
+
 /// A held [`CommitLock`]; its release is counted before the lock is free.
 pub(crate) struct CommitGuard<'a> {
     _guard: std::sync::MutexGuard<'a, ()>,
@@ -2706,6 +2750,7 @@ impl HypergraphCrdt {
         }
         metadata.extend(next_metadata);
         records.extend(prepared.records);
+        note_staged_writes(mutations);
         Ok(())
     }
 
