@@ -838,9 +838,9 @@ pub enum ViewWait {
     Synced,
     /// The frame is before its window, where nothing is sent: a wait
     /// begun is left as it is. The frame a seat's check runs at can fall
-    /// back (an app frame's GLOBAL anchor, the stored GLOBAL head, behind
-    /// a GLOBAL frame received), so only the view or an unpulled registry
-    /// ends a wait.
+    /// back where its engine is started again (the stored GLOBAL head,
+    /// behind a GLOBAL frame received), so only the view or an unpulled
+    /// registry ends a wait.
     Before,
     /// It waits for a pull whose view reaches its window's start.
     Held,

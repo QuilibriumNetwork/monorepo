@@ -4105,6 +4105,7 @@ impl AppConsensusEngine {
             prover_registry: self.prover_registry.clone(),
             kv_db: self.kv_db.clone(),
             hypergraph: self.hypergraph.clone(),
+            checks: self.storage_epoch_checks.clone(),
         }
     }
 
@@ -4198,6 +4199,7 @@ struct StorageEpochCheck {
     prover_registry: Arc<dyn ProverRegistry>,
     kv_db: Option<Arc<dyn quil_types::store::KvDb>>,
     hypergraph: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
+    checks: Arc<crate::storage_epoch_check::Checks>,
 }
 
 impl StorageEpochCheck {
@@ -4330,9 +4332,12 @@ impl StorageEpochCheck {
     /// into its window, then goes alone, and again every few GLOBAL frames
     /// until GLOBAL records it (`storage_epoch_batch::settlement_due`).
     /// Proving runs in the background, and a proof GLOBAL does not record is
-    /// proven and sent again later.
+    /// proven and sent again later. Asked at a frame below one this engine
+    /// checked, it decides on the later
+    /// (`crate::storage_epoch_check::Checks::advance`).
     fn prove_storage_epoch_if_due(&self, global_frame_number: u64) {
         let _probe = probe::section(probe::Section::StorageEpochProofCheck);
+        let global_frame_number = self.checks.advance(global_frame_number);
         if let (Some(global), Some(publish), Ok(member)) = (
             self.global_hypergraph.as_ref(),
             self.coverage_publish.as_ref(),
