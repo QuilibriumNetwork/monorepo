@@ -96,6 +96,31 @@ fn by(mc: &MessageCollector, rank: u64, data: Vec<u8>, peer: &[u8]) -> SubmitOut
     mc.add_message_outcome_by(rank, data, Provenance::Other, peer)
 }
 
+/// `data` from `peer`, an active prover.
+fn by_prover(mc: &MessageCollector, rank: u64, data: Vec<u8>, peer: &[u8]) -> SubmitOutcome {
+    mc.add_message_outcome_by(rank, data, Provenance::Prover, peer)
+}
+
+/// How many capacity messages `mc` holds: in all, in the part for senders
+/// that are no known active prover, and in the share of `peer`.
+fn capacity_held(mc: &MessageCollector, peer: &[u8]) -> [usize; 3] {
+    let share = capacity_share(&MEMBER, Sender::Peer(peer));
+    let held = mc
+        .buffers
+        .read()
+        .unwrap()
+        .values()
+        .fold([0; 3], |[all, others, own], b| {
+            [
+                all + b.shares.capacity.0,
+                others + b.shares.other_capacity.0,
+                own + b.sender_capacity(&share).0,
+            ]
+        });
+    eprintln!("REACH capacity-held {held:?}");
+    held
+}
+
 /// Every message `mc` holds.
 fn held(mc: &MessageCollector) -> Vec<Vec<u8>> {
     let buffers = mc.buffers.read().unwrap();
@@ -121,12 +146,13 @@ fn accounts(mc: &MessageCollector) -> Vec<String> {
             let carried: BTreeMap<_, _> = s.carried.iter().collect();
             let precommits: BTreeSet<_> = s.precommits.keys().collect();
             format!(
-                "rank {rank}: {} messages of {} bytes; seen {seen:?}; capacity {:?}, unreserved \
-                 {:?}, members {members:?}; senders {senders:?}, carried {carried:?} {:?}; \
+                "rank {rank}: {} messages of {} bytes; seen {seen:?}; capacity {:?}, others' {:?}, \
+                 unreserved {:?}, members {members:?}; senders {senders:?}, carried {carried:?} {:?}; \
                  precommits {precommits:?}",
                 b.len(),
                 b.bytes,
                 s.capacity,
+                s.other_capacity,
                 s.unreserved,
                 s.carried_total,
             )
@@ -538,4 +564,227 @@ fn a_caller_is_told_when_a_copy_has_signatures_checked() {
         spent,
         "looking costs no check"
     );
+}
+
+/// A genuine copy an outsider delivered first stays, and goes to the prover
+/// once that sends its own, signed at another frame: to its share, and ahead
+/// of other senders' in a proposal.
+#[test]
+fn a_provers_copy_takes_over_an_outsiders_older_one() {
+    let (mc, checks) = global(106);
+    let waiting = precommit_of(2, 100, SIGNED);
+    let first = signed(100);
+    for data in [&waiting, &first] {
+        assert_eq!(
+            by(&mc, 1, data.clone(), b"other"),
+            SubmitOutcome::Accepted,
+            "premise"
+        );
+    }
+    assert_eq!(
+        by_prover(&mc, 2, signed(106), b"member"),
+        SubmitOutcome::Duplicate
+    );
+    assert_eq!(
+        capacity_held(&mc, b"member"),
+        [2, 1, 1],
+        "PRECOMMIT-OUTSIDER-FIRST: an outsider's older copy kept a prover's precommit in its share"
+    );
+    let taken = mc
+        .snapshot_for_proposal(2, 8 << 20, 1000, Some(107), &[])
+        .unwrap();
+    assert!(
+        taken.iter().map(|(data, _)| data).eq([&first, &waiting]),
+        "PRECOMMIT-OUTSIDER-FIRST: a proposal takes another sender's message ahead of the prover's"
+    );
+    // The held copy's check is the one counted, and is remembered.
+    by_prover(&mc, 2, signed(107), b"member");
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+}
+
+/// The other way round the outsider's copy changes nothing.
+#[test]
+fn an_outsiders_later_copy_leaves_the_provers_in_its_share() {
+    let (mc, _) = global(106);
+    let own = signed(106);
+    assert_eq!(
+        by_prover(&mc, 1, own.clone(), b"member"),
+        SubmitOutcome::Accepted
+    );
+    for copy in [signed(100), signed(107), own.clone()] {
+        assert_eq!(by(&mc, 1, copy, b"other"), SubmitOutcome::Duplicate);
+    }
+    assert_eq!(
+        (capacity_held(&mc, b"member"), held(&mc)),
+        ([1, 0, 1], vec![own]),
+        "PRECOMMIT-PROVER-FIRST: an outsider's copy took a prover's precommit out of its share"
+    );
+}
+
+/// An outsider's forged copy ends nowhere, in either order: the prover's own
+/// is held, in its share.
+#[test]
+fn an_outsiders_forged_copy_leaves_the_prover_its_share() {
+    for forged_first in [true, false] {
+        let (mc, _) = global(106);
+        let own = signed(106);
+        if forged_first {
+            by(&mc, 1, forged(100, 2), b"other");
+        }
+        assert_eq!(
+            by_prover(&mc, 1, own.clone(), b"member"),
+            SubmitOutcome::Accepted
+        );
+        if !forged_first {
+            by(&mc, 1, forged(100, 2), b"other");
+        }
+        assert_eq!(
+            (capacity_held(&mc, b"member"), held(&mc)),
+            ([1, 0, 1], vec![own]),
+            "PRECOMMIT-FORGED-SHARE: forged first: {forged_first}"
+        );
+    }
+}
+
+/// A held copy not known to be signed goes to no prover for another copy:
+/// not one found forged, nor one filed while the prover's was checked.
+#[test]
+fn a_copy_not_known_to_be_signed_goes_to_no_prover() {
+    let (mc, _) = global(106);
+    by(&mc, 1, forged(106, 2), b"other");
+    assert_eq!(
+        by_prover(&mc, 1, forged(106, 3), b"member"),
+        SubmitOutcome::Duplicate
+    );
+    assert_eq!(
+        capacity_held(&mc, b"member"),
+        [1, 1, 0],
+        "PRECOMMIT-VOUCHED: a forged copy was charged to a prover that sent another"
+    );
+
+    let (mc, _) = global(106);
+    let inner = mc.clone();
+    set_file_gap_hook(Box::new(move || {
+        assert_eq!(
+            by(&inner, 1, forged(106, 2), b"other"),
+            SubmitOutcome::Accepted,
+            "premise"
+        );
+    }));
+    by_prover(&mc, 1, signed(106), b"member");
+    assert_eq!(
+        capacity_held(&mc, b"member"),
+        [1, 1, 0],
+        "PRECOMMIT-VOUCHED: an unchecked copy was charged to a prover that sent another"
+    );
+    // Sent again, the prover's own takes its place.
+    assert_eq!(
+        by_prover(&mc, 1, signed(106), b"member"),
+        SubmitOutcome::Accepted
+    );
+    assert_eq!(capacity_held(&mc, b"member"), [1, 0, 1]);
+}
+
+/// A prover whose share is full leaves the held copy where it is, and takes
+/// it over once its share has room.
+#[test]
+fn a_full_provers_share_leaves_the_outsiders_copy_held() {
+    let (mc, _) = global(106);
+    let full = CAPACITY_MESSAGES_PER_MEMBER;
+    let own: Vec<Vec<u8>> = (2..2 + full as u8)
+        .map(|sector| precommit_of(sector, 106, SIGNED))
+        .collect();
+    for data in &own {
+        assert_eq!(
+            by_prover(&mc, 1, data.clone(), b"member"),
+            SubmitOutcome::Accepted
+        );
+    }
+    let first = signed(100);
+    by(&mc, 1, first.clone(), b"other");
+    assert_eq!(
+        by_prover(&mc, 1, signed(106), b"member"),
+        SubmitOutcome::Duplicate
+    );
+    assert!(
+        capacity_held(&mc, b"member") == [full + 1, 1, full] && held(&mc).contains(&first),
+        "PRECOMMIT-SHARE-FULL: a full share took or lost the held copy"
+    );
+    mc.mark_finalized(&own[..1]);
+    by_prover(&mc, 1, signed(106), b"member");
+    assert_eq!(
+        capacity_held(&mc, b"member"),
+        [full, 0, full],
+        "PRECOMMIT-SHARE-ROOM: a prover's share with room again did not take its precommit"
+    );
+}
+
+/// Another prover that relays a member's precommit puts it in its own share,
+/// if that has room, and never takes it out of a prover's; an outsider's
+/// copy moves nothing.
+#[test]
+fn a_relaying_prover_takes_no_precommit_from_another() {
+    let (mc, _) = global(106);
+    by(&mc, 1, signed(100), b"other");
+    by(&mc, 1, signed(101), b"another");
+    assert_eq!(
+        capacity_held(&mc, b"other"),
+        [1, 1, 1],
+        "PRECOMMIT-OUTSIDERS: one outsider's copy moved another's"
+    );
+    by_prover(&mc, 1, signed(102), b"relay");
+    assert_eq!(
+        capacity_held(&mc, b"relay"),
+        [1, 0, 1],
+        "PRECOMMIT-RELAYED: a relayed precommit is not in the relaying prover's share"
+    );
+    by_prover(&mc, 1, signed(106), b"member");
+    assert_eq!(
+        capacity_held(&mc, b"relay"),
+        [1, 0, 1],
+        "PRECOMMIT-KEPT: a relaying prover took a precommit out of another's share"
+    );
+
+    let (mc, _) = global(106);
+    by_prover(&mc, 1, signed(106), b"member");
+    by_prover(&mc, 1, signed(102), b"relay");
+    assert_eq!(
+        capacity_held(&mc, b"member"),
+        [1, 0, 1],
+        "PRECOMMIT-KEPT: a relaying prover took a precommit out of its member's share"
+    );
+}
+
+/// The same precommit or certificate an outsider files while the prover's is
+/// admitted goes to the prover as one held before does, and is held once.
+#[test]
+fn a_copy_filed_during_admission_goes_to_the_prover() {
+    let certificate = super::capacity_share_tests::certificate();
+    for (data, rank) in [
+        (certificate.clone(), 2),
+        (certificate, 1),
+        (signed(106), 1),
+        (signed(106), 2),
+    ] {
+        let (mc, _) = global(106);
+        let (inner, between) = (mc.clone(), data.clone());
+        set_file_gap_hook(Box::new(move || {
+            assert_eq!(
+                by(&inner, rank, between, b"other"),
+                SubmitOutcome::Accepted,
+                "premise"
+            );
+        }));
+        let outcome = by_prover(&mc, 1, data, b"member");
+        let held = capacity_held(&mc, b"member");
+        assert_eq!(
+            held[0], 1,
+            "CAPACITY-RACE-ONCE: a message filed at rank {rank} meanwhile is held twice"
+        );
+        assert_eq!(
+            (outcome, held),
+            (SubmitOutcome::Duplicate, [1, 0, 1]),
+            "CAPACITY-RACE-PROMOTED: a message filed meanwhile stayed in the other sender's share"
+        );
+    }
 }

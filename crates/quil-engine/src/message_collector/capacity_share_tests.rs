@@ -45,6 +45,11 @@ fn capacity(member: u32, sector: u8, proof_len: usize) -> Vec<u8> {
     .unwrap()
 }
 
+/// One member's certificate.
+pub(super) fn certificate() -> Vec<u8> {
+    capacity(1, 1, CERTIFICATE)
+}
+
 /// A collector keeping class shares, as the GLOBAL one does.
 fn collector() -> MessageCollector {
     let mc = MessageCollector::new();

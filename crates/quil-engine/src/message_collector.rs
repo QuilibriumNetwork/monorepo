@@ -2873,20 +2873,15 @@ impl RankBuffer {
             .is_some_and(|held| held.capacity.is_some() && !held.prover)
     }
 
-    /// `message`, an active prover's copy of a capacity message held from
-    /// another sender: charge the held one to the prover, if its share has
-    /// room. Left as it was, whoever sent a prover's message first would
-    /// keep it in other senders' half of the share and of a proposal.
-    fn promote_capacity(&mut self, message: &CollectedMessage) {
-        let Some(share) = message.capacity.as_ref().map(|parts| parts.share) else {
-            return;
-        };
-        if !self.holds_other_capacity(&message.hash)
-            || self.sender_capacity_full(&share, message.data.len())
-        {
+    /// Charge the held capacity message with `key` to the active prover's
+    /// share `share`, if only other senders delivered it and that share has
+    /// room. Without room it stays held as it was.
+    fn promote_capacity(&mut self, key: &[u8; 32], share: [u8; 32]) {
+        let full = |held| self.sender_capacity_full(&share, held);
+        if !self.holds_other_capacity(key) || self.held_len(key).is_none_or(full) {
             return;
         }
-        let held = self.seen.get(&message.hash);
+        let held = self.seen.get(key);
         let Some(held) = held.and_then(|arrival| self.messages.get_mut(arrival)) else {
             return;
         };
@@ -4115,7 +4110,8 @@ pub struct MessageCollector {
     /// Whether a message's precommit is signed
     /// ([`Self::set_precommit_signed`]).
     precommit_signed: std::sync::OnceLock<precommit_copy::PrecommitSigned>,
-    /// The precommit copies each sender had checked in vain.
+    /// The signature checks each sender's precommit copies caused, whatever
+    /// they found.
     copy_checks: std::sync::Mutex<precommit_copy::CopyChecks>,
 }
 
@@ -5937,10 +5933,9 @@ impl MessageCollector {
                 message.refused = held_refused(&buffers, &message.hash);
                 return self.promote_seal(&mut buffers, &message, sender);
             }
-            if other_capacity && self.class_shares() {
-                for buffer in self.buffers.write().unwrap().values_mut() {
-                    buffer.promote_capacity(&message);
-                }
+            if other_capacity {
+                let mut buffers = self.buffers.write().unwrap();
+                self.promote_capacity(&mut buffers, &message.hash, &message);
             }
             // A copy every held copy of which is vouched for changes nothing.
             if message.vouched && unvouched {
@@ -6150,6 +6145,11 @@ impl MessageCollector {
             vouch_held(&mut buffers, &message);
             return SubmitOutcome::Duplicate;
         }
+        // The same for a capacity message.
+        if message.capacity.is_some() && buffers.values().any(|b| b.contains(&message.hash)) {
+            self.promote_capacity(&mut buffers, &message.hash, &message);
+            return SubmitOutcome::Duplicate;
+        }
         // Another copy of a precommit held: GLOBAL records one, so this adds
         // nothing unless it is signed and the held one is not known to be, or
         // is too old ([`precommit_copy`]). Then it takes the held one's place,
@@ -6355,6 +6355,28 @@ impl MessageCollector {
                     displaced.put_back(&mut buffers);
                 }
                 SubmitOutcome::Filtered(Refusal::RankFull)
+            }
+        }
+    }
+
+    /// `message` came while the capacity message with `key` is held: the same
+    /// bytes, or a copy of its precommit known to be signed. From an active
+    /// prover it takes the held one into that prover's share
+    /// ([`RankBuffer::promote_capacity`]). Left as it was, whoever sent a
+    /// prover's message first would keep it in other senders' half of the
+    /// share and of a proposal.
+    fn promote_capacity(
+        &self,
+        buffers: &mut HashMap<u64, RankBuffer>,
+        key: &[u8; 32],
+        message: &CollectedMessage,
+    ) {
+        let Some(parts) = message.capacity.as_ref() else {
+            return;
+        };
+        if message.prover && self.class_shares() {
+            for buffer in buffers.values_mut() {
+                buffer.promote_capacity(key, parts.share);
             }
         }
     }

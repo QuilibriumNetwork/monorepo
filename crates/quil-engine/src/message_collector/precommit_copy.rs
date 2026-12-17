@@ -3,7 +3,9 @@
 //! ([`precommit_identity`]), and which precommit a message is leaves out its
 //! signature, which nothing checks before a proposal. A held copy therefore
 //! keeps another out only while it is known to be signed and not too old:
-//! otherwise a signed newcomer takes its place.
+//! otherwise a signed newcomer takes its place. One that stays moves to the
+//! share of an active prover that sends another copy, so who sent a precommit
+//! first does not decide whose share it is in.
 use super::*;
 
 /// The precommit a bundle of one carries.
@@ -239,8 +241,11 @@ impl MessageCollector {
 
     /// Take out the held copy of `message`'s precommit for `message`, if
     /// [`Self::check_copies`] found it signed: `Err` if the held one stays,
-    /// `Ok(None)` if none is held. Run under the buffers' lock, where another
-    /// copy may have come since that check.
+    /// `Ok(None)` if none is held. A held one known to be signed and not too
+    /// old stays, and goes to `message`'s sender if that is an active prover
+    /// ([`Self::promote_capacity`]).
+    /// Run under the buffers' lock, where another copy may have come since
+    /// that check.
     pub(super) fn displace_copy(
         &self,
         buffers: &mut HashMap<u64, RankBuffer>,
@@ -252,12 +257,14 @@ impl MessageCollector {
         let Some((rank, copy)) = held_copy(buffers, &new.identity) else {
             return Ok(None);
         };
-        let next = self.next_seal_frame();
-        let stays = precommit_of(copy).is_none_or(|held| new.kept_out_by(held, next));
-        if !new.signed() || new.late(next) || stays {
+        let (key, next) = (copy.hash, self.next_seal_frame());
+        if precommit_of(copy).is_some_and(|held| new.kept_out_by(held, next)) {
+            self.promote_capacity(buffers, &key, message);
             return Err(SubmitOutcome::Duplicate);
         }
-        let key = copy.hash;
+        if !new.signed() || new.late(next) {
+            return Err(SubmitOutcome::Duplicate);
+        }
         Ok(buffers.get_mut(&rank).and_then(|buffer| {
             let arrival = *buffer.seen.get(&key)?;
             let message = buffer.take(&key)?;
