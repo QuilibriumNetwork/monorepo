@@ -1869,8 +1869,8 @@ impl MirrorRefusals {
     }
 }
 
-/// Admits a GLOBAL_PROVER message: a capacity message is charged to its
-/// member's share from the message's signer, or its direct sender.
+/// Admits a GLOBAL_PROVER message: a capacity message is charged to the
+/// share of the message's signer, or its direct sender.
 pub(super) fn admit_prover_message(
     collector: &quil_engine::message_collector::MessageCollector,
     rank: u64,
@@ -3877,10 +3877,15 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                 // relayed prover messages were never collected.
                                 let current_rank = cf_for_recv.effective_rank();
                                 // Shard frames are verified before they are
-                                // held: off this loop.
-                                if mc_for_recv.requires_verification(&received.data) {
+                                // held, and a copy of a held precommit has
+                                // signatures checked: off this loop.
+                                if mc_for_recv
+                                    .requires_verification_by(&received.data, &received.from)
+                                {
                                     // At most SHARD_FRAME_VERIFY_TASKS wait on the
-                                    // blocking pool; the sender's relays cover a drop.
+                                    // blocking pool; the sender's relays cover a
+                                    // dropped frame, its member's resend a
+                                    // dropped precommit.
                                     if let Some(permit) = SHARD_FRAME_VERIFY_TASKS.try_enter() {
                                         let (collector, message) = (mc_for_recv.clone(), received.clone());
                                         // Only an active prover's message may have a

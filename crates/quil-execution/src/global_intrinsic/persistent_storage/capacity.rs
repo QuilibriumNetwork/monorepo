@@ -216,6 +216,60 @@ pub(super) fn decode_pending(
     }))
 }
 
+/// Whether the member `message`, a precommit, names signed it, by the key
+/// `state` holds for that member.
+fn signed_by_member(
+    state: &HypergraphState,
+    message: &CapacityMessage,
+    keys: &dyn quil_types::crypto::KeyManager,
+) -> Result<bool> {
+    if message.signature.len() > 2048 {
+        return Ok(false);
+    }
+    let va = crate::hypergraph_state::vertex_adds_discriminator()?;
+    let blob = state
+        .get(&GLOBAL_INTRINSIC_ADDRESS, &message.member, &va)?
+        .ok_or_else(|| {
+            QuilError::InvalidArgument("capacity certificate: unregistered member".into())
+        })?;
+    let tree = crate::prover_registry::rebuild_vertex_tree_from_blob(&blob);
+    super::super::verify::verify_addressed_bls(
+        &message.member,
+        &message.signature,
+        &tree,
+        &message.signing_message(),
+        &capacity_domain()?,
+        keys,
+        "sector precommit",
+    )
+}
+
+/// Whether a GLOBAL message is a bundle of one precommit signed by the
+/// member it names. False for any other message, one it cannot read, or a
+/// member `state` holds no key for.
+pub fn precommit_signed(
+    state: &HypergraphState,
+    message: &[u8],
+    keys: &dyn quil_types::crypto::KeyManager,
+) -> bool {
+    use super::super::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF;
+    let Ok(bundle) = crate::message_envelope::CanonicalMessageBundle::from_canonical_bytes(message)
+    else {
+        return false;
+    };
+    let [Some(request)] = bundle.requests.as_slice() else {
+        return false;
+    };
+    if request.inner_type_prefix != TYPE_STORAGE_EPOCH_PROOF {
+        return false;
+    }
+    StorageEpochProof::from_canonical_bytes(&request.inner_bytes)
+        .ok()
+        .and_then(|proof| CapacityMessage::decode(&proof).ok())
+        .filter(|message| message.proof.is_empty())
+        .is_some_and(|message| signed_by_member(state, &message, keys).unwrap_or(false))
+}
+
 pub fn check_capacity(
     frame: u64,
     outer: &StorageEpochProof,
@@ -258,26 +312,10 @@ pub fn check_capacity(
                 message.epoch, message.signed_at
             )));
         }
-        if message.signed_at > frame
-            || frame - message.signed_at > PRECOMMIT_FRESH_FRAMES
-            || message.signature.len() > 2048
-        {
-            return Err(invalid("precommit freshness or signature length".into()));
+        if message.signed_at > frame || frame - message.signed_at > PRECOMMIT_FRESH_FRAMES {
+            return Err(invalid("precommit freshness".into()));
         }
-        let va = crate::hypergraph_state::vertex_adds_discriminator()?;
-        let blob = state
-            .get(&GLOBAL_INTRINSIC_ADDRESS, &message.member, &va)?
-            .ok_or_else(|| invalid("unregistered member".into()))?;
-        let tree = crate::prover_registry::rebuild_vertex_tree_from_blob(&blob);
-        if !super::super::verify::verify_addressed_bls(
-            &message.member,
-            &message.signature,
-            &tree,
-            &message.signing_message(),
-            &capacity_domain()?,
-            keys,
-            "sector precommit",
-        )? {
+        if !signed_by_member(state, &message, keys)? {
             return Err(invalid("precommit signature".into()));
         }
         sector_room_in(state, &message.member)?

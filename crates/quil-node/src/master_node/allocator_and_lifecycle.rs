@@ -283,6 +283,7 @@ pub(crate) fn init(
             quil_engine::execution_deferral::collector_verifier(manager, current, global, deferrals)
         });
         read_seat_claims(&message_collector, exec_manager.clone());
+        check_precommits(&message_collector, exec_manager.clone());
         // A copy of a frame already held verified has only the signers it adds
         // verified, against their session.
         message_collector.set_certificate_committees(
@@ -406,6 +407,16 @@ fn read_seat_claims(
     collector.set_seat_claims(move |message| manager.seat_claims_owed(message));
 }
 
+/// Gives the GLOBAL collector its check of a precommit's signature against
+/// `manager`'s committed state: a signed copy takes the place of one held
+/// that is not, or that is too old.
+fn check_precommits(
+    collector: &quil_engine::message_collector::MessageCollector,
+    manager: Arc<quil_execution::ExecutionEngineManager>,
+) {
+    collector.set_precommit_signed(move |message| manager.precommit_signed(message));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,12 +449,12 @@ mod tests {
         .unwrap()
     }
 
-    /// The GLOBAL collector reads a peer's seat claims from the execution
-    /// manager's committed state: without that read no peer's proof is
-    /// vouched for, and every member's proof due soon may be dropped for
-    /// one due later.
-    #[test]
-    fn the_global_collector_reads_seat_claims_from_state() {
+    /// An execution manager that checks signatures as the node's does, and
+    /// its state.
+    fn manager_over_empty_state() -> (
+        Arc<quil_execution::ExecutionEngineManager>,
+        Arc<quil_hypergraph::HypergraphCrdt>,
+    ) {
         let inclusion: Arc<dyn quil_types::crypto::InclusionProver> =
             Arc::new(quil_types::crypto::NoopInclusionProver);
         let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
@@ -453,13 +464,23 @@ mod tests {
         let crypto = quil_execution::testing::NoopExecutionCrypto::new();
         let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
             inclusion,
-            crypto.key_manager,
+            Arc::new(quil_crypto::DefaultKeyManager::new()),
             crdt.clone(),
             crypto.circuit_compiler,
             crypto.clock_store,
             Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
             false,
         ));
+        (manager, crdt)
+    }
+
+    /// The GLOBAL collector reads a peer's seat claims from the execution
+    /// manager's committed state: without that read no peer's proof is
+    /// vouched for, and every member's proof due soon may be dropped for
+    /// one due later.
+    #[test]
+    fn the_global_collector_reads_seat_claims_from_state() {
+        let (manager, crdt) = manager_over_empty_state();
         let (member, filter, epoch) = ([0x47u8; 32], vec![1u8; 35], 7);
         let registered_at = (epoch - 1) * quil_types::consensus::epoch_length_frames() + 5;
         let mut seat = storage_seat::Seat::new(member, filter.clone());
@@ -490,6 +511,97 @@ mod tests {
             read,
             (Some(true), Some(false)),
             "SEAT-CLAIMS-WIRED: the GLOBAL collector reads no seat claims from state"
+        );
+    }
+
+    /// A precommit of `member` signed by `signer`.
+    fn precommit(member: [u8; 32], signer: &quil_crypto::FalconSigner) -> Vec<u8> {
+        use quil_crypto::persistent_storage::{Certificate, Profile};
+        use quil_execution::global_intrinsic::persistent_storage::{
+            capacity_domain, CapacityMessage,
+        };
+        use quil_types::crypto::Signer;
+        let mut message = CapacityMessage {
+            member,
+            epoch: 1500,
+            certificate: Certificate {
+                profile: Profile::Eleven,
+                sector: [3; 32],
+                n: 32,
+                columns: [0; 32],
+                labels: [0; 32],
+            },
+            signed_at: 100,
+            signature: Vec::new(),
+            proof: Vec::new(),
+        };
+        message.signature = signer
+            .sign_with_domain(&message.signing_message(), &capacity_domain().unwrap())
+            .unwrap();
+        CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                inner_bytes: message.envelope().to_canonical_bytes(),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// The GLOBAL collector checks a precommit's signature by its member's
+    /// key in committed state: a copy signed by that key takes the place of
+    /// one signed by another, and no other way round.
+    #[test]
+    fn the_global_collector_checks_precommits_by_the_members_key() {
+        use quil_engine::message_collector::{MessageCollector, SubmitOutcome};
+        use quil_execution::global_intrinsic::materialize;
+        use quil_types::crypto::Signer;
+        let (manager, crdt) = manager_over_empty_state();
+        let (own, other) = (
+            quil_crypto::FalconSigner::generate(),
+            quil_crypto::FalconSigner::generate(),
+        );
+        let member = materialize::prover_address_from_pubkey(own.public_key()).unwrap();
+        let tree = materialize::create_prover_vertex_tree(own.public_key(), 1).unwrap();
+        let state = quil_execution::hypergraph_state::HypergraphState::new(crdt);
+        state
+            .set(
+                &quil_execution::GLOBAL_INTRINSIC_ADDRESS,
+                &member,
+                &quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap(),
+                1,
+                quil_execution::prover_registry::vertex_tree_to_blob(&tree),
+            )
+            .unwrap();
+        state.commit().unwrap();
+        let (signed, forged) = (precommit(member, &own), precommit(member, &other));
+        let unregistered = precommit([9; 32], &own);
+
+        let collector = MessageCollector::new();
+        assert_eq!(collector.precommit_signed(&signed), None, "premise");
+        check_precommits(&collector, manager);
+        let checked = [
+            &signed,
+            &forged,
+            &unregistered,
+            &settlement(member, &[1], 7),
+        ]
+        .map(|message| collector.precommit_signed(message));
+        assert_eq!(
+            checked,
+            [Some(true), Some(false), Some(false), Some(false)],
+            "PRECOMMITS-CHECKED: the GLOBAL collector checks no precommit by its member's key"
+        );
+        let outcomes = [forged.clone(), signed, forged]
+            .map(|message| collector.add_message_outcome(1, message));
+        assert_eq!(
+            outcomes,
+            [
+                SubmitOutcome::Accepted,
+                SubmitOutcome::Accepted,
+                SubmitOutcome::Duplicate
+            ]
         );
     }
 }
