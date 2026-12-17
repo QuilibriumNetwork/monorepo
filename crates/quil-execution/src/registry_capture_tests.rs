@@ -348,3 +348,201 @@ fn a_refresh_from_written_rows_leaves_a_registry_sharing_them() {
     assert_full_read(&registry, second.as_ref(), "the refreshed registry");
     assert_full_read(&sharing, first.as_ref(), "the registry sharing its rows");
 }
+
+/// Called with the count of row reads so far, before each.
+type OnRowRead = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// A capture that calls `on_read` before it reads a row.
+struct HookedCapture {
+    inner: Arc<dyn SnapshotReadable>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+    on_read: OnRowRead,
+}
+
+impl SnapshotReadable for HookedCapture {
+    fn load_tree_blob(&self, set: &str, phase: &str, shard: &ShardKey) -> QuilResult<Option<Vec<u8>>> {
+        self.inner.load_tree_blob(set, phase, shard)
+    }
+
+    fn page_vertex_underlying_fixed(
+        &self,
+        set: &str,
+        phase: &str,
+        shard: &ShardKey,
+        domain: &[u8; 32],
+        after: Option<&[u8; 32]>,
+        limits: quil_types::store::VertexPageLimits,
+    ) -> QuilResult<quil_types::store::VertexDataPage> {
+        (self.on_read)(self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+        self.inner.page_vertex_underlying_fixed(set, phase, shard, domain, after, limits)
+    }
+
+    fn scan_point(&self) -> Option<ScanPoint> {
+        self.inner.scan_point()
+    }
+}
+
+/// `store`, whose captures call `on_read` before each row they read.
+fn hooked(
+    store: &Arc<RocksHypergraphStore>,
+    on_read: impl Fn(usize) + Send + Sync + 'static,
+) -> quil_hypergraph::testing::MemStore {
+    let hooked = quil_hypergraph::testing::MemStore::new();
+    let store = store.clone();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let on_read: OnRowRead = Arc::new(on_read);
+    hooked.capture_from(move || {
+        let inner = store.capture_tree_snapshot()?.unwrap();
+        Ok(Some(Arc::new(HookedCapture { inner, reads: reads.clone(), on_read: on_read.clone() })))
+    });
+    hooked
+}
+
+/// A store holding prover 1 and its active allocation, a registry that read
+/// them, and then prover 2, which the registry lacks.
+fn registry_behind_its_store() -> (tempfile::TempDir, Arc<RocksHypergraphStore>, SharedProverRegistry) {
+    let (tmp, store) = temp_store();
+    put_row(&store, "adds", &[1; 32], Some(&synced_prover(1, 10)));
+    put_row(&store, "adds", &[101; 32], Some(&synced_allocation(1, 1, 0, 7)));
+    let registry = SharedProverRegistry::new();
+    let capture = store.capture_tree_snapshot().unwrap().unwrap();
+    refresh_at(&registry, &store, capture.as_ref()).unwrap();
+    put_row(&store, "adds", &[2; 32], Some(&synced_prover(2, 10)));
+    (tmp, store, registry)
+}
+
+/// Kick prover 1's allocation as an eviction lands: its row, then the cache.
+fn evict_prover_1(registry: &SharedProverRegistry, store: &RocksHypergraphStore, frame: u64) {
+    assert!(registry.inner.try_write().is_ok(), "CATCH-UP-LOCKED: a row was read under the registry lock");
+    put_row(store, "adds", &[101; 32], Some(&synced_allocation(1, 4, frame, 7)));
+    let candidate = EvictionCandidate {
+        prover_address: vec![1; 32],
+        confirmation_filter: vec![0xA1; 32],
+        vertex_address: vec![101; 32],
+        effective_inactive: 0,
+    };
+    registry.note_evictions(frame, &[candidate]).unwrap();
+}
+
+/// A slow disk can hold a catch-up's row read for minutes. Whoever needs the
+/// registry meanwhile (leader selection, a peer's request) is answered from
+/// the rows it already held.
+#[test]
+fn a_catch_up_waiting_for_a_row_leaves_the_registry_readable() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let (reading, row_read) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (reading, released) = (std::sync::Mutex::new(reading), std::sync::Mutex::new(released));
+    let blocked = hooked(&store, move |read| {
+        if read == 1 {
+            reading.lock().unwrap().send(()).unwrap();
+            // Ends with the sender too, should the test fail.
+            let _ = released.lock().unwrap().recv();
+        }
+    });
+    std::thread::scope(|scope| {
+        let release = release;
+        let catch_up = scope.spawn(|| registry.catch_up(&blocked, |d, s| store.prover_rows_since(d, s)));
+        row_read.recv().expect("the catch-up reads the new row");
+        let readable = registry.inner.try_read().is_ok();
+        assert!(readable, "CATCH-UP-LOCKED: no answer while the catch-up reads a row");
+        assert_eq!(registry.read(|r| r.distinct_provers()), 1, "the rows held before the catch-up");
+        release.send(()).unwrap();
+        assert_eq!(catch_up.join().unwrap().unwrap(), RegistryCatchUp::Updated { rows: 1 });
+    });
+    let capture = store.capture_tree_snapshot().unwrap().unwrap();
+    assert_full_read(&registry, capture.as_ref(), "after the blocked row");
+}
+
+/// An eviction that lands while a catch-up reads is not undone by the rows
+/// it read before, be it every row (the first case, where no row can be
+/// listed) or the written ones. One during every read does not repeat them
+/// for ever: the last read holds the lock, so a catch-up always ends up to
+/// date.
+#[test]
+fn a_catch_up_keeps_an_eviction_that_lands_while_it_reads() {
+    for (listable, evictions) in [(false, 1), (true, 1), (true, u64::MAX)] {
+        let (_tmp, store, registry) = registry_behind_its_store();
+        let listed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let evicting = {
+            let (store, registry, listed) = (store.clone(), registry.clone(), listed.clone());
+            let evicted = std::sync::atomic::AtomicU64::new(0);
+            hooked(&store.clone(), move |_| {
+                // One eviction per listing, at the first row read after it.
+                let listing = listed.load(std::sync::atomic::Ordering::SeqCst);
+                if listing <= evictions.min(u64::from(CAPTURE_READS) - 1)
+                    && evicted.swap(listing, std::sync::atomic::Ordering::SeqCst) < listing
+                {
+                    evict_prover_1(&registry, &store, 900 + listing);
+                }
+            })
+        };
+        let outcome = registry.catch_up(&evicting, |database, sequence| {
+            listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            store.prover_rows_since(database, sequence).filter(|_| listable)
+        });
+        assert_eq!(outcome.unwrap(), RegistryCatchUp::Refreshed, "an edited cache is read in full");
+        let status = registry.read(|r| r.get_prover_info(&[1; 32]).unwrap().allocations[0].status);
+        assert_eq!(status, ProverStatus::Rejected, "CATCH-UP-LOST: the eviction during the read");
+        let capture = store.capture_tree_snapshot().unwrap().unwrap();
+        assert_full_read(&registry, capture.as_ref(), "after an eviction during the read");
+        let reads = listed.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads, evictions.saturating_add(1).min(u64::from(CAPTURE_READS)));
+    }
+}
+
+/// A refresh that ends while a catch-up reads: the catch-up keeps a registry
+/// read at a later state than its own, and otherwise reads what that refresh
+/// lacks. It never puts older rows back.
+#[test]
+fn a_catch_up_overtaken_by_a_refresh_never_goes_back() {
+    for later in [true, false] {
+        let (_tmp, store, registry) = registry_behind_its_store();
+        let older = store.capture_tree_snapshot().unwrap().unwrap();
+        put_row(&store, "adds", &[3; 32], Some(&synced_prover(3, 10)));
+        let overtaken = {
+            let (store, registry) = (store.clone(), registry.clone());
+            hooked(&store.clone(), move |read| {
+                if read > 1 {
+                    return;
+                }
+                assert!(registry.inner.try_write().is_ok(), "CATCH-UP-LOCKED: a row was read under the registry lock");
+                if later {
+                    put_row(&store, "adds", &[2; 32], Some(&synced_prover(2, 99)));
+                    registry.refresh_from_store(store.as_ref()).unwrap();
+                } else {
+                    refresh_at(&registry, &store, older.as_ref()).unwrap();
+                }
+            })
+        };
+        let listings = std::cell::Cell::new(0);
+        let outcome = registry.catch_up(&overtaken, |database, sequence| {
+            listings.set(listings.get() + 1);
+            store.prover_rows_since(database, sequence)
+        });
+        let rows = if later { 2 } else { 1 };
+        let capture = store.capture_tree_snapshot().unwrap().unwrap();
+        assert_full_read(&registry, capture.as_ref(), "after a refresh overtook the catch-up");
+        assert_eq!(outcome.unwrap(), RegistryCatchUp::Updated { rows });
+        assert_eq!(listings.get(), if later { 1 } else { 2 }, "reads, later refresh: {later}");
+    }
+}
+
+/// The slow catch-up's log line names the rows the journal listed, every
+/// read, and how long readers were stopped: not while a row was read.
+#[test]
+fn a_catch_up_reports_its_reads_apart_from_its_lock() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let row_read = std::time::Duration::from_millis(50);
+    let slow = hooked(&store, move |_| std::thread::sleep(row_read));
+    let journal = |database: u64, sequence: u64| store.prover_rows_since(database, sequence);
+    let (outcome, timing) = registry.catch_up_timed(&slow, &journal, None).unwrap();
+    assert_eq!(outcome, RegistryCatchUp::Updated { rows: 1 });
+    assert_eq!(
+        (timing.catch_up, timing.listed, timing.reads, timing.vertices, timing.provers),
+        (true, Some(1), 1, 1, 2),
+        "catch-up timing miscounts its rows"
+    );
+    assert!(timing.read >= row_read + timing.list, "{timing:?}");
+    assert!(timing.total >= timing.read + timing.write_wait + timing.lock_held, "{timing:?}");
+}

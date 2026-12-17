@@ -828,25 +828,6 @@ impl InMemoryProverRegistry {
         self.update_rows_holding(snapshot, written, limits, timing, None)
     }
 
-    /// [`Self::update_rows_holding`], asking `known` for each row before
-    /// reading it from `snapshot`: its rows answer only for the snapshot
-    /// point they were asked at.
-    pub(super) fn update_rows_knowing(
-        &mut self,
-        snapshot: &dyn SnapshotReadable,
-        written: &BTreeMap<[u8; 32], Written>,
-        limits: RegistryLimits,
-        timing: Option<&mut RegistryUpdateTiming>,
-        known: Option<KnownRow<'_>>,
-    ) -> QuilResult<bool> {
-        let point = snapshot.scan_point();
-        let at_point = |phase: &str, address: &[u8; 32], max_bytes: usize| {
-            known?(point.as_ref()?, phase, address, max_bytes)
-        };
-        let held: Option<HeldRow<'_>> = known.is_some().then_some(&at_point);
-        self.update_rows_holding(snapshot, written, limits, timing, held)
-    }
-
     /// Bring the caches up to date with the `written` rows of `snapshot`, as a
     /// refresh of `snapshot` would leave them when this registry matched every
     /// other row, taking each row `known` answers instead of reading it from

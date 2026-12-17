@@ -157,7 +157,12 @@ pub struct MemStore {
     /// Captures of [`HypergraphStore::capture_tree_snapshot`], counted once
     /// [`Self::capture_snapshots`] turned them on.
     snapshots: Mutex<Option<usize>>,
+    /// Takes the captures instead, once [`Self::capture_from`] set it.
+    capture_source: Mutex<Option<CaptureSource>>,
 }
+
+type CaptureSource =
+    Arc<dyn Fn() -> Result<Option<Arc<dyn quil_types::store::SnapshotReadable>>> + Send + Sync>;
 
 /// A copy of [`MemStore`]'s kv map at its capture.
 struct MemSnapshot(HashMap<Vec<u8>, Vec<u8>>);
@@ -180,6 +185,7 @@ impl MemStore {
             coin_change_installing: Mutex::new(std::collections::HashSet::new()),
             phase_root_clear_failure: Mutex::new(false),
             snapshots: Mutex::new(None),
+            capture_source: Mutex::new(None),
             read_failure_phase: Mutex::new(None),
             commit_setup_failures: Mutex::new((false, false)),
             nodes: Mutex::new(HashMap::new()),
@@ -205,6 +211,18 @@ impl MemStore {
     /// `MemStore` has none, which its other users rely on).
     pub fn capture_snapshots(&self) {
         *self.snapshots.lock().unwrap() = Some(0);
+    }
+
+    /// Answer every capture with `source`'s, such as a database's whose
+    /// reads the test watches; test utility only.
+    pub fn capture_from(
+        &self,
+        source: impl Fn() -> Result<Option<Arc<dyn quil_types::store::SnapshotReadable>>>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        *self.capture_source.lock().unwrap() = Some(Arc::new(source));
     }
 
     /// Snapshots captured since [`Self::capture_snapshots`].
@@ -280,6 +298,10 @@ impl HypergraphStore for MemStore {
     fn capture_tree_snapshot(
         &self,
     ) -> Result<Option<Arc<dyn quil_types::store::SnapshotReadable>>> {
+        let source = self.capture_source.lock().unwrap().clone();
+        if let Some(source) = source {
+            return source();
+        }
         let mut snapshots = self.snapshots.lock().unwrap();
         let Some(count) = snapshots.as_mut() else {
             return Ok(None);
