@@ -10,8 +10,10 @@
 //! after it, at the newest GLOBAL frame asked. Every check repeats its
 //! decisions from the stores, and its proving runs in storage jobs, so a
 //! check that ends in an error or a panic is simply the next one's to
-//! redo.
+//! redo. No check decides on a GLOBAL frame below one its engine already
+//! checked ([`Checks::advance`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -63,6 +65,8 @@ impl Asked {
 #[derive(Default)]
 pub struct Checks {
     state: Mutex<State>,
+    /// The newest GLOBAL frame checked ([`Self::advance`]).
+    newest: AtomicU64,
 }
 
 #[derive(Default)]
@@ -105,6 +109,17 @@ pub struct Running {
 impl Checks {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The GLOBAL frame a check asked at `frame` decides on: `frame`, or the
+    /// newest this engine checked where that is later. An app frame's anchor
+    /// trails the GLOBAL frames received, by a whole catch-up at worst.
+    /// Decided on, it sealed an epoch already begun and dropped a settlement
+    /// prepared for a window already open. The engine's own frames only, not
+    /// the process's newest (`crate::storage_snapshot::global_frame`): a
+    /// frame another shard's engine checked ends no wait of this seat's.
+    pub fn advance(&self, frame: u64) -> u64 {
+        self.newest.fetch_max(frame, Ordering::Relaxed).max(frame)
     }
 
     /// Ask for a check at `ask`, `now`. A check running past [`OVERRUN`] is

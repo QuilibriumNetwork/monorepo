@@ -720,6 +720,17 @@ pub fn forget_prepared(member: &[u8; 32], filter: &[u8], epoch: u64) {
     }
 }
 
+/// Whether the settlement half of `member`'s seat on `filter` settling
+/// `epoch` is kept for its next send ([`prepare_reusing`]).
+#[cfg(test)]
+pub(crate) fn settlement_prepared(member: &[u8; 32], filter: &[u8], epoch: u64) -> bool {
+    prepared_parts()
+        .lock()
+        .unwrap()
+        .get(&(*member, filter.to_vec(), epoch))
+        .is_some_and(|halves| halves.settle.is_some())
+}
+
 /// One job preparing half of a seat's part ([`part_jobs`]): the half it
 /// prepares, and whether the node's collection waits for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,9 +838,9 @@ pub enum ViewWait {
     Synced,
     /// The frame is before its window, where nothing is sent: a wait
     /// begun is left as it is. The frame a seat's check runs at can fall
-    /// back (an app frame's GLOBAL anchor, the stored GLOBAL head, behind
-    /// a GLOBAL frame received), so only the view or an unpulled registry
-    /// ends a wait.
+    /// back where its engine is started again (the stored GLOBAL head,
+    /// behind a GLOBAL frame received), so only the view or an unpulled
+    /// registry ends a wait.
     Before,
     /// It waits for a pull whose view reaches its window's start.
     Held,

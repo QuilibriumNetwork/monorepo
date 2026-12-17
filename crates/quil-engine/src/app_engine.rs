@@ -4213,6 +4213,7 @@ impl AppConsensusEngine {
             prover_registry: self.prover_registry.clone(),
             kv_db: self.kv_db.clone(),
             hypergraph: self.hypergraph.clone(),
+            checks: self.storage_epoch_checks.clone(),
         }
     }
 
@@ -4306,6 +4307,7 @@ struct StorageEpochCheck {
     prover_registry: Arc<dyn ProverRegistry>,
     kv_db: Option<Arc<dyn quil_types::store::KvDb>>,
     hypergraph: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
+    checks: Arc<crate::storage_epoch_check::Checks>,
 }
 
 impl StorageEpochCheck {
@@ -4438,9 +4440,12 @@ impl StorageEpochCheck {
     /// into its window, then goes alone, and again every few GLOBAL frames
     /// until GLOBAL records it (`storage_epoch_batch::settlement_due`).
     /// Proving runs in the background, and a proof GLOBAL does not record is
-    /// proven and sent again later.
+    /// proven and sent again later. Asked at a frame below one this engine
+    /// checked, it decides on the later
+    /// (`crate::storage_epoch_check::Checks::advance`).
     fn prove_storage_epoch_if_due(&self, global_frame_number: u64) {
         let _probe = probe::section(probe::Section::StorageEpochProofCheck);
+        let global_frame_number = self.checks.advance(global_frame_number);
         if let (Some(global), Some(publish), Ok(member)) = (
             self.global_hypergraph.as_ref(),
             self.coverage_publish.as_ref(),
@@ -25458,6 +25463,87 @@ mod tests {
             sent, 1,
             "a retry interval into its window the settlement still waited for a registration that had not landed: unsent"
         );
+    }
+
+    /// Ask `engine` for its check at an app frame's GLOBAL anchor `anchor`,
+    /// as materializing the frame does, and wait for its storage jobs.
+    fn check_at_anchor(engine: &AppConsensusEngine, anchor: u64) {
+        engine.request_storage_epoch_check(crate::storage_epoch_check::Ask::Frame(anchor));
+        seat_lanes_idle(engine);
+    }
+
+    /// An app frame anchored before an epoch began, materialized after a
+    /// GLOBAL frame of it, does not have the seat's registration for it
+    /// sealed: GLOBAL refuses the seal, and the node's batch would wait for
+    /// a part that is withdrawn.
+    #[tokio::test]
+    async fn an_anchor_behind_the_head_seals_no_epoch_already_begun() {
+        let (mut engine, published, (_, until)) = engine_owing_a_settlement(5, true, true);
+        at_global_frame(&mut engine, until + 1);
+        seat_lanes_idle(&engine);
+        let begun = published.lock().unwrap().len();
+        check_at_anchor(&engine, until - 1);
+        let after = published.lock().unwrap().len();
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(begun, 0, "premise: nothing is due once epoch 7 began");
+        assert_eq!(
+            after, 0,
+            "BEGUN-EPOCH-SEALED: an anchor behind the GLOBAL frame checked had a closed epoch's part announced"
+        );
+    }
+
+    /// An app frame anchored before a settlement's window opened,
+    /// materialized after the settlement was sent in it, does not drop the
+    /// prepared settlement its next send reuses.
+    #[tokio::test]
+    async fn an_anchor_behind_the_head_keeps_the_prepared_settlement() {
+        let (mut engine, published, (from, _)) = engine_owing_a_settlement(5, false, false);
+        at_global_frame(
+            &mut engine,
+            from + crate::storage_snapshot::seal_retry_frames(),
+        );
+        seat_lanes_idle(&engine);
+        let kept = || crate::storage_epoch_batch::settlement_prepared(&[1; 32], &engine.filter, 5);
+        let (sent, prepared) = (settlements_sent_alone(&published), kept());
+        check_at_anchor(&engine, from - 1);
+        let after = kept();
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(sent, 1, "premise: the settlement goes alone");
+        assert!(prepared, "premise: it is kept for its next send");
+        assert!(
+            after,
+            "PREPARED-DROPPED: an anchor behind the GLOBAL frame checked dropped the settlement prepared for its next send"
+        );
+    }
+
+    /// A GLOBAL frame far ahead that one shard's engine checked moves no
+    /// other shard's check: this seat's settlement still waits for its next
+    /// registration at its window's opening, and goes a retry interval
+    /// later.
+    #[tokio::test]
+    async fn a_frame_far_ahead_on_one_shard_ends_no_wait_of_another() {
+        let (engine, published, (from, until)) = engine_owing_a_settlement(5, false, false);
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut other, _handle, _events) = test_engine(registry);
+        other.filter = vec![5; 32];
+        other.storage_epoch_check_inline = true;
+        check_at_anchor(&other, until - 1);
+        let head = crate::storage_snapshot::global_frame();
+        check_at_anchor(&engine, from);
+        let at_opening = published.lock().unwrap().len();
+        check_at_anchor(&engine, from + crate::storage_snapshot::seal_retry_frames());
+        let sent = settlements_sent_alone(&published);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(
+            head,
+            Some(until - 1),
+            "premise: the process saw the other shard's frame"
+        );
+        assert_eq!(
+            at_opening, 0,
+            "OTHER-SHARD-FRAME: a frame another shard checked ended this settlement's wait for its next registration"
+        );
+        assert_eq!(sent, 1, "the settlement goes within its own window");
     }
 
     /// Once its slot shows the settlement recorded, it is not sent again:
