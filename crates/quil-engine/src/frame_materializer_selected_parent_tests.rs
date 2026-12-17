@@ -2431,8 +2431,16 @@ fn least_delta_cap(rig: &Rig, frames: &[&GlobalFrame]) -> usize {
 
 /// An executor over the rig whose per-frame delta byte cap is `cap`.
 fn capped_executor(rig: &Rig, cap: usize) -> GlobalParentExecutor {
+    executor_within(rig, |overlay| overlay.max_delta_bytes = cap)
+}
+
+/// An executor over the rig whose per-frame overlay caps `lower` lowers.
+fn executor_within(
+    rig: &Rig,
+    lower: impl FnOnce(&mut quil_forest::OverlayLimits),
+) -> GlobalParentExecutor {
     let mut branch = limits();
-    branch.execution.state.overlay.max_delta_bytes = cap;
+    lower(&mut branch.execution.state.overlay);
     GlobalParentExecutor::new(
         rig.source.clone(),
         rig.leader.clone(),
@@ -2572,6 +2580,218 @@ fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
         vec![raw],
         "and rides a proposal it fits"
     );
+}
+
+/// A rig whose genesis pays for each of `bundles`, and those bundles as
+/// its mempool takes them. A bundle is the lengths of its deploys' names.
+fn rig_with_paid_bundles(bundles: &[&[usize]]) -> (Rig, Vec<Vec<u8>>) {
+    let paid: Vec<PaidDeploy> = bundles
+        .iter()
+        .enumerate()
+        .map(|(at, names)| {
+            let deploys: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(nth, length)| {
+                    let mut name = format!("bundle {at} deploy {nth} ").into_bytes();
+                    name.resize(name.len().max(*length), b'n');
+                    let config = quil_execution::token_intrinsic::config::TokenConfiguration {
+                        behavior: quil_execution::token_intrinsic::constants::DIVISIBLE as u32,
+                        name,
+                        owner_public_key: vec![1; 32],
+                        ..Default::default()
+                    };
+                    quil_execution::token_intrinsic::TokenDeploy {
+                        config: config.to_canonical_bytes().unwrap(),
+                        rdf_schema: Vec::new(),
+                    }
+                })
+                .collect();
+            PaidDeploy::paying(&deploys, [0x60 + at as u8; 32])
+        })
+        .collect();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let fixture = Fixture::seeded(Some(signer.public_key()), |crdt| {
+        paid.iter().for_each(|paid| paid.seed(crdt))
+    });
+    let rig = Rig::over(signer, fixture);
+    let root: [u8; 32] = rig
+        .clock
+        .get_global_clock_frame(0)
+        .unwrap()
+        .header
+        .unwrap()
+        .prover_tree_commitment
+        .try_into()
+        .unwrap();
+    let raw = paid
+        .iter()
+        .map(|paid| canonical_bundle(&paid.bundle(&rig.source.hypergraph, root)))
+        .collect();
+    (rig, raw)
+}
+
+/// What executing `frame` on `parent` adds to a branch: delta bytes and
+/// entries. Every message it carries must change state.
+fn writes_of(rig: &Rig, parent: &GlobalFrame, frame: &GlobalFrame) -> (usize, usize) {
+    let mut wide = limits();
+    wide.execution.state.overlay.max_delta_bytes = 1 << 30;
+    wide.execution.state.overlay.max_delta_entries = 10_000_000;
+    let mut branch = rig.source.capture_execution_branch(wide).unwrap();
+    let mut execute = |frame: &GlobalFrame| {
+        let clock = branch.execution().clock_store().clone();
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        let result = branch.materialize(frame).unwrap();
+        (branch.storage_usage(), result.processed)
+    };
+    let (before, _) = execute(parent);
+    let (after, processed) = execute(frame);
+    assert_eq!(processed, frame.requests.len(), "every message executes");
+    (
+        after.delta_bytes - before.delta_bytes,
+        after.delta_entries - before.delta_entries,
+    )
+}
+
+/// Whether a member under `executor`'s caps can execute `frame` as a
+/// parent, once it is a candidate.
+fn executes_as_parent(
+    rig: &Rig,
+    executor: &GlobalParentExecutor,
+    frame: &GlobalFrame,
+) -> std::result::Result<(), String> {
+    rig.put(frame);
+    let header = frame.header.as_ref().unwrap();
+    let context = ProposalContext {
+        epoch: 0,
+        view: header.rank + 1,
+        parent_view: header.rank,
+        parent: id(frame),
+        leader: None,
+    };
+    executor
+        .prepare(
+            context,
+            header.frame_number,
+            &rig.blocks,
+            &rig.verifier,
+            false,
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// A message whose writes alone pass one frame's budget, collected ahead
+/// of light ones: every proposal carries the light ones, and the heavy one
+/// stays pending. Cut by their count, the messages left after the trim
+/// were the heavy one again or none, at every proposal.
+#[test]
+fn a_message_past_the_write_budget_does_not_keep_the_light_ones_out() {
+    let (rig, raw) = rig_with_paid_bundles(&[&[400_000], &[0], &[0], &[0], &[0], &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for light in &raw[1..] {
+        assert!(rig.collector.add_message(1, light.clone()));
+    }
+    let light = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&light.requests), raw[1..].to_vec());
+    let (light_bytes, _) = writes_of(&rig, &parent, &light);
+    let cap = light_bytes.max(least_delta_cap(&rig, &[&parent])) * 3 / 2;
+
+    let (rig, raw) = rig_with_paid_bundles(&[&[400_000], &[0], &[0], &[0], &[0], &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), raw, "the heavy message is first");
+    let (full_bytes, _) = writes_of(&rig, &parent, &full);
+    eprintln!("REACH light {light_bytes}, with the heavy one {full_bytes}, cap {cap}");
+    assert!(full_bytes - light_bytes > cap, "it passes the cap alone");
+    let capped = Arc::new(capped_executor(&rig, cap));
+    for proposal in 0..3 {
+        let trimmed = proposed_frame(&rig, &capped, &parent);
+        eprintln!(
+            "REACH proposal {proposal} carries {}",
+            trimmed.requests.len()
+        );
+        assert_eq!(
+            carried(&trimmed.requests),
+            raw[1..].to_vec(),
+            "HEAVY-FIRST: a message past the budget kept the light ones out"
+        );
+        assert!(writes_of(&rig, &parent, &trimmed).0 <= cap);
+        executes_as_parent(&rig, &capped, &trimmed).unwrap();
+    }
+    assert_eq!(
+        rig.collector.collect_for_rank(1),
+        raw,
+        "the heavy message stays pending"
+    );
+}
+
+/// The same where the entry cap is the one passed, by a message of many
+/// small writes behind one of few large writes: the first is left out.
+#[test]
+fn a_message_past_the_entry_budget_is_left_out_before_one_of_more_bytes() {
+    let many = [0usize; 24];
+    let bundles: [&[usize]; 4] = [&[200_000], &many, &[0], &[0]];
+    let (rig, raw) = rig_with_paid_bundles(&bundles);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), raw);
+    let (_, entries) = writes_of(&rig, &parent, &full);
+    let cap = entries * 2 / 3;
+    let capped = Arc::new(executor_within(&rig, |overlay| {
+        overlay.max_delta_entries = cap
+    }));
+    let trimmed = proposed_frame(&rig, &capped, &parent);
+    let (_, kept) = writes_of(&rig, &parent, &trimmed);
+    eprintln!("REACH entries {entries}, cap {cap}, kept {kept}");
+    assert_eq!(
+        carried(&trimmed.requests),
+        vec![raw[0].clone(), raw[2].clone(), raw[3].clone()],
+        "ENTRY-WEIGHT: the messages were not weighed by the budget passed"
+    );
+    assert!(kept <= cap);
+}
+
+/// A frame whose execution a cap other than the delta's refuses (here one
+/// record's) is no more a parent members can execute than one past the
+/// delta cap: the leader proves it again without the message that did it.
+#[test]
+fn a_proposal_past_the_record_cap_is_trimmed_to_one_members_execute() {
+    let (rig, raw) = rig_with_paid_bundles(&[&[400_000], &[0], &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let capped = Arc::new(executor_within(&rig, |overlay| {
+        overlay.max_record_bytes = 200_000
+    }));
+    executes_as_parent(&rig, &capped, &parent).expect("the parent fits the record cap");
+    let proposed = proposed_frame(&rig, &capped, &parent);
+    let executed = executes_as_parent(&rig, &capped, &proposed);
+    eprintln!(
+        "REACH record cap: proposal carries {}, as a parent {executed:?}",
+        proposed.requests.len()
+    );
+    assert_eq!(
+        executed,
+        Ok(()),
+        "RECORD-CAP: a frame no member can execute as a parent was proposed"
+    );
+    assert!(!proposed.requests.is_empty());
+    assert!(!carried(&proposed.requests).contains(&raw[0]));
+    assert_eq!(rig.collector.collect_for_rank(1), raw);
 }
 
 fn certify(frame: &mut GlobalFrame, signer: &quil_crypto::FalconSigner, epoch: u64) {

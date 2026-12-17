@@ -213,25 +213,33 @@ impl Fixture {
 /// at the genesis prover root. Every node refuses a priced deploy without
 /// one, with or without the token proof suite.
 struct PaidDeploy {
-    deploy: quil_types::proto::global::MessageRequest,
+    deploys: Vec<quil_types::proto::global::MessageRequest>,
     claim: quil_execution::token_intrinsic::settlement_claim::SettlementClaim,
 }
 
 impl PaidDeploy {
     fn new(deploy: &quil_execution::token_intrinsic::TokenDeploy) -> Self {
-        let deploy = quil_types::proto::global::MessageRequest {
-            timestamp: 0,
-            request: Some(
-                quil_types::proto::global::message_request::Request::TokenDeploy(
-                    quil_execution::token_intrinsic::conversions::token_deploy_to_proto(deploy)
-                        .unwrap(),
+        Self::paying(std::slice::from_ref(deploy), [0x5e; 32])
+    }
+
+    /// `deploys` in one bundle, paid by the settlement record at `receipt`.
+    fn paying(deploys: &[quil_execution::token_intrinsic::TokenDeploy], receipt: [u8; 32]) -> Self {
+        let deploys: Vec<_> = deploys
+            .iter()
+            .map(|deploy| quil_types::proto::global::MessageRequest {
+                timestamp: 0,
+                request: Some(
+                    quil_types::proto::global::message_request::Request::TokenDeploy(
+                        quil_execution::token_intrinsic::conversions::token_deploy_to_proto(deploy)
+                            .unwrap(),
+                    ),
                 ),
-            ),
-        };
+            })
+            .collect();
         // The claim binds the rest of its bundle: every request but the first.
         let unpaid = crate::consensus_wire::proto_message_bundle_to_canonical_bytes(
             &quil_types::proto::global::MessageBundle {
-                requests: vec![deploy.clone()],
+                requests: deploys.clone(),
                 timestamp: 0,
             },
         )
@@ -245,7 +253,7 @@ impl PaidDeploy {
             application: quil_execution::token_intrinsic::constants::token_base_domain(),
             cited_global_frame: 0,
             global_root: [0; 32],
-            receipt: [0x5e; 32],
+            receipt,
             settlement: 1 << 40,
             context: quil_execution::token_intrinsic::settlement_claim::bundle_context(&rest)
                 .unwrap(),
@@ -256,7 +264,7 @@ impl PaidDeploy {
             claimant_signature: Vec::new(),
             forest_proof: Vec::new(),
         };
-        Self { deploy, claim }
+        Self { deploys, claim }
     }
 
     /// Write the GLOBAL settlement record (a fixture's seed).
@@ -295,20 +303,19 @@ impl PaidDeploy {
             .to_bytes(),
             ..self.claim.clone()
         };
+        let mut requests = vec![quil_types::proto::global::MessageRequest {
+            timestamp: 0,
+            request: Some(
+                quil_types::proto::global::message_request::Request::TokenOperation(
+                    quil_types::proto::token::TokenOperation {
+                        canonical_bytes: claim.encode().unwrap(),
+                    },
+                ),
+            ),
+        }];
+        requests.extend(self.deploys.iter().cloned());
         quil_types::proto::global::MessageBundle {
-            requests: vec![
-                quil_types::proto::global::MessageRequest {
-                    timestamp: 0,
-                    request: Some(
-                        quil_types::proto::global::message_request::Request::TokenOperation(
-                            quil_types::proto::token::TokenOperation {
-                                canonical_bytes: claim.encode().unwrap(),
-                            },
-                        ),
-                    ),
-                },
-                self.deploy.clone(),
-            ],
+            requests,
             timestamp: 0,
         }
     }
