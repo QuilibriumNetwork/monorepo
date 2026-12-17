@@ -4440,48 +4440,72 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     }
 
     if let Ok(addr) = stream_addr.parse::<std::net::SocketAddr>() {
+        use quil_rpc::request_limits::{Limited, TONIC_DEFAULT};
+        use quil_types::proto::global::{
+            app_shard_service_server::AppShardServiceServer,
+            dispatch_service_server::DispatchServiceServer,
+            key_registry_service_server::KeyRegistryServiceServer,
+            mixnet_service_server::MixnetServiceServer, onion_service_server::OnionServiceServer,
+        };
+        use quil_types::proto::node::connectivity_service_server::ConnectivityServiceServer;
+
         let stream_plan = crate::util::stream_listener::bind_plan(addr, &config.p2p);
+        // Each service but the diagnostics ones, which set one small limit of
+        // their own, takes a request up to its method's limit.
+        let own_peer_id = peer_id.to_bytes();
         let global_service = tonic::service::interceptor::InterceptedService::new(
             grpc_server.into_service(),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
         let app_shard_service = tonic::service::interceptor::InterceptedService::new(
-            quil_types::proto::global::app_shard_service_server::AppShardServiceServer::new({
-                let store = clock_store.clone() as Arc<dyn quil_types::store::ClockStore>;
-                let server = match app_frame_misses {
-                    Some(missing) => {
-                        quil_rpc::stub_services::AppShardRpcServer::reporting_missing_frames(
-                            store, missing,
+            Limited::new(
+                AppShardServiceServer::new({
+                    let store = clock_store.clone() as Arc<dyn quil_types::store::ClockStore>;
+                    let server = match app_frame_misses {
+                        Some(missing) => {
+                            quil_rpc::stub_services::AppShardRpcServer::reporting_missing_frames(
+                                store, missing,
+                            )
+                        }
+                        None => quil_rpc::stub_services::AppShardRpcServer::new(store),
+                    };
+                    // Answer peers asking about applications this node holds, so a
+                    // node without coverage can serve its own wallet by asking one
+                    // that has it.
+                    server
+                        .with_coin_scan(
+                            coin_provider.clone()
+                                as Arc<dyn quil_types::store::CoinWitnessProvider>,
+                            application_coverage.clone(),
                         )
-                    }
-                    None => quil_rpc::stub_services::AppShardRpcServer::new(store),
-                };
-                // Answer peers asking about applications this node holds, so a
-                // node without coverage can serve its own wallet by asking one
-                // that has it.
-                server
-                    .with_coin_scan(
-                        coin_provider.clone() as Arc<dyn quil_types::store::CoinWitnessProvider>,
-                        application_coverage.clone(),
-                    )
-                    .with_vertex_stores(
-                        hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
-                        app_hypergraph_stores.clone(),
-                    )
-            }),
+                        .with_vertex_stores(
+                            hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
+                            app_hypergraph_stores.clone(),
+                        )
+                }),
+                AppShardServiceServer::max_decoding_message_size,
+                Some(&own_peer_id),
+                TONIC_DEFAULT,
+            ),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
         let key_registry_service = tonic::service::interceptor::InterceptedService::new(
-            quil_types::proto::global::key_registry_service_server::KeyRegistryServiceServer::new(
-                quil_rpc::stub_services::KeyRegistryRpcServer::new(
-                    prover_registry.clone() as Arc<dyn quil_types::consensus::ProverRegistry>
-                ),
+            Limited::new(
+                KeyRegistryServiceServer::new(quil_rpc::stub_services::KeyRegistryRpcServer::new(
+                    prover_registry.clone() as Arc<dyn quil_types::consensus::ProverRegistry>,
+                )),
+                KeyRegistryServiceServer::max_decoding_message_size,
+                Some(&own_peer_id),
+                TONIC_DEFAULT,
             ),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
         let connectivity_service = tonic::service::interceptor::InterceptedService::new(
-            quil_types::proto::node::connectivity_service_server::ConnectivityServiceServer::new(
-                quil_rpc::stub_services::ConnectivityRpcServer,
+            Limited::new(
+                ConnectivityServiceServer::new(quil_rpc::stub_services::ConnectivityRpcServer),
+                ConnectivityServiceServer::max_decoding_message_size,
+                Some(&own_peer_id),
+                TONIC_DEFAULT,
             ),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
@@ -4501,15 +4525,23 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         // wrong (empty/stale) would reject-all and break messaging
         // network-wide, so we default permissive rather than Go's reject-all.
         let dispatch_service = tonic::service::interceptor::InterceptedService::new(
-            quil_types::proto::global::dispatch_service_server::DispatchServiceServer::new(
-                quil_rpc::dispatch_service::DispatchRpcServer::new(inbox_store.clone()),
+            Limited::new(
+                DispatchServiceServer::new(quil_rpc::dispatch_service::DispatchRpcServer::new(
+                    inbox_store.clone(),
+                )),
+                DispatchServiceServer::max_decoding_message_size,
+                Some(&own_peer_id),
+                TONIC_DEFAULT,
             ),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
 
         let mixnet_service = tonic::service::interceptor::InterceptedService::new(
-            quil_types::proto::global::mixnet_service_server::MixnetServiceServer::new(
-                quil_rpc::mixnet_service::MixnetRpcServer::new(),
+            Limited::new(
+                MixnetServiceServer::new(quil_rpc::mixnet_service::MixnetRpcServer::new()),
+                MixnetServiceServer::max_decoding_message_size,
+                Some(&own_peer_id),
+                TONIC_DEFAULT,
             ),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
@@ -4646,8 +4678,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         }
 
         let onion_service = tonic::service::interceptor::InterceptedService::new(
-            quil_types::proto::global::onion_service_server::OnionServiceServer::new(
-                onion_transport,
+            Limited::new(
+                OnionServiceServer::new(onion_transport),
+                OnionServiceServer::max_decoding_message_size,
+                Some(&own_peer_id),
+                TONIC_DEFAULT,
             ),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
@@ -5692,6 +5727,47 @@ mod onion_exit_tests {
             ],
             "a method added to the exit needs its own review"
         );
+    }
+
+    /// Every service on the peer listener takes a stranger's request by its
+    /// method's limit, but the diagnostics ones, whose every request is small.
+    #[test]
+    fn every_peer_service_limits_requests_by_method_and_caller() {
+        let source = include_str!("grpc.rs");
+        let source = &source[..source.find("#[cfg(test)]\nmod onion_exit_tests").unwrap()];
+        let builder = source
+            .find("let mut builder = quil_rpc::pqnoise_channel::peer_server()")
+            .unwrap();
+        let served = &source[builder..];
+        let served = &served[..served.find(".serve_with_incoming_shutdown").unwrap()];
+        let services: Vec<&str> = served
+            .split(".add_service(")
+            .skip(1)
+            .map(|rest| rest.split(')').next().unwrap())
+            .collect();
+        assert!(services.len() >= 11, "{services:?}");
+        // `pp` is the optional `pubsub_proxy_service`, limited by its
+        // `into_service`.
+        let own_limits = [
+            "diagnostics_service",
+            "log_request_service",
+            "log_operator_service",
+            "pp",
+        ];
+        for service in services {
+            if own_limits.contains(&service) {
+                continue;
+            }
+            let built = source
+                .rfind(&format!("let {service} = "))
+                .unwrap_or_else(|| panic!("{service} not found"));
+            let built = &source[built..];
+            let built = &built[..built.find(";\n").unwrap()];
+            assert!(
+                built.contains("Limited::new(") || built.contains("grpc_server.into_service()"),
+                "{service} takes any caller's request up to one limit"
+            );
+        }
     }
 
     /// The service is added once, to the authenticated peer listener, and
