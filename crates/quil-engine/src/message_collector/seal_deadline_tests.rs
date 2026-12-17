@@ -579,7 +579,7 @@ fn a_finalized_frame_tells_the_collector_the_current_frame() {
 /// senders), whose seats owe every part its proofs claim.
 fn senders_are_members(mc: &MessageCollector) {
     mc.set_sender_member(|peer| Some(member_of(u32::from_be_bytes(peer.try_into().ok()?))));
-    mc.set_seat_claims(|_| true);
+    mc.set_seat_claims(|_, _| true);
 }
 
 /// Other senders' share makes room for a proof due sooner its member sends,

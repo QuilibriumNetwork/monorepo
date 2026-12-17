@@ -92,7 +92,7 @@ pub(super) fn collector() -> MessageCollector {
         let id: [u8; 4] = peer.strip_prefix(&b"peer"[..])?.try_into().ok()?;
         Some(member(u32::from_be_bytes(id)))
     });
-    mc.set_seat_claims(|_| true);
+    mc.set_seat_claims(|_, _| true);
     mc
 }
 

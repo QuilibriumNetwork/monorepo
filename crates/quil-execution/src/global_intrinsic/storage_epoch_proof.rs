@@ -847,12 +847,56 @@ pub fn applied_seat_parts(
 /// this claims windows its member's seats hold, though nothing here checks
 /// the proof bytes ([`check`] does). False for a message carrying any other
 /// request, a proof of no seat, or one it cannot read.
-pub fn seat_claims_owed(state: &crate::hypergraph_state::HypergraphState, message: &[u8]) -> bool {
-    claims_owed(message, |member, filter| {
+///
+/// A part `state` showed owed since GLOBAL frame `frame` finalized is taken
+/// from `owed` ([`OwedParts`]), its seat not read again.
+pub fn seat_claims_owed(
+    state: &crate::hypergraph_state::HypergraphState,
+    message: &[u8],
+    frame: u64,
+    owed: &OwedParts,
+) -> bool {
+    claims_owed(message, frame, owed, |member, filter| {
         super::storage_seat::read(state, member, filter)
             .ok()
             .flatten()
     })
+}
+
+/// A seat part a proof claims: its member, its shard filter, its epoch, and
+/// whether it seals and settles.
+type ClaimedPart = ([u8; 32], Vec<u8>, u64, bool, bool);
+
+/// The seat parts committed state showed owed, with the GLOBAL frame
+/// finalized when they were read. Nothing checks a proof's bytes before its
+/// seats are read, so one member may send any number of messages claiming the
+/// same parts: each costs a lookup a part, not a seat read. Only owed parts
+/// are kept, so no sender fills it past its own seats, and an unowed one ends
+/// a message's reads. At most [`OWED_PARTS_REMEMBERED`]. A read at an older
+/// frame than the one kept is not.
+#[derive(Default)]
+pub struct OwedParts(std::sync::Mutex<(u64, std::collections::HashSet<ClaimedPart>)>);
+
+/// The parts [`OwedParts`] keeps: several times the seats of a network's
+/// members, about 150 bytes each.
+const OWED_PARTS_REMEMBERED: usize = 1 << 14;
+
+impl OwedParts {
+    fn holds(&self, frame: u64, part: &ClaimedPart) -> bool {
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.0 == frame && kept.1.contains(part)
+    }
+
+    /// Keep `part`, owed at `frame`; nothing before a frame finalized (0).
+    fn keep(&self, frame: u64, part: ClaimedPart) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0 < frame {
+            *kept = (frame, Default::default());
+        }
+        if frame > 0 && kept.0 == frame && kept.1.len() < OWED_PARTS_REMEMBERED {
+            kept.1.insert(part);
+        }
+    }
 }
 
 /// [`seat_claims_owed`], each seat read through `read` (`None`: no seat, or
@@ -861,6 +905,8 @@ pub fn seat_claims_owed(state: &crate::hypergraph_state::HypergraphState, messag
 /// may name the same one.
 fn claims_owed(
     message: &[u8],
+    frame: u64,
+    owed: &OwedParts,
     mut read: impl FnMut(&[u8; 32], &[u8]) -> Option<super::storage_seat::Seat>,
 ) -> bool {
     use super::storage_seat::Outcome;
@@ -886,6 +932,16 @@ fn claims_owed(
             return false;
         }
         for part in &proof.seats {
+            let claimed = (
+                proof.member,
+                part.shard_filter.clone(),
+                part.epoch,
+                part.seals,
+                part.settles,
+            );
+            if owed.holds(frame, &claimed) {
+                continue;
+            }
             let seat = match seats.entry((proof.member, part.shard_filter.clone())) {
                 std::collections::hash_map::Entry::Occupied(read) => read.into_mut(),
                 std::collections::hash_map::Entry::Vacant(unread) => {
@@ -907,6 +963,8 @@ fn claims_owed(
             if !(part.seals || part.settles) || !seal_owed || !settlement_owed {
                 return false;
             }
+            // Kept at once: the parts before an unowed one are owed too.
+            owed.keep(frame, claimed);
         }
     }
     true
@@ -1818,7 +1876,9 @@ mod tests {
             seats,
             proof: Vec::new(),
         };
-        let owed = |proofs: Vec<StorageEpochProof>| seat_claims_owed(&state, &message(proofs));
+        let owed = |proofs: Vec<StorageEpochProof>| {
+            seat_claims_owed(&state, &message(proofs), 0, &OwedParts::default())
+        };
         let settles = part(&sealed, epoch, false);
         let seals = part(&unsealed, epoch, true);
         assert!(
@@ -1882,7 +1942,7 @@ mod tests {
             );
         }
         assert!(
-            !seat_claims_owed(&state, b"not a bundle"),
+            !seat_claims_owed(&state, b"not a bundle", 0, &OwedParts::default()),
             "an unreadable message"
         );
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch + 1));
@@ -1954,7 +2014,7 @@ mod tests {
         .to_canonical_bytes()
         .unwrap();
         let mut reads = 0;
-        let owed = claims_owed(&message, |member, filter| {
+        let owed = claims_owed(&message, 0, &OwedParts::default(), |member, filter| {
             reads += 1;
             storage_seat::read(&state, member, filter).ok().flatten()
         });
@@ -1963,6 +2023,108 @@ mod tests {
         assert_eq!(
             reads, 2,
             "SEAT-READ-ONCE: four proofs naming two seats read {reads} times"
+        );
+    }
+
+    /// One member's proofs of 256 owed seats, differing only in their proof
+    /// bytes, which nothing has checked, read each seat once while one GLOBAL
+    /// frame stands, a last unowed seat or not, and again once another
+    /// finalized.
+    #[test]
+    fn proofs_differing_only_in_their_bytes_read_each_seat_once_a_frame() {
+        use crate::global_intrinsic::storage_seat;
+        use crate::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        const PROOFS: u32 = 20;
+        let store = quil_store::RocksDb::open_in_memory().unwrap();
+        let crdt = std::sync::Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            std::sync::Arc::new(quil_store::RocksHypergraphStore::new(store.inner())),
+            std::sync::Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let state = crate::hypergraph_state::HypergraphState::new(crdt.clone());
+        let member = [0x48u8; 32];
+        let epoch = 7;
+        let registered_at = (epoch - 1) * quil_types::consensus::epoch_length_frames() + 5;
+        let filter = |i: u32| {
+            let mut filter = vec![1u8; 35];
+            filter[33..].copy_from_slice(&(i as u16).to_be_bytes());
+            filter
+        };
+        for i in 0..MAX_SEATS {
+            let mut seat = storage_seat::Seat::new(member, filter(i));
+            seat.register(epoch, &[vec![0]], registered_at);
+            assert!(seat.seal(epoch, registered_at + 2));
+            let at = registered_at + 3;
+            assert!(seat.commit(epoch, at, at, at + 1, &[0], &[0; 32]));
+            storage_seat::write(&state, registered_at + 2, &seat).unwrap();
+        }
+        state.commit().unwrap();
+        crdt.commit(registered_at + 2).unwrap();
+        // The proof of the member's seats, the last one it has not when not
+        // `all`, with `n` in its proof bytes.
+        let message = |n: u32, all: bool| {
+            let seats = (0..MAX_SEATS).map(|i| SeatProof {
+                shard_filter: filter(if all || i + 1 < MAX_SEATS {
+                    i
+                } else {
+                    MAX_SEATS
+                }),
+                epoch,
+                settles: true,
+                ..Default::default()
+            });
+            let proof = StorageEpochProof {
+                member,
+                seats: seats.collect(),
+                proof: n.to_be_bytes().to_vec(),
+            };
+            CanonicalMessageBundle {
+                requests: vec![Some(CanonicalMessageRequest {
+                    inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                    inner_bytes: proof.to_canonical_bytes(),
+                })],
+                timestamp: 0,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let known = OwedParts::default();
+        // Seat reads and time of `PROOFS` proofs at `frame`.
+        let sent = |frame: u64, all: bool| {
+            let mut reads = 0u32;
+            let messages: Vec<_> = (0..PROOFS).map(|n| message(n, all)).collect();
+            let started = std::time::Instant::now();
+            for message in &messages {
+                let owed = claims_owed(message, frame, &known, |member, filter| {
+                    reads += 1;
+                    storage_seat::read(&state, member, filter).ok().flatten()
+                });
+                assert_eq!(owed, all, "premise: owed only without the unowed seat");
+            }
+            (reads, started.elapsed())
+        };
+        let unremembered = sent(0, true);
+        let unowed = sent(1, false);
+        let owed = sent(1, true);
+        let next = sent(2, true);
+        eprintln!(
+            "REACH seat-reads proofs={PROOFS} seats={MAX_SEATS} message_bytes={} \
+             each_read={unremembered:?} unowed={unowed:?} owed={owed:?} next_frame={next:?}",
+            message(0, true).len()
+        );
+        assert_eq!(unremembered.0, MAX_SEATS * PROOFS, "premise");
+        // Every owed seat once, and the missing one by each proof.
+        assert_eq!(
+            unowed.0,
+            MAX_SEATS - 1 + PROOFS,
+            "SEAT-READS-REPEATED: proofs ending at an unowed seat"
+        );
+        assert_eq!(
+            owed.0, 1,
+            "SEAT-READS-REPEATED: only the seat not read yet at this frame"
+        );
+        assert_eq!(
+            next.0, MAX_SEATS,
+            "SEAT-READS-REPEATED: the next frame reads each seat once"
         );
     }
 }

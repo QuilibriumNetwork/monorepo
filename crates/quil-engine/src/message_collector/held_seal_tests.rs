@@ -390,7 +390,7 @@ fn a_restarted_collector_ages_held_proofs_out_as_before() {
         member[..4].copy_from_slice(&id);
         Some(member)
     });
-    mc.set_seat_claims(|_| true);
+    mc.set_seat_claims(|_, _| true);
     let proof = settling(1, 1);
     assert_eq!(
         mc.add_message_outcome_by(1, proof.clone(), Provenance::Prover, &peer(1)),

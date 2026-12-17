@@ -380,7 +380,7 @@ fn a_members_proof_its_seats_owe_makes_room() {
     let unowed = sized(FORGER, vec![seat(1, true, false)], LEN);
     mc.set_seat_claims({
         let owed = owed.clone();
-        move |message| message == owed.as_slice()
+        move |message, _| message == owed.as_slice()
     });
     let held = fill_late(&mc);
     let refused = forge(&mc, &unowed);
@@ -410,7 +410,7 @@ fn a_copy_of_a_vouched_proof_reads_no_seats() {
     let reads = std::sync::Arc::new(AtomicUsize::new(0));
     mc.set_seat_claims({
         let (owed, reads) = (owed.clone(), reads.clone());
-        move |message| {
+        move |message, _| {
             reads.fetch_add(1, Ordering::Relaxed);
             message == owed.as_slice()
         }
@@ -479,7 +479,7 @@ fn held_unowed(
     let owes = std::sync::Arc::new(AtomicBool::new(false));
     mc.set_seat_claims({
         let (owes, claim) = (owes.clone(), claim.clone());
-        move |message| owes.load(Ordering::Relaxed) && message == claim.as_slice()
+        move |message, _| owes.load(Ordering::Relaxed) && message == claim.as_slice()
     });
     let first = mc.add_message_outcome_by(1, claim.clone(), provenance, FORGER_PEER);
     assert!(
@@ -559,7 +559,7 @@ fn count_reads(
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     mc.set_seat_claims({
         let reads = reads.clone();
-        move |_| {
+        move |_, _| {
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             owed
         }
