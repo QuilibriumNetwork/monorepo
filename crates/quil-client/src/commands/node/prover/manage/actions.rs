@@ -1774,6 +1774,7 @@ mod shield_action_tests {
                     data_shards: 1,
                     materialized_frame: 1,
                     latest_frame: 1,
+                    reported_by: None,
                     prover_counts: None,
                 }],
                 0,

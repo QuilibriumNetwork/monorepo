@@ -612,8 +612,10 @@ pub type AppHypergraphStores = Arc<
     dyn Fn(&[u8]) -> Result<Vec<Arc<dyn quil_types::store::HypergraphStore>>, Status> + Send + Sync,
 >;
 
-/// Sees every shard info this node serves.
-pub type ShardInfoObserver = Arc<dyn Fn(&node::GetShardInfoResponse) + Send + Sync>;
+/// Sees every shard info this node serves, with the details its rows were
+/// built from, in the same order.
+pub type ShardInfoObserver =
+    Arc<dyn Fn(&node::GetShardInfoResponse, &[quil_types::consensus::ShardDetail]) + Send + Sync>;
 
 /// This node's seat's share of a shard's certificates, by shard filter.
 pub type CertificateShareProvider =
@@ -2250,7 +2252,7 @@ impl NodeService for NodeRpcServer {
             allocation_scoring_strategy: provider.allocation_scoring_strategy().into(),
         };
         if let Some(observer) = &self.shard_info_observer {
-            observer(&response);
+            observer(&response, &details);
         }
         Ok(Response::new(response))
     }
@@ -4014,6 +4016,7 @@ mod shard_world_size_tests {
                     data_shards: 1,
                     materialized_frame: 10,
                     latest_frame: 10,
+                    reported_by: None,
                     prover_counts: None,
                 })
                 .collect();
