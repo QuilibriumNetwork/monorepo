@@ -455,11 +455,13 @@ fn a_catch_up_waiting_for_a_row_leaves_the_registry_readable() {
 }
 
 /// An eviction that lands while a catch-up reads is not undone by the rows
-/// it read before. One during every read does not repeat them for ever: the
-/// last read holds the lock, so a catch-up always ends up to date.
+/// it read before, be it every row (the first case, where no row can be
+/// listed) or the written ones. One during every read does not repeat them
+/// for ever: the last read holds the lock, so a catch-up always ends up to
+/// date.
 #[test]
 fn a_catch_up_keeps_an_eviction_that_lands_while_it_reads() {
-    for evictions in [1, u64::MAX] {
+    for (listable, evictions) in [(false, 1), (true, 1), (true, u64::MAX)] {
         let (_tmp, store, registry) = registry_behind_its_store();
         let listed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let evicting = {
@@ -477,7 +479,7 @@ fn a_catch_up_keeps_an_eviction_that_lands_while_it_reads() {
         };
         let outcome = registry.catch_up(&evicting, |database, sequence| {
             listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            store.prover_rows_since(database, sequence)
+            store.prover_rows_since(database, sequence).filter(|_| listable)
         });
         assert_eq!(outcome.unwrap(), RegistryCatchUp::Refreshed, "an edited cache is read in full");
         let status = registry.read(|r| r.get_prover_info(&[1; 32]).unwrap().allocations[0].status);
@@ -524,4 +526,23 @@ fn a_catch_up_overtaken_by_a_refresh_never_goes_back() {
         assert_eq!(outcome.unwrap(), RegistryCatchUp::Updated { rows });
         assert_eq!(listings.get(), if later { 1 } else { 2 }, "reads, later refresh: {later}");
     }
+}
+
+/// The slow catch-up's log line names the rows the journal listed, every
+/// read, and how long readers were stopped: not while a row was read.
+#[test]
+fn a_catch_up_reports_its_reads_apart_from_its_lock() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let row_read = std::time::Duration::from_millis(50);
+    let slow = hooked(&store, move |_| std::thread::sleep(row_read));
+    let journal = |database: u64, sequence: u64| store.prover_rows_since(database, sequence);
+    let (outcome, timing) = registry.catch_up_timed(&slow, &journal, None).unwrap();
+    assert_eq!(outcome, RegistryCatchUp::Updated { rows: 1 });
+    assert_eq!(
+        (timing.catch_up, timing.listed, timing.reads, timing.vertices, timing.provers),
+        (true, Some(1), 1, 1, 2),
+        "catch-up timing miscounts its rows"
+    );
+    assert!(timing.read >= row_read + timing.list, "{timing:?}");
+    assert!(timing.total >= timing.read + timing.write_wait + timing.lock_held, "{timing:?}");
 }
