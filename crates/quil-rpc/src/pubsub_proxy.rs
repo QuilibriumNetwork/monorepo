@@ -136,11 +136,19 @@ impl PubSubProxyServer {
     /// its workers share ([`quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE`]):
     /// a worker publishes any gossip message through it, up to
     /// [`quil_p2p::protocol::MAX_MESSAGE_SIZE`]; tonic's default 4 MiB
-    /// refused a larger one.
-    pub fn into_service(self) -> pb::pub_sub_proxy_server::PubSubProxyServer<Self> {
-        pb::pub_sub_proxy_server::PubSubProxyServer::new(self)
-            .max_decoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
+    /// refused a larger one. Anyone else's request takes its method's limit
+    /// ([`crate::request_limits`]).
+    pub fn into_service(
+        self,
+    ) -> crate::request_limits::Limited<pb::pub_sub_proxy_server::PubSubProxyServer<Self>> {
+        use pb::pub_sub_proxy_server::PubSubProxyServer as Server;
+        let own_peer_id = self.p2p.peer_id_bytes.clone();
+        crate::request_limits::Limited::new(
+            Server::new(self).max_encoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE),
+            Server::max_decoding_message_size,
+            Some(own_peer_id.as_slice()).filter(|id| !id.is_empty()),
+            quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE,
+        )
     }
 
     /// Gate a privileged proxy RPC to the node's OWN cluster identity.
@@ -161,7 +169,7 @@ impl PubSubProxyServer {
         match ext.get::<crate::peer_auth_middleware::AuthenticatedPeer>() {
             Some(auth) if auth.peer_id.to_bytes() == self.p2p.peer_id_bytes => Ok(()),
             _ => Err(Status::permission_denied(
-                "privileged pubsub-proxy RPC: caller is not this node's own cluster identity",
+                crate::request_limits::NOT_THE_PROXY_OWNER,
             )),
         }
     }

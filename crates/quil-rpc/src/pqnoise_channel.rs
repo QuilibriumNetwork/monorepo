@@ -159,8 +159,7 @@ pub const PEER_STREAM_WINDOW: u32 = 8 << 20;
 /// two full stream windows, so a block does not wait behind a concurrent
 /// sync transfer on the same connection. It also bounds what one connection
 /// buffers that its handlers have not read; unary handlers read their
-/// requests as they arrive, up to the 64 MiB message limit they already
-/// allow.
+/// requests as they arrive, up to their limits ([`crate::request_limits`]).
 pub const PEER_CONNECTION_WINDOW: u32 = 16 << 20;
 
 /// The `:8340` server builder, with the transport's flow-control windows.

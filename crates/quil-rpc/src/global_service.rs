@@ -1118,9 +1118,31 @@ impl GlobalRpcServer {
         match ext.get::<crate::peer_auth_middleware::AuthenticatedPeer>() {
             Some(auth) if auth.peer_id.to_bytes() == *me => Ok(()),
             _ => Err(tonic::Status::permission_denied(
-                "worker-privileged RPC: caller is not this node's own identity",
+                crate::request_limits::NOT_A_WORKER,
             )),
         }
+    }
+
+    /// This server as the master serves it, with the limits its workers and
+    /// archive clients share ([`quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE`];
+    /// tonic defaults to 4 MiB). The GLOBAL_* messages it streams to workers
+    /// and the full global-frame / app-shard responses it encodes can exceed
+    /// 4 MiB; the default truncated them, surfacing as `h2 protocol error:
+    /// error reading a body` on the client. A request from anyone but the
+    /// node itself takes its method's limit ([`crate::request_limits`]).
+    pub fn into_service(
+        self,
+    ) -> crate::request_limits::Limited<global::global_service_server::GlobalServiceServer<Self>>
+    {
+        use global::global_service_server::GlobalServiceServer;
+        let own_peer_id = self.self_peer_id.clone();
+        crate::request_limits::Limited::new(
+            GlobalServiceServer::new(self)
+                .max_encoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE),
+            GlobalServiceServer::max_decoding_message_size,
+            own_peer_id.as_deref(),
+            quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE,
+        )
     }
 
     pub fn with_global_shards_provider(mut self, p: GlobalShardsProvider) -> Self {
@@ -1762,7 +1784,7 @@ impl GlobalService for GlobalRpcServer {
     ) -> Result<Response<global::SendShardConsensusDirectResponse>, Status> {
         if !self.is_own_identity(request.extensions()) {
             return Err(Status::permission_denied(
-                "SendShardConsensusDirect: caller is not this node's own identity",
+                crate::request_limits::NOT_OWN_CONSENSUS,
             ));
         }
         let req = request.into_inner();
@@ -1784,7 +1806,7 @@ impl GlobalService for GlobalRpcServer {
     ) -> Result<Response<global::GetHistoricalCommitteesResponse>, Status> {
         if !self.is_own_identity(request.extensions()) {
             return Err(Status::permission_denied(
-                "GetHistoricalCommittees: caller is not this node's own identity",
+                crate::request_limits::NOT_OWN_COMMITTEES,
             ));
         }
         let Some(source) = &self.historical_committees else {
@@ -1810,7 +1832,7 @@ impl GlobalService for GlobalRpcServer {
     ) -> Result<Response<global::SubmitWorkerProverMessageResponse>, Status> {
         if !self.is_own_identity(request.extensions()) {
             return Err(Status::permission_denied(
-                "SubmitWorkerProverMessage: caller is not this node's own identity",
+                crate::request_limits::NOT_OWN_PROVER_MESSAGE,
             ));
         }
         let Some(submitter) = &self.worker_prover_submitter else {
