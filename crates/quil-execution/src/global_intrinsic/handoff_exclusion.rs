@@ -91,12 +91,15 @@ pub fn quorum(members: usize) -> usize {
 
 /// Whether the epoch's exclusion pass runs at GLOBAL frame `frame`: its
 /// first maintenance pass, once the whole previous epoch, which it judges,
-/// lies at or after [`super::presence_exclusion_frame`] and
-/// [`super::presence_credit_frame`]. Nullifies are refused before the first
-/// and no report is recorded before the second, so a gate inside the judged
-/// epoch would make a member that voted only before it look absent.
+/// lies at or after [`super::presence_exclusion_frame`],
+/// [`super::presence_report_frame`] and [`super::presence_credit_frame`].
+/// Nullifies are refused before the first, every report before the second,
+/// and none is recorded before the third, so a gate inside the judged epoch
+/// would make a member that voted only before it look absent.
 pub fn evaluates(frame: u64) -> bool {
-    let recorded = super::presence_exclusion_frame().max(super::presence_credit_frame());
+    let recorded = super::presence_exclusion_frame()
+        .max(super::presence_report_frame())
+        .max(super::presence_credit_frame());
     super::schedule::first_pass_of_epoch(frame)
         && epoch_for_frame(frame)
             .checked_sub(1)
@@ -126,11 +129,11 @@ pub fn allocated_filters(scan: &CommittedProverScan) -> Vec<Vec<u8>> {
 /// its join was confirmed only during the epoch, so active only after it, or
 /// it was kicked or moved. A pause or a leave during the epoch does not
 /// excuse it, nor does a join, which overwrites the record of the seat the
-/// session was formed with: a member that had departed before the epoch and
-/// rejoins during it is therefore liable too. The epoch's first pass seats
-/// by the allocations stored through the frame before, so what happens in
-/// the epoch's first frame happens during it. One rule for whatever follows
-/// from absence.
+/// session was formed with: any member that rejoins during the epoch is
+/// therefore liable, seated at its start or not. The epoch's first pass
+/// seats by the allocations stored through the frame before, so what happens
+/// in the epoch's first frame happens during it. One rule for whatever
+/// follows from absence.
 pub fn liable(alloc: &ProverAllocationInfo, epoch: u64) -> bool {
     let first = epoch_start_frame(epoch);
     let next = epoch_start_frame(epoch.saturating_add(1));
@@ -161,8 +164,13 @@ pub fn liable(alloc: &ProverAllocationInfo, epoch: u64) -> bool {
     }
     // A leave is refused in the epoch after it was made, so one refused in
     // this epoch was notice at its first frame. The member may have made
-    // another since, which overwrote the frame of the first.
-    if alloc.leave_reject_frame_number >= first {
+    // another since, which overwrote the frame of the first. One message can
+    // carry a leave and its refusal, as both are checked against the state
+    // before it: a leave made in this epoch and no longer standing is such a
+    // pair, and tells nothing of the seat.
+    if alloc.leave_reject_frame_number >= first
+        && (alloc.status == ProverStatus::Leaving || alloc.leave_frame_number < first)
+    {
         let on_notice = ProverAllocationInfo {
             leave_frame_number: first.saturating_sub(1),
             ..alloc.clone()
@@ -170,19 +178,19 @@ pub fn liable(alloc: &ProverAllocationInfo, epoch: u64) -> bool {
         return leaver_seated(&on_notice, first);
     }
     match alloc.status {
-        // Paused during the epoch, or paused before it and back: as if active.
-        ProverStatus::Active | ProverStatus::Paused => {
+        // On notice at the epoch's first frame. Its notice is duty, its last
+        // epoch included.
+        ProverStatus::Leaving if alloc.leave_frame_number < first => {
+            alloc.effective_status(first) == EffectiveStatus::Leaving && leaver_seated(alloc, first)
+        }
+        // Paused or left during the epoch, or paused before it and back: as
+        // if active. A leave gives no seat to a member that had lapsed.
+        ProverStatus::Active | ProverStatus::Paused | ProverStatus::Leaving => {
             let seat = ProverAllocationInfo {
                 status: ProverStatus::Active,
                 ..alloc.clone()
             };
             seat.effective_status(first) == EffectiveStatus::Active
-        }
-        // Its notice is duty, its last epoch included. One that leaves after
-        // the epoch's end but before this pass was current for the epoch.
-        ProverStatus::Leaving => {
-            alloc.effective_status(first) == EffectiveStatus::Leaving
-                && (leaver_seated(alloc, first) || alloc.epoch >= epoch)
         }
         _ => false,
     }

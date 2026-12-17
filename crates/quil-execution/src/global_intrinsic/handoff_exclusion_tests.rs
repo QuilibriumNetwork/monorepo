@@ -1325,8 +1325,8 @@ fn the_exclusion_quorum_is_n3f1() {
     }
 }
 
-/// A gate that opens inside an epoch: nullifies were refused until then, or
-/// no report was recorded, so the first boundary judges no one; the first
+/// A gate that opens inside an epoch: until then nullifies or all reports
+/// were refused, or none was recorded, so the first boundary judges no one; the first
 /// epoch reported in full is judged.
 #[test]
 fn an_epoch_the_gate_opened_in_is_not_judged() {
@@ -1356,6 +1356,20 @@ fn an_epoch_the_gate_opened_in_is_not_judged() {
             .evaluate(boundary(), &shard.session.members)
             .is_empty(),
         "an epoch recorded in part was judged"
+    );
+    set_presence_credit_frame_for_thread(Some(0));
+    set_presence_report_frame_for_thread(Some(epoch_start(FIRST) + 300));
+    assert!(
+        shard
+            .evaluate(boundary(), &shard.session.members)
+            .is_empty(),
+        "an epoch whose reports were refused in part was judged"
+    );
+    set_presence_report_frame_for_thread(Some(epoch_start(FIRST)));
+    assert_eq!(
+        shard.evaluate(boundary(), &shard.session.members).len(),
+        1,
+        "reported from the epoch's first frame, the epoch is judged"
     );
 }
 
@@ -1398,7 +1412,9 @@ fn an_honest_boundary_is_not_judged() {
 /// allocation. Beside member 5, an ordinary absentee, member 6's allocation
 /// takes each state in turn: liable, it is struck and left out, whether or
 /// not it is still eligible; else it is not struck, and is seated if it is
-/// eligible again.
+/// eligible again. Judged again with the leaver currency frame inside the
+/// epoch: at its first frame every leaver still on notice was seated, lapsed
+/// or not, but no lapsed member that left only later.
 #[test]
 fn an_unmarked_member_is_judged_by_the_duty_it_owed() {
     use crate::prover_registry::set_leaver_currency_frame_for_thread;
@@ -1561,6 +1577,50 @@ fn an_unmarked_member_is_judged_by_the_duty_it_owed() {
             }),
         ),
         row(
+            "lapsed before the epoch, left and refused in one frame of it",
+            false,
+            false,
+            Box::new(move |a| {
+                a.leave_frame_number = p + 100;
+                a.leave_reject_frame_number = p + 100;
+                a.epoch = FIRST - 1;
+            }),
+        ),
+        row(
+            "lapsed before the epoch, left and refused in one frame, then paused",
+            false,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Paused;
+                a.leave_frame_number = p + 100;
+                a.leave_reject_frame_number = p + 100;
+                a.pause_frame_number = p + 200;
+                a.epoch = FIRST - 1;
+            }),
+        ),
+        row(
+            "current, left and refused in one frame of the epoch",
+            true,
+            false,
+            Box::new(move |a| {
+                a.leave_frame_number = p + 100;
+                a.leave_reject_frame_number = p + 100;
+                a.epoch = FIRST;
+            }),
+        ),
+        row(
+            "an earlier leave confirmed and refused in one frame, leaving in the epoch",
+            true,
+            false,
+            Box::new(move |a| {
+                a.status = ProverStatus::Leaving;
+                a.leave_confirm_frame_number = p - 500;
+                a.leave_reject_frame_number = p - 500;
+                a.leave_frame_number = p + 10;
+                a.epoch = FIRST;
+            }),
+        ),
+        row(
             "departed by the epoch",
             false,
             false,
@@ -1621,6 +1681,19 @@ fn an_unmarked_member_is_judged_by_the_duty_it_owed() {
                 a.join_frame_number = p - 300;
                 a.join_confirm_frame_number = p + 100;
                 a.leave_frame_number = p + 200;
+                a.epoch = FIRST + 1;
+            }),
+        ),
+        row(
+            "rejoined before the epoch, confirmed, left and refused, leaving again",
+            false,
+            true,
+            Box::new(move |a| {
+                a.status = ProverStatus::Leaving;
+                a.join_frame_number = p - 300;
+                a.join_confirm_frame_number = p + 100;
+                a.leave_reject_frame_number = p + 100;
+                a.leave_frame_number = p + 300;
                 a.epoch = FIRST + 1;
             }),
         ),
@@ -1718,6 +1791,14 @@ fn an_unmarked_member_is_judged_by_the_duty_it_owed() {
         let mut scan = shard.scan(&shard.session.members);
         shard.set(&mut scan, 6, change);
         expect(name, *liable, *seated, &scan);
+    }
+    set_leaver_currency_frame_for_thread(Some(p + 1));
+    for (name, liable, seated, change) in &rows {
+        let mut scan = shard.scan(&shard.session.members);
+        shard.set(&mut scan, 6, change);
+        let liable = *liable || *name == "lapsed when it left, refused in the epoch";
+        let name = format!("before the leaver currency frame, {name}");
+        expect(&name, liable, *seated, &scan);
     }
     expect(
         "no allocation",
@@ -1944,6 +2025,47 @@ impl Chain {
         }
     }
 
+    /// Apply one message's `operations` in GLOBAL frame `frame`, as a node
+    /// does: each is validated against the state before the message, then all
+    /// are applied in order.
+    fn bundle(&self, frame: u64, n: u8, operations: &[Vec<u8>]) {
+        let address =
+            crate::global_intrinsic::materialize::prover_address_from_pubkey(&chain_key(n))
+                .unwrap();
+        let prover = self
+            .state()
+            .get(
+                &GLOBAL_INTRINSIC_ADDRESS[..],
+                &address,
+                &vertex_adds_discriminator().unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let prover = crate::prover_registry::rebuild_vertex_tree_from_blob(&prover);
+        for operation in operations {
+            assert!(
+                self.intrinsic
+                    .validate(frame, operation, Some(&prover), None)
+                    .unwrap(),
+                "the chain refused an operation"
+            );
+        }
+        self.include(frame, operations);
+        self.crdt.commit(frame).unwrap();
+    }
+
+    /// Prover `n`'s committed allocation on `filter`.
+    fn allocation(&self, filter: &[u8], n: u8) -> ProverAllocationInfo {
+        let address =
+            crate::global_intrinsic::materialize::prover_address_from_pubkey(&chain_key(n))
+                .unwrap();
+        let scan = CommittedProverScan::scan(&self.crdt);
+        let found = scan.allocations.iter().find(|(prover, alloc)| {
+            prover.as_slice() == address && alloc.confirmation_filter == filter
+        });
+        found.unwrap().1.clone()
+    }
+
     fn head(&self, filter: &[u8]) -> Session {
         head(&self.state(), filter).unwrap().unwrap()
     }
@@ -2021,6 +2143,17 @@ fn leave(n: u8, filter: &[u8], frame: u64) -> Vec<u8> {
         filters: vec![filter.to_vec()],
         frame_number: frame,
         public_key_signature_bls48581: signed_by(n),
+    }
+    .to_canonical_bytes()
+    .unwrap()
+}
+
+fn reject(n: u8, filter: &[u8], frame: u64) -> Vec<u8> {
+    crate::global_intrinsic::prover_ops::ProverReject {
+        filter: Vec::new(),
+        frame_number: frame,
+        public_key_signature_bls48581: signed_by(n),
+        filters: vec![filter.to_vec()],
     }
     .to_canonical_bytes()
     .unwrap()
@@ -2113,28 +2246,103 @@ fn a_member_that_exits_in_the_epochs_first_frame_is_seated_and_owes_it() {
 #[test]
 fn a_member_that_leaves_before_its_rejoin_is_active_owes_nothing() {
     let _gates = Gates::on();
+    let (filter, other) = ([0x31; 32], [0x32; 32]);
+    // Once by a leave alone, once after a leave refused in the message that
+    // confirmed the join, which its seat on another shard allows.
+    for refused in [false, true] {
+        let chain = Chain::new(chain_policy(), &[filter]);
+        chain.stall(FIRST, &filter, 1..=7, &[]);
+        let apply = |frame: u64, operation: Vec<u8>| {
+            chain.include(frame, &[operation]);
+            chain.crdt.commit(frame).unwrap();
+        };
+        let rejoined = epoch_start(FIRST) + 100;
+        apply(rejoined, join(7, &filter, rejoined));
+        let p = boundary();
+        chain.pass(p);
+        if refused {
+            let state = chain.state();
+            chain.seat(&state, p + 1, 7, &other, &[]);
+            chain.commit(&state, p + 1);
+            let leave = crate::global_intrinsic::prover_filter_ops::ProverLeave {
+                filters: vec![filter.to_vec(), other.to_vec()],
+                frame_number: p + 10,
+                public_key_signature_bls48581: signed_by(7),
+            };
+            chain.bundle(
+                p + 10,
+                7,
+                &[
+                    confirm(7, &filter, p + 10),
+                    leave.to_canonical_bytes().unwrap(),
+                    reject(7, &filter, p + 10),
+                ],
+            );
+        } else {
+            apply(p + 10, confirm(7, &filter, p + 10));
+        }
+        apply(p + 30, leave(7, &filter, p + 30));
+        let alloc = chain.allocation(&filter, 7);
+        assert_eq!(
+            (
+                alloc.status,
+                alloc.join_frame_number,
+                alloc.join_confirm_frame_number,
+                alloc.leave_reject_frame_number,
+                alloc.leave_frame_number
+            ),
+            (
+                ProverStatus::Leaving,
+                rejoined,
+                p + 10,
+                if refused { p + 10 } else { 0 },
+                p + 30
+            ),
+            "the chain refused an operation"
+        );
+        // Provers 6 and 7 are absent; 6 owed the epoch.
+        chain.mark(FIRST + 1, &filter, &[0, 1, 2, 3, 4]);
+        chain.pass(epoch_start(FIRST + 2));
+        assert_eq!(
+            chain.struck(&filter, 1..=7),
+            vec![6],
+            "wrong members struck"
+        );
+    }
+}
+
+/// One message can carry a leave and its refusal: the refusal is validated
+/// against the state before the message, where it reads as a re-confirm. A
+/// member that had lapsed before the epoch gains no seat in it that way, so
+/// owes it nothing.
+#[test]
+fn a_lapsed_member_that_leaves_and_refuses_in_one_message_owes_nothing() {
+    let _gates = Gates::on();
     let filter = [0x31; 32];
     let chain = Chain::new(chain_policy(), &[filter]);
     chain.stall(FIRST, &filter, 1..=7, &[]);
-    let apply = |frame: u64, operation: Vec<u8>| {
-        chain.include(frame, &[operation]);
-        chain.crdt.commit(frame).unwrap();
-    };
-    let rejoined = epoch_start(FIRST) + 100;
-    apply(rejoined, join(7, &filter, rejoined));
+    let state = chain.state();
+    let lapses = [("Epoch", FIRST)];
+    chain.seat(&state, epoch_start(FIRST) + 2, 7, &filter, &lapses);
+    chain.commit(&state, epoch_start(FIRST) + 2);
     let p = boundary();
     chain.pass(p);
-    apply(p + 10, confirm(7, &filter, p + 10));
-    apply(p + 20, leave(7, &filter, p + 20));
-    let scan = CommittedProverScan::scan(&chain.crdt);
-    assert!(
-        scan.allocations.iter().any(|(_, alloc)| {
-            alloc.status == ProverStatus::Leaving
-                && alloc.join_frame_number == rejoined
-                && alloc.join_confirm_frame_number == p + 10
-                && alloc.leave_frame_number == p + 20
-        }),
-        "the chain refused the leave"
+    let frame = p + 10;
+    chain.bundle(
+        frame,
+        7,
+        &[leave(7, &filter, frame), reject(7, &filter, frame)],
+    );
+    let alloc = chain.allocation(&filter, 7);
+    assert_eq!(
+        (
+            alloc.status,
+            alloc.leave_frame_number,
+            alloc.leave_reject_frame_number,
+            alloc.epoch
+        ),
+        (ProverStatus::Active, frame, frame, FIRST),
+        "the message did not apply in full"
     );
     // Provers 6 and 7 are absent; 6 owed the epoch.
     chain.mark(FIRST + 1, &filter, &[0, 1, 2, 3, 4]);
@@ -2142,6 +2350,50 @@ fn a_member_that_leaves_before_its_rejoin_is_active_owes_nothing() {
     assert_eq!(
         chain.struck(&filter, 1..=7),
         vec![6],
+        "wrong members struck"
+    );
+}
+
+/// One message can confirm a leave and refuse it, which leaves the confirm
+/// frame on an active allocation. A member that leaves again during a later
+/// epoch held its seat at that epoch's start, so owes it.
+#[test]
+fn a_member_whose_refused_leave_was_confirmed_owes_its_next_epoch() {
+    let _gates = Gates::on();
+    let filter = [0x31; 32];
+    let chain = Chain::new(chain_policy(), &[filter]);
+    chain.stall(FIRST, &filter, 1..=7, &[0, 1, 2, 3, 4, 5, 6]);
+    let left = epoch_start(FIRST) + 100;
+    chain.bundle(left, 7, &[leave(7, &filter, left)]);
+    chain.pass(boundary());
+    let refused = boundary() + 10;
+    chain.bundle(
+        refused,
+        7,
+        &[confirm(7, &filter, refused), reject(7, &filter, refused)],
+    );
+    chain.mark(FIRST + 1, &filter, &[0, 1, 2, 3, 4, 5, 6]);
+    let p = epoch_start(FIRST + 2);
+    chain.pass(p);
+    let again = p + 10;
+    chain.bundle(again, 7, &[leave(7, &filter, again)]);
+    let alloc = chain.allocation(&filter, 7);
+    assert_eq!(
+        (
+            alloc.status,
+            alloc.leave_confirm_frame_number,
+            alloc.leave_reject_frame_number,
+            alloc.leave_frame_number
+        ),
+        (ProverStatus::Leaving, refused, refused, again),
+        "the messages did not apply in full"
+    );
+    // Provers 6 and 7 are absent, and both owed the epoch.
+    chain.mark(FIRST + 2, &filter, &[0, 1, 2, 3, 4]);
+    chain.pass(epoch_start(FIRST + 3));
+    assert_eq!(
+        chain.struck(&filter, 1..=7),
+        vec![6, 7],
         "wrong members struck"
     );
 }
