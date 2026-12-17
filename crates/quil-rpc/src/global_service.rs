@@ -1123,6 +1123,18 @@ impl GlobalRpcServer {
         }
     }
 
+    /// This server as the master serves it, with the limits its workers and
+    /// archive clients share ([`quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE`];
+    /// tonic defaults to 4 MiB). The GLOBAL_* messages it streams to workers
+    /// and the full global-frame / app-shard responses it encodes can exceed
+    /// 4 MiB; the default truncated them, surfacing as `h2 protocol error:
+    /// error reading a body` on the client.
+    pub fn into_service(self) -> global::global_service_server::GlobalServiceServer<Self> {
+        global::global_service_server::GlobalServiceServer::new(self)
+            .max_decoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
+            .max_encoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
+    }
+
     pub fn with_global_shards_provider(mut self, p: GlobalShardsProvider) -> Self {
         self.global_shards = Some(p);
         self

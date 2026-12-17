@@ -2257,21 +2257,6 @@ async fn publish_shard_submission<H>(
     Ok(())
 }
 
-/// The master's GlobalService with the limits its workers and archive
-/// clients share ([`quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE`]; tonic
-/// defaults to 4 MiB). Inbound submits are small, but the GLOBAL_* messages
-/// it streams to workers and the full global-frame / app-shard responses it
-/// encodes can exceed 4 MiB; the default truncated them, surfacing as `h2
-/// protocol error: error reading a body` on the client.
-pub(crate) fn master_global_service(
-    server: quil_rpc::GlobalRpcServer,
-) -> quil_types::proto::global::global_service_server::GlobalServiceServer<quil_rpc::GlobalRpcServer>
-{
-    quil_types::proto::global::global_service_server::GlobalServiceServer::new(server)
-        .max_decoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
-        .max_encoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
-}
-
 pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> anyhow::Result<()> {
     let GrpcArgs {
         frame_observations_path,
@@ -4457,7 +4442,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     if let Ok(addr) = stream_addr.parse::<std::net::SocketAddr>() {
         let stream_plan = crate::util::stream_listener::bind_plan(addr, &config.p2p);
         let global_service = tonic::service::interceptor::InterceptedService::new(
-            master_global_service(grpc_server),
+            grpc_server.into_service(),
             quil_rpc::peer_auth_middleware::peer_auth_interceptor,
         );
         let app_shard_service = tonic::service::interceptor::InterceptedService::new(
@@ -8919,7 +8904,7 @@ mod worker_stream_limit_tests {
             tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(master_global_service(server))
+                .add_service(server.into_service())
                 .serve_with_incoming(incoming),
         );
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
