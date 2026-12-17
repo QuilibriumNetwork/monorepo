@@ -1758,7 +1758,11 @@ impl TokenPolicy {
         let required = multiplier * BigInt::from(super::cost::state_growth(bytes)?);
         let paid = super::wire::fee(bytes)?;
         if BigInt::from(paid) < required {
-            return Err(invalid("QUIL fee below operation's dynamic cost"));
+            return Err(super::below_dynamic_cost(
+                super::QUIL_FEE_BELOW_COST,
+                paid,
+                &required,
+            ));
         }
         Ok(())
     }

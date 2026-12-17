@@ -80,13 +80,24 @@ impl Replica {
     }
 
     fn execute(&self, bundles: &[MessageBundle], anchor: u64) -> Result<MaterializedAppFrame> {
+        self.execute_at(FRAME, 1, bundles, anchor)
+    }
+
+    /// Execute frame `frame` with its leader's fee vote `vote`.
+    fn execute_at(
+        &self,
+        frame: u64,
+        vote: u64,
+        bundles: &[MessageBundle],
+        anchor: u64,
+    ) -> Result<MaterializedAppFrame> {
         materialize_app_shard_requests(
             self.manager.as_ref(),
             bundles,
-            FRAME,
+            frame,
             50_000,
             0,
-            1,
+            vote,
             &app(),
             anchor,
         )
@@ -135,6 +146,17 @@ fn paid(
     receipt: [u8; 32],
     cited: u64,
 ) -> Paid {
+    paid_at(signer, data_address, receipt, cited, 3)
+}
+
+/// [`paid`], settling `per_byte` for each byte the bundle stores.
+fn paid_at(
+    signer: &quil_crypto::FalconSigner,
+    data_address: u8,
+    receipt: [u8; 32],
+    cited: u64,
+    per_byte: u128,
+) -> Paid {
     let app = app();
     let field = confidential::ConfidentialField {
         commitment: [data_address; 32],
@@ -161,7 +183,7 @@ fn paid(
     let context = bundle_context(&bundle).unwrap();
     let cost = request_cost(bundle.requests[1].as_ref().unwrap()).unwrap()
         + marker_record().unwrap().len() as u64;
-    let settlement = u128::from(cost) * 3;
+    let settlement = u128::from(cost) * per_byte;
     let entry = SettlementEntry {
         receipt,
         parameter_context: quil_lattice_ct::confidential::transfer::parameter_context(
@@ -399,4 +421,128 @@ fn control_a_retry_with_nothing_staged_records_what_a_single_run_records() {
     retried.hold(&second.global);
     let again = retried.execute(&bundles, LATER).unwrap();
     assert_eq!(outcome(&retried, &again), expected);
+}
+
+/// The units a byte of growth costs on a test network at a fee vote of one.
+const UNITS: u128 = quil_execution::pricing::NON_MAINNET_UNITS_PER_BYTE as u128;
+
+/// A collector holding `bundles`, sent by no one in particular.
+fn collecting(bundles: &[&Paid]) -> MessageCollector {
+    let collector = MessageCollector::new();
+    for bundle in bundles {
+        assert!(
+            collector.add_message(1, bundle.canonical.clone()),
+            "VOTE SETUP: the bundle must be collected"
+        );
+    }
+    collector
+}
+
+/// The bundles `collector` offers the leader of `rank`.
+fn offered(collector: &MessageCollector, rank: u64) -> Vec<Vec<u8>> {
+    collector.collect_for_rank(rank)
+}
+
+/// A bundle that pays for a vote of 100, carried by a leader voting 110, is
+/// offered to the next leader, whose vote of 90 takes it: the vote is one
+/// leader's choice, and the client sends the bundle once.
+#[test]
+fn a_bundle_refused_at_one_leaders_vote_is_taken_at_the_next() {
+    let signer = quil_crypto::FalconSigner::generate();
+    let write = paid_at(&signer, 0x36, [0x56; 32], CITED, 100 * UNITS);
+    let replica = Replica::new(signer.public_key());
+    replica.hold(&write.global);
+    let collector = collecting(&[&write]);
+
+    let high = replica
+        .execute_at(FRAME, 110, std::slice::from_ref(&write.bundle), CITED)
+        .unwrap();
+    assert_eq!(
+        (high.processed, high.skipped),
+        (0, 1),
+        "VOTE SETUP: a vote of 110 must refuse the payment"
+    );
+    consume_materialized(&collector, &high.taken, &high.refused, &high.kept);
+    let next = offered(&collector, 2);
+    eprintln!("REACH fee-vote offered={}", next.len());
+    assert_eq!(
+        next,
+        vec![write.canonical.clone()],
+        "FEE-VOTE-CONSUMED: one leader's vote of 110 consumed a bundle the next leader's 90 takes"
+    );
+    let low = replica
+        .execute_at(FRAME + 1, 90, std::slice::from_ref(&write.bundle), CITED)
+        .unwrap();
+    assert_eq!(
+        (low.processed, low.fee_total),
+        (1, write.settlement),
+        "the next leader's vote takes the bundle"
+    );
+}
+
+/// A bundle no vote takes is consumed, as every refused bundle is: one
+/// paying just under the price at the lowest vote, carried at any vote.
+/// Exactly that price is kept at a higher vote.
+#[test]
+fn a_bundle_paying_for_no_vote_is_consumed() {
+    let signer = quil_crypto::FalconSigner::generate();
+    let under = paid_at(&signer, 0x37, [0x57; 32], CITED, 90 * UNITS - 1);
+    let exact = paid_at(&signer, 0x38, [0x58; 32], CITED, 90 * UNITS);
+    let replica = Replica::new(signer.public_key());
+    replica.hold(&under.global);
+    for vote in [90, 110] {
+        let frame = replica
+            .execute_at(
+                FRAME + vote,
+                vote,
+                std::slice::from_ref(&under.bundle),
+                CITED,
+            )
+            .unwrap();
+        assert_eq!(
+            (frame.refused, frame.kept.len()),
+            (vec![under.canonical.clone()], 0),
+            "FEE-VOTE-NEVER: kept at vote {vote} a bundle no vote takes"
+        );
+    }
+    let frame = replica
+        .execute_at(FRAME, 91, std::slice::from_ref(&exact.bundle), CITED)
+        .unwrap();
+    assert_eq!(
+        (frame.refused.len(), frame.kept),
+        (0, vec![exact.canonical.clone()])
+    );
+}
+
+/// A kept bundle leaves in bounded time: refused at each frame's vote, it is
+/// gone once its rank is older than the retention window.
+#[test]
+fn a_bundle_refused_at_every_vote_ages_out() {
+    let signer = quil_crypto::FalconSigner::generate();
+    let write = paid_at(&signer, 0x39, [0x59; 32], CITED, 100 * UNITS);
+    let replica = Replica::new(signer.public_key());
+    replica.hold(&write.global);
+    let collector = collecting(&[&write]);
+    let mut carried = 0;
+    for rank in 2..40 {
+        if offered(&collector, rank).is_empty() {
+            break;
+        }
+        carried += 1;
+        let frame = replica
+            .execute_at(
+                FRAME + rank,
+                110,
+                std::slice::from_ref(&write.bundle),
+                CITED,
+            )
+            .unwrap();
+        consume_materialized(&collector, &frame.taken, &frame.refused, &frame.kept);
+        collector.prune_after_finalization(rank);
+    }
+    eprintln!("REACH fee-vote carried={carried}");
+    assert!(
+        (1..=20).contains(&carried),
+        "FEE-VOTE-HELD: carried {carried} times"
+    );
 }

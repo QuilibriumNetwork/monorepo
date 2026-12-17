@@ -17839,8 +17839,8 @@ pub(crate) fn adopt_certified_spends(
 /// Settle in `collector` the bundles a finalized frame carried, in the
 /// canonical encoding it holds them in (`canonical_app_message`): those that
 /// took effect (`taken`) or were refused (`refused`) are consumed. Those
-/// refused only at the frame's anchor (`kept`) stay, behind every other
-/// message ([`MessageCollector::mark_deferred`]), and so do those only over a
+/// refused only at the frame's anchor or fee vote (`kept`) stay, behind every
+/// other message ([`MessageCollector::mark_deferred`]), and so do those only over a
 /// per-frame cap. A refused repeat of a taken bundle keeps the shield claims
 /// of the taken copy: `mark_finalized` moves them out of the claims
 /// `mark_skipped` forgets.
@@ -17868,8 +17868,9 @@ pub(crate) struct MaterializedAppFrame {
     /// stays for a later frame.
     pub(crate) refused: Vec<Vec<u8>>,
     /// Canonical bytes of the bundles refused only at this frame's anchor
-    /// (`is_refused_only_at_this_anchor`). They stay for a later frame, behind
-    /// every other bundle (`mark_deferred`).
+    /// (`is_refused_only_at_this_anchor`) or fee vote
+    /// (`is_refused_only_at_this_vote`). They stay for a later frame, behind
+    /// every other bundle (`mark_deferred`), until they age out.
     pub(crate) kept: Vec<Vec<u8>>,
     fee_total: u128,
     settlements: Vec<quil_execution::token_intrinsic::settlement_record::SettlementEntry>,
@@ -18204,8 +18205,15 @@ pub(crate) fn materialize_app_shard_requests(
                 // yet reached, no anchor) stays, as a capped bundle does, for
                 // a frame with a later anchor, but behind every other bundle.
                 // Consumed, its sender's resubmission would be refused as a
-                // duplicate.
-                if quil_execution::token_intrinsic::is_refused_only_at_this_anchor(&e) {
+                // duplicate. So does one that pays enough for a lower fee
+                // vote: the frame's leader picks the vote, and a client sends
+                // a paid bundle once.
+                if quil_execution::token_intrinsic::is_refused_only_at_this_anchor(&e)
+                    || quil_execution::token_intrinsic::is_refused_only_at_this_vote(
+                        &e,
+                        bundle_vote,
+                    )
+                {
                     kept.push(bundle_bytes);
                 } else {
                     refused.push(bundle_bytes);

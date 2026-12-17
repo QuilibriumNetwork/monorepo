@@ -187,6 +187,45 @@ pub fn is_refused_only_at_this_anchor(error: &quil_types::error::QuilError) -> b
         .any(|refusal| message.starts_with(refusal))
 }
 
+/// The refusals of an operation that pays less than the growth of state it
+/// is priced for. Each goes on with what it pays and the price
+/// ([`below_dynamic_cost`]).
+pub(crate) const SETTLEMENT_BELOW_COST: &str =
+    "settlement claim: settlement below the bundle's dynamic cost";
+pub(crate) const QUIL_FEE_BELOW_COST: &str =
+    "token dispatcher: QUIL fee below operation's dynamic cost";
+
+/// `refusal` of an operation paying `paid` where its growth costs `price`.
+pub(crate) fn below_dynamic_cost(
+    refusal: &str,
+    paid: u128,
+    price: &num_bigint::BigInt,
+) -> quil_types::error::QuilError {
+    quil_types::error::QuilError::InvalidArgument(format!("{refusal}: pays {paid} of {price}"))
+}
+
+/// Whether `error` refuses an operation, priced at the fee vote `vote` its
+/// frame's leader picked, for a payment that covers the price at the lowest
+/// vote a leader may pick: the next leader's vote may take it. The price of
+/// growth is a multiple of the vote (`pricing::fee_multiplier_for_cost`).
+pub fn is_refused_only_at_this_vote(error: &quil_types::error::QuilError, vote: u64) -> bool {
+    use num_bigint::BigInt;
+    let quil_types::error::QuilError::InvalidArgument(message) = error else {
+        return false;
+    };
+    let Some((paid, price)) = [SETTLEMENT_BELOW_COST, QUIL_FEE_BELOW_COST]
+        .iter()
+        .find_map(|refusal| message.strip_prefix(refusal)?.strip_prefix(": pays "))
+        .and_then(|amounts| amounts.split_once(" of "))
+    else {
+        return false;
+    };
+    let (Ok(paid), Ok(price)) = (paid.parse::<BigInt>(), price.parse::<BigInt>()) else {
+        return false;
+    };
+    price * crate::fee_vote::MIN_FEE_MULTIPLIER_VOTE <= paid * vote
+}
+
 /// SHA3-256 of an operation's bytes: the id the global commit decides it by.
 pub fn global_commit_tx_id(operation: &[u8]) -> [u8; 32] {
     use sha3::Digest;

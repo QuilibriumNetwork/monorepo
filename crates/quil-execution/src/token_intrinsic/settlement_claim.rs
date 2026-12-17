@@ -587,7 +587,11 @@ pub fn admit_bundle(
         if required > payment.multiplier * BigInt::from(cost) {
             return Err(invalid("settlement below the application creation floor"));
         }
-        return Err(invalid("settlement below the bundle's dynamic cost"));
+        return Err(super::below_dynamic_cost(
+            super::SETTLEMENT_BELOW_COST,
+            claim.settlement,
+            &required,
+        ));
     }
     // A record funds exactly one bundle, which is true only if consuming it is
     // recorded. Admitting a claim with nowhere to write the marker would let
