@@ -343,6 +343,14 @@ fn a_retry_after_a_mid_frame_fault_records_what_a_single_run_records() {
         "cannot load canonical global reward frame",
         retried.execute(&bundles, LATER),
     );
+    assert_eq!(
+        retried
+            .execute(&bundles, LATER)
+            .err()
+            .and_then(|error| error.missing_global_record_frame()),
+        Some(LATER),
+        "cited_record_not_named"
+    );
     retried.hold(&second.global);
     let again = retried.execute(&bundles, LATER).unwrap();
     assert!(retried.consumed(&first.receipt) && retried.consumed(&second.receipt));

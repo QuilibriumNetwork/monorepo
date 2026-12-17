@@ -833,9 +833,12 @@ pub(crate) fn clock_reward_root(
              anchor {finalized_global_frame}, window {GLOBAL_CITATION_WINDOW_FRAMES})"
         )));
     }
-    let frame = clock
-        .get_global_clock_frame(cited_frame)
-        .map_err(|e| unavailable(format!("cannot load canonical global reward frame: {e}")))?;
+    let frame = clock.get_global_clock_frame(cited_frame).map_err(|_| {
+        QuilError::missing_global_record(
+            "mint: cannot load canonical global reward frame",
+            cited_frame,
+        )
+    })?;
     let header = frame
         .header
         .ok_or_else(|| unavailable("global reward frame has no header".into()))?;

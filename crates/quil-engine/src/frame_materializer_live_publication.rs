@@ -135,6 +135,9 @@ impl FrameMaterializer {
             &mut timing,
         );
         self.execution_counters.attempted(&result);
+        if let Err(error) = &result {
+            self.note_missing_record(number, error);
+        }
         let mut result = result?;
         if let Some(published) = &mut result {
             published.prover_ops.log(number);

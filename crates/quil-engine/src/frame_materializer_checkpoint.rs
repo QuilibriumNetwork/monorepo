@@ -37,6 +37,14 @@ fn unavailable(message: &str) -> QuilError {
 }
 
 impl GlobalExecutionCheckpoint {
+    /// The GLOBAL frame whose missing record failed the execution this
+    /// unfinished marker is for. A marker has no state yet to hash, so the
+    /// number takes the first bytes of that field, zero where none is named.
+    fn missing_record(&self) -> Option<u64> {
+        let number = u64::from_be_bytes(self.state_hash[..8].try_into().unwrap());
+        (number != 0).then_some(number)
+    }
+
     pub fn frame_number(&self) -> u64 {
         self.frame_number
     }
@@ -172,6 +180,46 @@ impl FrameMaterializer {
         Ok(true)
     }
 
+    /// Whether an in-place execution began and did not finish. In the process
+    /// it failed in, its mutations stay staged, and any later commit would
+    /// publish them without the cursor.
+    pub fn execution_unfinished(&self) -> bool {
+        self.ensure_no_pending_execution().is_err()
+    }
+
+    /// Write the record frame `number` failed for in place into its
+    /// unfinished-execution marker: only a restart undoes that failure, and
+    /// the next process must wait for the record, not fail the same way.
+    pub(super) fn mark_missing_record(&self, number: u64) {
+        let missing = *self.missing_record.lock().unwrap();
+        let Some((_, missing)) = missing.filter(|(failed, _)| *failed == number) else {
+            return;
+        };
+        let marked = (|| -> Result<()> {
+            if !self.checkpoint_store_available()? {
+                return Ok(());
+            }
+            let key = quil_store::encoding::global_execution_pending_key();
+            let txn = self.hypergraph_store.new_transaction(false)?;
+            let pending = match txn.get(&key)? {
+                Some(bytes) => GlobalExecutionCheckpoint::decode(&bytes)?,
+                None => None,
+            };
+            let Some(mut pending) = pending.filter(|marker| marker.frame_number == number) else {
+                return txn.abort();
+            };
+            pending.state_hash[..8].copy_from_slice(&missing.to_be_bytes());
+            txn.set(&key, &pending.encode())?;
+            txn.commit()
+        })();
+        if let Err(error) = marked {
+            warn!(
+                frame = number, missing, %error,
+                "the record a failed GLOBAL execution needs was not noted for the restart"
+            );
+        }
+    }
+
     pub(super) fn ensure_no_pending_execution(&self) -> Result<()> {
         if self.checkpoint_store_available()?
             && self
@@ -225,6 +273,9 @@ impl FrameMaterializer {
     /// and a mismatch takes the existing reconcile. That also covers mutations
     /// a failed attempt staged and a later commit published without its
     /// cursor. Refused while this process still holds staged mutations.
+    ///
+    /// The record the frame failed for, if any, is awaited again
+    /// ([`Self::awaited_record`]).
     pub fn recover_unfinished_execution(&self) -> Result<Option<UnfinishedExecution>> {
         let _execution = self
             .frame_execution
@@ -292,6 +343,9 @@ impl FrameMaterializer {
             // The frame runs again, and completes then.
             UnfinishedExecution::NotApplied(_) => {
                 settle()?;
+                if let Some(missing) = marked.missing_record() {
+                    *self.missing_record.lock().unwrap() = Some((frame, missing));
+                }
                 self.last_materialized_frame
                     .fetch_max(cursor, Ordering::SeqCst);
             }

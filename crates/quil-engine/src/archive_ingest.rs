@@ -1097,6 +1097,14 @@ impl ArchiveAppShardIngest {
         }
     }
 
+    /// The GLOBAL frame the next frame of `address` to materialize is parked
+    /// for ([`Self::await_anchor`]). Unverified: good only to fetch by.
+    pub fn next_frame_anchor(&mut self, address: &[u8]) -> Option<u64> {
+        let next = self.materialized_height(address).ok()?.checked_add(1)?;
+        let (anchor, _) = self.awaiting_anchor.get(address)?.get(&next)?;
+        Some(*anchor)
+    }
+
     /// Say that frames wait for a GLOBAL frame this archive has not stored, at
     /// most every [`AWAIT_ANCHOR_LINE_INTERVAL`]: anchors are not verified
     /// before frames park, so a line per anchor would log as fast as gossip

@@ -2993,10 +2993,10 @@ impl GlobalIntrinsic {
             .ok()
             .map(|header| header.output)
             .ok_or_else(|| {
-                QuilError::ExecutionUnavailable(format!(
-                    "FrameHeader: anchored global frame {} unavailable — cannot recompute output",
-                    op.global_frame_number
-                ))
+                QuilError::missing_global_record(
+                    "FrameHeader: cannot recompute output",
+                    op.global_frame_number,
+                )
             })?;
         super::prover_shard_update::verify_app_frame_output(op, &anchor_output)
     }
@@ -3146,10 +3146,10 @@ impl GlobalIntrinsic {
             .get_global_clock_frame_header(op.global_frame_number)
             .map(|header| Some(header.difficulty))
             .map_err(|_| {
-                QuilError::ExecutionUnavailable(format!(
-                    "FrameHeader: anchored global frame {} unavailable — cannot price issuance",
-                    op.global_frame_number
-                ))
+                QuilError::missing_global_record(
+                    "FrameHeader: cannot price issuance",
+                    op.global_frame_number,
+                )
             })
     }
 
@@ -3729,11 +3729,7 @@ impl GlobalIntrinsic {
         let header = |frame: u64| {
             clock_store
                 .get_global_clock_frame_header(frame)
-                .map_err(|_| {
-                    QuilError::ExecutionUnavailable(format!(
-                        "storage epoch proof: GLOBAL frame {frame} header unavailable"
-                    ))
-                })
+                .map_err(|_| QuilError::missing_global_record("storage epoch proof", frame))
         };
         super::storage_epoch_proof::check(
             frame_number,
@@ -3763,9 +3759,7 @@ impl GlobalIntrinsic {
                 clock
                     .get_global_clock_frame_header(at)
                     .map(|header| header.output)
-                    .map_err(|_| {
-                        QuilError::ExecutionUnavailable("capacity beacon header unavailable".into())
-                    })
+                    .map_err(|_| QuilError::missing_global_record("capacity beacon", at))
             },
         )
     }
@@ -3831,9 +3825,9 @@ impl GlobalIntrinsic {
             .get_global_clock_frame_header(anchor)
             .ok()
             .map(|header| header.output)
-            .ok_or_else(|| QuilError::ExecutionUnavailable(format!(
-                "presence report: anchored global frame {anchor} unavailable — cannot recompute output"
-            )))
+            .ok_or_else(|| {
+                QuilError::missing_global_record("presence report: cannot recompute output", anchor)
+            })
     }
 
     fn invoke_frame_header(
@@ -4360,11 +4354,7 @@ impl GlobalIntrinsic {
         let output = clock_store
             .get_global_clock_frame_header(global_frame_number)
             .map(|header| header.output)
-            .map_err(|_| {
-                QuilError::ExecutionUnavailable(format!(
-                    "storage beacon: anchored global frame {global_frame_number} unavailable"
-                ))
-            })?;
+            .map_err(|_| QuilError::missing_global_record("storage beacon", global_frame_number))?;
         Ok(quil_crypto::porep::derive_storage_beacon(
             global_frame_number,
             &output,
