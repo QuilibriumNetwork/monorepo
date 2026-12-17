@@ -9,6 +9,9 @@ use quil_lifecycle::Supervisor;
 type RemoteAppShardMap =
     std::collections::HashMap<Vec<u8>, Vec<quil_types::proto::global::AppShardInfo>>;
 
+/// The shard info one archive gave, and that archive as logs name peers.
+type ReportedAppShards = (RemoteAppShardMap, Option<String>);
+
 /// The global anchor a mint or settlement claim through this node may cite:
 /// the least anchor among its QUIL shard engines that are keeping up with the
 /// GLOBAL `head`, so the claim is admissible at any of them. `None` when none
@@ -3763,7 +3766,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             let clock_store = self.clock_store.clone();
             let shards_store = self.shards_store.clone();
             let archive_pool = self.archive_pool.clone();
-            let prefetched: Result<RemoteAppShardMap, quil_types::error::QuilError> =
+            let prefetched: Result<ReportedAppShards, quil_types::error::QuilError> =
                 tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async move {
                         let mut unique: HashMap<Vec<u8>, ()> = HashMap::new();
@@ -3798,14 +3801,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         for (mut client, shared) in clients {
                             let out = fetch_remote_app_shards(&mut client, shared.as_ref(), &unique_keys).await;
                             if has_nonzero_remote_shard_size(&out) {
-                                return Ok::<_, quil_types::error::QuilError>(out);
+                                let peer = client.peer().map(|peer| quil_rpc::diagnostics_service::peer_tail(&peer));
+                                return Ok::<_, quil_types::error::QuilError>((out, peer));
                             }
                         }
                         Err(quil_types::error::QuilError::Internal("shard info: archive candidates returned no nonzero shard sizes".into()))
                     })
                 });
-            let prefetched = match prefetched {
-                Ok(map) => map,
+            let (prefetched, reported_by) = match prefetched {
+                Ok(fetched) => fetched,
                 Err(e) => {
                     if self.size_source_changed(SIZES_FALLBACK_FAILED) {
                         warn!(
@@ -3857,6 +3861,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 self.registry.as_ref(),
                 &remote_get_sizes,
             )
+            .map(|mut result| {
+                for detail in &mut result.0 {
+                    detail.reported_by = reported_by.clone();
+                }
+                result
+            })
         }
     }
     let pic_for_lookup = peer_info_cache.clone();
@@ -4101,8 +4111,14 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     {
         let health = health.clone();
         node_rpc_builder = node_rpc_builder.with_shard_info_observer(Arc::new(
-            move |response: &quil_types::proto::node::GetShardInfoResponse| {
-                observe_served_shards(&health, response, quil_engine::worker_execution::now_ms());
+            move |response: &quil_types::proto::node::GetShardInfoResponse,
+                  details: &[quil_types::consensus::ShardDetail]| {
+                observe_served_shards(
+                    &health,
+                    response,
+                    details,
+                    quil_engine::worker_execution::now_ms(),
+                );
             },
         ));
     }
@@ -5389,23 +5405,27 @@ fn observe_global_progress(
     );
 }
 
-/// Feed one served shard info to the health conditions: the head peers
-/// report for each shard, its head in committed GLOBAL state, its provers and
-/// a seat's forecast on it.
+/// Feed one served shard info, with the `details` its rows were built from,
+/// to the health conditions: the head peers report for each shard and the
+/// peer that did, its head in committed GLOBAL state, its provers and a
+/// seat's forecast on it.
 fn observe_served_shards(
     health: &std::sync::Mutex<quil_rpc::health_conditions::HealthRegistry>,
     response: &quil_types::proto::node::GetShardInfoResponse,
+    details: &[quil_types::consensus::ShardDetail],
     now_ms: u64,
 ) {
     let peers: Vec<_> = response
         .shards
         .iter()
-        .map(|s| quil_rpc::health_conditions::PeerObservation {
+        .enumerate()
+        .map(|(i, s)| quil_rpc::health_conditions::PeerObservation {
             filter: s.filter.clone(),
             latest_frame: s.latest_frame,
             materialized_frame: s.materialized_frame,
             active_provers: s.active_provers,
             generation: s.global_head.as_ref().map(|h| h.generation),
+            reported_by: details.get(i).and_then(|d| d.reported_by.clone()),
         })
         .collect();
     let committed: Vec<_> = response
@@ -6097,11 +6117,37 @@ mod health_input_tests {
             }],
             ..Default::default()
         };
+        let details = [quil_types::consensus::ShardDetail {
+            allocation_reason: None,
+            ring_known: true,
+            filter: vec![1],
+            shard_size: 1.into(),
+            active_provers: 3,
+            ring: 0,
+            estimated_reward: 0.into(),
+            is_allocated: false,
+            data_shards: 1,
+            materialized_frame: 150,
+            latest_frame: 200,
+            reported_by: Some("…abcdef".into()),
+            prover_counts: None,
+        }];
         let t0 = 1_800_000_000_000;
-        observe_served_shards(&health, &response(10), t0);
-        observe_served_shards(&health, &response(10), t0 + 60_000);
+        observe_served_shards(&health, &response(10), &details, t0);
+        observe_served_shards(&health, &response(10), &details, t0 + 60_000);
         let mut health = health.into_inner().unwrap();
-        health.evaluate(t0 + 60_000, &|_: &[u8]| None);
+        let started = health.evaluate(t0 + 60_000, &|_: &[u8]| None);
+        let evidence = started.iter().find_map(|t| match t {
+            quil_rpc::health_conditions::Transition::Started {
+                condition,
+                log_evidence,
+                ..
+            } if condition.kind == ConditionKind::PeerAppFramesUnchanged as i32 => {
+                log_evidence.as_deref()
+            }
+            _ => None,
+        });
+        assert_eq!(evidence, Some("shard 01 from …abcdef unchanged 60s"));
         let kinds: Vec<i32> = health
             .snapshot()
             .conditions

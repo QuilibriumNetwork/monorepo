@@ -3709,6 +3709,9 @@ pub struct ShardDetail {
     pub data_shards: u64,
     pub materialized_frame: u64,
     pub latest_frame: u64,
+    /// The peer that reported the frames, as logs name peers; `None` when
+    /// this node read them itself or does not know the peer.
+    pub reported_by: Option<String>,
     /// The shard's provers by lifecycle phase; `None` when not computed.
     pub prover_counts: Option<PhaseCounts>,
 }

@@ -186,10 +186,15 @@ pub struct ArchiveClient {
     /// to [`MAX_FETCHED_FRAME_BYTES`] and counted before they are decoded.
     frames: tonic::client::Grpc<Channel>,
     endpoint: String,
+    /// The peer that answered the latest handshake ([`Self::peer`]).
+    answered: AnsweredPeer,
     /// Counts the connection as open until its last clone drops (PQNoise
     /// dials; [`ENDPOINT_CONNECTIONS_WARN`]).
     _open: Option<Arc<OpenConnection>>,
 }
+
+/// The peer a connector's latest successful handshake reached.
+type AnsweredPeer = Arc<std::sync::Mutex<Option<quil_p2p::PeerId>>>;
 
 #[path = "archive_client_shared.rs"]
 pub mod shared;
@@ -891,6 +896,7 @@ impl ArchiveClient {
                 .max_decoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
                 .max_encoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE),
             endpoint: addr.to_string(),
+            answered: AnsweredPeer::default(),
             _open: None,
         })
     }
@@ -1103,6 +1109,7 @@ impl ArchiveClient {
             .http2_keep_alive_interval(Duration::from_secs(10))
             .keep_alive_while_idle(true);
 
+        let answered = connector.answered.clone();
         debug!(%addr, "dialing archive node (PQNoise)");
         let dialing = Dialing::start(addr, site);
         let dialed = if off_thread {
@@ -1161,12 +1168,19 @@ impl ArchiveClient {
                 .max_decoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE)
                 .max_encoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE),
             endpoint: addr.to_string(),
+            answered,
             _open: Some(open),
         })
     }
 
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// The peer at the other end, as its latest handshake proved it; `None`
+    /// on a plaintext connection.
+    pub fn peer(&self) -> Option<quil_p2p::PeerId> {
+        *self.answered.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Submit a prover message (e.g. ProverJoin wrapped in MessageBundle)
@@ -2191,6 +2205,7 @@ pub struct QuilPqNoiseConnector {
     falcon_signing_key: Arc<Vec<u8>>,
     expected_peer: Option<quil_p2p::PeerId>,
     refused_peer: Option<quil_p2p::PeerId>,
+    answered: AnsweredPeer,
 }
 
 impl QuilPqNoiseConnector {
@@ -2199,6 +2214,7 @@ impl QuilPqNoiseConnector {
             falcon_signing_key: Arc::new(falcon_signing_key),
             expected_peer: None,
             refused_peer: None,
+            answered: AnsweredPeer::default(),
         }
     }
 
@@ -2251,6 +2267,7 @@ impl Service<Uri> for QuilPqNoiseConnector {
         let falcon_signing_key = self.falcon_signing_key.clone();
         let expected_peer = self.expected_peer;
         let refused_peer = self.refused_peer;
+        let answered = self.answered.clone();
         Box::pin(async move {
             let host = dial_host(&uri).ok_or_else(|| "missing host in uri".to_string())?;
             let port = uri.port_u16().unwrap_or(443);
@@ -2268,6 +2285,7 @@ impl Service<Uri> for QuilPqNoiseConnector {
             if refused_peer == Some(peer) {
                 return Err(Box::new(OwnEndpoint) as Box<dyn std::error::Error + Send + Sync>);
             }
+            *answered.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer);
             Ok(TokioIo::new(stream))
         })
     }
@@ -2742,6 +2760,11 @@ mod pinned_archive_tests {
             .await
             .unwrap();
             assert_eq!(result.is_ok(), pinned_to_server);
+            assert_eq!(
+                *connector.answered.lock().unwrap(),
+                pinned_to_server.then_some(server),
+                "only the peer a handshake proved is named"
+            );
             if let Err(error) = result {
                 assert!(
                     error.to_string().contains("identity does not match"),

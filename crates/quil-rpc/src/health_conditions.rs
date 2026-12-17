@@ -450,6 +450,8 @@ pub struct PeerObservation {
     pub active_provers: u32,
     /// The generation of the shard's committed session, if known.
     pub generation: Option<u64>,
+    /// The peer that reported the row, as logs name peers, if known.
+    pub reported_by: Option<String>,
 }
 
 /// One shard row of served shard info, as the shard conditions judge it.
@@ -528,6 +530,8 @@ struct ReachabilityVerdict {
 struct PeerTrack {
     frame: u64,
     generation: Option<u64>,
+    /// The peer of the latest observation.
+    reported_by: Option<String>,
     since_ms: u64,
     seen_ms: u64,
 }
@@ -576,7 +580,8 @@ pub enum Transition {
     Started {
         condition: HealthCondition,
         /// Evidence for this node's log that is not served, such as the
-        /// labels of unreachable GLOBAL provers.
+        /// labels of unreachable GLOBAL provers or of the peers that
+        /// reported unchanged heads.
         log_evidence: Option<String>,
         /// From its start: 0, except for one of [`RAISED_ON_OVERRUN`],
         /// which starts once it overran.
@@ -823,6 +828,7 @@ impl HealthRegistry {
             let fresh = PeerTrack {
                 frame: row.latest_frame,
                 generation: row.generation,
+                reported_by: row.reported_by.clone(),
                 since_ms: now_ms,
                 seen_ms: now_ms,
             };
@@ -836,6 +842,7 @@ impl HealthRegistry {
             {
                 *track = fresh;
             }
+            track.reported_by.clone_from(&row.reported_by);
             track.seen_ms = now_ms;
         }
         self.peers_seen_ms = now_ms;
@@ -1499,11 +1506,14 @@ impl HealthRegistry {
         (affected, tracked)
     }
 
+    /// The shards whose peer-reported head is unchanged for its window,
+    /// longest first, how many are tracked, and the first shards with the
+    /// peer that reported each, for this node's log only.
     fn judge_peers(
         &mut self,
         now_ms: u64,
         window: &dyn Fn(&[u8]) -> u64,
-    ) -> (Vec<AffectedShard>, u32) {
+    ) -> (Vec<AffectedShard>, u32, Option<String>) {
         self.peers
             .retain(|_, t| now_ms.saturating_sub(t.seen_ms) <= OBSERVATION_GAP_MS);
         let mut affected = Vec::new();
@@ -1520,7 +1530,27 @@ impl HealthRegistry {
                 });
             }
         }
-        (affected, self.peers.len() as u32)
+        affected.sort_by(|a, b| {
+            (a.unchanged_since_unix_ms, &a.filter).cmp(&(b.unchanged_since_unix_ms, &b.filter))
+        });
+        let mut named: Vec<String> = affected
+            .iter()
+            .take(MAX_NAMED)
+            .map(|shard| {
+                let t = &self.peers[&shard.filter];
+                format!(
+                    "shard {} from {} unchanged {}s",
+                    shard_name(&shard.filter),
+                    t.reported_by.as_deref().unwrap_or("an unknown peer"),
+                    t.seen_ms.saturating_sub(t.since_ms) / 1000
+                )
+            })
+            .collect();
+        if affected.len() > MAX_NAMED {
+            named.push(format!("+{} more", affected.len() - MAX_NAMED));
+        }
+        let evidence = (!named.is_empty()).then(|| named.join(", "));
+        (affected, self.peers.len() as u32, evidence)
     }
 
     fn judge_committed(
@@ -1646,7 +1676,7 @@ impl HealthRegistry {
         let now_secs = now_ms / 1000;
         let window = |filter: &[u8]| stall_window_ms(cadence(filter).as_ref(), now_secs);
         let (local, local_tracked) = self.judge_local(now_ms, &window);
-        let (peer, peer_tracked) = self.judge_peers(now_ms, &window);
+        let (peer, peer_tracked, peer_evidence) = self.judge_peers(now_ms, &window);
         let (unchanged, behind, committed_tracked) = self.judge_committed(now_ms, &window);
         let global = self.judge_global(now_ms);
         let global_seen = self.global_head.as_ref().map_or(0, |t| t.seen_ms);
@@ -1697,6 +1727,7 @@ impl HealthRegistry {
                 tracked: peer_tracked,
                 observed_unix_ms: fresh(self.peers_seen_ms),
                 threshold: base_secs,
+                log_evidence: peer_evidence,
                 ..Default::default()
             },
             Judged {
@@ -2344,20 +2375,28 @@ pub fn kind_label(kind: i32) -> &'static str {
     }
 }
 
-/// The first affected shards' filter ends, for a log line: filters on one
-/// app share their leading bytes, so only the end tells shards apart.
+/// The shards a log line names; the rest are counted.
+const MAX_NAMED: usize = 3;
+
+/// A shard's filter end, for a log line: filters on one app share their
+/// leading bytes, so only the end tells shards apart.
+fn shard_name(filter: &[u8]) -> String {
+    match filter {
+        [] => "global".to_string(),
+        filter => hex::encode(&filter[filter.len().saturating_sub(6)..]),
+    }
+}
+
+/// The first affected shards' names, for a log line.
 fn shard_names(c: &HealthCondition) -> String {
     let mut text = c
         .shards
         .iter()
-        .take(3)
-        .map(|s| match s.filter.as_slice() {
-            [] => "global".to_string(),
-            filter => hex::encode(&filter[filter.len().saturating_sub(6)..]),
-        })
+        .take(MAX_NAMED)
+        .map(|s| shard_name(&s.filter))
         .collect::<Vec<_>>()
         .join(",");
-    let more = c.affected.saturating_sub(3);
+    let more = c.affected.saturating_sub(MAX_NAMED as u32);
     if more > 0 {
         text += &format!(",+{more}");
     }
@@ -2634,6 +2673,119 @@ mod tests {
         assert_eq!(
             affected(&reg, ConditionKind::PeerAppFramesUnchanged),
             Some((1, 1))
+        );
+    }
+
+    /// `count` shards whose heads `peer` reports unchanged, each a second
+    /// longer than the next: the changes over 120 s, and the registry.
+    fn trailing(count: u8, reporter: Option<&str>) -> (HealthRegistry, Vec<Transition>) {
+        let mut reg = HealthRegistry::default();
+        let rows: Vec<_> = (1..=count)
+            .map(|filter| PeerObservation {
+                reported_by: reporter.map(Into::into),
+                ..peer(filter, 10)
+            })
+            .collect();
+        for (i, row) in rows.iter().enumerate() {
+            reg.observe_peers(std::slice::from_ref(row), T0 + i as u64 * 1000);
+        }
+        let mut changes = Vec::new();
+        for secs in (60..=120).step_by(60) {
+            reg.observe_peers(&rows, T0 + secs * 1000);
+            changes.extend(reg.evaluate(T0 + secs * 1000, &|_: &[u8]| None));
+        }
+        (reg, changes)
+    }
+
+    /// The evidence the current peer condition logs next.
+    fn peer_evidence(reg: &HealthRegistry) -> Option<&str> {
+        reg.current[&(ConditionKind::PeerAppFramesUnchanged as i32)]
+            .log_evidence
+            .as_deref()
+    }
+
+    #[test]
+    fn a_peer_stall_names_the_shard_its_peer_and_the_span() {
+        let (reg, changes) = trailing(1, Some("…abcdef"));
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [Transition::Started { log_evidence: Some(text), .. }]
+                    if text == "shard 01 from …abcdef unchanged 60s"
+            ),
+            "{changes:?}"
+        );
+        assert_eq!(
+            peer_evidence(&reg),
+            Some("shard 01 from …abcdef unchanged 120s")
+        );
+        // Only the log names the peer.
+        let served = reg.snapshot();
+        assert_eq!(
+            notice_text(&served.conditions[0]),
+            "Peer app frames unchanged >60s: 1/1 tracked shards."
+        );
+        assert!(!format!("{served:?}").contains("abcdef"), "{served:?}");
+    }
+
+    #[test]
+    fn a_peer_stall_of_five_shards_names_the_three_longest() {
+        let (reg, _) = trailing(5, Some("…abcdef"));
+        assert_eq!(
+            peer_evidence(&reg),
+            Some(
+                "shard 01 from …abcdef unchanged 120s, shard 02 from …abcdef unchanged 119s, \
+                 shard 03 from …abcdef unchanged 118s, +2 more"
+            )
+        );
+        assert_eq!(shard_names(&reg.snapshot().conditions[0]), "01,02,03,+2");
+    }
+
+    #[test]
+    fn a_peer_stall_without_a_known_peer_says_so() {
+        let (reg, _) = trailing(1, None);
+        assert_eq!(
+            peer_evidence(&reg),
+            Some("shard 01 from an unknown peer unchanged 120s")
+        );
+    }
+
+    /// Another peer reporting the same head, or another shard trailing too,
+    /// is the same condition: no new start, and its end pairs with it.
+    #[test]
+    fn a_changed_peer_or_shard_list_continues_a_peer_stall() {
+        let (mut reg, _) = trailing(1, Some("…abcdef"));
+        let row = |filter, frame| PeerObservation {
+            reported_by: Some("…uvwxyz".into()),
+            ..peer(filter, frame)
+        };
+        let none = |_: &[u8]| None;
+        for secs in (135..=210).step_by(15) {
+            let now = T0 + secs * 1000;
+            reg.observe_peers(&[row(1, 10), row(2, 20)], now);
+            let changes = reg.evaluate(now, &none);
+            assert!(changes.is_empty(), "at {secs}s: {changes:?}");
+        }
+        assert_eq!(
+            peer_evidence(&reg),
+            Some("shard 01 from …uvwxyz unchanged 210s, shard 02 from …uvwxyz unchanged 75s")
+        );
+        let mut ends = Vec::new();
+        for secs in (225..=600).step_by(15) {
+            let now = T0 + secs * 1000;
+            reg.observe_peers(&[row(1, secs), row(2, secs)], now);
+            ends.extend(reg.evaluate(now, &none));
+        }
+        assert!(
+            matches!(
+                ends.as_slice(),
+                [Transition::Ended {
+                    kind: ConditionKind::PeerAppFramesUnchanged,
+                    unobserved: false,
+                    ..
+                }]
+            ),
+            "{ends:?}"
         );
     }
 

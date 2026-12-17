@@ -460,6 +460,7 @@ where
                 data_shards: entry.data_shards,
                 materialized_frame: entry.materialized_frame,
                 latest_frame: entry.latest_frame,
+                reported_by: None,
                 prover_counts: Some(entry.prover_counts),
             }
         })
