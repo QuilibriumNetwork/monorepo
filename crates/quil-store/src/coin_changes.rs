@@ -29,9 +29,15 @@ const EVENTS_END: &[u8] = b"quil/local/coin-changes/v1/events0";
 const MAX_LOG_BYTES: usize = 64 << 20;
 const MAX_RECORD_BYTES: usize = 64 << 10;
 const MAX_EXAMINED: usize = 1024;
-const MAX_RECLAIMED: usize = 64;
-const MAX_BATCH_EVENT_BYTES: usize = 512 << 10;
-const MAX_BATCH_EVENTS: usize = 128;
+/// Events of one write, one row each. A frame commits in one write, and a
+/// write past this resets every cursor of the store, whatever application it
+/// reads: above the 1024 coins of over 11 KB that the 64 operations an
+/// application shard relays in a frame create at 16 outputs each.
+const MAX_BATCH_EVENT_BYTES: usize = 16 << 20;
+/// The oldest events one write may drop. An event is larger than the
+/// smallest row recorded, so this many make room for any write.
+const MAX_RECLAIMED: usize =
+    MAX_BATCH_EVENT_BYTES / crate::large_vertex_index::LARGE_VERTEX_MIN_BYTES;
 
 #[derive(Debug)]
 pub struct RawCoinChange {
@@ -728,7 +734,7 @@ impl LocalBatchProjection for CoinProjection {
                             return;
                         }
                         bytes = bytes.saturating_add(event_bytes(value.len()));
-                        if bytes > MAX_BATCH_EVENT_BYTES || candidates.len() >= MAX_BATCH_EVENTS {
+                        if bytes > MAX_BATCH_EVENT_BYTES {
                             work_limit = true;
                             overflow = true;
                             candidates.clear();

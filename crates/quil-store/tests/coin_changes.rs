@@ -1738,6 +1738,77 @@ fn oversized_private_maintenance_rejects_commit_without_an_untracked_fence() {
     assert_eq!(cursor(&db, 1), before);
 }
 
+/// Commits `coins` rows of a confidential coin's size (over 11 KB) to
+/// application 2 as one frame, on a store whose feed application 1 and 2
+/// each hold an older cursor of. Both must still page: 1 to no record, 2 to
+/// every coin.
+fn one_frame_of_coins_keeps_every_cursor(store: &RocksDb, frame: u64, coins: u16) {
+    const COIN: usize = 11 << 10;
+    let db = store.inner();
+    let crdt = quil_hypergraph::HypergraphCrdt::new(
+        std::sync::Arc::new(quil_store::RocksHypergraphStore::new(db.clone())),
+        std::sync::Arc::new(quil_types::crypto::NoopInclusionProver),
+    );
+    crdt.set_forest(quil_forest::Forest::with_namespace(
+        db.clone(),
+        quil_store::FOREST_NAMESPACE,
+    ));
+    let (other, own) = (cursor(&db, 1), cursor(&db, 2));
+    for coin in 0..coins {
+        let mut data_address = [frame as u8; 32];
+        data_address[..2].copy_from_slice(&coin.to_be_bytes());
+        let at = quil_hypergraph::Location {
+            app_address: [2; 32],
+            data_address,
+        };
+        crdt.add_vertex(&at, &vec![6; COIN]).unwrap();
+    }
+    let started = std::time::Instant::now();
+    crdt.commit(frame).unwrap();
+    let committed = started.elapsed();
+    let page = coin_changes::read_page(&db, &[1; 32], &other, 8, 100_000).unwrap();
+    eprintln!(
+        "REACH coin-frame coins={coins} reset={} commit={committed:?}",
+        page.reset
+    );
+    assert!(
+        !page.reset,
+        "COIN-FRAME-RESET: one frame of {coins} coins of application 2 reset a cursor of \
+         application 1"
+    );
+    assert!(page.records.is_empty());
+    let (mut at, mut found) = (own, std::collections::BTreeSet::new());
+    loop {
+        let page = coin_changes::read_page(&db, &[2; 32], &at, 64, 1 << 20).unwrap();
+        assert!(!page.reset, "COIN-FRAME-RESET: a cursor of application 2");
+        found.extend(page.records.iter().map(|record| record.key));
+        at = page.cursor;
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(found.len(), usize::from(coins), "every coin is in the feed");
+}
+
+/// One frame's coins, whoever pays for them, must not cost the wallets of
+/// every other application a full rescan.
+#[test]
+fn one_frame_of_120_coins_resets_no_cursor() {
+    let store = RocksDb::open_in_memory_with_coin_changes(true).unwrap();
+    one_frame_of_coins_keeps_every_cursor(&store, 1, 120);
+}
+
+/// The most coins one application shard relays in a frame, frame after
+/// frame: from the sixth on the log is full, and each write drops as many old
+/// events as it adds.
+#[test]
+fn the_most_coins_of_a_shards_frame_reset_no_cursor_in_a_full_log() {
+    let store = RocksDb::open_in_memory_with_coin_changes(true).unwrap();
+    for frame in 1..=7 {
+        one_frame_of_coins_keeps_every_cursor(&store, frame, 1024);
+    }
+}
+
 #[test]
 fn projection_work_limits_preserve_canonical_rows_and_force_rescan() {
     for large_input in [false, true] {
@@ -1745,14 +1816,14 @@ fn projection_work_limits_preserve_canonical_rows_and_force_rescan() {
         let start = cursor(&db, 1);
         let mut batch = rocksdb::WriteBatch::default();
         let expected = if large_input {
-            let value = vec![6; 9 << 20];
+            let value = vec![6; 33 << 20];
             batch.put(b"test/canonical-large", &value);
             vec![(b"test/canonical-large".to_vec(), value)]
         } else {
-            (0..40)
-                .map(|index| {
-                    let key = row(1, index, 1);
-                    let value = vec![6; 32 << 10];
+            (0..300)
+                .map(|version| {
+                    let key = row(1, 1, version);
+                    let value = vec![6; 64 << 10];
                     batch.put(&key, &value);
                     (key, value)
                 })
@@ -2019,7 +2090,7 @@ fn durable_requests_after_a_projection_limit_remain_recoverable() {
             let key = format!("quil/local/coin-changes/v1/install-requests/scope/{index:03}");
             batch.put(key, [1]);
         }
-        batch.put(b"test/oversized-canonical", vec![7; 9 << 20]);
+        batch.put(b"test/oversized-canonical", vec![7; 33 << 20]);
         db.write(batch).unwrap();
         assert!(db
             .get(b"quil/local/coin-changes/v1/invalid")
@@ -2059,7 +2130,7 @@ fn completed_durable_requests_drain_at_first_recovery_open() {
         let key = format!("quil/local/coin-changes/v1/install-requests/scope/{index:03}");
         batch.put(key, [0]);
     }
-    batch.put(b"test/oversized-canonical", vec![7; 9 << 20]);
+    batch.put(b"test/oversized-canonical", vec![7; 33 << 20]);
     db.write(batch).unwrap();
     drop(db);
     drop(store);
@@ -2086,7 +2157,7 @@ fn malformed_overflow_remains_an_untracked_fence_during_deferred_recovery() {
             let key = format!("quil/local/coin-changes/v1/install-requests/scope/{index:03}");
             batch.put(key, [0]);
         }
-        batch.put(b"test/oversized-canonical", vec![7; 9 << 20]);
+        batch.put(b"test/oversized-canonical", vec![7; 33 << 20]);
         db.write(batch).unwrap();
         if reopen {
             drop(db);
@@ -2206,7 +2277,7 @@ fn snapshot_retry_drains_completed_deferred_requests_at_open() {
         let key = format!("quil/local/coin-changes/v1/install-requests/scope/{index:03}");
         batch.put(key, [0]);
     }
-    batch.put(b"test/oversized-canonical", vec![7; 9 << 20]);
+    batch.put(b"test/oversized-canonical", vec![7; 33 << 20]);
     db.write(batch).unwrap();
     drop(db);
     drop(store);
