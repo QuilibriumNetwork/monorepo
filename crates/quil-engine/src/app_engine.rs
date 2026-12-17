@@ -1509,6 +1509,45 @@ impl AppLeaderProvider {
         self.mempool.mark_skipped(&dropped);
         Some(keep)
     }
+
+    /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
+    /// it keeps; `None` keeps them all. From the proof cap frame a bundle
+    /// past the cap by itself ([`crate::frame_bound::unproposable_proof_units`])
+    /// is left out and leaves the mempool for good (`raw(index)` is its
+    /// collected message): no later proposal can carry it either.
+    fn unproposable_proofs_keep(
+        &self,
+        frame_number: u64,
+        anchor: u64,
+        canonical: &[Vec<u8>],
+        raw: impl Fn(usize) -> Vec<u8>,
+    ) -> Option<Vec<bool>> {
+        let units: Vec<Option<usize>> = canonical
+            .iter()
+            .map(|bundle| crate::frame_bound::unproposable_proof_units(bundle, anchor))
+            .collect();
+        let largest = units.iter().flatten().max()?;
+        let dropped: Vec<Vec<u8>> = units
+            .iter()
+            .enumerate()
+            .filter(|(_, units)| units.is_some())
+            .map(|(index, _)| raw(index))
+            .collect();
+        info!(
+            filter = %hex::encode(&self.filter),
+            frame = frame_number,
+            anchor,
+            dropped = dropped.len(),
+            largest_units = largest,
+            limit = crate::frame_bound::MAX_PROOF_UNITS,
+            scope = "a submitter",
+            action = "none here: the sender splits its operations over more bundles",
+            "dropping bundles that each carry more proofs than a proposal may: voters refuse a \
+             proposal carrying one"
+        );
+        self.mempool.mark_skipped(&dropped);
+        Some(units.iter().map(Option::is_none).collect())
+    }
 }
 
 /// How many GLOBAL frames before the compute domain frame a leader starts
@@ -1832,6 +1871,14 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 Err(e) => debug!(error = %e, "dropping undecodable dispatch message"),
             }
         }
+        // The places in `raw_messages` of the bundles `keep` leaves out.
+        let left_out = |keep: &[bool], origins: &[usize]| -> Vec<usize> {
+            keep.iter()
+                .zip(origins)
+                .filter(|(keep, _)| !**keep)
+                .map(|(_, origin)| *origin)
+                .collect()
+        };
         let retain_kept = |keep: &[bool],
                            bundles: &mut Vec<quil_types::proto::global::MessageBundle>,
                            canonical: &mut Vec<Vec<u8>>,
@@ -1964,6 +2011,27 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 &mut origins,
             );
         }
+        // From the proof cap frame voters refuse a proposal carrying a bundle
+        // past `MAX_PROOF_UNITS` by itself: it is dropped for good here,
+        // before it can wait for another shard, take the verification budget
+        // or the frame's room from what can be proposed, or have its proofs
+        // verified. One collected here arrived before that frame
+        // (`add_app_message_by`) or with a pool this node took over.
+        if let Some(keep) =
+            self.unproposable_proofs_keep(frame_number, anchor_gfn, &canonical_requests, |index| {
+                raw_messages[origins[index]].clone()
+            })
+        {
+            retain_kept(
+                &keep,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
+        // What the holds below leave out, by its place in `raw_messages`,
+        // carried forward to this rank in one call after the last of them.
+        let mut held_back: Vec<usize> = Vec::new();
         // Each confidential bundle is proposed by one designated shard of the
         // application, chosen by its hash over the live shards, instead of by
         // every shard that collected it. One the
@@ -2067,21 +2135,16 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         waited_s = waited.as_secs(), "confidential bundle left to its designated shard");
                 }
             }
-            let routed_away: Vec<Vec<u8>> = keep
-                .iter()
-                .zip(&origins)
-                .filter(|(keep, _)| !**keep)
-                .map(|(_, origin)| raw_messages[*origin].clone())
-                .collect();
-            if !routed_away.is_empty() {
+            let routed_away = keep.iter().filter(|keep| !**keep).count();
+            if routed_away > 0 {
                 debug!(
                     frame = frame_number,
                     rank,
-                    routed_away = routed_away.len(),
+                    routed_away,
                     shards = shards.len(),
                     "leaving confidential bundles to their designated shards"
                 );
-                self.mempool.carry_forward(rank, &routed_away);
+                held_back.extend(left_out(&keep, &origins));
                 retain_kept(
                     &keep,
                     &mut request_bundles,
@@ -2161,11 +2224,11 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         );
                     }
                 }
-                let held: Vec<Vec<u8>> = selection
+                let held: Vec<usize> = selection
                     .iter()
                     .zip(&origins)
                     .filter(|(choice, _)| **choice == Budgeted::Hold)
-                    .map(|(_, origin)| raw_messages[*origin].clone())
+                    .map(|(_, origin)| *origin)
                     .collect();
                 let released = selection
                     .iter()
@@ -2190,7 +2253,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                              released ones failed to verify on this node and are left out"
                         );
                     }
-                    self.mempool.carry_forward(rank, &held);
+                    held_back.extend(held);
                     let keep: Vec<bool> = selection
                         .iter()
                         .map(|choice| *choice == Budgeted::Carry)
@@ -2208,8 +2271,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // and requests a frame may carry (`frame_bound`). Of the bundles
         // every hold above left, the frame takes each, in collection order,
         // while it has room, keeping room for the coin deliveries added
-        // below (`MAX_COLLECTED_ITEMS`); the rest stay in the collector for
-        // a later frame, within its retention.
+        // below (`MAX_COLLECTED_ITEMS`); the rest are carried forward for a
+        // later frame.
         let fits =
             crate::frame_bound::FrameItemBudget::within(crate::frame_bound::MAX_COLLECTED_ITEMS)
                 .fit(request_bundles.iter().map(|bundle| bundle.requests.len()));
@@ -2223,12 +2286,54 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 action = "an expected wait: a later frame proposes them",
                 "deferring bundles past the bundles and requests a frame may carry"
             );
+            held_back.extend(left_out(&fits, &origins));
             retain_kept(
                 &fits,
                 &mut request_bundles,
                 &mut canonical_requests,
                 &mut origins,
             );
+        }
+        // A voter refuses a proposal past `MAX_PROOF_UNITS` from the proof
+        // cap frame: the frame takes each bundle, in collection order, while
+        // it has room, and the others are carried forward as above.
+        let fits = crate::frame_bound::ProofUnitBudget::default().fit(
+            canonical_requests
+                .iter()
+                .map(|bundle| crate::frame_bound::bundle_proof_units(bundle)),
+        );
+        let deferred = fits.iter().filter(|fits| !**fits).count();
+        if deferred > 0 {
+            info!(
+                filter = %hex::encode(&self.filter),
+                frame = frame_number,
+                rank,
+                deferred,
+                limit = crate::frame_bound::MAX_PROOF_UNITS,
+                action = "an expected wait: a later frame proposes them",
+                "deferring bundles past the proofs a proposal may carry"
+            );
+            held_back.extend(left_out(&fits, &origins));
+            retain_kept(
+                &fits,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
+        // One call, in collection order: each call puts its messages ahead of
+        // those already at the rank, so a second would pass the first's.
+        // Carried, they never age out between this shard's turns. Past the
+        // carried limits of a relay or of the rank the oldest leave the
+        // pool, and the collector logs how many
+        // (`MessageCollector::carry_forward`).
+        if !held_back.is_empty() {
+            held_back.sort_unstable();
+            let held: Vec<Vec<u8>> = held_back
+                .iter()
+                .map(|index| raw_messages[*index].clone())
+                .collect();
+            self.mempool.carry_forward(rank, &held);
         }
         // The leader executes these after finalization like every member;
         // start verifying their proofs now.
@@ -3442,6 +3547,8 @@ pub struct AppConsensusEngine {
     routing_seen: RoutingClock,
     /// Shields left to the shards holding their sources.
     shields_elsewhere: ShieldsElsewhere,
+    /// Submissions refused because they carry more proofs than a proposal may.
+    oversized_arrivals: OversizedArrivals,
     /// Submissions refused because no frame could execute them.
     malformed_arrivals: MalformedArrivals,
     /// Submissions refused because GLOBAL decided them or can only reject them.
@@ -3912,6 +4019,7 @@ impl AppConsensusEngine {
             current_rank: 0,
             routing_seen: Default::default(),
             shields_elsewhere: ShieldsElsewhere::default(),
+            oversized_arrivals: OversizedArrivals::default(),
             malformed_arrivals: MalformedArrivals::default(),
             settled_arrivals: SettledArrivals::default(),
             pending_arrivals: PendingArrivals::default(),
@@ -13955,6 +14063,7 @@ impl AppConsensusEngine {
     /// else would once arrivals stop.
     fn report_arrivals_left(&mut self) {
         self.shields_elsewhere.report(&self.filter);
+        self.oversized_arrivals.report(&self.filter);
         self.malformed_arrivals.report(&self.filter);
         self.settled_arrivals.report(&self.filter);
         self.pending_arrivals.report(&self.filter);
@@ -13998,6 +14107,21 @@ impl AppConsensusEngine {
             quil_execution::ExecutionEngineManager::shield_source(&data),
         ) {
             self.shields_elsewhere.note(&self.filter, data.len());
+            return;
+        }
+        // One past the proofs a proposal may carry, once every anchor this
+        // node can still propose at has voters refuse it: the rule its leader
+        // drops by, at the lowest such anchor, so nothing it could yet
+        // propose is refused. Before that it is collected as any other.
+        if let Some(units) = crate::frame_bound::never_proposable_proof_units(&data, || {
+            self.global_anchor_store
+                .get_latest_global_clock_frame()
+                .ok()
+                .and_then(|frame| frame.header.as_ref().map(|header| header.frame_number))
+                .unwrap_or(0)
+        }) {
+            self.oversized_arrivals
+                .note(&self.filter, data.len(), units);
             return;
         }
         // Refused here it costs no room and no later proposal's time, on the
@@ -15411,6 +15535,22 @@ pub(crate) fn build_requests_root_check(
             if canonical.len() != frame.requests.len() {
                 return Err(("undecodable request bundle", format!("frame {}", header.frame_number)));
             }
+            // Judged by the proposal's own anchor, so every voter decides
+            // alike; before any work its proofs ask for. Execution never
+            // applies it: a finalized frame runs whole.
+            if crate::frame_bound::proof_cap_binds_at(header.global_frame_number) {
+                let units: usize = canonical
+                    .iter()
+                    .map(|bundle| crate::frame_bound::bundle_proof_units(bundle))
+                    .sum();
+                if units > crate::frame_bound::MAX_PROOF_UNITS {
+                    return Err((crate::frame_bound::PAST_PROOF_CAP, format!(
+                        "frame {}, anchor {}: {units} proof units, limit {}",
+                        header.frame_number, header.global_frame_number,
+                        crate::frame_bound::MAX_PROOF_UNITS,
+                    )));
+                }
+            }
             match compute_requests_root(
                 &canonical,
                 &app_addr,
@@ -16817,6 +16957,59 @@ fn shield_proposed_elsewhere(filter: &[u8], operations: usize, source: Option<[u
     operations > 0
         && quil_forest::decode_shard_filter_or_root(filter, 32).is_some()
         && source.is_some_and(|source| !shard_covers(filter, &source))
+}
+
+/// Submissions this shard refused on arrival since its last line because
+/// each carries more proofs than a proposal may
+/// ([`crate::frame_bound::never_proposable_proof_units`]).
+#[derive(Default)]
+struct OversizedArrivals {
+    submissions: u64,
+    bytes: u64,
+    largest_units: usize,
+    logged: Option<std::time::Instant>,
+}
+
+impl OversizedArrivals {
+    /// Count one of `bytes` and `units`; one line when the first arrives and
+    /// then at most one per [`SHIELDS_ELSEWHERE_LOG_EVERY`] while they keep
+    /// arriving.
+    fn note(&mut self, filter: &[u8], bytes: usize, units: usize) {
+        self.submissions += 1;
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.largest_units = self.largest_units.max(units);
+        self.report(filter);
+    }
+
+    /// The line for what is counted, if one is due. The engine's cleanup timer
+    /// calls this too, so the last count is logged when arrivals stop.
+    fn report(&mut self, filter: &[u8]) {
+        if self.submissions == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .logged
+            .is_some_and(|at| now.saturating_duration_since(at) < SHIELDS_ELSEWHERE_LOG_EVERY)
+        {
+            return;
+        }
+        info!(
+            filter = %hex::encode(filter),
+            submissions = self.submissions,
+            bytes = self.bytes,
+            largest_units = self.largest_units,
+            limit = crate::frame_bound::MAX_PROOF_UNITS,
+            scope = "a submitter",
+            action = "none here: the sender splits its operations over more bundles",
+            "submissions that each carry more proofs than a proposal may refused on arrival \
+             since the last line"
+        );
+        *self = Self {
+            logged: Some(now),
+            ..Self::default()
+        };
+    }
 }
 
 /// Submissions this shard refused on arrival since its last line.
@@ -35923,6 +36116,10 @@ mod seat_prewarm_tests;
 #[cfg(test)]
 #[path = "app_engine_shield_hold_tests.rs"]
 mod shield_hold_tests;
+
+#[cfg(test)]
+#[path = "app_engine_proof_units_tests.rs"]
+mod proof_units_tests;
 
 #[cfg(test)]
 #[path = "app_engine_compute_domain_tests.rs"]

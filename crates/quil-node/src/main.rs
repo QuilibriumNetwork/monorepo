@@ -578,6 +578,12 @@ async fn node_main() -> anyhow::Result<ExitCode> {
         compute_domain_frame = %if compute_domain_from == u64::MAX { "never".to_string() } else { compute_domain_from.to_string() },
         "compute ops refused outside the application they are routed to"
     );
+    let proof_cap_from = quil_engine::frame_bound::init_proof_cap_frame(args.network);
+    info!(
+        proof_cap_frame = %if proof_cap_from == u64::MAX { "never".to_string() } else { proof_cap_from.to_string() },
+        limit = quil_engine::frame_bound::MAX_PROOF_UNITS,
+        "proposals past the proofs one may carry refused"
+    );
     let seal_drain_from =
         quil_execution::global_intrinsic::handoff::init_seal_drain_frame(args.network);
     info!(
