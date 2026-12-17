@@ -336,13 +336,124 @@ fn discarded_overlay_is_invisible_and_published_overlay_is_journaled() {
     assert_eq!(page.records[0].key[32..], [2; 32]);
 }
 
+/// A Coin owner leaf's first bytes: tag, key length, key `[4]`, value length
+/// 3648.
+const OWNER_HEADER: [u8; 18] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 14, 64];
+
+/// The stored row of a vertex with `fields`.
+fn vertex_row(fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut tree = quil_tries::VectorCommitmentTree::new();
+    for (key, value) in fields {
+        tree.insert(key, value, &[], &value.len().into()).unwrap();
+    }
+    quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap()
+}
+
+/// A stored `VertexAdd` of `count` fields of `size` bytes: its sender picks
+/// the bytes, here a Coin owner's header, but not the fields' keys.
+fn header_vertex(count: u64, size: usize) -> Vec<u8> {
+    let mut value = vec![7; size];
+    value[size - OWNER_HEADER.len()..].copy_from_slice(&OWNER_HEADER);
+    let fields: Vec<_> = (0..count)
+        .map(|index| (index.to_be_bytes().to_vec(), value.clone()))
+        .collect();
+    vertex_row(&fields)
+}
+
+/// Bytes a sender picks must not cost any wallet its cursor: neither those of
+/// a vertex, nor those of a deployed application's schema, whose row has a
+/// type marker as a coin has, nor those of a row no decoder reads.
+#[test]
+fn an_oversized_row_holding_the_coin_owner_header_resets_no_cursor() {
+    let mut schema = vec![b'.'; 70_000];
+    schema[..OWNER_HEADER.len()].copy_from_slice(&OWNER_HEADER);
+    let metadata = vertex_row(&[
+        (vec![0], vec![0]),
+        (vec![4], vec![0]),
+        (vec![8], schema),
+        (vec![0xff; 32], vec![3; 32]),
+    ]);
+    let mut malformed = vec![9; 70_000];
+    malformed[100..118].copy_from_slice(&OWNER_HEADER);
+    assert!(quil_tries::deserialize_go_tree(&malformed).is_err());
+    for (name, blob) in [
+        ("vertex", header_vertex(2, 40_000)),
+        ("metadata", metadata),
+        ("malformed", malformed),
+    ] {
+        assert!(blob.len() > 65_536);
+        let db = memory_store();
+        let (other, own) = (cursor(&db, 1), cursor(&db, 2));
+        db.put(row(2, 1, 1), &blob).unwrap();
+        assert_eq!(db.get(row(2, 1, 1)).unwrap().unwrap(), blob);
+        eprintln!("REACH coin-header row={name} bytes={}", blob.len());
+        for (domain, start) in [(1, &other), (2, &own)] {
+            let page = coin_changes::read_page(&db, &[domain; 32], start, 8, 100_000).unwrap();
+            assert!(
+                !page.reset,
+                "COIN-HEADER-RESET: a {name} row of application 2 reset a cursor of application \
+                 {domain}"
+            );
+            assert!(page.records.is_empty());
+        }
+    }
+}
+
+/// The header alone does not make a vertex a candidate coin.
+#[test]
+fn a_small_vertex_holding_the_coin_owner_header_is_not_journaled() {
+    let db = memory_store();
+    let start = cursor(&db, 1);
+    for (index, size) in [4_000, 30_000].into_iter().enumerate() {
+        let blob = header_vertex(2, size);
+        assert!((4096..=65_536).contains(&blob.len()));
+        db.put(row(1, index as u8 + 1, 1), blob).unwrap();
+    }
+    let page = coin_changes::read_page(&db, &[1; 32], &start, 8, 100_000).unwrap();
+    eprintln!("REACH coin-header small records={}", page.records.len());
+    assert!(
+        !page.reset && page.records.is_empty() && page.cursor == start,
+        "COIN-HEADER-JOURNALED: {} vertices holding the header entered the journal",
+        page.records.len()
+    );
+}
+
+/// The most rows of the largest size (5 MiB, in fields of the smallest size)
+/// that one projected write holds: each is scanned and parsed.
+#[test]
+fn the_largest_rows_holding_the_coin_owner_header_reset_no_cursor() {
+    let db = memory_store();
+    let start = cursor(&db, 1);
+    let blob = header_vertex((5 << 20) / 1_200, 1_135);
+    let at = std::time::Instant::now();
+    assert!(quil_tries::deserialize_go_tree(&blob).is_ok());
+    let parse = at.elapsed();
+    let mut batch = rocksdb::WriteBatch::default();
+    for address in 1..=6 {
+        batch.put(row(2, address, 1), &blob);
+    }
+    assert!(batch.size_in_bytes() < 32 << 20);
+    let at = std::time::Instant::now();
+    db.write(batch).unwrap();
+    eprintln!(
+        "REACH coin-header largest bytes={} parse={parse:?} write_of_6={:?}",
+        blob.len(),
+        at.elapsed()
+    );
+    let page = coin_changes::read_page(&db, &[1; 32], &start, 8, 100_000).unwrap();
+    assert!(
+        !page.reset && page.records.is_empty(),
+        "COIN-HEADER-RESET: the largest rows reset a cursor"
+    );
+}
+
 #[test]
 fn overlarge_record_resets_continuity_without_refusing_the_state_write() {
     let db = memory_store();
     let old = cursor(&db, 1);
-    let mut oversized = vec![1; 65_537];
-    // A possible Coin owner leaf: tag, key length, key[4], value length 3648.
-    oversized[..18].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 14, 64]);
+    // A type marker and an owner, as a Coin has, then padding.
+    let mut oversized = vertex_row(&[(vec![4], vec![1; 3648]), (vec![0xff; 32], vec![3; 32])]);
+    oversized.resize(65_537, 0);
     db.put(row(1, 1, 1), oversized).unwrap();
     assert!(db.get(row(1, 1, 1)).unwrap().is_some());
     let page = coin_changes::read_page(&db, &[1; 32], &old, 8, 100_000).unwrap();

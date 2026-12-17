@@ -724,10 +724,9 @@ impl LocalBatchProjection for CoinProjection {
                             return;
                         }
                         if value.len() > MAX_RECORD_BYTES {
-                            if !may_contain_coin_owner(value) {
-                                return;
+                            if is_possible_coin(value) {
+                                overflow = true;
                             }
-                            overflow = true;
                             return;
                         }
                         if is_proven_non_coin(value) {
@@ -1028,23 +1027,42 @@ fn range_touches_rows(lower: &[u8], upper: &[u8]) -> bool {
 fn may_contain_coin_owner(blob: &[u8]) -> bool {
     // Go leaves encode owner key 4 and 3648 owner bytes with this header.
     // Scan the whole blob: cached metadata may precede the owner and padding
-    // may follow it. Absence rules out a valid Coin in the oversized-row path.
+    // may follow it. Absence rules out a valid Coin; presence proves nothing,
+    // as a vertex's sender picks its bytes.
     const HEADER: [u8; 18] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 14, 64];
     blob.windows(HEADER.len()).any(|bytes| bytes == HEADER)
 }
 
+fn parsed_row(blob: &[u8]) -> Option<quil_tries::VectorCommitmentTree> {
+    let root = quil_tries::deserialize_go_tree(blob).ok()?;
+    Some(quil_tries::VectorCommitmentTree { root })
+}
+
+fn has_type_marker(tree: &quil_tries::VectorCommitmentTree) -> bool {
+    tree.get(&[0xff; 32])
+        .is_some_and(|marker| marker.len() == 32)
+}
+
+/// Whether a row small enough to record holds no Coin. Keeps malformed
+/// encodings for the node's Coin decoder: excludes only parsed trees with no
+/// 32-byte Coin type marker, whatever bytes their fields hold.
 fn is_proven_non_coin(blob: &[u8]) -> bool {
-    if may_contain_coin_owner(blob) {
-        return false;
-    }
-    // Keep malformed encodings for the node's Coin decoder. Exclude only
-    // parsed trees with no possible 32-byte Coin type marker.
-    let Ok(root) = quil_tries::deserialize_go_tree(blob) else {
-        return false;
-    };
-    quil_tries::VectorCommitmentTree { root }
-        .get(&[0xff; 32])
-        .is_none_or(|marker| marker.len() != 32)
+    parsed_row(blob).is_some_and(|tree| !has_type_marker(&tree))
+}
+
+/// Whether a row too large to record may hold a Coin, so that every cursor
+/// must be reset for wallets to find it. The node's decoder reads a Coin only
+/// from a tree it parses, with a type marker and an owner at their own keys.
+/// So neither a malformed row nor one with the owner's header in another
+/// field can be one, and a sender, who picks a field's bytes but not its key,
+/// resets nothing. An application's metadata has the marker and a schema its
+/// sender picks, but no owner. Only a row with the header is parsed, and a
+/// projected write is at most 32 MiB.
+fn is_possible_coin(blob: &[u8]) -> bool {
+    may_contain_coin_owner(blob)
+        && parsed_row(blob).is_some_and(|tree| {
+            has_type_marker(&tree) && tree.get(&[4]).is_some_and(|owner| owner.len() == 3648)
+        })
 }
 
 /// Reserved token metadata and root-history addresses, matching token_intrinsic::state.
