@@ -2,10 +2,11 @@
 //!
 //! Port of `client/cmd/node/service.go`. Wraps `systemctl` (Linux) /
 //! `launchctl` (macOS) and generates the systemd unit / launchd plist.
-//! These operations require root (invoked via `sudo`).
+//! Changing the service requires root (invoked via `sudo` unless root
+//! already); reading its state does not on Linux.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use quil_config::release_source::{owner_and_mode, Stat};
 
@@ -62,16 +63,33 @@ fn launchctl_args(action: &str) -> Vec<String> {
     }
 }
 
+/// Whether a service command on `os` goes through `sudo`: not as root,
+/// and not on Linux when it only reads the service's state (`reads`),
+/// which systemctl shows to every user.
+fn needs_sudo(os: &str, reads: bool, is_root: bool) -> bool {
+    !is_root && (os == "darwin" || !reads)
+}
+
+/// The command running `program`, through `sudo` if it [`needs_sudo`].
+fn service_command(program: &str, reads: bool) -> Command {
+    if needs_sudo(system::os_type(), reads, system::is_root()) {
+        let mut command = Command::new("sudo");
+        command.arg(program);
+        command
+    } else {
+        Command::new(program)
+    }
+}
+
 /// Run a simple lifecycle action via the platform service manager.
 fn control(action: &str) -> anyhow::Result<()> {
+    let reads = action == "status";
     let status = if system::os_type() == "darwin" {
-        Command::new("sudo")
-            .arg("launchctl")
+        service_command("launchctl", reads)
             .args(launchctl_args(action))
             .status()
     } else {
-        Command::new("sudo")
-            .arg("systemctl")
+        service_command("systemctl", reads)
             .arg(action)
             .arg(system::NODE_SERVICE_NAME)
             .status()
@@ -83,7 +101,7 @@ fn control(action: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The command, after `sudo`, that tells whether the node service runs:
+/// The command that tells whether the node service runs:
 /// `systemctl is-active` exits 0 only for an active unit; `launchctl
 /// print` fails for a job launchd has not loaded and else shows its state
 /// ([`query_shows_running`] reads its exit).
@@ -130,7 +148,7 @@ fn query_shows_running(os: &str, code: Option<i32>) -> anyhow::Result<bool> {
     }
 }
 
-/// What `node update --restart` runs, after `sudo`, once the state query
+/// What `node update --restart` runs once the state query
 /// ([`running_query_argv`]) showed the service `running` or not
 /// ([`query_shows_running`]) and printed `stdout`: a restart of a running
 /// service, else nothing, so an update never starts a node its operator
@@ -150,45 +168,169 @@ fn restart_plan(os: &str, running: bool, stdout: &str) -> Option<Vec<String>> {
             system::NODE_SERVICE_NAME.into(),
         ]);
     }
+    (launchd_field(stdout, "state") == Some("running")).then(|| {
+        std::iter::once("launchctl".to_string())
+            .chain(launchctl_args("restart"))
+            .collect()
+    })
+}
+
+/// The value of the job's own `key = value` line in the `stdout` of
+/// `launchctl print`, not one of a nested block.
+fn launchd_field<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
     let mut depth = 0usize;
     for line in stdout.lines().map(str::trim) {
         if line == "}" {
             depth = depth.saturating_sub(1);
-        } else if depth == 1 && line == "state = running" {
-            return Some(
-                std::iter::once("launchctl".to_string())
-                    .chain(launchctl_args("restart"))
-                    .collect(),
-            );
         } else if line.ends_with('{') {
             depth += 1;
+        } else if depth == 1 {
+            if let Some((_, value)) = line.split_once(" = ").filter(|(k, _)| *k == key) {
+                return Some(value);
+            }
         }
     }
     None
+}
+
+/// Run `argv`, a command that only reads the service's state.
+fn read_state(argv: &[String]) -> anyhow::Result<Output> {
+    service_command(&argv[0], true)
+        .args(&argv[1..])
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| anyhow::anyhow!("run service manager: {e}"))
+}
+
+/// The state query's output and the restart command ([`restart_plan`]) of
+/// a running node service; `None` for a stopped one.
+fn running_service(os: &str) -> anyhow::Result<Option<(String, Vec<String>)>> {
+    let query = read_state(&running_query_argv(os))?;
+    let running = query_shows_running(os, query.status.code())?;
+    let stdout = String::from_utf8_lossy(&query.stdout).into_owned();
+    Ok(restart_plan(os, running, &stdout).map(|argv| (stdout, argv)))
+}
+
+fn run_restart(argv: &[String]) -> anyhow::Result<()> {
+    let status = service_command(&argv[0], false)
+        .args(&argv[1..])
+        .status()
+        .map_err(|e| anyhow::anyhow!("run service manager: {e}"))?;
+    if !status.success() {
+        anyhow::bail!("service restart failed ({status})");
+    }
+    Ok(())
+}
+
+/// What [`restart_if_outdated`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outdated {
+    /// The service is stopped, and stays stopped.
+    Stopped,
+    /// Its process is the linked release.
+    Current,
+    /// Its process was another file, named here; it was restarted.
+    Restarted(PathBuf),
+    /// Its process is another file, named here, and so is what it starts:
+    /// a restart would not run the linked release.
+    StartsOther(PathBuf),
+}
+
+/// Restart the node service if it runs another file than the `linked`
+/// release, as after an update whose restart failed. Auto-update asks this
+/// every 10 minutes, so a service that would not run `linked` after a
+/// restart either (an operator's own unit) is left alone, not restarted on
+/// each run.
+pub fn restart_if_outdated(linked: &Path) -> anyhow::Result<Outdated> {
+    let os = system::os_type();
+    let Some((state, restart)) = running_service(os)? else {
+        return Ok(Outdated::Stopped);
+    };
+    let (pid, program) = if os == "darwin" {
+        launchd_process(&state)
+    } else {
+        let show = read_state(&[
+            "systemctl".into(),
+            "show".into(),
+            "--property=MainPID,ExecStart".into(),
+            system::NODE_SERVICE_NAME.into(),
+        ])?;
+        if !show.status.success() {
+            anyhow::bail!("service state query failed ({})", show.status);
+        }
+        systemd_process(&String::from_utf8_lossy(&show.stdout))
+    };
+    let pid = pid.ok_or_else(|| anyhow::anyhow!("the service manager names no node process"))?;
+    let runs = process_executable(pid).map_err(|e| {
+        anyhow::anyhow!("read the executable of the node process {pid}: {e} (root required)")
+    })?;
+    let linked = std::fs::canonicalize(linked)
+        .map_err(|e| anyhow::anyhow!("resolve {}: {e}", linked.display()))?;
+    if runs == linked {
+        return Ok(Outdated::Current);
+    }
+    let starts = program.and_then(|p| std::fs::canonicalize(p).ok());
+    if starts.as_ref() != Some(&linked) {
+        return Ok(Outdated::StartsOther(runs));
+    }
+    run_restart(&restart)?;
+    Ok(Outdated::Restarted(runs))
+}
+
+/// The main process of the unit and the program it starts, from the
+/// `stdout` of `systemctl show`: `MainPID=N` (0: none) and
+/// `ExecStart={ path=P ; argv[]=... }`.
+fn systemd_process(stdout: &str) -> (Option<u32>, Option<PathBuf>) {
+    let value = |key: &str| stdout.lines().find_map(|l| l.strip_prefix(key));
+    let pid = value("MainPID=").and_then(|v| v.trim().parse().ok());
+    let program = value("ExecStart={ path=").and_then(|v| v.split(" ;").next());
+    (pid.filter(|pid| *pid != 0), program.map(PathBuf::from))
+}
+
+/// [`systemd_process`] of the launchd job `launchctl print` shows.
+fn launchd_process(stdout: &str) -> (Option<u32>, Option<PathBuf>) {
+    (
+        launchd_field(stdout, "pid").and_then(|v| v.parse().ok()),
+        launchd_field(stdout, "program").map(PathBuf::from),
+    )
+}
+
+/// The file process `pid` runs, links resolved. Linux names one replaced
+/// or removed since with a ` (deleted)` suffix, so it equals no release.
+#[cfg(not(target_os = "macos"))]
+fn process_executable(pid: u32) -> std::io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+}
+
+/// The file process `pid` runs, links resolved.
+#[cfg(target_os = "macos")]
+fn process_executable(pid: u32) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // PROC_PIDPATHINFO_MAXSIZE
+    let mut path = [0u8; 4096];
+    // SAFETY: `path` is writable for the size passed with it.
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let path = std::ffi::OsStr::from_bytes(&path[..len as usize]);
+    std::fs::canonicalize(path)
 }
 
 /// Restart the node service if it runs (`node update --restart`, which
 /// auto-update runs); a stopped service stays stopped. Returns whether
 /// it ran.
 pub fn restart_if_running() -> anyhow::Result<bool> {
-    let os = system::os_type();
-    let query = Command::new("sudo")
-        .args(running_query_argv(os))
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| anyhow::anyhow!("run service manager: {e}"))?;
-    let running = query_shows_running(os, query.status.code())?;
-    let stdout = String::from_utf8_lossy(&query.stdout);
-    let Some(argv) = restart_plan(os, running, &stdout) else {
+    let Some((_, restart)) = running_service(system::os_type())? else {
         return Ok(false);
     };
-    let status = Command::new("sudo")
-        .args(argv)
-        .status()
-        .map_err(|e| anyhow::anyhow!("run service manager: {e}"))?;
-    if !status.success() {
-        anyhow::bail!("service restart failed ({status})");
-    }
+    run_restart(&restart)?;
     Ok(true)
 }
 
@@ -222,25 +364,49 @@ fn install() -> anyhow::Result<()> {
     if system::os_type() == "darwin" {
         install_launchd()
     } else if system::os_type() == "linux" {
-        install_systemd()
+        install_systemd(&system::current_user_name()?)
     } else {
         anyhow::bail!("Unsupported operating system: {}", system::os_type());
     }
 }
 
-fn install_systemd() -> anyhow::Result<()> {
-    let user = system::current_user_name()?;
+/// Refuse a systemd unit that runs the node as root: `user` is root when
+/// `command` runs from a root shell with no sudo user to run the node as.
+fn refuse_root_unit(user: &str, command: &str) -> anyhow::Result<()> {
+    if user == "root" {
+        anyhow::bail!(
+            "the node service would run as root: this is a root shell and no sudo user is \
+             known. Run 'sudo qclient {command}' from the operator's account, so the node \
+             runs as that user. Nothing was installed; an existing service is unchanged, and \
+             'qclient node update' still updates its node"
+        );
+    }
+    Ok(())
+}
+
+/// Fail if `node install` could not install the service for this user
+/// ([`refuse_root_unit`]), before it changes the installed release.
+pub fn check_install_user() -> anyhow::Result<()> {
+    if system::os_type() == "linux" {
+        refuse_root_unit(&system::current_user_name()?, "node install")?;
+    }
+    Ok(())
+}
+
+/// Install the systemd unit that runs the node as `user`.
+pub(super) fn install_systemd(user: &str) -> anyhow::Result<()> {
+    refuse_root_unit(user, "node service install")?;
     let config_default = system::node_config_home_dir()?.join("default");
     let env_path = system::node_env_path();
     let node_bin = system::default_node_symlink_path();
 
     ensure_env_file(&env_path, write_root_file)?;
 
-    let unit = systemd_unit(&user, &env_path, &node_bin, &config_default);
+    let unit = systemd_unit(user, &env_path, &node_bin, &config_default);
     write_root_file(SYSTEMD_UNIT_PATH, &unit)?;
 
-    let _ = Command::new("sudo")
-        .args(["systemctl", "daemon-reload"])
+    let _ = service_command("systemctl", false)
+        .arg("daemon-reload")
         .status();
     println!(
         "Created systemd service file at {SYSTEMD_UNIT_PATH}: the node runs as {user} \
@@ -641,36 +807,35 @@ mod env_file_tests {
 fn uninstall() -> anyhow::Result<()> {
     if system::os_type() == "darwin" {
         let plist = launchd_plist_path();
-        let _ = Command::new("sudo")
-            .args(["launchctl", "unload", &plist])
+        let _ = service_command("launchctl", false)
+            .args(["unload", &plist])
             .status();
-        let _ = Command::new("sudo").args(["rm", "-f", &plist]).status();
+        let _ = service_command("rm", false).args(["-f", &plist]).status();
         println!("Removed launchd service");
     } else {
-        let _ = Command::new("sudo")
-            .args(["systemctl", "disable", "--now", system::NODE_SERVICE_NAME])
+        let _ = service_command("systemctl", false)
+            .args(["disable", "--now", system::NODE_SERVICE_NAME])
             .status();
-        let _ = Command::new("sudo")
-            .args(["rm", "-f", SYSTEMD_UNIT_PATH])
+        let _ = service_command("rm", false)
+            .args(["-f", SYSTEMD_UNIT_PATH])
             .status();
-        let _ = Command::new("sudo")
-            .args(["systemctl", "daemon-reload"])
+        let _ = service_command("systemctl", false)
+            .arg("daemon-reload")
             .status();
         println!("Removed systemd service");
     }
     Ok(())
 }
 
-/// Write a file that lives under a root-owned path via `sudo tee`.
+/// Write a file that lives under a root-owned path via `tee`, as root.
 fn write_root_file(path: &str, contents: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut child = Command::new("sudo")
-        .arg("tee")
+    let mut child = service_command("tee", false)
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("sudo tee {path}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("run tee {path}: {e}"))?;
     child
         .stdin
         .take()
@@ -750,6 +915,42 @@ mod tests {
         );
     }
 
+    /// Only root's own commands and, on Linux, reads of the service's
+    /// state go without `sudo`.
+    #[test]
+    fn sudo_only_where_root_is_needed() {
+        for os in ["linux", "darwin"] {
+            assert!(!needs_sudo(os, false, true), "root_runs_sudo: {os}");
+            assert!(needs_sudo(os, false, false), "{os}");
+        }
+        assert!(!needs_sudo("linux", true, false), "state_read_runs_sudo");
+        assert!(needs_sudo("darwin", true, false));
+    }
+
+    /// The unit's process and program are read as `systemctl show` prints
+    /// them; `MainPID=0` is no process.
+    #[test]
+    fn systemd_names_the_process_and_its_program() {
+        let show = "MainPID=812\nExecStart={ path=/usr/local/bin/quilibrium-node ; \
+                    argv[]=/usr/local/bin/quilibrium-node --config /c ; ignore_errors=no }\n";
+        let program = Some(PathBuf::from("/usr/local/bin/quilibrium-node"));
+        assert_eq!(systemd_process(show), (Some(812), program));
+        assert_eq!(systemd_process("MainPID=0\n"), (None, None));
+    }
+
+    /// A unit that would run the node as root is refused with the command
+    /// to run instead.
+    #[test]
+    fn a_unit_for_root_is_refused() {
+        let err = refuse_root_unit("root", "node service install").expect_err("root_unit_allowed");
+        assert!(
+            err.to_string()
+                .contains("'sudo qclient node service install' from the operator"),
+            "{err}"
+        );
+        refuse_root_unit("op", "node service install").unwrap();
+    }
+
     /// The state query reads as a stopped service only on the exits that
     /// say so: systemctl(1) 3 (unit is not active) and 4 (no such unit),
     /// launchctl 113 (job not loaded). Any other failure, such as sudo
@@ -824,6 +1025,9 @@ mod tests {
             Some(format!("launchctl kickstart -k system/{label}"))
         );
         assert_eq!(plan("not running"), None, "stopped_job_kickstarted");
+        let job = "x = {\n\tsub = {\n\t\tpid = 1\n\t}\n\tprogram = /bin/n\n\tpid = 7\n}";
+        let process = (Some(7), Some(PathBuf::from("/bin/n")));
+        assert_eq!(launchd_process(job), process);
     }
 
     /// The launchd daemon runs as the given user, as the systemd unit
