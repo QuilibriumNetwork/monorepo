@@ -3,6 +3,8 @@
 //! Port of `client/utils/system.go`, `client/utils/client.go`, and the
 //! path constants in `client/utils/fileUtils.go` / `client/utils/node.go`.
 
+#[cfg(unix)]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Install root on Linux (`client/utils/fileUtils.go:18`), and on macOS
@@ -366,6 +368,13 @@ fn user_by_uid(uid: libc::uid_t) -> Option<UserEntry> {
     })
 }
 
+/// The home directory of user id `uid` in the user database; `None` when it
+/// has no entry.
+#[cfg(unix)]
+pub(crate) fn home_of(uid: u32) -> Option<PathBuf> {
+    user_by_uid(uid).map(|entry| entry.home)
+}
+
 /// The largest buffer [`user_entry`] offers a lookup, 1 MiB.
 #[cfg(unix)]
 const USER_ENTRY_MAX_BUF: usize = 1 << 20;
@@ -440,11 +449,19 @@ pub fn ensure_symlink_dir(_dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Create `dir` and any missing parents, each mode 0755 and, run as root,
-/// owned like the nearest existing parent: the operator's for a directory
-/// in their home, root's for one under `/var/log`.
+/// owned like the directory it is created in: the operator's for a
+/// directory in their home, root's for one under `/var/log`.
 #[cfg(unix)]
 pub fn ensure_dir_owned_like_parent(dir: &Path) -> anyhow::Result<()> {
-    create_dirs(dir, if is_root() { nearest_owner(dir) } else { None })
+    use std::os::unix::fs::MetadataExt;
+    if !is_root() {
+        return create_dirs(dir, None);
+    }
+    let owner = |_: &Path, parent: &File| {
+        let meta = parent.metadata()?;
+        Ok(Some((meta.uid(), meta.gid())))
+    };
+    create_dirs_with(dir, &owner, &chown_open, &|_| {})
 }
 
 /// Off unix: create `dir` and its parents.
@@ -453,64 +470,139 @@ pub fn ensure_dir_owned_like_parent(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))
 }
 
-/// The `(uid, gid)` of the nearest existing ancestor of `dir` (itself
-/// included).
+/// Open the directory `name` in the open directory `parent`, following no
+/// link in its place.
 #[cfg(unix)]
-fn nearest_owner(dir: &Path) -> Option<(u32, u32)> {
-    nearest_owner_by(dir, &|p| {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(p)
-            .ok()
-            .map(|meta| (meta.uid(), meta.gid()))
-    })
+fn open_dir_at(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent` is open and `name` NUL-terminated for the call.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and has no other owner.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// [`nearest_owner`] reading each path's `(uid, gid)` from `owner_of`
-/// (`None` for a path that does not exist), so a test sets owners without
-/// chown or host paths.
+/// Create the directory `name`, mode 0700, in the open directory `parent`.
 #[cfg(unix)]
-fn nearest_owner_by(
-    dir: &Path,
-    owner_of: &dyn Fn(&Path) -> Option<(u32, u32)>,
-) -> Option<(u32, u32)> {
-    dir.ancestors().find_map(owner_of)
+fn make_dir_at(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // SAFETY: `parent` is open and `name` NUL-terminated for the call.
+    match unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Give the open directory at a path the owner `(uid, gid)`.
+#[cfg(unix)]
+fn chown_open(_path: &Path, dir: &File, (uid, gid): (u32, u32)) -> std::io::Result<()> {
+    std::os::unix::fs::fchown(dir, Some(uid), Some(gid))
 }
 
 /// [`ensure_symlink_dir`], giving each created directory the owner `(uid,
-/// gid)`. A directory is created private, then given its owner, then
-/// opened to 0755, so no one else can write to it in between.
+/// gid)`.
 #[cfg(unix)]
 fn create_dirs(dir: &Path, owner: Option<(u32, u32)>) -> anyhow::Result<()> {
-    create_dirs_with(dir, owner, &|path, uid, gid| {
-        std::os::unix::fs::chown(path, Some(uid), Some(gid))
-    })
+    create_dirs_noting(dir, owner, &|_| {})
 }
 
-/// [`create_dirs`] giving the owner with `chown(path, uid, gid)`, so a test
-/// records the calls instead of needing root.
+/// [`create_dirs`], calling `made` with the path of each directory once it
+/// is created and before it is opened.
+#[cfg(unix)]
+fn create_dirs_noting(
+    dir: &Path,
+    owner: Option<(u32, u32)>,
+    made: &dyn Fn(&Path),
+) -> anyhow::Result<()> {
+    create_dirs_with(dir, &|_, _| Ok(owner), &chown_open, made)
+}
+
+/// The `(uid, gid)` a new directory gets from the one it is created in (its
+/// path, open); `None` keeps its creator's.
+#[cfg(unix)]
+type OwnerIn<'a> = &'a dyn Fn(&Path, &File) -> std::io::Result<Option<(u32, u32)>>;
+
+/// Gives the open directory at a path the owner `(uid, gid)`.
+#[cfg(unix)]
+type ChownOpen<'a> = &'a dyn Fn(&Path, &File, (u32, u32)) -> std::io::Result<()>;
+
+/// Create `dir` and any missing parents, each 0755 and owned by what
+/// `owner_in` returns for the directory it is created in (path, open
+/// directory), set by `chown`. A directory is created private in its open
+/// parent, opened without following a link, checked to be the one created,
+/// then given its owner and opened to 0755 through its descriptor: whoever
+/// can write the parent can swap it for another, but not have that one
+/// changed.
 #[cfg(unix)]
 fn create_dirs_with(
     dir: &Path,
-    owner: Option<(u32, u32)>,
-    chown: &dyn Fn(&Path, u32, u32) -> std::io::Result<()>,
+    owner_in: OwnerIn,
+    chown: ChownOpen,
+    made: &dyn Fn(&Path),
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let missing: Vec<&Path> = dir
         .ancestors()
         .take_while(|p| !p.as_os_str().is_empty() && !p.is_dir())
         .collect();
+    let Some(first) = missing.last() else {
+        return Ok(());
+    };
+    let mut parent_path = match first.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut parent = File::open(parent_path)
+        .map_err(|e| anyhow::anyhow!("open {}: {e} (root required)", parent_path.display()))?;
     for path in missing.into_iter().rev() {
-        match std::fs::DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => {}
+        let name = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("invalid directory {}", path.display()))?;
+        let open = || {
+            open_dir_at(&parent, name)
+                .map_err(|e| anyhow::anyhow!("open the new directory {}: {e}", path.display()))
+        };
+        let new = match make_dir_at(&parent, name) {
+            Ok(()) => {
+                made(path);
+                let new = open()?;
+                let meta = new
+                    .metadata()
+                    .map_err(|e| anyhow::anyhow!("stat {}: {e}", path.display()))?;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let me = unsafe { libc::geteuid() };
+                if meta.uid() != me || meta.mode() & 0o077 != 0 {
+                    anyhow::bail!(
+                        "{} was replaced while qclient created it (owner uid {}, mode {:o}); \
+                         nothing changed there",
+                        path.display(),
+                        meta.uid(),
+                        meta.mode() & 0o7777
+                    );
+                }
+                let owner = owner_in(parent_path, &parent)
+                    .map_err(|e| anyhow::anyhow!("stat {}: {e}", parent_path.display()))?;
+                if let Some(owner) = owner {
+                    chown(path, &new, owner)
+                        .map_err(|e| anyhow::anyhow!("chown {}: {e}", path.display()))?;
+                }
+                new.set_permissions(std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| anyhow::anyhow!("chmod {}: {e}", path.display()))?;
+                new
+            }
             // Created meanwhile by another run: it is that run's to set up.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => open()?,
             Err(e) => anyhow::bail!("create {}: {e} (root required)", path.display()),
-        }
-        if let Some((uid, gid)) = owner {
-            chown(path, uid, gid).map_err(|e| anyhow::anyhow!("chown {}: {e}", path.display()))?;
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| anyhow::anyhow!("chmod {}: {e}", path.display()))?;
+        };
+        parent = new;
+        parent_path = path;
     }
     Ok(())
 }
@@ -694,27 +786,23 @@ mod tests {
         let quil = home.join(".quilibrium");
         let log = quil.join("configs").join(".log");
         let owner_of = |p: &Path| {
-            if !p.exists() {
-                None
-            } else if p.starts_with(&home) {
+            if p.starts_with(&home) {
                 Some((1000, 1001))
             } else {
                 Some((0, 0))
             }
         };
 
-        assert_eq!(nearest_owner_by(&log, &owner_of), Some((1000, 1001)));
-        assert_eq!(nearest_owner_by(&home, &owner_of), Some((1000, 1001)));
-        assert_eq!(
-            nearest_owner_by(&tmp.path().join("x").join("y"), &owner_of),
-            Some((0, 0))
-        );
-
         let chowned = RefCell::new(Vec::new());
-        create_dirs_with(&log, nearest_owner_by(&log, &owner_of), &|p, uid, gid| {
-            chowned.borrow_mut().push((p.to_path_buf(), uid, gid));
-            Ok(())
-        })
+        create_dirs_with(
+            &log,
+            &|parent, _| Ok(owner_of(parent)),
+            &|p, _, (uid, gid)| {
+                chowned.borrow_mut().push((p.to_path_buf(), uid, gid));
+                Ok(())
+            },
+            &|_| {},
+        )
         .unwrap();
         let want: Vec<(PathBuf, u32, u32)> = [quil.clone(), quil.join("configs"), log.clone()]
             .into_iter()
@@ -1094,5 +1182,54 @@ mod tests {
         assert_eq!(*lens.borrow(), [1024, 2048, 4096]);
         assert_eq!(user_entry(|_, _, _, _| 0), None);
         assert_eq!(user_entry(|_, _, _, _| libc::EIO), None);
+    }
+
+    /// Run [`create_dirs_noting`] on a new directory that `swap` replaces
+    /// right after it is made; returns the result and that directory's path.
+    #[cfg(unix)]
+    fn create_swapped(tmp: &Path, swap: &dyn Fn(&Path)) -> (anyhow::Result<()>, PathBuf) {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata(tmp).unwrap();
+        let dir = tmp.join("log");
+        let result = create_dirs_noting(&dir, Some((me.uid(), me.gid())), &|path| {
+            std::fs::remove_dir(path).unwrap();
+            swap(path);
+        });
+        (result, dir)
+    }
+
+    /// A new directory swapped for a link before it gets its owner and mode:
+    /// the directory the link names keeps its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_dir_swapped_for_a_link_changes_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (result, _) = create_swapped(tmp.path(), &|path| {
+            std::os::unix::fs::symlink(&victim, path).unwrap()
+        });
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "link_target_changed: {result:?}");
+        assert!(result.is_err());
+    }
+
+    /// A new directory swapped for another one is refused, and that one
+    /// keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_dir_swapped_for_another_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (result, dir) = create_swapped(tmp.path(), &|path| {
+            std::fs::create_dir(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o770)).unwrap();
+        });
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o770, "other_dir_changed: {result:?}");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("was replaced"), "{err}");
     }
 }

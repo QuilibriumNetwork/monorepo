@@ -152,9 +152,15 @@ const OTHER_WRITES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "quil-client/src/commands/node/lifecycle.rs",
-        "lock_node_updates",
+        "open_lock",
         "OpenOptions::new(",
         "a lock file, never written",
+    ),
+    (
+        "quil-client/src/install_tree.rs",
+        "walk",
+        "OpenOptions::new(",
+        "the install tree's directories, opened to read",
     ),
     (
         "quil-client/src/commands/node/nodeconfig.rs",
@@ -215,9 +221,9 @@ const PRIVATE_CREATE: (&str, &str) = ("quil-config/src/private_files.rs", "open_
 const LINKED_CREATES: &[(&str, &str, &str, &str)] = &[
     (
         "quil-client/src/commands/node/lifecycle.rs",
-        "lock_node_updates",
+        "open_lock",
         ".create(true)",
-        "the update lock in the install directory, which only root may write",
+        "the update lock in the install root, opened without following a link",
     ),
     (
         "quil-client/src/commands/deploy/get.rs",

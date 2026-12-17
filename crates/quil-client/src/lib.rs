@@ -10,6 +10,7 @@ pub mod alias_store;
 pub mod cli;
 pub mod config;
 pub mod context;
+mod install_tree;
 pub mod keys;
 pub mod nodeconfig;
 pub mod public_file_key;
