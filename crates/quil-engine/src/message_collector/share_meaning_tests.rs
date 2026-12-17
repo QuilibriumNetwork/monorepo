@@ -15,9 +15,17 @@ fn oversize_reason(share: Share) -> &'static str {
     SenderSeals::default().oversize_refusal(&message, share)
 }
 
-/// The level of the collector's line for one refusal over `share`, from a
-/// fresh collector.
+/// The level of the collector's line for one refusal over `share`.
 fn line_level(share: Share) -> String {
+    let line = share_line(share);
+    let level = line.split_whitespace().next().unwrap_or_default();
+    eprintln!("REACH share-meaning share={share:?} level={level}");
+    level.to_owned()
+}
+
+/// The collector's line for one refusal over `share`, from a fresh
+/// collector.
+fn share_line(share: Share) -> String {
     #[derive(Clone, Default)]
     struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Lines {
@@ -45,8 +53,10 @@ fn line_level(share: Share) -> String {
         handoff: (0, 0),
         fill: Fill::default(),
         capacity: (0, 0),
+        other_capacity: (0, 0),
         seals: Seals::default(),
         member: None,
+        capacity_sender: None,
         sender: None,
         unverified: (0, 0),
         unverified_sender: None,
@@ -63,9 +73,31 @@ fn line_level(share: Share) -> String {
         .filter(|line| line.contains("refusing submits over their class share"))
         .collect();
     assert_eq!(found.len(), 1, "premise: one collector line: {text:?}");
-    let level = found[0].split_whitespace().next().unwrap_or_default();
-    eprintln!("REACH share-meaning share={share:?} level={level}");
-    level.to_owned()
+    found[0].to_owned()
+}
+
+/// Each limit on capacity messages counts its refusals in a field of its
+/// own, so the line shows which one refused.
+#[test]
+fn the_collector_line_counts_capacity_refusals_by_limit() {
+    let fields = [
+        "capacity_refused",
+        "other_capacity_refused",
+        "member_refused",
+    ];
+    for (share, own) in [Share::Capacity, Share::OtherCapacity, Share::Member]
+        .into_iter()
+        .zip(fields)
+    {
+        let line = share_line(share);
+        for field in fields {
+            let count = format!(" {field}={} ", u8::from(field == own));
+            assert!(
+                line.contains(&count),
+                "LINE-COUNTS-CAPACITY: a refusal over {share:?} reads without{count}: {line}"
+            );
+        }
+    }
 }
 
 /// A proof refused over the active provers' share waits for its room.
@@ -178,12 +210,34 @@ fn a_full_capacity_share_keeps_no_proof_waiting() {
     );
 }
 
-/// One member's share holds no storage epoch proof to wait.
+/// Other senders' part of the capacity messages' share holds no storage
+/// epoch proof to wait, and its filling is a duty failing: a member still
+/// joining sends within it. The collector's line warns.
+#[test]
+fn a_full_other_capacity_share_keeps_no_proof_waiting_and_warns() {
+    assert!(
+        !Share::OtherCapacity.waits(),
+        "SHARE-WAITS-OTHER-CAPACITY: a refusal over other senders' capacity messages waits"
+    );
+    assert_eq!(
+        oversize_reason(Share::OtherCapacity),
+        "its rank's share is full",
+        "SHARE-OVERSIZE-OTHER-CAPACITY"
+    );
+    assert_eq!(
+        line_level(Share::OtherCapacity),
+        "WARN",
+        "LINE-LEVEL-OTHER-CAPACITY"
+    );
+}
+
+/// One sender's share of capacity messages holds no storage epoch proof to
+/// wait.
 #[test]
 fn a_full_member_share_keeps_no_proof_waiting() {
     assert!(
         !Share::Member.waits(),
-        "SHARE-WAITS-MEMBER: a refusal over one member's share waits"
+        "SHARE-WAITS-MEMBER: a refusal over one sender's capacity message share waits"
     );
     assert_eq!(
         oversize_reason(Share::Member),
@@ -235,7 +289,7 @@ fn the_collector_line_for_a_full_capacity_share_warns() {
     assert_eq!(line_level(Share::Capacity), "WARN", "LINE-LEVEL-CAPACITY");
 }
 
-/// Capacity messages over one member's share are a duty failing: the
+/// Capacity messages over one sender's share are a duty failing: the
 /// collector's line warns.
 #[test]
 fn the_collector_line_for_a_full_member_share_warns() {

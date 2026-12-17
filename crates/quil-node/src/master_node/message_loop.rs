@@ -1869,8 +1869,8 @@ impl MirrorRefusals {
     }
 }
 
-/// Admits a GLOBAL_PROVER message: a capacity message is charged to its
-/// member's share from the message's signer, or its direct sender.
+/// Admits a GLOBAL_PROVER message: a capacity message is charged to the
+/// share of the message's signer, or its direct sender.
 pub(super) fn admit_prover_message(
     collector: &quil_engine::message_collector::MessageCollector,
     rank: u64,

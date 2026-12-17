@@ -874,11 +874,12 @@ fn full_refusals_note(summary: &SubmitRefusalSummary) -> Option<(bool, String)> 
 
 const RANK_FULL_NOTE: &str = "rank_full means this node's mempool is at its cap, which a node \
                               whose GLOBAL execution trails its head reaches first";
-const CAPACITY_FULL_NOTE: &str = "rank_full refusals of capacity messages over their share or \
-                                  one member's, if they last, mean members send capacity \
-                                  messages faster than GLOBAL carries them: check the release of \
-                                  latest_member in the message collector's line refusing submits \
-                                  over their class share";
+const CAPACITY_FULL_NOTE: &str = "rank_full refusals of capacity messages over their \
+                                  share, other senders' half of it or one sender's, if they \
+                                  last, mean members send capacity messages faster than GLOBAL \
+                                  carries them: check the release of latest_capacity_sender in \
+                                  the message collector's line refusing submits over their class \
+                                  share";
 const SHARE_FULL_NOTE: &str = "share_full counts storage epoch proofs over their share of this \
                                node's mempool: active provers' proofs, other senders' proofs or \
                                one sender's proofs (latest_reason, the last refusal of any kind, \
@@ -7937,8 +7938,8 @@ mod settled_view_tests {
     }
 }
 
-/// Admits a peer's submit: a capacity message is charged to its member's
-/// share from `peer`, by its authenticated identity.
+/// Admits a peer's submit: a capacity message is charged to the share of
+/// `peer`, by its authenticated identity.
 fn admit_peer_submit(
     collector: &quil_engine::message_collector::MessageCollector,
     rank: u64,
@@ -7950,8 +7951,8 @@ fn admit_peer_submit(
 }
 
 /// Admits a NodeService submit. NodeService authenticates no caller, so a
-/// capacity message is charged to its member's share from no sender, apart
-/// from this node's and every peer's.
+/// capacity message is charged to the one share of senders the node cannot
+/// name, apart from this node's and every peer's.
 fn admit_user_submit(
     collector: &quil_engine::message_collector::MessageCollector,
     rank: u64,
@@ -8049,8 +8050,8 @@ mod submit_sender_tests {
         }
     }
 
-    /// Each submit path charges a capacity message to its member's share from
-    /// the sender it names: a gRPC submit from the peer's TLS identity, a
+    /// Each submit path charges a capacity message to the share of the sender
+    /// it names: a gRPC submit from the peer's TLS identity, a
     /// gossiped message from its signer, and a NodeService submit from no
     /// sender. Each sender's full share leaves the others' room.
     #[test]
@@ -8108,7 +8109,7 @@ mod submit_sender_tests {
             SubmitOutcome::Accepted,
             "sender-wiring: a NodeService submit was charged to a sender"
         );
-        let other = admit_peer_submit(&mc, RANK, precommit(9, 253), Provenance::Prover, &a);
+        let other = admit_peer_submit(&mc, RANK, precommit(9, 253), Provenance::Prover, &b);
         admitted_beside("NodeService", &[("a peer", other), ("this node", local(9))]);
     }
 }
@@ -8433,7 +8434,7 @@ mod rpc_bound_tests {
         );
         assert!(
             line.contains("members send capacity messages faster than GLOBAL carries them")
-                && line.contains("latest_member")
+                && line.contains("latest_capacity_sender")
                 && !line.contains("trails")
                 && !line.contains("nothing to fix"),
             "{tag}: {share:?} explained as {line}"
@@ -8460,6 +8461,11 @@ mod rpc_bound_tests {
     #[test]
     fn a_full_capacity_share_warns_of_capacity_senders() {
         assert_capacity(Share::Capacity, "SHARE-LINE-CAPACITY");
+    }
+
+    #[test]
+    fn a_full_other_capacity_share_warns_of_capacity_senders() {
+        assert_capacity(Share::OtherCapacity, "SHARE-LINE-OTHER-CAPACITY");
     }
 
     #[test]
