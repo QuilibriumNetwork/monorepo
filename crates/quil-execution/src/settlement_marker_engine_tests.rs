@@ -278,31 +278,31 @@ fn a_claim_before_the_marker_read_frame_is_judged_as_before() {
 }
 
 /// A bundle that writes or removes at its own claim's marker is refused and
-/// leaves nothing. Where a removal record hides the marker it lands, and
-/// the settlement is consumed all the same.
+/// leaves nothing, also where a removal record hides the marker: the second
+/// try meets the same refusal, not a consumed settlement.
 #[test]
-fn a_bundle_that_writes_or_removes_its_own_marker_is_paid_once() {
+fn a_bundle_that_writes_or_removes_its_own_marker_is_refused() {
     set_marker_read_frame_for_thread(Some(ANCHOR));
     for paid_for in [vertex_add, vertex_remove] {
-        let fixture = Fixture::paying_for(memory_crdt(), paid_for);
-        for _ in 0..2 {
-            let refused = fixture.process(PRICE, &fixture.paid);
-            assert!(
-                refused.as_ref().is_err_and(|e| e
-                    .to_string()
-                    .contains("holds a settlement consumption marker")),
-                "OWN-MARKER: {refused:?}"
-            );
-            assert!(
-                !fixture.marker_visible(),
-                "a refused bundle left its marker"
-            );
+        for removed_before in [false, true] {
+            let fixture = Fixture::paying_for(memory_crdt(), paid_for);
+            if removed_before {
+                fixture.remove_marker_address();
+            }
+            for _ in 0..2 {
+                let refused = fixture.process(PRICE, &fixture.paid);
+                assert!(
+                    refused.as_ref().is_err_and(|e| e
+                        .to_string()
+                        .contains("holds a settlement consumption marker")),
+                    "OWN-MARKER: {refused:?}"
+                );
+                assert!(
+                    !fixture.marker_visible(),
+                    "a refused bundle left its marker"
+                );
+            }
         }
-
-        let fixture = Fixture::paying_for(memory_crdt(), paid_for);
-        fixture.remove_marker_address();
-        fixture.process(PRICE, &fixture.paid).unwrap();
-        assert_consumed(fixture.process(PRICE, &fixture.paid));
     }
 }
 
