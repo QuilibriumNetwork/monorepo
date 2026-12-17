@@ -1428,6 +1428,9 @@ pub struct HypergraphCrdt {
     /// `MemStore`-backed tests work; production installs the namespaced RocksDB
     /// forest via [`set_forest`](Self::set_forest).
     forest: RwLock<Forest>,
+    /// Set while a GLOBAL leader tries its own proposal here
+    /// ([`Self::limit_trial`]).
+    pub(crate) trial: std::sync::OnceLock<Arc<crate::trial_limit::TrialLimit>>,
     /// Monotonic JMT commit version (roots are content-addressed, so only
     /// monotonicity matters).
     forest_version: AtomicU64,
@@ -1683,6 +1686,7 @@ impl HypergraphCrdt {
             store,
             prover,
             forest: RwLock::new(Forest::in_memory()),
+            trial: Default::default(),
             forest_version: AtomicU64::new(0),
             forest_write_lock: std::sync::Mutex::new(()),
             prover_root_by_frame: RwLock::new(std::collections::BTreeMap::new()),
@@ -2475,6 +2479,26 @@ impl HypergraphCrdt {
             let oldest = *map.keys().next().unwrap();
             map.remove(&oldest);
         }
+    }
+
+    /// Hold what executes here to `limit`: only for a GLOBAL leader's trial
+    /// of its own proposal, on a branch it then drops. A fork of this CRDT
+    /// is not held to it. A second limit is ignored.
+    pub fn limit_trial(&self, limit: Arc<crate::trial_limit::TrialLimit>) {
+        let _ = self.trial.set(limit);
+    }
+
+    /// The limit of the trial executing here, if one is.
+    pub fn trial_limit(&self) -> Option<&Arc<crate::trial_limit::TrialLimit>> {
+        self.trial.get()
+    }
+
+    /// Count a write of `bytes` to `row`, its domain, address and kind,
+    /// against the trial executing here, if one is.
+    pub fn admit_trial_write(&self, row: [&[u8]; 3], bytes: usize) -> Result<()> {
+        self.trial
+            .get()
+            .map_or(Ok(()), |trial| trial.admit_write(row, bytes))
     }
 
     /// The deterministic global-prover-shard root as of the END of `frame`

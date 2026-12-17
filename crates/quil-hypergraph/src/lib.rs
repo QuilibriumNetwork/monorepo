@@ -4,6 +4,7 @@ pub mod committed_rows;
 pub mod crdt;
 pub mod retention;
 pub mod snapshot;
+pub mod trial_limit;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;

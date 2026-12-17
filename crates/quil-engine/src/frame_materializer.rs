@@ -1326,8 +1326,19 @@ impl FrameMaterializer {
                     .push((quil_hypergraph::staged_writes_on_this_thread(), refused));
             }
         };
+        // Only a leader's trial of its own proposal has one; it can refuse a
+        // message for what it costs, which no other execution does.
+        let trial = self.hypergraph.trial_limit();
         for bundle in &frame.requests {
             mark_writes(skipped);
+            if let Some(Err(stopped)) = trial.map(|trial| trial.begin_message()) {
+                skipped += 1;
+                outcomes.push(RequestOutcome {
+                    status: RequestStatus::Skipped,
+                    error: stopped.to_string(),
+                });
+                continue;
+            }
             // Per-bundle routing address. Default: the global engine
             // (0xff). At/after the fork, a DATA op (token transfer /
             // hypergraph / compute op) that targets an UNCOVERED shard
@@ -1490,19 +1501,22 @@ impl FrameMaterializer {
                 continue;
             }
             let process_started = std::time::Instant::now();
-            let result = self.execution_manager.process_message_with_context(
-                quil_types::execution::FrameExecutionContext {
-                    frame_number,
-                    finalized_global_frame: frame_number.checked_sub(1),
-                    // The global venue is not a sub-shard of any application.
-                    shard: quil_types::execution::ShardPath::WHOLE,
-                    venue: Some(quil_types::execution::Venue::Global),
-                    pomw_basis,
-                },
-                &fee_multiplier,
-                &route_addr,
-                &bundle_bytes,
-            );
+            let admitted = trial.map_or(Ok(()), |trial| trial.check());
+            let result = admitted.and_then(|()| {
+                self.execution_manager.process_message_with_context(
+                    quil_types::execution::FrameExecutionContext {
+                        frame_number,
+                        finalized_global_frame: frame_number.checked_sub(1),
+                        // The global venue is not a sub-shard of any application.
+                        shard: quil_types::execution::ShardPath::WHOLE,
+                        venue: Some(quil_types::execution::Venue::Global),
+                        pomw_basis,
+                    },
+                    &fee_multiplier,
+                    &route_addr,
+                    &bundle_bytes,
+                )
+            });
             record_execution(
                 &bundle_bytes,
                 validate_us,
@@ -1560,6 +1574,9 @@ impl FrameMaterializer {
             }
         }
         mark_writes(skipped);
+        if let Some(trial) = trial {
+            trial.finish();
+        }
         drop(archive_reads);
         let (sections, activity) = sections.finish_with_activity();
         let executed = execution_started.elapsed();

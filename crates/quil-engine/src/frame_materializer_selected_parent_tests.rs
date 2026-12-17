@@ -15,6 +15,8 @@ mod fh_anchor_repro_tests;
 mod finalization_tests;
 #[path = "frame_materializer_pipeline_tests.rs"]
 mod pipeline_tests;
+#[path = "frame_materializer_trial_stop_tests.rs"]
+mod trial_stop_tests;
 
 // Structure-only VDF service: these tests exercise actual state execution and
 // the consensus adapter, not the cryptographic VDF implementation.
@@ -219,17 +221,20 @@ impl Rig {
             GlobalFrameVerifier::new(prover)
                 .with_global_committee(vec![signer.public_key().to_vec()]),
         );
-        let executor = Arc::new(GlobalParentExecutor::new(
-            source.clone(),
-            leader.clone(),
-            0,
-            0,
-            genesis,
-            GlobalParentLimits {
-                branch: limits(),
-                ..GlobalParentLimits::default()
-            },
-        ));
+        let executor = Arc::new(
+            GlobalParentExecutor::new(
+                source.clone(),
+                leader.clone(),
+                0,
+                0,
+                genesis,
+                GlobalParentLimits {
+                    branch: limits(),
+                    ..GlobalParentLimits::default()
+                },
+            )
+            .with_trial_clock(Arc::new(|| std::time::Duration::ZERO)),
+        );
         Self {
             db: fixture.db,
             source,
@@ -2435,6 +2440,7 @@ fn capped_executor(rig: &Rig, cap: usize) -> GlobalParentExecutor {
 }
 
 /// An executor over the rig whose per-frame overlay caps `lower` lowers.
+/// Its leader's trials take no time.
 fn executor_within(
     rig: &Rig,
     lower: impl FnOnce(&mut quil_forest::OverlayLimits),
@@ -2452,6 +2458,7 @@ fn executor_within(
             ..GlobalParentLimits::default()
         },
     )
+    .with_trial_clock(Arc::new(|| std::time::Duration::ZERO))
 }
 
 /// GLOBAL halted at a certified frame no member could execute as a parent:
@@ -2842,6 +2849,45 @@ fn a_message_past_the_entry_budget_is_left_out_before_one_of_more_bytes() {
         "ENTRY-WEIGHT: the messages were not weighed by the budget passed"
     );
     assert!(kept <= cap);
+}
+
+/// A message far past the budget, then one past it, then a light one. The
+/// trial ended at the first, so the second was weighed by its size alone,
+/// taken for one that fits, and the proposal went out empty.
+#[test]
+fn messages_behind_a_stopped_one_are_weighed_by_what_they_write() {
+    let (huge, heavy) = ([0usize; 400], [0usize; 12]);
+    let (rig, raw) = rig_with_paid_bundles(&[&huge, &heavy, &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, raw[2].clone()));
+    let light = proposed_frame(&rig, &rig.executor, &parent);
+    let (_, light_entries) = writes_of(&rig, &parent, &light);
+    for message in &raw[..2] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(full.requests.len(), 3);
+    let (_, entries) = writes_of(&rig, &parent, &full);
+    let mut two = full.clone();
+    two.requests
+        .retain(|request| carried(std::slice::from_ref(request))[0] != raw[0]);
+    let (_, two_entries) = writes_of(&rig, &parent, &two);
+    let cap = (light_entries + two_entries) / 2;
+    eprintln!(
+        "REACH entries: light {light_entries}, with the heavy {two_entries}, all {entries}, cap {cap}"
+    );
+    assert!(entries > cap * 32, "the huge one passes the trial's caps");
+    let capped = Arc::new(executor_within(&rig, |overlay| {
+        overlay.max_delta_entries = cap
+    }));
+    executes_as_parent(&rig, &capped, &parent).expect("the parent fits the cap");
+    let trimmed = proposed_frame(&rig, &capped, &parent);
+    assert_eq!(
+        carried(&trimmed.requests),
+        raw[2..].to_vec(),
+        "BEHIND-STOPPED: the light message was not proposed"
+    );
 }
 
 /// A frame whose execution a cap other than the delta's refuses (here one

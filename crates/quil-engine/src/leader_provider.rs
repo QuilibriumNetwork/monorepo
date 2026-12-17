@@ -884,6 +884,15 @@ impl GlobalLeaderProvider {
         *self.carried_only.lock().unwrap() = Some(hashes);
     }
 
+    /// Leave `raw` out of this node's later proposals while it is pending
+    /// ([`MessageCollector::set_aside`]).
+    pub(crate) fn set_aside(&self, raw: &[u8]) {
+        self.mempool
+            .as_ref()
+            .map_or(&self.message_collector, |(mempool, _)| mempool)
+            .set_aside(raw);
+    }
+
     pub(crate) fn matches_execution_source(
         &self,
         manager: &Arc<quil_execution::ExecutionEngineManager>,
