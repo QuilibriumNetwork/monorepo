@@ -24,8 +24,8 @@ pub enum TrialStop {
     Writes,
     /// It alone took all the time a message may.
     Time,
-    /// The trial's time ended before it did, for what the messages before it
-    /// had taken.
+    /// It had no room left, for what the turn and the messages before it had
+    /// taken: time, or the budget with their writes in it.
     Turn,
 }
 
@@ -39,17 +39,32 @@ pub struct TrialMessage {
     pub stop: Option<TrialStop>,
 }
 
-/// What one message may cost.
+/// What one message, and all those a trial executes, may cost.
 #[derive(Clone, Copy, Debug)]
 pub struct TrialBudget {
     pub bytes: u64,
     pub writes: u64,
+    /// For the messages executed together. The first may pass it alone.
+    pub summed_bytes: u64,
+    pub summed_writes: u64,
     /// Delta bytes a write costs besides its id and value.
     pub write_bytes: u64,
     pub time: Duration,
-    /// For the trial: no message executes past it.
-    pub trial_time: Duration,
+    /// The clock's reading from which each message may take only one part in
+    /// [`LATE_PART`] of what is left of the trial, so that no number of heavy
+    /// ones keeps the light ones behind them out.
+    pub late: Duration,
+    /// The clock's reading past which no message executes.
+    pub end: Duration,
 }
+
+/// See [`TrialBudget::late`].
+const LATE_PART: u32 = 4;
+
+/// A message whose turn ends after this part of the time one may take did
+/// not merely lack a quick parent: one that fills the write budget takes
+/// less. Left pending, it would cost every turn behind a busy parent as much.
+const NEARLY: f64 = 0.9;
 
 /// Stops a message of a trial once it passes the [`TrialBudget`]. Stopped, a
 /// message fails its every later write, so it is refused and rolled back
@@ -64,9 +79,11 @@ pub struct TrialLimit {
 
 #[derive(Default)]
 struct Progress {
-    /// When the trial's first message started, and its current one.
-    trial: Option<Duration>,
+    /// When the current message started, and the reading that ends its turn.
     message: Duration,
+    until: Duration,
+    /// The writes and bytes of the messages that executed.
+    kept: Option<(u64, u64)>,
     messages: Vec<TrialMessage>,
     /// The last message is done: what follows is the frame's own work.
     done: bool,
@@ -93,8 +110,9 @@ impl TrialLimit {
         let now = (self.clock)();
         let mut progress = self.progress();
         self.settle(&mut progress, now);
-        progress.trial.get_or_insert(now);
         progress.message = now;
+        let late = now.max(self.budget.late);
+        progress.until = late + self.budget.end.saturating_sub(late) / LATE_PART;
         progress.rows.clear();
         progress.messages.push(TrialMessage::default());
         self.stop_late(&mut progress, now);
@@ -113,6 +131,18 @@ impl TrialLimit {
         refusal(&progress)
     }
 
+    /// The current message executed: its writes stay.
+    pub fn keep(&self) {
+        let mut progress = self.progress();
+        if let Some(message) = progress.messages.last().copied() {
+            let (writes, bytes) = progress.kept.unwrap_or_default();
+            progress.kept = Some((
+                writes.saturating_add(message.writes),
+                bytes.saturating_add(message.bytes),
+            ));
+        }
+    }
+
     /// The trial's last message is done. The writes after it are the frame's
     /// own, which no message's stop may refuse: the trial would fail, and
     /// its proposal go out as collected.
@@ -123,12 +153,20 @@ impl TrialLimit {
         progress.done = true;
     }
 
-    /// Stop the current message if the trial's time has ended. Not for one
-    /// that is done, which the proposal can carry.
+    /// Stop the current message if its turn has ended or its writes do not
+    /// fit beside those kept. Not for one that is done, which the proposal
+    /// can carry.
     fn stop_late(&self, progress: &mut Progress, now: Duration) {
-        let trial = now.saturating_sub(progress.trial.unwrap_or(now));
+        let late = now >= progress.until;
+        let kept = progress.kept;
         if let Some(message) = progress.messages.last_mut() {
-            if trial >= self.budget.trial_time {
+            let crowded = kept.is_some_and(|(writes, bytes)| {
+                writes.saturating_add(message.writes) > self.budget.summed_writes
+                    || bytes.saturating_add(message.bytes) > self.budget.summed_bytes
+            });
+            if late && message.time >= self.budget.time.mul_f64(NEARLY) {
+                message.stop.get_or_insert(TrialStop::Time);
+            } else if late || crowded {
                 message.stop.get_or_insert(TrialStop::Turn);
             }
         }
@@ -193,7 +231,8 @@ fn refusal(progress: &Progress) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A limit of 10 s a message and 12 s a trial, and its clock in seconds.
+    /// A limit of 10 s a message and 12 s a trial, the last 2 s in parts, and
+    /// its clock in seconds, which reads 100 as the turn starts.
     fn limit() -> (TrialLimit, Arc<Mutex<u64>>) {
         let now = Arc::new(Mutex::new(100));
         let clock = now.clone();
@@ -201,8 +240,11 @@ mod tests {
             bytes: 1000,
             writes: 4,
             write_bytes: 100,
+            summed_bytes: 1000,
+            summed_writes: 4,
             time: Duration::from_secs(10),
-            trial_time: Duration::from_secs(12),
+            late: Duration::from_secs(110),
+            end: Duration::from_secs(112),
         };
         let limit = TrialLimit::new(
             budget,
@@ -251,6 +293,59 @@ mod tests {
         let turn = Some(TrialStop::Turn);
         assert_eq!(stops(&limit), [Some(TrialStop::Time), turn, turn]);
         assert_eq!(limit.messages()[0].time, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_message_that_does_not_fit_beside_those_kept_waits_for_its_turn() {
+        let (limit, _) = limit();
+        let write = |row: u8, bytes| limit.admit_write([&[1], &[row], &[2]], bytes);
+        limit.begin_message().unwrap();
+        write(0, 500).unwrap();
+        limit.keep();
+        // Refused for another reason: nothing of it stays.
+        limit.begin_message().unwrap();
+        write(0, 250).unwrap();
+        limit.begin_message().unwrap();
+        assert!(write(0, 301).is_err(), "SUMMED: it passes the budget");
+        limit.begin_message().unwrap();
+        write(0, 300).expect("SUMMED: one behind it fits");
+        limit.keep();
+        limit.finish();
+        assert_eq!(stops(&limit), [None, None, Some(TrialStop::Turn), None]);
+    }
+
+    /// Both started behind a parent and were cut at the same reading.
+    #[test]
+    fn a_message_cut_late_after_nearly_all_of_its_time_took_too_much() {
+        for (parent, stop) in [(2, TrialStop::Time), (3, TrialStop::Turn)] {
+            let (limit, now) = limit();
+            *now.lock().unwrap() += parent;
+            limit.begin_message().unwrap();
+            *now.lock().unwrap() = 111;
+            assert!(limit.check().is_err());
+            assert_eq!(stops(&limit), [Some(stop)], "NEARLY: after {parent} s");
+        }
+    }
+
+    /// Fifteen messages in a row that would take any time they are given.
+    #[test]
+    fn heavy_messages_leave_time_to_those_behind_them() {
+        let (limit, now) = limit();
+        let budget = limit.budget;
+        let now = Arc::new(Mutex::new(Duration::from_secs(*now.lock().unwrap())));
+        let clock = now.clone();
+        let limit = TrialLimit::new(budget, Arc::new(move || *clock.lock().unwrap()));
+        for heavy in 0..15 {
+            let begun = limit.begin_message();
+            assert!(begun.is_ok(), "LATE-PART: none left at {heavy}");
+            while limit.check().is_ok() {
+                *now.lock().unwrap() += Duration::from_millis(1);
+            }
+        }
+        limit.begin_message().expect("LATE-PART: none left");
+        *now.lock().unwrap() += Duration::from_millis(2);
+        limit.check().expect("LATE-PART: a light one has no time");
+        assert!(*now.lock().unwrap() < budget.end);
     }
 
     #[test]

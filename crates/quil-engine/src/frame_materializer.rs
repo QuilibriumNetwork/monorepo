@@ -1525,6 +1525,9 @@ impl FrameMaterializer {
             prover_ops.record(&bundle_bytes, result.is_ok());
             match result {
                 Ok(result) => {
+                    if let Some(trial) = trial {
+                        trial.keep();
+                    }
                     processed += 1;
                     if let Some(tally) = proof_outcomes.as_mut() {
                         tally.record(

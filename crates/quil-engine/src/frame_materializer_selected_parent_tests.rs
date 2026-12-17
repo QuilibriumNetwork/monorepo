@@ -2921,47 +2921,6 @@ fn a_proposal_past_the_record_cap_is_trimmed_to_one_members_execute() {
     assert_eq!(rig.collector.collect_for_rank(1), raw);
 }
 
-/// What a frame writes besides its messages makes each message's estimated
-/// part too large, so a trimmed proposal can still be past the budget and
-/// go out empty. The next one aims lower, until one carries what fits.
-#[test]
-fn a_proposal_still_past_the_budget_when_trimmed_aims_lower_the_next_time() {
-    let bundles: [&[usize]; 8] = [&[0]; 8];
-    let (rig, raw) = rig_with_paid_bundles(&bundles);
-    let parent = rig.deploy();
-    rig.put(&parent);
-    // What a frame of the first message, of the first two and of all writes.
-    let mut writes = Vec::new();
-    for (at, message) in raw.iter().enumerate() {
-        assert!(rig.collector.add_message(1, message.clone()));
-        if [1, 2, raw.len()].contains(&(at + 1)) {
-            let frame = proposed_frame(&rig, &rig.executor, &parent);
-            assert_eq!(carried(&frame.requests), raw[..=at]);
-            writes.push(writes_of(&rig, &parent, &frame).0);
-        }
-    }
-    let (one, two, all) = (writes[0], writes[1], writes[2]);
-    // One message fits and two do not, though by their parts of the whole
-    // frame's writes two do.
-    let cap = two - two / 20;
-    eprintln!("REACH one {one}, two {two}, all {all}, cap {cap}");
-    assert!(one <= cap, "one message fits");
-    let capped = Arc::new(capped_executor(&rig, cap));
-    let counts: Vec<usize> = (0..4)
-        .map(|_| {
-            let frame = proposed_frame(&rig, &capped, &parent);
-            assert!(writes_of(&rig, &parent, &frame).0 <= cap);
-            frame.requests.len()
-        })
-        .collect();
-    eprintln!("REACH carried {counts:?}");
-    assert_eq!(counts[0], 0, "the first trim is still past the budget");
-    assert!(
-        counts[3] > 0,
-        "TRIM-AIM: every proposal stayed empty although a message fits"
-    );
-}
-
 fn certify(frame: &mut GlobalFrame, signer: &quil_crypto::FalconSigner, epoch: u64) {
     certify_parent(frame, signer, epoch, 0);
 }

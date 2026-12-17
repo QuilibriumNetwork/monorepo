@@ -69,7 +69,7 @@ fn logged(act: impl FnOnce()) -> String {
 /// and the next turn spends no time on it.
 #[test]
 fn a_message_past_the_leaders_time_is_stopped_and_set_aside() {
-    let many = [0usize; 400];
+    let many = [0usize; 800];
     let (rig, raw) = rig_with_paid_bundles(&[&many, &[0], &[0]]);
     let parent = rig.deploy();
     rig.put(&parent);
@@ -226,6 +226,193 @@ fn a_message_that_did_not_get_its_turn_is_not_set_aside() {
         raw[1..].to_vec(),
         "TURN: a message that fits alone was not carried"
     );
+}
+
+/// Two messages that each fit a frame and the leader's time but not together
+/// are ahead of light ones. The first trial stops the second where the sum
+/// passes the budget, so what it executed is proposed. Executed whole, they
+/// left the next trial no time, and every proposal went out empty.
+#[test]
+fn two_messages_that_do_not_fit_together_empty_no_proposal() {
+    let many = [0usize; 96];
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &many, &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, raw[0].clone()));
+    let one = proposed_frame(&rig, &rig.executor, &parent);
+    let (bytes, _) = writes_of(&rig, &parent, &one);
+    for message in &raw[1..] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let work = work_of_proposal(&rig, &parent);
+    // Both take less than the trial's part, and leave a second one too little.
+    let step = LEADER_TIMEOUT.mul_f64(TRIAL_MESSAGE_SHARE * 0.97) / u32::try_from(work).unwrap();
+    let clock = Arc::new(WorkClock::default());
+    let capped =
+        Arc::new(capped_executor(&rig, bytes * 3 / 2).with_trial_clock(clock.trial_clock(step)));
+    let frame = proposed_frame(&rig, &capped, &parent);
+    let used = clock.taken();
+    eprintln!("REACH bytes {bytes}, readings {used} of {work}, step {step:?}");
+    assert_eq!(
+        carried(&frame.requests),
+        [&raw[..1], &raw[2..]].concat(),
+        "TOGETHER: the first and the light ones were not proposed"
+    );
+    assert!(used < work, "TOGETHER: the second executed whole");
+    assert_eq!(rig.collector.set_aside_held(), 0, "each fits alone");
+    executes_as_parent(&rig, &capped, &frame).expect("members execute it as a parent");
+}
+
+/// Three messages that each overrun alone are ahead of light ones: the first
+/// leader to meet them carries the light ones.
+#[test]
+fn several_overrunning_messages_do_not_keep_the_light_ones_out() {
+    let many = [0usize; 800];
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &many, &many, &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let work = work_of_proposal(&rig, &parent);
+    let step = LEADER_TIMEOUT.mul_f64(TRIAL_MESSAGE_SHARE * 4.0) / u32::try_from(work).unwrap();
+    let clock = Arc::new(WorkClock::default());
+    let executor = timed_executor(&rig, &clock, step);
+    let frame = proposed_frame(&rig, &executor, &parent);
+    let used = clock.taken();
+    eprintln!("REACH readings {used} of {work}, step {step:?}");
+    assert_eq!(
+        carried(&frame.requests),
+        raw[3..].to_vec(),
+        "SEVERAL-HEAVY: they kept the light ones out"
+    );
+    assert!(step * u32::try_from(used).unwrap() < LEADER_TIMEOUT.mul_f64(TRIAL_SHARE));
+}
+
+/// What a trial kept passes the budget with the frame's own writes, and the
+/// trial that would show fewer of them fit has no time left. The proposal
+/// goes out empty, and those after it aim lower until one carries a message.
+#[test]
+fn a_proposal_still_past_the_budget_when_trimmed_aims_lower_the_next_time() {
+    let bundles: [&[usize]; 8] = [&[0]; 8];
+    let (rig, raw) = rig_with_paid_bundles(&bundles);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    // What a frame of the first two writes: one byte more than the cap.
+    for message in &raw[..2] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let frame = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&frame.requests), raw[..2]);
+    let cap = writes_of(&rig, &parent, &frame).0 - 1;
+    for message in &raw[2..] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let capped = |clock: &Arc<WorkClock>, step| {
+        Arc::new(capped_executor(&rig, cap).with_trial_clock(clock.trial_clock(step)))
+    };
+    let clock = Arc::new(WorkClock::default());
+    let in_time = proposed_frame(&rig, &capped(&clock, Duration::ZERO), &parent);
+    let work = clock.taken();
+    assert!(!in_time.requests.is_empty(), "given the time, one fits");
+    // Both trials together run past the leader's part, the first does not.
+    let step = LEADER_TIMEOUT.mul_f64(TRIAL_SHARE + 0.02) / u32::try_from(work).unwrap();
+    let slow = capped(&clock, step);
+    let counts: Vec<usize> = (0..4)
+        .map(|_| {
+            let frame = proposed_frame(&rig, &slow, &parent);
+            assert!(writes_of(&rig, &parent, &frame).0 <= cap);
+            frame.requests.len()
+        })
+        .collect();
+    eprintln!("REACH cap {cap}, readings {work}, carried {counts:?}");
+    assert_eq!(counts[0], 0, "the first trim has no time to show it fits");
+    assert!(
+        counts[3] > 0,
+        "TRIM-AIM: every proposal stayed empty although a message fits"
+    );
+}
+
+/// The time a leader spends on its parent is taken from its trial. Counted
+/// from the trial's start, a slow parent and a message that fits alone
+/// together passed the leader timeout. The message rides once the parent is
+/// kept; nothing rides where the parent leaves no time.
+#[test]
+fn a_slow_parent_leaves_its_messages_less_time() {
+    let (parents, many) = ([0usize; 96], [0usize; 800]);
+    let (rig, raw) = rig_with_paid_bundles(&[&parents, &many, &[0]]);
+    let first = rig.deploy();
+    rig.put(&first);
+    assert!(rig.collector.add_message(1, raw[0].clone()));
+    let parent = proposed_frame(&rig, &rig.executor, &first);
+    assert_eq!(carried(&parent.requests), raw[..1].to_vec());
+    rig.put(&parent);
+    for message in &raw[1..] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    rig.collector.mark_finalized(&raw[..1]);
+    // A message's writes are staged once it is done, so they time only the
+    // parent; the trial's messages are timed by their readings of the clock.
+    let staged = || quil_hypergraph::staged_writes_on_this_thread().count;
+    let from = staged();
+    let mut member = rig.context(&parent);
+    member.view = 74;
+    Arc::new(executor_within(&rig, |_| {}))
+        .prepare(member, 2, &rig.blocks, &rig.verifier, false)
+        .expect("a member executes the parent");
+    let parent_writes = staged() - from;
+    assert!(parent_writes >= parents.len() as u64, "{parent_writes}");
+    let leader = |clock: &Arc<WorkClock>, step, parent_takes: f64| {
+        let write = LEADER_TIMEOUT.mul_f64(parent_takes / parent_writes as f64);
+        let (from, work) = (staged(), clock.trial_clock(step));
+        let clock = Arc::new(move || {
+            let writes = (staged() - from).min(parent_writes);
+            work() + write * u32::try_from(writes).unwrap()
+        });
+        Arc::new(executor_within(&rig, |_| {}).with_trial_clock(clock))
+    };
+    let propose = |executor: &Arc<GlobalParentExecutor>, view| {
+        let seam = GlobalSeamProposer::new(
+            rig.leader.clone(),
+            rig.verifier.clone(),
+            vec![],
+            rig.clock.clone(),
+            None,
+        )
+        .with_block_store(rig.blocks.clone())
+        .with_selected_execution(executor.clone());
+        seam.note_frame(id(&parent), parent.header.as_ref().unwrap().frame_number);
+        let mut context = rig.context(&parent);
+        context.view = view;
+        let (_, bytes) = seam.propose_with_context(context).expect("it proposes");
+        let frame = crate::consensus_wire::decode_global_frame(&bytes).unwrap();
+        carried(&frame.requests)
+    };
+
+    let clock = Arc::new(WorkClock::default());
+    assert_eq!(propose(&leader(&clock, Duration::ZERO, 0.0), 74), raw[1..]);
+    let work = clock.taken();
+    // The parent takes half of the timeout, and so do the messages.
+    let step = LEADER_TIMEOUT.mul_f64(0.5) / u32::try_from(work).unwrap();
+    let slow = leader(&clock, step, 0.5);
+    let first = propose(&slow, 74);
+    eprintln!(
+        "REACH a slow parent: {parent_writes} writes, messages {work} readings of {step:?}, {} read, {} carried",
+        clock.readings.load(Ordering::Relaxed),
+        first.len()
+    );
+    assert_eq!(
+        first,
+        raw[2..].to_vec(),
+        "SLOW-PARENT: the trial did not count its time"
+    );
+    assert_eq!(rig.collector.set_aside_held(), 0, "it fits a quick parent");
+    let second = propose(&slow, 75);
+    assert_eq!(second, raw[1..].to_vec(), "QUICK-PARENT: it was left out");
+
+    let none = propose(&leader(&Default::default(), step, 0.8), 74);
+    assert!(none.is_empty(), "NO-TIME: {} carried", none.len());
+    assert_eq!(rig.collector.set_aside_held(), 0);
 }
 
 /// Members execute a frame whole, however long it takes and whatever this

@@ -42,7 +42,11 @@ const MAX_TRIM_HALVINGS: u32 = 16;
 /// before they execute it, so it has only to reach them in the turn. The
 /// rest is for pacing, the proofs, the trial's commit and sending; a view
 /// lost leaves the next leader no pacing. A message that costs every leader
-/// its view never ages out, as only finalized frames age the pending.
+/// its view never ages out, as only finalized frames age the pending. The
+/// trials' part counts from the start of the turn, the parent's execution in
+/// it; what it has past one message's is for the messages behind heavy ones
+/// ([`TrialBudget::late`]). A parent that leaves nothing of it gets an empty
+/// child, in time, and the messages wait.
 pub(super) const TRIAL_MESSAGE_SHARE: f64 = 0.65;
 pub(super) const TRIAL_SHARE: f64 = 0.7;
 
@@ -155,19 +159,26 @@ impl GlobalParentLimits {
         self
     }
 
-    /// What one message may cost this leader's trial of its own proposal,
-    /// whose trials have taken `used` already.
-    fn trial_budget(&self, used: Duration) -> TrialBudget {
+    /// What the messages of this leader's trial of its own proposal may
+    /// cost, in the turn that started at `turn`. What they write together is
+    /// halved `halvings` times.
+    fn trial_budget(&self, turn: Duration, halvings: u32) -> TrialBudget {
         let overlay = self.branch.execution.state.overlay;
+        let (bytes, writes) = (
+            overlay.max_delta_bytes as u64,
+            overlay.max_delta_entries as u64,
+        );
+        let halvings = halvings.min(MAX_TRIM_HALVINGS);
+        let time = self.leader_timeout.mul_f64(TRIAL_MESSAGE_SHARE);
         TrialBudget {
-            bytes: overlay.max_delta_bytes as u64,
-            writes: overlay.max_delta_entries as u64,
+            bytes,
+            writes,
+            summed_bytes: bytes >> halvings,
+            summed_writes: writes >> halvings,
             write_bytes: STAGED_WRITE_BYTES,
-            time: self.leader_timeout.mul_f64(TRIAL_MESSAGE_SHARE),
-            trial_time: self
-                .leader_timeout
-                .mul_f64(TRIAL_SHARE)
-                .saturating_sub(used),
+            time,
+            late: turn + time,
+            end: turn + self.leader_timeout.mul_f64(TRIAL_SHARE),
         }
     }
 }
@@ -202,9 +213,10 @@ impl WriteExcess {
 
     /// The trial executed the messages it did not refuse, in their order and
     /// rolled back the rest, and that fits: a frame of exactly those needs
-    /// no trial of its own.
+    /// no trial of its own. Not when it executed none.
     fn fits_as_executed(&self) -> bool {
         self.fits.is_some_and(|fits| fits >= 1.0)
+            && self.weights.iter().any(Option::is_some)
             && self
                 .costs
                 .iter()
@@ -387,9 +399,9 @@ pub struct GlobalParentExecutor {
     authenticated: std::sync::Mutex<AuthenticatedAncestors>,
     /// Used and replaced only under the execution lease.
     executed: std::sync::Mutex<Option<ExecutedAncestry>>,
-    /// How often the aim of a trimmed proposal is halved: once more after
-    /// each proposal that was still past the budget when trimmed, and so
-    /// went out empty; none once a proposal fits as collected.
+    /// How often the aim of a trimmed proposal, and what a trial's messages
+    /// may write together, is halved: once more after each proposal that did
+    /// not fit when trimmed; none once a proposal fits as collected.
     trim_halvings: Arc<std::sync::atomic::AtomicU32>,
     /// What a trial of a proposal reads its time from.
     trial_clock: TrialClock,
@@ -550,6 +562,8 @@ pub(crate) struct PreparedGlobalParent {
     state: ParentState,
     context: ProposalContext,
     started: Instant,
+    /// A leader's `started`, by `trial_clock`.
+    turn: Duration,
     max_elapsed: Duration,
     limits: GlobalParentLimits,
     /// The executor's ([`GlobalParentExecutor`]).
@@ -662,7 +676,6 @@ impl PreparedGlobalParent {
         let prove =
             || leader.prove_next_state(self.context.view, filter, header.frame_number, &parent);
         let mut state = prove()?;
-        let trials = (self.trial_clock)();
         // Members execute this frame only as the parent of the next one, so
         // a frame past one frame's write budget is caught here or nowhere.
         for proof in 1..MAX_PROPOSAL_PROOFS {
@@ -671,7 +684,7 @@ impl PreparedGlobalParent {
             if carried == 0 {
                 break;
             }
-            let Some(excess) = self.write_excess(&frame, trials) else {
+            let Some(excess) = self.write_excess(&frame) else {
                 if proof == 1 {
                     self.trim_halvings.store(0, Ordering::Relaxed);
                 }
@@ -682,10 +695,13 @@ impl PreparedGlobalParent {
             let kept = if fits_as_executed || proof + 1 < MAX_PROPOSAL_PROOFS {
                 excess.fitting(halvings)
             } else {
-                self.trim_halvings
-                    .store((halvings + 1).min(MAX_TRIM_HALVINGS), Ordering::Relaxed);
                 Vec::new()
             };
+            // What was chosen to fit did not, or had no time left to show it.
+            if proof > 1 {
+                self.trim_halvings
+                    .store((halvings + 1).min(MAX_TRIM_HALVINGS), Ordering::Relaxed);
+            }
             let messages: Vec<Vec<u8>> = frame
                 .requests
                 .iter()
@@ -707,7 +723,10 @@ impl PreparedGlobalParent {
                         kind = %crate::execution_summary::bundle_kind(raw),
                         hash = %hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(raw)[..8]),
                         since_last,
-                        check = "no action: this node's proposals leave this message out until it ages out; its sender must split it",
+                        check = match cost.stop {
+                            Some(TrialStop::Writes) => "no action: this node's proposals leave this message out until it ages out; no frame can hold its writes, so its sender must split it",
+                            _ => "this node's proposals leave this message out until it ages out, others may carry it; if it is small, this host stalled: check its load",
+                        },
                         "GLOBAL message set aside: alone it costs more than one proposal may",
                     );
                 }
@@ -750,15 +769,14 @@ impl PreparedGlobalParent {
     /// Measured above the executed ancestry, the delta leaves out rewrites
     /// of keys it holds, which [`TRIM_MARGIN`] covers. Any cap that refuses
     /// the trial refuses the frame to members executing it as a parent.
-    /// One message may cost it [`GlobalParentLimits::trial_budget`]; the
-    /// proposal's first trial started at `trials`.
-    fn write_excess(&self, frame: &GlobalFrame, trials: Duration) -> Option<WriteExcess> {
+    /// Its messages may cost it [`GlobalParentLimits::trial_budget`].
+    fn write_excess(&self, frame: &GlobalFrame) -> Option<WriteExcess> {
         let budget = self.limits.branch.execution.state.overlay;
         let before = self.branch.storage_usage();
         let mut trial = self.branch.capture_child(self.limits.ancestry_branch());
         let limit = Arc::new(TrialLimit::new(
             self.limits
-                .trial_budget((self.trial_clock)().saturating_sub(trials)),
+                .trial_budget(self.turn, self.trim_halvings.load(Ordering::Relaxed)),
             self.trial_clock.clone(),
         ));
         if let Ok(trial) = &trial {
@@ -1461,6 +1479,11 @@ impl GlobalParentExecutor {
             crate::stage_clock::SLOW_EXECUTION,
         );
         let started = Instant::now();
+        let turn = if for_proposal {
+            (self.trial_clock)()
+        } else {
+            Duration::ZERO
+        };
         let deadline = || {
             if started.elapsed() > self.limits.max_elapsed {
                 Err(unavailable("selected GLOBAL execution deadline exceeded"))
@@ -1663,6 +1686,7 @@ impl GlobalParentExecutor {
             state,
             context,
             started,
+            turn,
             max_elapsed: self.limits.max_elapsed,
             limits: self.limits,
             trim_halvings: self.trim_halvings.clone(),
@@ -1966,7 +1990,7 @@ mod trim_tests {
         let budget = |secs| {
             GlobalParentLimits::default()
                 .with_leader_timeout_secs(secs)
-                .trial_budget(Duration::ZERO)
+                .trial_budget(Duration::ZERO, 0)
         };
         assert_eq!(budget(0).time, budget(30).time);
         assert_eq!(
@@ -1974,9 +1998,20 @@ mod trim_tests {
             budget(30).time * 2,
             "TIMEOUT-SHARE: not derived from the configured timeout"
         );
-        assert!(budget(30).time < budget(30).trial_time);
-        let used = GlobalParentLimits::default().trial_budget(Duration::from_secs(30));
-        assert_eq!(used.trial_time, Duration::ZERO, "its trials share one part");
+        assert!(budget(30).time == budget(30).late && budget(30).late < budget(30).end);
+        let turn = Duration::from_secs(30);
+        let later = GlobalParentLimits::default().trial_budget(turn, 1);
+        assert_eq!(later.end, turn + budget(30).end, "from the turn's start");
+        assert_eq!(later.bytes, budget(30).bytes);
+        assert_eq!(later.summed_bytes, later.bytes / 2);
+    }
+
+    #[test]
+    fn a_trial_that_executed_nothing_does_not_fit() {
+        let turn = Some(TrialStop::Turn);
+        let excess = stopped(&[None, None], &[turn, turn], 9.0);
+        assert!(!excess.fits_as_executed(), "EMPTY-FITS: nothing executed");
+        assert!(excess.fitting(0).is_empty(), "none of them was measured");
     }
 
     #[test]
