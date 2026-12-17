@@ -826,3 +826,550 @@ fn a_canonical_attempt_waits_out_a_brief_lock_holder() {
     holder.join().unwrap();
     assert_eq!(read_cursor(fixture.store.as_ref()).unwrap(), 1);
 }
+
+/// GLOBAL prover-tree state for an epoch boundary pass at the first frame of
+/// `epoch`: prover 0x57 (seniority 10_000), whose confirmed leave departs
+/// there and leaves its shard three provers, a halt-risk departure charged
+/// 7_200.
+fn seed_boundary_departure(crdt: &Arc<quil_hypergraph::HypergraphCrdt>, epoch: u64) {
+    seed_departure(crdt, epoch, true);
+}
+
+/// [`seed_boundary_departure`]; unless `writable`, the departing allocation
+/// holds keys under the field the pass writes there, so the state refuses it.
+fn seed_departure(crdt: &Arc<quil_hypergraph::HypergraphCrdt>, epoch: u64, writable: bool) {
+    use quil_execution::global_intrinsic::materialize::{
+        create_allocation_vertex_tree, create_prover_vertex_tree,
+    };
+    use quil_execution::global_schema::write_field;
+    use quil_execution::prover_registry::vertex_tree_to_blob;
+    use quil_types::consensus::epoch_start_frame;
+    let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
+    let va = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+    let domain = &quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS[..];
+    let put = |address: &[u8; 32], tree: &quil_tries::VectorCommitmentTree| {
+        state
+            .set(domain, address, &va, 0, vertex_tree_to_blob(tree))
+            .unwrap();
+    };
+    let prover_class = "prover:Prover";
+    let allocation_class = "allocation:ProverAllocation";
+    let boundary = epoch_start_frame(epoch);
+    let filter = vec![0x35u8; 64];
+    let prover = |address: &[u8; 32], seniority: u64| {
+        let mut tree = create_prover_vertex_tree(&[0xCDu8; 57], 0).unwrap();
+        write_field(&mut tree, prover_class, "Status", &[1]).unwrap();
+        write_field(
+            &mut tree,
+            prover_class,
+            "Seniority",
+            &seniority.to_be_bytes(),
+        )
+        .unwrap();
+        put(address, &tree);
+    };
+    let departing = [0x57u8; 32];
+    prover(&departing, 10_000);
+    let mut leaving = create_allocation_vertex_tree(&departing, &filter, 0).unwrap();
+    let leave = epoch_start_frame(epoch - 2) + 10;
+    let confirm = epoch_start_frame(epoch - 1) + 5;
+    write_field(&mut leaving, allocation_class, "Status", &[3]).unwrap();
+    write_field(
+        &mut leaving,
+        allocation_class,
+        "LeaveFrameNumber",
+        &leave.to_be_bytes(),
+    )
+    .unwrap();
+    write_field(
+        &mut leaving,
+        allocation_class,
+        "LeaveConfirmFrameNumber",
+        &confirm.to_be_bytes(),
+    )
+    .unwrap();
+    write_field(
+        &mut leaving,
+        allocation_class,
+        "Epoch",
+        &(epoch - 2).to_be_bytes(),
+    )
+    .unwrap();
+    if !writable {
+        let key =
+            quil_execution::global_schema::field_key(allocation_class, "LeavePenaltyFrameNumber")
+                .unwrap();
+        for tail in [0x00u8, 0x04] {
+            let mut under = key.clone();
+            under.push(tail);
+            leaving
+                .insert(&under, &[1], &[], &num_bigint::BigInt::from(1u64))
+                .unwrap();
+        }
+    }
+    put(&[0xA7u8; 32], &leaving);
+    for i in 0..3u8 {
+        let member = [0xB0u8 + i; 32];
+        prover(&member, 0);
+        let mut allocation = create_allocation_vertex_tree(&member, &filter, 0).unwrap();
+        write_field(&mut allocation, allocation_class, "Status", &[1]).unwrap();
+        write_field(
+            &mut allocation,
+            allocation_class,
+            "LastActiveFrameNumber",
+            &boundary.to_be_bytes(),
+        )
+        .unwrap();
+        write_field(
+            &mut allocation,
+            allocation_class,
+            "Epoch",
+            &epoch.to_be_bytes(),
+        )
+        .unwrap();
+        put(&[0xC0u8 + i; 32], &allocation);
+    }
+    state.commit().unwrap();
+}
+
+/// The epoch whose first frame runs the registry pass in these tests.
+const PENALTY_EPOCH: u64 = 940;
+
+/// Activate the seniority penalties from [`PENALTY_EPOCH`] in this process;
+/// returns that epoch's first frame.
+fn activate_penalties() -> u64 {
+    use quil_types::consensus::{
+        epoch_start_frame, init_seniority_penalty_epoch, init_seniority_succession_epoch,
+    };
+    std::env::set_var("QUIL_SENIORITY_PENALTY_EPOCH", PENALTY_EPOCH.to_string());
+    std::env::set_var("QUIL_SENIORITY_SUCCESSION_EPOCH", PENALTY_EPOCH.to_string());
+    assert_eq!(init_seniority_penalty_epoch(1), PENALTY_EPOCH);
+    assert_eq!(init_seniority_succession_epoch(1), PENALTY_EPOCH);
+    epoch_start_frame(PENALTY_EPOCH)
+}
+
+// A boundary frame executed atomically runs its epoch boundary pass in the
+// branch and publishes it with the frame: the root of the frame executed in
+// place, charge included.
+#[test]
+fn a_boundary_frame_executed_atomically_runs_its_pass_as_in_place() {
+    use crate::frame_materializer::CanonicalAttempt;
+    const EPOCH: u64 = PENALTY_EPOCH;
+    let boundary = activate_penalties();
+    let after_boundary = |atomic: bool| -> ([u8; 32], u64) {
+        let fixture = Fixture::seeded(None, |crdt| seed_boundary_departure(crdt, EPOCH));
+        fixture.advance_checkpoint(boundary - 1);
+        let root = fixture
+            .source
+            .hypergraph
+            .current_forest_phase_root(&[0xff; 32], 0)
+            .unwrap();
+        let input = frame(boundary, root);
+        if atomic {
+            store_canonical(&fixture, &input);
+            match fixture
+                .source
+                .materialize_canonical_atomically(&input, limits())
+            {
+                CanonicalAttempt::Published(_) => {}
+                other => panic!("the boundary frame did not execute atomically: {other:?}"),
+            }
+        } else {
+            fixture.source.materialize(&input).unwrap();
+        }
+        let seniority = fixture
+            .source
+            .eviction_registry
+            .as_ref()
+            .unwrap()
+            .get_prover_info(&[0x57u8; 32])
+            .unwrap()
+            .unwrap()
+            .seniority;
+        let root = fixture
+            .source
+            .hypergraph
+            .current_forest_phase_root(&[0xff; 32], 0)
+            .unwrap();
+        (root, seniority)
+    };
+    let in_place = after_boundary(false);
+    assert_eq!(in_place.1, 2_800, "the pass charges in place");
+    assert_eq!(
+        after_boundary(true).0,
+        in_place.0,
+        "DIVERGES: the boundary pass executed atomically differs from in place"
+    );
+}
+
+/// The alt shard key the boundary frame of [`boundary_frames`] updates.
+const ALT_SHARD_KEY: [u8; 57] = [0x3Au8; 57];
+
+/// The certified frame before the boundary and the boundary frame over it,
+/// both as `rig`'s clock holds them. `rig` executed up to the first.
+fn boundary_frames(rig: &Rig, boundary: u64) -> GlobalFrame {
+    use quil_types::proto::global::{message_request::Request, AltShardUpdate, MessageRequest};
+    let mut before = state_frame(&rig.source, boundary - 1, 40, rig.genesis);
+    certify(&mut before, &rig.signer, 0);
+    save(rig.clock.as_ref(), &before);
+    let mut frame = state_frame(&rig.source, boundary, 41, id(&before));
+    frame
+        .requests
+        .push(quil_types::proto::global::MessageBundle {
+            requests: vec![MessageRequest {
+                request: Some(Request::AltShardUpdate(AltShardUpdate {
+                    public_key: ALT_SHARD_KEY.to_vec(),
+                    frame_number: boundary,
+                    vertex_adds_root: vec![1; 64],
+                    vertex_removes_root: vec![2; 64],
+                    hyperedge_adds_root: vec![3; 64],
+                    hyperedge_removes_root: vec![4; 64],
+                    signature: vec![5; 74],
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    body_root(&mut frame);
+    certify_parent(&mut frame, &rig.signer, 0, 40);
+    frame
+}
+
+/// An archive that executed up to the frame before the boundary, whose pass
+/// the state refuses unless `writable`.
+fn before_boundary(
+    signer: &Arc<quil_crypto::FalconSigner>,
+    boundary: u64,
+    writable: bool,
+) -> Fixture {
+    let fixture = Fixture::seeded(Some(signer.public_key()), |crdt| {
+        seed_departure(crdt, PENALTY_EPOCH, writable)
+    });
+    fixture.advance_checkpoint(boundary - 1);
+    fixture
+}
+
+type PhaseRoots = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// What completing the boundary frame leaves for the frames after it.
+#[derive(Debug, PartialEq)]
+struct Completed {
+    prover_root: Option<Vec<u8>>,
+    world_size: Option<u64>,
+    live_root: [u8; 32],
+    alt_shard: Option<PhaseRoots>,
+    snapshot: bool,
+    cursor: u64,
+}
+
+fn completed(rig: &Rig, number: u64) -> Completed {
+    let crdt = &rig.source.hypergraph;
+    let shard = quil_crypto::poseidon::hash_bytes_to_32(&ALT_SHARD_KEY).unwrap();
+    let live_root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    Completed {
+        prover_root: crdt.prover_root_at(number),
+        world_size: crdt.world_size_at(number),
+        live_root,
+        alt_shard: rig
+            .source
+            .hypergraph_store
+            .get_latest_alt_shard_commit(&shard)
+            .ok(),
+        snapshot: crdt.acquire_snapshot(&live_root).is_some(),
+        cursor: rig.source.last_materialized_frame(),
+    }
+}
+
+/// `rig`'s proposal over `parent`, which it must make and vote for.
+fn proposed_and_voted(rig: &Rig, parent: &GlobalFrame, case: &str) -> GlobalFrame {
+    rig.put(parent);
+    let context = rig.context(parent);
+    let seam = rig.seam(parent);
+    let (digest, bytes) = seam
+        .propose_with_context(context)
+        .unwrap_or_else(|| panic!("DIVERGES: {case}: no proposal over the boundary frame"));
+    assert!(
+        seam.verify_with_context(context, digest, Some(bytes.clone())),
+        "DIVERGES: {case}: no vote over the boundary frame"
+    );
+    crate::consensus_wire::decode_global_frame(&bytes).unwrap()
+}
+
+/// Fail every boundary stage commit on this thread until cleared.
+fn fail_boundary_stages(fail: bool) {
+    use crate::frame_materializer::tests::{set_stage_commit_fault, StageCommitFault};
+    let fault: StageCommitFault =
+        Box::new(|| Err(QuilError::Store("injected boundary commit fault".into())));
+    set_stage_commit_fault(fail.then_some(fault));
+}
+
+/// Wait out the hold's first wait and retry it in place.
+fn recover_held(rig: &Rig, boundary: u64) {
+    use crate::frame_materializer::{HeldBoundary, BOUNDARY_PASS_HOLD_FIRST_WAIT};
+    std::thread::sleep(BOUNDARY_PASS_HOLD_FIRST_WAIT);
+    match rig.source.retry_held_boundary_pass() {
+        HeldBoundary::Recovered(recovered) => assert_eq!(recovered.frame, boundary),
+        other => panic!("SETUP: the held frame did not recover: {other:?}"),
+    }
+}
+
+/// How an archive got past a boundary frame a fault interrupted.
+#[derive(Clone, Copy, Debug)]
+enum Interrupted {
+    /// Held by a local fault, recovered in place once it cleared.
+    WhileRunning,
+    /// Stopped while held; the fault held the next process at startup too.
+    HeldAtStartup,
+    /// Stopped while held; the next process recovers the frame at startup.
+    AtStartup,
+}
+
+/// An archive that executed `frame` (the boundary) through `interrupted`.
+fn recovered_archive(
+    signer: &Arc<quil_crypto::FalconSigner>,
+    boundary: u64,
+    interrupted: Interrupted,
+) -> (Rig, GlobalFrame) {
+    let rig = Rig::over(signer.clone(), before_boundary(signer, boundary, true));
+    let frame = boundary_frames(&rig, boundary);
+    save(rig.clock.as_ref(), &frame);
+    fail_boundary_stages(true);
+    assert!(rig.source.materialize(&frame).is_err());
+    assert_eq!(rig.source.boundary_held_frame(), Some(boundary));
+    assert!(
+        rig.source.hypergraph.prover_root_at(boundary).is_none(),
+        "SETUP: a held frame has no completed root"
+    );
+    let rig = match interrupted {
+        Interrupted::WhileRunning => {
+            fail_boundary_stages(false);
+            recover_held(&rig, boundary);
+            rig
+        }
+        Interrupted::HeldAtStartup | Interrupted::AtStartup => {
+            let db = rig.db.clone();
+            drop(rig);
+            let held = matches!(interrupted, Interrupted::HeldAtStartup);
+            fail_boundary_stages(held);
+            // As an archive starts: recover, seed the cursor, re-seed its root.
+            let fixture = Fixture::restarted(db);
+            assert_eq!(fixture.source.recover_unfinished_execution().is_err(), held);
+            fixture.source.seed_cursor(boundary);
+            fixture.source.record_current_prover_root();
+            let recorded = fixture.source.hypergraph.prover_root_at(boundary);
+            let rig = Rig::over(signer.clone(), fixture);
+            save(rig.clock.as_ref(), &frame);
+            if held {
+                assert_eq!(
+                    recorded, None,
+                    "DIVERGES: a frame held at startup recorded the root from before its pass"
+                );
+                fail_boundary_stages(false);
+                recover_held(&rig, boundary);
+            }
+            rig
+        }
+    };
+    fail_boundary_stages(false);
+    (rig, frame)
+}
+
+/// The boundary frame recovered through `interrupted` leaves what an archive
+/// that never held leaves, and the next frame is proposed, voted and
+/// executed over it with the same result.
+fn assert_recovery_completes_as_a_normal_run(interrupted: Interrupted) {
+    let boundary = activate_penalties();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let normal = Rig::over(signer.clone(), before_boundary(&signer, boundary, true));
+    let frame = boundary_frames(&normal, boundary);
+    save(normal.clock.as_ref(), &frame);
+    normal.source.materialize(&frame).unwrap();
+    let expected = completed(&normal, boundary);
+    assert_eq!(
+        expected.prover_root.as_deref(),
+        Some(&expected.live_root[..]),
+        "SETUP: a normal run records its post-state root"
+    );
+    assert_ne!(
+        expected.live_root.to_vec(),
+        frame.header.as_ref().unwrap().prover_tree_commitment,
+        "SETUP: the boundary pass changes the state"
+    );
+    assert_eq!(
+        expected.alt_shard.as_ref().map(|roots| roots.0.as_slice()),
+        Some(&[1; 64][..]),
+        "SETUP: a normal run stores the frame's alt shard records"
+    );
+
+    let (rig, same) = recovered_archive(&signer, boundary, interrupted);
+    assert_eq!(id(&same), id(&frame));
+    assert_eq!(
+        completed(&rig, boundary),
+        expected,
+        "DIVERGES: {interrupted:?}: recovery left other records than a normal run"
+    );
+
+    let mut next = proposed_and_voted(&normal, &frame, "normal run");
+    let own = proposed_and_voted(&rig, &frame, "after recovery");
+    let state = |frame: &GlobalFrame| {
+        let h = frame.header.clone().unwrap();
+        (
+            h.frame_number,
+            h.parent_selector,
+            h.prover_tree_commitment,
+            h.prover_tree_aux_roots,
+            h.global_commitments,
+            h.world_state_size,
+        )
+    };
+    assert_eq!(
+        state(&own),
+        state(&next),
+        "DIVERGES: {interrupted:?}: the proposal after recovery declares another state"
+    );
+    certify_parent(&mut next, &signer, 0, 41);
+    for archive in [&normal, &rig] {
+        assert!(archive
+            .executor
+            .finalize_frame(&next, &archive.verifier)
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(
+        completed(&rig, boundary + 1),
+        completed(&normal, boundary + 1),
+        "DIVERGES: {interrupted:?}: the frame after recovery executed to another state"
+    );
+}
+
+/// A boundary frame held while running and recovered in place completes as a
+/// normal run completes it.
+#[test]
+fn a_boundary_frame_recovered_in_place_completes_as_a_normal_run() {
+    assert_recovery_completes_as_a_normal_run(Interrupted::WhileRunning);
+}
+
+/// A boundary frame held at startup records no root until its pass ran; then
+/// it completes as a normal run completes it.
+#[test]
+fn a_boundary_frame_held_at_startup_completes_as_a_normal_run() {
+    assert_recovery_completes_as_a_normal_run(Interrupted::HeldAtStartup);
+}
+
+/// A boundary frame recovered at startup at once completes as a normal run
+/// completes it.
+#[test]
+fn a_boundary_frame_recovered_at_startup_completes_as_a_normal_run() {
+    assert_recovery_completes_as_a_normal_run(Interrupted::AtStartup);
+}
+
+/// A state that refuses the boundary pass refuses it however the frame
+/// executes: in place, published from a branch, or as the unfinalized parent
+/// of a proposal. Every way goes on with the same root, and the next frame is
+/// proposed and voted.
+#[test]
+fn a_refused_boundary_pass_gives_one_root_in_place_and_in_a_branch() {
+    use crate::frame_materializer::CanonicalAttempt;
+    let boundary = activate_penalties();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let archive = || {
+        let rig = Rig::over(signer.clone(), before_boundary(&signer, boundary, false));
+        let frame = boundary_frames(&rig, boundary);
+        (rig, frame)
+    };
+
+    let (in_place, frame) = archive();
+    save(in_place.clock.as_ref(), &frame);
+    in_place.source.materialize(&frame).unwrap();
+    let expected = in_place.source.hypergraph.prover_root_at(boundary);
+    assert!(expected.is_some());
+    let marker = |rig: &Rig| {
+        rig.source
+            .hypergraph
+            .read_execution_record(&quil_store::encoding::global_boundary_pass_key())
+            .unwrap()
+    };
+    let refused = marker(&in_place);
+    assert_ne!(
+        refused.as_ref().and_then(|marker| marker.last()).unwrap()
+            & quil_execution::prover_registry::BOUNDARY_PASS_PENALTIES_REFUSED,
+        0,
+        "SETUP: the state refuses the penalty stage"
+    );
+    let next = proposed_and_voted(&in_place, &frame, "in place");
+    assert_eq!(
+        Some(next.header.as_ref().unwrap().prover_tree_commitment.clone()),
+        expected
+    );
+
+    let (published, frame) = archive();
+    save(published.clock.as_ref(), &frame);
+    match published
+        .source
+        .materialize_canonical_atomically(&frame, limits())
+    {
+        CanonicalAttempt::Published(_) => {}
+        other => panic!("DIVERGES: a refused pass failed its frame's publication: {other:?}"),
+    }
+    assert_eq!(
+        published.source.hypergraph.prover_root_at(boundary),
+        expected,
+        "DIVERGES: a refused pass published another root than in place"
+    );
+    assert_eq!(
+        marker(&published),
+        refused,
+        "DIVERGES: a refused pass was not recorded as refused by the publication"
+    );
+    proposed_and_voted(&published, &frame, "published from a branch");
+
+    let (tentative, frame) = archive();
+    let over_parent = proposed_and_voted(&tentative, &frame, "unfinalized parent");
+    assert_eq!(
+        Some(over_parent.header.unwrap().prover_tree_commitment),
+        expected,
+        "DIVERGES: a refused pass gave an unfinalized parent another root than in place"
+    );
+    assert_eq!(tentative.source.last_materialized_frame(), boundary - 1);
+    assert_eq!(
+        marker(&tentative),
+        None,
+        "a branch recorded its refusal in the node's own state"
+    );
+}
+
+/// A frame published from a branch logs the penalties of the epoch before
+/// it once, as one executed in place does.
+#[test]
+fn a_frame_published_from_a_branch_logs_the_last_epochs_penalties() {
+    use crate::frame_materializer::CanonicalAttempt;
+    const LINE: &str = "seniority penalties in the last epoch";
+    let boundary = activate_penalties();
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let fixture = Fixture::seeded(None, |crdt| seed_boundary_departure(crdt, PENALTY_EPOCH));
+    let next_epoch = quil_types::consensus::epoch_start_frame(PENALTY_EPOCH + 1);
+    for number in [boundary, next_epoch] {
+        assert!(logs.lines_with(LINE).is_empty());
+        fixture.advance_checkpoint(number - 1);
+        let root = fixture
+            .source
+            .hypergraph
+            .current_forest_phase_root(&[0xff; 32], 0)
+            .unwrap();
+        let input = frame(number, root);
+        store_canonical(&fixture, &input);
+        match fixture
+            .source
+            .materialize_canonical_atomically(&input, limits())
+        {
+            CanonicalAttempt::Published(_) => {}
+            other => panic!("SETUP: frame {number} did not publish: {other:?}"),
+        }
+    }
+    assert_eq!(
+        logs.lines_with(LINE).len(),
+        1,
+        "DIVERGES: a frame published from a branch did not log the epoch's penalties"
+    );
+}

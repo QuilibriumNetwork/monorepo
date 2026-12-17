@@ -20,6 +20,10 @@ pub enum UnfinishedExecution {
     Applied(u64),
 }
 
+/// An unfinished-execution marker resolved: the outcome, the durable cursor
+/// and the marker.
+type Unfinished = (UnfinishedExecution, u64, GlobalExecutionCheckpoint);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalExecutionCheckpoint {
     frame_number: u64,
@@ -182,6 +186,22 @@ impl FrameMaterializer {
         Ok(())
     }
 
+    /// The frame the unfinished-execution marker names, if one stands.
+    pub(super) fn unfinished_execution_frame(&self) -> Result<Option<u64>> {
+        if !self.checkpoint_store_available()? {
+            return Ok(None);
+        }
+        let Some(pending) = self
+            .hypergraph
+            .read_execution_record(&quil_store::encoding::global_execution_pending_key())?
+        else {
+            return Ok(None);
+        };
+        GlobalExecutionCheckpoint::decode(&pending)?
+            .map(|marked| Some(marked.frame_number))
+            .ok_or_else(|| unavailable("unfinished GLOBAL execution marker has a retired encoding"))
+    }
+
     /// Resolve the unfinished-execution marker a process leaves when it stops
     /// inside the in-place path. Call at startup, before any execution.
     ///
@@ -189,7 +209,14 @@ impl FrameMaterializer {
     /// durable cursor says whether that batch did: one below the marked frame
     /// ([`UnfinishedExecution::NotApplied`], the frame runs again) or at it
     /// ([`UnfinishedExecution::Applied`]; effects after that batch, such as an
-    /// eviction flush, may be missing). Any other cursor is refused.
+    /// eviction flush, may be missing). Any other cursor is refused. An
+    /// applied epoch boundary frame runs its boundary pass here, on the state
+    /// it committed, before the marker clears: that pass runs at no other
+    /// frame, and its marker tells which of its stages already landed. An
+    /// applied frame is then completed as a normal run completes it
+    /// ([`Self::complete_frame`]); its receipt alone is not written, since
+    /// the state was not produced in one run: the next certified frame
+    /// authenticates it.
     ///
     /// The completed receipt is kept only while it still describes the state
     /// at the cursor (as [`read_completed`] judges it). Otherwise the store is
@@ -209,7 +236,7 @@ impl FrameMaterializer {
         let _forest = self.hypergraph.lock_forest_writes();
         let txn = self.hypergraph_store.new_transaction(false)?;
         let pending_key = quil_store::encoding::global_execution_pending_key();
-        let resolved = (|| -> Result<Option<(UnfinishedExecution, u64)>> {
+        let resolved = (|| -> Result<Option<Unfinished>> {
             let Some(pending) = txn.get(&pending_key)? else {
                 return Ok(None);
             };
@@ -235,9 +262,13 @@ impl FrameMaterializer {
                 ),
             };
             if cursor.checked_add(1) == Some(frame) {
-                Ok(Some((UnfinishedExecution::NotApplied(frame), cursor)))
+                Ok(Some((
+                    UnfinishedExecution::NotApplied(frame),
+                    cursor,
+                    marked,
+                )))
             } else if cursor == frame {
-                Ok(Some((UnfinishedExecution::Applied(frame), cursor)))
+                Ok(Some((UnfinishedExecution::Applied(frame), cursor, marked)))
             } else {
                 Err(QuilError::ExecutionUnavailable(format!(
                     "unfinished GLOBAL execution of frame {frame} does not match the cursor \
@@ -245,16 +276,68 @@ impl FrameMaterializer {
                 )))
             }
         })();
-        let (outcome, cursor) = match resolved {
-            Ok(Some(resolved)) => resolved,
-            other => {
-                txn.abort()?;
-                return other.map(|_| None);
-            }
+        txn.abort()?;
+        let Some((outcome, cursor, marked)) = resolved? else {
+            return Ok(None);
         };
         let frame = match outcome {
             UnfinishedExecution::NotApplied(frame) | UnfinishedExecution::Applied(frame) => frame,
         };
+        let mut receipt_holds = false;
+        let mut settle = || -> Result<()> {
+            receipt_holds = self.clear_unfinished_execution(cursor)?;
+            Ok(())
+        };
+        match outcome {
+            // The frame runs again, and completes then.
+            UnfinishedExecution::NotApplied(_) => {
+                settle()?;
+                self.last_materialized_frame
+                    .fetch_max(cursor, Ordering::SeqCst);
+            }
+            UnfinishedExecution::Applied(_) => {
+                self.boundary_pass_after_restart(frame)?;
+                let input = self.unfinished_input(&marked);
+                self.complete_frame(frame, input.as_ref(), None, settle)?;
+            }
+        }
+        warn!(
+            frame, cursor, receipt_kept = receipt_holds, ?outcome,
+            "recovered unfinished GLOBAL execution; the next certified frame authenticates the state"
+        );
+        Ok(Some(outcome))
+    }
+
+    /// The stored frame `marked` names, whose body holds the records its
+    /// completion writes. Without it they are left out and the frame still
+    /// completes: no root covers them.
+    fn unfinished_input(&self, marked: &GlobalExecutionCheckpoint) -> Option<GlobalFrame> {
+        let frame = marked.frame_number;
+        let stored = self
+            .clock_store
+            .get_global_clock_frame(frame)
+            .and_then(|stored| Ok(marked.matches_frame(&stored)?.then_some(stored)));
+        match stored {
+            Ok(Some(stored)) => Some(stored),
+            other => {
+                warn!(
+                    frame,
+                    error = ?other.err(),
+                    scope = "this node",
+                    action = "none: no root covers these records",
+                    "the unfinished frame's body is not stored; its alt shard records, if any, \
+                     are not written"
+                );
+                None
+            }
+        }
+    }
+
+    /// Delete the unfinished-execution marker, and the completed receipt
+    /// unless it describes the state at `cursor`; returns whether it does (or
+    /// none stands).
+    fn clear_unfinished_execution(&self, cursor: u64) -> Result<bool> {
+        let txn = self.hypergraph_store.new_transaction(false)?;
         let receipt_key = quil_store::encoding::global_execution_checkpoint_key();
         let receipt_holds = match txn.get(&receipt_key)? {
             None => true,
@@ -266,15 +349,9 @@ impl FrameMaterializer {
         if !receipt_holds {
             txn.delete(&receipt_key)?;
         }
-        txn.delete(&pending_key)?;
+        txn.delete(&quil_store::encoding::global_execution_pending_key())?;
         txn.commit()?;
-        self.last_materialized_frame
-            .fetch_max(cursor, Ordering::SeqCst);
-        warn!(
-            frame, cursor, receipt_kept = receipt_holds, ?outcome,
-            "recovered unfinished GLOBAL execution; the next certified frame authenticates the state"
-        );
-        Ok(Some(outcome))
+        Ok(receipt_holds)
     }
 
     pub(super) fn verify_execution_replay(&self, frame: &GlobalFrame, cursor: u64) -> Result<()> {

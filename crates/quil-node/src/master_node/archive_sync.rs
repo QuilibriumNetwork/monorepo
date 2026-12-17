@@ -4718,6 +4718,50 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     // height and `target` does not bound the pass.
                                     loop {
                                         probe::beat();
+                                        // A frame held at its epoch boundary pass
+                                        // is retried in place first, at its own
+                                        // backoff, and nothing else runs until it
+                                        // recovers; a new frame signal never
+                                        // brings a retry forward. A recovered
+                                        // frame gets the bookkeeping its failed
+                                        // execution call skipped.
+                                        {
+                                            use quil_engine::frame_materializer::HeldBoundary;
+                                            match m.retry_held_boundary_pass() {
+                                                HeldBoundary::NotHeld => {}
+                                                HeldBoundary::Retry(wait) => break Ok(Some(wait)),
+                                                HeldBoundary::Restart => {
+                                                    break Err(quil_types::error::QuilError::ExecutionUnavailable(
+                                                        "epoch boundary pass held with its own writes staged; restart to recover".into(),
+                                                    ))
+                                                }
+                                                HeldBoundary::Recovered(held) => {
+                                                    let stored = cs.get_global_frame(held.frame).ok();
+                                                    mc.learn_published(
+                                                        quil_engine::message_collector::Published {
+                                                            consumed: &held.finalized_bundles,
+                                                            skipped: &held.skipped_bundles,
+                                                            seat_parts: &held.seat_parts,
+                                                            frame: stored
+                                                                .as_ref()
+                                                                .and_then(|frame| frame.header.as_ref())
+                                                                .map(|h| (h.frame_number, h.rank)),
+                                                        },
+                                                        cf.rank_epoch(),
+                                                    );
+                                                    if let Some(frame) = stored {
+                                                        catch_up.record_in_place();
+                                                        if let Some(pipeline) = pipeline.as_ref() {
+                                                            if pipeline.finish_legacy(&frame) {
+                                                                pipeline.announce(&frame);
+                                                            }
+                                                        }
+                                                        rebalance(&frame, held.frame);
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         let next = m.last_materialized_frame() + 1;
                                         let _on = probe::detail(format_args!("GLOBAL frame {next}"));
                                         catch_up.observe_and_log(
@@ -4909,7 +4953,18 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                     }
                                                 }
                                             }
-                                            Err(e) => break Err(e),
+                                            // A frame held at its epoch boundary pass by a
+                                            // local fault is retried in place at the top of
+                                            // this loop, each retry warned and waiting
+                                            // longer, never given up; only a frame no retry
+                                            // here can recover stops the node (its restart
+                                            // recovers it).
+                                            Err(e) => {
+                                                if m.boundary_held_frame().is_some() {
+                                                    continue;
+                                                }
+                                                break Err(e);
+                                            }
                                         }
                                         rebalance(&frame, frame_number);
                                     }
@@ -9052,20 +9107,29 @@ mod global_activation_tests {
 
 #[cfg(test)]
 mod publish_tests {
-    /// The three arms that publish a finalized GLOBAL frame, each with what
-    /// a test says when it drops the parts: the atomic step, the canonical
-    /// attempt and the in-place materialization.
-    const ARMS: [(&str, &str); 3] = [
+    /// The four arms that publish a finalized GLOBAL frame, each with the
+    /// parts it must release and what a test says when it drops them: the
+    /// recovery of a frame held at its epoch boundary pass, the atomic step,
+    /// the canonical attempt and the in-place materialization.
+    const ARMS: [(&str, &str, &str); 4] = [
+        (
+            "HeldBoundary::Recovered(held) => {",
+            "seat_parts: &held.seat_parts,",
+            "ARCHIVE-PUBLISH-4: the recovered boundary frame published without its seat parts",
+        ),
         (
             "FinalizationStep::Published { frame, result } => {",
+            "seat_parts: &result.seat_parts,",
             "ARCHIVE-PUBLISH-1: the atomic step published without its seat parts",
         ),
         (
             "Some(CanonicalAttempt::Published(result)) => {",
+            "seat_parts: &result.seat_parts,",
             "ARCHIVE-PUBLISH-2: the canonical attempt published without its seat parts",
         ),
         (
             "match m.materialize(&frame) {",
+            "seat_parts: &result.seat_parts,",
             "ARCHIVE-PUBLISH-3: the in-place execution published without its seat parts",
         ),
     ];
@@ -9082,13 +9146,12 @@ mod publish_tests {
             ARMS.len(),
             "ARCHIVE-PUBLISH: a publishing arm was added or removed"
         );
-        for (arm, dropped) in ARMS {
+        for (arm, parts, dropped) in ARMS {
             let start = code.find(arm).unwrap();
             let end = start + code[start..].find("cf.rank_epoch()").unwrap();
             let region = &code[start..end];
             assert!(
-                region.contains("mc.learn_published(")
-                    && region.contains("seat_parts: &result.seat_parts,"),
+                region.contains("mc.learn_published(") && region.contains(parts),
                 "{dropped}"
             );
         }

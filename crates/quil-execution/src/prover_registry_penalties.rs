@@ -19,7 +19,10 @@
 //!
 //! Nothing here reads or writes state before
 //! [`quil_types::consensus::seniority_penalties_at`] holds for the pass
-//! frame's epoch.
+//! frame's epoch. The pass decides once per epoch, at the epoch's first
+//! frame: a later frame of the epoch has counted more absence, so a pass
+//! there (after a restart or a retry) would decide differently from the
+//! nodes that ran it at the boundary.
 
 use std::collections::HashMap;
 
@@ -40,6 +43,71 @@ use crate::global_schema::{read_field, write_field};
 use crate::hypergraph_state::HypergraphState;
 
 const ALLOCATION: &str = "allocation:ProverAllocation";
+
+/// Stage bit of the boundary-pass marker
+/// ([`quil_store::encoding::CONSENSUS_GLOBAL_BOUNDARY_PASS`]): the seniority
+/// penalty pass.
+pub const BOUNDARY_PASS_PENALTIES: u8 = 0b01;
+/// Stage bit of the boundary-pass marker: the inactivity eviction pass.
+pub const BOUNDARY_PASS_EVICTIONS: u8 = 0b10;
+/// Marker bit: the penalty stage was refused by the committed state itself
+/// (an error every node computes alike) and recorded done with nothing
+/// applied.
+pub const BOUNDARY_PASS_PENALTIES_REFUSED: u8 = 0b0100;
+/// Marker bit: the eviction stage was refused by the committed state itself.
+pub const BOUNDARY_PASS_EVICTIONS_REFUSED: u8 = 0b1000;
+
+/// The marker bits recording `stages` as refused by the committed state.
+pub fn boundary_stage_refused(stages: u8) -> u8 {
+    (stages & (BOUNDARY_PASS_PENALTIES | BOUNDARY_PASS_EVICTIONS)) << 2
+}
+
+/// Whether marker bits `stages` record `stage` as done. The eviction stage
+/// runs after the penalty stage, so a recorded eviction stage implies it.
+pub fn boundary_stage_done(stages: u8, stage: u8) -> bool {
+    stages & stage != 0
+        || (stage == BOUNDARY_PASS_PENALTIES && stages & BOUNDARY_PASS_EVICTIONS != 0)
+}
+
+/// Open `epoch`'s boundary pass in `state`, with no stage done, whatever
+/// marker was there (a damaged one included). Staged with the boundary
+/// frame's state batch, so a restart before the pass finds every stage owed.
+pub fn open_boundary_pass(state: &HypergraphState, epoch: u64) {
+    let mut value = epoch.to_be_bytes().to_vec();
+    value.push(0);
+    state.stage_records([quil_types::store::RecordMutation {
+        key: quil_store::encoding::global_boundary_pass_key(),
+        value: Some(value),
+    }]);
+}
+
+/// The stages of `epoch`'s boundary pass that `state` (its staged records,
+/// then the committed store) records as done; 0 when the marker names
+/// another epoch or is absent.
+pub fn boundary_pass_stages(state: &HypergraphState, epoch: u64) -> QuilResult<u8> {
+    let key = quil_store::encoding::global_boundary_pass_key();
+    let Some(bytes) = state.get_record(&key)? else {
+        return Ok(0);
+    };
+    let [e0, e1, e2, e3, e4, e5, e6, e7, stages]: [u8; 9] =
+        bytes.as_slice().try_into().map_err(|_| {
+            QuilError::ExecutionUnavailable("malformed epoch boundary pass marker".into())
+        })?;
+    let marked = u64::from_be_bytes([e0, e1, e2, e3, e4, e5, e6, e7]);
+    Ok(if marked == epoch { stages } else { 0 })
+}
+
+/// Record `stage` of `epoch`'s boundary pass as done in `state`, beside the
+/// stage's own writes: the caller commits them in one batch.
+pub fn note_boundary_pass(state: &HypergraphState, epoch: u64, stage: u8) -> QuilResult<()> {
+    let mut value = epoch.to_be_bytes().to_vec();
+    value.push(boundary_pass_stages(state, epoch)? | stage);
+    state.stage_records([quil_types::store::RecordMutation {
+        key: quil_store::encoding::global_boundary_pass_key(),
+        value: Some(value),
+    }]);
+    Ok(())
+}
 
 /// One halt-risk leave penalty a pass charged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +261,26 @@ impl InMemoryProverRegistry {
     }
 }
 
+/// The refusals of the epoch boundary pass that the committed state alone
+/// yields, alike on every node holding it: the only errors the pass returns
+/// as [`QuilError::StateRefused`], which the materializer records as a stage
+/// refused. Any other error (store, I/O, a lock, a local record) is a local
+/// fault, and the materializer holds the frame on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BoundaryRefusal {
+    /// An allocation the registry names has no vertex in the state.
+    AllocationVertexMissing,
+    /// A field the stage writes cannot be written into the vertex tree the
+    /// state holds.
+    VertexFieldUnwritable,
+}
+
+impl BoundaryRefusal {
+    pub(crate) fn error(self, detail: impl std::fmt::Display) -> QuilError {
+        QuilError::StateRefused(format!("epoch boundary pass: {self:?}: {detail}"))
+    }
+}
+
 /// Read an allocation's u64 field from `state` (or the flat store).
 fn allocation_u64(
     state: &HypergraphState,
@@ -218,10 +306,11 @@ fn write_allocation_u64(
     frame: u64,
 ) -> QuilResult<()> {
     let blob = read_global_vertex_blob(state, store, vertex)?.ok_or_else(|| {
-        QuilError::Internal("seniority penalty: allocation vertex not found".into())
+        BoundaryRefusal::AllocationVertexMissing.error(format!("seniority penalty, {field}"))
     })?;
     let mut tree = rebuild_vertex_tree_from_blob(&blob);
-    write_field(&mut tree, ALLOCATION, field, &value.to_be_bytes())?;
+    write_field(&mut tree, ALLOCATION, field, &value.to_be_bytes())
+        .map_err(|error| BoundaryRefusal::VertexFieldUnwritable.error(error))?;
     let va_disc = crate::hypergraph_state::vertex_adds_discriminator()?;
     state.set(
         &crate::domains::GLOBAL[..],
@@ -257,8 +346,11 @@ fn charge_seniority(
         "prover:Prover",
         "Seniority",
         &(seniority - charged).to_be_bytes(),
-    )?;
-    crate::global_intrinsic::seniority_succession::record_seniority_penalty(&mut tree, charged)?;
+    )
+    .and_then(|()| {
+        crate::global_intrinsic::seniority_succession::record_seniority_penalty(&mut tree, charged)
+    })
+    .map_err(|error| BoundaryRefusal::VertexFieldUnwritable.error(error))?;
     let va_disc = crate::hypergraph_state::vertex_adds_discriminator()?;
     state.set(
         &crate::domains::GLOBAL[..],
@@ -281,27 +373,101 @@ impl SharedProverRegistry {
     /// shard keeping its floor, most absent first) and reset their count.
     ///
     /// Before the penalty epoch it returns an empty pass without reading or
-    /// writing anything. Every input is committed registry state and the
-    /// allocation fields; the output is sorted, so every node applies the
-    /// same changes. The caller commits `state`.
+    /// writing anything. It decides only at the epoch's first frame, and only
+    /// once: at any other frame, or with the epoch's penalty stage already
+    /// recorded in `state`, it returns an empty pass. A pass that writes
+    /// records its stage in `state` too ([`note_boundary_pass`]). Every input
+    /// is committed registry state and the allocation fields; the output is
+    /// sorted, so every node applies the same changes. The caller commits
+    /// `state`. [`Self::decide_seniority_penalties`], then
+    /// [`Self::note_seniority_penalties`].
     pub fn apply_seniority_penalties(
         &self,
         frame: u64,
         state: &HypergraphState,
         store: Option<&dyn HypergraphStore>,
     ) -> QuilResult<SeniorityPenaltyPass> {
-        if !seniority_penalties_at(epoch_for_frame(frame)) {
+        let pass = self.decide_seniority_penalties(frame, state, store)?;
+        self.note_seniority_penalties(frame, &pass)?;
+        Ok(pass)
+    }
+
+    /// Note a pass that landed: log its charges and evictions, and take its
+    /// charges and its kicks into the cache until the next refresh reads
+    /// them ([`Self::note_evictions`]). Called once per landed pass, never
+    /// for a discarded try.
+    pub fn note_seniority_penalties(
+        &self,
+        frame: u64,
+        pass: &SeniorityPenaltyPass,
+    ) -> QuilResult<()> {
+        for penalty in &pass.penalties {
+            crate::seniority_penalty_log::record(
+                frame,
+                crate::seniority_penalty_log::PenaltyRule::HaltRiskLeave,
+                &penalty.prover_address,
+                &penalty.confirmation_filter,
+                penalty.amount,
+                penalty.leave_frame,
+            );
+        }
+        for evicted in &pass.evicted {
+            crate::seniority_penalty_log::record(
+                frame,
+                crate::seniority_penalty_log::PenaltyRule::Eviction,
+                &evicted.prover_address,
+                &evicted.confirmation_filter,
+                0,
+                frame,
+            );
+        }
+        if !pass.penalties.is_empty() {
+            let mut guard = self.inner.write().map_err(|_| {
+                QuilError::ExecutionUnavailable("prover registry lock poisoned".into())
+            })?;
+            self.refresh.note_edit();
+            for penalty in &pass.penalties {
+                if let Some(info) = guard.prover_cache.get_mut(&penalty.prover_address) {
+                    info.seniority = info.seniority.saturating_sub(penalty.amount);
+                }
+            }
+            guard.diverged = true;
+        }
+        self.note_evictions(frame, &pass.evicted)
+    }
+
+    /// Decide the seniority penalty pass at `frame` into `state` alone (see
+    /// [`Self::apply_seniority_penalties`]): nothing is logged and the cache
+    /// is not touched, so a try whose `state` is discarded leaves no trace.
+    pub fn decide_seniority_penalties(
+        &self,
+        frame: u64,
+        state: &HypergraphState,
+        store: Option<&dyn HypergraphStore>,
+    ) -> QuilResult<SeniorityPenaltyPass> {
+        let epoch = epoch_for_frame(frame);
+        if !seniority_penalties_at(epoch) {
+            return Ok(SeniorityPenaltyPass::default());
+        }
+        if frame != epoch_start_frame(epoch) {
+            tracing::debug!(
+                frame,
+                epoch,
+                "seniority penalty pass called off its epoch boundary; it decides nothing"
+            );
             return Ok(SeniorityPenaltyPass::default());
         }
         self.check_execution_store(state.crdt().backing_store_identity())?;
         if let Some(store) = store {
             self.check_execution_store(store.backing_store_identity())?;
         }
+        if boundary_stage_done(boundary_pass_stages(state, epoch)?, BOUNDARY_PASS_PENALTIES) {
+            return Ok(SeniorityPenaltyPass::default());
+        }
         let (departures, (scope, active_by_filter)) = {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            let guard = self.inner.read().map_err(|_| {
+                QuilError::ExecutionUnavailable("prover registry lock poisoned".into())
+            })?;
             (
                 guard.halt_risk_departures(frame),
                 guard.absence_eviction_scope(frame),
@@ -337,14 +503,6 @@ impl SharedProverRegistry {
                     HALT_RISK_LEAVE_PENALTY,
                     frame,
                 )? {
-                    crate::seniority_penalty_log::record(
-                        frame,
-                        crate::seniority_penalty_log::PenaltyRule::HaltRiskLeave,
-                        &departure.prover_address,
-                        &departure.confirmation_filter,
-                        amount,
-                        departure.leave_frame,
-                    );
                     pass.penalties.push(SeniorityPenalty {
                         prover_address: departure.prover_address.clone(),
                         confirmation_filter: departure.confirmation_filter.clone(),
@@ -385,28 +543,10 @@ impl SharedProverRegistry {
                 0,
                 frame,
             )?;
-            crate::seniority_penalty_log::record(
-                frame,
-                crate::seniority_penalty_log::PenaltyRule::Eviction,
-                &evicted.prover_address,
-                &evicted.confirmation_filter,
-                0,
-                frame,
-            );
         }
 
-        if !pass.penalties.is_empty() {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
-            self.refresh.note_edit();
-            for penalty in &pass.penalties {
-                if let Some(info) = guard.prover_cache.get_mut(&penalty.prover_address) {
-                    info.seniority = info.seniority.saturating_sub(penalty.amount);
-                }
-            }
-            guard.diverged = true;
+        if !pass.is_empty() {
+            note_boundary_pass(state, epoch, BOUNDARY_PASS_PENALTIES)?;
         }
         Ok(pass)
     }

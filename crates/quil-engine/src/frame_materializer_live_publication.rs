@@ -143,6 +143,9 @@ impl FrameMaterializer {
             if let Some(execution) = published.execution.take() {
                 execution.completed();
             }
+            // Left out of the branch's own completion: a branch may be
+            // discarded, and the epoch's penalties are logged once.
+            quil_execution::seniority_penalty_log::end_frame(number);
         }
         // All execution barriers were released before these callbacks, including
         // on an authenticated replay after a previous commit or restart.

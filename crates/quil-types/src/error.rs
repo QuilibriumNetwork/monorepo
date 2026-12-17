@@ -43,6 +43,13 @@ pub enum QuilError {
     #[error("waiting: {0}")]
     StorageWaiting(String),
 
+    /// The committed state itself refuses a step: every node holding the
+    /// same state computes the same refusal, so it is never a local fault.
+    /// Only steps that name their refusals return it (the epoch boundary
+    /// pass records a stage refused only on this error).
+    #[error("refused by the committed state: {0}")]
+    StateRefused(String),
+
     #[error("serialization error: {0}")]
     Serialization(String),
 
@@ -149,6 +156,12 @@ impl QuilError {
                 | Self::StorageWorkStopped(_)
                 | Self::StorageWaiting(_)
         )
+    }
+
+    /// Whether the committed state itself refused the step
+    /// ([`Self::StateRefused`]).
+    pub fn is_state_refused(&self) -> bool {
+        matches!(self, Self::StateRefused(_))
     }
 
     pub fn is_no_vote(&self) -> bool {

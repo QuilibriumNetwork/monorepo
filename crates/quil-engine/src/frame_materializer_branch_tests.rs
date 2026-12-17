@@ -76,6 +76,29 @@ impl Fixture {
         seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
     ) -> Self {
         let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        Self::open(
+            db,
+            Some(|crdt: &Arc<quil_hypergraph::HypergraphCrdt>| {
+                if let Some(key) = key {
+                    crate::genesis::seed_active_prover_on_filter(crdt, key, 1000, 0, &[]).unwrap();
+                }
+                seed(crdt);
+            }),
+        )
+    }
+
+    /// A restarted process over the store a stopped one left in `db`: its
+    /// caches are empty and it has executed nothing yet.
+    fn restarted(db: Arc<quil_store::RocksDb>) -> Self {
+        Self::open(db, None::<fn(&Arc<quil_hypergraph::HypergraphCrdt>)>)
+    }
+
+    /// A process over `db`; with `genesis`, that writes the state first and
+    /// commits it as frame 0's.
+    fn open(
+        db: Arc<quil_store::RocksDb>,
+        genesis: Option<impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>)>,
+    ) -> Self {
         let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
         let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
         let prover = Arc::new(quil_tries::ShaInclusionProver);
@@ -89,10 +112,10 @@ impl Fixture {
         ));
         crdt.set_unified_tree(true);
         crdt.warm_sizes(&[]).unwrap();
-        if let Some(key) = key {
-            crate::genesis::seed_active_prover_on_filter(&crdt, key, 1000, 0, &[]).unwrap();
+        let seeded = genesis.is_some();
+        if let Some(genesis) = genesis {
+            genesis(&crdt);
         }
-        seed(&crdt);
         let stubs = quil_execution::testing::NoopExecutionCrypto::new();
         let manager = Arc::new(
             quil_execution::ExecutionEngineManager::new_with_shards(
@@ -108,10 +131,15 @@ impl Fixture {
             )
             .with_pricing_network(1),
         );
-        crdt.commit_with_global_cursor(0, &quil_store::encoding::global_materialized_cursor_key())
+        if seeded {
+            crdt.commit_with_global_cursor(
+                0,
+                &quil_store::encoding::global_materialized_cursor_key(),
+            )
             .unwrap();
-        let root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
-        crdt.record_prover_root(0, root.to_vec());
+            let root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+            crdt.record_prover_root(0, root.to_vec());
+        }
         let registry = Arc::new(ConcreteProverRegistry::new());
         registry.refresh_from_store(store.as_ref()).unwrap();
         let current = CurrentFrame::new();
