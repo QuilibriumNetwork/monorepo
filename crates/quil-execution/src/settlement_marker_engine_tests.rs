@@ -29,30 +29,63 @@ impl hg::HypergraphConfigResolver for Resolver {
 struct Fixture {
     engine: HypergraphExecutionEngine,
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    clock: Arc<quil_store::testing::InMemoryClockStore>,
     signer: FalconSigner,
     marker: [u8; 32],
     paid: Vec<u8>,
 }
 
+fn memory_crdt() -> Arc<quil_hypergraph::HypergraphCrdt> {
+    Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_hypergraph::testing::MemStore::new()),
+        Arc::new(NoopInclusionProver),
+    ))
+}
+
+fn durable_crdt(dir: &std::path::Path) -> Arc<quil_hypergraph::HypergraphCrdt> {
+    let db = quil_store::RocksDb::open(dir).unwrap().inner();
+    let crdt = quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_store::RocksHypergraphStore::new(db.clone())),
+        Arc::new(NoopInclusionProver),
+    );
+    crdt.set_forest(quil_forest::Forest::new(db));
+    Arc::new(crdt)
+}
+
+fn engine(
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    clock: &Arc<quil_store::testing::InMemoryClockStore>,
+    signer: &FalconSigner,
+) -> HypergraphExecutionEngine {
+    let mut engine = HypergraphExecutionEngine::new_with_state(
+        ExecutionMode::Application,
+        crdt.clone(),
+        Arc::new(Resolver(signer.public_key().to_vec())),
+    );
+    engine.set_global_clock_store(clock.clone());
+    // A test network: its claims may cite frames from 0.
+    engine.set_network(1);
+    engine
+}
+
 impl Fixture {
     fn new() -> Self {
+        Self::paying_for(memory_crdt(), |signer, _| vertex_add(signer, &[0xBB; 32]))
+    }
+
+    /// One over `crdt` whose bundle pays for the request `paid_for` makes of
+    /// the application's key and the marker's address.
+    fn paying_for(
+        crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+        paid_for: impl FnOnce(&FalconSigner, &[u8; 32]) -> CanonicalMessageRequest,
+    ) -> Self {
         let signer = FalconSigner::generate();
-        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            Arc::new(quil_hypergraph::testing::MemStore::new()),
-            Arc::new(NoopInclusionProver),
-        ));
-        let mut engine = HypergraphExecutionEngine::new_with_state(
-            ExecutionMode::Application,
-            crdt.clone(),
-            Arc::new(Resolver(signer.public_key().to_vec())),
-        );
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-        engine.set_global_clock_store(clock.clone());
-        // A test network: its claims may cite frames from 0.
-        engine.set_network(1);
+        let engine = engine(&crdt, &clock, &signer);
+        let marker = consumption_marker(&APP, &RECEIPT).unwrap();
 
         let mut bundle = CanonicalMessageBundle {
-            requests: vec![None, Some(vertex_add(&signer, &[0xBB; 32]))],
+            requests: vec![None, Some(paid_for(&signer, &marker))],
             timestamp: 7,
         };
         let cost = request_cost(bundle.requests[1].as_ref().unwrap()).unwrap()
@@ -122,8 +155,9 @@ impl Fixture {
         Fixture {
             engine,
             crdt,
+            clock,
             signer,
-            marker: consumption_marker(&APP, &RECEIPT).unwrap(),
+            marker,
             paid: bundle.to_canonical_bytes().unwrap(),
         }
     }
@@ -143,16 +177,7 @@ impl Fixture {
 
     /// Leave a removal record at the marker's address before any claim.
     fn remove_marker_address(&self) {
-        let remove = hg::VertexRemove {
-            domain: APP.to_vec(),
-            data_address: self.marker.to_vec(),
-            signature: sign(
-                &self.signer,
-                hg::vertex_remove_domain_separator(&APP).unwrap(),
-                hg::vertex_remove_signing_message(&APP, &self.marker).unwrap(),
-            ),
-        };
-        let remove = CanonicalMessageRequest::wrap(remove.to_canonical_bytes().unwrap()).unwrap();
+        let remove = vertex_remove(&self.signer, &self.marker);
         self.process(0, &remove.to_canonical_bytes().unwrap())
             .unwrap();
     }
@@ -169,6 +194,19 @@ fn sign(signer: &FalconSigner, separator: Vec<u8>, message: Vec<u8>) -> Vec<u8> 
     signer
         .sign_with_domain(&[separator, message].concat(), &[])
         .unwrap()
+}
+
+fn vertex_remove(signer: &FalconSigner, address: &[u8; 32]) -> CanonicalMessageRequest {
+    let remove = hg::VertexRemove {
+        domain: APP.to_vec(),
+        data_address: address.to_vec(),
+        signature: sign(
+            signer,
+            hg::vertex_remove_domain_separator(&APP).unwrap(),
+            hg::vertex_remove_signing_message(&APP, address).unwrap(),
+        ),
+    };
+    CanonicalMessageRequest::wrap(remove.to_canonical_bytes().unwrap()).unwrap()
 }
 
 fn vertex_add(signer: &FalconSigner, address: &[u8; 32]) -> CanonicalMessageRequest {
@@ -237,4 +275,58 @@ fn a_claim_before_the_marker_read_frame_is_judged_as_before() {
     fixture.remove_marker_address();
     fixture.process(PRICE, &fixture.paid).unwrap();
     fixture.process(PRICE, &fixture.paid).unwrap();
+}
+
+/// A bundle that writes or removes at its own claim's marker is refused and
+/// leaves nothing. Where a removal record hides the marker it lands, and
+/// the settlement is consumed all the same.
+#[test]
+fn a_bundle_that_writes_or_removes_its_own_marker_is_paid_once() {
+    set_marker_read_frame_for_thread(Some(ANCHOR));
+    for paid_for in [vertex_add, vertex_remove] {
+        let fixture = Fixture::paying_for(memory_crdt(), paid_for);
+        for _ in 0..2 {
+            let refused = fixture.process(PRICE, &fixture.paid);
+            assert!(
+                refused.as_ref().is_err_and(|e| e
+                    .to_string()
+                    .contains("holds a settlement consumption marker")),
+                "OWN-MARKER: {refused:?}"
+            );
+            assert!(
+                !fixture.marker_visible(),
+                "a refused bundle left its marker"
+            );
+        }
+
+        let fixture = Fixture::paying_for(memory_crdt(), paid_for);
+        fixture.remove_marker_address();
+        fixture.process(PRICE, &fixture.paid).unwrap();
+        assert_consumed(fixture.process(PRICE, &fixture.paid));
+    }
+}
+
+/// A marker hidden by a removal record is still read once the store that
+/// holds it is closed and opened again.
+#[test]
+fn a_marker_refuses_the_next_claim_after_the_store_is_reopened() {
+    set_marker_read_frame_for_thread(Some(ANCHOR));
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::paying_for(durable_crdt(dir.path()), |signer, _| {
+        vertex_add(signer, &[0xBB; 32])
+    });
+    fixture.remove_marker_address();
+    fixture.process(PRICE, &fixture.paid).unwrap();
+    fixture.crdt.commit(ANCHOR + 1).unwrap();
+
+    // Every handle on the store goes before it is opened again.
+    let closed = Arc::downgrade(&fixture.crdt);
+    fixture.crdt = memory_crdt();
+    fixture.engine = engine(&fixture.crdt, &fixture.clock, &fixture.signer);
+    assert!(closed.upgrade().is_none(), "setup: the store is still open");
+    fixture.crdt = durable_crdt(dir.path());
+    fixture.engine = engine(&fixture.crdt, &fixture.clock, &fixture.signer);
+
+    assert!(!fixture.marker_visible(), "the removal record is gone");
+    assert_consumed(fixture.process(PRICE, &fixture.paid));
 }
