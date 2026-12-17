@@ -1490,6 +1490,38 @@ impl AppSeamProposer {
             );
             return false;
         }
+        if let Some((latest, rule)) = self.validator.payment_rule_escaped_now(&frame) {
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: payment rule",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    anchor = header.global_frame_number,
+                    latest_global = latest,
+                    rule,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: anchored before the frame a payment rule starts at, it \
+                     carries a bundle that rule judges"
+                );
+            }
+            self.note(
+                Step::Verify,
+                view,
+                "frame anchored before a payment rule",
+                format!(
+                    "frame {}, anchor {}, latest GLOBAL frame {latest}, rule {rule}",
+                    header.frame_number, header.global_frame_number
+                ),
+            );
+            return false;
+        }
         if app_frame_digest(&frame) != Some(digest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: its block does not match the proposed digest",

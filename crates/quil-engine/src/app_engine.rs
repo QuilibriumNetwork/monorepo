@@ -1456,6 +1456,56 @@ impl AppLeaderProvider {
         self.resolve_global_anchor().0
     }
 
+    /// The latest GLOBAL frame this node holds, 0 without one.
+    fn latest_global_frame(&self) -> u64 {
+        self.global_anchor_store
+            .get_latest_global_clock_frame()
+            .ok()
+            .and_then(|frame| frame.header.map(|header| header.frame_number))
+            .unwrap_or(0)
+    }
+
+    /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
+    /// it keeps; `None` keeps them all. A bundle a payment rule judges
+    /// ([`quil_execution::token_intrinsic::settlement_claim::escaped_payment_rule`])
+    /// waits while the anchor is before the rule's frame and this node's
+    /// latest GLOBAL frame is within [`LEADER_DROP_LEAD`] frames of it:
+    /// voters that reached that frame refuse a proposal carrying it. The
+    /// wait ends once the anchor, which trails the latest GLOBAL frame by a
+    /// fixed margin, reaches the frame; every other bundle is proposed.
+    fn payment_rule_keep(
+        &self,
+        frame_number: u64,
+        anchor: u64,
+        canonical: &[Vec<u8>],
+    ) -> Option<Vec<bool>> {
+        use quil_execution::token_intrinsic::settlement_claim::escaped_payment_rule;
+        let judged = match anchor {
+            0 => frame_number,
+            anchor => anchor,
+        };
+        let latest = self.latest_global_frame();
+        let reached = latest.saturating_add(LEADER_DROP_LEAD);
+        let keep: Vec<bool> = canonical
+            .iter()
+            .map(|bundle| escaped_payment_rule(judged, reached, bundle).is_none())
+            .collect();
+        let waiting = keep.iter().filter(|keep| !**keep).count();
+        if waiting == 0 {
+            return None;
+        }
+        info!(
+            filter = %hex::encode(&self.filter),
+            frame = frame_number,
+            anchor,
+            latest_global = latest,
+            waiting,
+            action = "an expected wait of a few GLOBAL frames: a later frame proposes them",
+            "holding bundles a payment rule judges until a proposal is anchored at its frame"
+        );
+        Some(keep)
+    }
+
     /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
     /// it keeps; `None` keeps them all. While [`leader_drops_cross_domain`]
     /// holds and this shard runs on the compute engine, a bundle carrying a
@@ -1473,12 +1523,7 @@ impl AppLeaderProvider {
         raw: impl Fn(usize) -> Vec<u8>,
     ) -> Option<Vec<bool>> {
         let manager = self.execution_engine.as_ref()?;
-        let latest = self
-            .global_anchor_store
-            .get_latest_global_clock_frame()
-            .ok()
-            .and_then(|frame| frame.header.map(|header| header.frame_number))
-            .unwrap_or(0);
+        let latest = self.latest_global_frame();
         if !leader_drops_cross_domain(anchor, latest) {
             return None;
         }
@@ -1551,7 +1596,8 @@ impl AppLeaderProvider {
 }
 
 /// How many GLOBAL frames before the compute domain frame a leader starts
-/// leaving out cross-domain compute ops ([`leader_drops_cross_domain`]). A
+/// leaving out cross-domain compute ops ([`leader_drops_cross_domain`]), and
+/// before a payment rule's frame the bundles that rule judges. A
 /// voter refuses them once its own latest GLOBAL frame reaches the domain
 /// frame, whatever anchor the proposal names, so a voter up to this many
 /// frames ahead of the leader no longer refuses its proposal. A voter
@@ -2032,6 +2078,18 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // What the holds below leave out, by its place in `raw_messages`,
         // carried forward to this rank in one call after the last of them.
         let mut held_back: Vec<usize> = Vec::new();
+        // Voters that reached a payment rule's frame refuse a proposal
+        // anchored before it that carries a bundle the rule judges: it waits
+        // until the anchor reaches that frame.
+        if let Some(keep) = self.payment_rule_keep(frame_number, anchor_gfn, &canonical_requests) {
+            held_back.extend(left_out(&keep, &origins));
+            retain_kept(
+                &keep,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
         // Each confidential bundle is proposed by one designated shard of the
         // application, chosen by its hash over the live shards, instead of by
         // every shard that collected it. One the
@@ -36148,6 +36206,10 @@ mod proof_units_tests;
 #[cfg(test)]
 #[path = "app_engine_compute_domain_tests.rs"]
 mod compute_domain_tests;
+
+#[cfg(test)]
+#[path = "app_engine_payment_rule_tests.rs"]
+mod payment_rule_tests;
 
 #[cfg(test)]
 #[path = "app_engine_cited_frame_fetch_tests.rs"]

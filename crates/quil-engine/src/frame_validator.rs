@@ -1275,6 +1275,30 @@ impl BlsAppFrameValidator {
             .then_some(latest)
     }
 
+    /// This node's latest GLOBAL frame and the payment rule `frame` escapes
+    /// ([`quil_execution::token_intrinsic::settlement_claim::escaped_payment_rule`]):
+    /// this node has reached the rule's frame while `frame` executes before
+    /// it and carries a bundle the rule judges. Execution judges a shard
+    /// frame by its GLOBAL anchor (by its own number without one), which its
+    /// leader picks: such a frame would credit a consumed settlement again,
+    /// or create an application below the floor. A voter refuses it. `None`
+    /// otherwise, and without a clock.
+    pub fn payment_rule_escaped_now(&self, frame: &AppShardFrame) -> Option<(u64, &'static str)> {
+        use quil_execution::token_intrinsic::settlement_claim::escaped_payment_rule;
+        let header = frame.header.as_ref()?;
+        let judged = match header.global_frame_number {
+            0 => header.frame_number,
+            anchor => anchor,
+        };
+        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        frame
+            .requests
+            .iter()
+            .filter_map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).ok())
+            .find_map(|bytes| escaped_payment_rule(judged, latest, &bytes))
+            .map(|rule| (latest, rule))
+    }
+
     /// The GLOBAL frame `frame` is anchored to, when this node's clock does
     /// not hold it, with the latest GLOBAL frame it does hold (`None`: none
     /// or no clock). `None` when the anchor is held or the frame has none.

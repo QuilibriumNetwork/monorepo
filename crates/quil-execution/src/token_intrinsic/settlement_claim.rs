@@ -465,6 +465,26 @@ fn marker_read_at(global_frame: u64) -> bool {
     from != u64::MAX && global_frame >= from
 }
 
+/// The payment rule `bundle` escapes in a frame judged at GLOBAL frame
+/// `judged`, although GLOBAL frame `latest` has reached the rule: the marker
+/// read of a claim ([`marker_read_frame`]), or the floor an application's
+/// creation pays ([`app_creation_floor_frame`]). A shard frame's leader picks
+/// the anchor it is judged by, so voters refuse a proposal carrying such a
+/// bundle and leaders hold it back, both by this answer. `None` without
+/// decoding the bundle unless a rule starts after `judged` and by `latest`.
+pub fn escaped_payment_rule(judged: u64, latest: u64, bundle: &[u8]) -> Option<&'static str> {
+    let marker = !marker_read_at(judged) && marker_read_at(latest);
+    let floor = !app_creation_floor_at(judged) && app_creation_floor_at(latest);
+    if !marker && !floor {
+        return None;
+    }
+    let bundle = CanonicalMessageBundle::from_canonical_bytes(bundle).ok()?;
+    if marker && has_claim(&bundle) {
+        return Some("settlement marker read");
+    }
+    (floor && application_creations(&bundle) > 0).then_some("application creation floor")
+}
+
 /// The applications `bundle` creates: its token, hypergraph and compute
 /// deploys. Updates change an existing application and create none.
 pub fn application_creations(bundle: &CanonicalMessageBundle) -> u64 {
