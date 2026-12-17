@@ -1,5 +1,6 @@
 //! An archive refills the frame records its own execution needs, however far
-//! below the head they are, and leaves the history below its cursor alone.
+//! below the head they are, and leaves alone the history below its cursor
+//! that no execution has failed on.
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -7,12 +8,15 @@ use std::sync::{
 };
 
 use quil_types::proto::global::{
-    global_service_server::GlobalServiceServer, GlobalFrame, GlobalFrameHeader,
+    global_service_server::GlobalServiceServer, FrameHeader, GlobalFrame, GlobalFrameHeader,
 };
 
 use super::{
-    archive_gap_window, execution_record_gaps, fh_r1_tests::Rig, gap_backfill_pass,
-    resume_execution, run_all_gap_backfill, UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK,
+    archive_gap_window, backfill_awaited_records, backfill_execution_gaps,
+    canonical_atomic_attempts, executed_record_gaps, execution_record_gaps,
+    fh_r1_tests::{frame_carrying, single, Rig},
+    gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill, RecordWait,
+    UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -60,8 +64,24 @@ impl quil_rpc::FrameLookup for Peer {
     }
 }
 
+/// A peer archive that serves another frame than the canonical one at every
+/// height, and the count of those it served.
+struct WrongPeer(Arc<AtomicUsize>);
+
+impl quil_rpc::FrameLookup for WrongPeer {
+    fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+        self.get_frame(1)
+    }
+    fn get_frame(&self, number: u64) -> Result<GlobalFrame, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let mut wrong = frame(number);
+        wrong.header.as_mut().unwrap().output[9] ^= 1;
+        Ok(wrong)
+    }
+}
+
 /// Serves `peer` on the authenticated listener archives dial: its address.
-async fn serve(peer: Peer) -> String {
+async fn serve(peer: impl quil_rpc::FrameLookup + 'static) -> String {
     let key = quil_p2p::generate_falcon_signing_key();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -138,6 +158,32 @@ impl Archive {
             vec![0; 32],
             1,
             tokio_util::sync::CancellationToken::new(),
+            unserved,
+        )
+        .await;
+    }
+
+    /// One fill once execution failed for want of GLOBAL frame `missing`.
+    async fn awaited_pass(&self, missing: u64, unserved: &mut Option<UnservedRecord>) {
+        self.awaited_pass_above(1, missing, unserved).await;
+    }
+
+    /// The same where nothing below `floor_frame` is fetched.
+    async fn awaited_pass_above(
+        &self,
+        floor_frame: u64,
+        missing: u64,
+        unserved: &mut Option<UnservedRecord>,
+    ) {
+        let validate: quil_rpc::frame_sync::FrameValidator = Arc::new(|_: &GlobalFrame| true);
+        backfill_execution_gaps(
+            &self.pool,
+            &self.clock,
+            &validate,
+            &self.key,
+            floor_frame,
+            &tokio_util::sync::CancellationToken::new(),
+            Some(missing),
             unserved,
         )
         .await;
@@ -319,4 +365,715 @@ async fn execution_passes_a_filled_hole_without_a_restart() {
         assert_eq!(rig.source.last_materialized_frame(), next);
     }
     assert_eq!(rig.source.last_materialized_frame(), 4);
+}
+
+// A message may anchor to a record far below the cursor and the window: the
+// record its execution failed on is fetched, the rest of the hole only above
+// it, where the chain down to it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_record_execution_failed_on_is_fetched() {
+    let head = 100 + archive_gap_window();
+    let archive = Archive::new(40, (1..10).chain(20..=60).chain([head]));
+    let served = Arc::new(AtomicUsize::new(0));
+    archive
+        .pool
+        .add(serve(Peer(1..60, served.clone())).await)
+        .await;
+    archive.awaited_pass(12, &mut None).await;
+    assert!(archive.holds(12), "awaited_record_not_fetched");
+    assert!((12..20).all(|n| archive.holds(n)));
+    assert!(!archive.holds(11), "fetched a record nothing asked for");
+    assert_eq!(served.load(Ordering::SeqCst), 8, "each record once");
+}
+
+#[test]
+fn the_holes_a_message_may_anchor_to_are_reported_before_execution_meets_them() {
+    let archive = Archive::new(
+        40,
+        (1..5)
+            .chain(8..10)
+            .chain(20..30)
+            .chain(31..=35)
+            .chain(50..=60),
+    );
+    assert_eq!(
+        executed_record_gaps(&archive.clock, 8),
+        vec![(10, 19), (30, 30), (36, 49)]
+    );
+    let archive = Archive::new(40, (1..30).chain(31..=45).chain(50..=60));
+    assert_eq!(
+        executed_record_gaps(&archive.clock, 8),
+        vec![(30, 30)],
+        "reported_above_the_cursor"
+    );
+}
+
+// Only descent from the record above decides what is canonical: a peer's
+// other frame is refused and the next peer asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_record_is_refused_and_another_peer_asked() {
+    let archive = Archive::new(
+        40,
+        (1..10).chain(20..=60).chain([100 + archive_gap_window()]),
+    );
+    let (wrong, served) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    archive
+        .pool
+        .add(serve(WrongPeer(wrong.clone())).await)
+        .await;
+    archive
+        .pool
+        .add(serve(Peer(1..60, served.clone())).await)
+        .await;
+    archive.awaited_pass(12, &mut None).await;
+    assert!(wrong.load(Ordering::SeqCst) > 0, "setup: not asked");
+    for number in 12..20 {
+        assert_eq!(
+            archive.clock.get_global_frame(number).ok(),
+            Some(frame(number)),
+            "wrong_record_stored at {number}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_awaited_record_no_archive_serves_is_asked_for_ever_less_often() {
+    let archive = Archive::new(
+        40,
+        (1..10).chain(20..=60).chain([100 + archive_gap_window()]),
+    );
+    let mut unserved = None;
+    archive.awaited_pass(12, &mut unserved).await;
+    let first = unserved.as_ref().expect("the record is unserved");
+    assert_eq!((first.frame, first.wait), (19, 2 * RUNTIME_GAP_CHECK));
+    archive.obtainable(10..20);
+    tokio::time::advance(RUNTIME_GAP_CHECK).await;
+    archive.awaited_pass(12, &mut unserved).await;
+    assert!(!archive.holds(12), "awaited_record_asked_for_early");
+    tokio::time::advance(RUNTIME_GAP_CHECK).await;
+    archive.awaited_pass(12, &mut unserved).await;
+    assert!(archive.holds(12), "asked for again");
+    assert!(unserved.is_none());
+}
+
+#[tokio::test]
+async fn an_awaited_record_below_the_floor_is_not_asked_for() {
+    let archive = Archive::new(
+        40,
+        (1..10).chain(20..=60).chain([100 + archive_gap_window()]),
+    );
+    archive.obtainable(10..20);
+    let mut unserved = None;
+    archive.awaited_pass_above(15, 12, &mut unserved).await;
+    assert!((10..20).all(|n| !archive.holds(n)), "asked_below_the_floor");
+    assert!(unserved.is_none());
+}
+
+/// An archive at GLOBAL frame 4, far behind the head, that holds frame 5 but
+/// not frame 2, which a shard header in frame 5 anchors to and which is only
+/// obtainable; and frame 5.
+fn rig_without_an_anchor() -> (Rig, GlobalFrame) {
+    use quil_types::store::ClockStore as _;
+    let rig = Rig::new();
+    let parent = rig.publish_through(&rig.pipeline(), 4);
+    let shard_frame = rig.certified(1, 2);
+    let input = rig.next_frame(&parent, vec![single(shard_frame.clone())]);
+    rig.admit_body(&shard_frame);
+    assert!(matches!((rig.hook)(&input), Ok(true)), "setup: ingested");
+    rig.clock.put_global_frame(&input, None).unwrap();
+
+    rig.hold(100 + archive_gap_window());
+    let anchor = rig.clock.get_global_frame(2).unwrap();
+    rig.clock.delete_global_frame_range(2, 2).unwrap();
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame_candidate(&anchor, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    (rig, input)
+}
+
+// The same from the execution's side: a GLOBAL frame whose shard header
+// anchors to a missing record fails on every retry, and executes once filled.
+#[tokio::test]
+async fn a_frame_that_needs_an_old_record_executes_once_it_is_filled() {
+    use quil_engine::frame_materializer::CanonicalAttempt;
+    let (rig, input) = rig_without_an_anchor();
+    let mut failures = Vec::new();
+    for _ in 0..3 {
+        match canonical_atomic_attempts(&rig.source, &input, 1) {
+            Some(CanonicalAttempt::Unavailable(error)) => failures.push(error.to_string()),
+            Some(CanonicalAttempt::Published(_)) => break,
+            _ => panic!("setup: the frame was not attempted"),
+        }
+        fill_for_execution(&rig).await;
+    }
+    assert!(
+        failures[0].contains("anchored global frame 2 unavailable"),
+        "setup: {failures:?}"
+    );
+    assert_eq!(
+        rig.source.last_materialized_frame(),
+        5,
+        "execution_waits_for_ever: {failures:?}"
+    );
+    assert_eq!(failures.len(), 1, "one fill is enough");
+}
+
+/// The runtime fill of the archive `rig` is, as its gap task runs it.
+async fn fill_for_execution(rig: &Rig) {
+    for record in wanted(rig) {
+        fill(rig, record).await;
+    }
+}
+
+async fn fill(rig: &Rig, record: u64) {
+    let validate: quil_rpc::frame_sync::FrameValidator = Arc::new(|_: &GlobalFrame| true);
+    backfill_execution_gaps(
+        &Arc::new(quil_rpc::ArchiveEndpointPool::new(
+            std::time::Duration::from_secs(60),
+        )),
+        &rig.clock,
+        &validate,
+        &[0; 32],
+        1,
+        &tokio_util::sync::CancellationToken::new(),
+        Some(record),
+        &mut None,
+    )
+    .await;
+}
+
+/// The records the gap task of the archive `rig` is fetches for execution.
+fn wanted(rig: &Rig) -> Vec<u64> {
+    records_to_fill(&rig.clock, &rig.source, &rig.wanted)
+}
+
+fn record_wait(rig: &Rig, floor_frame: Option<u64>) -> RecordWait {
+    RecordWait::new(floor_frame, rig.clock.clone(), rig.wanted.clone())
+}
+
+fn holds(
+    wait: &mut RecordWait,
+    source: &quil_engine::frame_materializer::FrameMaterializer,
+) -> quil_types::error::Result<bool> {
+    wait.holds(source)
+}
+
+/// Make GLOBAL frame `number`'s stored record one that does not decode.
+fn garble(clock: &quil_store::RocksClockStore, number: u64) {
+    use quil_types::store::ClockStore as _;
+    clock.delete_global_frame_range(number, number).unwrap();
+    let txn = clock.new_transaction(false).unwrap();
+    txn.set(
+        &quil_store::encoding::clock_global_frame_key(number),
+        &[0xff; 12],
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    let error = clock.get_global_frame(number).unwrap_err();
+    assert!(
+        !matches!(error, quil_types::error::QuilError::NotFound(_)),
+        "setup: {error}"
+    );
+}
+
+// An in-place attempt on a missing record stops the node, so execution waits
+// for the fill instead; where none runs it must not.
+#[tokio::test]
+async fn execution_waits_for_a_record_only_while_the_fill_can_bring_it() {
+    let (rig, input) = rig_without_an_anchor();
+    let mut wait = record_wait(&rig, Some(1));
+    assert!(!holds(&mut wait, &rig.source).unwrap(), "waits too early");
+    let _ = canonical_atomic_attempts(&rig.source, &input, 1);
+    assert_eq!(rig.source.awaited_record(), Some((5, 2)));
+    assert!(
+        holds(&mut wait, &rig.source).unwrap(),
+        "execution_does_not_wait"
+    );
+    assert!(holds(&mut wait, &rig.source).unwrap());
+    assert!(
+        !holds(&mut record_wait(&rig, None), &rig.source).unwrap(),
+        "no fill runs"
+    );
+    fill_for_execution(&rig).await;
+    assert!(
+        !holds(&mut wait, &rig.source).unwrap(),
+        "waits for a stored record"
+    );
+    assert!(wait.waiting.is_none());
+}
+
+#[tokio::test]
+async fn execution_stops_for_a_record_below_the_floor() {
+    let (rig, input) = rig_without_an_anchor();
+    let _ = canonical_atomic_attempts(&rig.source, &input, 1);
+    let error = holds(&mut record_wait(&rig, Some(3)), &rig.source)
+        .expect_err("no_stop_for_a_record_below_the_floor")
+        .to_string();
+    assert!(
+        error.contains("GLOBAL frame 5") && error.contains("GLOBAL frame 2"),
+        "{error}"
+    );
+}
+
+// The fill authenticates a record by the one above it: with none, it can
+// fetch nothing, and waiting would never end.
+#[tokio::test]
+async fn execution_stops_for_a_record_with_none_above_it() {
+    let (rig, input) = rig_without_an_anchor();
+    let _ = canonical_atomic_attempts(&rig.source, &input, 1);
+    let head = 100 + archive_gap_window();
+    rig.clock.delete_global_frame_range(3, head).unwrap();
+    fill_for_execution(&rig).await;
+    assert!(rig.clock.get_global_frame(2).is_err(), "setup: fetched");
+    let error = holds(&mut record_wait(&rig, Some(1)), &rig.source)
+        .expect_err("execution_waits_for_ever")
+        .to_string();
+    assert!(
+        error.contains("GLOBAL frame 2") && error.contains("restore"),
+        "{error}"
+    );
+}
+
+// A stored record that does not decode is no hole in the keys, but execution
+// fails on it all the same: it is fetched again, and execution goes on.
+#[tokio::test]
+async fn an_undecodable_record_execution_failed_on_is_fetched_again() {
+    use quil_engine::frame_materializer::CanonicalAttempt;
+    let (rig, input) = rig_without_an_anchor();
+    garble(&rig.clock, 2);
+    let mut wait = record_wait(&rig, Some(1));
+    assert!(matches!(
+        canonical_atomic_attempts(&rig.source, &input, 1),
+        Some(CanonicalAttempt::Unavailable(_))
+    ));
+    assert!(holds(&mut wait, &rig.source).unwrap());
+    fill_for_execution(&rig).await;
+    assert!(
+        !holds(&mut wait, &rig.source).unwrap(),
+        "undecodable_record_waited_for_ever"
+    );
+    assert!(matches!(
+        canonical_atomic_attempts(&rig.source, &input, 1),
+        Some(CanonicalAttempt::Published(_))
+    ));
+}
+
+// Nor does a record whose header alone decodes serve what reads all of it.
+#[tokio::test]
+async fn a_record_with_an_undecodable_request_is_still_awaited() {
+    use quil_types::store::ClockStore as _;
+    let (rig, input) = rig_without_an_anchor();
+    let _ = canonical_atomic_attempts(&rig.source, &input, 1);
+    let anchor = rig_anchor(&rig);
+    let txn = rig.clock.new_transaction(false).unwrap();
+    txn.set(
+        &quil_store::encoding::clock_global_frame_key(2),
+        &prost::Message::encode_to_vec(&anchor.header.unwrap()),
+    )
+    .unwrap();
+    txn.set(
+        &quil_store::encoding::clock_global_frame_request_key(2, 0),
+        &[0xff; 12],
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    assert!(
+        rig.clock.get_global_clock_frame_header(2).is_ok(),
+        "setup: the header decodes"
+    );
+    assert_eq!(
+        rig.source.awaited_record(),
+        Some((5, 2)),
+        "undecodable_request_counts_as_held"
+    );
+}
+
+// Neither does an undecodable record above the awaited one link anything: the
+// fill starts from the first that reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undecodable_record_above_the_awaited_one_is_fetched_too() {
+    let archive = Archive::new(
+        40,
+        (1..10).chain(20..=60).chain([100 + archive_gap_window()]),
+    );
+    garble(&archive.clock, 20);
+    let served = Arc::new(AtomicUsize::new(0));
+    archive
+        .pool
+        .add(serve(Peer(1..60, served.clone())).await)
+        .await;
+    archive.awaited_pass(12, &mut None).await;
+    assert!(archive.holds(12), "undecodable_link_not_fetched");
+    assert!((12..=20).all(|n| archive.holds(n)));
+    assert_eq!(served.load(Ordering::SeqCst), 9, "each record once");
+}
+
+// The frame executed next is read by number too: undecodable, it is no hole.
+#[tokio::test]
+async fn an_undecodable_next_frame_is_fetched_again() {
+    use quil_types::store::ClockStore as _;
+    let rig = Rig::new();
+    let parent = rig.publish_through(&rig.pipeline(), 2);
+    let next = rig.next_frame(&parent, Vec::new());
+    let above = rig.next_frame(&next, Vec::new());
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame_candidate(&next, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    rig.clock.put_global_frame(&above, None).unwrap();
+    assert!(wanted(&rig).is_empty(), "a hole is the gap scans' work");
+    garble(&rig.clock, 3);
+    fill_for_execution(&rig).await;
+    let stored = rig.clock.get_global_frame(3);
+    assert!(stored.is_ok(), "undecodable_next_frame_not_fetched");
+    rig.source.materialize(&stored.unwrap()).unwrap();
+    assert_eq!(rig.source.last_materialized_frame(), 3);
+}
+
+// A failed in-place execution leaves its mutations staged, so the node must
+// stop, not wait. Its restart, still far behind the head, must fail the frame
+// with nothing staged, wait, and execute it as an archive that held the record
+// all along does.
+#[tokio::test]
+async fn an_in_place_failure_stops_the_node_and_its_restart_waits_for_the_record() {
+    use quil_engine::frame_materializer::CanonicalAttempt;
+    let (rig, input) = rig_without_an_anchor();
+    let twin = rig.twin();
+    for number in 1..5 {
+        let frame = match number {
+            2 => rig_anchor(&rig),
+            _ => rig.clock.get_global_frame(number).unwrap(),
+        };
+        twin.clock.put_global_frame(&frame, None).unwrap();
+        twin.source.materialize(&frame).unwrap();
+    }
+    twin.admit_body(&rig.certified(1, 2));
+    assert!(matches!((twin.hook)(&input), Ok(true)), "setup: ingested");
+    twin.source.materialize(&input).unwrap();
+
+    let error = rig.source.materialize(&input).unwrap_err();
+    assert_eq!(error.missing_global_record_frame(), Some(2), "{error}");
+    assert_eq!(
+        rig.source.awaited_record(),
+        Some((5, 2)),
+        "in_place_failure_not_recorded"
+    );
+    let stop = holds(&mut record_wait(&rig, Some(1)), &rig.source)
+        .expect_err("waits_with_mutations_staged")
+        .to_string();
+    assert!(
+        stop.contains("GLOBAL frame 2") && stop.contains("restart"),
+        "{stop}"
+    );
+
+    let (crdt, source) = rig.restarted();
+    let recovered = source.recover_unfinished_execution().unwrap();
+    assert!(recovered.is_some(), "setup: the execution was cut off");
+    assert_eq!(source.last_materialized_frame(), 4);
+    let mut wait = record_wait(&rig, Some(1));
+    assert!(
+        holds(&mut wait, &source).unwrap(),
+        "restart_forgets_the_record"
+    );
+    // It may need further records: no attempt in place, which stops the node.
+    let Some(CanonicalAttempt::Unavailable(error)) = canonical_atomic_attempts(&source, &input, 0)
+    else {
+        panic!("restart_executes_in_place_again");
+    };
+    assert_eq!(error.missing_global_record_frame(), Some(2), "{error}");
+    fill(&rig, 2).await;
+    assert!(!holds(&mut wait, &source).unwrap());
+    assert!(matches!(
+        canonical_atomic_attempts(&source, &input, 0),
+        Some(CanonicalAttempt::Published(_))
+    ));
+    assert_eq!(source.last_materialized_frame(), 5);
+    let state = |crdt: &quil_hypergraph::HypergraphCrdt| {
+        (
+            crdt.global_commitments_checked().unwrap(),
+            [0, 1, 3].map(|phase| crdt.current_forest_phase_root(&[0xff; 32], phase).unwrap()),
+            crdt.total_size(),
+        )
+    };
+    assert_eq!(
+        state(&crdt),
+        state(&twin.crdt),
+        "another state than at once"
+    );
+}
+
+/// GLOBAL frame 2 of [`rig_without_an_anchor`], held as a candidate only.
+fn rig_anchor(rig: &Rig) -> GlobalFrame {
+    use quil_types::store::ClockStore as _;
+    let above = rig.clock.get_global_frame(3).unwrap();
+    rig.clock
+        .get_global_clock_frame_candidate(2, &above.header.unwrap().parent_selector)
+        .unwrap()
+}
+
+// The ingest runs before execution, so a record it waits for is never an
+// execution failure: its fill must be named by the hook.
+#[tokio::test]
+async fn the_record_a_shard_header_anchors_to_is_fetched_for_the_ingest() {
+    let (rig, input) = rig_without_an_anchor();
+    assert!(matches!((rig.hook)(&input), Ok(false)), "setup: waits");
+    fill_for_execution(&rig).await;
+    assert!(
+        matches!((rig.hook)(&input), Ok(true)),
+        "ingest_waits_for_ever"
+    );
+    assert!(wanted(&rig).is_empty());
+}
+
+/// A rig at GLOBAL frame 4 that lacks frame 2, and GLOBAL frame 5 carrying
+/// only the header of the shard's frame 2, anchored to frame 3; and the
+/// headers of the shard's frames 1, anchored to frame 2, and 2.
+fn rig_behind_a_header() -> (Rig, GlobalFrame, FrameHeader, FrameHeader) {
+    use quil_types::store::ClockStore as _;
+    let rig = Rig::new();
+    rig.publish_through(&rig.pipeline(), 4);
+    let anchor = rig.clock.get_global_frame(2).unwrap();
+    rig.clock.delete_global_frame_range(2, 2).unwrap();
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame_candidate(&anchor, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    let first = rig.certified(1, 2);
+    let parent = quil_crypto::poseidon::hash_bytes_to_32(&first.output).unwrap();
+    let second = rig.certified_over(2, 3, parent.to_vec());
+    let input = frame_carrying(5, vec![second.clone()]);
+    (rig, input, first, second)
+}
+
+// A frame below the named one parks until its own anchor is stored.
+#[tokio::test]
+async fn the_record_a_parked_frame_anchors_to_is_fetched_for_the_ingest() {
+    let (rig, input, _, _) = rig_behind_a_header();
+    rig.park(1, 2);
+    assert!(matches!((rig.hook)(&input), Ok(false)), "setup: waits");
+    fill_for_execution(&rig).await;
+    assert!(
+        rig.clock.get_global_frame(2).is_ok(),
+        "parked_anchor_not_fetched"
+    );
+}
+
+// An admitted frame whose materialization reads a record this archive lost
+// waits for it, where the hook failed for ever.
+#[tokio::test]
+async fn the_record_an_admitted_frame_needs_is_fetched_for_the_ingest() {
+    let (rig, input, first, second) = rig_behind_a_header();
+    rig.admit_body(&first);
+    rig.admit_body(&second);
+    let waits = (rig.hook)(&input);
+    assert!(!matches!(waits, Ok(true)), "setup: waits");
+    fill_for_execution(&rig).await;
+    assert!(
+        rig.clock.get_global_frame(2).is_ok(),
+        "named_record_not_fetched: {waits:?}, height {}",
+        rig.height()
+    );
+    assert!(matches!((rig.hook)(&input), Ok(true)));
+    assert_eq!(rig.height(), 2);
+}
+
+// A forged application frame may name a record no archive serves: it must not
+// hold up the one execution needs.
+#[tokio::test]
+async fn an_unserved_record_holds_up_no_other() {
+    let archive = Archive::new(
+        40,
+        (1..10)
+            .chain(20..30)
+            .chain(35..=60)
+            .chain([100 + archive_gap_window()]),
+    );
+    archive.obtainable(30..35);
+    let validate: quil_rpc::frame_sync::FrameValidator = Arc::new(|_: &GlobalFrame| true);
+    backfill_awaited_records(
+        &archive.pool,
+        &archive.clock,
+        &validate,
+        &archive.key,
+        1,
+        &tokio_util::sync::CancellationToken::new(),
+        vec![12, 30],
+        &mut Default::default(),
+    )
+    .await;
+    assert!(!archive.holds(12), "setup: no archive serves it");
+    assert!(archive.holds(30), "another_record_held_up");
+}
+
+/// Keep GLOBAL frame `number`, stored as canonical, as a candidate too.
+fn also_candidate(rig: &Rig, number: u64) {
+    use quil_types::store::ClockStore as _;
+    let stored = rig.clock.get_global_frame(number).unwrap();
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame_candidate(&stored, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Store request row `index` of GLOBAL frame `number`, beyond its frame's own.
+fn stray_request(rig: &Rig, number: u64, index: u16, row: &[u8]) {
+    let key = quil_store::encoding::clock_global_frame_request_key(number, index);
+    rig.db.inner().put(key, row).unwrap();
+}
+
+/// Damage a block of the store's table files that holds request rows of GLOBAL
+/// frames `low` and `low + 1`: neither record reads. Replaced, the upper one
+/// does, as nothing above it is in the block; the lower one does not. A block
+/// before it holds frame 0's row, so a seek over the header keys meets that.
+fn damage_a_block_of(rig: &Rig, low: u64) {
+    let db = rig.db.inner();
+    db.flush().unwrap();
+    let rows: Vec<[u8; 32]> = (low..=low + 1)
+        .map(|number| quil_crypto::poseidon::hash_bytes_to_32(&[number as u8; 40]).unwrap())
+        .collect();
+    stray_request(rig, 0, 0, &[0xff; 8192]);
+    stray_request(rig, low, 0, &rows[0]);
+    stray_request(rig, low + 1, 0, &rows[1]);
+    db.flush().unwrap();
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(db.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "sst") {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        if let Some(at) = bytes.windows(32).position(|window| window == rows[0]) {
+            bytes[at] ^= 0xff;
+            // In place: the store holds the file open.
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut file, &bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1, "setup: the rows are in one table file");
+    for number in [low, low + 1] {
+        assert!(
+            rig.clock.get_global_frame(number).is_err(),
+            "setup: frame {number} reads"
+        );
+    }
+}
+
+/// The stop of an archive whose next frame needs the record of GLOBAL frame
+/// `record`, stored and still unreadable.
+fn assert_stops_for(rig: &Rig, record: u64) {
+    let error = holds(&mut record_wait(rig, Some(1)), &rig.source)
+        .expect_err("unrepaired_record_waited_for_ever")
+        .to_string();
+    assert!(
+        error.contains(&format!("the record of GLOBAL frame {record}"))
+            && error.contains("still does not read")
+            && error.contains("restore"),
+        "{error}"
+    );
+}
+
+// The fill kept request rows beyond the fetched frame's own, so one that does
+// not decode outlived it: the fill succeeded and the wait never ended.
+#[tokio::test]
+async fn an_undecodable_surplus_request_is_replaced_with_its_record() {
+    use quil_engine::frame_materializer::CanonicalAttempt;
+    let (rig, input) = rig_without_an_anchor();
+    let mut wait = record_wait(&rig, Some(1));
+    assert!(matches!(
+        canonical_atomic_attempts(&rig.source, &input, 1),
+        Some(CanonicalAttempt::Unavailable(_))
+    ));
+    let anchor = rig_anchor(&rig);
+    rig.clock.put_global_frame(&anchor, None).unwrap();
+    stray_request(&rig, 2, anchor.requests.len() as u16 + 1, &[0xff; 12]);
+    assert!(holds(&mut wait, &rig.source).unwrap(), "setup: waits");
+    fill_for_execution(&rig).await;
+    assert!(
+        matches!(holds(&mut wait, &rig.source), Ok(false)),
+        "surplus_request_waited_for_ever"
+    );
+    assert_eq!(rig.clock.get_global_frame(2).unwrap(), anchor);
+    assert!(matches!(
+        canonical_atomic_attempts(&rig.source, &input, 1),
+        Some(CanonicalAttempt::Published(_))
+    ));
+}
+
+// Where the store is damaged beyond the record, storing it again does not help
+// either, and nothing but the stop ends the wait.
+#[tokio::test]
+async fn execution_stops_for_a_stored_record_that_still_does_not_read() {
+    let (rig, input) = rig_without_an_anchor();
+    also_candidate(&rig, 3);
+    let _ = canonical_atomic_attempts(&rig.source, &input, 1);
+    assert_eq!(rig.source.awaited_record(), Some((5, 2)), "setup");
+    damage_a_block_of(&rig, 2);
+    fill_for_execution(&rig).await;
+    assert_stops_for(&rig, 2);
+}
+
+// The fill goes down from the first record above that reads: one between them
+// that cannot be repaired keeps it from ever reaching the awaited one.
+#[tokio::test]
+async fn execution_stops_for_a_record_below_one_that_still_does_not_read() {
+    let (rig, input) = rig_without_an_anchor();
+    also_candidate(&rig, 3);
+    also_candidate(&rig, 4);
+    let _ = canonical_atomic_attempts(&rig.source, &input, 1);
+    assert_eq!(rig.source.awaited_record(), Some((5, 2)), "setup");
+    damage_a_block_of(&rig, 3);
+    fill_for_execution(&rig).await;
+    assert_stops_for(&rig, 3);
+}
+
+#[tokio::test]
+async fn execution_stops_for_a_next_frame_that_still_does_not_read() {
+    let rig = Rig::new();
+    let mut parent = rig.publish_through(&rig.pipeline(), 2);
+    for number in 3..=5 {
+        parent = rig.next_frame(&parent, Vec::new());
+        rig.clock.put_global_frame(&parent, None).unwrap();
+        also_candidate(&rig, number);
+    }
+    damage_a_block_of(&rig, 3);
+    fill_for_execution(&rig).await;
+    assert_stops_for(&rig, 3);
+}
+
+#[tokio::test]
+async fn execution_stops_for_a_header_anchor_that_still_does_not_read() {
+    let (rig, input) = rig_without_an_anchor();
+    also_candidate(&rig, 3);
+    assert!(matches!((rig.hook)(&input), Ok(false)), "setup: waits");
+    assert_eq!(rig.source.awaited_record(), None, "setup: only the ingest");
+    damage_a_block_of(&rig, 2);
+    fill_for_execution(&rig).await;
+    assert_stops_for(&rig, 2);
+}
+
+// Any peer can name a record in an application frame that only parks, so one
+// this archive cannot repair must not let it stop the node.
+#[tokio::test]
+async fn a_parked_anchor_that_does_not_read_stops_nothing() {
+    let (rig, input, _, _) = rig_behind_a_header();
+    also_candidate(&rig, 3);
+    rig.park(1, 2);
+    assert!(matches!((rig.hook)(&input), Ok(false)), "setup: waits");
+    damage_a_block_of(&rig, 2);
+    fill_for_execution(&rig).await;
+    assert!(
+        rig.clock.unrepaired_global_frame(2).is_some(),
+        "setup: the fill failed"
+    );
+    let held = holds(&mut record_wait(&rig, Some(1)), &rig.source);
+    assert!(
+        matches!(held, Ok(false)),
+        "parked_anchor_stops_the_node: {held:?}"
+    );
 }

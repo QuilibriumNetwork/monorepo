@@ -239,6 +239,76 @@ fn state_frame(
     }
 }
 
+/// The state `db` holds.
+fn open_crdt(db: &Arc<quil_store::RocksDb>) -> Arc<quil_hypergraph::HypergraphCrdt> {
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+        Arc::new(quil_tries::ShaInclusionProver),
+    ));
+    crdt.set_forest(quil_forest::Forest::with_namespace(
+        db.inner(),
+        quil_store::FOREST_NAMESPACE,
+    ));
+    crdt.set_unified_tree(true);
+    crdt.warm_sizes(&[]).unwrap();
+    crdt
+}
+
+/// The execution of GLOBAL frames over `crdt`, as `spawn_all` builds it.
+fn open_source(
+    db: &Arc<quil_store::RocksDb>,
+    clock: &Arc<quil_store::RocksClockStore>,
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+) -> (
+    Arc<quil_execution::ExecutionEngineManager>,
+    Arc<SharedProverRegistry>,
+    Arc<FrameMaterializer>,
+) {
+    let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+    let inclusion = Arc::new(quil_tries::ShaInclusionProver);
+    let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+    let manager = Arc::new(
+        quil_execution::ExecutionEngineManager::new_with_shards(
+            inclusion.clone(),
+            stubs.key_manager,
+            crdt.clone(),
+            stubs.circuit_compiler,
+            clock.clone(),
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            true,
+            Some(Arc::new(quil_store::RocksShardsStore::new(db.inner()))),
+            Some(db.clone()),
+        )
+        .with_pricing_network(1),
+    );
+    let registry = Arc::new(SharedProverRegistry::new());
+    registry.refresh_from_store(store.as_ref()).unwrap();
+    manager
+        .install_global_frame_header_deps(
+            registry.clone(),
+            Arc::new(quil_engine::OptRewardIssuance),
+            Arc::new(quil_crypto::FalconKeyConstructor),
+            inclusion,
+            Arc::new(StubFrameProver),
+        )
+        .unwrap();
+    let source = Arc::new(
+        FrameMaterializer::new(
+            manager.clone(),
+            registry.clone(),
+            clock.clone(),
+            crdt.clone(),
+            store,
+            Arc::new(quil_engine::OptRewardIssuance),
+            vec![8; 32],
+            true,
+        )
+        .with_eviction_registry(registry.clone())
+        .with_shard_admission_refresh(Arc::new(|_| Ok(()))),
+    );
+    (manager, registry, source)
+}
+
 /// An archive at the genesis of GLOBAL, its one-member GLOBAL committee, one
 /// shard's authorized session of four members (generation 1, base frame 0),
 /// and the hook as `spawn_all` builds it.
@@ -252,6 +322,8 @@ pub(super) struct Rig {
     pub(super) session: Session,
     pub(super) ingest: AppIngestCell,
     pub(super) hook: SequencedIngest,
+    /// The records the hook waits for.
+    pub(super) wanted: super::IngestRecords,
     executor: Arc<GlobalParentExecutor>,
     verifier: Arc<GlobalFrameVerifier>,
     pub(super) source: Arc<FrameMaterializer>,
@@ -260,14 +332,33 @@ pub(super) struct Rig {
 
 impl Rig {
     pub(super) fn new() -> Self {
-        crate::consensus_settings::initialize(1);
-        let signer = Arc::new(quil_crypto::FalconSigner::generate());
         let members: Vec<_> = (0..4)
             .map(|_| quil_crypto::FalconSigner::generate())
             .collect();
-        let keys: Vec<_> = members.iter().map(falcon_key).collect();
         let mut sorted: Vec<_> = members.iter().map(|m| m.public_key().to_vec()).collect();
         sorted.sort();
+        Self::of(
+            Arc::new(quil_crypto::FalconSigner::generate()),
+            members.iter().map(falcon_key).collect(),
+            sorted,
+        )
+    }
+
+    /// Another archive at the genesis of this one's network.
+    pub(super) fn twin(&self) -> Self {
+        Self::of(
+            self.signer.clone(),
+            self.keys.clone(),
+            self.session.members.clone(),
+        )
+    }
+
+    fn of(
+        signer: Arc<quil_crypto::FalconSigner>,
+        keys: Vec<FalconPrivateKey>,
+        sorted: Vec<Vec<u8>>,
+    ) -> Self {
+        crate::consensus_settings::initialize(1);
         let session = Session {
             chain_id: [0x21; 32],
             filter: vec![0x68; 32],
@@ -278,19 +369,9 @@ impl Rig {
             members: sorted,
         };
         let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
-        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
         let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
         let inclusion = Arc::new(quil_tries::ShaInclusionProver);
-        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            store.clone(),
-            inclusion.clone(),
-        ));
-        crdt.set_forest(quil_forest::Forest::with_namespace(
-            db.inner(),
-            quil_store::FOREST_NAMESPACE,
-        ));
-        crdt.set_unified_tree(true);
-        crdt.warm_sizes(&[]).unwrap();
+        let crdt = open_crdt(&db);
         quil_engine::genesis::seed_active_prover_on_filter(
             &crdt,
             signer.public_key(),
@@ -313,51 +394,12 @@ impl Rig {
         handoff::initialize(&state, 0, &session).unwrap();
         state.commit().unwrap();
         state.abort();
-        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
-        let manager = Arc::new(
-            quil_execution::ExecutionEngineManager::new_with_shards(
-                inclusion.clone(),
-                stubs.key_manager,
-                crdt.clone(),
-                stubs.circuit_compiler,
-                clock.clone(),
-                Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
-                true,
-                Some(Arc::new(quil_store::RocksShardsStore::new(db.inner()))),
-                Some(db.clone()),
-            )
-            .with_pricing_network(1),
-        );
         crdt.commit_with_global_cursor(0, &quil_store::encoding::global_materialized_cursor_key())
             .unwrap();
         let root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
         crdt.record_prover_root(0, root.to_vec());
-        let registry = Arc::new(SharedProverRegistry::new());
-        registry.refresh_from_store(store.as_ref()).unwrap();
         let stub_prover: Arc<dyn FrameProver> = Arc::new(StubFrameProver);
-        manager
-            .install_global_frame_header_deps(
-                registry.clone(),
-                Arc::new(quil_engine::OptRewardIssuance),
-                Arc::new(quil_crypto::FalconKeyConstructor),
-                inclusion.clone(),
-                stub_prover.clone(),
-            )
-            .unwrap();
-        let source = Arc::new(
-            FrameMaterializer::new(
-                manager.clone(),
-                registry.clone(),
-                clock.clone(),
-                crdt.clone(),
-                store,
-                Arc::new(quil_engine::OptRewardIssuance),
-                vec![8; 32],
-                true,
-            )
-            .with_eviction_registry(registry.clone())
-            .with_shard_admission_refresh(Arc::new(|_| Ok(()))),
-        );
+        let (manager, registry, source) = open_source(&db, &clock, &crdt);
         let ingest = ArchiveAppShardIngest::new(
             registry.clone(),
             Arc::new(quil_crypto::FalconKeyConstructor),
@@ -370,12 +412,14 @@ impl Rig {
         .sequenced();
         let cell: AppIngestCell = Default::default();
         assert!(cell.set(Arc::new(Mutex::new(ingest))).is_ok());
+        let wanted = super::IngestRecords::default();
         let hook = sequenced_ingest_hook(
             cell.clone(),
             crdt.clone(),
             stub_prover.clone(),
             registry.clone(),
             clock.clone(),
+            wanted.clone(),
         );
         let collector = Arc::new(MessageCollector::new());
         let leader = Arc::new(GlobalLeaderProvider::new(
@@ -417,11 +461,24 @@ impl Rig {
             session,
             ingest: cell,
             hook,
+            wanted,
             executor,
             verifier,
             source,
             genesis,
         }
+    }
+
+    /// This archive's state and execution as its next process opens them,
+    /// before it recovers an unfinished execution.
+    pub(super) fn restarted(
+        &self,
+    ) -> (Arc<quil_hypergraph::HypergraphCrdt>, Arc<FrameMaterializer>) {
+        let crdt = open_crdt(&self.db);
+        let (_, _, source) = open_source(&self.db, &self.clock, &crdt);
+        source.seed_cursor(self.clock.get_global_materialized_cursor().unwrap());
+        source.record_current_prover_root();
+        (crdt, source)
     }
 
     /// `frame` with its GLOBAL committee's finalization.
@@ -520,6 +577,16 @@ impl Rig {
     /// anchored to GLOBAL frame `anchor`, proving it carried no requests,
     /// certified by three of its four members.
     pub(super) fn certified(&self, frame: u64, anchor: u64) -> FrameHeader {
+        self.certified_over(frame, anchor, vec![0x33; 32])
+    }
+
+    /// The same over the parent `parent_selector` names, where there is one.
+    pub(super) fn certified_over(
+        &self,
+        frame: u64,
+        anchor: u64,
+        parent_selector: Vec<u8>,
+    ) -> FrameHeader {
         let beacon = quil_crypto::porep::derive_storage_beacon(anchor, &global_output(anchor));
         let first = frame == self.session.base_frame + 1;
         let view = 5 + frame;
@@ -533,7 +600,7 @@ impl Rig {
             parent_selector: if first {
                 self.session.genesis.to_vec()
             } else {
-                vec![0x33; 32]
+                parent_selector
             },
             requests_root: vec![0; 32],
             state_roots: vec![vec![0; 32]; 4],
@@ -590,6 +657,12 @@ impl Rig {
             },
             true,
         );
+    }
+
+    /// Park the shard's frame `number` for GLOBAL frame `anchor`, as a gossiped
+    /// copy is.
+    pub(super) fn park(&self, number: u64, anchor: u64) {
+        lock_ingest(self.ingest.get().unwrap()).await_anchor(&self.session.filter, number, anchor);
     }
 
     pub(super) fn height(&self) -> u64 {

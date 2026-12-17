@@ -696,6 +696,33 @@ fn execution_record_gaps(clock: &quil_store::RocksClockStore, floor_frame: u64) 
     clock.find_global_frame_record_gaps_within(next.max(floor_frame), window, EXECUTION_GAP_PASS)
 }
 
+/// The holes at or below the execution cursor that a message may still anchor
+/// to, lowest first: none is fetched until execution fails on it.
+fn executed_record_gaps(
+    clock: &quil_store::RocksClockStore,
+    oldest_anchor: u64,
+) -> Vec<(u64, u64)> {
+    let executed = clock.get_global_materialized_cursor().unwrap_or(0);
+    clock.find_global_frame_record_gaps_within(oldest_anchor, executed + 1, u64::MAX)
+}
+
+/// Log [`executed_record_gaps`] once, before one stops execution. The scan
+/// reads every record since `oldest_anchor`: about 1.2 s for 380,000 of 4 KiB.
+fn report_executed_record_gaps(clock: &quil_store::RocksClockStore, oldest_anchor: u64) {
+    let started = std::time::Instant::now();
+    let gaps = executed_record_gaps(clock, oldest_anchor);
+    info!(
+        oldest_anchor,
+        holes = gaps.len(),
+        missing = gaps.iter().map(|(lo, hi)| hi - lo + 1).sum::<u64>(),
+        first_missing = gaps.first().map(|(lo, _)| *lo),
+        last_missing = gaps.last().map(|(_, hi)| *hi),
+        scan_ms = started.elapsed().as_millis() as u64,
+        "executed GLOBAL frame records checked for holes; a missing one is fetched once \
+         execution needs it"
+    );
+}
+
 /// Records below the window one pass asks for; the next pass continues.
 const EXECUTION_GAP_PASS: u64 = 4 * MAX_BACKFILL_CHUNK;
 
@@ -708,6 +735,193 @@ struct UnservedRecord {
     frame: u64,
     wait: std::time::Duration,
     retry_at: tokio::time::Instant,
+}
+
+/// How often held GLOBAL execution checks for the record it waits for.
+const RECORD_WAIT_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The lowest GLOBAL frame above `record` whose stored record reads: the fill
+/// links `record` to the chain from it. A record that does not decode links
+/// nothing. `None`: no record above reads, so nothing says which is canonical.
+fn readable_record_above(clock: &quil_store::RocksClockStore, record: u64) -> Option<u64> {
+    let mut above = record;
+    loop {
+        above = clock
+            .global_frame_record_at_or_after(above.checked_add(1)?)
+            .ok()??;
+        if clock.get_global_frame(above).is_ok() {
+            return Some(above);
+        }
+    }
+}
+
+/// The records the pending GLOBAL frame waits for before it executes, as
+/// [`sequenced_ingest_hook`] last found them.
+#[derive(Default)]
+struct IngestWait {
+    /// Those its own headers and their application frames need.
+    needed: Vec<u64>,
+    /// Those only parked, unverified application frames name.
+    parked: Vec<u64>,
+}
+
+type IngestRecords = Arc<std::sync::Mutex<IngestWait>>;
+
+/// The records below the canonical head that GLOBAL execution waits for and no
+/// gap scan looks for, in the order to fetch them: the one a frame failed for,
+/// the next frame's if it is stored but does not decode, and `ingest`'s.
+fn records_to_fill(
+    clock: &quil_store::RocksClockStore,
+    materializer: &quil_engine::frame_materializer::FrameMaterializer,
+    ingest: &IngestRecords,
+) -> Vec<u64> {
+    let next = materializer.last_materialized_frame() + 1;
+    let undecodable = match clock.get_global_frame(next) {
+        Ok(_) | Err(quil_types::error::QuilError::NotFound(_)) => None,
+        Err(_) => Some(next),
+    };
+    let ingest = ingest.lock().unwrap_or_else(|p| p.into_inner());
+    let mut records = Vec::new();
+    for record in materializer
+        .awaited_record()
+        .map(|(_, record)| record)
+        .into_iter()
+        .chain(undecodable)
+        .chain(ingest.needed.iter().chain(&ingest.parked).copied())
+    {
+        if !records.contains(&record) && clock.get_global_frame(record).is_err() {
+            records.push(record);
+        }
+    }
+    records
+}
+
+/// Holds an archive's GLOBAL execution while the frame it executes next needs
+/// an older GLOBAL frame's record that the gap backfill can bring. Every
+/// attempt fails until it is stored. The frame is never skipped.
+struct RecordWait {
+    /// The lowest frame the backfill fetches; `None` where none runs.
+    floor_frame: Option<u64>,
+    clock: Arc<quil_store::RocksClockStore>,
+    /// What the ingest before the frame waits for.
+    ingest: IngestRecords,
+    /// The waiting frame, the record it needs, and since when.
+    waiting: Option<((u64, u64), std::time::Instant)>,
+}
+
+impl RecordWait {
+    fn new(
+        floor_frame: Option<u64>,
+        clock: Arc<quil_store::RocksClockStore>,
+        ingest: IngestRecords,
+    ) -> Self {
+        Self {
+            floor_frame,
+            clock,
+            ingest,
+            waiting: None,
+        }
+    }
+
+    /// Whether execution waits; logs when a wait starts and ends. An error
+    /// where waiting cannot end, or would keep a failed in-place execution's
+    /// mutations staged: the node must stop.
+    fn holds(
+        &mut self,
+        m: &quil_engine::frame_materializer::FrameMaterializer,
+    ) -> quil_types::error::Result<bool> {
+        let Some(floor) = self.floor_frame else {
+            return Ok(false);
+        };
+        let awaited = m.awaited_record();
+        if let Some((frame, record)) = awaited {
+            let stop = |why: &str| {
+                Err(quil_types::error::QuilError::ExecutionUnavailable(format!(
+                    "GLOBAL frame {frame} needs the record of GLOBAL frame {record}, which this \
+                     archive cannot read; {why}"
+                )))
+            };
+            if m.execution_unfinished() {
+                return stop(
+                    "its in-place execution failed for that, which only a restart undoes: \
+                     restart the node, and it fetches the record before it executes the frame",
+                );
+            }
+            if record < floor {
+                return stop(
+                    "no archive serves a record that old: restore this store from an archive \
+                     that executed past the frame",
+                );
+            }
+            if readable_record_above(&self.clock, record).is_none() {
+                return stop(
+                    "no record above it reads either, so none can be fetched and checked: \
+                     restore this store from an archive that executed past the frame",
+                );
+            }
+        }
+        self.stop_for_an_unrepaired_record(m, awaited)?;
+        if awaited == self.waiting.map(|(awaited, _)| awaited) {
+            return Ok(awaited.is_some());
+        }
+        if let Some(((frame, record), since)) = self.waiting.take() {
+            info!(
+                frame,
+                record,
+                waited_secs = since.elapsed().as_secs(),
+                "GLOBAL execution continues: the record it waited for is stored"
+            );
+        }
+        if let Some((frame, record)) = awaited {
+            warn!(
+                frame,
+                record,
+                scope = "this node",
+                action = "none yet: the record is fetched from other archives within minutes; \
+                          'no known archive served' warns if none has it",
+                "GLOBAL execution waits: a message of this frame needs the record of an older \
+                 GLOBAL frame, which this archive lacks or cannot decode"
+            );
+            self.waiting = Some(((frame, record), std::time::Instant::now()));
+        }
+        Ok(awaited.is_some())
+    }
+
+    /// An error where the next frame needs a record that was fetched and
+    /// stored and still does not read: no fetch ends that wait. A record only
+    /// a parked application frame names stops nothing, as any peer can name
+    /// one; its failed store is warned about.
+    fn stop_for_an_unrepaired_record(
+        &self,
+        m: &quil_engine::frame_materializer::FrameMaterializer,
+        awaited: Option<(u64, u64)>,
+    ) -> quil_types::error::Result<()> {
+        let next = m.last_materialized_frame() + 1;
+        let ingest = self.ingest.lock().unwrap_or_else(|p| p.into_inner());
+        for (frame, record) in awaited
+            .into_iter()
+            .chain((!m.skips_frozen_era(next)).then_some((next, next)))
+            .chain(ingest.needed.iter().map(|&record| (next, record)))
+        {
+            let Some((unread, error)) = self.clock.unrepaired_global_frame(record) else {
+                continue;
+            };
+            // The fill goes down to `record` from the first one above that reads.
+            if unread == record
+                || readable_record_above(&self.clock, record).is_none_or(|above| unread < above)
+            {
+                return Err(quil_types::error::QuilError::ExecutionUnavailable(format!(
+                    "GLOBAL frame {frame} waits for the record of GLOBAL frame {unread}, which was \
+                     fetched and stored and still does not read ({error}): {}; if it stops here \
+                     again, restore this store from an archive that executed past the frame",
+                    quil_forest::storage_health::corruption_next_step(Some(
+                        quil_forest::StoreRole::Master
+                    ))
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Passes a regular spends on one hole before leaving it to retention.
@@ -1508,10 +1722,13 @@ fn resume_execution(
     }
 }
 
-/// Backfill the records execution needs below the window, at most
-/// [`EXECUTION_GAP_PASS`] a pass, lowest hole first. A hole is filled from its
-/// top down, so one unserved record holds up the rest: the pass stops there
-/// and `unserved` says when to ask again.
+/// Backfill the records execution needs, at most [`EXECUTION_GAP_PASS`] a
+/// pass: with `awaited`, that record and what does not read above it, which
+/// links it to the chain, however old they are; else those below the window that execution
+/// has yet to reach, lowest hole first. A hole is filled from its top down, so
+/// one unserved record holds up the rest: the pass stops there and `unserved`
+/// says when to ask again.
+#[allow(clippy::too_many_arguments)] // As the passes it is called from.
 async fn backfill_execution_gaps(
     pool: &Arc<quil_rpc::ArchiveEndpointPool>,
     clock_store: &Arc<quil_store::RocksClockStore>,
@@ -1519,6 +1736,7 @@ async fn backfill_execution_gaps(
     seed: &[u8],
     floor_frame: u64,
     cancel: &tokio_util::sync::CancellationToken,
+    awaited: Option<u64>,
     unserved: &mut Option<UnservedRecord>,
 ) {
     if unserved.as_ref().is_some_and(|record| {
@@ -1528,8 +1746,16 @@ async fn backfill_execution_gaps(
         return;
     }
     let scan = clock_store.clone();
-    let gaps = match tokio::task::spawn_blocking(move || execution_record_gaps(&scan, floor_frame))
-        .await
+    let gaps = match tokio::task::spawn_blocking(move || match awaited {
+        Some(record) if record < floor_frame || scan.get_global_frame(record).is_ok() => Vec::new(),
+        // With no record above to link it, the pass only reports it.
+        Some(record) => {
+            let above = readable_record_above(&scan, record);
+            vec![(record, above.map_or(record, |above| above - 1))]
+        }
+        None => execution_record_gaps(&scan, floor_frame),
+    })
+    .await
     {
         Ok(gaps) => gaps,
         Err(e) => {
@@ -1548,7 +1774,7 @@ async fn backfill_execution_gaps(
             first_missing = lo,
             last_missing = hi,
             from,
-            "GLOBAL execution needs frame records older than the background window; \
+            "GLOBAL execution needs frame records the background fill does not look for; \
              backfilling them from the top down"
         );
         backfill_record_gaps(
@@ -1565,14 +1791,22 @@ async fn backfill_execution_gaps(
             return;
         }
         // Key-only, on a blocking thread: the range holds up to a pass of
-        // full frames. The record above `hi` bounds the highest hole left.
+        // full frames. The record above `hi` bounds the highest hole left. An
+        // awaited range may hold records that do not decode: those are read.
         let scan = clock_store.clone();
         let left = tokio::task::spawn_blocking(move || {
+            if awaited.is_some() {
+                return (from..=hi)
+                    .rev()
+                    .find(|&n| scan.get_global_frame(n).is_err());
+            }
             scan.find_global_frame_record_gaps_within(from, hi + 1, u64::MAX)
+                .last()
+                .map(|(_, top)| *top)
         })
         .await;
         let frame = match left {
-            Ok(left) => left.last().map(|(_, top)| *top),
+            Ok(left) => left,
             Err(e) => {
                 warn!(error = %e, "execution gap scan: check of the filled range failed");
                 return;
@@ -1589,6 +1823,7 @@ async fn backfill_execution_gaps(
                 (2 * record.wait).min(EXECUTION_GAP_RETRY_MAX)
             });
         warn!(
+            executing = clock_store.get_global_materialized_cursor().unwrap_or(0) + 1,
             first_missing = lo,
             unserved = frame,
             retry_secs = wait.as_secs(),
@@ -1603,6 +1838,41 @@ async fn backfill_execution_gaps(
             retry_at: tokio::time::Instant::now() + wait,
         });
         return;
+    }
+}
+
+/// [`backfill_execution_gaps`] for each of `records`, every one on its own
+/// retry schedule (`unserved`): one that no archive serves, or that a forged
+/// application frame names, holds up no other.
+#[allow(clippy::too_many_arguments)] // As the pass it makes.
+async fn backfill_awaited_records(
+    pool: &Arc<quil_rpc::ArchiveEndpointPool>,
+    clock_store: &Arc<quil_store::RocksClockStore>,
+    frame_validate: &quil_rpc::frame_sync::FrameValidator,
+    seed: &[u8],
+    floor_frame: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+    records: Vec<u64>,
+    unserved: &mut std::collections::BTreeMap<u64, UnservedRecord>,
+) {
+    let now = tokio::time::Instant::now();
+    unserved.retain(|record, state| records.contains(record) || state.retry_at > now);
+    for record in records {
+        let mut state = unserved.remove(&record);
+        backfill_execution_gaps(
+            pool,
+            clock_store,
+            frame_validate,
+            seed,
+            floor_frame,
+            cancel,
+            Some(record),
+            &mut state,
+        )
+        .await;
+        if let Some(state) = state {
+            unserved.insert(record, state);
+        }
     }
 }
 
@@ -1655,6 +1925,7 @@ async fn gap_backfill_pass(
         &seed,
         floor_frame,
         &cancel,
+        None,
         unserved,
     )
     .await;
@@ -2340,6 +2611,7 @@ fn sequenced_ingest_hook(
     frame_prover: Arc<dyn quil_types::crypto::FrameProver>,
     prover_registry: Arc<quil_execution::SharedProverRegistry>,
     clock: Arc<dyn quil_types::store::ClockStore>,
+    records: IngestRecords,
 ) -> quil_engine::global_finalization::SequencedIngest {
     const QUIET_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     const WAIT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -2371,7 +2643,7 @@ fn sequenced_ingest_hook(
         let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
         let VouchedHeaders {
             shards: vouched,
-            unheld_anchors,
+            mut unheld_anchors,
         } = vouched_shard_headers(
             frame,
             frame_number,
@@ -2410,11 +2682,32 @@ fn sequenced_ingest_hook(
         let _ = quil_engine::archive_ingest::take_materialize_steps();
         let _ = quil_hypergraph::take_commit_timing();
         let mut missing = Vec::new();
+        // Anchors of parked frames: unverified, so fetched last.
+        let mut parked_anchors = std::collections::BTreeSet::new();
         for (address, headers) in vouched {
             let Some(&through) = headers.keys().max() else {
                 continue;
             };
-            if !ingest.materialize_through_vouched(&address, through, &headers, frame_number)? {
+            let reached =
+                match ingest.materialize_through_vouched(&address, through, &headers, frame_number)
+                {
+                    // A record this archive lacks is waited for, like a header's
+                    // anchor, not reported as an ingest failure.
+                    Err(error) => match error.missing_global_record_frame() {
+                        Some(record) if clock.get_global_clock_frame(record).is_err() => {
+                            unheld_anchors.insert(record);
+                            continue;
+                        }
+                        _ => return Err(error),
+                    },
+                    Ok(reached) => reached,
+                };
+            if !reached {
+                parked_anchors.extend(
+                    ingest
+                        .next_frame_anchor(&address)
+                        .filter(|&anchor| anchor < frame_number),
+                );
                 let held = ingest.materialized_height(&address).unwrap_or(0);
                 missing.push(format!(
                     "{}: frame {} of {through}",
@@ -2438,6 +2731,10 @@ fn sequenced_ingest_hook(
                 &quil_hypergraph::take_commit_timing(),
             );
         }
+        *records.lock().unwrap_or_else(|p| p.into_inner()) = IngestWait {
+            needed: unheld_anchors.iter().copied().collect(),
+            parked: parked_anchors.into_iter().collect(),
+        };
         if missing.is_empty() && unheld_anchors.is_empty() {
             return Ok(true);
         }
@@ -2486,8 +2783,8 @@ fn sequenced_ingest_hook(
                     ?unheld_anchors,
                     scope = "this archive",
                     until = "its GLOBAL record backfill supplies them",
-                    "GLOBAL frame waits for GLOBAL frames its shard headers anchor to, inside \
-                     its window, which this archive's clock lacks"
+                    "GLOBAL frame waits for GLOBAL frames its shard headers or their \
+                     application frames name, which this archive's clock lacks"
                 );
             }
         }
@@ -3134,6 +3431,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
     } = args;
     // Archives bring application state to each GLOBAL frame's sequenced point
     // before executing it, on every execution path below.
+    let ingest_records = IngestRecords::default();
     let sequenced_ingest = archive_mode.then(|| {
         sequenced_ingest_hook(
             app_ingest.clone(),
@@ -3141,6 +3439,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             frame_prover.clone(),
             prover_registry.clone(),
             clock_store.clone() as Arc<dyn quil_types::store::ClockStore>,
+            ingest_records.clone(),
         )
     });
     // A GLOBAL prover proposes a shard's header only once it holds the bodies
@@ -3848,6 +4147,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sync_consensus_finalized = consensus_finalized.clone();
             let sync_finalization = global_finalization.clone();
             let sync_ingest = sequenced_ingest.clone();
+            let sync_ingest_records = ingest_records.clone();
             let sync_bodies = body_availability.clone();
             let sync_fetch = body_fetch.clone();
             let sync_settlement = proof_settlement.clone();
@@ -4054,6 +4354,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         let cov = sync_cov.clone();
                         let hg = sync_hg.clone();
                         let ingest = sync_ingest.clone();
+                        let records = sync_ingest_records.clone();
                         // MAINNET-ONLY frozen-era recovery gate (see below).
                         let seed_is_mainnet = network == 0;
                         let _ = tokio::task::spawn_blocking(move || {
@@ -4121,6 +4422,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 durable_cursor = RECOVERY_FORK_FRAME;
                             }
                             m.seed_cursor(durable_cursor);
+                            // An atomic attempt starts from this root; without it
+                            // the first frame always executed in place.
+                            m.record_current_prover_root();
                             if canonical_head > durable_cursor {
                                 info!(
                                     from = durable_cursor + 1,
@@ -4130,7 +4434,18 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                      (crash between clock-head and CRDT commit)"
                                 );
                                 let mut catch_up = quil_engine::global_catch_up::CatchUp::default();
+                                let mut record_wait = RecordWait::new(Some(gap_backfill_floor(network as u32)), cs.clone(), records);
                                 for n in (durable_cursor + 1)..=canonical_head {
+                                    // The live worker waits for the record, or
+                                    // stops the node.
+                                    match record_wait.holds(&m) {
+                                        Ok(false) => {}
+                                        Ok(true) => break,
+                                        Err(error) => {
+                                            tracing::error!(frame = n, %error, "startup re-materialize stopped");
+                                            break;
+                                        }
+                                    }
                                     let frame = match cs.get_global_frame(n) {
                                         Ok(f) => f,
                                         Err(e) => {
@@ -4199,11 +4514,18 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         };
                                         match canonical_atomic_attempts(&m, &frame, catch_up.atomic_attempts()) {
                                             Some(CanonicalAttempt::Published(_) | CanonicalAttempt::Replayed) => continue,
-                                            Some(CanonicalAttempt::Unavailable(error)) => info!(
-                                                frame = n,
-                                                %error,
-                                                "startup: canonical GLOBAL frame not executable atomically; executing in place"
-                                            ),
+                                            Some(CanonicalAttempt::Unavailable(error)) => match record_wait.holds(&m) {
+                                                Ok(true) => break,
+                                                Err(error) => {
+                                                    tracing::error!(frame = n, %error, "startup re-materialize stopped");
+                                                    break;
+                                                }
+                                                Ok(false) => info!(
+                                                    frame = n,
+                                                    %error,
+                                                    "startup: canonical GLOBAL frame not executable atomically; executing in place"
+                                                ),
+                                            },
                                             None => {}
                                         }
                                     }
@@ -4585,6 +4907,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         let registry_for_merge = sync_pr.clone();
                         let finalization_for_worker = sync_finalization.clone();
                         let ingest_for_worker = sync_ingest.clone();
+                        let records_for_worker = sync_ingest_records.clone();
                         // Each pass runs on the blocking pool and beats per
                         // frame; between passes it waits with no deadline. On
                         // an archive a pass holds the ingest while it
@@ -4607,6 +4930,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             let catch_up = std::sync::Arc::new(std::sync::Mutex::new(
                                 quil_engine::global_catch_up::CatchUp::default(),
                             ));
+                            let record_wait = std::sync::Arc::new(std::sync::Mutex::new(RecordWait::new(
+                                sync_archive_mode.then(|| gap_backfill_floor(network as u32)),
+                                cs_for_worker.clone(),
+                                records_for_worker,
+                            )));
                             loop {
                                 let signal = match retry.take() {
                                     Some(delay) => match tokio::time::timeout(delay, rx.recv()).await {
@@ -4638,6 +4966,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 let shards_store_for_merge = shards_store_for_merge.clone();
                                 let registry_for_merge = registry_for_merge.clone();
                                 let catch_up = catch_up.clone();
+                                let record_wait = record_wait.clone();
                                 let pass_probe = materializer_probe.clone();
                                 let outcome = tokio::task::spawn_blocking(move || {
                                     let _installed = probe::install(pass_probe);
@@ -4651,6 +4980,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     }
                                     let _pass_end = PassEnd;
                                     let mut catch_up = catch_up.lock().unwrap_or_else(|p| p.into_inner());
+                                    let mut record_wait = record_wait.lock().unwrap_or_else(|p| p.into_inner());
                                     // The freshest GLOBAL frame this node has evidence of.
                                     // An inflated head only starts a catch-up early:
                                     // frames then execute in place, as every frame
@@ -4773,6 +5103,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         );
                                         if pipeline.is_none() && next > target {
                                             break Ok(None);
+                                        }
+                                        match record_wait.holds(&m) {
+                                            Ok(false) => {}
+                                            Ok(true) => break Ok(Some(RECORD_WAIT_POLL)),
+                                            Err(e) => break Err(e),
                                         }
                                         if let Some(pipeline) = pipeline.as_ref() {
                                             pipeline.prune_through(next - 1);
@@ -4911,6 +5246,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 }
                                                 Some(CanonicalAttempt::Replayed) => continue,
                                                 Some(CanonicalAttempt::Unavailable(error)) => {
+                                                    match record_wait.holds(&m) {
+                                                        Ok(false) => {}
+                                                        Ok(true) => break Ok(Some(RECORD_WAIT_POLL)),
+                                                        Err(e) => break Err(e),
+                                                    }
                                                     tracing::info!(
                                                         frame = frame_number,
                                                         %error,
@@ -4964,6 +5304,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 if m.boundary_held_frame().is_some() {
                                                     continue;
                                                 }
+                                                // Its mutations stay staged, so the node
+                                                // stops, for want of a record too: the
+                                                // restart waits for it with nothing staged.
                                                 break Err(e);
                                             }
                                         }
@@ -5041,14 +5384,37 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         let gap_validate = sync_frame_validate.clone();
                         let gap_cancel = sync_token.clone();
                         let seed = seed.clone();
+                        let gap_records = sync_ingest_records.clone();
                         let materializer = frame_materializer.clone();
                         let floor = gap_backfill_floor(network as u32);
                         spawner.detach("runtime-gap-backfill", async move {
                             let mut unserved = None;
+                            let mut awaited_unserved = std::collections::BTreeMap::new();
                             let mut previous = None;
+                            if let Some(m) = materializer.as_ref() {
+                                let (scan, next) = (gap_cs.clone(), m.last_materialized_frame() + 1);
+                                drop(tokio::task::spawn_blocking(move || {
+                                    report_executed_record_gaps(
+                                        &scan,
+                                        quil_execution::global_intrinsic::handoff::drain_anchor_floor_at(next),
+                                    )
+                                }));
+                            }
                             loop {
                                 if gap_cancel.is_cancelled() {
                                     return Ok(());
+                                }
+                                // A message may anchor to a frame below the cursor
+                                // and the window, where neither scan looks.
+                                if let Some(m) = materializer.as_ref() {
+                                    let records = records_to_fill(&gap_cs, m, &gap_records);
+                                    if !records.is_empty() {
+                                        backfill_awaited_records(
+                                            &gap_pool, &gap_cs, &gap_validate, &seed, floor,
+                                            &gap_cancel, records, &mut awaited_unserved,
+                                        ).await;
+                                        resume_execution(&gap_cs, m);
+                                    }
                                 }
                                 let executed = materializer.as_ref().map(|m| m.last_materialized_frame());
                                 // Scan once at startup, then only while stalled.
@@ -6403,17 +6769,18 @@ const BACKFILL_PROMOTE: &str = "record-only backfill: local candidate promote st
 /// The duty of storing a fetched record-only backfill frame.
 const BACKFILL_STORE: &str = "record-only backfill: store";
 
-/// Write a backfilled hole's record canonically for `duty`, its outcome
-/// logged bounded: a store that refuses writes fails every hole of every
-/// round. Each failed hole stays a hole and is retried, so the condition
-/// ends at the write of its highest failed frame.
+/// Write a backfilled hole's record canonically for `duty`, replacing one that
+/// does not read, and say whether it reads now. The outcome is logged bounded:
+/// a store that refuses writes fails every hole of every round. Each failed
+/// hole stays a hole and is retried, so the condition ends at the write of its
+/// highest failed frame.
 fn put_backfill_frame(
     clock_store: &quil_store::RocksClockStore,
     duty: &'static str,
     number: u64,
     frame: &quil_types::proto::global::GlobalFrame,
 ) -> bool {
-    let stored = clock_store.put_global_frame(frame, None);
+    let stored = clock_store.fill_global_frame(frame);
     quil_engine::bounded_warn::note_retry(duty, number, stored.as_ref().err());
     stored.is_ok()
 }
@@ -8082,9 +8449,10 @@ mod validation_tests {
     }
 
     // A lagging archive's fill retried one ancient hole every 3 s, from frame
-    // 257,487 up, while it fell further behind.
+    // 257,487 up, while it fell further behind. An older hole is filled only
+    // where execution needs a record in it (`execution_gap_tests`).
     #[test]
-    fn an_archive_fills_only_holes_in_the_last_two_epochs() {
+    fn the_background_scan_finds_only_holes_in_the_last_two_epochs() {
         let db = quil_store::RocksDb::open_in_memory().unwrap();
         let clock = quil_store::RocksClockStore::new(db.inner());
         let head = 10 * quil_types::consensus::epoch_length_frames();
@@ -8359,7 +8727,9 @@ mod validation_tests {
 /// writers (application ingest, the poller). `attempts` comes from
 /// [`quil_engine::global_catch_up::CatchUp::atomic_attempts`]: three near
 /// the head, none during a catch-up, where those writers made nearly every
-/// attempt fail. `None`: none was made.
+/// attempt fail; three for a frame that failed for a record
+/// ([`quil_engine::frame_materializer::FrameMaterializer::attempts_atomically_first`]).
+/// `None`: none was made.
 fn canonical_atomic_attempts(
     m: &quil_engine::frame_materializer::FrameMaterializer,
     frame: &quil_types::proto::global::GlobalFrame,
@@ -8368,6 +8738,12 @@ fn canonical_atomic_attempts(
     let limits = quil_engine::frame_materializer::GlobalParentLimits::default()
         .branch
         .for_finalized_frame();
+    let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+    let attempts = if m.attempts_atomically_first(number) {
+        attempts.max(quil_engine::global_catch_up::AT_HEAD_ATOMIC_ATTEMPTS)
+    } else {
+        attempts
+    };
     quil_engine::global_catch_up::attempt_atomically(attempts, || {
         m.materialize_canonical_atomically(frame, limits)
     })

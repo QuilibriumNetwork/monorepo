@@ -3124,6 +3124,40 @@ fn seal_drain_raise_refuses_a_held_anchor_below_it_and_admits_its_edge() {
     }
 }
 
+/// A genuine drain header whose anchor this node's store lacks is unavailable
+/// on every retry, in an error that names the frame so that an archive can
+/// fetch it; with the frame stored the same seal executes.
+#[test]
+fn seal_drain_anchor_this_store_lacks_is_named_and_executes_once_stored() {
+    for certified in [true, false] {
+        let rig = DrainRig::with_hole(DRAIN_ANCHOR, certified, Some(DRAIN_ANCHOR));
+        handoff::set_drain_anchor_raise_for_thread(Some((DRAIN_FRAME + 1, DRAIN_RAISED_FLOOR)));
+        let genuine = rig.sealed(&rig.submission, &[&rig.header]);
+        for outcome in rig.outcomes(&genuine) {
+            let error = outcome.expect_err("SD MISSING: the anchor is not held");
+            assert!(
+                matches!(error, quil_types::error::QuilError::ExecutionUnavailable(_)),
+                "SD MISSING: {error}"
+            );
+            assert_eq!(
+                error.missing_global_record_frame(),
+                Some(DRAIN_ANCHOR),
+                "SD MISSING: the error must name the frame: {error}"
+            );
+        }
+        store_global_frame(
+            &rig.fixture,
+            DRAIN_ANCHOR,
+            &drain_global_output(DRAIN_ANCHOR),
+        );
+        rig.check_setup();
+        rig.intrinsic
+            .invoke_step(DRAIN_FRAME, &genuine, &rig.fixture.state)
+            .unwrap_or_else(|error| panic!("SD MISSING: must execute once stored: {error}"));
+        handoff::set_drain_anchor_raise_for_thread(None);
+    }
+}
+
 /// Before the raise's frame every build agrees as before: a genuine header
 /// under the raised floor executes, and an anchor in a hole stays unavailable.
 #[test]

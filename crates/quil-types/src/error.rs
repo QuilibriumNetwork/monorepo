@@ -143,7 +143,30 @@ pub enum QuilError {
     RepeatedTimeout(String),
 }
 
+/// What precedes the number of a missing GLOBAL frame in
+/// [`QuilError::missing_global_record`], and what follows it.
+const MISSING_GLOBAL_RECORD: (&str, &str) = ("anchored global frame ", " unavailable");
+
 impl QuilError {
+    /// `reader` needs the record of GLOBAL frame `frame`, which this node
+    /// lacks. An archive fetches the record this names
+    /// ([`Self::missing_global_record_frame`]).
+    pub fn missing_global_record(reader: &str, frame: u64) -> Self {
+        let (before, after) = MISSING_GLOBAL_RECORD;
+        Self::ExecutionUnavailable(format!("{reader}: {before}{frame}{after}"))
+    }
+
+    /// The GLOBAL frame whose missing record made this error, as
+    /// [`Self::missing_global_record`] names it.
+    pub fn missing_global_record_frame(&self) -> Option<u64> {
+        let Self::ExecutionUnavailable(reason) = self else {
+            return None;
+        };
+        let (before, after) = MISSING_GLOBAL_RECORD;
+        let (_, rest) = reason.split_once(before)?;
+        rest.split_once(after)?.0.parse().ok()
+    }
+
     /// A local infrastructure/backend failure is not evidence against the
     /// transaction. Callers must propagate it before advancing frame state.
     pub fn is_execution_unavailable(&self) -> bool {
@@ -238,3 +261,24 @@ impl QuilError {
 }
 
 pub type Result<T> = std::result::Result<T, QuilError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_global_record_names_its_frame() {
+        let error = QuilError::missing_global_record("storage beacon", 861_840);
+        assert!(error.is_execution_unavailable());
+        assert_eq!(error.missing_global_record_frame(), Some(861_840));
+        let wrapped = QuilError::ExecutionUnavailable(format!("frame 7: {error}"));
+        assert_eq!(wrapped.missing_global_record_frame(), Some(861_840));
+        for other in [
+            QuilError::ExecutionUnavailable("backend stopped".into()),
+            QuilError::ExecutionUnavailable("anchored global frame x unavailable".into()),
+            QuilError::InvalidArgument("anchored global frame 5 unavailable".into()),
+        ] {
+            assert_eq!(other.missing_global_record_frame(), None);
+        }
+    }
+}

@@ -176,6 +176,9 @@ struct GlobalFrameMemory {
     loads: [Mutex<()>; 32],
     writes: Mutex<()>,
     writer_hold: Mutex<WriterHoldLog>,
+    /// Heights whose record did not read after
+    /// [`RocksClockStore::fill_global_frame`] replaced it.
+    unrepaired: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 /// A hold of the GLOBAL frame writer lock this long is reported, as it stalls
@@ -586,17 +589,8 @@ impl RocksClockStore {
         frame: &global::GlobalFrame,
         txn: Option<&dyn store::Transaction>,
     ) -> Result<()> {
-        let header = frame
-            .header
-            .as_ref()
-            .ok_or_else(|| QuilError::InvalidArgument("frame has no header".into()))?;
-
+        let header = Self::storable_header(frame)?;
         let frame_number = header.frame_number;
-        if frame.requests.len() > usize::from(u16::MAX) + 1 {
-            return Err(QuilError::InvalidArgument(
-                "too many GLOBAL request bundles".into(),
-            ));
-        }
         let header_bytes = header.encode_to_vec();
         let Some(t) = txn else {
             return self.put_standalone_global_frame(frame, frame_number, &header_bytes);
@@ -655,6 +649,116 @@ impl RocksClockStore {
             t.set(&earliest_key, &frame_number.to_be_bytes())?;
         }
         Ok(())
+    }
+
+    /// Store `frame`, whole and checked by the caller, where its record is
+    /// missing or does not read. An upsert reads the stored request rows and
+    /// keeps those beyond the frame's own, so damaged ones would outlive it:
+    /// the record is replaced instead. One that reads is upserted.
+    ///
+    /// Success means that the record reads. Where it still does not, as a
+    /// damaged table block can hold rows of its neighbours too, the height is
+    /// kept for [`Self::unrepaired_global_frame`].
+    pub fn fill_global_frame(&self, frame: &global::GlobalFrame) -> Result<()> {
+        let height = Self::storable_header(frame)?.frame_number;
+        match self.read_global_frame(height) {
+            Ok(_) => return self.put_global_frame(frame, None),
+            // Request rows can outlive their header.
+            Err(QuilError::NotFound(_)) => {
+                if self.put_global_frame(frame, None).is_ok()
+                    && self.read_global_frame(height).is_ok_and(|s| s == *frame)
+                {
+                    return Ok(());
+                }
+            }
+            Err(_) => {}
+        }
+        self.replace_global_frame(frame)?;
+        let read = self.read_global_frame(height);
+        let mut unrepaired = self.global_memory.unrepaired.lock().unwrap();
+        match read {
+            Ok(_) => {
+                unrepaired.remove(&height);
+                Ok(())
+            }
+            Err(error) => {
+                unrepaired.insert(height);
+                Err(QuilError::Store(format!(
+                    "the record of GLOBAL frame {height} was replaced and still does not read: \
+                     {error}"
+                )))
+            }
+        }
+    }
+
+    /// The lowest GLOBAL frame from `from` up whose record
+    /// [`Self::fill_global_frame`] replaced and that still does not read, and
+    /// why: another fill will not help.
+    pub fn unrepaired_global_frame(&self, from: u64) -> Option<(u64, QuilError)> {
+        let mut unrepaired = self.global_memory.unrepaired.lock().unwrap();
+        while let Some(&height) = unrepaired.range(from..).next() {
+            match self.read_global_frame(height) {
+                Err(error) if !matches!(error, QuilError::NotFound(_)) => {
+                    return Some((height, error));
+                }
+                _ => unrepaired.remove(&height),
+            };
+        }
+        None
+    }
+
+    /// Replace all that is stored of `frame`'s record, its header and every
+    /// request row of its height, in one write that reads none of it.
+    fn replace_global_frame(&self, frame: &global::GlobalFrame) -> Result<()> {
+        let header = Self::storable_header(frame)?;
+        let height = header.frame_number;
+        let _writes = self.global_memory.lock_writes("GLOBAL frame replacement");
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.delete_range(
+            encoding::clock_global_frame_request_key(height, 0),
+            Self::request_rows_end(height),
+        );
+        for (i, request) in frame.requests.iter().enumerate() {
+            let key = encoding::clock_global_frame_request_key(height, i as u16);
+            batch.put(key, request.encode_to_vec());
+        }
+        batch.put(
+            encoding::clock_global_frame_key(height),
+            header.encode_to_vec(),
+        );
+        // An index that does not read stays as it is.
+        let latest = encoding::clock_global_latest_index();
+        if let Ok(stored) = self.db.get(&latest) {
+            if Self::decode_u64_index(stored).is_none_or(|n| height > n) {
+                batch.put(latest, height.to_be_bytes());
+            }
+        }
+        let earliest = encoding::clock_global_earliest_index();
+        if let Ok(stored) = self.db.get(&earliest) {
+            if Self::decode_u64_index(stored).is_none_or(|n| height < n) {
+                batch.put(earliest, height.to_be_bytes());
+            }
+        }
+        self.db
+            .lock_writes()
+            .and_then(|mut guard| guard.write_global_frame(batch, height))
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        self.global_memory.write_cache().invalidate_height(height);
+        Ok(())
+    }
+
+    /// `frame`'s header, if its record can be stored.
+    fn storable_header(frame: &global::GlobalFrame) -> Result<&global::GlobalFrameHeader> {
+        let header = frame
+            .header
+            .as_ref()
+            .ok_or_else(|| QuilError::InvalidArgument("frame has no header".into()))?;
+        if frame.requests.len() > usize::from(u16::MAX) + 1 {
+            return Err(QuilError::InvalidArgument(
+                "too many GLOBAL request bundles".into(),
+            ));
+        }
+        Ok(header)
     }
 
     #[track_caller]
@@ -1005,12 +1109,17 @@ impl RocksClockStore {
     fn request_read_options(height: u64) -> rocksdb::ReadOptions {
         let mut options = rocksdb::ReadOptions::default();
         options.set_iterate_lower_bound(encoding::clock_global_frame_request_key(height, 0));
+        options.set_iterate_upper_bound(Self::request_rows_end(height));
+        options
+    }
+
+    /// The exclusive end of the request rows of `height`.
+    fn request_rows_end(height: u64) -> Vec<u8> {
         let mut end = encoding::clock_global_frame_request_key(height, u16::MAX);
         // RocksDB excludes the upper bound. Include the last u16 index, even
         // at height u64::MAX where advancing the height would overflow.
         end.push(0);
-        options.set_iterate_upper_bound(end);
-        options
+        end
     }
 
     fn read_frame_requests(
@@ -1311,6 +1420,92 @@ mod tests {
                 ..Default::default()
             }),
             requests: vec![global::MessageBundle::default()],
+        }
+    }
+
+    /// Request row `index` of `height`, as stored.
+    fn request_row(s: &RocksClockStore, height: u64, index: u16) -> Option<Vec<u8>> {
+        let key = encoding::clock_global_frame_request_key(height, index);
+        s.db.get(key).unwrap()
+    }
+
+    fn set_request_row(s: &RocksClockStore, height: u64, index: u16, row: &[u8]) {
+        let key = encoding::clock_global_frame_request_key(height, index);
+        s.db.put(key, row).unwrap();
+    }
+
+    /// A record that does not read is replaced whole, whatever is stored of
+    /// it, and no other height's rows are.
+    #[test]
+    fn a_fill_replaces_a_record_that_does_not_read() {
+        for header_stored in [true, false] {
+            let s = test_db();
+            s.warm_global_frame_cache().unwrap();
+            for n in 1..=3 {
+                s.put_global_frame(&cached_frame(n), None).unwrap();
+            }
+            for surplus in [1, 7, u16::MAX] {
+                set_request_row(&s, 2, surplus, &[0xff; 12]);
+            }
+            s.global_memory.write_cache().invalidate_height(2);
+            if !header_stored {
+                s.db.delete(encoding::clock_global_frame_key(2)).unwrap();
+            }
+            let others = [request_row(&s, 1, 0), request_row(&s, 3, 0)];
+            assert!(s.get_global_frame(2).is_err(), "setup: frame 2 reads");
+            s.fill_global_frame(&cached_frame(2))
+                .expect("fill_kept_the_surplus_rows");
+            assert_eq!(s.get_global_frame(2).unwrap(), cached_frame(2));
+            assert_eq!(request_row(&s, 2, u16::MAX), None);
+            assert_eq!([request_row(&s, 1, 0), request_row(&s, 3, 0)], others);
+            assert!(s.unrepaired_global_frame(0).is_none());
+            assert_eq!(s.get_latest_frame_number(), Some(3));
+            assert_eq!(s.get_earliest_frame_number(), Some(1));
+        }
+    }
+
+    /// Filled where a record reads, the rows beyond the frame's own stay, as
+    /// any upsert leaves them.
+    #[test]
+    fn a_fill_leaves_the_rows_of_a_record_that_reads() {
+        let s = test_db();
+        s.put_global_frame(&cached_frame(2), None).unwrap();
+        let row = global::MessageBundle::default().encode_to_vec();
+        set_request_row(&s, 2, 5, &row);
+        s.fill_global_frame(&cached_frame(2)).unwrap();
+        assert_eq!(
+            request_row(&s, 2, 5),
+            Some(row),
+            "fill_dropped_a_readable_row"
+        );
+    }
+
+    /// A damaged table block that holds only the record's own rows is out of
+    /// the replaced record's way. One that holds a row of the next height too
+    /// is not: the fill says so, until the record reads.
+    #[test]
+    fn a_fill_says_whether_the_record_reads_over_a_damaged_block() {
+        use crate::test_damage::{flip_in_table, noise};
+        for shared in [false, true] {
+            let s = test_db();
+            let row = noise(57, 64);
+            s.put_global_frame(&cached_frame(2), None).unwrap();
+            s.db.flush().unwrap();
+            set_request_row(&s, 2, 1, &row);
+            if shared {
+                set_request_row(&s, 3, 0, &noise(58, 64));
+            }
+            s.db.flush().unwrap();
+            flip_in_table(s.db.path(), &row);
+            assert!(s.get_global_frame(2).is_err(), "setup: frame 2 reads");
+            let filled = s.fill_global_frame(&cached_frame(2));
+            assert_eq!(filled.is_err(), shared, "fill_misreports: {filled:?}");
+            let named = s.unrepaired_global_frame(1).map(|(height, _)| height);
+            assert_eq!(named, shared.then_some(2));
+            assert!(s.unrepaired_global_frame(3).is_none());
+            flip_in_table(s.db.path(), &row);
+            assert_eq!(s.get_global_frame(2).unwrap(), cached_frame(2));
+            assert!(s.unrepaired_global_frame(1).is_none(), "kept once it reads");
         }
     }
 

@@ -480,6 +480,9 @@ pub struct FrameMaterializer {
     execution_counters: crate::global_catch_up::ExecutionCounters,
     /// Registry catch-ups failed in a row, to bound their warnings.
     registry_catch_up_failures: AtomicU64,
+    /// The last finalized frame whose execution failed for want of an older
+    /// GLOBAL frame's record, and that older frame.
+    missing_record: std::sync::Mutex<Option<(u64, u64)>>,
 }
 
 /// Frame at and after which inactive-prover eviction actually mutates
@@ -670,6 +673,7 @@ impl FrameMaterializer {
             shard_size_source: None,
             execution_counters: Default::default(),
             registry_catch_up_failures: AtomicU64::new(0),
+            missing_record: Default::default(),
         }
     }
 
@@ -774,6 +778,48 @@ impl FrameMaterializer {
     /// Materialize a finalized global frame — apply all its transactions
     /// to local state.
     pub fn materialize(
+        &self,
+        frame: &quil_types::proto::global::GlobalFrame,
+    ) -> Result<MaterializeResult> {
+        let result = self.materialize_in_place(frame);
+        if let (Err(error), Some(header)) = (&result, &frame.header) {
+            self.note_missing_record(header.frame_number, error);
+            self.mark_missing_record(header.frame_number);
+        }
+        result
+    }
+
+    /// Remember the record `error` says frame `number` failed for.
+    fn note_missing_record(&self, number: u64, error: &QuilError) {
+        if let Some(missing) = error.missing_global_record_frame() {
+            *self.missing_record.lock().unwrap() = Some((number, missing));
+        }
+    }
+
+    /// The finalized frame that waits to execute for want of an older GLOBAL
+    /// frame's record, and that older frame, while this node still cannot read
+    /// it: it lacks the record, or holds one that does not decode. Every retry
+    /// fails until it can, and nothing but the failure says that the record is
+    /// needed: a message may anchor far below the cursor.
+    pub fn awaited_record(&self) -> Option<(u64, u64)> {
+        let (number, missing) = (*self.missing_record.lock().unwrap())?;
+        (number > self.last_materialized_frame()
+            && missing < number
+            && self.clock_store.get_global_clock_frame(missing).is_err())
+        .then_some((number, missing))
+    }
+
+    /// Whether frame `number` failed for want of a record. It may need more
+    /// of them, so it is attempted atomically first, even in a catch-up: a
+    /// failure in place leaves staged mutations that only a restart discards.
+    pub fn attempts_atomically_first(&self, number: u64) -> bool {
+        self.missing_record
+            .lock()
+            .unwrap()
+            .is_some_and(|(failed, _)| failed == number)
+    }
+
+    fn materialize_in_place(
         &self,
         frame: &quil_types::proto::global::GlobalFrame,
     ) -> Result<MaterializeResult> {
@@ -3460,6 +3506,13 @@ impl FrameMaterializer {
         self.hypergraph.record_prover_root(frame, root);
     }
 
+    /// Whether [`Self::frozen_era_skip`] skips `frame_number`, which then
+    /// needs no record.
+    pub fn skips_frozen_era(&self, frame_number: u64) -> bool {
+        self.frozen_era_recovery_enabled
+            && (FROZEN_ERA_RECOVERY_START..FROZEN_ERA_RECOVERY_CUTOFF).contains(&frame_number)
+    }
+
     /// Advance the cursor past a MISSING frozen-era frame record (flag-day
     /// recovery). Every frame in `[FROZEN_ERA_RECOVERY_START..CUTOFF)` is a no-op
     /// that changes NO state, so a missing/unreadable record is harmless: skipping
@@ -3474,9 +3527,7 @@ impl FrameMaterializer {
             QuilError::ExecutionUnavailable("materializer frame lock poisoned".into())
         })?;
         self.ensure_no_pending_execution()?;
-        if !self.frozen_era_recovery_enabled
-            || !(FROZEN_ERA_RECOVERY_START..FROZEN_ERA_RECOVERY_CUTOFF).contains(&frame_number)
-        {
+        if !self.skips_frozen_era(frame_number) {
             return Err(QuilError::InvalidArgument(format!(
                 "frozen_era_skip({frame_number}): outside recovery range or disabled"
             )));
