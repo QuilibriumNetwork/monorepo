@@ -57,6 +57,7 @@ pub async fn install(
     let source = release_source::active(source)?;
     let _lock = lock_node_updates(&system::update_lock_path())?;
     let version = resolve_version(version, &source).await?;
+    super::service::check_install_user()?;
     println!("Installing Quilibrium node {version}...");
     let installed = release::download_and_install(
         &source,
@@ -99,10 +100,18 @@ pub async fn update(
 
 /// What `node update` does once `version` is installed at `path`
 /// (`fresh`: by this run): with `restart`, restart the node service only
-/// if it runs ([`restart_after_update`]).
+/// if it runs ([`restart_after_update`]). A release an earlier run
+/// installed may still await its restart, if that one failed: then restart
+/// a service that runs another file ([`super::service::restart_if_outdated`]).
 fn finish_update(fresh: bool, path: &Path, restart: bool, version: &str) -> anyhow::Result<()> {
     if !fresh {
         println!("Node {version} is already installed; nothing to update");
+        if restart {
+            let found = super::service::restart_if_outdated(path)?;
+            if let Some(line) = outdated_line(&found, version) {
+                println!("{line}");
+            }
+        }
         return Ok(());
     }
     println!("Updated node to {}", path.display());
@@ -111,6 +120,25 @@ fn finish_update(fresh: bool, path: &Path, restart: bool, version: &str) -> anyh
         println!("{line}");
     }
     Ok(())
+}
+
+/// What `node update --restart` says of the service it `found` when
+/// `version` was installed already; nothing when all is as it should be.
+fn outdated_line(found: &super::service::Outdated, version: &str) -> Option<String> {
+    use super::service::Outdated;
+    match found {
+        Outdated::Stopped | Outdated::Current => None,
+        Outdated::Restarted(ran) => Some(format!(
+            "The node service still ran {}; restarted it on node {version}",
+            ran.display()
+        )),
+        Outdated::StartsOther(runs) => Some(format!(
+            "The node service runs {}, not the linked node {version}, and its service file does \
+             not start {}: not restarted",
+            runs.display(),
+            system::default_node_symlink_path().display()
+        )),
+    }
 }
 
 /// The service step of `node update` after a fresh install: with
@@ -150,7 +178,23 @@ pub fn link(version: Option<&str>) -> anyhow::Result<()> {
         &owner_and_mode,
     )?;
     println!("Linked {} → {}", link.display(), bin_path.display());
+    if let Some(note) = auto_update_note(&current_crontab(), &version) {
+        println!("{note}");
+    }
     Ok(())
+}
+
+/// What `node link` says when `crontab` holds the auto-update job, whose
+/// next run links the latest release again, undoing a rollback to
+/// `version`.
+fn auto_update_note(crontab: &str, version: &str) -> Option<String> {
+    let runs = |l: &str| l.contains(CRON_MARKER) && !l.trim_start().starts_with('#');
+    crontab.lines().any(runs).then(|| {
+        format!(
+            "Auto-update is on: within 10 minutes it links the latest release again, if that is \
+             not {version}. To stay on {version}, run 'sudo qclient node auto-update disable'"
+        )
+    })
 }
 
 /// Point `link` at the installed release `bin_path` (of `version`) only if
@@ -525,44 +569,216 @@ mod tests {
         assert_eq!(untouched.unwrap(), None);
     }
 
+    /// The service manager's commands and `sudo`, `tee`, stubbed first on
+    /// PATH: each logs its name and arguments, and `sudo` runs the rest.
+    /// The service runs as process `pid`, started from `program`.
+    #[cfg(unix)]
+    struct ServiceManager(tempfile::TempDir);
+
+    #[cfg(unix)]
+    impl ServiceManager {
+        fn new(active: bool, pid: u32, program: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            // Beside the test binary, which runs from there: a temporary
+            // directory may be mounted without exec.
+            let exe = std::env::current_exe().unwrap();
+            let tmp = tempfile::TempDir::new_in(exe.parent().unwrap()).unwrap();
+            let script = format!(
+                "#!/bin/sh\n\
+                 dir='{dir}'\n\
+                 echo \"${{0##*/}} $*\" >> \"$dir/log\"\n\
+                 case \"${{0##*/}} $1\" in\n\
+                 'sudo '*) exec \"$@\" ;;\n\
+                 'tee '*) cat >> \"$dir/written\" ;;\n\
+                 'systemctl is-active') exit {inactive} ;;\n\
+                 'systemctl show') echo 'MainPID={pid}'\n\
+                 echo 'ExecStart={{ path={program} ; argv[]={program} --config c ; }}' ;;\n\
+                 'launchctl print') [ {inactive} = 0 ] || exit 113\n\
+                 printf 'system/x = {{\\n\\tstate = running\\n\\tprogram = {program}\\n'\n\
+                 printf '\\tpid = {pid}\\n}}\\n' ;;\n\
+                 'systemctl try-restart'|'launchctl kickstart')\n\
+                 if [ -e \"$dir/fail\" ]; then rm \"$dir/fail\"; exit 1; fi ;;\n\
+                 esac\n",
+                dir = tmp.path().display(),
+                inactive = if active { 0 } else { 3 },
+                program = program.display(),
+            );
+            for name in ["sudo", "tee", "systemctl", "launchctl"] {
+                let path = tmp.path().join(name);
+                std::fs::write(&path, &script).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self(tmp)
+        }
+
+        /// Make the next restart of the service fail.
+        fn fail_next_restart(&self) {
+            std::fs::write(self.0.path().join("fail"), b"").unwrap();
+        }
+
+        /// Run `step` with the stubs on PATH.
+        fn run<T>(&self, step: impl FnOnce() -> T) -> T {
+            static PATH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = PATH.lock().unwrap_or_else(|e| e.into_inner());
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs = vec![self.0.path().to_path_buf()];
+            dirs.extend(std::env::split_paths(&path));
+            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+            let done = step();
+            std::env::set_var("PATH", path);
+            done
+        }
+
+        /// The commands run so far, one per line.
+        fn ran(&self) -> Vec<String> {
+            let log = std::fs::read_to_string(self.0.path().join("log")).unwrap_or_default();
+            log.lines().map(String::from).collect()
+        }
+
+        /// How many of them restart the service.
+        fn restarts(&self) -> usize {
+            let restart = |l: &&String| {
+                l.starts_with("systemctl try-restart ") || l.starts_with("launchctl kickstart ")
+            };
+            self.ran().iter().filter(restart).count()
+        }
+
+        /// What was written through `tee`.
+        fn written(&self) -> String {
+            std::fs::read_to_string(self.0.path().join("written")).unwrap_or_default()
+        }
+    }
+
     /// `node update --restart` on a stopped node runs the service state
-    /// query alone, through the service manager itself (a `sudo` on PATH
-    /// that logs its arguments and answers "stopped"): an unconditional
+    /// query alone, through the service manager itself: an unconditional
     /// restart there would start a node its operator stopped.
     #[cfg(unix)]
     #[test]
     fn update_restart_leaves_a_stopped_node_stopped() {
-        use std::os::unix::fs::PermissionsExt;
-        // Beside the test binary, which runs from there: a temporary
-        // directory may be mounted without exec.
-        let exe = std::env::current_exe().unwrap();
-        let tmp = tempfile::TempDir::new_in(exe.parent().unwrap()).unwrap();
-        let log = tmp.path().join("sudo.log");
-        let sudo = tmp.path().join("sudo");
-        std::fs::write(
-            &sudo,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n\
-                 'systemctl is-active') exit 3 ;;\n'launchctl print') exit 113 ;;\nesac\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut dirs = vec![tmp.path().to_path_buf()];
-        dirs.extend(std::env::split_paths(&path));
-        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
-        let done = finish_update(true, Path::new("/opt/node"), true, "2.1.0.26");
-        std::env::set_var("PATH", path);
-        let ran = std::fs::read_to_string(&log).unwrap_or_default();
-        let lines: Vec<&str> = ran.lines().collect();
+        for fresh in [true, false] {
+            let manager = ServiceManager::new(false, 0, Path::new("/opt/node"));
+            let done =
+                manager.run(|| finish_update(fresh, Path::new("/opt/node"), true, "2.1.0.26"));
+            let mut ran = manager.ran();
+            ran.retain(|l| !l.starts_with("sudo "));
+            assert!(
+                done.is_ok()
+                    && (ran.len() == 1 || !fresh)
+                    && ran.iter().all(|l| l.starts_with("systemctl is-active ")
+                        || l.starts_with("launchctl print ")),
+                "update_started_a_stopped_node: fresh {fresh}, {done:?}, ran {ran:?}"
+            );
+        }
+    }
+
+    /// The release an update installed, linked as the service's program,
+    /// in a new directory.
+    #[cfg(unix)]
+    fn linked_release() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let release = tmp.path().join("node-2.1.0.26");
+        std::fs::write(&release, b"release").unwrap();
+        let link = tmp.path().join("quilibrium-node");
+        std::os::unix::fs::symlink(&release, &link).unwrap();
+        (tmp, release, link)
+    }
+
+    /// An update whose restart failed has linked its release, so the next
+    /// run finds it installed; that run restarts the service, which still
+    /// runs the old one (here this test's own process).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restart_is_made_up_by_the_next_update() {
+        let (_tmp, release, link) = linked_release();
+        let manager = ServiceManager::new(true, std::process::id(), &link);
+        manager.fail_next_restart();
+        let first = manager.run(|| finish_update(true, &release, true, "2.1.0.26"));
+        assert!(first.is_err() && manager.restarts() == 1, "{first:?}");
+        let second = manager.run(|| finish_update(false, &release, true, "2.1.0.26"));
         assert!(
-            done.is_ok()
-                && lines.len() == 1
-                && (lines[0].starts_with("systemctl is-active ")
-                    || lines[0].starts_with("launchctl print ")),
-            "update_started_a_stopped_node: {done:?}, ran {lines:?}"
+            second.is_ok() && manager.restarts() == 2,
+            "restart_still_owed: {second:?}, ran {:?}",
+            manager.ran()
+        );
+    }
+
+    /// Auto-update runs `node update --restart` every 10 minutes: a service
+    /// that runs the linked release is not restarted, nor one whose own
+    /// service file starts another program, which a restart would not
+    /// change.
+    #[cfg(unix)]
+    #[test]
+    fn a_service_a_restart_would_not_change_is_left_alone() {
+        let exe = std::env::current_exe().unwrap();
+        let (_tmp, release, _link) = linked_release();
+        for (linked, program, case) in [
+            (&exe, &exe, "linked_release_restarted"),
+            (&release, &exe, "other_program_restarted"),
+        ] {
+            let manager = ServiceManager::new(true, std::process::id(), program);
+            let done = manager.run(|| finish_update(false, linked, true, "2.1.0.26"));
+            assert!(
+                done.is_ok() && manager.restarts() == 0,
+                "{case}: {done:?}, ran {:?}",
+                manager.ran()
+            );
+        }
+    }
+
+    /// Without `--restart`, an update that finds its release installed
+    /// does not touch the service.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_without_restart_leaves_the_service() {
+        let (_tmp, release, link) = linked_release();
+        let manager = ServiceManager::new(true, std::process::id(), &link);
+        manager
+            .run(|| finish_update(false, &release, false, "2.1.0.26"))
+            .unwrap();
+        assert!(manager.ran().is_empty(), "{:?}", manager.ran());
+    }
+
+    /// `node link` says that auto-update will undo it, and how to stop
+    /// that, only while the job is in the crontab.
+    #[test]
+    fn link_names_the_auto_update_that_undoes_it() {
+        let job = cron_entry(Path::new("/q/current"));
+        let note = auto_update_note(&format!("MAILTO=op\n{job}\n"), "2.1.0.25");
+        let note = note.expect("rollback_undone_unsaid");
+        assert!(
+            note.contains("2.1.0.25") && note.contains("'sudo qclient node auto-update disable'"),
+            "{note}"
+        );
+        assert_eq!(auto_update_note("MAILTO=op\n", "2.1.0.25"), None);
+        assert_eq!(auto_update_note(&format!("#{job}\n"), "2.1.0.25"), None);
+    }
+
+    /// Reading the service's state on Linux takes no root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn status_runs_without_sudo() {
+        let manager = ServiceManager::new(true, 0, Path::new("/opt/node"));
+        manager
+            .run(|| super::super::service::run("status"))
+            .unwrap();
+        assert_eq!(
+            manager.ran(),
+            ["systemctl status quilibrium-node"],
+            "status_through_sudo"
+        );
+    }
+
+    /// From a root shell with no sudo user, `node service install` writes
+    /// nothing: the unit would run the node as root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_shell_installs_no_root_unit() {
+        let manager = ServiceManager::new(false, 0, Path::new("/opt/node"));
+        let done = manager.run(|| super::super::service::install_systemd("root"));
+        assert!(
+            done.is_err() && manager.ran().is_empty(),
+            "root_unit_written: {done:?}, {}",
+            manager.written()
         );
     }
 
