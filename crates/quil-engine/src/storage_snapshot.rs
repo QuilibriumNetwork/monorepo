@@ -5406,6 +5406,17 @@ pub(crate) mod tests {
         stall: std::time::Duration,
         done: &dyn Fn() -> bool,
     ) -> std::result::Result<(), String> {
+        wait_on_state(lanes, &|| lanes_state(lanes), stall, done)
+    }
+
+    /// [`wait_on_lanes`], with what must change for `lanes` to make progress
+    /// read by `state`.
+    fn wait_on_state(
+        lanes: &[&[u8]],
+        state: &dyn Fn() -> String,
+        stall: std::time::Duration,
+        done: &dyn Fn() -> bool,
+    ) -> std::result::Result<(), String> {
         let mut progress = Progress {
             state: String::new(),
             since: std::time::Instant::now(),
@@ -5418,7 +5429,7 @@ pub(crate) mod tests {
             if done() {
                 return Ok(());
             }
-            let state = lanes_state(lanes);
+            let state = state();
             if idle {
                 return Err(format!("the lanes ended without it: {state}"));
             }
@@ -5427,6 +5438,70 @@ pub(crate) mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// Wait until no job runs or is queued in `lanes`, as long as they make
+    /// progress, and panic with what they do once they make none. Unlike
+    /// [`wait_on_lanes`], the CPU time its jobs use is progress too: a proof
+    /// or a sector's repair reports nothing while it runs. A job that
+    /// computes for ever is left to nextest's limit.
+    #[track_caller]
+    pub(crate) fn lanes_end(lanes: &[&[u8]]) {
+        let idle = || {
+            lanes
+                .iter()
+                .all(|lane| crate::storage_jobs::lane_state(lane).is_none())
+        };
+        if let Err(state) = wait_on_state(lanes, &|| working_state(lanes), LANES_STALL, &idle) {
+            panic!("the storage jobs did not end: {state}");
+        }
+    }
+
+    /// [`lanes_state`], and the CPU time the process used outside the thread
+    /// asking, whose polls are no progress. In whole seconds: a job that only
+    /// polls for what it waits on uses far less than one in [`LANES_STALL`].
+    fn working_state(lanes: &[&[u8]]) -> String {
+        let cpu = cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID)
+            .saturating_sub(cpu_time(libc::CLOCK_THREAD_CPUTIME_ID));
+        format!("{}, {} CPU s used", lanes_state(lanes), cpu.as_secs())
+    }
+
+    /// The CPU time `clock` counts: the process's or the calling thread's.
+    fn cpu_time(clock: libc::clockid_t) -> std::time::Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes only the timespec it is given.
+        assert_eq!(unsafe { libc::clock_gettime(clock, &mut now) }, 0);
+        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
+    /// A job that computes is progress to [`lanes_end`], though its lane,
+    /// leaves and memory stay as they are.
+    #[test]
+    fn a_job_that_computes_is_progress() {
+        use std::time::Duration;
+        let lane = b"test lane: computes".as_slice();
+        let (start, started) = std::sync::mpsc::channel::<()>();
+        let (computed, told) = std::sync::mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        crate::storage_jobs::spawn(lane, "computing job", move || {
+            let _ = started.recv();
+            while cpu_time(libc::CLOCK_THREAD_CPUTIME_ID) < Duration::from_secs(2) {
+                std::hint::spin_loop();
+            }
+            let _ = computed.send(());
+            let _ = held.recv();
+            Ok(())
+        });
+        let before = working_state(&[lane]);
+        start.send(()).unwrap();
+        told.recv().unwrap();
+        let after = working_state(&[lane]);
+        drop(release);
+        lanes_end(&[lane]);
+        assert_ne!(before, after, "a job's 2 s of computing are no progress");
     }
 
     /// Lanes that go on changing are waited on however long they take in
