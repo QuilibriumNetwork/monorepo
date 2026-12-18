@@ -1156,12 +1156,15 @@ mod tests {
     }
 
     /// A GLOBAL frame from prover `[1; 32]` (the test's allowlist) or not,
-    /// carrying a legacy aggregate signature or none.
+    /// carrying a legacy aggregate signature or none. Its header commits to
+    /// requests (a `requests_root` not all zero), so without them it is the
+    /// header alone.
     fn anchor(number: u64, allowed: bool, signed: bool) -> GlobalFrame {
         use quil_types::proto::keys::{Bls48581AggregateSignature, Bls48581g2PublicKey};
         GlobalFrame {
             header: Some(GlobalFrameHeader {
                 frame_number: number,
+                requests_root: vec![7; 64],
                 prover: vec![if allowed { 1 } else { 2 }; 32],
                 public_key_signature_bls48581: signed.then(|| Bls48581AggregateSignature {
                     public_key: Some(Bls48581g2PublicKey {
@@ -1194,6 +1197,18 @@ mod tests {
         }
     }
 
+    /// GLOBAL frame 100, whole: this node's head in [`anchor_service`].
+    fn head() -> GlobalFrame {
+        let mut frame = anchor(100, true, true);
+        frame
+            .requests
+            .push(quil_types::proto::global::MessageBundle {
+                timestamp: 100,
+                ..Default::default()
+            });
+        frame
+    }
+
     /// This node's anchor fetch from one plaintext archive serving `archive`,
     /// with GLOBAL frame 100 as this node's head; the guards keep the stores.
     async fn anchor_service<L: quil_rpc::global_service::FrameLookup + Send + Sync + 'static>(
@@ -1222,9 +1237,7 @@ mod tests {
         let clock_dir = tempfile::tempdir().unwrap();
         let clock_db = quil_store::RocksDb::open(clock_dir.path()).unwrap();
         let clock = Arc::new(quil_store::RocksClockStore::new(clock_db.inner()));
-        clock
-            .put_global_frame(&anchor(100, true, true), None)
-            .unwrap();
+        clock.put_global_frame(&head(), None).unwrap();
         let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
             std::time::Duration::from_secs(60),
         ));
@@ -1283,7 +1296,7 @@ mod tests {
         }
         assert_eq!(
             service.global_anchor(100).await.unwrap(),
-            anchor(100, true, true),
+            head(),
             "held frames are served"
         );
         assert_eq!(clock.get_latest_frame_number(), Some(100));
@@ -1448,6 +1461,49 @@ mod tests {
         let reads = read();
         assert_eq!(service.global_anchor(40).await.unwrap(), linked(40, false));
         assert_eq!(read(), reads, "served again without a read");
+    }
+
+    /// A worker's anchor fetched through this node's source and stored in
+    /// this node's clock store, as a thread worker does, is its header: at
+    /// the request-retention boundary, and with no boundary at all, it is
+    /// never read as a whole frame there, so neither a peer nor the gap
+    /// backfill takes it for one. Its header still reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_anchor_is_never_stored_as_a_whole_frame() {
+        for keep in [Some(60), None] {
+            let headers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (service, clock, _stores) = anchor_service(HeaderArchive(headers)).await;
+            if let Some(keep) = keep {
+                assert_eq!(
+                    clock
+                        .prune_global_frame_requests(keep)
+                        .unwrap()
+                        .retained_from,
+                    Some(40)
+                );
+            }
+            let cell = Arc::new(std::sync::OnceLock::new());
+            assert!(cell.set(Arc::new(service)).is_ok());
+            let store: &dyn quil_types::store::ClockStore = &*clock;
+            quil_engine::global_anchor::ensure_global_anchor(
+                store,
+                &global_anchor_source(cell),
+                40,
+            )
+            .await
+            .unwrap();
+            assert!(
+                clock.get_global_frame(40).is_err(),
+                "STORED-WHOLE: the anchor's header was stored as a whole frame \
+                 (boundary {keep:?})"
+            );
+            assert_eq!(
+                clock.get_global_frame_header(40).unwrap(),
+                linked(40, false).header.unwrap(),
+                "the header reads"
+            );
+            assert_eq!(clock.get_latest_frame_number(), Some(100));
+        }
     }
 
     /// One run read for an anchor serves the anchors above it that a
