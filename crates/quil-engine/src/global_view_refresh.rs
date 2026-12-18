@@ -260,13 +260,22 @@ impl ViewRefresh {
     /// Ask for a pull whose committed view reaches `through`. Returns whether
     /// one is expected within moments: the pull in progress reaches it, or
     /// none runs and the epoch's budget allows one. A sealed session's
-    /// request inside [`SUCCESSOR_INTERVAL`] of the last is dropped.
+    /// request inside [`SUCCESSOR_INTERVAL`] of the last is dropped. Any other
+    /// request for a frame the committed view holds ([`Self::committed_view`])
+    /// is dropped too: it names the frame its record lands by, which that view
+    /// shows. A sealed session's names only the earliest frame that can show
+    /// its successor, which activates later, so it repeats each interval.
     pub fn request(&self, reason: Reason, through: u64, now: Instant) -> bool {
         let mut guard = self.lock();
         let state = &mut *guard;
         let Some(length) = state.epoch_length else {
             return false;
         };
+        if reason != Reason::SealedSessionAwaitsSuccessor
+            && state.committed.is_some_and(|view| through <= view)
+        {
+            return false;
+        }
         match reason {
             Reason::EpochBoundary => return false,
             Reason::SealBeforeClosingRequest => {
