@@ -4043,3 +4043,481 @@ mod fetched_frame_bound_tests {
         assert_eq!(items(&frame), 2);
     }
 }
+
+#[cfg(test)]
+mod reply_bound_tests {
+    use super::*;
+    use crate::global_service::{
+        ForestServer, FrameLookup, GlobalRpcServer, MAX_FOREST_BATCH_BYTES, MAX_FOREST_LEAVES,
+    };
+    use quil_types::proto::global::app_shard_service_server::{
+        AppShardService, AppShardServiceServer,
+    };
+    use quil_types::proto::global::global_service_server::GlobalServiceServer;
+    use quil_types::proto::global::{self, LegacyCoin, ShardCoinWitness};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tonic::{Request, Response, Status};
+
+    /// A peer answering coin witnesses, legacy coins and scan pages of the
+    /// sizes the test sets, whatever was asked.
+    #[derive(Clone, Default)]
+    struct Answers {
+        /// Bytes of the one sibling a witness answer carries.
+        sibling_bytes: Arc<AtomicUsize>,
+        /// Coins a legacy coin page carries.
+        legacy_coins: Arc<AtomicUsize>,
+        /// Bytes of the cursor a coin, coin change or escrow page carries.
+        scan_bytes: Arc<AtomicUsize>,
+    }
+
+    impl Answers {
+        fn scan_cursor(&self) -> Vec<u8> {
+            vec![0xff; self.scan_bytes.load(Ordering::SeqCst)]
+        }
+    }
+
+    #[tonic::async_trait]
+    impl AppShardService for Answers {
+        async fn get_app_shard_frame(
+            &self,
+            _: Request<global::GetAppShardFrameRequest>,
+        ) -> Result<Response<global::AppShardFrameResponse>, Status> {
+            Err(Status::unimplemented("not served"))
+        }
+
+        async fn get_app_shard_proposal(
+            &self,
+            _: Request<global::GetAppShardProposalRequest>,
+        ) -> Result<Response<global::AppShardProposalResponse>, Status> {
+            Err(Status::unimplemented("not served"))
+        }
+
+        async fn list_shard_coins(
+            &self,
+            _: Request<global::ListShardCoinsRequest>,
+        ) -> Result<Response<global::ListShardCoinsResponse>, Status> {
+            Ok(Response::new(global::ListShardCoinsResponse {
+                cursor: self.scan_cursor(),
+                has_more: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn list_shard_coin_changes(
+            &self,
+            _: Request<global::ListShardCoinChangesRequest>,
+        ) -> Result<Response<global::ListShardCoinChangesResponse>, Status> {
+            Ok(Response::new(global::ListShardCoinChangesResponse {
+                next_cursor: self.scan_cursor(),
+                has_more: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn list_shard_legacy_coins(
+            &self,
+            _: Request<global::ListLegacyCoinsRequest>,
+        ) -> Result<Response<global::ListLegacyCoinsResponse>, Status> {
+            let coins = self.legacy_coins.load(Ordering::SeqCst);
+            Ok(Response::new(global::ListLegacyCoinsResponse {
+                coins: (0..coins)
+                    .map(|i| LegacyCoin {
+                        address: [vec![0xff; 28], (i as u32).to_be_bytes().to_vec()].concat(),
+                        amount: vec![0xff; 16],
+                        origin: vec![0xff; 32],
+                        shielded: true,
+                    })
+                    .collect(),
+                cursor: vec![0xff; 32],
+                has_more: true,
+            }))
+        }
+
+        async fn get_shard_coin_witnesses(
+            &self,
+            _: Request<global::GetShardCoinWitnessesRequest>,
+        ) -> Result<Response<global::GetShardCoinWitnessesResponse>, Status> {
+            let bytes = self.sibling_bytes.load(Ordering::SeqCst);
+            Ok(Response::new(global::GetShardCoinWitnessesResponse {
+                network: vec![0; 32],
+                root_record: vec![0; 64],
+                depth: 1,
+                witnesses: vec![ShardCoinWitness {
+                    address: vec![1; 32],
+                    found: true,
+                    siblings: vec![vec![2; bytes]],
+                    right: vec![true],
+                }],
+            }))
+        }
+
+        async fn list_shard_escrows(
+            &self,
+            _: Request<global::ListShardCoinsRequest>,
+        ) -> Result<Response<global::ListShardEscrowsResponse>, Status> {
+            Ok(Response::new(global::ListShardEscrowsResponse {
+                cursor: self.scan_cursor(),
+                has_more: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn get_shard_vertex(
+            &self,
+            _: Request<global::GetShardVertexRequest>,
+        ) -> Result<Response<global::GetShardVertexResponse>, Status> {
+            Err(Status::unimplemented("not served"))
+        }
+
+        async fn get_shard_outgoing_history(
+            &self,
+            _: Request<global::GetShardOutgoingHistoryRequest>,
+        ) -> Result<Response<global::GetShardOutgoingHistoryResponse>, Status> {
+            Err(Status::unimplemented("not served"))
+        }
+    }
+
+    struct NoFrames;
+    impl FrameLookup for NoFrames {
+        fn get_latest_frame(&self) -> Result<global::GlobalFrame, String> {
+            Err("n/a".into())
+        }
+        fn get_frame(&self, _: u64) -> Result<global::GlobalFrame, String> {
+            Err("n/a".into())
+        }
+    }
+
+    /// Forest entries of the size their key's first byte names: 0 the
+    /// batch budget less one byte, 1 one KiB, 2 five MiB. Leaves: as many
+    /// as `leaves`, of `leaf_bytes` each.
+    struct Entries {
+        leaves: AtomicUsize,
+        leaf_bytes: AtomicUsize,
+    }
+
+    fn entry(selector: u8) -> Vec<u8> {
+        let bytes = match selector {
+            0 => MAX_FOREST_BATCH_BYTES - 1,
+            1 => 1024,
+            _ => 5 << 20,
+        };
+        vec![selector; bytes]
+    }
+
+    impl ForestServer for Entries {
+        fn serve_node(&self, _: &[u8], _: u32, node_key: &[u8]) -> Option<Vec<u8>> {
+            Some(entry(node_key[0]))
+        }
+        fn serve_value(&self, _: &[u8], _: u32, _: u64, key_hash: [u8; 32]) -> Option<Vec<u8>> {
+            Some(entry(key_hash[0]))
+        }
+        fn serve_head(&self, _: &[u8], _: u32) -> Option<(u64, [u8; 32])> {
+            None
+        }
+        fn serve_preimage(&self, _: &[u8], _: u32, _: [u8; 32]) -> Option<Vec<u8>> {
+            None
+        }
+        fn serve_vertex_blob(&self, _: &[u8], _: u32, _: &[u8], _: Option<u64>) -> Option<Vec<u8>> {
+            None
+        }
+        fn serve_leaves(
+            &self,
+            _: &[u8],
+            _: u32,
+            _: u64,
+            _: &[u8; 32],
+            _: &[u8; 32],
+            _: Option<&[u8; 32]>,
+        ) -> Option<(Vec<([u8; 32], Vec<u8>)>, bool)> {
+            let (leaves, bytes) = (
+                self.leaves.load(Ordering::SeqCst),
+                self.leaf_bytes.load(Ordering::SeqCst),
+            );
+            Some((
+                (0..leaves)
+                    .map(|i| {
+                        let mut key = [0xff; 32];
+                        key[28..].copy_from_slice(&(i as u32).to_be_bytes());
+                        (key, vec![0xff; bytes])
+                    })
+                    .collect(),
+                true,
+            ))
+        }
+        fn resolve_root(&self, _: &[u8], _: u32, _: [u8; 32]) -> Option<(u64, u64)> {
+            None
+        }
+        fn serve_app_manifest(
+            &self,
+            _: &[u8],
+            _: u32,
+            _: [u8; 32],
+        ) -> Option<Vec<(Vec<u8>, [u8; 32], u64)>> {
+            None
+        }
+    }
+
+    /// A plaintext endpoint serving `shard` and `forest`: the address to
+    /// dial.
+    async fn serve(shard: Answers, forest: Arc<Entries>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (streams_tx, streams) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if streams_tx.send(Ok::<_, std::io::Error>(tcp)).is_err() {
+                    return;
+                }
+            }
+        });
+        let global = GlobalRpcServer::new(Arc::new(NoFrames)).with_forest_server(forest);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(AppShardServiceServer::new(shard))
+                .add_service(GlobalServiceServer::new(global))
+                .serve_with_incoming(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                    streams,
+                )),
+        );
+        address
+    }
+
+    /// The answer was refused at its length, before it was read.
+    fn refused_at_length<T>(answer: Result<T, ArchiveClientError>) -> bool {
+        matches!(
+            answer,
+            Err(ArchiveClientError::Rpc(status))
+                if status.code() == tonic::Code::OutOfRange
+                    && status.message().starts_with(PAST_DECODING_LIMIT)
+        )
+    }
+
+    /// A coin witness answer may take the 1 MiB a serving node holds its
+    /// own to, and a legacy coin page its 512 coins; more is refused before
+    /// it is read, and the connection serves the next call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_witness_or_legacy_answer_past_its_bound_is_refused() {
+        let shard = Answers::default();
+        let endpoint = serve(
+            shard.clone(),
+            Arc::new(Entries {
+                leaves: AtomicUsize::new(0),
+                leaf_bytes: AtomicUsize::new(0),
+            }),
+        )
+        .await;
+        let client = ArchiveClient::connect_plaintext(&endpoint).await.unwrap();
+        let domain = vec![3; 32];
+        let witnesses = |mut client: ArchiveClient| {
+            let domain = domain.clone();
+            async move {
+                client
+                    .get_shard_coin_witnesses(domain, vec![vec![1; 32]])
+                    .await
+            }
+        };
+        let legacy = |mut client: ArchiveClient| {
+            let domain = domain.clone();
+            async move {
+                client
+                    .list_shard_legacy_coins(domain, vec![4; 32], Vec::new())
+                    .await
+            }
+        };
+
+        shard.sibling_bytes.store((1 << 20) - 256, Ordering::SeqCst);
+        witnesses(client.clone())
+            .await
+            .expect("a witness answer within 1 MiB is taken");
+        shard.legacy_coins.store(512, Ordering::SeqCst);
+        legacy(client.clone())
+            .await
+            .expect("a legacy page of 512 coins is taken");
+
+        eprintln!("REACH witness-reply-bound");
+        shard
+            .sibling_bytes
+            .store((1 << 20) + 8 * 1024, Ordering::SeqCst);
+        assert!(
+            refused_at_length(witnesses(client.clone()).await),
+            "a witness answer past its bound is refused at its length"
+        );
+        shard.legacy_coins.store(1024, Ordering::SeqCst);
+        assert!(
+            refused_at_length(legacy(client.clone()).await),
+            "a legacy page past its bound is refused at its length"
+        );
+
+        shard.legacy_coins.store(512, Ordering::SeqCst);
+        legacy(client.clone())
+            .await
+            .expect("the connection serves the next call");
+    }
+
+    /// A forest batch may take the batch budget and one more entry, and a
+    /// leaf listing its leaves' keys beside it; more is refused before it is
+    /// read, and the connection serves the next call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forest_answer_past_its_bound_is_refused() {
+        let forest = Arc::new(Entries {
+            leaves: AtomicUsize::new(MAX_FOREST_LEAVES),
+            leaf_bytes: AtomicUsize::new(MAX_FOREST_BATCH_BYTES / MAX_FOREST_LEAVES),
+        });
+        let endpoint = serve(Answers::default(), forest.clone()).await;
+        let mut client = ArchiveClient::connect_plaintext(&endpoint).await.unwrap();
+        // Each call names its own tree: the archive caches what it served.
+        let shard = |n: u8| vec![0x5b, n];
+        let key = |selector: u8| [selector; 32];
+
+        let nodes = client
+            .get_forest_nodes(shard(1), 0, vec![vec![0], vec![1]])
+            .await
+            .expect("a batch of the budget and one entry is taken");
+        assert_eq!(nodes.len(), 2);
+        let values = client
+            .get_forest_values(
+                shard(2),
+                0,
+                vec![(1, key(0).to_vec()), (1, key(1).to_vec())],
+            )
+            .await
+            .expect("values of the budget and one entry are taken");
+        assert_eq!(values.len(), 2);
+        let (leaves, _) = client
+            .get_forest_leaves(shard(3), 0, 1, [0; 32], [0xff; 32], None)
+            .await
+            .expect("the most leaves, of the budget's bytes, are taken");
+        assert_eq!(leaves.len(), MAX_FOREST_LEAVES);
+
+        eprintln!("REACH forest-reply-bound");
+        assert!(
+            refused_at_length(
+                client
+                    .get_forest_nodes(shard(4), 0, vec![vec![2], vec![2]])
+                    .await
+            ),
+            "a node batch past its bound is refused at its length"
+        );
+        assert!(
+            refused_at_length(
+                client
+                    .get_forest_values(
+                        shard(5),
+                        0,
+                        vec![(1, key(2).to_vec()), (1, key(2).to_vec())]
+                    )
+                    .await
+            ),
+            "a value batch past its bound is refused at its length"
+        );
+        forest.leaves.store(2, Ordering::SeqCst);
+        forest.leaf_bytes.store(7 << 20, Ordering::SeqCst);
+        assert!(
+            refused_at_length(
+                client
+                    .get_forest_leaves(shard(6), 0, 1, [0; 32], [0xff; 32], None)
+                    .await
+            ),
+            "a leaf listing past its bound is refused at its length"
+        );
+
+        client
+            .get_forest_nodes(shard(7), 0, vec![vec![1]])
+            .await
+            .expect("the connection serves the next call");
+    }
+
+    /// Every call with its own bound, by the name its refusal is logged
+    /// under.
+    const BOUNDED_CALLS: [&str; 8] = [
+        "ListShardCoins",
+        "ListShardCoinChanges",
+        "ListShardEscrows",
+        "GetShardCoinWitnesses",
+        "ListShardLegacyCoins",
+        "GetForestNodes",
+        "GetForestValues",
+        "GetForestLeaves",
+    ];
+
+    /// Whether `call`'s answer, past its bound, was refused at its length.
+    async fn refused_past_bound(client: &ArchiveClient, row: usize, call: &str) -> bool {
+        let mut client = client.clone();
+        let domain = vec![3; 32];
+        // Each forest call names its own tree: the archive caches what it
+        // served.
+        let shard = vec![0x5c, row as u8];
+        match call {
+            "ListShardCoins" => refused_at_length(
+                client
+                    .list_shard_coins(domain, Vec::new(), Vec::new(), 64)
+                    .await,
+            ),
+            "ListShardCoinChanges" => {
+                refused_at_length(client.list_shard_coin_changes(domain, Vec::new(), 64).await)
+            }
+            "ListShardEscrows" => refused_at_length(
+                client
+                    .list_shard_escrows(domain, Vec::new(), Vec::new(), 64)
+                    .await,
+            ),
+            "GetShardCoinWitnesses" => refused_at_length(
+                client
+                    .get_shard_coin_witnesses(domain, vec![vec![1; 32]])
+                    .await,
+            ),
+            "ListShardLegacyCoins" => refused_at_length(
+                client
+                    .list_shard_legacy_coins(domain, vec![4; 32], Vec::new())
+                    .await,
+            ),
+            "GetForestNodes" => refused_at_length(
+                client
+                    .get_forest_nodes(shard, 0, vec![vec![2], vec![2]])
+                    .await,
+            ),
+            "GetForestValues" => refused_at_length(
+                client
+                    .get_forest_values(shard, 0, vec![(1, vec![2; 32]), (1, vec![2; 32])])
+                    .await,
+            ),
+            "GetForestLeaves" => refused_at_length(
+                client
+                    .get_forest_leaves(shard, 0, 1, [0; 32], [0xff; 32], None)
+                    .await,
+            ),
+            other => panic!("no row for {other}"),
+        }
+    }
+
+    /// Each bounded call refuses an answer past its own bound, at its
+    /// length: a scan page past the largest page asked, a witness answer
+    /// past 1 MiB, a legacy page of 1024 coins, forest batches past their
+    /// budget and one entry, and a leaf listing past its keys beside it.
+    /// Every answer is well under the channel-wide 64 MiB.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_bounded_call_refuses_an_answer_past_its_bound() {
+        let shard = Answers::default();
+        shard.scan_bytes.store(3 << 20, Ordering::SeqCst);
+        shard.sibling_bytes.store(2 << 20, Ordering::SeqCst);
+        shard.legacy_coins.store(1024, Ordering::SeqCst);
+        let forest = Arc::new(Entries {
+            leaves: AtomicUsize::new(2),
+            leaf_bytes: AtomicUsize::new(7 << 20),
+        });
+        let endpoint = serve(shard, forest).await;
+        let client = ArchiveClient::connect_plaintext(&endpoint).await.unwrap();
+
+        eprintln!("REACH reply-bound-table");
+        let mut taken = Vec::new();
+        for (row, call) in BOUNDED_CALLS.into_iter().enumerate() {
+            if !refused_past_bound(&client, row, call).await {
+                taken.push(call);
+            }
+        }
+        assert!(
+            taken.is_empty(),
+            "answers taken past their bound: {taken:?}"
+        );
+    }
+}

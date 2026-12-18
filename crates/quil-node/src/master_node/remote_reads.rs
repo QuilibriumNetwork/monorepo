@@ -3293,6 +3293,37 @@ mod tests {
         );
     }
 
+    /// A page past what the page asked may take (32 KiB a coin) is refused
+    /// at its length, before it is read, and asked again smaller, as a page
+    /// cut on the path is. Coins of 32 KiB and 100 bytes put a page of 64
+    /// just past its bound and a page of 16 within it.
+    #[tokio::test]
+    async fn a_page_past_its_asked_bytes_is_refused_and_asked_again_smaller() {
+        let asked: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
+        let (peer, _) = serve(Peer {
+            pages: 96,
+            rootless_pages: false,
+            memo_bytes: 32 * 1024 + 100,
+            asked: asked.clone(),
+            stall_above: u32::MAX,
+        })
+        .await;
+        let reader = plaintext_reader(&peer, Duration::from_secs(20)).await;
+        let coins = read_scan(&reader, None, None).await.expect("the scan ends");
+        eprintln!("REACH scan-reply-bound");
+        assert_eq!(coins, (0..192).map(|i| i as u8).collect::<Vec<_>>());
+        let asked = asked.lock().clone();
+        assert_eq!(
+            asked[..2],
+            [64, 16],
+            "a page past its bound is asked again smaller: {asked:?}"
+        );
+        assert!(
+            asked[1..].iter().all(|size| *size == 16),
+            "a smaller page stays smaller for the scan: {asked:?}"
+        );
+    }
+
     /// The first bound: a peer that never finishes answering a large page is
     /// cut after the attempt's time, which the request deadline does not do
     /// once headers came, and a smaller page gets through.
