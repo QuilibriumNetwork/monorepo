@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 /// reason the pull is for.
 pub const MIN_GAP: Duration = Duration::from_secs(20);
 
-/// Early pulls per epoch (of the frame the pull reaches); the periodic pull
+/// Early pulls per epoch (of the frame the pull reaches), not counting the
+/// up to [`EARLIER_PER_EPOCH`] earlier pulls, which return before this check:
+/// at most `MAX_PER_EPOCH + EARLIER_PER_EPOCH` in all. The periodic pull
 /// continues after them.
 pub const MAX_PER_EPOCH: u32 = 16;
 
@@ -258,13 +260,22 @@ impl ViewRefresh {
     /// Ask for a pull whose committed view reaches `through`. Returns whether
     /// one is expected within moments: the pull in progress reaches it, or
     /// none runs and the epoch's budget allows one. A sealed session's
-    /// request inside [`SUCCESSOR_INTERVAL`] of the last is dropped.
+    /// request inside [`SUCCESSOR_INTERVAL`] of the last is dropped. Any other
+    /// request for a frame the committed view holds ([`Self::committed_view`])
+    /// is dropped too: it names the frame its record lands by, which that view
+    /// shows. A sealed session's names only the earliest frame that can show
+    /// its successor, which activates later, so it repeats each interval.
     pub fn request(&self, reason: Reason, through: u64, now: Instant) -> bool {
         let mut guard = self.lock();
         let state = &mut *guard;
         let Some(length) = state.epoch_length else {
             return false;
         };
+        if reason != Reason::SealedSessionAwaitsSuccessor
+            && state.committed.is_some_and(|view| through <= view)
+        {
+            return false;
+        }
         match reason {
             Reason::EpochBoundary => return false,
             Reason::SealBeforeClosingRequest => {
@@ -805,6 +816,76 @@ mod tests {
             refresh.decide(Some(922335), Some(922341), now + MIN_GAP),
             pull(STORAGE, 922340),
             "one pull serves every frame it reaches"
+        );
+    }
+
+    /// A request for a frame the committed view holds waits for nothing: it
+    /// is not kept, and no pull is promised for it.
+    #[test]
+    fn a_request_the_committed_view_holds_is_not_kept() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let now = Instant::now();
+        refresh.settle(922335);
+        for through in [922330, 922335] {
+            assert!(
+                !refresh.request(STORAGE, through, now),
+                "PROMISED: the view at 922335 holds {through}"
+            );
+        }
+        assert!(refresh.request(STORAGE, 922336, now));
+        assert_eq!(
+            refresh.waiting(STORAGE),
+            [922336],
+            "KEPT: only the frame past the view waits"
+        );
+        assert_eq!(
+            refresh.decide(Some(922335), Some(922337), now),
+            pull(STORAGE, 922336)
+        );
+    }
+
+    /// An earlier pull whose view did not move (the archive served nothing
+    /// newer) is tried again each gap, within [`EARLIER_PER_EPOCH`]; then
+    /// the frame waits for the latest request's pull.
+    #[test]
+    fn an_earlier_pull_repeats_with_the_view_unmoved_within_its_share() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let mut now = Instant::now();
+        let view = 922330;
+        refresh.request(STORAGE, 922334, now);
+        refresh.request(STORAGE, 922340, now);
+        for attempt in 0..EARLIER_PER_EPOCH {
+            assert_eq!(
+                refresh.decide(Some(view), Some(922336), now),
+                pull(STORAGE, 922334),
+                "NOT-RETRIED: attempt {attempt}"
+            );
+            refresh.begin(922335);
+            refresh.end(now);
+            refresh.settle(view);
+            assert_eq!(
+                refresh.waiting(STORAGE),
+                [922334, 922340],
+                "DROPPED: the view does not hold 922334 yet"
+            );
+            assert_eq!(
+                refresh.decide(Some(view), Some(922336), now + MIN_GAP / 2),
+                Decision::Idle,
+                "the gap spaces the retries"
+            );
+            now += MIN_GAP;
+        }
+        assert_eq!(
+            refresh.decide(Some(view), Some(922336), now),
+            Decision::Idle,
+            "UNBOUNDED: the earlier share is spent"
+        );
+        assert_eq!(
+            refresh.decide(Some(view), Some(922341), now),
+            pull(STORAGE, 922340),
+            "the latest request keeps its pull"
         );
     }
 
