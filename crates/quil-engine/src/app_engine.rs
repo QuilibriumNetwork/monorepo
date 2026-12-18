@@ -4812,7 +4812,7 @@ impl StorageEpochCheck {
             announce(part.seals, part.settles);
         }
         if settle_inputs_present {
-            crate::storage_epoch_batch::note_settlement_sent(
+            crate::storage_epoch_batch::note_settlement_asked(
                 &member,
                 shard,
                 epoch,
@@ -4978,6 +4978,18 @@ impl StorageEpochCheck {
                 if seals && seal.is_some() {
                     crate::seal_report::note_published(&filter, epoch + 2);
                 }
+                // Counted once handed to the node's proof batch, not when
+                // asked for: preparing may wait for memory past its window
+                // and give up. The batch sends it to GLOBAL, possibly in
+                // another process, so this counts no send.
+                if settles && settle.is_some() {
+                    let frame = crate::storage_snapshot::global_frame()
+                        .unwrap_or(0)
+                        .max(global_frame_number);
+                    crate::storage_epoch_batch::note_settlement_handed(
+                        &member, &filter, epoch, frame,
+                    );
+                }
                 // GLOBAL needs a retry interval from now, not from the claim;
                 // a settlement sent again apart from the attempts moves no
                 // attempt's clock.
@@ -4993,14 +5005,9 @@ impl StorageEpochCheck {
             let frames = settle.as_ref().map_or(0, |slot| slot.frames);
             let closed = |result: quil_types::error::Result<()>| match result {
                 Err(error) if crate::storage_epoch_batch::epoch_window_closed(epoch, 0) => {
-                    let global_frame = crate::storage_snapshot::global_frame().unwrap_or(0);
-                    if attempt == 1 && !resend {
-                        warn!(epoch, frames, global_frame, %error, filter = %hex::encode(&filter),
-                            "storage settlement window closed before this node sent its part; unless an earlier run's part landed, GLOBAL withholds the member's storage share for the unproven roots (before epoch 1342: kicks it): check this shard's storage job backlog");
-                    } else {
-                        info!(epoch, attempt, frames, global_frame, %error, filter = %hex::encode(&filter),
-                            "storage settlement retry dropped: its window closed and its replicas are evicted; the slot shows whether an earlier part landed");
-                    }
+                    crate::storage_epoch_batch::note_settlement_window_closed(
+                        epoch, attempt, resend, frames, &filter, &error,
+                    );
                     Ok(())
                 }
                 result => result,
@@ -5045,7 +5052,7 @@ impl StorageEpochCheck {
                     job(part.seals, part.settles, held)
                 });
             } else {
-                crate::storage_jobs::spawn_settlement(&settlement_lane, held, move || {
+                crate::storage_jobs::spawn_settlement(&settlement_lane, epoch, held, move || {
                     job(part.seals, part.settles, held)
                 });
             }

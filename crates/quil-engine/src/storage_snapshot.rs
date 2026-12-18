@@ -1731,16 +1731,41 @@ pub fn settlement_closed(epoch: u64, frame: u64) -> bool {
     global_frame().unwrap_or(0).max(frame) >= until
 }
 
-/// Reserve `bytes` for the settlement of `epoch` under `admission`: today
-/// it waits with no end, whatever GLOBAL frame this process saw.
-#[cfg(test)]
+/// Whether the settlement window of `epoch` ends within its last
+/// [`NEAR_GRACE_SHARE`]th at the latest GLOBAL frame this process saw: a
+/// settlement then may start alone on the host within its room
+/// ([`settlement_memory`]).
+fn settlement_near_end(epoch: u64) -> bool {
+    let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    let near = (until.saturating_sub(from) / NEAR_GRACE_SHARE).max(1);
+    global_frame().is_some_and(|frame| until.saturating_sub(frame) <= near)
+}
+
+/// Reserve `bytes` for the settlement of `epoch`
+/// (`crate::storage_jobs::Admission::reserve_settlement_until`) until its
+/// window closes ([`settlement_closed`]); `None`, warned, once it closed
+/// first.
+pub(crate) fn settlement_memory(
+    bytes: u64,
+    epoch: u64,
+) -> Option<crate::storage_jobs::Reservation> {
+    settlement_memory_in(crate::storage_jobs::admission(), bytes, epoch)
+}
+
+/// [`settlement_memory`] under `admission`.
 pub(crate) fn settlement_memory_in(
     admission: &'static crate::storage_jobs::Admission,
     bytes: u64,
     epoch: u64,
 ) -> Option<crate::storage_jobs::Reservation> {
     let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
-    admission.reserve_settlement_until(bytes, epoch, until, &|| false, &|| false)
+    admission.reserve_settlement_until(
+        bytes,
+        epoch,
+        until,
+        &|| settlement_closed(epoch, 0),
+        &|| settlement_near_end(epoch),
+    )
 }
 
 fn keep(captured: Arc<Captured>) {
@@ -2572,7 +2597,8 @@ pub fn prepare_member_seat(
     // share (before epoch 1342: kicks it) when its roots go unproven by the
     // window's end.
     let _memory = if seal.is_none() && !quil_types::consensus::persistent_storage_at(epoch) {
-        crate::storage_jobs::reserve_settlement(bytes)
+        settlement_memory(bytes, epoch)
+            .ok_or_else(|| unavailable(crate::storage_epoch_batch::memory_gave_up_error(epoch)))?
     } else {
         crate::storage_jobs::reserve(bytes)
     };
@@ -3465,41 +3491,6 @@ pub(crate) mod tests {
             "GAP-EVICTED: {text}"
         );
         assert!(text.contains("holds epochs none"), "{text}");
-    }
-
-    /// A settlement part reserves what opening its replicas holds, never
-    /// the replicas whole: four full leaves (4 GiB, as the 3.5 GiB part a
-    /// macOS node waited on with no end) are granted at once under strict
-    /// admission whose share (768 MiB of 1 GiB available) is below them.
-    #[test]
-    fn a_settlement_larger_than_the_share_is_granted_its_memory() {
-        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
-        let leaves: Vec<Vec<u32>> = (0..4).map(|leaf| vec![leaf]).collect();
-        let epoch = 3;
-        let bytes = seat_part_bytes(
-            &replicas,
-            &[0x5D; 32],
-            &[0x6C; 32],
-            None,
-            Some((epoch, &leaves)),
-        )
-        .unwrap();
-        let admission = crate::storage_jobs::Admission::strict_with_available_for_tests(1 << 30);
-        let (granted, granted_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = granted.send(admission.reserve_settlement_until(
-                bytes,
-                epoch,
-                u64::MAX,
-                &|| false,
-                &|| false,
-            ));
-        });
-        let reservation = admission.started_for_tests(
-            &granted_rx,
-            &format!("PART-WHOLE: a settlement of {bytes} bytes waits beyond the share"),
-        );
-        assert!(reservation.is_some(), "the settlement gave up");
     }
 
     /// A frame's storage commitment failing on a missing replica warns once

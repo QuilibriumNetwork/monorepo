@@ -420,6 +420,37 @@ fn jobs() -> &'static Jobs {
     JOBS.get_or_init(Default::default)
 }
 
+/// The job a lane's thread runs ([`Jobs::spawn`]): what its reservation's
+/// wait for memory names.
+#[derive(Clone)]
+struct JobName {
+    lane: String,
+    label: &'static str,
+    epoch: Option<u64>,
+}
+
+thread_local! {
+    static JOB_NAME: std::cell::RefCell<Option<JobName>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The job this thread runs, if a lane's ([`JobName`]).
+fn job_name() -> Option<JobName> {
+    JOB_NAME.with(|name| name.borrow().clone())
+}
+
+/// Name the job this thread runs as `name` until the guard drops, which
+/// restores the name before it.
+fn name_job(name: Option<JobName>) -> impl Drop {
+    struct Restore(Option<JobName>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            JOB_NAME.with(|name| *name.borrow_mut() = before);
+        }
+    }
+    Restore(JOB_NAME.with(|current| current.replace(name)))
+}
+
 /// Run `job` in `lane`, after the jobs queued there before it, on a thread
 /// the lane keeps while it has jobs. A job that fails or panics is logged;
 /// its caller asks again when it next needs it. Once the node is stopping
@@ -428,16 +459,18 @@ pub fn spawn(lane: &[u8], label: &'static str, job: impl FnOnce() -> Result<()> 
     jobs().spawn(lane, label, None, true, job)
 }
 
-/// [`spawn`] a settlement part ([`SETTLEMENT_PART`]); `held` is whether its
-/// caller holds the part back after a failure on a replica the store does
-/// not hold (sent alone), else it was announced on its first attempt; the
-/// failure's line says which ([`missing_replica_next`]).
+/// [`spawn_in_epoch`] a settlement part of `epoch` ([`SETTLEMENT_PART`]);
+/// `held` is whether its caller holds the part back after a failure on a
+/// replica the store does not hold (sent alone), else it was announced on
+/// its first attempt; the failure's line says which
+/// ([`missing_replica_next`]).
 pub fn spawn_settlement(
     lane: &[u8],
+    epoch: u64,
     held: bool,
     job: impl FnOnce() -> Result<()> + Send + 'static,
 ) {
-    jobs().spawn(lane, SETTLEMENT_PART, None, held, job)
+    jobs().spawn(lane, SETTLEMENT_PART, Some(epoch), held, job)
 }
 
 /// What follows a settlement part's failure on a replica its worker's store
@@ -635,6 +668,11 @@ impl Jobs {
             quil_types::consensus::set_persistent_storage_epoch_for_thread(persistent);
             quil_types::consensus::set_storage_seal_profile_for_thread(profile);
             quil_types::consensus::set_min_sector_nodes_for_thread(minimum);
+            let _named = name_job(Some(JobName {
+                lane: shown.clone(),
+                label,
+                epoch,
+            }));
             let started = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
                 .unwrap_or_else(|_| Err(QuilError::Internal("the job panicked".into())));
@@ -1173,19 +1211,8 @@ pub struct AheadOrder {
     pub leaf: u64,
 }
 
-/// Reserve `bytes` for a storage settlement's work (its held replicas, or
-/// proving it alone): at once, beside every job and whether or not a slot is
-/// free, when it fits in the headroom left beside the jobs' share of the
-/// memory available now (a quarter, [`MEMORY_SHARE_PERCENT`]); otherwise as
-/// [`reserve`]. A settlement takes seconds, and GLOBAL withholds the storage
-/// share (before epoch 1342: kicks) of a member whose committed roots go
-/// unproven by the window's end: it must not wait behind seals relabelling
-/// for an hour.
-pub fn reserve_settlement(bytes: u64) -> Reservation {
-    admission().reserve_settlement(bytes)
-}
-
-fn admission() -> &'static Admission {
+/// The node's admission of storage jobs to memory.
+pub(crate) fn admission() -> &'static Admission {
     static ADMISSION: OnceLock<Admission> = OnceLock::new();
     ADMISSION.get_or_init(|| {
         let slots = job_slots();
@@ -1744,7 +1771,15 @@ pub struct Admission {
     ledger_warned: AtomicBool,
     /// [`GRANT_PATIENCE`], shorter in tests.
     grant_patience: Duration,
+    /// [`DUE_WAIT_REPEAT`], shorter in tests.
+    due_wait_repeat: Duration,
 }
+
+/// How often work due now that still waits for memory logs that it does,
+/// after its first line ([`Admission::reserve_until`]): a wait of minutes is
+/// expected, one of hours is the node's to see (a macOS node's settlement
+/// waited hours with one line).
+const DUE_WAIT_REPEAT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
 struct State {
@@ -2006,6 +2041,7 @@ impl Admission {
             ledger: OnceLock::new(),
             ledger_warned: AtomicBool::new(false),
             grant_patience: GRANT_PATIENCE,
+            due_wait_repeat: DUE_WAIT_REPEAT,
         }
     }
 
@@ -2373,6 +2409,8 @@ impl Admission {
         state.stale = true;
         let started = Instant::now();
         let mut waited = false;
+        let job = job_name();
+        let mut logged = started;
         while !self.take_grant(&mut state, ticket) {
             if urgency.verification() {
                 // The proof verifier's own lines, not a storage job's: its
@@ -2418,6 +2456,9 @@ impl Admission {
                         look.map(|look| look.share),
                     );
                     info!(
+                        lane = job.as_ref().map(|job| job.lane.as_str()),
+                        label = job.as_ref().map(|job| job.label),
+                        epoch = job.as_ref().and_then(|job| job.epoch),
                         bytes,
                         limit,
                         reserved = state.reserved,
@@ -2481,6 +2522,34 @@ impl Admission {
                 self.leave(state, ticket, urgency, bytes, started);
                 return None;
             }
+            if urgency == Urgency::Due && logged.elapsed() >= self.due_wait_repeat {
+                logged = Instant::now();
+                let look = state.last_look;
+                let limit = binding_limit(
+                    state.holders,
+                    self.slots,
+                    state.reserved.saturating_add(state.others.bytes),
+                    bytes,
+                    look.map(|look| look.share),
+                );
+                info!(
+                    lane = job.as_ref().map(|job| job.lane.as_str()),
+                    label = job.as_ref().map(|job| job.label),
+                    epoch = job.as_ref().and_then(|job| job.epoch),
+                    bytes,
+                    limit,
+                    waited_seconds = started.elapsed().as_secs(),
+                    reserved = state.reserved,
+                    other_processes_bytes = state.others.bytes,
+                    jobs = state.holders,
+                    available = look.map(|look| look.available),
+                    share = look.map(|look| look.share),
+                    pressure = (self.memory)().pressure,
+                    "storage job due now still waits to start: `limit` is what binds, as in its \
+                     `storage job waits to start` line; its lane's later jobs wait behind it. \
+                     Logged every 10 minutes it waits"
+                );
+            }
         }
         let jobs = state.holders;
         let look = state.last_look;
@@ -2493,6 +2562,9 @@ impl Admission {
         drop(state);
         if waited && !urgency.verification() {
             info!(
+                lane = job.as_ref().map(|job| job.lane.as_str()),
+                label = job.as_ref().map(|job| job.label),
+                epoch = job.as_ref().and_then(|job| job.epoch),
                 bytes,
                 jobs,
                 due = urgency != Urgency::Ahead,
@@ -3144,37 +3216,77 @@ impl Admission {
         self.changed.notify_all();
     }
 
-    /// Reserve `bytes` for the settlement of `epoch`, whose window ends at
-    /// GLOBAL frame `window_end`: `None` once `expired` says the window
-    /// closed while it waits; `near` says its end is near.
+    /// Reserve `bytes` for the work of `epoch`'s storage settlement (opening
+    /// its held replicas, or proving it alone), whose window ends at GLOBAL
+    /// frame `window_end`: at once, beside every job and whether or not a
+    /// slot is free, when it fits in the headroom left beside the jobs'
+    /// share of the memory available now (a quarter,
+    /// [`MEMORY_SHARE_PERCENT`]); otherwise as [`reserve_until_near`],
+    /// `near` saying when its window's end is near. `None`, warned here (the
+    /// event's one warning), once `expired` says its window closed while it
+    /// waited: GLOBAL refuses it from then, and its lane runs one job at a
+    /// time, so a wait with no end would hold every later epoch's
+    /// settlement of its shard behind it. A settlement takes seconds, and
+    /// GLOBAL withholds the storage share (before epoch 1342: kicks) of a
+    /// member whose committed roots go unproven by the window's end: it must
+    /// not wait behind seals relabelling for an hour.
     pub fn reserve_settlement_until(
         &'static self,
         bytes: u64,
-        _epoch: u64,
-        _window_end: u64,
-        _expired: &dyn Fn() -> bool,
-        _near: &dyn Fn() -> bool,
+        epoch: u64,
+        window_end: u64,
+        expired: &dyn Fn() -> bool,
+        near: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
-        Some(self.reserve_settlement(bytes))
-    }
-
-    /// Reserve `bytes` for a settlement ([`reserve_settlement`]).
-    pub fn reserve_settlement(&'static self, bytes: u64) -> Reservation {
+        let started = Instant::now();
         // The old fast lane admits an unbounded settlement when alone. On
         // macOS use the ordinary urgent queue, which can reclaim memory from
-        // labelling ahead, rather than bypassing its physical-memory budget.
-        if self.strict_due {
-            return self.reserve(bytes);
+        // labelling ahead, rather than bypassing its physical-memory budget;
+        // near its window's end it may start alone within the host's room.
+        let reservation = if self.strict_due {
+            self.reserve_until_near(bytes, Urgency::Due, expired, near)
+        } else {
+            self.settle_beside(bytes)
+                .or_else(|| self.reserve_until(bytes, Urgency::Due, expired))
+        };
+        if reservation.is_none() {
+            let job = job_name();
+            warn!(
+                epoch,
+                window_end,
+                bytes,
+                waited_seconds = started.elapsed().as_secs(),
+                lane = job.as_ref().map(|job| job.lane.as_str()),
+                label = job.as_ref().map(|job| job.label),
+                "storage settlement gave up waiting for memory: its window closed, so GLOBAL \
+                 refuses it and withholds the member's storage share for the epoch's unproven \
+                 roots unless an earlier send landed; its lane's next job runs now. The jobs' \
+                 memory share stayed below the part: see this lane's `storage job waits to \
+                 start` lines, and free memory (other applications, the database cache, the \
+                 worker count)"
+            );
         }
+        reservation
+    }
+
+    /// [`Self::reserve_settlement_until`], never expiring.
+    #[cfg(test)]
+    pub fn reserve_settlement(&'static self, bytes: u64) -> Reservation {
+        let reservation = self.reserve_settlement_until(bytes, 0, u64::MAX, &|| false, &|| false);
+        reservation.expect("a settlement that never expires does not leave the queue")
+    }
+
+    /// A settlement's reservation of `bytes` at once, beside every job and
+    /// whether or not a slot is free, when it fits in the headroom left
+    /// beside the jobs' share ([`Self::reserve_settlement_until`]); `None` when
+    /// it must ask as any job does.
+    fn settle_beside(&'static self, bytes: u64) -> Option<Reservation> {
         let mut state = self.state();
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         // In this process's turn, as a pass: the others' jobs count as its
         // own. No turn now: it asks as any job does.
-        let Some(turn) = self.grant_turn(&mut state) else {
-            drop(state);
-            return self.reserve(bytes);
-        };
+        let turn = self.grant_turn(&mut state)?;
         self.read_others(&mut state);
         let now = (self.available)();
         let headroom =
@@ -3183,7 +3295,7 @@ impl Admission {
         if beside && headroom.is_none_or(|room| u128::from(bytes) > room) {
             drop(turn);
             drop(state);
-            return self.reserve(bytes);
+            return None;
         }
         if state.holders == 0 {
             state.idle_available = now;
@@ -3194,13 +3306,13 @@ impl Admission {
         drop(turn);
         drop(state);
         self.changed.notify_all();
-        Reservation {
+        Some(Reservation {
             admission: self,
             bytes,
             ticket,
             labelling: false,
             verification: false,
-        }
+        })
     }
 
     /// Whether `bytes` more for work of `urgency` fit beside the reservations
