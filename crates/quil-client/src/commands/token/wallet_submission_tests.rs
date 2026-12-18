@@ -8052,3 +8052,352 @@ async fn a_settle_ends_each_wait_whose_input_was_consumed_and_goes_on() {
     );
     node.stop().await;
 }
+
+/// A coin of `wallet` at `frame` that a serving peer adds to its listing: its
+/// content, address and position are what a real coin's would be (the
+/// position sits in the block its address selects, at a free index), but no
+/// shard staged it and no report covers it.
+fn listed_only(wallet: &RecipientWallet, amount: u128, frame: u64) -> ([u8; 32], Output, u64, u64) {
+    use quil_execution::token_intrinsic::{coin_blocks, state};
+    let output = quil_lattice_ct::confidential::memo::create_output(
+        &wallet.context,
+        wallet.address(),
+        amount,
+    )
+    .unwrap()
+    .output;
+    let width = coin_blocks::INITIAL_BLOCK_BITS;
+    let identity = state::coin_identity(&wallet.context, frame, &output)
+        .unwrap()
+        .0;
+    let block = coin_blocks::block_for_address(width, &identity).unwrap();
+    let position = coin_blocks::position(width, block, 4000).unwrap();
+    let address = state::create_coin(&wallet.context, frame, &output, position)
+        .unwrap()
+        .0;
+    (address, output, position, frame)
+}
+
+/// Serves `fixture`'s store with an older node's vertex reads: the same
+/// answers without the presence field, which older nodes did not send.
+async fn older_node_client(
+    fixture: &ReportedCoins,
+    provider: Arc<RecordingCoins>,
+) -> (
+    quil_types::proto::node::node_service_client::NodeServiceClient<tonic::transport::Channel>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use quil_types::proto::node::{
+        node_service_server::{NodeService, NodeServiceServer},
+        GetVertexDataRequest, GetVertexDataResponse,
+    };
+    type Node = quil_rpc::node_service::NodeRpcServer;
+    struct WithoutPresence(Arc<Node>);
+    impl tonic::server::UnaryService<GetVertexDataRequest> for WithoutPresence {
+        type Response = GetVertexDataResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+        fn call(&mut self, request: tonic::Request<GetVertexDataRequest>) -> Self::Future {
+            let node = self.0.clone();
+            Box::pin(async move {
+                let mut response = node.get_vertex_data(request).await?;
+                response.get_mut().present = None;
+                Ok(response)
+            })
+        }
+    }
+    #[derive(Clone)]
+    struct Older(Arc<Node>, NodeServiceServer<Node>);
+    impl tonic::server::NamedService for Older {
+        const NAME: &'static str = <NodeServiceServer<Node> as tonic::server::NamedService>::NAME;
+    }
+    impl<B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for Older
+    where
+        B: tonic::codegen::Body + Send + 'static,
+        B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+            if request.uri().path().ends_with("/GetVertexData") {
+                let node = self.0.clone();
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    Ok(grpc.unary(WithoutPresence(node), request).await)
+                })
+            } else {
+                self.1.call(request)
+            }
+        }
+    }
+    let node = Arc::new(
+        Node::new()
+            .with_hypergraph_store(fixture.store.clone())
+            .with_coin_witness_provider(provider),
+    );
+    let older = Older(node.clone(), NodeServiceServer::from_arc(node));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let result = listener.accept().await.map(|(socket, _)| socket);
+        Some((result, listener))
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(async {
+        tonic::transport::Server::builder()
+            .add_service(older)
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let channel = tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    (
+        quil_types::proto::node::node_service_client::NodeServiceClient::new(channel),
+        stop,
+        serving,
+    )
+}
+
+/// A provider serving `fixture`'s coins with `extra` added to the listing.
+fn listing_with(
+    wallet: &RecipientWallet,
+    fixture: &ReportedCoins,
+    extra: Vec<([u8; 32], Output, u64, u64)>,
+) -> Arc<RecordingCoins> {
+    let mut provider = RecordingCoins::new(wallet, fixture);
+    provider.coins.extend(extra);
+    provider.coins.sort_by_key(|(address, ..)| *address);
+    Arc::new(provider)
+}
+
+/// A scan's result, its report and the warning lines it printed.
+async fn scan_with_lines(
+    wallet: &Arc<RecipientWallet>,
+    client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+        tonic::transport::Channel,
+    >,
+    max_owned: usize,
+) -> (
+    anyhow::Result<Option<Vec<OwnedCoin>>>,
+    ScanReport,
+    Vec<String>,
+) {
+    let mut report = ScanReport::default();
+    let (notes, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let result = crate::commands::token::output::capture(
+        notes,
+        wallet
+            .clone()
+            .scan_unspent_or_rootless(client, 16, max_owned, &mut report),
+    )
+    .await;
+    let mut printed = Vec::new();
+    while let Ok(line) = lines.try_recv() {
+        printed.push(line);
+    }
+    (result, report, printed)
+}
+
+/// Wallet page checks: an empty first page stands for "no coin yet" only
+/// while GLOBAL agrees; once GLOBAL holds the application's root, it is a
+/// listing that lacks the coins, and the balance is unknown, not empty.
+#[tokio::test]
+async fn wallet_page_checks_empty_page() {
+    let wallet = witness_wallet();
+    // GLOBAL holds no root: the empty page completes the scan, no coin.
+    let (fresh, _, _) = ReportedCoins::new(&wallet, 3, &[], false);
+    let mut provider = RecordingCoins::new(&wallet, &fresh);
+    provider.coins.clear();
+    provider.root = Vec::new();
+    let (client, stop, serving) = witness_client(&fresh, Arc::new(provider)).await;
+    let (result, _, _) = scan_with_lines(&wallet, &client, 64).await;
+    assert!(result.unwrap().is_none(), "no root anywhere: no coin yet");
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    // GLOBAL holds a root over the wallet's coins.
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 3, &[], true);
+    let mut provider = RecordingCoins::new(&wallet, &fixture);
+    provider.coins.clear();
+    provider.root = Vec::new();
+    let (client, stop, serving) = witness_client(&fixture, Arc::new(provider)).await;
+    let (result, _, _) = scan_with_lines(&wallet, &client, 64).await;
+    let error = match result {
+        Ok(coins) => panic!(
+            "PAGE-CHECKS-EMPTY: an empty listing passed while GLOBAL holds a root: {:?}",
+            coins.map(|coins| coins.len())
+        ),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("has no coin root, but GLOBAL has published one"),
+        "{error}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Wallet page checks on a node too old to say whether a record is
+/// present: the scan fails loudly rather than print an empty balance.
+#[tokio::test]
+async fn wallet_page_checks_older_node() {
+    let wallet = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 3, &[], true);
+    let mut provider = RecordingCoins::new(&wallet, &fixture);
+    provider.coins.clear();
+    provider.root = Vec::new();
+    let (client, stop, serving) = older_node_client(&fixture, Arc::new(provider)).await;
+    let (result, _, _) = scan_with_lines(&wallet, &client, 64).await;
+    let error = match result {
+        Ok(coins) => panic!(
+            "PAGE-CHECKS-OLDER: an older node's empty listing passed: {:?}",
+            coins.map(|coins| coins.len())
+        ),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains("RPC does not report vertex presence"),
+        "{error}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Wallet page checks: a coin the listing carries but no report of GLOBAL
+/// covers stays out of the balance, and the scan says so.
+#[tokio::test]
+async fn wallet_page_checks_listed_coins() {
+    let wallet = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 4, &[], true);
+    let extra = listed_only(&wallet, 1_000_000, 5);
+    let provider = listing_with(&wallet, &fixture, vec![extra.clone()]);
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    let coins = result.unwrap().expect("the application has a root");
+    let total: u128 = coins.iter().map(|coin| *coin.amount).sum();
+    assert_eq!(
+        total, 20,
+        "PAGE-CHECKS-LISTED: the balance counts a coin no report covers"
+    );
+    assert!(coins.iter().all(|coin| coin.address != extra.0));
+    let named = format!("0x{}", hex::encode(extra.0));
+    assert!(
+        lines.iter().any(|line| line.starts_with(
+            "warning: left out 1 coin(s) of this wallet that could not be checked against GLOBAL"
+        ) && line.contains(&named)),
+        "PAGE-CHECKS-LISTED-WARN: no warning names the left-out coin: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Wallet page checks: at the coin limit, a large coin the listing carries
+/// but no report covers takes no place from the wallet's checked coins.
+#[tokio::test]
+async fn wallet_page_checks_coin_order() {
+    let wallet = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 4, &[], true);
+    let extra = listed_only(&wallet, 1_000_000, 5);
+    let provider = listing_with(&wallet, &fixture, vec![extra]);
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, report, _) = scan_with_lines(&wallet, &client, 4).await;
+    let coins = result.unwrap().expect("the application has a root");
+    let mut amounts: Vec<u128> = coins.iter().map(|coin| *coin.amount).collect();
+    amounts.sort();
+    assert_eq!(
+        (amounts, report.skipped().limited),
+        (vec![5, 5, 5, 5], 0),
+        "PAGE-CHECKS-ORDER: an unchecked coin took a checked coin's place"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Wallet page checks: a listing whose root GLOBAL has since replaced is
+/// said to be behind, with by how many roots.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn wallet_page_checks_page_age() {
+    use quil_lattice_ct::confidential::relation::membership::{Node, NODE_BYTES};
+    let wallet = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 4, &[], true);
+    let older = quil_lattice_ct::confidential::coin_tree::RootRecord {
+        root: Node::from_bytes(&[3; NODE_BYTES]).unwrap(),
+        ..fixture.root.clone()
+    };
+    publish_roots(
+        &fixture.store,
+        &wallet.application,
+        [older.clone(), fixture.root.clone()],
+    );
+    let mut provider = RecordingCoins::new(&wallet, &fixture);
+    provider.root = older.encode().unwrap().to_vec();
+    let (client, stop, serving) = witness_client(&fixture, Arc::new(provider)).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    let coins = result.unwrap().expect("the application has a root");
+    assert_eq!(coins.iter().map(|coin| *coin.amount).sum::<u128>(), 20);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("1 root(s) behind GLOBAL's current one")),
+        "PAGE-CHECKS-AGE: a listing behind GLOBAL was not said to be: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Wallet page checks while GLOBAL's accumulator keeps changing between the
+/// reads of its records, past every retry: the listing still completes, and
+/// its coins are left out as unchecked, with why, rather than counted as
+/// checked or failing the listing.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn wallet_page_checks_stale_accumulator() {
+    use quil_lattice_ct::confidential::relation::membership::{Node, NODE_BYTES};
+    let wallet = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 4, &[], true);
+    // GLOBAL's current root is not the one its subtree reports fold to, as
+    // when a report lands between the reads, on every read.
+    let moved = quil_lattice_ct::confidential::coin_tree::RootRecord {
+        root: Node::from_bytes(&[4; NODE_BYTES]).unwrap(),
+        ..fixture.root.clone()
+    };
+    publish_roots(&fixture.store, &wallet.application, [moved]);
+    let provider = RecordingCoins::new(&wallet, &fixture);
+    let (client, stop, serving) = witness_client(&fixture, Arc::new(provider)).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    let coins = match result {
+        Ok(coins) => coins.expect("the application has a root"),
+        Err(error) => panic!(
+            "PAGE-CHECKS-STALE-FAILED: an accumulator that kept changing failed the listing: \
+             {error:#}"
+        ),
+    };
+    assert!(
+        coins.is_empty(),
+        "PAGE-CHECKS-STALE: {} coin(s) counted as checked against an accumulator that kept \
+         changing",
+        coins.len()
+    );
+    let why = "GLOBAL's accumulator kept changing while it was read";
+    assert!(
+        lines.iter().any(|line| line.starts_with(
+            "warning: left out 4 coin(s) of this wallet that could not be checked against GLOBAL"
+        ) && line.contains(why)),
+        "PAGE-CHECKS-STALE-WARN: no warning names the unchecked coins and why: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
