@@ -139,7 +139,7 @@ pub fn log(b: &RetainedBreakdown, previous: &[LargeClass], since: Option<Duratio
         arenas = b.arenas,
         top_arenas_retained_mb = %fmt_top(&b.top),
         oversize_arena = b.oversize.map(|(arena, _)| arena),
-        oversize_retained_mb = b.oversize.map(|(_, bytes)| fmt_mb(bytes)),
+        oversize_retained_mb = crate::mem_stats::mb_field(b.oversize.map(|(_, bytes)| bytes)),
         retained_extents = %fmt_extents(&b.extents),
         large_allocs = %fmt_large(&b.large, previous),
         since_secs = since.map(|d| d.as_secs()),

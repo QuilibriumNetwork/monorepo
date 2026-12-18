@@ -653,15 +653,12 @@ pub(crate) async fn start(
                         // Memory outside rss_mb, as the master's "memory
                         // snapshot" gives it; omitted where the OS does not
                         // report it.
-                        let footprint = proc_mem
-                            .and_then(|m| m.footprint_bytes)
-                            .map(crate::mem_stats::fmt_mb);
-                        let compressed = proc_mem
-                            .and_then(|m| m.compressed_bytes)
-                            .map(crate::mem_stats::fmt_mb);
-                        let swap = proc_mem
-                            .and_then(|m| m.swap_bytes)
-                            .map(crate::mem_stats::fmt_mb);
+                        let footprint =
+                            crate::mem_stats::mb_field(proc_mem.and_then(|m| m.footprint_bytes));
+                        let compressed =
+                            crate::mem_stats::mb_field(proc_mem.and_then(|m| m.compressed_bytes));
+                        let swap =
+                            crate::mem_stats::mb_field(proc_mem.and_then(|m| m.swap_bytes));
                         let dbm = db_for_mem.memory_usage();
                         // Releases a published generation's store snapshot
                         // past its window when this worker no longer
@@ -685,12 +682,13 @@ pub(crate) async fn start(
                                 allocated_mb = %crate::mem_stats::fmt_mb(j.allocated),
                                 resident_mb = %crate::mem_stats::fmt_mb(j.resident),
                                 retained_mb = %crate::mem_stats::fmt_mb(j.retained),
-                                metadata_mb = j.metadata.map(crate::mem_stats::fmt_mb),
+                                metadata_mb = crate::mem_stats::mb_field(j.metadata),
                                 rocksdb_mb = %crate::mem_stats::fmt_mb(dbm.total()),
                                 replica_loads_mb = %replica_loads,
                                 replica_loads_peak_mb = %replica_loads_peak,
-                                rocksdb_shared_cache_mb = quil_store::shared_block_cache_memory()
-                                    .map(|(used, _)| crate::mem_stats::fmt_mb(used)),
+                                rocksdb_shared_cache_mb = crate::mem_stats::mb_field(
+                                    quil_store::shared_block_cache_memory().map(|(used, _)| used)
+                                ),
                                 rocksdb_snapshots = snapshots.count,
                                 oldest_snapshot_age_secs = snapshots.oldest_age_secs,
                                 generation_pins = held.map(|h| h.generations),
@@ -713,8 +711,9 @@ pub(crate) async fn start(
                                 rocksdb_mb = %crate::mem_stats::fmt_mb(dbm.total()),
                                 replica_loads_mb = %replica_loads,
                                 replica_loads_peak_mb = %replica_loads_peak,
-                                rocksdb_shared_cache_mb = quil_store::shared_block_cache_memory()
-                                    .map(|(used, _)| crate::mem_stats::fmt_mb(used)),
+                                rocksdb_shared_cache_mb = crate::mem_stats::mb_field(
+                                    quil_store::shared_block_cache_memory().map(|(used, _)| used)
+                                ),
                                 rocksdb_snapshots = snapshots.count,
                                 oldest_snapshot_age_secs = snapshots.oldest_age_secs,
                                 generation_pins = held.map(|h| h.generations),

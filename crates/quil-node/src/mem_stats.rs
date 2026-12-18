@@ -605,6 +605,12 @@ pub fn fmt_mb(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
 }
 
+/// An optional figure as a log field: in MB and unquoted like `fmt_mb`
+/// under `%`, the field omitted when `None`.
+pub fn mb_field(bytes: Option<u64>) -> Option<tracing::field::DisplayValue<String>> {
+    bytes.map(|b| tracing::field::display(fmt_mb(b)))
+}
+
 /// jemalloc allocator stats (process-global — covers the master, every
 /// worker thread, AND the C++ RocksDB allocations, since jemalloc overrides
 /// `malloc` process-wide). This is the decisive OOM signal:
@@ -737,9 +743,9 @@ pub fn log_jemalloc_stats(j: &JemallocStats, store_block_cache: Option<u64>) {
         mapped_mb = %fmt_mb(j.mapped),
         dirty_mb = %fmt_mb(j.dirty),
         muzzy_mb = %fmt_mb(j.muzzy),
-        metadata_mb = j.metadata.map(fmt_mb),
-        metadata_thp_mb = j.metadata_thp.map(fmt_mb),
-        store_block_cache_mb = store_block_cache.map(fmt_mb),
+        metadata_mb = mb_field(j.metadata),
+        metadata_thp_mb = mb_field(j.metadata_thp),
+        store_block_cache_mb = mb_field(store_block_cache),
         "jemalloc stats"
     );
 }
@@ -926,11 +932,11 @@ mod jemalloc_breakdown_tests {
             );
         }
         assert!(
-            lines[0].contains("store_block_cache_mb=4096.0")
-                || lines[0].contains("store_block_cache_mb=\"4096.0\""),
+            lines[0].contains("store_block_cache_mb=4096.0"),
             "block_cache_missing: {}",
             lines[0]
         );
+        assert!(!lines[0].contains("_mb=\""), "quoted_figure: {}", lines[0]);
         assert!(
             !lines[1].contains("store_block_cache_mb"),
             "unread_block_cache_logged: {}",
