@@ -514,16 +514,21 @@ impl HistoricalCommittees {
             };
             let validate = self.frame_validate.clone();
             let verifier = self.verifier.clone();
+            let served = run.len();
+            let checking = std::time::Instant::now();
+            let check_deadline = deadline.into_std();
             let accepted = tokio::task::spawn_blocking(move || {
                 accepted_run(
                     number,
                     run,
                     |frame| validate(frame),
                     |frame| super::archive_sync::frame_self_certified(frame, &verifier),
+                    || std::time::Instant::now() >= check_deadline,
                 )
             })
             .await
             .map_err(|e| QuilError::Internal(format!("GLOBAL anchor check task: {e}")))?;
+            let check_ms = checking.elapsed().as_millis() as u64;
             let accepted = match accepted {
                 Ok(accepted) => accepted,
                 Err(reason) => {
@@ -547,7 +552,7 @@ impl HistoricalCommittees {
                 backfill.fetched(&addr, kept);
                 backfill.served(number, false);
             }
-            info!(frame = number, headers = kept, archive = %addr,
+            info!(frame = number, headers = kept, served, check_ms, archive = %addr,
                 "recovered a worker's historical GLOBAL anchor, with the headers above it, from an archive");
             return Ok(anchor);
         }
@@ -843,13 +848,19 @@ fn run_takes(count: usize, bytes: usize, size: usize) -> bool {
 /// is on the finalized chain only if a certified frame links down to it (a
 /// valid frame from a nullified view is not), so of the cut run a frame is
 /// accepted when one at most [`ANCHOR_DESCENT`] above it is `certified`.
+/// Once `past_deadline` and the anchor's fate is settled (a certified frame
+/// close enough above it found, or none can still be), the run is cut
+/// there too: the headers above wait for a later run rather than hold the
+/// worker past the fetch's deadline.
 fn accepted_run(
     number: u64,
     run: Vec<GlobalFrame>,
     validate: impl Fn(&GlobalFrame) -> bool,
     certified: impl Fn(&GlobalFrame) -> bool,
+    past_deadline: impl Fn() -> bool,
 ) -> std::result::Result<Vec<GlobalFrame>, String> {
     let mut linked: Vec<GlobalFrame> = Vec::with_capacity(run.len());
+    let mut is_certified: Vec<bool> = Vec::with_capacity(run.len());
     for (i, frame) in run.into_iter().enumerate() {
         let n = number + i as u64;
         let header = frame.header.as_ref().filter(|h| h.frame_number == n);
@@ -870,7 +881,12 @@ fn accepted_run(
             }
             break;
         }
+        is_certified.push(certified(&frame));
         linked.push(frame);
+        let settled = i as u64 >= ANCHOR_DESCENT || is_certified.contains(&true);
+        if settled && past_deadline() {
+            break;
+        }
     }
     if linked.is_empty() {
         return Err("served no frame".into());
@@ -878,7 +894,7 @@ fn accepted_run(
     let mut nearest_certified: Option<usize> = None;
     let mut accepted = vec![false; linked.len()];
     for i in (0..linked.len()).rev() {
-        if certified(&linked[i]) {
+        if is_certified[i] {
             nearest_certified = Some(i);
         }
         accepted[i] = nearest_certified.is_some_and(|j| (j - i) as u64 <= ANCHOR_DESCENT);
@@ -1533,6 +1549,7 @@ mod tests {
     /// cuts the run there.
     #[test]
     fn a_run_is_cut_at_its_first_unlinked_header() {
+        let never = || false;
         let validate = |_: &GlobalFrame| true;
         let certified = |frame: &GlobalFrame| {
             frame
@@ -1542,13 +1559,13 @@ mod tests {
         };
         let run: Vec<GlobalFrame> = (10..=15).map(|n| linked(n, n == 15)).collect();
         assert_eq!(
-            accepted_run(10, run.clone(), validate, certified).unwrap(),
+            accepted_run(10, run.clone(), validate, certified, never).unwrap(),
             run
         );
 
         let mut forged = run.clone();
         forged[3].header.as_mut().unwrap().parent_selector = vec![9; 32];
-        let Err(error) = accepted_run(10, forged, validate, certified) else {
+        let Err(error) = accepted_run(10, forged, validate, certified, never) else {
             panic!("LINK: a header naming another parent was trusted");
         };
         assert!(error.contains("no certificate"), "{error}");
@@ -1556,17 +1573,57 @@ mod tests {
         let mut skipped = run.clone();
         skipped.remove(3);
         assert!(
-            accepted_run(10, skipped, validate, certified).is_err(),
+            accepted_run(10, skipped, validate, certified, never).is_err(),
             "a skipped height"
         );
         assert_eq!(
-            accepted_run(11, run.clone(), validate, certified).unwrap_err(),
+            accepted_run(11, run.clone(), validate, certified, never).unwrap_err(),
             "served another height"
         );
         assert_eq!(
-            accepted_run(10, run, |_: &GlobalFrame| false, certified).unwrap_err(),
+            accepted_run(10, run, |_: &GlobalFrame| false, certified, never).unwrap_err(),
             "failed the genesis-prover, VDF and signature check"
         );
+    }
+
+    /// Past the fetch's deadline a run's headers are checked only until the
+    /// anchor's fate is settled: a certified frame close enough above it,
+    /// or `ANCHOR_DESCENT` headers above it without one. Before it, all are.
+    #[test]
+    fn a_run_past_its_deadline_is_checked_only_until_its_anchor_settles() {
+        let certified = |frame: &GlobalFrame| {
+            frame
+                .header
+                .as_ref()
+                .is_some_and(|h| h.public_key_signature_bls48581.is_some())
+        };
+        let checks = std::cell::Cell::new(0u64);
+        let validate = |_: &GlobalFrame| {
+            checks.set(checks.get() + 1);
+            true
+        };
+        let last = 10 + ANCHOR_RUN - 1;
+        for (signed, past, expect_checks, expect_kept) in [
+            (10, false, ANCHOR_RUN, 1),
+            (10, true, 1, 1),
+            (13, true, 4, 4),
+            (last, true, ANCHOR_DESCENT + 1, 0),
+        ] {
+            checks.set(0);
+            let run: Vec<GlobalFrame> = (10..=last).map(|n| linked(n, n == signed)).collect();
+            let kept = accepted_run(10, run, validate, certified, || past)
+                .map_or(0, |accepted| accepted.len() as u64);
+            assert_eq!(
+                checks.get(),
+                expect_checks,
+                "CHECK-DEADLINE: headers checked past the anchor's settling \
+                 (certified {signed}, past deadline {past})"
+            );
+            assert_eq!(
+                kept, expect_kept,
+                "certified {signed}, past deadline {past}"
+            );
+        }
     }
 
     /// A backfill starts at the first missing anchor, is summarized each
