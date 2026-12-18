@@ -395,11 +395,60 @@ fn is_stream_cap_drop(meta: &tracing::Metadata<'_>) -> bool {
     *meta.level() == tracing::Level::WARN && meta.target() == STREAM_CAP_DROP_TARGET
 }
 
-/// The filter that keeps [`STREAM_CAP_DROP_TARGET`]'s warning out of an
-/// output layer.
-fn without_stream_cap_drops(
-) -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Metadata<'_>) -> bool> {
-    tracing_subscriber::filter::filter_fn(|meta| !is_stream_cap_drop(meta))
+/// The target of commonware-resolver's error (2026.7.0, `p2p/engine.rs`)
+/// when a consensus engine's resolver channel closes. A consensus host's
+/// owner closes that channel on every stop it asks for, so the error came
+/// with each requested stop, naming neither the engine nor an action. It is
+/// written nowhere: a close without a stop request is warned by the channel
+/// itself (`quil_cw_consensus::p2p_bridge::InputsWatch`), naming the engine.
+const RESOLVER_TARGET: &str = "commonware_resolver::p2p::engine";
+
+/// That error's message; the target's other errors are written.
+const RESOLVER_RECEIVER_CLOSED: &str = "receiver closed";
+
+fn is_resolver_receiver_closed(event: &Event<'_>) -> bool {
+    struct Message(bool);
+    impl tracing::field::Visit for Message {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value == RESOLVER_RECEIVER_CLOSED;
+            }
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}") == RESOLVER_RECEIVER_CLOSED;
+            }
+        }
+    }
+    let meta = event.metadata();
+    if *meta.level() != tracing::Level::ERROR || meta.target() != RESOLVER_TARGET {
+        return false;
+    }
+    let mut message = Message(false);
+    event.record(&mut message);
+    message.0
+}
+
+/// The filter of each output layer: it keeps out [`STREAM_CAP_DROP_TARGET`]'s
+/// warning and the resolver's [`RESOLVER_RECEIVER_CLOSED`] error.
+struct OutputFilter;
+
+impl<S> tracing_subscriber::layer::Filter<S> for OutputFilter {
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        _: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !is_stream_cap_drop(meta)
+    }
+
+    fn event_enabled(
+        &self,
+        event: &Event<'_>,
+        _: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !is_resolver_receiver_closed(event)
+    }
 }
 
 /// Counts [`STREAM_CAP_DROP_TARGET`]'s warnings
@@ -452,7 +501,7 @@ pub fn init_logging(
         tracing_subscriber::registry()
             .with(filter)
             .with(StreamCapDrops)
-            .with(stderr_layer.with_filter(without_stream_cap_drops()))
+            .with(stderr_layer.with_filter(OutputFilter))
             .init();
         return None;
     };
@@ -495,9 +544,9 @@ pub fn init_logging(
                         .parse()
                         .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN),
                 )
-                .with_filter(without_stream_cap_drops()),
+                .with_filter(OutputFilter),
         )
-        .with(file_layer.with_filter(without_stream_cap_drops()))
+        .with(file_layer.with_filter(OutputFilter))
         .init();
     // Master appender is held by `PER_CORE_FILES`; its guard lives in
     // `LOG_GUARDS` until `shutdown_logging`.
@@ -604,12 +653,8 @@ fn reap_once(dir: &Path, base: &str, max_age: i32, max_backups: i32) -> std::io:
 mod tests {
     use super::*;
 
-    /// libp2p-request-response's warning for a stream dropped at its cap is
-    /// counted for the swarm's summary and written to no output; another
-    /// warning of that crate, or another target's, is written and not
-    /// counted.
-    #[test]
-    fn a_stream_cap_drop_warning_is_counted_and_written_nowhere() {
+    /// What the node's output layers write of the events `f` logs.
+    fn written(f: impl FnOnce()) -> String {
         #[derive(Clone, Default)]
         struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for Lines {
@@ -627,9 +672,20 @@ mod tests {
             .with_writer(move || writer.clone());
         let subscriber = tracing_subscriber::registry()
             .with(StreamCapDrops)
-            .with(output.with_filter(without_stream_cap_drops()));
+            .with(output.with_filter(OutputFilter));
+        tracing::subscriber::with_default(subscriber, f);
+        let text = lines.0.lock().unwrap().clone();
+        String::from_utf8(text).unwrap()
+    }
+
+    /// libp2p-request-response's warning for a stream dropped at its cap is
+    /// counted for the swarm's summary and written to no output; another
+    /// warning of that crate, or another target's, is written and not
+    /// counted.
+    #[test]
+    fn a_stream_cap_drop_warning_is_counted_and_written_nowhere() {
         let before = quil_p2p::direct::inbound_streams_dropped();
-        tracing::subscriber::with_default(subscriber, || {
+        let text = written(|| {
             tracing::warn!(
                 target: "libp2p_request_response::handler",
                 "Dropping inbound stream because we are at capacity"
@@ -641,7 +697,6 @@ mod tests {
             tracing::info!(target: "libp2p_request_response::handler", "kept at info");
             tracing::warn!(target: "libp2p_swarm", "kept warning");
         });
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         println!("REACH stream cap drop warning emitted");
         assert!(
             !text.contains("at capacity"),
@@ -652,5 +707,32 @@ mod tests {
             "{text}"
         );
         assert_eq!(quil_p2p::direct::inbound_streams_dropped() - before, 2);
+    }
+
+    /// commonware-resolver's `receiver closed` error, logged on every stop a
+    /// consensus host's owner asks for, is written to no output; the
+    /// target's other errors and other targets' same message are written.
+    #[test]
+    fn the_resolver_receiver_closed_error_is_written_nowhere() {
+        let text = written(|| {
+            tracing::error!(target: "commonware_resolver::p2p::engine", err = ?"Closed", "receiver closed");
+            tracing::error!(target: "commonware_resolver::p2p::engine", "mailbox closed");
+            tracing::warn!(target: "commonware_resolver::p2p::engine", "kept warning");
+            tracing::error!(target: "quil_cw_consensus", "receiver closed");
+        });
+        println!("REACH resolver receiver closed logged");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(
+            lines[0].contains("ERROR")
+                && lines[0].contains("commonware_resolver::p2p::engine")
+                && lines[0].contains("mailbox closed"),
+            "{text}"
+        );
+        assert!(lines[1].contains("kept warning"), "{text}");
+        assert!(
+            lines[2].contains("quil_cw_consensus") && lines[2].contains("receiver closed"),
+            "{text}"
+        );
     }
 }

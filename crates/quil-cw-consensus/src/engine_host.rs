@@ -32,7 +32,7 @@ use crate::adapters::{
 use crate::falcon_base::FalconPublicKey;
 use crate::falcon_simplex::SimplexFalconScheme;
 pub use crate::journal_context::ThreadTag;
-use crate::p2p_bridge::{build_channel, build_vote_channel, Outbound};
+use crate::p2p_bridge::{build_channel, build_vote_channel, InputsWatch, Outbound};
 use commonware_p2p::Message;
 use commonware_runtime::{tokio as cw_tokio, Runner as _};
 
@@ -589,6 +589,8 @@ where
             .me()
             .and_then(|index| scheme.participants().key(index).cloned())
     };
+    let shutdown = shutdown.unwrap_or_default();
+    let watch = InputsWatch::new(shutdown.clone(), params.partition.clone());
     let ch0 = build_vote_channel(0, peers.clone(), out_tx.clone(), me);
     let ch1 = build_channel(1, peers.clone(), out_tx.clone());
     let ch2 = build_channel(2, peers, out_tx);
@@ -600,14 +602,17 @@ where
     ];
     let (s0, r0) = (
         ch0.sender,
-        crate::nullify_receiver::NullifyReceiver::new(ch0.receiver, scheme.clone(), params.epoch),
+        crate::nullify_receiver::NullifyReceiver::new(
+            ch0.receiver.watched(watch.clone()),
+            scheme.clone(),
+            params.epoch,
+        ),
     );
-    let (s1, r1) = (ch1.sender, ch1.receiver);
-    let (s2, r2) = (ch2.sender, ch2.receiver);
+    let (s1, r1) = (ch1.sender, ch1.receiver.watched(watch.clone()));
+    let (s2, r2) = (ch2.sender, ch2.receiver.watched(watch));
 
     let mut params = params;
     let mut ledger = open_vote_ledger(&mut params, storage_directory.as_deref());
-    let shutdown = shutdown.unwrap_or_default();
     let registration = hosts.register(&shutdown);
     let thread_tag = params.thread_tag.clone();
     // Named for its journal partition (`global`, `app-<filter>`), so a crash

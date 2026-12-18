@@ -6361,6 +6361,7 @@ dependencies = [
  "rand_core 0.10.1",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
