@@ -645,13 +645,40 @@ mod tests {
         assert!(!apart(&s, 9));
         s.put_global_frame(&bare(3), None).unwrap();
         assert_eq!(s.get_global_frame(3).unwrap(), bare(3), "below: the record");
-        assert!(
-            s.put_global_clock_frame_header(bare(5).header.as_ref().unwrap())
-                .is_err(),
-            "a store keeping bodies is not marked headers-only"
-        );
         s.delete_global_frame_range(8, 8).unwrap();
         assert!(s.get_global_frame_header(8).is_err() && !apart(&s, 8));
+    }
+
+    /// A worker store the request pruner pruned before the headers-only mark
+    /// existed is marked all the same: its boundary rises above every frame,
+    /// the bodies it still held go, and the headers it is given next are its
+    /// frames, so its head moves with them.
+    #[test]
+    fn a_pruned_store_is_marked_headers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        for n in 1..=10 {
+            s.put_global_frame(&candidate(n, n as u8), None).unwrap();
+        }
+        assert_eq!(
+            s.prune_global_frame_requests(3).unwrap().retained_from,
+            Some(7),
+            "premise: a boundary is recorded"
+        );
+        assert_eq!(s.get_global_frame(9).unwrap().requests.len(), 2);
+        s.put_global_clock_frame_header(bare(11).header.as_ref().unwrap())
+            .expect("a pruned store refused the headers-only mark");
+        assert_eq!(s.global_requests_retained_from(), Some(u64::MAX));
+        assert_eq!(s.get_global_frame(11).unwrap(), bare(11));
+        assert_eq!(s.get_latest_frame_number(), Some(11));
+        for n in 1..=10 {
+            let frame = s.get_global_frame(n).unwrap();
+            assert_eq!(frame.header, candidate(n, n as u8).header, "headers stay");
+            assert!(frame.requests.is_empty(), "frame {n}'s body went");
+        }
+        s.put_global_clock_frame_header(bare(12).header.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(s.get_latest_frame_number(), Some(12));
     }
 
     /// A store keeping no request body, as a standalone worker's, holds the

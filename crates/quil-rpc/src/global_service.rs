@@ -4106,6 +4106,39 @@ mod global_anchor_tests {
             .unwrap();
     }
 
+    /// A node reads an anchor run 4 headers at a time and its historical
+    /// committees one at a time beside it: with a run's 4 held, the
+    /// committee's read is served.
+    #[tokio::test]
+    async fn a_run_and_a_committee_read_are_served_together() {
+        let lookup = CachingFrameLookup::new(
+            BundledLookup(Arc::new(AtomicUsize::new(0))),
+            16,
+            std::time::Duration::from_secs(1),
+        );
+        let server = GlobalRpcServer::new(Arc::new(lookup));
+        let node = quil_p2p::PeerId::random();
+        let _run: Vec<_> = (0..4)
+            .map(|_| HeaderReadSlot::take(Some(node.to_bytes())).unwrap())
+            .collect();
+        let mut request = Request::new(global::GetGlobalFrameRequest {
+            frame_number: 3,
+            historical_anchor: false,
+            header_only: true,
+            if_newer_than: 0,
+        });
+        request.extensions_mut().insert(AuthenticatedPeer {
+            peer_id: node,
+            falcon_public_key: Vec::new(),
+        });
+        let served = server.get_global_frame(request).await;
+        assert!(
+            served.is_ok(),
+            "a node's fifth header read is refused: {:?}",
+            served.err().map(|status| status.code())
+        );
+    }
+
     /// A peer asking for the head whole only if it is newer than its own gets
     /// the header alone while the head is not newer, taken from the shared
     /// head without copying its bundles, and the whole head once it is newer.
