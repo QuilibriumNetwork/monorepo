@@ -1219,6 +1219,113 @@ fn phase_type_byte(phase_type: &str) -> u8 {
     }
 }
 
+/// The first key past every key starting with `prefix`; empty past `ff..`.
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    while end.last() == Some(&0xff) {
+        end.pop();
+    }
+    if let Some(last) = end.last_mut() {
+        *last += 1;
+    }
+    end
+}
+
+/// The keyspaces a store's size line names
+/// ([`quil_forest::storage_health::log_store_sizes`]): each top-level
+/// prefix, with GLOBAL's forest trees and versioned blobs, and the GLOBAL
+/// and shard frames, apart from the rest of theirs. Sorted and disjoint.
+pub fn size_keyspaces() -> Vec<quil_forest::storage_health::Keyspace> {
+    let global = prover_registry_shard();
+    // Tree ids encode their length in a byte: the current 33-byte
+    // phase+application id and GLOBAL's longer legacy ones.
+    let forest_global = (33..=255u8)
+        .flat_map(|length| (0..4u8).map(move |phase| (length, phase)))
+        .map(|(length, phase)| {
+            let mut prefix = crate::FOREST_NAMESPACE.to_vec();
+            prefix.extend_from_slice(&[3, length, phase]);
+            prefix.extend_from_slice(&global.l2);
+            prefix
+        })
+        .collect();
+    let blobs_global = [
+        ("vertex", "adds"),
+        ("vertex", "removes"),
+        ("hyperedge", "adds"),
+        ("hyperedge", "removes"),
+    ]
+    .iter()
+    .map(|(set, phase)| hypergraph_vertex_data_v2_shard_prefix(set, phase, &global))
+    .collect();
+    type Parts = Vec<(&'static str, Vec<Vec<u8>>)>;
+    let table: Vec<(&'static str, u8, Parts)> = vec![
+        (
+            "clock",
+            CLOCK_FRAME,
+            vec![
+                ("global_frames", vec![vec![CLOCK_FRAME, CLOCK_GLOBAL_FRAME]]),
+                ("shard_frames", vec![vec![CLOCK_FRAME, CLOCK_SHARD_FRAME]]),
+            ],
+        ),
+        ("proving_keys", PROVING_KEY, vec![]),
+        ("proving_keys_staged", PROVING_KEY_STAGED, vec![]),
+        ("key_bundles", KEY_BUNDLE, vec![]),
+        ("data_proofs", DATA_PROOF, vec![]),
+        ("data_time_proofs", DATA_TIME_PROOF, vec![]),
+        ("peerstore", PEERSTORE, vec![]),
+        ("coins", COIN, vec![]),
+        ("proofs", PROOF, vec![]),
+        ("hypergraph", HYPERGRAPH_SHARD, vec![]),
+        ("shards", SHARD, vec![]),
+        ("inbox", INBOX, vec![]),
+        ("consensus", CONSENSUS, vec![]),
+        ("storage_replica", STORAGE_REPLICA, vec![]),
+        ("explorer_supply", EXPLORER_SUPPLY, vec![]),
+        ("tree_blobs", HG_TREE_BLOB_PREFIX, vec![]),
+        ("blobs_legacy", HG_VERTEX_DATA_PREFIX, vec![]),
+        (
+            "blobs_app",
+            HG_VERTEX_DATA_V2,
+            vec![("blobs_global", blobs_global)],
+        ),
+        ("root_index", HG_ROOT_VERSION, vec![]),
+        ("app_manifest", HG_APP_MANIFEST, vec![]),
+        ("migration", MIGRATION, vec![]),
+        (
+            "forest_other",
+            crate::FOREST_NAMESPACE[0],
+            vec![("forest_global", forest_global)],
+        ),
+        ("workers", WORKER, vec![]),
+    ];
+    let mut keyspaces = Vec::new();
+    let mut add = |name, start: Vec<u8>, end: Vec<u8>| {
+        keyspaces.push(quil_forest::storage_health::Keyspace { name, start, end })
+    };
+    for (name, prefix, parts) in table {
+        let mut inner: Vec<_> = parts
+            .into_iter()
+            .flat_map(|(part, prefixes)| prefixes.into_iter().map(move |start| (part, start)))
+            .collect();
+        inner.sort_by(|a, b| a.1.cmp(&b.1));
+        // The rest of the prefix fills the gaps between its parts.
+        let mut at = vec![prefix];
+        for (part, start) in inner {
+            let end = prefix_end(&start);
+            if at < start {
+                add(name, at, start.clone());
+            }
+            add(part, start, end.clone());
+            at = end;
+        }
+        let end = prefix_end(&[prefix]);
+        if end.is_empty() || at < end {
+            add(name, at, end);
+        }
+    }
+    keyspaces
+}
+
 fn right_align(data: &[u8], size: usize) -> Vec<u8> {
     let l = data.len();
     if l == size {
@@ -1235,6 +1342,60 @@ fn right_align(data: &[u8], size: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size line's keyspaces are sorted and disjoint, and set GLOBAL's
+    /// forest trees, versioned blobs and frames apart from the rest of
+    /// their prefixes, which still count.
+    #[test]
+    fn size_keyspaces_set_global_apart_and_cover_the_rest_of_each_prefix() {
+        let keyspaces = size_keyspaces();
+        for pair in keyspaces.windows(2) {
+            assert!(
+                !pair[0].end.is_empty() && pair[0].end <= pair[1].start,
+                "{pair:?}"
+            );
+        }
+        let name = |key: &[u8]| {
+            keyspaces
+                .iter()
+                .find(|space| {
+                    space.start.as_slice() <= key
+                        && (space.end.is_empty() || key < space.end.as_slice())
+                })
+                .map(|space| space.name)
+        };
+        let tree = |length: u8, app: [u8; 32]| {
+            let mut key = vec![0xf7, 3, length, 2];
+            key.extend_from_slice(&app);
+            key.extend_from_slice(b"n-node");
+            key
+        };
+        let app = quil_types::store::ShardKey {
+            l1: [1; 3],
+            l2: [0xaa; 32],
+        };
+        let blob = |shard: &quil_types::store::ShardKey| {
+            let mut key = hypergraph_vertex_data_v2_shard_prefix("hyperedge", "removes", shard);
+            key.extend_from_slice(&[7; 40]);
+            key
+        };
+        for (key, expected) in [
+            (clock_global_frame_key(42), "global_frames"),
+            (vec![CLOCK_FRAME, CLOCK_SHARD_FRAME, 9], "shard_frames"),
+            (vec![CLOCK_FRAME, CLOCK_COMPACTION, 9], "clock"),
+            (tree(33, [0xff; 32]), "forest_global"),
+            (tree(40, [0xff; 32]), "forest_global"),
+            (tree(33, [0xaa; 32]), "forest_other"),
+            (vec![0xf7, 0xfe, 3, 33], "forest_other"),
+            (blob(&prover_registry_shard()), "blobs_global"),
+            (blob(&app), "blobs_app"),
+            (vec![HG_ROOT_VERSION, 1], "root_index"),
+            (vec![WORKER, 0xff, 0xff], "workers"),
+        ] {
+            assert_eq!(name(&key), Some(expected), "{key:02x?}");
+        }
+        assert_eq!(name(&[0x50, 1]), None, "an unknown prefix stays unlisted");
+    }
 
     #[test]
     fn global_frame_key_matches_go() {

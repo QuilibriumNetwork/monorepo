@@ -277,7 +277,8 @@ fn two_epoch_state_retention_keeps_global_frames_and_live_vertices() {
 }
 
 /// Each node budget is durable progress, including when the store reopens
-/// after the first pass has already deleted its old root-index entries.
+/// after the first pass has already deleted its old root-index entries. A
+/// pass the budget cuts short counts the tree it leaves.
 #[test]
 fn archive_node_retention_budget_resumes_after_reopen() {
     let fixture = Fixture::new();
@@ -300,6 +301,10 @@ fn archive_node_retention_budget_resumes_after_reopen() {
     };
     let first = crdt.prune_retaining_policy(&policy, &mut |_| {}).unwrap();
     assert_eq!(first.nodes, 1);
+    assert!(
+        first.trees_left > 0,
+        "a spent node budget must count the tree it leaves"
+    );
     drop(crdt);
     let crdt = fixture.crdt();
     let mut reclaimed = first.nodes;
@@ -312,6 +317,7 @@ fn archive_node_retention_budget_resumes_after_reopen() {
         reclaimed += pass.nodes;
         if pass.nodes == 0 {
             assert!(reclaimed > 1, "the reopened pruner must resume the backlog");
+            assert_eq!(pass.trees_left, 0, "a drained tree is not left");
             assert_eq!(
                 crdt.get_vertex_data_checked(&global).unwrap(),
                 Some(b"value 12".to_vec())
