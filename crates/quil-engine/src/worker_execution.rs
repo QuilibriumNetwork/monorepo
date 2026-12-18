@@ -637,8 +637,9 @@ impl SharedWorkerExecution {
     /// and log how it ended. A recovery that found nothing usable is an
     /// error, not an outcome; one that handed its turn back at the hold limit
     /// (`ShardRecoveryProgress::Yielded`) installed leaves, an outcome. A deferred one (`ShardRecoveryProgress::Deferred`)
-    /// attempted nothing: the record is left as it was, and neither the
-    /// shard's failure streak nor the node's archive state hears of it.
+    /// attempted nothing: what the attempt wrote is undone, what others
+    /// recorded meanwhile stays ([`undo_attempt`]), and neither the shard's
+    /// failure streak nor the node's archive state hears of it.
     pub(crate) async fn recovering(
         &self,
         filter: &[u8],
@@ -654,7 +655,7 @@ impl SharedWorkerExecution {
         });
         let result = RECOVERING.scope(self.clone(), attempt).await;
         if let Ok(ShardRecoveryProgress::Deferred(reason)) = &result {
-            self.record.lock().unwrap().recovery = before;
+            undo_attempt(&mut self.record.lock().unwrap().recovery, before);
             tracing::debug!(filter = %hex::encode(filter), reason, "archive recovery deferred");
             return result;
         }
@@ -1519,6 +1520,57 @@ pub(crate) fn failure_guidance(class: &str) -> (&'static str, &'static str) {
             lines); it retries; if it persists, check this node's outbound reach to the archives on \
             port 8340 and 'record-only backfill could not fill every height' warns"),
         _ => ("this node", "report it with this line if it persists"),
+    }
+}
+
+/// Undo what a deferred attempt wrote to `recovery`, which was `before`
+/// when it started: its attempt fields and those its task's phase, source
+/// and leaf reports set. What others recorded while it ran, such as a
+/// resume of held frames ([`SharedWorkerExecution::resumed_held_frames`]),
+/// stays. Every field is named, so a new one fails to compile until it is
+/// sorted into what an attempt writes or what it keeps.
+fn undo_attempt(recovery: &mut Option<ShardRecovery>, before: Option<ShardRecovery>) {
+    let started = before.is_some();
+    let Some(r) = recovery.as_mut() else {
+        return;
+    };
+    let ShardRecovery {
+        // Written by the attempt: undone.
+        phase,
+        phase_since_unix_ms,
+        tree_phase,
+        installed_leaves,
+        planned_leaves,
+        leaves_observed_unix_ms,
+        source,
+        attempt_started_unix_ms,
+        permit_wait_ms,
+        attempt_ms,
+        attempt_installed_leaves,
+        longest_permit_wait_ms,
+        // Written when an attempt ends, or by others meanwhile: kept.
+        last_outcome: _,
+        last_outcome_unix_ms: _,
+        last_error: _,
+        last_error_unix_ms: _,
+        attempts: _,
+        consecutive_failures: _,
+        failures_by_class: _,
+    } = before.unwrap_or_default();
+    r.phase = phase;
+    r.phase_since_unix_ms = phase_since_unix_ms;
+    r.tree_phase = tree_phase;
+    r.installed_leaves = installed_leaves;
+    r.planned_leaves = planned_leaves;
+    r.leaves_observed_unix_ms = leaves_observed_unix_ms;
+    r.source = source;
+    r.attempt_started_unix_ms = attempt_started_unix_ms;
+    r.permit_wait_ms = permit_wait_ms;
+    r.attempt_ms = attempt_ms;
+    r.attempt_installed_leaves = attempt_installed_leaves;
+    r.longest_permit_wait_ms = longest_permit_wait_ms;
+    if !started && *r == ShardRecovery::default() {
+        *recovery = None;
     }
 }
 
