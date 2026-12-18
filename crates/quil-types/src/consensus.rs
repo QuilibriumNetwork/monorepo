@@ -2216,6 +2216,75 @@ pub fn set_storage_padding_bound_epoch_for_thread(epoch: Option<u64>) {
     STORAGE_PADDING_BOUND_OVERRIDE.with(|cell| cell.set(epoch));
 }
 
+/// From this epoch a seal's binding carries no record values. A record
+/// check carries the record's state value (`commitment ‖ size`), which the
+/// state proof authenticates whole, and opens the value node without its
+/// bytes; an archive compares those bytes with its own copy when it
+/// proposes or votes, never in execution. Before it a check carried the
+/// value, whose bytes the state value does not all bind, and a proof grew
+/// with the values its samples hit. Keyed by the seal's epoch, in its
+/// decoding too. Consensus-affecting: every GLOBAL prover and archive must
+/// run a build with it before its seals begin; an older archive refuses
+/// every seal from it. `QUIL_LOCAL_VALUE_EPOCH` elsewhere, never by default.
+pub const MAINNET_LOCAL_VALUE_EPOCH: Option<u64> = None;
+
+static LOCAL_VALUE_EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+thread_local! {
+    static LOCAL_VALUE_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn local_value_epoch_for(network: u8, setting: Option<&str>) -> u64 {
+    if network == 0 {
+        return MAINNET_LOCAL_VALUE_EPOCH.unwrap_or(u64::MAX);
+    }
+    setting
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Fix this process's local value epoch from its network, and return it.
+/// Called at startup before any frame is processed; the first call decides.
+pub fn init_local_value_epoch(network: u8) -> u64 {
+    *LOCAL_VALUE_EPOCH.get_or_init(|| {
+        let setting = std::env::var("QUIL_LOCAL_VALUE_EPOCH").ok();
+        local_value_epoch_for(network, setting.as_deref())
+    })
+}
+
+/// The epoch fixed by [`init_local_value_epoch`]; the mainnet epoch in a
+/// process that never called it. `u64::MAX`: never.
+pub fn local_value_epoch() -> u64 {
+    if let Some(epoch) = LOCAL_VALUE_OVERRIDE.with(|cell| cell.get()) {
+        return epoch;
+    }
+    *LOCAL_VALUE_EPOCH.get_or_init(|| local_value_epoch_for(0, None))
+}
+
+/// Whether a seal for `epoch` carries state values instead of record values.
+pub fn local_value_at(epoch: u64) -> bool {
+    epoch >= local_value_epoch()
+}
+
+/// Set the local value epoch for the calling thread only (tests). `None`
+/// restores the process setting.
+pub fn set_local_value_epoch_for_thread(epoch: Option<u64>) {
+    LOCAL_VALUE_OVERRIDE.with(|cell| cell.set(epoch));
+}
+
+#[cfg(test)]
+mod local_value_epoch_tests {
+    #[test]
+    fn only_a_test_network_reads_the_local_value_setting() {
+        assert_eq!(super::MAINNET_LOCAL_VALUE_EPOCH, None);
+        for setting in [None, Some("4"), Some("0"), Some("bad")] {
+            assert_eq!(super::local_value_epoch_for(0, setting), u64::MAX);
+        }
+        assert_eq!(super::local_value_epoch_for(1, Some("4")), 4);
+        assert_eq!(super::local_value_epoch_for(1, None), u64::MAX);
+    }
+}
+
 #[cfg(test)]
 mod storage_padding_bound_epoch_tests {
     #[test]

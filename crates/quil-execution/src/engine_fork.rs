@@ -93,6 +93,8 @@ impl GlobalExecutionEngine {
                 .transpose()?,
             crdt: self.crdt.as_ref().map(|_| context.crdt.clone()),
             state: fork_state(&self.state, context)?,
+            seal_verdicts: self.seal_verdicts.clone(),
+            seal_judgements: self.seal_judgements.clone(),
         })
     }
 }

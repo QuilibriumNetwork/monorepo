@@ -103,7 +103,22 @@ pub struct GlobalExecutionEngine {
     /// The HypergraphState used for invoke_step materialization.
     /// Created lazily when the CRDT is available.
     state: Option<Arc<crate::hypergraph_state::HypergraphState>>,
+    /// [`Self::local_seal_verdict`]'s judged proofs, by sha256 of a proof's
+    /// bytes: a match or a mismatch is a fact of this archive's copies at a
+    /// pinned snapshot, so the voter and the next leader reuse it; a miss is
+    /// not kept, as the copy may arrive. Cleared at [`SEAL_VERDICTS_HELD`].
+    seal_verdicts: Arc<std::sync::Mutex<SealVerdicts>>,
+    /// The sampled values and bindings those judgements settled, so one
+    /// that a deadline or read budget cut short resumes in the next frame.
+    seal_judgements: Arc<crate::global_intrinsic::storage_binding::Judgements>,
 }
+
+type SealVerdicts =
+    std::collections::HashMap<[u8; 32], crate::global_intrinsic::storage_binding::LocalVerdict>;
+
+/// Judged seal proofs a GLOBAL engine keeps, a few hundred KiB at most;
+/// past it the cache starts over.
+pub const SEAL_VERDICTS_HELD: usize = 4096;
 
 impl GlobalExecutionEngine {
     pub fn new(inclusion_prover: Arc<dyn InclusionProver>) -> Self {
@@ -112,6 +127,8 @@ impl GlobalExecutionEngine {
             intrinsic: None,
             crdt: None,
             state: None,
+            seal_verdicts: Default::default(),
+            seal_judgements: Default::default(),
         }
     }
 
@@ -209,6 +226,8 @@ impl GlobalExecutionEngine {
             intrinsic: Some(intrinsic),
             crdt: Some(crdt),
             state: Some(state),
+            seal_verdicts: Default::default(),
+            seal_judgements: Default::default(),
         }
     }
 
@@ -277,6 +296,95 @@ impl GlobalExecutionEngine {
             state.abort();
         }
         Ok(credited)
+    }
+}
+
+impl GlobalExecutionEngine {
+    /// What this archive's own copies say of the values sealed by the
+    /// storage epoch proofs in a GLOBAL `message` (a bundle or a request),
+    /// folded as one seal's bindings are: a mismatch over a miss over a
+    /// match. For a leader choosing what to propose and a voter judging a
+    /// proposal; execution never reads it. A message without such a proof
+    /// matches; one this node cannot judge misses, as does every sampled
+    /// value not yet compared once `deadline` has passed, so a caller's
+    /// wait passes it by at most one record's read and one proof's
+    /// cryptographic checks. A judgement cut short resumes in the next
+    /// call; a miss is due when its proof's latest seal is.
+    pub fn local_seal_verdict(
+        &self,
+        frame_number: u64,
+        message: &[u8],
+        deadline: Option<std::time::Instant>,
+    ) -> crate::global_intrinsic::storage_binding::LocalVerdict {
+        use crate::global_intrinsic::storage_binding::LocalVerdict::{Match, Mismatch, Missing};
+        use crate::global_intrinsic::storage_binding::Misses;
+        use crate::global_intrinsic::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF;
+        if quil_types::consensus::local_value_epoch() == u64::MAX {
+            return Match;
+        }
+        let tp = message
+            .get(..4)
+            .and_then(|tp| <[u8; 4]>::try_from(tp).ok())
+            .map(u32::from_be_bytes);
+        let requests: Vec<CanonicalMessageRequest> = match tp {
+            Some(TYPE_MESSAGE_BUNDLE) => CanonicalMessageBundle::from_canonical_bytes(message)
+                .map(|bundle| bundle.requests.into_iter().flatten().collect())
+                .unwrap_or_default(),
+            Some(TYPE_MESSAGE_REQUEST) => CanonicalMessageRequest::from_canonical_bytes(message)
+                .map(|request| vec![request])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut verdict = Match;
+        for request in requests
+            .iter()
+            .filter(|request| request.inner_type_prefix == TYPE_STORAGE_EPOCH_PROOF)
+        {
+            use sha2::Digest as _;
+            let key: [u8; 32] = sha2::Sha256::digest(&request.inner_bytes).into();
+            let held = self
+                .seal_verdicts
+                .lock()
+                .ok()
+                .and_then(|held| held.get(&key).copied());
+            let unjudged = || {
+                use crate::global_intrinsic::storage_epoch_proof::StorageEpochProof;
+                let due = StorageEpochProof::from_canonical_bytes(&request.inner_bytes)
+                    .map_or(0, |proof| proof.local_seal_due());
+                Missing(Misses::UNJUDGED).due_at(due)
+            };
+            let next = match (held, &self.intrinsic) {
+                (Some(held), _) => held,
+                (None, _) if deadline.is_some_and(|at| std::time::Instant::now() >= at) => {
+                    unjudged()
+                }
+                (None, None) => unjudged(),
+                (None, Some(intrinsic)) => {
+                    let judged = intrinsic
+                        .local_seal_verdict(
+                            frame_number,
+                            &request.inner_bytes,
+                            deadline,
+                            Some(&self.seal_judgements),
+                        )
+                        .unwrap_or_else(|_| unjudged());
+                    if !matches!(judged, Missing(_)) {
+                        if let Ok(mut held) = self.seal_verdicts.lock() {
+                            if held.len() >= SEAL_VERDICTS_HELD {
+                                held.clear();
+                            }
+                            held.insert(key, judged);
+                        }
+                    }
+                    judged
+                }
+            };
+            verdict = verdict.fold(next);
+            if verdict == Mismatch {
+                return Mismatch;
+            }
+        }
+        verdict
     }
 }
 
@@ -3446,6 +3554,112 @@ impl ShardExecutionEngine for HypergraphExecutionEngine {
 mod tests {
     use super::*;
     use quil_types::crypto::Multiproof;
+
+    #[test]
+    fn seal_verdicts_fold_a_mismatch_over_a_miss_over_a_match() {
+        use crate::global_intrinsic::storage_binding::LocalVerdict::{Match, Mismatch, Missing};
+        use crate::global_intrinsic::storage_binding::Misses;
+        use crate::global_intrinsic::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF;
+        use sha2::Digest as _;
+        let proof = |tag: u8| {
+            let mut inner = TYPE_STORAGE_EPOCH_PROOF.to_be_bytes().to_vec();
+            inner.push(tag);
+            CanonicalMessageRequest {
+                inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                inner_bytes: inner,
+            }
+        };
+        let bundle = |tags: &[u8]| {
+            CanonicalMessageBundle {
+                requests: tags.iter().map(|&tag| Some(proof(tag))).collect(),
+                timestamp: 0,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let engine = GlobalExecutionEngine::new(Arc::new(quil_tries::ShaInclusionProver));
+        for (tag, verdict) in [(1u8, Match), (2, Mismatch)] {
+            let key: [u8; 32] = sha2::Sha256::digest(&proof(tag).inner_bytes).into();
+            engine.seal_verdicts.lock().unwrap().insert(key, verdict);
+        }
+        let past = Some(std::time::Instant::now());
+        quil_types::consensus::set_local_value_epoch_for_thread(Some(1));
+        let at = |tags: &[u8], deadline| engine.local_seal_verdict(5, &bundle(tags), deadline);
+        let judged = [
+            at(&[1], None),
+            at(&[1, 3], None),
+            at(&[3, 2, 1], None),
+            at(&[2], past),
+            at(&[1, 3], past),
+        ];
+        quil_types::consensus::set_local_value_epoch_for_thread(None);
+        let before = at(&[2], None);
+        assert_eq!(
+            judged,
+            [
+                Match,
+                Missing(Misses::UNJUDGED),
+                Mismatch,
+                Mismatch,
+                Missing(Misses::UNJUDGED)
+            ],
+            "a miss folded over a mismatch"
+        );
+        assert_eq!(before, Match, "a seal judged before the local value epoch");
+    }
+
+    /// A seal this node did not start judging, its deadline passed or no
+    /// intrinsic to read with, misses as due as its latest seal is, so a
+    /// leader warns in that seal's last frame.
+    #[test]
+    fn an_unjudged_seal_is_due_when_its_latest_seal_is() {
+        use crate::global_intrinsic::storage_binding::LocalVerdict::Missing;
+        use crate::global_intrinsic::storage_binding::Misses;
+        use crate::global_intrinsic::storage_epoch_proof::{
+            SeatProof, StorageEpochProof, TYPE_STORAGE_EPOCH_PROOF,
+        };
+        let seat = |epoch: u64, seals: bool| SeatProof {
+            shard_filter: vec![epoch as u8; 32],
+            epoch,
+            seals,
+            settles: !seals,
+            ..SeatProof::default()
+        };
+        let proof = StorageEpochProof {
+            member: [0x11; 32],
+            seats: vec![seat(3, true), seat(7, true), seat(9, false)],
+            proof: vec![0x22; 8],
+        };
+        let bundle = CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
+                inner_bytes: proof.to_canonical_bytes(),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let engine = GlobalExecutionEngine::new(Arc::new(quil_tries::ShaInclusionProver));
+        quil_types::consensus::set_local_value_epoch_for_thread(Some(6));
+        let due = proof.local_seal_due();
+        assert_eq!(
+            StorageEpochProof::from_canonical_bytes(&proof.to_canonical_bytes()).ok(),
+            Some(proof.clone()),
+            "the premise: a proof every node reads"
+        );
+        let judged = [
+            engine.local_seal_verdict(5, &bundle, Some(std::time::Instant::now())),
+            engine.local_seal_verdict(5, &bundle, None),
+        ];
+        quil_types::consensus::set_local_value_epoch_for_thread(None);
+        let latest = 9 * quil_types::consensus::epoch_length_frames();
+        assert_eq!(due, latest, "the latest seal from the local value epoch");
+        assert_eq!(
+            judged,
+            [Missing(Misses::UNJUDGED).due_at(latest); 2],
+            "an unjudged seal's miss not due when the seal is"
+        );
+    }
 
     #[test]
     fn token_backend_failure_rolls_back_and_propagates_instead_of_rejecting() {

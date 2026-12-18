@@ -282,9 +282,12 @@ impl Captured {
     }
 
     /// The vertices and hyperedges added under a leaf's bits, each read from
-    /// its source at its version, sorted by phase then address.
+    /// its source at its version, sorted by phase then address. From the
+    /// local value epoch a value is its bound bytes
+    /// ([`quil_tries::bound_vertex_blob`]), the form archives compare.
     pub fn entries(&self, prefix: &[u32]) -> Result<Vec<Entry>> {
         let bits = self.leaf_bits(prefix)?;
+        let bound = quil_types::consensus::local_value_at(self.epoch);
         let mut entries = Vec::new();
         for phase in binding::BOUND_PHASES {
             let start = entries.len();
@@ -302,6 +305,11 @@ impl Captured {
                             .ok_or_else(|| {
                                 QuilError::Internal("a vertex id without its address".into())
                             })?;
+                        let value = if bound {
+                            quil_tries::bound_vertex_blob(&value)
+                        } else {
+                            value
+                        };
                         entries.push(Entry {
                             phase,
                             address,

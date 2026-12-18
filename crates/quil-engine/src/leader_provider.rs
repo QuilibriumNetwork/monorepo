@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use quil_consensus::leader_provider::LeaderProvider;
 use quil_consensus::models::{Identity, State};
+use quil_execution::global_intrinsic::storage_binding::LocalVerdict;
 use quil_execution::global_intrinsic::storage_epoch_proof::refusal_lasts_from;
 use quil_types::consensus::{DifficultyAdjuster, ProverRegistry};
 use quil_types::crypto::{FrameProver, InclusionProver, Signer};
@@ -217,6 +218,11 @@ impl RejectedMessages {
 /// proof and execution must still fit the selected-parent deadline (60 s) and
 /// the frame cadence; the rest wait for a later frame.
 const MESSAGE_VALIDATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Longest a GLOBAL voter spends comparing a proposal's sealed values with
+/// its own copies, within the selected-parent deadline (60 s); a seal left
+/// unjudged counts as one it cannot read, which never declines the vote.
+pub(crate) const SEAL_VOTE_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A shard header a GLOBAL proposal would carry, as the application frame
 /// bodies executing it needs: archives materialize the shard through
@@ -1032,6 +1038,42 @@ impl GlobalLeaderProvider {
         }
     }
 
+    /// Whether `frame` seals a value this archive holds, with the state's
+    /// recorded hash, as other bytes: a voter declines only that, as the
+    /// leader proposes a seal only on a match. A value it cannot read never
+    /// declines a vote, so archives lacking a record cannot halt GLOBAL;
+    /// nor does one left unjudged past [`SEAL_VOTE_CHECK_BUDGET`].
+    pub(crate) fn seals_a_value_unlike_its_copy(
+        &self,
+        frame: &quil_types::proto::global::GlobalFrame,
+    ) -> bool {
+        let Some(validator) = self.message_validator.as_ref() else {
+            return false;
+        };
+        if quil_types::consensus::local_value_epoch() == u64::MAX {
+            return false;
+        }
+        let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        let started = std::time::Instant::now();
+        let deadline = started + SEAL_VOTE_CHECK_BUDGET;
+        let mismatch = frame.requests.iter().any(|bundle| {
+            crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(bundle, Some(number))
+                .is_ok_and(|raw| {
+                    validator.local_seal_verdict(number, &[0xFF; 32], &raw, Some(deadline))
+                        == LocalVerdict::Mismatch
+                })
+        });
+        if !mismatch && started.elapsed() >= SEAL_VOTE_CHECK_BUDGET {
+            tracing::info!(
+                frame = number,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                budget_ms = SEAL_VOTE_CHECK_BUDGET.as_millis() as u64,
+                "cw verify: seal checks against this archive's copies overran their budget; the unjudged seals count as unreadable and the vote proceeds",
+            );
+        }
+        mismatch
+    }
+
     /// Propose a shard's certified header only while `available` reports
     /// every application frame body executing it needs held: an archive's
     /// execution waits for those bodies, so a header whose body its
@@ -1789,6 +1831,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 // 160 s here and no leader could propose.
                 let validation_started = std::time::Instant::now();
                 let (mut deferred, mut deferred_capacity) = (0usize, 0usize);
+                let mut unjudged_seals = 0usize;
                 // Fee vote fence headers: one copy per shard frame rides, the
                 // first that validates in `fee_fence_copies_by_signers`'
                 // order, and the others wait in the mempool.
@@ -1902,9 +1945,57 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                     let staged = self.rejected.lock().unwrap().staged(&hash);
                     #[cfg(not(test))]
                     let staged = None;
+                    // A seal proof rides only when this archive's own copies
+                    // of its sampled values match it; one it cannot check
+                    // stays in the mempool for a leader that can.
                     let outcome = match staged {
                         Some(error) => Err(error),
-                        None => validator.validate_message(frame_number, &global_addr, &raw),
+                        None => validator
+                            .validate_message(frame_number, &global_addr, &raw)
+                            .and_then(|()| {
+                                match validator.local_seal_verdict(
+                                    frame_number,
+                                    &global_addr,
+                                    &raw,
+                                    Some(validation_started + MESSAGE_VALIDATION_BUDGET),
+                                ) {
+                                    LocalVerdict::Match => Ok(true),
+                                    // Refused forever, a seal whose only misses
+                                    // no archive can close would halt its seat.
+                                    LocalVerdict::Missing(misses)
+                                        if misses.proposable_at(frame_number) =>
+                                    {
+                                        tracing::info!(
+                                            message = %hex::encode(&hash[..8]),
+                                            frame = frame_number,
+                                            due = misses.due,
+                                            cipher = misses.cipher,
+                                            "seal proposed unjudged in its last frames before its deadline: every sampled record read and held with the state's value; misses only in ciphertext the state does not bind",
+                                        );
+                                        Ok(true)
+                                    }
+                                    LocalVerdict::Missing(misses) => {
+                                        if frame_number.saturating_add(1) == misses.due {
+                                            tracing::warn!(
+                                                message = %hex::encode(&hash[..8]),
+                                                frame = frame_number,
+                                                due = misses.due,
+                                                cipher = misses.cipher,
+                                                differs = misses.differs,
+                                                budget = misses.budget,
+                                                unheld = misses.unheld,
+                                                other_value = misses.other_value,
+                                                unjudged = misses.unjudged,
+                                                "seal not proposed in its last frame; GLOBAL refuses it from frame `due`: check that this archive holds its sampled records at the seal's snapshot (unheld) with the state's value (other_value), in the sealed form (differs: another form of that value, which archives holding it propose); records left unread by the read budget (budget) or the validation budget (unjudged) resume in the next frame, so persistent counts mean its checks fall behind",
+                                            );
+                                        }
+                                        Ok(false)
+                                    }
+                                    LocalVerdict::Mismatch => Err(QuilError::InvalidArgument(
+                                        "storage epoch proof: a sealed value is not this archive's copy of the state's".into(),
+                                    )),
+                                }
+                            }),
                     };
                     let ms = started.elapsed().as_millis() as u64;
                     let entry = validation_ms
@@ -1912,7 +2003,8 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         .or_insert((0, 0, 0));
                     *entry = (entry.0 + 1, entry.1 + ms, entry.2.max(ms));
                     match outcome {
-                        Ok(()) => {
+                        Ok(false) => unjudged_seals += 1,
+                        Ok(true) => {
                             handoff.ride(index);
                             fence_riding.extend(fence_keys);
                             valid.push((index, raw));
@@ -2003,6 +2095,13 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 // state roots subsume its ancestors, so only the HIGHEST LOCAL frame
                 // per shard address needs to ride the global frame. Coalesce to the
                 // tip → request set O(#shards).
+                if unjudged_seals > 0 {
+                    tracing::info!(
+                        frame = frame_number,
+                        unjudged_seals,
+                        "seal proofs whose sampled values this archive cannot read at their snapshot; left in the mempool for a leader that holds them",
+                    );
+                }
                 if deferred > 0 {
                     tracing::warn!(
                         frame = frame_number,

@@ -1033,6 +1033,16 @@ impl GlobalParentExecutor {
         Some((finalized, why))
     }
 
+    /// Whether the proposal `frame` seals a value this archive holds as other
+    /// bytes
+    /// ([`crate::leader_provider::GlobalLeaderProvider::seals_a_value_unlike_its_copy`]).
+    pub(crate) fn seals_a_value_unlike_its_copy(
+        &self,
+        frame: &quil_types::proto::global::GlobalFrame,
+    ) -> bool {
+        self.leader.seals_a_value_unlike_its_copy(frame)
+    }
+
     /// The first shard header the proposal `frame` carries whose bodies this
     /// archive does not hold, with what asking for them did
     /// ([`GlobalLeaderProvider::unheld_shard_body`]).

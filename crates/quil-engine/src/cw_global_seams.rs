@@ -1220,6 +1220,15 @@ impl GlobalProposer for GlobalSeamProposer {
                 },
             ));
         }
+        if executor.seals_a_value_unlike_its_copy(&frame) {
+            tracing::warn!(
+                view = context.view,
+                frame = header.frame_number,
+                leader = %context.leader.map(hex::encode).unwrap_or_default(),
+                "cw verify: the proposal seals a value this archive holds, with the state's recorded hash, as other bytes; declining the vote (check the sealing member's storage)",
+            );
+            return Ok(false);
+        }
         let Some(blocks) = self.block_store.as_ref() else {
             return Ok(false);
         };
