@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 /// reason the pull is for.
 pub const MIN_GAP: Duration = Duration::from_secs(20);
 
-/// Early pulls per epoch (of the frame the pull reaches); the periodic pull
+/// Early pulls per epoch (of the frame the pull reaches), not counting the
+/// up to [`EARLIER_PER_EPOCH`] earlier pulls, which return before this check:
+/// at most `MAX_PER_EPOCH + EARLIER_PER_EPOCH` in all. The periodic pull
 /// continues after them.
 pub const MAX_PER_EPOCH: u32 = 16;
 

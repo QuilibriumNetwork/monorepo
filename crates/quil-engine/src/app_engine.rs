@@ -3569,8 +3569,6 @@ pub struct AppConsensusEngine {
     pending_certified_parents: HashMap<u64, Vec<u8>>,
     // Only parents for which a child QC has already triggered sealing.
     retry_parent_seals: std::collections::BTreeSet<u64>,
-    /// Ranks queued for parent sealing (set by sync handler, drained in loop).
-    pending_seal_rank: Option<u64>,
     /// Highest shard frame number whose requests have been materialized
     /// into the hypergraph. Idempotency gate so a frame is never
     /// materialized twice (mirrors Go `lastMaterializedFrame`,
@@ -4029,7 +4027,6 @@ impl AppConsensusEngine {
             frame_store: HashMap::new(),
             pending_certified_parents: HashMap::new(),
             retry_parent_seals: std::collections::BTreeSet::new(),
-            pending_seal_rank: None,
             last_materialized_frame: 0,
             replay_costs,
             replaying: false,
@@ -9509,11 +9506,6 @@ impl AppConsensusEngine {
 
             probe::step(probe::Section::EngineUpkeep);
             self.release_reward_proofs(std::time::Instant::now(), false);
-            // Process any pending parent seal (queued by QC handler)
-            if let Some(child_rank) = self.pending_seal_rank.take() {
-                self.try_seal_parent_with_child(child_rank).await;
-            }
-
             // Publish cache sizes so external memory snapshots can
             // see per-shard internal growth. Cheap mutex lock, runs
             // at message cadence (not per-tick), which is fine for
@@ -11144,7 +11136,6 @@ impl AppConsensusEngine {
         self.proposal_cache.clear();
         self.pending_certified_parents.clear();
         self.retry_parent_seals.clear();
-        self.pending_seal_rank = None;
         self.frame_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
