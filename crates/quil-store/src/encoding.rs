@@ -127,6 +127,10 @@ pub const CLOCK_SHARD_ACCUMULATOR_REPORT: u8 = 0xF4;
 /// Per-shard-frame spend entries recorded at materialization; later headers
 /// relay them for the global commit.
 pub const CLOCK_SHARD_FRAME_SPENDS: u8 = 0xF3;
+/// Headers of GLOBAL frames held without their request bodies at a height
+/// where the store keeps bodies: kept apart from the frame records, which
+/// count as whole there (`RocksClockStore::put_global_frame`).
+pub const CLOCK_GLOBAL_FRAME_HEADER_ONLY: u8 = 0xF1;
 /// Node-local Coin feed route table under the clock keyspace. The `q` tag is
 /// reserved so disjoint writes cannot overlap another clock record family.
 pub const CLOCK_COIN_FEED_ROUTE_CACHE: u8 = b'q';
@@ -254,6 +258,15 @@ pub fn clock_global_frame_key(frame_number: u64) -> Vec<u8> {
     key
 }
 
+/// [0x00, 0xF1, frame_number(8 BE)]: a GLOBAL header kept apart.
+pub fn clock_global_frame_header_only_key(frame_number: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(10);
+    key.push(CLOCK_FRAME);
+    key.push(CLOCK_GLOBAL_FRAME_HEADER_ONLY);
+    key.extend_from_slice(&frame_number.to_be_bytes());
+    key
+}
+
 /// [0x00, 0x08, frame_number(8 BE), request_index(2 BE)]
 pub fn clock_global_frame_request_key(frame_number: u64, request_index: u16) -> Vec<u8> {
     let mut key = Vec::with_capacity(12);
@@ -374,6 +387,11 @@ pub const GLOBAL_REQUEST_PREFIXES: &[[u8; 2]] = &[
     [CLOCK_FRAME, CLOCK_GLOBAL_FRAME_REQUEST],
     [CLOCK_FRAME, INDEX_EARLIEST | CLOCK_GLOBAL_FRAME_REQUEST],
 ];
+
+/// GLOBAL headers kept apart from the frame records. Execution does not
+/// read them; only header reads do.
+pub const GLOBAL_HEADER_ONLY_PREFIXES: &[[u8; 2]] =
+    &[[CLOCK_FRAME, CLOCK_GLOBAL_FRAME_HEADER_ONLY]];
 
 /// GLOBAL candidate headers and request bodies. Execution does not read these;
 /// writes confined to them do not invalidate an execution plan that never

@@ -65,11 +65,6 @@ const ANCHOR_RUN: u64 = 32;
 const ANCHOR_RUN_BYTES: usize = 1 << 20;
 /// Header reads of a run in flight at once on one archive connection.
 const ANCHOR_RUN_PARALLEL: usize = 4;
-/// Accepted anchor headers kept outside the clock store; the lowest goes
-/// first.
-const ANCHOR_HEADERS_KEPT: usize = 4096;
-/// Encoded bytes of the anchor headers kept outside the clock store.
-const ANCHOR_HEADERS_BYTES: usize = 16 << 20;
 /// How often a running anchor backfill is summarized; one with no request
 /// over a whole interval has ended.
 const BACKFILL_SUMMARY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -101,42 +96,7 @@ pub(crate) struct HistoricalCommittees {
     /// find it stored once the first fetch lands.
     anchor_fetch: tokio::sync::Mutex<()>,
     anchor_warnings: std::sync::Mutex<AnchorWarnings>,
-    /// Accepted anchor headers at or above the request-retention boundary,
-    /// where the clock store counts a frame as whole: kept here so neither
-    /// the gap backfill nor a peer takes one for a frame.
-    anchor_headers: std::sync::Mutex<AnchorHeaders>,
     backfill: Arc<std::sync::Mutex<Backfill>>,
-}
-
-/// Accepted GLOBAL anchor headers (frames with no request bundle) by
-/// number, bounded by [`ANCHOR_HEADERS_KEPT`] and [`ANCHOR_HEADERS_BYTES`].
-#[derive(Default)]
-struct AnchorHeaders {
-    by_number: std::collections::BTreeMap<u64, GlobalFrame>,
-    bytes: usize,
-}
-
-impl AnchorHeaders {
-    fn get(&self, number: u64) -> Option<GlobalFrame> {
-        self.by_number.get(&number).cloned()
-    }
-
-    fn insert(&mut self, frame: GlobalFrame) {
-        use prost::Message as _;
-        let Some(number) = frame.header.as_ref().map(|h| h.frame_number) else {
-            return;
-        };
-        self.bytes += frame.encoded_len();
-        if let Some(old) = self.by_number.insert(number, frame) {
-            self.bytes -= old.encoded_len();
-        }
-        while self.by_number.len() > ANCHOR_HEADERS_KEPT || self.bytes > ANCHOR_HEADERS_BYTES {
-            let Some((_, lowest)) = self.by_number.pop_first() else {
-                break;
-            };
-            self.bytes -= lowest.encoded_len();
-        }
-    }
 }
 
 /// What this node's anchor backfill did in one summary interval.
@@ -390,7 +350,6 @@ impl HistoricalCommittees {
             state: tokio::sync::Mutex::new(Scratch::default()),
             anchor_fetch: tokio::sync::Mutex::new(()),
             anchor_warnings: std::sync::Mutex::new(AnchorWarnings::default()),
-            anchor_headers: std::sync::Mutex::new(AnchorHeaders::default()),
             backfill: Arc::new(std::sync::Mutex::new(Backfill::default())),
         }
     }
@@ -440,17 +399,11 @@ impl HistoricalCommittees {
         Ok(committees)
     }
 
-    /// Headers `lo..=hi`, each held locally (stored, or accepted as an
-    /// anchor) or authenticated from an archive.
+    /// Headers `lo..=hi`, each held locally (with its frame, or kept apart as
+    /// an accepted anchor) or authenticated from an archive.
     async fn authenticated_headers(&self, lo: u64, hi: u64) -> Result<Vec<GlobalFrameHeader>> {
         let local: Vec<Option<GlobalFrameHeader>> = (lo..=hi)
-            .map(|n| {
-                self.clock_store
-                    .get_global_frame(n)
-                    .ok()
-                    .or_else(|| self.anchor_headers.lock().unwrap().get(n))
-                    .and_then(|frame| frame.header)
-            })
+            .map(|n| self.clock_store.get_global_frame_header(n).ok())
             .collect();
         if local.iter().all(Option::is_some) {
             return Ok(local.into_iter().flatten().collect());
@@ -481,8 +434,11 @@ impl HistoricalCommittees {
         let mut client = (self.connect)(addr.to_string()).await?;
         let mut run: Vec<GlobalFrame> = Vec::new();
         for n in lo..=hi + MAX_RUN {
-            let frame = match self.clock_store.get_global_frame(n) {
-                Ok(frame) => frame,
+            let frame = match self.clock_store.get_global_frame_header(n) {
+                Ok(header) => GlobalFrame {
+                    header: Some(header),
+                    requests: Vec::new(),
+                },
                 Err(_) => tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     client.get_global_frame_header_only(n),
@@ -513,14 +469,13 @@ impl HistoricalCommittees {
 
     /// GLOBAL frame `number` for this node's worker, which validates an app
     /// frame anchored to it and needs only its header: from this node's
-    /// store, else from the headers an earlier run accepted, else read from
+    /// store, else from the header an earlier run accepted, else read from
     /// an archive as a run of headers from `number` up (`accepted_run`).
     /// Never the latest frame alias or a frame at or above this node's head;
     /// at most [`ANCHOR_ARCHIVES`] archives, each read within
-    /// [`ANCHOR_FETCH`]. An accepted header below the request-retention
-    /// boundary is stored, as the store keeps only headers there; one at or
-    /// above it is kept apart (`anchor_headers`), as a frame stored there
-    /// counts as whole.
+    /// [`ANCHOR_FETCH`]. Accepted headers are stored; the store keeps those
+    /// whose frames it would hold whole apart from its frames
+    /// (`RocksClockStore::put_global_frame`).
     pub(crate) async fn global_anchor(&self, number: u64) -> Result<GlobalFrame> {
         let _one = self.anchor_fetch.lock().await;
         match self.clock_store.get_global_frame(number) {
@@ -536,9 +491,16 @@ impl HistoricalCommittees {
         }
         let boundary = self.clock_store.global_requests_retained_from();
         self.note_request(number, head, boundary);
-        if let Some(frame) = self.anchor_headers.lock().unwrap().get(number) {
-            self.backfill.lock().unwrap().served(number, true);
-            return Ok(frame);
+        match self.clock_store.get_global_frame_header(number) {
+            Ok(header) => {
+                self.backfill.lock().unwrap().served(number, true);
+                return Ok(GlobalFrame {
+                    header: Some(header),
+                    requests: Vec::new(),
+                });
+            }
+            Err(QuilError::NotFound(_)) => {}
+            Err(error) => return Err(error),
         }
         let mut refusals = Vec::new();
         for addr in self.pool.archives().await.into_iter().take(ANCHOR_ARCHIVES) {
@@ -576,11 +538,7 @@ impl HistoricalCommittees {
                 if n >= head {
                     break;
                 }
-                if boundary.is_some_and(|from| n < from) {
-                    self.clock_store.put_global_frame(&frame, None)?;
-                } else {
-                    self.anchor_headers.lock().unwrap().insert(frame);
-                }
+                self.clock_store.put_global_frame(&frame, None)?;
                 kept += 1;
             }
             self.anchor_warnings.lock().unwrap().recovered(number);
@@ -1389,7 +1347,7 @@ mod tests {
     /// to find its certificate, so the archive reads no request bundle.
     /// Below this node's request-retention boundary, where the store keeps
     /// headers only, it is stored; at or above it, where a stored frame
-    /// counts as whole, it is kept apart.
+    /// counts as whole, the store keeps it apart.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn anchors_are_fetched_as_headers() {
         let whole = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1438,7 +1396,7 @@ mod tests {
     }
 
     /// The anchor at this node's request-retention boundary is read as its
-    /// header, as those below it are, and kept outside the clock store,
+    /// header, as those below it are, and kept apart in the clock store,
     /// where a frame at the boundary counts as whole; asked for again, it is
     /// served without a read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1609,21 +1567,6 @@ mod tests {
             accepted_run(10, run, |_: &GlobalFrame| false, certified).unwrap_err(),
             "failed the genesis-prover, VDF and signature check"
         );
-    }
-
-    /// Anchor headers kept apart are bounded; the lowest go first.
-    #[test]
-    fn kept_anchor_headers_are_bounded() {
-        let mut kept = AnchorHeaders::default();
-        for n in 1..=ANCHOR_HEADERS_KEPT as u64 + 10 {
-            kept.insert(linked(n, true));
-        }
-        assert_eq!(kept.by_number.len(), ANCHOR_HEADERS_KEPT);
-        assert!(kept.get(10).is_none() && kept.get(11).is_some());
-        let mut big = linked(1, true);
-        big.header.as_mut().unwrap().prover_tree_aux_roots = vec![vec![0; ANCHOR_HEADERS_BYTES]];
-        kept.insert(big);
-        assert!(kept.bytes <= ANCHOR_HEADERS_BYTES, "{} bytes", kept.bytes);
     }
 
     /// A backfill starts at the first missing anchor, is summarized each

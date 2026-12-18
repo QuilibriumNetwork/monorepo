@@ -3510,7 +3510,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         };
         // Historical committees and GLOBAL anchors read headers only, so
         // their check cannot bind a body; an anchor header at or above the
-        // request-retention boundary is kept outside the clock store.
+        // request-retention boundary is kept apart in the clock store.
         let header_validate: quil_rpc::frame_sync::FrameValidator = {
             let addrs = genesis_prover_addrs.clone();
             let verifier = frame_verifier.clone();

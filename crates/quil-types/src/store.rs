@@ -435,6 +435,22 @@ pub trait ClockStore: Send + Sync {
         frame: &proto::global::GlobalFrame,
         txn: &dyn Transaction,
     ) -> Result<()>;
+    /// Store `header` as its frame's record in a store that keeps no GLOBAL
+    /// request body, as a standalone worker's: the store is then marked as
+    /// one, so no reader takes the record for a whole frame. Refused by a
+    /// store that keeps bodies.
+    fn put_global_clock_frame_header(
+        &self,
+        header: &proto::global::GlobalFrameHeader,
+    ) -> Result<()> {
+        let frame = proto::global::GlobalFrame {
+            header: Some(header.clone()),
+            requests: Vec::new(),
+        };
+        let txn = self.new_transaction(false)?;
+        self.put_global_clock_frame(&frame, txn.as_ref())?;
+        txn.commit()
+    }
     fn put_global_clock_frame_candidate(
         &self,
         frame: &proto::global::GlobalFrame,
