@@ -810,6 +810,76 @@ mod tests {
         );
     }
 
+    /// A request for a frame the committed view holds waits for nothing: it
+    /// is not kept, and no pull is promised for it.
+    #[test]
+    fn a_request_the_committed_view_holds_is_not_kept() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let now = Instant::now();
+        refresh.settle(922335);
+        for through in [922330, 922335] {
+            assert!(
+                !refresh.request(STORAGE, through, now),
+                "PROMISED: the view at 922335 holds {through}"
+            );
+        }
+        assert!(refresh.request(STORAGE, 922336, now));
+        assert_eq!(
+            refresh.waiting(STORAGE),
+            [922336],
+            "KEPT: only the frame past the view waits"
+        );
+        assert_eq!(
+            refresh.decide(Some(922335), Some(922337), now),
+            pull(STORAGE, 922336)
+        );
+    }
+
+    /// An earlier pull whose view did not move (the archive served nothing
+    /// newer) is tried again each gap, within [`EARLIER_PER_EPOCH`]; then
+    /// the frame waits for the latest request's pull.
+    #[test]
+    fn an_earlier_pull_repeats_with_the_view_unmoved_within_its_share() {
+        const STORAGE: Reason = Reason::StorageRecordAwaited;
+        let refresh = enabled();
+        let mut now = Instant::now();
+        let view = 922330;
+        refresh.request(STORAGE, 922334, now);
+        refresh.request(STORAGE, 922340, now);
+        for attempt in 0..EARLIER_PER_EPOCH {
+            assert_eq!(
+                refresh.decide(Some(view), Some(922336), now),
+                pull(STORAGE, 922334),
+                "NOT-RETRIED: attempt {attempt}"
+            );
+            refresh.begin(922335);
+            refresh.end(now);
+            refresh.settle(view);
+            assert_eq!(
+                refresh.waiting(STORAGE),
+                [922334, 922340],
+                "DROPPED: the view does not hold 922334 yet"
+            );
+            assert_eq!(
+                refresh.decide(Some(view), Some(922336), now + MIN_GAP / 2),
+                Decision::Idle,
+                "the gap spaces the retries"
+            );
+            now += MIN_GAP;
+        }
+        assert_eq!(
+            refresh.decide(Some(view), Some(922336), now),
+            Decision::Idle,
+            "UNBOUNDED: the earlier share is spent"
+        );
+        assert_eq!(
+            refresh.decide(Some(view), Some(922341), now),
+            pull(STORAGE, 922340),
+            "the latest request keeps its pull"
+        );
+    }
+
     /// Operator operations sent one after the other, and sealed sessions
     /// asking each minute while GLOBAL frames take longer than that, hold
     /// back no earlier request either.
