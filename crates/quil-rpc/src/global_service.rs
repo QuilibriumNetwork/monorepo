@@ -289,10 +289,11 @@ pub(crate) static HEAD_READS: FrameReadBound =
     FrameReadBound::new(HEAD_READ_SLOTS, MAX_HEAD_READ_WAITERS, HEAD_READ_WAIT);
 
 /// Numbered header reads (a historical anchor and the frames certifying it)
-/// one peer may run or queue at once. A node fetches anchor headers 4 at a
-/// time, one run after another, so this serves it; a peer asking more takes
-/// slots from others.
-const HEADER_READ_SLOTS_PER_PEER: usize = 4;
+/// one peer may run or queue at once: twice what a node keeps in flight. It
+/// reads an anchor run 4 at a time and its historical committees one at a
+/// time beside it, and a read keeps its slot until it finishes here, so a
+/// read the node gave up on and asked again holds two for a while.
+pub const HEADER_READ_SLOTS_PER_PEER: usize = 8;
 /// Head read slots that numbered header reads may hold together, queued or
 /// running, so head polls always find the rest free of them.
 const HEADER_READ_SHARE: usize = HEAD_READ_SLOTS - 8;

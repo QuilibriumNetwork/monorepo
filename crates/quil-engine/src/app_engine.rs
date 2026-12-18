@@ -1153,8 +1153,8 @@ pub(crate) fn resolve_global_anchor(store: &dyn ClockStore) -> (u64, Vec<u8>) {
         .unwrap_or(0);
     if latest_gfn > GLOBAL_ANCHOR_SAFETY_MARGIN {
         let target = latest_gfn - GLOBAL_ANCHOR_SAFETY_MARGIN;
-        match store.get_global_clock_frame(target) {
-            Ok(f) => gf_to_anchor(f),
+        match store.get_global_clock_frame_header(target) {
+            Ok(h) => (h.frame_number, h.output),
             Err(_) => match store.get_latest_global_clock_frame() {
                 Ok(f) => gf_to_anchor(f),
                 Err(_) => (0u64, Vec::new()),
@@ -14039,8 +14039,39 @@ impl AppConsensusEngine {
         // prunes them. Only a standalone worker receives these messages; its
         // store is marked as keeping headers only, so none of them counts as
         // a whole frame there.
-        if let Err(e) = self.clock_store.put_global_clock_frame_header(header) {
-            debug!(core_id = self.core_id, error = %e, "worker: store global frame for anchor failed");
+        let key = (
+            "worker GLOBAL header store",
+            Vec::new(),
+            u64::from(self.core_id),
+            0,
+        );
+        match self.clock_store.put_global_clock_frame_header(header) {
+            Ok(()) => {
+                if let Some(Report::Recovered { attempts, duration }) =
+                    bounded_warn::succeeded(&key, global_frame_number)
+                {
+                    info!(
+                        core_id = self.core_id,
+                        global_frame = global_frame_number,
+                        attempts,
+                        duration_secs = duration.as_secs(),
+                        "worker: GLOBAL headers stored again; its GLOBAL anchor advances",
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(Report::Failing { attempts, duration }) =
+                    bounded_warn::failed(&key, global_frame_number)
+                {
+                    warn!(
+                        core_id = self.core_id, global_frame = global_frame_number, attempts,
+                        ongoing_secs = duration.as_secs(), %error,
+                        "worker: GLOBAL header not stored; this worker's GLOBAL anchor stays \
+                         behind and its committee anchors are refused until it is; check \
+                         this worker's store",
+                    );
+                }
+            }
         }
     }
 

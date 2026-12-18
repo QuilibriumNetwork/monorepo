@@ -70,10 +70,8 @@ fn claim_cap(clock: &dyn ClockStore, shard_anchor: Option<u64>) -> Result<(u64, 
         Some(anchor) => (anchor, true),
         None => (
             clock
-                .get_latest_global_clock_frame()?
-                .header
-                .map(|h| h.frame_number)
-                .unwrap_or(0)
+                .get_latest_global_clock_frame_header()?
+                .frame_number
                 .saturating_sub(super::constants::MINT_CLAIM_CITATION_LAG),
             false,
         ),
@@ -313,11 +311,7 @@ fn status_from(
     receipt: &[u8; 32],
     shard_anchor: Option<u64>,
 ) -> Result<MintAuthorizationStatusData> {
-    let head = clock
-        .get_latest_global_clock_frame()?
-        .header
-        .map(|h| h.frame_number)
-        .unwrap_or(0);
+    let head = clock.get_latest_global_clock_frame_header()?.frame_number;
     let (cap, from_anchor) = claim_cap(clock, shard_anchor)?;
     let mut out = MintAuthorizationStatusData {
         claim_cap: cap.min(head),

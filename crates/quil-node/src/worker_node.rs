@@ -102,15 +102,21 @@ pub(crate) async fn start(
     }
     crate::clock_retention::apply_snapshot_pin_limit(&crdt, "worker");
     crate::clock_retention::spawn_staged_cleanup(&db_arc.inner(), "worker".into());
-    // This store keeps the master's GLOBAL stream for the committee anchor; it
-    // executes no GLOBAL frame and serves no history, even under an archive
-    // master, so the regular node's request-body prune applies. Stores written
-    // before headers-only kept every body; the first pass removes them.
-    crate::clock_retention::spawn_request_pruner_for_core(
-        &rocks_clock,
-        format!("worker-{core_id}"),
-        core_id,
-    );
+    // This store keeps the master's GLOBAL stream for the committee anchor as
+    // headers alone; it executes no GLOBAL frame and serves no history, even
+    // under an archive master. Marked here, before any thread writes to it:
+    // the mark raises a boundary the request pruner recorded before it
+    // existed and deletes the bodies still held, so no request pruner runs
+    // on this store (its pass has nothing left below the mark).
+    if let Err(error) = rocks_clock.keep_global_headers_only() {
+        warn!(
+            core_id,
+            %error,
+            "worker store not marked as keeping GLOBAL headers only: every GLOBAL \
+             header it receives will be refused, its GLOBAL anchor will not advance \
+             and its committee cannot form; check this worker's store"
+        );
+    }
     // Its own shard chain: only frames its engine can no longer read go.
     crate::clock_retention::spawn_worker_frame_pruner(
         &rocks_clock,

@@ -868,15 +868,17 @@ pub(crate) fn clock_reward_root(
              anchor {finalized_global_frame}, window {GLOBAL_CITATION_WINDOW_FRAMES})"
         )));
     }
-    let frame = clock.get_global_clock_frame(cited_frame).map_err(|_| {
-        QuilError::missing_global_record(
-            "mint: cannot load canonical global reward frame",
-            cited_frame,
-        )
-    })?;
-    let header = frame
-        .header
-        .ok_or_else(|| unavailable("global reward frame has no header".into()))?;
+    // The header alone: a frame held as a header (an accepted anchor whose
+    // body this store never received) is held for this read, as for the
+    // cited-frame wait (`cited_frames_not_held`).
+    let header = clock
+        .get_global_clock_frame_header(cited_frame)
+        .map_err(|_| {
+            QuilError::missing_global_record(
+                "mint: cannot load canonical global reward frame",
+                cited_frame,
+            )
+        })?;
     if header.frame_number != cited_frame {
         return Err(unavailable("global reward frame number mismatch".into()));
     }

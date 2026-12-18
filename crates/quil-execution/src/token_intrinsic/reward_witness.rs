@@ -139,22 +139,15 @@ fn newest_global_root(
     max_frame: Option<u64>,
     retained: impl Fn(&[u8; 32]) -> Result<bool>,
 ) -> Result<([u8; 32], quil_types::proto::global::GlobalFrameHeader)> {
-    let latest = clock
-        .get_latest_global_clock_frame()?
-        .header
-        .ok_or_else(|| unavailable("latest global frame has no header"))?;
+    let latest = clock.get_latest_global_clock_frame_header()?;
     let newest = max_frame.map_or(latest.frame_number, |cap| cap.min(latest.frame_number));
     for number in (newest.saturating_sub(REWARD_WITNESS_LOOKBACK_FRAMES)..=newest).rev() {
         let header = if number == latest.frame_number {
             latest.clone()
         } else {
-            match clock
-                .get_global_clock_frame(number)
-                .ok()
-                .and_then(|frame| frame.header)
-            {
-                Some(header) => header,
-                None => continue,
+            match clock.get_global_clock_frame_header(number) {
+                Ok(header) => header,
+                Err(_) => continue,
             }
         };
         let root = header_root(&header)?;

@@ -412,6 +412,14 @@ pub trait ClockStore: Send + Sync {
 
     // Global frames
     fn get_latest_global_clock_frame(&self) -> Result<proto::global::GlobalFrame>;
+    /// The latest global frame's header alone, for a reader that needs no
+    /// request bundle: a view bounded at an anchor held only as a header
+    /// has it when it has no whole frame there.
+    fn get_latest_global_clock_frame_header(&self) -> Result<proto::global::GlobalFrameHeader> {
+        self.get_latest_global_clock_frame()?.header.ok_or_else(|| {
+            crate::error::QuilError::NotFound("latest global frame has no header".into())
+        })
+    }
     fn get_earliest_global_clock_frame(&self) -> Result<proto::global::GlobalFrame>;
     fn get_global_clock_frame(&self, frame_number: u64) -> Result<proto::global::GlobalFrame>;
     /// The canonical global frame's header alone, without its request

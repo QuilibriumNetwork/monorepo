@@ -848,19 +848,15 @@ impl RocksClockStore {
     /// as a standalone worker's store does, which holds the GLOBAL headers
     /// its worker reads: its request-retention boundary is set above every
     /// frame, so a header stored there is the frame's record and every
-    /// reader that would hand a frame on refuses it. Refused for a store
-    /// with a boundary of its own or a GLOBAL materialization cursor: one
-    /// that prunes, serves or executes GLOBAL frames.
+    /// reader that would hand a frame on refuses it. A boundary the
+    /// request pruner recorded (a worker store written before the mark
+    /// existed) is raised, and the bodies still held go in the same write.
+    /// Refused for a store with a GLOBAL materialization cursor: one that
+    /// executes GLOBAL frames keeps their bodies.
     pub fn keep_global_headers_only(&self) -> Result<()> {
         let _writes = self.global_memory.lock_writes("GLOBAL headers-only mark");
-        match self.global_requests_retained_from() {
-            Some(u64::MAX) => return Ok(()),
-            Some(from) => {
-                return Err(QuilError::InvalidArgument(format!(
-                    "this store keeps GLOBAL request bodies from frame {from}"
-                )))
-            }
-            None => {}
+        if self.global_requests_retained_from() == Some(u64::MAX) {
+            return Ok(());
         }
         if let Some(cursor) = self.get_global_materialized_cursor() {
             return Err(QuilError::InvalidArgument(format!(
@@ -868,6 +864,12 @@ impl RocksClockStore {
             )));
         }
         let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
+        batch
+            .delete_range(
+                encoding::clock_global_frame_request_key(0, 0),
+                encoding::clock_global_frame_request_key(u64::MAX, 0),
+            )
+            .map_err(|e| QuilError::Store(e.to_string()))?;
         batch
             .put(
                 encoding::clock_global_requests_retained_index(),
@@ -877,6 +879,8 @@ impl RocksClockStore {
         self.db
             .write_disjoint(batch, &rocksdb::WriteOptions::default())
             .map_err(|e| QuilError::Store(e.to_string()))?;
+        // Cached frames may hold the bodies just deleted.
+        self.global_memory.write_cache().invalidate();
         Ok(())
     }
 

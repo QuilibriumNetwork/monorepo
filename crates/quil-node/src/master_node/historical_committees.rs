@@ -65,6 +65,9 @@ const ANCHOR_RUN: u64 = 32;
 const ANCHOR_RUN_BYTES: usize = 1 << 20;
 /// Header reads of a run in flight at once on one archive connection.
 const ANCHOR_RUN_PARALLEL: usize = 4;
+// An archive serves a run and a committee read (`authenticated_headers`)
+// together from one node.
+const _: () = assert!(ANCHOR_RUN_PARALLEL < quil_rpc::global_service::HEADER_READ_SLOTS_PER_PEER);
 /// How often a running anchor backfill is summarized; one with no request
 /// over a whole interval has ended.
 const BACKFILL_SUMMARY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
