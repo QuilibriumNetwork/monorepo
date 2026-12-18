@@ -2892,22 +2892,13 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             crate::mem_stats::HostMemoryAction::None => {}
                         }
                     }
-                    // jemalloc allocator stats — PROCESS-GLOBAL, so this single
-                    // line captures the master, every worker thread, AND the
-                    // C++ RocksDB allocations. The decisive OOM signal:
-                    //   allocated rising → true live-heap leak
-                    //   allocated flat, resident hi → fragmentation, not a leak
-                    // Compare `allocated_mb` across ticks to tell them apart.
+                    // jemalloc allocator stats — PROCESS-GLOBAL: compare
+                    // `allocated_mb` across ticks to tell a leak from
+                    // allocator overhead (see `log_jemalloc_stats`).
                     if let Some(j) = crate::mem_stats::jemalloc_stats() {
-                        info!(
-                            allocated_mb = %crate::mem_stats::fmt_mb(j.allocated),
-                            active_mb = %crate::mem_stats::fmt_mb(j.active),
-                            resident_mb = %crate::mem_stats::fmt_mb(j.resident),
-                            retained_mb = %crate::mem_stats::fmt_mb(j.retained),
-                            mapped_mb = %crate::mem_stats::fmt_mb(j.mapped),
-                            dirty_mb = %crate::mem_stats::fmt_mb(j.dirty),
-                            muzzy_mb = %crate::mem_stats::fmt_mb(j.muzzy),
-                            "jemalloc stats"
+                        crate::mem_stats::log_jemalloc_stats(
+                            &j,
+                            crate::mem_stats::store_block_cache(),
                         );
                         // Freed pages an idle arena keeps resident: purged
                         // on a blocking thread past the bound.
@@ -2922,6 +2913,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             breakdown = %crate::mem_stats::fmt_breakdown(&br),
                             "jemalloc size classes"
                         );
+                        // Where the retained address space sits, at
+                        // most every 10 minutes.
+                        crate::jemalloc_retained::log_if_due(std::time::Instant::now());
                     }
                 }
                 msg = async {

@@ -632,6 +632,12 @@ pub struct JemallocStats {
     /// Bytes in unused pages already advised lazily free (Linux
     /// `MADV_FREE`); the OS reclaims them under pressure.
     pub muzzy: u64,
+    /// Bytes of jemalloc's own bookkeeping (extent headers, radix tree,
+    /// per-arena structures): resident beyond `active` and `dirty` that
+    /// grows with the address space jemalloc tracks, `retained` included.
+    pub metadata: u64,
+    /// The part of `metadata` on transparent huge pages.
+    pub metadata_thp: u64,
 }
 
 /// jemalloc's index for "every arena" in `arena.<i>.*` and the merged
@@ -658,6 +664,8 @@ pub fn jemalloc_stats() -> Option<JemallocStats> {
             * page) as u64,
         muzzy: (jemalloc_read_usize(format!("stats.arenas.{ARENAS_ALL}.pmuzzy\0").as_bytes())?
             * page) as u64,
+        metadata: stats::metadata::read().ok()? as u64,
+        metadata_thp: jemalloc_read_usize(b"stats.metadata_thp\0")? as u64,
     })
 }
 
@@ -671,6 +679,49 @@ fn jemalloc_read_usize(name: &[u8]) -> Option<usize> {
 #[cfg(target_env = "msvc")]
 pub fn jemalloc_stats() -> Option<JemallocStats> {
     None
+}
+
+/// The master store's block cache in use, in bytes, as its health task
+/// last read it (every 60 s); `u64::MAX` before the first read. On an
+/// archive it is the store's own cache, which `allocated` holds.
+static STORE_BLOCK_CACHE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Records the master store's block cache usage for the
+/// `"jemalloc stats"` line.
+pub fn set_store_block_cache(bytes: u64) {
+    STORE_BLOCK_CACHE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The master store's block cache usage last recorded, if any.
+pub fn store_block_cache() -> Option<u64> {
+    match STORE_BLOCK_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => None,
+        bytes => Some(bytes),
+    }
+}
+
+/// Logs the `"jemalloc stats"` line: the allocator's process-global
+/// figures (the master, every worker thread and RocksDB's C++ heap).
+/// `allocated` rising is a live-heap leak; `allocated` flat with
+/// `resident` rising is allocator overhead: `dirty` (freed pages held),
+/// `active - allocated` (size-class slack) or `metadata` (bookkeeping,
+/// which grows with `retained` address space). `store_block_cache_mb`
+/// is the part of `allocated` the master store's block cache holds.
+pub fn log_jemalloc_stats(j: &JemallocStats, store_block_cache: Option<u64>) {
+    tracing::info!(
+        allocated_mb = %fmt_mb(j.allocated),
+        active_mb = %fmt_mb(j.active),
+        resident_mb = %fmt_mb(j.resident),
+        retained_mb = %fmt_mb(j.retained),
+        mapped_mb = %fmt_mb(j.mapped),
+        dirty_mb = %fmt_mb(j.dirty),
+        muzzy_mb = %fmt_mb(j.muzzy),
+        metadata_mb = %fmt_mb(j.metadata),
+        metadata_thp_mb = %fmt_mb(j.metadata_thp),
+        store_block_cache_mb = store_block_cache.map(fmt_mb),
+        "jemalloc stats"
+    );
 }
 
 /// Per-size-class live-byte breakdown from jemalloc — localizes a leak BY
@@ -813,6 +864,48 @@ fn fmt_size(bytes: u64) -> String {
 #[cfg(all(test, not(target_env = "msvc")))]
 mod jemalloc_breakdown_tests {
     use super::*;
+
+    /// The stats line carries jemalloc's metadata, its huge-page part
+    /// and the master store's block cache, read from this process.
+    #[test]
+    fn the_stats_line_carries_metadata_and_the_block_cache() {
+        let j = jemalloc_stats().expect("jemalloc stats");
+        assert!(
+            j.metadata > 0 && j.metadata_thp <= j.metadata,
+            "metadata_unread: {j:?}"
+        );
+        let capture = crate::util::log_capture::Capture::default();
+        {
+            let _guard = capture.install();
+            let sample = JemallocStats {
+                metadata: 300 << 20,
+                metadata_thp: 2 << 20,
+                ..JemallocStats::default()
+            };
+            log_jemalloc_stats(&sample, Some(4096 << 20));
+            log_jemalloc_stats(&sample, None);
+        }
+        let lines = capture.lines_with("jemalloc stats");
+        assert_eq!(lines.len(), 2, "two_lines: {lines:?}");
+        for field in ["metadata_mb=300.0", "metadata_thp_mb=2.0"] {
+            assert!(
+                lines[0].contains(field),
+                "field_missing {field}: {}",
+                lines[0]
+            );
+        }
+        assert!(
+            lines[0].contains("store_block_cache_mb=4096.0")
+                || lines[0].contains("store_block_cache_mb=\"4096.0\""),
+            "block_cache_missing: {}",
+            lines[0]
+        );
+        assert!(
+            !lines[1].contains("store_block_cache_mb"),
+            "unread_block_cache_logged: {}",
+            lines[1]
+        );
+    }
 
     /// Confirms the mallctl names + merged-arena index actually resolve at
     /// runtime (not just compile): after a deliberate large allocation, the
