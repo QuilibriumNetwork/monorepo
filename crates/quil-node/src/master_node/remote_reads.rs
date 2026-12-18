@@ -198,8 +198,9 @@ type Dial<C> = Arc<
 /// Why a peer did not deliver a coin page.
 struct Decline {
     reason: String,
-    /// The transfer failed or ran out of time, rather than the peer refusing:
-    /// a smaller page can get through where this one did not.
+    /// The transfer failed, ran out of time or took more than the page may,
+    /// rather than the peer refusing: a smaller page can get through where
+    /// this one did not.
     transfer: bool,
 }
 
@@ -1360,7 +1361,9 @@ impl PeerCoinReader {
                 })
             }
             Ok(Err(CallError::Call(error))) => {
-                let transfer = connection_failed(&error);
+                // A page past what it may take is refused at its length,
+                // as a cut transfer it can get through smaller.
+                let transfer = connection_failed(&error) || error.is_past_reply_bound();
                 let reason = match &error {
                     ArchiveClientError::Rpc(status) => status_reason(status),
                     other => with_causes(other),
@@ -1573,8 +1576,9 @@ impl PeerCoinReader {
                 tracing::info!(
                     application = %hex::encode(domain), entries,
                     reason = %bounded_reason(&refusal.reasons),
-                    "forwarded coin scan: the path to the serving peer did not carry the page; \
-                     asking for fewer coins a page for the rest of this scan"
+                    "forwarded coin scan: the page did not get through (cut on the path to the \
+                     serving peer, or past what it may take); asking for fewer coins a page for \
+                     the rest of this scan"
                 );
             }
             if Instant::now() + delay > attempts_until {
