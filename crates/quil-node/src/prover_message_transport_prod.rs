@@ -1666,8 +1666,11 @@ fn resent(
             let (window_end, frames_left, mins_left) = proof.time_left(frame());
             warn!(member, ?shards, ?epochs, bytes = queued.bytes.len(), attempts = queued.attempts,
                 secs = queued.queued.elapsed().as_secs(), refusals = %refusals(delivery),
-                window_end, %frames_left, %mins_left, consequence = proof.consequence(),
-                "storage epoch proof still not delivered: no archive took it in time; sending it again until its window ends");
+                window_end, %frames_left, %mins_left, consequence = proof.consequence(), scope = "archives",
+                action = "check",
+                "storage epoch proof still not delivered: no archive took it in time; sending it again until its window \
+                 ends (repeated at most every five minutes while it is queued); refusals name each archive's reason: \
+                 timeouts or refused connections on every archive point at this node's uplink");
         }
         return Resent::ProofFailed;
     }
@@ -1689,8 +1692,10 @@ fn resent(
                 "queued reward proof {} when sent again",
                 if delivery.accepted == 0 { "refused for good" } else { "delivered" });
         } else if delivery.accepted == 0 {
-            warn!(kind, attempts, secs, refusals = %refusals(delivery),
-                "queued prover submission refused for good — dropping");
+            warn!(kind, request = %describe_bundle(&queued.bytes), attempts, secs, refusals = %refusals(delivery),
+                scope = "this node", action = "check",
+                "queued prover submission refused for good — dropping; refusals name each archive's reason: one \
+                 all archives share points at the message this node built");
         } else {
             info!(kind, attempts, secs, accepted = delivery.accepted, refusals = %refusals(delivery),
                 "queued prover submission delivered when sent again");
@@ -1811,7 +1816,13 @@ fn expire(
         warn!(
             given_up,
             ?kinds,
-            "prover submissions still refused by every archive — giving up"
+            give_up_secs = timing.give_up.as_secs(),
+            frame = %or_unknown(frame),
+            scope = "archives",
+            action = "check",
+            "prover submissions still refused by every archive — giving up after give_up_secs; the queued \
+             lines name each archive's refusals: archives that stay full drop every node's messages alike, a \
+             refused connection is this node's link to them"
         );
     }
     undelivered
@@ -2166,7 +2177,9 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                     &[],
                     &[],
                 ) {
-                    warn!(attempts, error = %e, "BlossomSub publish failed for prover message");
+                    warn!(attempts, error = %e, scope = "this node", action = "check",
+                        "BlossomSub publish failed for prover message; check this node's peer connections (attempts: \
+                         since the last line)");
                 }
             }
         }
@@ -2189,16 +2202,25 @@ impl ProverMessageTransport for ProdProverMessageTransport {
         let resent = outcome.is_err() && delivery.retry > 0;
         let queued = resent && retried(proof.as_ref());
         // What a message no archive took carries, for its line.
-        let kind = if archive_count > 0 && grpc_ok_count == 0 && proof.is_none() {
-            quil_engine::message_collector::message_kind(&bundle_bytes)
+        let (kind, request) = if archive_count > 0 && grpc_ok_count == 0 && proof.is_none() {
+            (
+                quil_engine::message_collector::message_kind(&bundle_bytes),
+                describe_bundle(&bundle_bytes),
+            )
         } else {
-            ""
+            ("", String::new())
         };
         // A reward proof queued is counted as it is queued, and a copy of
         // one queued has the queued copy's fate: taken, the queued copy
         // leaves the queue, counted as taken when sent again
         // (`SubmitRetryQueue::take_copy`).
         let reward = RewardProof::of(&bundle_bytes).is_some();
+        // Reward proofs are counted in their own summary.
+        let sent_kind = match &proof {
+            _ if reward => None,
+            Some(proof) => Some(proof.kind.label()),
+            None => Some(quil_engine::message_collector::message_kind(&bundle_bytes)),
+        };
         if reward && !queued {
             let copy = self.retry_queue.take_copy(&bundle_bytes, outcome.is_ok());
             match (outcome.is_ok(), copy) {
@@ -2264,11 +2286,16 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                     "storage epoch proof queued unsent: every archive refused an earlier proof for room and rests; \
                      it goes at the retry queue's rounds, soonest window first");
             } else if queued {
-                warn!(member, ?shards, ?epochs, bytes, archives = archive_count,
+                // A retry inside its window: the failed duty is its window
+                // ending undelivered (`expire`), and a proof still queued
+                // warns every `proof_log_every` until then (`resent`).
+                info!(member, ?shards, ?epochs, bytes, attempt = 1, archives = archive_count,
                     deadline_secs = quil_rpc::archive_client::submit_deadline(bytes).as_secs(),
                     refusals = %refusals(&delivery), window_end, %frames_left, %mins_left,
-                    consequence = proof.consequence(),
-                    "storage epoch proof not delivered: no archive took it in time; sending it again until its window ends");
+                    consequence = proof.consequence(), scope = "archives", action = "wait",
+                    "storage epoch proof not delivered at its first send: no archive took it in time; the retry queue \
+                     sends it again until window_end, and warns if it stays undelivered; refusals name each archive's \
+                     reason");
             } else if resent {
                 info!(kind = proof.kind.label(), member, ?shards, ?epochs, bytes, archives = archive_count,
                     refusals = %refusals(&delivery), global_until = window_end, %frames_left,
@@ -2282,8 +2309,11 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                      whole; nothing to fix, not sent again");
                 abandoned(proof, "settled");
             } else if outcome.is_err() {
-                warn!(member, ?shards, ?epochs, bytes, archives = archive_count, refusals = %refusals(&delivery),
-                    "storage epoch proof refused by every archive — not sent again");
+                warn!(member, ?shards, ?epochs, bytes, attempt = 1, archives = archive_count,
+                    refusals = %refusals(&delivery), window_end, consequence = proof.consequence(),
+                    scope = "this node", action = "check",
+                    "storage epoch proof refused by every archive — not sent again; refusals name each archive's \
+                     reason: one all archives share points at how this node built the proof");
                 abandoned(proof, "refused");
             }
         }
@@ -2294,13 +2324,24 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                     "reward proof not delivered: no archive took it in time; {}",
                     if queued { "sending it again until its window ends" } else { "not sent again" });
             } else if queued {
-                warn!(
+                // A retry inside its give-up time: the failed duty is its
+                // give-up (`expire`) or a refusal for good (`resent`), each
+                // a warn.
+                info!(
                     kind,
+                    %request,
+                    frame = %or_unknown(latest_frame(self.clock_store.as_ref())),
+                    attempt = 1,
                     archive_count,
                     refused_for_now = delivery.retry,
+                    refusals = %refusals(&delivery),
+                    give_up_secs = RETRY_TIMING.give_up.as_secs(),
                     queued = self.retry_queue.len(),
-                    "no archive accepted submission yet — queued to retry (refused_for_now: archives that \
-                     refused it asking for a retry or refused the connection)"
+                    scope = "archives",
+                    action = "wait",
+                    "no archive accepted submission yet — queued to retry: every archive refused it for now \
+                     (refused_for_now: asking for a retry or refusing the connection); the retry queue sends it \
+                     again for up to give_up_secs and warns only if it gives up; refusals name each archive's reason"
                 );
             } else {
                 if let Some(attempts) = quil_engine::bounded_warn::due(
@@ -2311,9 +2352,16 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                     warn!(
                         attempts,
                         kind,
+                        %request,
                         archive_count,
+                        refusals = %refusals(&delivery),
                         publish_bs,
-                        "no archive accepted submission — message likely dropped"
+                        scope = "this node",
+                        action = "check",
+                        "no archive accepted submission — message likely dropped: every archive refused it for \
+                         good, so it is not sent again (publish_bs: it also went on BlossomSub); refusals name each \
+                         archive's reason: one all archives share points at the message this node built (attempts: \
+                         since the last line)"
                     );
                 }
             }
@@ -2324,8 +2372,23 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 &[],
                 &[],
             ) {
-                warn!(attempts, "no archives discovered AND BlossomSub publish disabled — prover message has no delivery path");
+                warn!(attempts, scope = "this node", action = "check",
+                    "no archives discovered AND BlossomSub publish disabled — prover message has no delivery path; \
+                     check this node's archive discovery (its bootstrap peers and connectivity) (attempts: since the \
+                     last line)");
             }
+        }
+        if let Some(kind) = sent_kind {
+            let sent = if outcome.is_ok() {
+                FirstSend::Delivered
+            } else if queued {
+                FirstSend::Queued
+            } else if resent {
+                FirstSend::EngineResends
+            } else {
+                FirstSend::Dropped
+            };
+            note_first_send(kind, sent);
         }
 
         match outcome {
@@ -2366,6 +2429,155 @@ impl ProdProverMessageTransport {
             move || latest_frame(clock_store.as_ref()),
         ));
     }
+}
+
+/// How often the first sends of prover messages other than reward proofs
+/// are summarized ([`FirstSends`]).
+const FIRST_SEND_SUMMARY_SECS: u64 = 600;
+
+/// What became of a prover message at its first send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstSend {
+    /// An archive, or an attempted BlossomSub publish, took it.
+    Delivered,
+    /// Every archive refused it for now: the retry queue sends it again.
+    Queued,
+    /// Every archive refused it for now: the engine sends it again itself
+    /// ([`retried`]).
+    EngineResends,
+    /// Not delivered and not sent again: refused for good, already
+    /// applied, or no delivery path.
+    Dropped,
+}
+
+/// One kind's first sends in an interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SendCounts {
+    attempted: u64,
+    delivered: u64,
+    queued: u64,
+    engine_resends: u64,
+    dropped: u64,
+}
+
+impl SendCounts {
+    fn add(&mut self, other: &SendCounts) {
+        self.attempted += other.attempted;
+        self.delivered += other.delivered;
+        self.queued += other.queued;
+        self.engine_resends += other.engine_resends;
+        self.dropped += other.dropped;
+    }
+}
+
+/// The first sends of prover messages other than reward proofs (those have
+/// their own summary) since the last summary, by kind: the denominator of
+/// their per-message lines. A queued message's later fate has its own
+/// lines: a storage epoch proof's in its window's summary, another's when
+/// delivered or given up.
+struct FirstSends {
+    since: Option<Instant>,
+    kinds: std::collections::BTreeMap<&'static str, SendCounts>,
+}
+
+/// One interval's first sends, by kind.
+#[derive(Debug, PartialEq, Eq)]
+struct FirstSendSummary {
+    secs: u64,
+    kinds: std::collections::BTreeMap<&'static str, SendCounts>,
+}
+
+impl FirstSends {
+    const fn new() -> Self {
+        Self {
+            since: None,
+            kinds: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Count a first send of a `kind` message at `now`; the interval's
+    /// summary once it has passed, the next interval starting from zero. An
+    /// interval that counted nothing has none.
+    fn note(
+        &mut self,
+        now: Instant,
+        kind: &'static str,
+        sent: FirstSend,
+    ) -> Option<FirstSendSummary> {
+        let since = *self.since.get_or_insert(now);
+        let counts = self.kinds.entry(kind).or_default();
+        counts.attempted += 1;
+        match sent {
+            FirstSend::Delivered => counts.delivered += 1,
+            FirstSend::Queued => counts.queued += 1,
+            FirstSend::EngineResends => counts.engine_resends += 1,
+            FirstSend::Dropped => counts.dropped += 1,
+        }
+        let secs = now.saturating_duration_since(since).as_secs();
+        (secs >= FIRST_SEND_SUMMARY_SECS).then(|| {
+            self.since = Some(now);
+            FirstSendSummary {
+                secs,
+                kinds: std::mem::take(&mut self.kinds),
+            }
+        })
+    }
+}
+
+impl FirstSendSummary {
+    fn total(&self) -> SendCounts {
+        let mut total = SendCounts::default();
+        for counts in self.kinds.values() {
+            total.add(counts);
+        }
+        total
+    }
+
+    /// `kind=attempted/delivered/queued/engine_resends/dropped`, per kind.
+    fn by_kind(&self) -> String {
+        let parts: Vec<String> = self
+            .kinds
+            .iter()
+            .map(|(kind, c)| {
+                format!(
+                    "{kind}={}/{}/{}/{}/{}",
+                    c.attempted, c.delivered, c.queued, c.engine_resends, c.dropped
+                )
+            })
+            .collect();
+        parts.join(", ")
+    }
+}
+
+static FIRST_SENDS: std::sync::Mutex<FirstSends> = std::sync::Mutex::new(FirstSends::new());
+
+/// Count a first send of a `kind` message; log the interval's summary once
+/// it has passed.
+fn note_first_send(kind: &'static str, sent: FirstSend) {
+    let summary = FIRST_SENDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note(Instant::now(), kind, sent);
+    if let Some(summary) = summary {
+        log_first_sends(&summary);
+    }
+}
+
+/// Log one interval's first sends.
+fn log_first_sends(s: &FirstSendSummary) {
+    let t = s.total();
+    info!(
+        secs = s.secs,
+        attempted = t.attempted,
+        delivered = t.delivered,
+        queued = t.queued,
+        engine_resends = t.engine_resends,
+        dropped = t.dropped,
+        by_kind = %s.by_kind(),
+        "prover messages sent to the archives, at their first send (one summary per interval; reward proofs \
+         have their own): queued ones go again from the retry queue, engine_resends from the engine, and each \
+         dropped one has a line of its own; by_kind: kind=attempted/delivered/queued/engine_resends/dropped"
+    );
 }
 
 /// Report success if any archive accepted or an attempted BlossomSub publish
@@ -3025,6 +3237,7 @@ mod tests {
         hinted_rest, proof_digest, room_rest, ROOM_HINT_MARGIN_FRAMES, ROOM_HINT_MOST,
         SEAL_WAIT_STALE,
     };
+    use super::{FirstSend, FirstSends, SendCounts, FIRST_SENDS, FIRST_SEND_SUMMARY_SECS};
     use quil_types::error::QuilError;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -3396,6 +3609,147 @@ mod tests {
         )
         .await;
         assert_eq!(queue.len(), 0);
+    }
+
+    /// First sends are counted per kind and outcome, and summarized once an
+    /// interval has passed, the next interval starting from zero.
+    #[test]
+    fn first_sends_are_summarized_once_per_interval_by_outcome() {
+        let mut sends = FirstSends::new();
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert_eq!(sends.note(at(0), "shard", FirstSend::Delivered), None);
+        assert_eq!(sends.note(at(1), "shard", FirstSend::Queued), None);
+        assert_eq!(sends.note(at(2), "shard", FirstSend::Queued), None);
+        assert_eq!(
+            sends.note(at(3), "capacity certificate", FirstSend::EngineResends),
+            None
+        );
+        let summary = sends
+            .note(at(FIRST_SEND_SUMMARY_SECS), "shard", FirstSend::Dropped)
+            .expect("first_sends: no summary once the interval passed");
+        let shard = SendCounts {
+            attempted: 4,
+            delivered: 1,
+            queued: 2,
+            engine_resends: 0,
+            dropped: 1,
+        };
+        assert_eq!(
+            summary.kinds.get("shard"),
+            Some(&shard),
+            "first_sends: a kind's counts by outcome"
+        );
+        assert_eq!(summary.secs, FIRST_SEND_SUMMARY_SECS);
+        assert_eq!(
+            summary.total(),
+            SendCounts {
+                attempted: 5,
+                engine_resends: 1,
+                ..shard
+            },
+            "first_sends: the totals over kinds"
+        );
+        assert_eq!(
+            summary.by_kind(),
+            "capacity certificate=1/0/0/1/0, shard=4/1/2/0/1"
+        );
+        assert_eq!(
+            sends.note(at(FIRST_SEND_SUMMARY_SECS + 1), "shard", FirstSend::Queued),
+            None,
+            "first_sends: the next interval starts at the summary"
+        );
+        let next = sends
+            .note(at(2 * FIRST_SEND_SUMMARY_SECS), "shard", FirstSend::Queued)
+            .expect("first_sends: no summary of the next interval");
+        assert_eq!(
+            next.total(),
+            SendCounts {
+                attempted: 2,
+                queued: 2,
+                ..SendCounts::default()
+            },
+            "first_sends: the next interval counted the last one's sends"
+        );
+    }
+
+    /// A message every archive refuses for now is queued at its first send:
+    /// an info line naming its request, attempt, refusals and give-up time,
+    /// counted queued in the interval's first sends, and no warn. Giving it
+    /// up, the duty failed, warns.
+    #[tokio::test]
+    async fn a_message_refused_for_now_is_queued_at_info_and_warns_once_given_up() {
+        use quil_engine::prover_message_transport::ProverMessageTransport;
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let (address, seen) = full_archive().await;
+        let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+        pool.add(address).await;
+        let transport = super::ProdProverMessageTransport {
+            archive_pool: pool,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            p2p_handle: quil_p2p::node::P2PHandle::for_test(false),
+            falcon_signing_key: Some(quil_p2p::generate_falcon_signing_key()),
+            publish_to_blossomsub: false,
+            retry_queue: Default::default(),
+            join_header_check: Arc::new(|_: &quil_types::proto::global::GlobalFrame| true),
+        };
+        let mut join = quil_execution::global_intrinsic::TYPE_PROVER_JOIN
+            .to_be_bytes()
+            .to_vec();
+        join.extend_from_slice(b"join");
+        let bundle = crate::master_node::reward_proofs::prover_bundle(join).unwrap();
+        let kind = quil_engine::message_collector::message_kind(&bundle);
+        let queued_before = |sends: &FirstSends| sends.kinds.get(kind).map_or(0, |c| c.queued);
+        let before = queued_before(&FIRST_SENDS.lock().unwrap());
+        let result = transport.publish_prover_bundle(bundle).await;
+        assert!(
+            result.is_err_and(|e| e.to_string().ends_with("; queued to retry")),
+            "premise: the full archive refused it for now"
+        );
+        assert!(seen.load(Ordering::SeqCst) >= 1, "premise: it was sent");
+        let queued = capture.lines_with("no archive accepted submission yet");
+        eprintln!("REACH queued-line {queued:?}");
+        assert_eq!(queued.len(), 1, "queued_line: one line for the first send");
+        let line = &queued[0];
+        assert!(
+            line.contains(" INFO ") && !line.contains("WARN"),
+            "queued_line: a retry inside its give-up time is not a warn: {line}"
+        );
+        for field in [
+            "attempt=1",
+            "give_up_secs=600",
+            "refused_for_now=1",
+            "rank buffer full",
+            "request=request type",
+            "scope=\"archives\"",
+        ] {
+            assert!(line.contains(field), "queued_line: {field} missing: {line}");
+        }
+        assert_eq!(
+            queued_before(&FIRST_SENDS.lock().unwrap()),
+            before + 1,
+            "queued_line: the first send not counted queued"
+        );
+        let stale = Arc::new(SubmitRetryQueue::default());
+        stale.push(b"stale".to_vec());
+        let expired = RetryTiming {
+            give_up: Duration::ZERO,
+            ..FAST
+        };
+        run_retries(
+            stale,
+            expired,
+            |_| async { unreachable!("an expired message is not sent") },
+            || None,
+        )
+        .await;
+        let given_up = capture.lines_with("giving up after give_up_secs");
+        eprintln!("REACH given-up {given_up:?}");
+        assert!(
+            given_up.len() == 1 && given_up[0].contains(" WARN "),
+            "queued_line: giving a message up is a warn: {given_up:?}"
+        );
     }
 
     #[test]
