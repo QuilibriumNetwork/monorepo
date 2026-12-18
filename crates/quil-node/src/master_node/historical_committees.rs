@@ -1054,4 +1054,50 @@ mod tests {
         assert!(error.contains("requests_root"), "{error}");
         assert!(clock.get_global_frame(40).is_err());
     }
+
+    /// Serves [`UncertifiedArchive`]'s chain as headers, counting them; a
+    /// whole frame it never serves in time, as an archive answering a
+    /// regular node within its anchor deadline.
+    struct HeaderArchive(Arc<std::sync::atomic::AtomicUsize>);
+    impl quil_rpc::global_service::FrameLookup for HeaderArchive {
+        fn get_latest_frame(&self) -> std::result::Result<GlobalFrame, String> {
+            UncertifiedArchive.get_latest_frame()
+        }
+        fn get_frame(&self, n: u64) -> std::result::Result<GlobalFrame, String> {
+            Err(format!("frame {n} whole: timed out"))
+        }
+        fn get_frame_header(&self, n: u64) -> std::result::Result<GlobalFrameHeader, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            UncertifiedArchive
+                .get_frame(n)?
+                .header
+                .ok_or_else(|| "no header".to_string())
+        }
+    }
+
+    /// The anchor at this node's request-retention boundary is read as its
+    /// header, as those below it are, and kept outside the clock store,
+    /// where a frame at the boundary counts as whole; asked for again, it is
+    /// served without a read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_anchor_at_the_retention_boundary_is_read_as_a_header() {
+        let headers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = || headers.load(std::sync::atomic::Ordering::SeqCst);
+        let (service, clock, _stores) = anchor_service(HeaderArchive(headers.clone())).await;
+        assert_eq!(
+            clock.prune_global_frame_requests(60).unwrap().retained_from,
+            Some(40)
+        );
+        let anchor = service.global_anchor(40).await.unwrap_or_else(|error| {
+            panic!("BOUNDARY: the anchor at the retention boundary needed a whole frame: {error}")
+        });
+        assert_eq!(anchor, linked(40, false));
+        assert!(
+            clock.get_global_frame(40).is_err(),
+            "BOUNDARY-STORED: a header at the boundary was stored as a whole frame"
+        );
+        let reads = read();
+        assert_eq!(service.global_anchor(40).await.unwrap(), linked(40, false));
+        assert_eq!(read(), reads, "served again without a read");
+    }
 }
