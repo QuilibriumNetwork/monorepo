@@ -650,3 +650,166 @@ fn a_cancelled_lane_gives_its_memory_back_while_another_ones_last_send_waits() {
         "LAST-SEND: a cancelled lane's memory waited for another lane's caller"
     );
 }
+
+/// Hold a caller in its callback until `released`, at most a minute: true
+/// when `released` came first.
+fn held_until(released: &AtomicBool) -> bool {
+    let started = std::time::Instant::now();
+    while !released.load(Ordering::Acquire) {
+        if started.elapsed() > Duration::from_secs(60) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// The AVX2 kernel for a batch of two whose lanes, labelled again, go
+/// alone: `None` where the CPU or the build has no such batch.
+fn kernel_alone_again() -> Option<(Kernel, crate::storage_kernel::Token)> {
+    if Kernel::Generic.lanes() != 1 {
+        eprintln!("SKIPPED: the generic kernel batches lanes in this build");
+        return None;
+    }
+    match unchecked()? {
+        kernel @ Kernel::Avx2(token) => Some((kernel, token)),
+        Kernel::Generic => None,
+    }
+}
+
+/// Lane 1's caller is long with its first layer, so the batch waits to hand
+/// it the second. The kernel goes off meanwhile, in another batch: nothing
+/// the batch holds is trusted, and lane 0 is labelled again at once, not
+/// once lane 1's caller is back.
+#[test]
+fn a_batch_waiting_on_a_caller_stops_once_the_kernel_goes_off() {
+    static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+    let Some((kernel, token)) = kernel_alone_again() else {
+        return;
+    };
+    let (requests, members) = requests(kernel, 0..2);
+    let [first, second] = members.try_into().ok().expect("two lanes");
+    let lane_0_ended = AtomicBool::new(false);
+    let in_time = std::thread::scope(|scope| {
+        let lane_0_ended = &lane_0_ended;
+        scope.spawn(move || {
+            let (held, receiver) = first;
+            let (mut layers, off) = (Vec::new(), Cell::new(false));
+            let labels = receive(
+                nodes(0),
+                LAYERS,
+                receiver,
+                &held.attempt,
+                &mut |step| {
+                    if matches!(step, Step::Layer(1, _)) && !off.replace(true) {
+                        token.turn_off("another batch");
+                    }
+                    push(step, &mut layers);
+                },
+                &|| false,
+            );
+            let (_, columns) = labels.expect("labels");
+            assert!((layers, columns) == generic(0), "lane 0's labels");
+            lane_0_ended.store(true, Ordering::Release);
+        });
+        let waits = scope.spawn(move || {
+            let (held, receiver) = second;
+            let (mut layers, mut in_time) = (Vec::new(), None);
+            let labels = receive(
+                nodes(1),
+                LAYERS,
+                receiver,
+                &held.attempt,
+                &mut |step| {
+                    if matches!(step, Step::Layer(0, _)) && in_time.is_none() {
+                        in_time = Some(held_until(lane_0_ended));
+                    }
+                    push(step, &mut layers);
+                },
+                &|| false,
+            );
+            let (_, columns) = labels.expect("labels");
+            assert!((layers, columns) == generic(1), "lane 1's labels");
+            in_time == Some(true)
+        });
+        run(&QUEUE, requests);
+        waits.join().unwrap()
+    });
+    assert!(
+        in_time,
+        "OFF-WAIT: a batch whose kernel went off waited for a caller to take its labels"
+    );
+}
+
+/// Lane 1's caller is long with its last layer, so the batch waits to hand
+/// it its column digests, lane 0 having its own. The kernel goes off then:
+/// lane 1 is labelled again, told to restart, while lane 0, released, is not.
+#[test]
+fn columns_not_taken_when_the_kernel_goes_off_are_computed_again() {
+    static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+    let Some((kernel, token)) = kernel_alone_again() else {
+        return;
+    };
+    let (requests, members) = requests(kernel, 0..2);
+    let [first, second] = members.try_into().ok().expect("two lanes");
+    let lane_0_off = AtomicBool::new(false);
+    let (attempts, restarts) = std::thread::scope(|scope| {
+        let lane_0_off = &lane_0_off;
+        let ended = scope.spawn(move || {
+            let (held, receiver) = first;
+            let mut layers = Vec::new();
+            let labels = receive(
+                nodes(0),
+                LAYERS,
+                receiver,
+                &held.attempt,
+                &mut |step| push(step, &mut layers),
+                &|| false,
+            );
+            let (_, columns) = labels.expect("labels");
+            assert!((layers, columns) == generic(0), "lane 0's labels");
+            token.turn_off("another batch");
+            // The batch's wait sees it before lane 1's caller is back.
+            std::thread::sleep(Duration::from_millis(50));
+            lane_0_off.store(true, Ordering::Release);
+            held.attempt.load(Ordering::Acquire)
+        });
+        let waits = scope.spawn(move || {
+            let (held, receiver) = second;
+            let (mut layers, held_once, restarts) = (Vec::new(), Cell::new(false), Cell::new(0));
+            let labels = receive(
+                nodes(1),
+                LAYERS,
+                receiver,
+                &held.attempt,
+                &mut |step| {
+                    match step {
+                        Step::Layer(index, _)
+                            if index + 1 == LAYERS && !held_once.replace(true) =>
+                        {
+                            assert!(held_until(lane_0_off), "lane 0 turned the kernel off");
+                        }
+                        Step::Restart => restarts.set(restarts.get() + 1),
+                        Step::Layer(..) => {}
+                    }
+                    push(step, &mut layers);
+                },
+                &|| false,
+            );
+            let (_, columns) = labels.expect("labels");
+            assert!((layers, columns) == generic(1), "lane 1's labels");
+            restarts.get()
+        });
+        run(&QUEUE, requests);
+        (ended.join().unwrap(), waits.join().unwrap())
+    });
+    assert!(
+        restarts == 1,
+        "OFF-COLUMNS: column digests made before the kernel went off were handed over \
+         (restarts {restarts})"
+    );
+    assert!(
+        attempts == 0,
+        "RELEASED-AGAIN: a lane that had its column digests was labelled again"
+    );
+}

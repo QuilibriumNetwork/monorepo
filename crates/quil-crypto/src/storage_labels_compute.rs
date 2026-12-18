@@ -662,6 +662,12 @@ fn run(queue: &'static Mutex<Vec<Request>>, mut requests: Vec<Request>) {
     match compute(&requests) {
         Ok(Ended::Done) => {}
         Ok(Ended::KernelOff) => {
+            // A lane released had its column digests before the kernel went
+            // off, and its batch id may be its caller's next leaf's.
+            requests.retain(|request| {
+                !request.cancelled.load(Ordering::Relaxed)
+                    && !request.released.load(Ordering::Acquire)
+            });
             for request in &mut requests {
                 request.attempt.fetch_add(1, Ordering::AcqRel);
                 request.kernel = Kernel::Generic;
@@ -669,7 +675,6 @@ fn run(queue: &'static Mutex<Vec<Request>>, mut requests: Vec<Request>) {
                     batch.leave();
                 }
             }
-            requests.retain(|request| !request.cancelled.load(Ordering::Relaxed));
             requests
                 .into_iter()
                 .for_each(|request| submit(queue, request));
@@ -685,8 +690,8 @@ enum Ended {
     /// Every lane is delivered or cancelled.
     Done,
     /// The kernel is off, here or in another batch, so no label or column
-    /// digest of it is trusted. Every lane's request is still open, its
-    /// buffers released.
+    /// digest of it is trusted. Every lane's request not yet released is
+    /// still open, its buffers released.
     KernelOff,
 }
 
@@ -890,7 +895,10 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
                     Some(lane),
                 );
             });
-            if !delivered {
+            if delivered == Delivered::KernelOff {
+                return Ok(Ended::KernelOff);
+            }
+            if delivered == Delivered::Gone {
                 request.cancelled.store(true, Ordering::Relaxed);
                 drop(nodes);
                 release_cancelled(
@@ -921,7 +929,7 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
             let nodes = Arc::new(own.finish()?);
             // Its caller may be long with the last layer: the others' memory
             // does not wait for it.
-            deliver(request, request.message(layers, nodes), &mut || {
+            let delivered = deliver(request, request.message(layers, nodes), &mut || {
                 release_cancelled(
                     requests,
                     &mut prev,
@@ -931,6 +939,10 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
                     Some(lane),
                 );
             });
+            // The lanes before have their columns, and are released.
+            if delivered == Delivered::KernelOff {
+                return Ok(Ended::KernelOff);
+            }
         } else {
             drop(own);
         }
@@ -939,16 +951,30 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
     Ok(Ended::Done)
 }
 
+/// How [`deliver`] ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivered {
+    Taken,
+    /// The request is cancelled or its caller gone.
+    Gone,
+    /// The kernel went off, here or in another batch, while the caller had
+    /// not taken it: nothing of it is trusted, so the batch waits no more.
+    KernelOff,
+}
+
 /// Hand `message` to its caller, `waiting` run again and again until the
-/// caller takes it. False when the request is cancelled or its caller gone.
-fn deliver(request: &Request, mut message: Message, waiting: &mut dyn FnMut()) -> bool {
+/// caller takes it.
+fn deliver(request: &Request, mut message: Message, waiting: &mut dyn FnMut()) -> Delivered {
     loop {
         if request.cancelled.load(Ordering::Relaxed) {
-            return false;
+            return Delivered::Gone;
+        }
+        if request.kernel.is_off() {
+            return Delivered::KernelOff;
         }
         match request.sender.try_send(message) {
-            Ok(()) => return true,
-            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Ok(()) => return Delivered::Taken,
+            Err(mpsc::TrySendError::Disconnected(_)) => return Delivered::Gone,
             Err(mpsc::TrySendError::Full(returned)) => {
                 message = returned;
                 waiting();
