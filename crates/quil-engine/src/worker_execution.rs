@@ -2183,6 +2183,83 @@ mod tests {
         );
     }
 
+    /// Wait until the millisecond clock has moved on by `ms`, so times a
+    /// test compares differ.
+    async fn clock_passes(ms: u64) {
+        let start = now_ms();
+        while now_ms() < start + ms {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A resume of held frames recorded while a recovery attempt runs
+    /// outlives the attempt's deferral: every field the attempt wrote is
+    /// undone, and only those.
+    #[tokio::test]
+    async fn a_deferred_recovery_keeps_a_resume_recorded_meanwhile() {
+        let worker = SharedWorkerExecution::default();
+        let _ = worker
+            .recovering(&[4; 32], async {
+                clock_passes(2).await;
+                Err(quil_types::error::QuilError::Internal(
+                    "archive connect: refused".into(),
+                ))
+            })
+            .await;
+        let before = worker.snapshot().recovery.unwrap();
+        clock_passes(2).await;
+        let resumer = worker.clone();
+        let result = worker
+            .recovering(&[4; 32], async move {
+                recovery_phase("waiting_for_permit");
+                clock_passes(2).await;
+                recovery_phase("installing_leaves");
+                recovery_source("archive-a");
+                recovery_leaves(2, 5, 9);
+                recovery_installed(3);
+                resumer.resumed_held_frames(10, 12);
+                Ok(ShardRecoveryProgress::Deferred(
+                    "a re-anchor at the session fence is owed and has its own attempt",
+                ))
+            })
+            .await;
+        assert!(matches!(result, Ok(ShardRecoveryProgress::Deferred(_))));
+        let r = worker.snapshot().recovery.unwrap();
+        assert_eq!(r.last_outcome, "resumed held finalized frames 10 to 12");
+        assert!(r.last_outcome_unix_ms >= before.last_error_unix_ms);
+        assert_eq!(
+            ShardRecovery {
+                last_outcome: before.last_outcome.clone(),
+                last_outcome_unix_ms: before.last_outcome_unix_ms,
+                ..r
+            },
+            before,
+            "only the attempt's writes are undone"
+        );
+    }
+
+    /// A worker's first attempt that defers leaves it without a recovery
+    /// record, as before it.
+    #[tokio::test]
+    async fn a_first_deferred_recovery_leaves_no_record() {
+        let worker = SharedWorkerExecution::default();
+        let result = worker
+            .recovering(&[4; 32], async {
+                recovery_phase("waiting_for_permit");
+                recovery_source("archive-a");
+                Ok(ShardRecoveryProgress::Deferred(
+                    "a re-anchor at the session fence is owed and has its own attempt",
+                ))
+            })
+            .await;
+        assert!(matches!(result, Ok(ShardRecoveryProgress::Deferred(_))));
+        assert_eq!(
+            worker.snapshot().recovery,
+            None,
+            "a first deferred attempt leaves no record"
+        );
+    }
+
     /// A deferred sync attempted nothing: the record, the shard's streak
     /// and its failure classes are as before it.
     #[tokio::test]
