@@ -99,7 +99,8 @@ pub struct RocksDbHealth {
     pub running_compactions: u64,
     pub write_stopped: bool,
     pub delayed_write_rate: u64,
-    pub block_cache: u64,
+    /// Block cache in use; `None` when RocksDB cannot report it.
+    pub block_cache: Option<u64>,
     pub block_cache_capacity: u64,
     /// Open snapshots: each keeps every later deletion on disk.
     pub snapshots: store::OpenSnapshots,
@@ -997,7 +998,11 @@ impl RocksDb {
             running_compactions: prop("rocksdb.num-running-compactions"),
             write_stopped: prop("rocksdb.is-write-stopped") != 0,
             delayed_write_rate: prop("rocksdb.actual-delayed-write-rate"),
-            block_cache: prop("rocksdb.block-cache-usage"),
+            block_cache: self
+                .db
+                .property_int_value("rocksdb.block-cache-usage")
+                .ok()
+                .flatten(),
             block_cache_capacity: prop("rocksdb.block-cache-capacity"),
             snapshots: self.snapshots(),
         }

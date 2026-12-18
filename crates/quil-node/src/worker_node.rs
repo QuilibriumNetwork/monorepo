@@ -685,7 +685,7 @@ pub(crate) async fn start(
                                 allocated_mb = %crate::mem_stats::fmt_mb(j.allocated),
                                 resident_mb = %crate::mem_stats::fmt_mb(j.resident),
                                 retained_mb = %crate::mem_stats::fmt_mb(j.retained),
-                                metadata_mb = %crate::mem_stats::fmt_mb(j.metadata),
+                                metadata_mb = j.metadata.map(crate::mem_stats::fmt_mb),
                                 rocksdb_mb = %crate::mem_stats::fmt_mb(dbm.total()),
                                 replica_loads_mb = %replica_loads,
                                 replica_loads_peak_mb = %replica_loads_peak,

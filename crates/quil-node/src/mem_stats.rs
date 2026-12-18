@@ -635,9 +635,11 @@ pub struct JemallocStats {
     /// Bytes of jemalloc's own bookkeeping (extent headers, radix tree,
     /// per-arena structures): resident beyond `active` and `dirty` that
     /// grows with the address space jemalloc tracks, `retained` included.
-    pub metadata: u64,
-    /// The part of `metadata` on transparent huge pages.
-    pub metadata_thp: u64,
+    /// `None` when its read failed.
+    pub metadata: Option<u64>,
+    /// The part of `metadata` on transparent huge pages; `None` when its
+    /// read failed.
+    pub metadata_thp: Option<u64>,
 }
 
 /// jemalloc's index for "every arena" in `arena.<i>.*` and the merged
@@ -647,25 +649,36 @@ pub(crate) const ARENAS_ALL: usize = 4096;
 
 /// Sample jemalloc's live statistics. Advances the stats epoch first (jemalloc
 /// caches stats and only refreshes them on epoch advance). Returns `None` if
-/// the allocator isn't jemalloc (e.g. an MSVC build) or a read fails.
+/// the allocator isn't jemalloc (e.g. an MSVC build) or a core figure's read
+/// fails; see [`stats_from`].
 #[cfg(not(target_env = "msvc"))]
 pub fn jemalloc_stats() -> Option<JemallocStats> {
-    use tikv_jemalloc_ctl::{epoch, stats};
     // Refresh the cached statistics.
-    epoch::advance().ok()?;
-    let page = jemalloc_read_usize(b"arenas.page\0")?;
+    tikv_jemalloc_ctl::epoch::advance().ok()?;
+    stats_from(jemalloc_read_usize)
+}
+
+/// The figures as `read` returns them, one `size_t` mallctl each. The
+/// core figures are required; `metadata` and `metadata_thp` are absent
+/// when their read fails, so the stats line and the purge check that
+/// needs only the core figures stay.
+#[cfg(not(target_env = "msvc"))]
+fn stats_from(read: impl Fn(&[u8]) -> Option<usize>) -> Option<JemallocStats> {
+    let page = read(b"arenas.page\0")?;
+    let pages = |field: &str| {
+        read(format!("stats.arenas.{ARENAS_ALL}.{field}\0").as_bytes()).map(|n| (n * page) as u64)
+    };
+    let bytes = |name: &[u8]| read(name).map(|n| n as u64);
     Some(JemallocStats {
-        allocated: stats::allocated::read().ok()? as u64,
-        active: stats::active::read().ok()? as u64,
-        resident: stats::resident::read().ok()? as u64,
-        retained: stats::retained::read().ok()? as u64,
-        mapped: stats::mapped::read().ok()? as u64,
-        dirty: (jemalloc_read_usize(format!("stats.arenas.{ARENAS_ALL}.pdirty\0").as_bytes())?
-            * page) as u64,
-        muzzy: (jemalloc_read_usize(format!("stats.arenas.{ARENAS_ALL}.pmuzzy\0").as_bytes())?
-            * page) as u64,
-        metadata: stats::metadata::read().ok()? as u64,
-        metadata_thp: jemalloc_read_usize(b"stats.metadata_thp\0")? as u64,
+        allocated: bytes(b"stats.allocated\0")?,
+        active: bytes(b"stats.active\0")?,
+        resident: bytes(b"stats.resident\0")?,
+        retained: bytes(b"stats.retained\0")?,
+        mapped: bytes(b"stats.mapped\0")?,
+        dirty: pages("pdirty")?,
+        muzzy: pages("pmuzzy")?,
+        metadata: bytes(b"stats.metadata\0"),
+        metadata_thp: bytes(b"stats.metadata_thp\0"),
     })
 }
 
@@ -682,15 +695,20 @@ pub fn jemalloc_stats() -> Option<JemallocStats> {
 }
 
 /// The master store's block cache in use, in bytes, as its health task
-/// last read it (every 60 s); `u64::MAX` before the first read. On an
-/// archive it is the store's own cache, which `allocated` holds.
+/// last read it (every 60 s); `u64::MAX` before the first read or when
+/// RocksDB could not report it. On a regular node the store uses the
+/// process's shared block cache, so this is that whole cache; on an
+/// archive it is the store's own. Either way `allocated` holds it.
 static STORE_BLOCK_CACHE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Records the master store's block cache usage for the
-/// `"jemalloc stats"` line.
-pub fn set_store_block_cache(bytes: u64) {
-    STORE_BLOCK_CACHE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+/// `"jemalloc stats"` line; `None` (unreadable) omits the figure.
+pub fn set_store_block_cache(bytes: Option<u64>) {
+    STORE_BLOCK_CACHE.store(
+        bytes.unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// The master store's block cache usage last recorded, if any.
@@ -707,7 +725,9 @@ pub fn store_block_cache() -> Option<u64> {
 /// `resident` rising is allocator overhead: `dirty` (freed pages held),
 /// `active - allocated` (size-class slack) or `metadata` (bookkeeping,
 /// which grows with `retained` address space). `store_block_cache_mb`
-/// is the part of `allocated` the master store's block cache holds.
+/// is the part of `allocated` the master store's block cache holds: on
+/// a regular node, the shared block cache. Figures that could not be
+/// read are omitted.
 pub fn log_jemalloc_stats(j: &JemallocStats, store_block_cache: Option<u64>) {
     tracing::info!(
         allocated_mb = %fmt_mb(j.allocated),
@@ -717,8 +737,8 @@ pub fn log_jemalloc_stats(j: &JemallocStats, store_block_cache: Option<u64>) {
         mapped_mb = %fmt_mb(j.mapped),
         dirty_mb = %fmt_mb(j.dirty),
         muzzy_mb = %fmt_mb(j.muzzy),
-        metadata_mb = %fmt_mb(j.metadata),
-        metadata_thp_mb = %fmt_mb(j.metadata_thp),
+        metadata_mb = j.metadata.map(fmt_mb),
+        metadata_thp_mb = j.metadata_thp.map(fmt_mb),
         store_block_cache_mb = store_block_cache.map(fmt_mb),
         "jemalloc stats"
     );
@@ -736,10 +756,12 @@ pub fn log_jemalloc_stats(j: &JemallocStats, store_block_cache: Option<u64>) {
 ///   Cross-reference the size against suspect allocations to pin the source.
 #[derive(Debug, Clone, Default)]
 pub struct JemallocBreakdown {
-    /// Live bytes in small (bin) size classes, merged across arenas.
-    pub small_bytes: u64,
-    /// Live bytes in large size classes, merged across arenas.
-    pub large_bytes: u64,
+    /// Live bytes in small (bin) size classes, merged across arenas;
+    /// `None` when the read failed.
+    pub small_bytes: Option<u64>,
+    /// Live bytes in large size classes, merged across arenas; `None`
+    /// when the read failed.
+    pub large_bytes: Option<u64>,
     /// Top size classes by live bytes: `(size_class_bytes, live_bytes, count)`.
     pub top: Vec<(u64, u64, u64)>,
 }
@@ -749,25 +771,29 @@ pub fn jemalloc_size_classes() -> JemallocBreakdown {
     use tikv_jemalloc_ctl::{epoch, raw};
     const MERGED: usize = ARENAS_ALL;
     // SAFETY: every `raw::read` names a real mallctl with the matching C type
-    // (`unsigned`→u32 counts, `size_t`→usize sizes/regions). Errors are mapped
-    // to defaults so a missing name never panics. Requires the `stats` feature.
-    unsafe fn rd_usize(name: String) -> usize {
-        raw::read::<usize>(name.as_bytes()).unwrap_or(0)
+    // (`unsigned`→u32 counts, `size_t`→usize sizes/regions). A failed read
+    // is absent, never 0: its total is omitted and its class skipped.
+    // Requires the `stats` feature.
+    unsafe fn rd_usize(name: String) -> Option<usize> {
+        raw::read::<usize>(name.as_bytes()).ok()
     }
     let mut out = JemallocBreakdown::default();
     if epoch::advance().is_err() {
         return out;
     }
     unsafe {
-        out.small_bytes = rd_usize(format!("stats.arenas.{MERGED}.small.allocated\0")) as u64;
-        out.large_bytes = rd_usize(format!("stats.arenas.{MERGED}.large.allocated\0")) as u64;
+        out.small_bytes =
+            rd_usize(format!("stats.arenas.{MERGED}.small.allocated\0")).map(|n| n as u64);
+        out.large_bytes =
+            rd_usize(format!("stats.arenas.{MERGED}.large.allocated\0")).map(|n| n as u64);
 
         let mut classes: Vec<(u64, u64, u64)> = Vec::new();
-        // Small bins.
+        // Small bins; a class whose read failed is skipped, as is an empty one.
         if let Ok(nbins) = raw::read::<u32>(b"arenas.nbins\0") {
             for i in 0..nbins as usize {
-                let size = rd_usize(format!("arenas.bin.{i}.size\0"));
-                let regs = rd_usize(format!("stats.arenas.{MERGED}.bins.{i}.curregs\0"));
+                let size = rd_usize(format!("arenas.bin.{i}.size\0")).unwrap_or(0);
+                let regs =
+                    rd_usize(format!("stats.arenas.{MERGED}.bins.{i}.curregs\0")).unwrap_or(0);
                 if size > 0 && regs > 0 {
                     classes.push((size as u64, (size * regs) as u64, regs as u64));
                 }
@@ -776,8 +802,9 @@ pub fn jemalloc_size_classes() -> JemallocBreakdown {
         // Large extents.
         if let Ok(nlextents) = raw::read::<u32>(b"arenas.nlextents\0") {
             for i in 0..nlextents as usize {
-                let size = rd_usize(format!("arenas.lextent.{i}.size\0"));
-                let cur = rd_usize(format!("stats.arenas.{MERGED}.lextents.{i}.curlextents\0"));
+                let size = rd_usize(format!("arenas.lextent.{i}.size\0")).unwrap_or(0);
+                let cur = rd_usize(format!("stats.arenas.{MERGED}.lextents.{i}.curlextents\0"))
+                    .unwrap_or(0);
                 if size > 0 && cur > 0 {
                     classes.push((size as u64, (size * cur) as u64, cur as u64));
                 }
@@ -833,12 +860,15 @@ pub fn dump_heap_profile() -> Result<(), String> {
 
 /// Render the breakdown as a compact one-line string for logging, e.g.
 /// `small=120.0MB large=38000.0MB | 2.0MiB=36000.0MB×18000 4.0KiB=80.0MB×20480 …`.
+/// A total that could not be read is omitted.
 pub fn fmt_breakdown(b: &JemallocBreakdown) -> String {
-    let mut s = format!(
-        "small={}MB large={}MB |",
-        fmt_mb(b.small_bytes),
-        fmt_mb(b.large_bytes)
-    );
+    let mut s = String::new();
+    for (name, bytes) in [("small", b.small_bytes), ("large", b.large_bytes)] {
+        if let Some(bytes) = bytes {
+            s.push_str(&format!("{name}={}MB ", fmt_mb(bytes)));
+        }
+    }
+    s.push('|');
     for (size, live, count) in &b.top {
         s.push_str(&format!(
             " {}={}MB×{}",
@@ -871,15 +901,16 @@ mod jemalloc_breakdown_tests {
     fn the_stats_line_carries_metadata_and_the_block_cache() {
         let j = jemalloc_stats().expect("jemalloc stats");
         assert!(
-            j.metadata > 0 && j.metadata_thp <= j.metadata,
+            j.metadata
+                .is_some_and(|m| m > 0 && j.metadata_thp.is_some_and(|thp| thp <= m)),
             "metadata_unread: {j:?}"
         );
         let capture = crate::util::log_capture::Capture::default();
         {
             let _guard = capture.install();
             let sample = JemallocStats {
-                metadata: 300 << 20,
-                metadata_thp: 2 << 20,
+                metadata: Some(300 << 20),
+                metadata_thp: Some(2 << 20),
                 ..JemallocStats::default()
             };
             log_jemalloc_stats(&sample, Some(4096 << 20));
@@ -907,6 +938,68 @@ mod jemalloc_breakdown_tests {
         );
     }
 
+    /// A metadata figure that cannot be read is omitted; the core
+    /// figures, the line and the purge check built on them stay.
+    #[test]
+    fn a_missing_metadata_figure_keeps_the_stats_line() {
+        const METADATA: &[u8] = b"stats.metadata\0";
+        const THP: &[u8] = b"stats.metadata_thp\0";
+        let cases: [&[&[u8]]; 3] = [&[METADATA], &[THP], &[METADATA, THP]];
+        for missing in cases {
+            let read = |name: &[u8]| match name {
+                _ if missing.contains(&name) => None,
+                b"arenas.page\0" => Some(4096),
+                _ => Some(1 << 20),
+            };
+            let j =
+                stats_from(read).unwrap_or_else(|| panic!("metadata_dropped_line: {missing:?}"));
+            assert_eq!(j.allocated, 1 << 20, "core_figure_lost: {j:?}");
+            assert_eq!(j.dirty, 4096 << 20, "dirty_lost: {j:?}");
+            for (name, figure) in [(METADATA, j.metadata), (THP, j.metadata_thp)] {
+                assert_eq!(
+                    figure.is_none(),
+                    missing.contains(&name),
+                    "figure_misread {name:?}: {j:?}"
+                );
+            }
+            let capture = crate::util::log_capture::Capture::default();
+            {
+                let _guard = capture.install();
+                log_jemalloc_stats(&j, None);
+            }
+            let lines = capture.lines_with("jemalloc stats");
+            assert_eq!(lines.len(), 1, "line_dropped: {lines:?}");
+            assert!(
+                lines[0].contains("allocated_mb="),
+                "core_missing: {}",
+                lines[0]
+            );
+            if j.metadata.is_none() {
+                assert!(
+                    !lines[0].contains("metadata_mb="),
+                    "absent_logged: {}",
+                    lines[0]
+                );
+            }
+        }
+    }
+
+    /// A size-class total that cannot be read is omitted, never shown
+    /// as 0.
+    #[test]
+    fn an_unread_size_class_total_is_omitted() {
+        let b = JemallocBreakdown {
+            small_bytes: None,
+            large_bytes: Some(3 << 20),
+            top: vec![(4096, 8192, 2)],
+        };
+        let line = fmt_breakdown(&b);
+        assert!(
+            !line.contains("small=") && line.starts_with("large=3.0MB |"),
+            "unread_total_shown: {line}"
+        );
+    }
+
     /// Confirms the mallctl names + merged-arena index actually resolve at
     /// runtime (not just compile): after a deliberate large allocation, the
     /// breakdown must be populated and the ~8 MiB Vec must surface in a large
@@ -918,7 +1011,7 @@ mod jemalloc_breakdown_tests {
         std::hint::black_box(&big);
         let br = jemalloc_size_classes();
         assert!(
-            br.small_bytes > 0 || br.large_bytes > 0,
+            br.small_bytes.is_some_and(|b| b > 0) || br.large_bytes.is_some_and(|b| b > 0),
             "breakdown empty — mallctl names/merged-arena index likely wrong"
         );
         assert!(!br.top.is_empty(), "no size classes returned");
@@ -928,7 +1021,7 @@ mod jemalloc_breakdown_tests {
         }
         // The 8 MiB allocation should register in the large pool.
         assert!(
-            br.large_bytes >= 8 * 1024 * 1024,
+            br.large_bytes.is_some_and(|b| b >= 8 * 1024 * 1024),
             "8MiB alloc not in large pool"
         );
         drop(big);
