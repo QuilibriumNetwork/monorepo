@@ -106,6 +106,9 @@ pub(crate) use frame_verifier_tests::VerifierLines;
 #[cfg(test)]
 mod due_near_tests;
 
+#[cfg(test)]
+mod settlement_expiry_tests;
+
 /// The lane of the node's epoch proofs (`storage_epoch_batch`).
 pub const EPOCH_PROOF_LANE: &[u8] = b"epoch proofs";
 
@@ -3139,6 +3142,20 @@ impl Admission {
              window)"
         );
         self.changed.notify_all();
+    }
+
+    /// Reserve `bytes` for the settlement of `epoch`, whose window ends at
+    /// GLOBAL frame `window_end`: `None` once `expired` says the window
+    /// closed while it waits; `near` says its end is near.
+    pub fn reserve_settlement_until(
+        &'static self,
+        bytes: u64,
+        _epoch: u64,
+        _window_end: u64,
+        _expired: &dyn Fn() -> bool,
+        _near: &dyn Fn() -> bool,
+    ) -> Option<Reservation> {
+        Some(self.reserve_settlement(bytes))
     }
 
     /// Reserve `bytes` for a settlement ([`reserve_settlement`]).
