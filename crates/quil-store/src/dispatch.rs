@@ -2,11 +2,11 @@ use quil_types::error::{QuilError, Result};
 use sha2::{Digest, Sha256};
 
 /// Inbox message prefix byte.
-const INBOX_MESSAGE_PREFIX: u8 = 0x40;
+const INBOX_MESSAGE_PREFIX: u8 = crate::encoding::DISPATCH_INBOX_MESSAGE;
 /// Hub association add prefix byte.
-const HUB_ADD_PREFIX: u8 = 0x41;
+const HUB_ADD_PREFIX: u8 = crate::encoding::DISPATCH_HUB_ADD;
 /// Hub association delete prefix byte (tombstone).
-const HUB_DELETE_PREFIX: u8 = 0x42;
+const HUB_DELETE_PREFIX: u8 = crate::encoding::DISPATCH_HUB_DELETE;
 
 /// Length of the routing filter in inbox keys.
 const INBOX_FILTER_LEN: usize = 3;

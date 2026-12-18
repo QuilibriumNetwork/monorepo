@@ -7,25 +7,65 @@
 // Store type prefixes (first byte) — from Go's constants.go:4-20
 // -----------------------------------------------------------------------
 
-pub const CLOCK_FRAME: u8 = 0x00;
-pub const PROVING_KEY: u8 = 0x01;
-pub const PROVING_KEY_STAGED: u8 = 0x02;
-pub const KEY_BUNDLE: u8 = 0x03;
-pub const DATA_PROOF: u8 = 0x04;
-pub const DATA_TIME_PROOF: u8 = 0x05;
-pub const PEERSTORE: u8 = 0x06;
-pub const COIN: u8 = 0x07;
-pub const PROOF: u8 = 0x08;
-pub const HYPERGRAPH_SHARD: u8 = 0x09;
-pub const SHARD: u8 = 0x0A;
-pub const INBOX: u8 = 0x0B;
-pub const CONSENSUS: u8 = 0x0C;
-/// Per-member SDR storage replicas for proof-of-storage attestation, keyed
-/// `[STORAGE_REPLICA][epoch:u64 BE][leaf_id]` (epoch-first so dropping a stale
-/// epoch is a single `delete_range`). Rust-only (no Go counterpart).
-pub const STORAGE_REPLICA: u8 = 0x0D;
-/// Explorer's per-vertex token supply contributions. Rust-only local index.
-pub const EXPLORER_SUPPLY: u8 = 0x0E;
+/// Declares each store type prefix (a key's first byte) and lists them all
+/// in [`STORE_PREFIXES`] with the keyspace a store's size line counts its
+/// keys under ([`size_keyspaces`]). Every store prefix is declared here.
+macro_rules! store_prefixes {
+    ($($(#[$meta:meta])* $name:ident = $tag:literal => $keyspace:literal,)*) => {
+        $($(#[$meta])* pub const $name: u8 = $tag;)*
+        /// Every store type prefix, with the keyspace name its keys count
+        /// under in a store's size line.
+        pub const STORE_PREFIXES: &[(&str, u8)] = &[$(($keyspace, $name)),*];
+    };
+}
+
+store_prefixes! {
+    CLOCK_FRAME = 0x00 => "clock",
+    PROVING_KEY = 0x01 => "proving_keys",
+    PROVING_KEY_STAGED = 0x02 => "proving_keys_staged",
+    KEY_BUNDLE = 0x03 => "key_bundles",
+    DATA_PROOF = 0x04 => "data_proofs",
+    DATA_TIME_PROOF = 0x05 => "data_time_proofs",
+    PEERSTORE = 0x06 => "peerstore",
+    COIN = 0x07 => "coins",
+    PROOF = 0x08 => "proofs",
+    HYPERGRAPH_SHARD = 0x09 => "hypergraph",
+    SHARD = 0x0A => "shards",
+    INBOX = 0x0B => "inbox",
+    CONSENSUS = 0x0C => "consensus",
+    /// Per-member SDR storage replicas for proof-of-storage attestation, keyed
+    /// `[STORAGE_REPLICA][epoch:u64 BE][leaf_id]` (epoch-first so dropping a stale
+    /// epoch is a single `delete_range`). Rust-only (no Go counterpart).
+    STORAGE_REPLICA = 0x0D => "storage_replica",
+    /// Explorer's per-vertex token supply contributions. Rust-only local index.
+    EXPLORER_SUPPLY = 0x0E => "explorer_supply",
+    /// Lazy tree cache blobs (Rust-only; see the hypergraph indexes below).
+    HG_TREE_BLOB_PREFIX = 0x2F => "tree_blobs",
+    /// Unversioned vertex data (Rust-only; see the hypergraph indexes below).
+    HG_VERTEX_DATA_PREFIX = 0x30 => "blobs_legacy",
+    /// Versioned vertex data (see the versioned blob keyspace below).
+    HG_VERTEX_DATA_V2 = 0x31 => "blobs_app",
+    /// Per-node lazy tree nodes by key (see the hypergraph indexes below).
+    HG_TREE_NODE_BY_KEY = 0x33 => "tree_nodes_by_key",
+    /// Per-node lazy tree by-path index (see the hypergraph indexes below).
+    HG_TREE_NODE_BY_PATH = 0x34 => "tree_nodes_by_path",
+    /// `root_hash → (version, global_frame)` index — written atomically with the
+    /// forest+blobs so any committed root resolves to the local version that serves it.
+    HG_ROOT_VERSION = 0x35 => "root_index",
+    /// `app_root → [(prefix, sub_root, version)]` manifest for split apps, so a
+    /// sync-by-hash of an aggregate app root can be broken into per-sub-shard syncs.
+    HG_APP_MANIFEST = 0x36 => "app_manifest",
+    /// Dispatch inbox messages ([`crate::RocksInboxStore`]).
+    DISPATCH_INBOX_MESSAGE = 0x40 => "dispatch_inbox",
+    /// Dispatch hub association adds.
+    DISPATCH_HUB_ADD = 0x41 => "dispatch_hubs",
+    /// Dispatch hub association deletes (tombstones).
+    DISPATCH_HUB_DELETE = 0x42 => "dispatch_hubs",
+    MIGRATION = 0xF0 => "migration",
+    /// The forest's namespace ([`crate::FOREST_NAMESPACE`]).
+    FOREST_PREFIX = 0xF7 => "forest_other",
+    WORKER = 0xFF => "workers",
+}
 /// Sub-discriminators under CONSENSUS — match Go's
 /// `node/store/constants.go:178-179`. The Rust consensus store
 /// historically wrote these at top-level prefixes 0x01/0x02 which
@@ -78,8 +118,6 @@ pub const CONSENSUS_APP_LINEAGE_DROPPED: u8 = 0x09;
 /// batch of its own writes, so a restart between the boundary frame's commit
 /// and its pass can tell which stages are still owed.
 pub const CONSENSUS_GLOBAL_BOUNDARY_PASS: u8 = 0x0A;
-pub const MIGRATION: u8 = 0xF0;
-pub const WORKER: u8 = 0xFF;
 
 // Worker store sub-prefixes (second byte) — Go parity with
 // `node/store/constants.go:172-173`.
@@ -169,8 +207,8 @@ pub const HG_HYPEREDGE_REMOVES_TREE_ROOT: u8 = 0xFF;
 // Rust-only blob prefixes for the lazy tree cache path.
 // These don't conflict with Go's hypergraph indexes (which live
 // under the HYPERGRAPH_SHARD=0x09 store prefix, not standalone).
-pub const HG_TREE_BLOB_PREFIX: u8 = 0x2F;
-pub const HG_VERTEX_DATA_PREFIX: u8 = 0x30;
+// HG_TREE_BLOB_PREFIX (0x2F) and HG_VERTEX_DATA_PREFIX (0x30) are declared
+// with the other store prefixes (`store_prefixes!`).
 
 // Per-node lazy tree backend prefixes. Each radix-trie node lives at
 // its own RocksDB key, so loading a 700 GB shard's tree doesn't require
@@ -193,8 +231,8 @@ pub const HG_VERTEX_DATA_PREFIX: u8 = 0x30;
 // a second `Get` against the returned by-key pointer to fetch the
 // node bytes. This is exactly the dual-index scheme Go uses, just
 // reshuffled into Rust's keyspace.
-pub const HG_TREE_NODE_BY_KEY: u8 = 0x33;
-pub const HG_TREE_NODE_BY_PATH: u8 = 0x34;
+// HG_TREE_NODE_BY_KEY (0x33) and HG_TREE_NODE_BY_PATH (0x34) are declared
+// with the other store prefixes (`store_prefixes!`).
 
 // -----------------------------------------------------------------------
 // Coin store indexes — from Go's constants.go:78-86
@@ -775,13 +813,8 @@ pub fn hypergraph_vertex_data_key(
 // regardless of vertex-key length. Distinct prefix byte (0x31) from the legacy
 // unversioned keyspace (0x30) so the two coexist during migration.
 // -----------------------------------------------------------------------
-pub const HG_VERTEX_DATA_V2: u8 = 0x31;
-/// `root_hash → (version, global_frame)` index — written atomically with the
-/// forest+blobs so any committed root resolves to the local version that serves it.
-pub const HG_ROOT_VERSION: u8 = 0x35;
-/// `app_root → [(prefix, sub_root, version)]` manifest for split apps, so a
-/// sync-by-hash of an aggregate app root can be broken into per-sub-shard syncs.
-pub const HG_APP_MANIFEST: u8 = 0x36;
+// HG_VERTEX_DATA_V2 (0x31), HG_ROOT_VERSION (0x35) and HG_APP_MANIFEST
+// (0x36) are declared with the other store prefixes (`store_prefixes!`).
 
 /// `[0x31][set][phase][l1(3)][l2(32)]` — scan prefix for all versioned blobs of a shard.
 pub fn hypergraph_vertex_data_v2_shard_prefix(
@@ -1239,7 +1272,7 @@ pub fn size_keyspaces() -> Vec<quil_forest::storage_health::Keyspace> {
     let global = prover_registry_shard();
     // Tree ids encode their length in a byte: the current 33-byte
     // phase+application id and GLOBAL's longer legacy ones.
-    let forest_global = (33..=255u8)
+    let forest_global: Vec<Vec<u8>> = (33..=255u8)
         .flat_map(|length| (0..4u8).map(move |phase| (length, phase)))
         .map(|(length, phase)| {
             let mut prefix = crate::FOREST_NAMESPACE.to_vec();
@@ -1248,7 +1281,7 @@ pub fn size_keyspaces() -> Vec<quil_forest::storage_health::Keyspace> {
             prefix
         })
         .collect();
-    let blobs_global = [
+    let blobs_global: Vec<Vec<u8>> = [
         ("vertex", "adds"),
         ("vertex", "removes"),
         ("hyperedge", "adds"),
@@ -1257,55 +1290,25 @@ pub fn size_keyspaces() -> Vec<quil_forest::storage_health::Keyspace> {
     .iter()
     .map(|(set, phase)| hypergraph_vertex_data_v2_shard_prefix(set, phase, &global))
     .collect();
-    type Parts = Vec<(&'static str, Vec<Vec<u8>>)>;
-    let table: Vec<(&'static str, u8, Parts)> = vec![
-        (
-            "clock",
-            CLOCK_FRAME,
-            vec![
-                ("global_frames", vec![vec![CLOCK_FRAME, CLOCK_GLOBAL_FRAME]]),
-                ("shard_frames", vec![vec![CLOCK_FRAME, CLOCK_SHARD_FRAME]]),
-            ],
-        ),
-        ("proving_keys", PROVING_KEY, vec![]),
-        ("proving_keys_staged", PROVING_KEY_STAGED, vec![]),
-        ("key_bundles", KEY_BUNDLE, vec![]),
-        ("data_proofs", DATA_PROOF, vec![]),
-        ("data_time_proofs", DATA_TIME_PROOF, vec![]),
-        ("peerstore", PEERSTORE, vec![]),
-        ("coins", COIN, vec![]),
-        ("proofs", PROOF, vec![]),
-        ("hypergraph", HYPERGRAPH_SHARD, vec![]),
-        ("shards", SHARD, vec![]),
-        ("inbox", INBOX, vec![]),
-        ("consensus", CONSENSUS, vec![]),
-        ("storage_replica", STORAGE_REPLICA, vec![]),
-        ("explorer_supply", EXPLORER_SUPPLY, vec![]),
-        ("tree_blobs", HG_TREE_BLOB_PREFIX, vec![]),
-        ("blobs_legacy", HG_VERTEX_DATA_PREFIX, vec![]),
-        (
-            "blobs_app",
-            HG_VERTEX_DATA_V2,
-            vec![("blobs_global", blobs_global)],
-        ),
-        ("root_index", HG_ROOT_VERSION, vec![]),
-        ("app_manifest", HG_APP_MANIFEST, vec![]),
-        ("migration", MIGRATION, vec![]),
-        (
-            "forest_other",
-            crate::FOREST_NAMESPACE[0],
-            vec![("forest_global", forest_global)],
-        ),
-        ("workers", WORKER, vec![]),
-    ];
+    let mut prefixes = STORE_PREFIXES.to_vec();
+    prefixes.sort_by_key(|(_, prefix)| *prefix);
     let mut keyspaces = Vec::new();
     let mut add = |name, start: Vec<u8>, end: Vec<u8>| {
         keyspaces.push(quil_forest::storage_health::Keyspace { name, start, end })
     };
-    for (name, prefix, parts) in table {
+    for (name, prefix) in prefixes {
+        let parts: Vec<(&'static str, Vec<Vec<u8>>)> = match prefix {
+            CLOCK_FRAME => vec![
+                ("global_frames", vec![vec![CLOCK_FRAME, CLOCK_GLOBAL_FRAME]]),
+                ("shard_frames", vec![vec![CLOCK_FRAME, CLOCK_SHARD_FRAME]]),
+            ],
+            HG_VERTEX_DATA_V2 => vec![("blobs_global", blobs_global.clone())],
+            FOREST_PREFIX => vec![("forest_global", forest_global.clone())],
+            _ => Vec::new(),
+        };
         let mut inner: Vec<_> = parts
             .into_iter()
-            .flat_map(|(part, prefixes)| prefixes.into_iter().map(move |start| (part, start)))
+            .flat_map(|(part, starts)| starts.into_iter().map(move |start| (part, start)))
             .collect();
         inner.sort_by(|a, b| a.1.cmp(&b.1));
         // The rest of the prefix fills the gaps between its parts.
@@ -1395,6 +1398,47 @@ mod tests {
             assert_eq!(name(&key), Some(expected), "{key:02x?}");
         }
         assert_eq!(name(&[0x50, 1]), None, "an unknown prefix stays unlisted");
+    }
+
+    /// Every store prefix is covered whole by keyspaces of its own name or
+    /// its named parts, the lazy tree node indexes included; a first byte no
+    /// store prefix declares stays unlisted.
+    #[test]
+    fn every_store_prefix_lands_in_its_named_keyspace() {
+        let keyspaces = size_keyspaces();
+        let name = |key: &[u8]| {
+            keyspaces
+                .iter()
+                .find(|space| {
+                    space.start.as_slice() <= key
+                        && (space.end.is_empty() || key < space.end.as_slice())
+                })
+                .map(|space| space.name)
+        };
+        for (expected, prefix) in STORE_PREFIXES {
+            assert_eq!(name(&[*prefix]), Some(*expected), "{prefix:#04x}");
+            let mut at = vec![*prefix];
+            for space in keyspaces.iter().filter(|space| space.start[0] == *prefix) {
+                assert_eq!(space.start, at, "a gap in {prefix:#04x}");
+                at = space.end.clone();
+            }
+            assert_eq!(at, prefix_end(&[*prefix]), "{prefix:#04x} ends early");
+        }
+        assert_eq!(
+            name(&[HG_TREE_NODE_BY_KEY, 0, 2]),
+            Some("tree_nodes_by_key")
+        );
+        assert_eq!(
+            name(&[HG_TREE_NODE_BY_PATH, 0, 2]),
+            Some("tree_nodes_by_path")
+        );
+        for byte in 0..=u8::MAX {
+            let declared = STORE_PREFIXES.iter().filter(|(_, p)| *p == byte).count();
+            assert!(declared <= 1, "{byte:#04x} declared twice");
+            if declared == 0 {
+                assert_eq!(name(&[byte, 1]), None, "{byte:#04x}");
+            }
+        }
     }
 
     #[test]

@@ -1431,6 +1431,14 @@ impl SizeWatch {
         }
     }
 
+    /// Whether the store of `role` is due a line: none yet, or its last
+    /// one a [`SIZE_INTERVAL`] old.
+    pub fn due(&self, role: StoreRole, now: Instant) -> bool {
+        self.last
+            .get(&role)
+            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= SIZE_INTERVAL)
+    }
+
     /// The line for the store of `role` now holding `sizes`, at most one
     /// per [`SIZE_INTERVAL`]: `None` while its last line is younger.
     pub fn observe(
@@ -1439,10 +1447,10 @@ impl SizeWatch {
         sizes: StoreSizes,
         now: Instant,
     ) -> Option<SizeLine> {
-        let previous = self.last.get(&role);
-        if previous.is_some_and(|(at, _)| now.saturating_duration_since(*at) < SIZE_INTERVAL) {
+        if !self.due(role, now) {
             return None;
         }
+        let previous = self.last.get(&role);
         let line = size_line(
             &sizes,
             previous.map(|(at, before)| (before, now.saturating_duration_since(*at))),
@@ -1452,28 +1460,43 @@ impl SizeWatch {
     }
 }
 
-/// Each open registered store's [`StoreSizes`] over sorted `keyspaces`,
-/// from RocksDB's file metadata; a store whose metadata cannot be read is
-/// left out.
-fn store_sizes(keyspaces: &[Keyspace]) -> Vec<(StoreRole, StoreSizes)> {
-    open_databases()
-        .into_iter()
-        .filter_map(|(store, database)| {
-            let role = store.role()?;
-            let (files, families) = {
-                // RocksDB work on a thread of its own ([`crate::ExitHold`]).
-                let _exit = crate::ExitHold::start();
-                database.upgrade()?.sized_files()?
-            };
-            Some((role, keyspace_bytes(keyspaces, &files, &families)))
-        })
-        .collect()
+/// The [`StoreSizes`] of an open registered store over sorted
+/// `keyspaces`, from RocksDB's file metadata; `None` when it cannot be
+/// read.
+fn store_size(database: &Weak<DatabaseInner>, keyspaces: &[Keyspace]) -> Option<StoreSizes> {
+    let (files, families) = {
+        // RocksDB work on a thread of its own ([`crate::ExitHold`]).
+        let _exit = crate::ExitHold::start();
+        database.upgrade()?.sized_files()?
+    };
+    Some(keyspace_bytes(keyspaces, &files, &families))
 }
 
 /// Log each open registered store's size by keyspace once its line is due
-/// ([`SizeWatch::observe`]): RocksDB's file metadata, never a scan.
+/// ([`SizeWatch::due`]): RocksDB's file metadata, never a scan, read only
+/// for a store whose line is due.
 pub fn log_store_sizes(watch: &mut SizeWatch, now: Instant) {
-    for (role, sizes) in store_sizes(&watch.keyspaces) {
+    let stores = open_databases()
+        .into_iter()
+        .filter_map(|(store, database)| Some((store.role()?, database)));
+    log_due_sizes(watch, now, stores, store_size);
+}
+
+/// [`log_store_sizes`] over `stores`, each sized by `size` only when its
+/// line is due.
+fn log_due_sizes<S>(
+    watch: &mut SizeWatch,
+    now: Instant,
+    stores: impl IntoIterator<Item = (StoreRole, S)>,
+    mut size: impl FnMut(&S, &[Keyspace]) -> Option<StoreSizes>,
+) {
+    for (role, store) in stores {
+        if !watch.due(role, now) {
+            continue;
+        }
+        let Some(sizes) = size(&store, &watch.keyspaces) else {
+            continue;
+        };
         let Some(line) = watch.observe(role, sizes, now) else {
             continue;
         };
@@ -2364,6 +2387,24 @@ mod tests {
         );
     }
 
+    /// A store is sized only when its line is due: once per
+    /// [`SIZE_INTERVAL`] at a [`WATCH_INTERVAL`] tick, not at every tick.
+    #[test]
+    fn a_store_is_sized_only_when_its_size_line_is_due() {
+        let mut watch = SizeWatch::new(Vec::new());
+        let start = Instant::now();
+        let per_line = SIZE_INTERVAL.as_secs() / WATCH_INTERVAL.as_secs();
+        let mut sized = Vec::new();
+        for tick in 0..=2 * per_line {
+            let now = start + Duration::from_secs(tick * WATCH_INTERVAL.as_secs());
+            log_due_sizes(&mut watch, now, [(StoreRole::Master, tick)], |tick, _| {
+                sized.push(*tick);
+                Some(vec![("a".into(), MIB)])
+            });
+        }
+        assert_eq!(sized, vec![0, per_line, 2 * per_line]);
+    }
+
     /// A real store's sizes come from its own file metadata: each flushed
     /// file in the keyspace of its keys, one outside them unlisted.
     #[test]
@@ -2379,9 +2420,10 @@ mod tests {
             keyspace("clock", &[0x00], &[0x01]),
             keyspace("forest", &[0xf7], &[0xf8]),
         ];
-        let (_, sizes) = store_sizes(&keyspaces)
+        let sizes = open_databases()
             .into_iter()
-            .find(|(role, _)| *role == StoreRole::Worker(7_051))
+            .find(|(store, _)| store.role() == Some(StoreRole::Worker(7_051)))
+            .and_then(|(_, database)| store_size(&database, &keyspaces))
             .expect("the open registered store is sized");
         let bytes = |name: &str| sizes.iter().find(|(known, _)| known == name).unwrap().1;
         assert!(

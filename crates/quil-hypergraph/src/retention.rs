@@ -53,8 +53,9 @@ pub struct RetentionPass {
     pub values: usize,
     /// Superseded blob versions deleted.
     pub blobs: usize,
-    /// Trees the node budget left with superseded nodes: reached after it
-    /// was spent, or cut short by it. The next pass resumes them.
+    /// Trees the pass left once its node budget was spent: the one it cut
+    /// short and each it had not reached yet, whether or not it holds
+    /// superseded nodes. The next pass resumes them.
     pub trees_left: usize,
     /// Root-version index entries deleted.
     pub roots: usize,
@@ -307,9 +308,9 @@ impl RetentionPolicy {
 }
 
 /// A pruner whose passes spend a deletion budget pass after pass is behind:
-/// its store grows by what the budgets leave. Warned at the second such pass
-/// in a row, again at most once per [`BACKLOG_REMIND`], and ended once a
-/// pass completes within its budgets.
+/// its store grows by what the budgets leave. Warned once such passes have
+/// run in a row for a full policy interval, again at most once per
+/// [`BACKLOG_REMIND`], and ended once a pass completes within its budgets.
 pub const BACKLOG_REMIND: Duration = Duration::from_secs(3600);
 
 /// The run of consecutive passes that spent a deletion budget.
@@ -369,7 +370,10 @@ impl BudgetStreak {
         self.values += pass.values;
         self.blobs += pass.blobs;
         let since = *self.since.get_or_insert(now);
-        let due = self.passes >= 2
+        // An archive reruns a pass that spent a budget after 10 s
+        // ([`RetentionPolicy::wait_after`]): a backlog it drains within an
+        // interval is not one the pruner is behind on.
+        let due = now.saturating_duration_since(since) >= policy.interval
             && self
                 .warned
                 .is_none_or(|warned| now.saturating_duration_since(warned) >= BACKLOG_REMIND);
@@ -409,7 +413,7 @@ fn log_streak(line: StreakLine, label: &str, policy: &RetentionPolicy) {
                 max_value_deletes = policy.max_value_deletes.unwrap_or(0),
                 scope = "local", action = "watch",
                 "retained-version pruning is behind: {passes} passes in a row spent their {budgets} deletion \
-                 budget(s), the last leaving {trees_left} trees with superseded nodes; the store keeps \
+                 budget(s), the last leaving {trees_left} trees unfinished or not reached; the store keeps \
                  growing by what each pass leaves; expect this to end as the backlog drains, otherwise \
                  compare the store size line's change with what these passes delete"
             );
@@ -886,10 +890,11 @@ mod tests {
         }
     }
 
-    /// One pass that spends a budget is no backlog; the second in a row is
-    /// warned with the trees the node budget left, then again only after
-    /// [`BACKLOG_REMIND`]; a failed pass neither extends nor ends the run,
-    /// and a pass within its budgets ends a warned run with one line.
+    /// Passes that spend a budget are a backlog once they have run in a row
+    /// for a full policy interval, warned with the trees the node budget
+    /// left, then again only after [`BACKLOG_REMIND`]; a failed pass neither
+    /// extends nor ends the run, and a pass within its budgets ends a warned
+    /// run with one line.
     #[test]
     fn consecutive_budget_spending_passes_warn_once_per_remind_and_end() {
         let policy = RetentionPolicy {
@@ -903,38 +908,66 @@ mod tests {
         };
         let start = std::time::Instant::now();
         let at = |secs: u64| start + Duration::from_secs(secs);
+        let full = policy.interval.as_secs();
         let mut streak = BudgetStreak::default();
         assert_eq!(streak.record(&policy, Some(&behind), at(0)), None);
         assert_eq!(streak.record(&policy, None, at(5)), None);
+        assert_eq!(streak.record(&policy, Some(&behind), at(10)), None);
         assert_eq!(
-            streak.record(&policy, Some(&behind), at(10)),
+            streak.record(&policy, Some(&behind), at(full)),
             Some(StreakLine::Behind {
-                passes: 2,
-                nodes: 8,
+                passes: 3,
+                nodes: 12,
                 values: 0,
                 blobs: 0,
-                secs: 10,
+                secs: full,
                 budgets: vec!["nodes"],
                 trees_left: 3,
             })
         );
-        assert_eq!(streak.record(&policy, Some(&behind), at(20)), None);
+        assert_eq!(streak.record(&policy, Some(&behind), at(full + 10)), None);
         assert!(matches!(
-            streak.record(&policy, Some(&behind), at(10 + BACKLOG_REMIND.as_secs())),
-            Some(StreakLine::Behind { passes: 4, .. })
+            streak.record(&policy, Some(&behind), at(full + BACKLOG_REMIND.as_secs())),
+            Some(StreakLine::Behind { passes: 5, .. })
         ));
         assert_eq!(
-            streak.record(&policy, Some(&RetentionPass::default()), at(4000)),
+            streak.record(&policy, Some(&RetentionPass::default()), at(5000)),
             Some(StreakLine::CaughtUp {
-                passes: 4,
-                secs: 4000
+                passes: 5,
+                secs: 5000
             })
         );
         // A new run starts from nothing; an unwarned run ends silently.
-        assert_eq!(streak.record(&policy, Some(&behind), at(4010)), None);
+        assert_eq!(streak.record(&policy, Some(&behind), at(5010)), None);
         assert_eq!(
-            streak.record(&policy, Some(&RetentionPass::default()), at(4020)),
+            streak.record(&policy, Some(&RetentionPass::default()), at(5020)),
             None
         );
+    }
+
+    /// An archive reruns a pass that spent a budget after 10 s: two such
+    /// passes that a clean pass follows within the interval drained their
+    /// backlog in seconds, and no line calls the pruner behind.
+    #[test]
+    fn an_archive_backlog_drained_within_an_interval_is_not_behind() {
+        let policy = RetentionPolicy::for_archive(true);
+        let spent = RetentionPass {
+            blobs: policy.max_blob_deletes,
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.wait_after(Some(&spent)),
+            Duration::from_secs(10),
+            "an archive reruns a budget-spending pass after 10 s"
+        );
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut streak = BudgetStreak::default();
+        let lines = [
+            streak.record(&policy, Some(&spent), at(0)),
+            streak.record(&policy, Some(&spent), at(10)),
+            streak.record(&policy, Some(&RetentionPass::default()), at(20)),
+        ];
+        assert_eq!(lines, [None, None, None]);
     }
 }
