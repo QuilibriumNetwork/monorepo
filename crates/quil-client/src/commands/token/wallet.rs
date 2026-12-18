@@ -238,6 +238,53 @@ fn keep_largest_coins(
     }
 }
 
+/// Count `coin` (with its creation frame) among a scan's kept coins. A
+/// sender can give two coins one spend image (a reused nonce, or one output
+/// again in a later frame). Spending either consumes the image, so one coin
+/// per image counts.
+fn admit_coin(
+    unspent: &mut Vec<(OwnedCoin, u64)>,
+    by_image: &mut std::collections::HashMap<[u8; IDENTITY_BYTES], usize>,
+    (coin, frame): (OwnedCoin, u64),
+    max_owned: usize,
+    report: &mut ScanReport,
+) {
+    match by_image.get(&coin.image).copied() {
+        Some(kept) if keeps_over((&coin, frame), (&unspent[kept].0, unspent[kept].1)) => {
+            let (dropped, _) = std::mem::replace(&mut unspent[kept], (coin, frame));
+            report.skip_duplicate(dropped.address);
+        }
+        Some(_) => report.skip_duplicate(coin.address),
+        None => {
+            by_image.insert(coin.image, unspent.len());
+            unspent.push((coin, frame));
+            // Bounded memory: trim once twice the limit is held.
+            if unspent.len() >= max_owned.saturating_mul(2) {
+                keep_largest_coins(unspent, by_image, max_owned, report);
+            }
+        }
+    }
+}
+
+/// A listed coin of ours, checked against GLOBAL's accumulator or not:
+/// counted ([`admit_coin`]) or left out, named in the scan's warning.
+fn settle_coin(
+    awaiting: &mut std::collections::HashMap<[u8; 32], (OwnedCoin, u64)>,
+    unspent: &mut Vec<(OwnedCoin, u64)>,
+    by_image: &mut std::collections::HashMap<[u8; IDENTITY_BYTES], usize>,
+    (address, verdict): ([u8; 32], Result<(), &'static str>),
+    max_owned: usize,
+    report: &mut ScanReport,
+) {
+    let Some(coin) = awaiting.remove(&address) else {
+        return;
+    };
+    match verdict {
+        Ok(()) => admit_coin(unspent, by_image, coin, max_owned, report),
+        Err(why) => report.skip_unchecked(address, why),
+    }
+}
+
 fn select_coins(
     mut coins: Vec<OwnedCoin>,
     amount: u128,
@@ -513,7 +560,17 @@ struct KeptCoin {
 /// creation frame. Too few coins, or a cut inside one frame, means the scan
 /// and the report disagree: retry rather than guess. The rebuilt root is
 /// checked against the report either way.
-fn covered_coins(mut coins: Vec<KeptCoin>, count: u64) -> anyhow::Result<Vec<KeptCoin>> {
+fn covered_coins(coins: Vec<KeptCoin>, count: u64) -> anyhow::Result<Vec<KeptCoin>> {
+    covered(coins, count, |coin| (coin.frame, coin.position))
+}
+
+/// [`covered_coins`] over any form of kept coin, `at` giving its creation
+/// frame and position.
+fn covered<T>(
+    mut coins: Vec<T>,
+    count: u64,
+    at: impl Fn(&T) -> (u64, u64),
+) -> anyhow::Result<Vec<T>> {
     let count =
         usize::try_from(count).map_err(|_| anyhow::anyhow!("subtree coin count overflow"))?;
     if coins.len() < count {
@@ -523,8 +580,8 @@ fn covered_coins(mut coins: Vec<KeptCoin>, count: u64) -> anyhow::Result<Vec<Kep
         .into());
     }
     if coins.len() > count {
-        coins.sort_by_key(|coin| (coin.frame, coin.position));
-        if count > 0 && coins[count - 1].frame == coins[count].frame {
+        coins.sort_by_key(&at);
+        if count > 0 && at(&coins[count - 1]).0 == at(&coins[count]).0 {
             return Err(StaleWitness(
                 "a subtree's report ends inside one frame of scanned coins".into(),
             )
@@ -532,8 +589,60 @@ fn covered_coins(mut coins: Vec<KeptCoin>, count: u64) -> anyhow::Result<Vec<Kep
         }
         coins.truncate(count);
     }
-    coins.sort_by_key(|coin| coin.position);
+    coins.sort_by_key(|coin| at(coin).1);
     Ok(coins)
+}
+
+/// Why a scan could not check a coin of this wallet against GLOBAL's
+/// accumulator, as its warning names it.
+const UNCHECKED_NO_REPORT: &str = "no shard has reported its subtree to GLOBAL yet";
+const UNCHECKED_NEWER: &str = "it is newer than GLOBAL's last report of its subtree";
+const UNCHECKED_MISMATCH: &str = "the listing of its subtree does not match GLOBAL's report of it";
+const UNCHECKED_OVERSIZED: &str = "its subtree holds more coins than a scan checks";
+const UNCHECKED_LISTED_APART: &str = "the listing returned one subtree's coins apart";
+const UNCHECKED_STALE: &str = "GLOBAL's accumulator kept changing while it was read";
+
+/// Whether the coins listed under one reported subtree rebuild GLOBAL's
+/// report of it (`level`, `count` coins, `root`): the positions of the
+/// covered coins when they do, else why not. The leaves come back as given.
+fn check_subtree(
+    context: &[u8; 32],
+    level: usize,
+    count: u64,
+    root: &quil_lattice_ct::confidential::relation::membership::Node,
+    leaves: Vec<KeptCoin>,
+) -> (
+    Vec<KeptCoin>,
+    Result<std::collections::HashSet<u64>, &'static str>,
+) {
+    use quil_lattice_ct::confidential::{
+        coin_tree::TreeError, relation::membership::Node, sharded_tree,
+    };
+    let verdict = match covered(leaves.iter().collect(), count, |coin: &&KeptCoin| {
+        (coin.frame, coin.position)
+    }) {
+        Err(_) => Err(UNCHECKED_MISMATCH),
+        Ok(covered) => {
+            let mask = (1u64 << level) - 1;
+            let placed: Vec<_> = covered
+                .iter()
+                .map(|coin| (coin.position & mask, &coin.leaf))
+                .collect();
+            match sharded_tree::subtree_paths_from(
+                context,
+                level,
+                &placed,
+                |leaf| Node::from_bytes(&leaf[..]).map_err(|_| TreeError::Encoding),
+                &[],
+            ) {
+                Ok((rebuilt, _)) if &rebuilt == root => {
+                    Ok(covered.iter().map(|coin| coin.position).collect())
+                }
+                _ => Err(UNCHECKED_MISMATCH),
+            }
+        }
+    };
+    (leaves, verdict)
 }
 
 /// A scanned coin with the accumulator position and creation frame its page
@@ -573,6 +682,9 @@ struct OpenSubtree {
     needed: bool,
     spilled: bool,
     pending: Vec<ScannedCoin>,
+    /// Its coins hashed so far, and whether they passed what a check keeps.
+    hashed: usize,
+    oversized: bool,
 }
 
 /// Builds a [`SpendScan`] page by page. Coins under one subtree share its
@@ -581,17 +693,43 @@ struct OpenSubtree {
 /// wallet shows the subtree is needed, and are dropped if the scan leaves it
 /// first. A subtree listed in two runs, or more kept coins than a rebuild
 /// takes, leaves the spend to rescan instead.
+///
+/// Under GLOBAL's accumulator index it also checks each coin of this wallet
+/// (`check`): once its subtree's coins are all listed, they must rebuild the
+/// subtree's report, and the coin must be among those the report covers.
+/// Only a checked coin counts in a balance or takes a place in a scan's
+/// limit; a listing can carry any coin a serving peer adds. Without `keep`
+/// (a balance) each subtree's leaves go once it is checked.
 struct SpendScanCollector {
     scan: SpendScan,
     key: std::sync::Arc<quil_lattice_ct::confidential::relation::membership::MembershipKey>,
+    context: [u8; 32],
     open: Option<OpenSubtree>,
     listed: std::collections::HashSet<usize>,
     unusable: Option<&'static str>,
+    keep: bool,
+    check: bool,
+    /// Subtrees holding a coin of ours whose coins are all listed, to check
+    /// once their leaves are hashed.
+    closed: Vec<usize>,
+    /// Our coins under each subtree not yet checked.
+    owned_at: std::collections::HashMap<usize, Vec<[u8; 32]>>,
+    /// Our coins' verdicts not yet taken.
+    verdicts: Vec<([u8; 32], Result<(), &'static str>)>,
+    /// Why no further coin can be checked.
+    check_failed: Option<&'static str>,
 }
 
 impl SpendScanCollector {
-    fn new(accumulator: Option<Accumulator>, context: &[u8; 32]) -> Self {
+    fn new(accumulator: Option<Accumulator>, context: &[u8; 32], keep: bool) -> Self {
         Self {
+            check: accumulator.is_some(),
+            keep,
+            context: *context,
+            closed: Vec::new(),
+            owned_at: Default::default(),
+            verdicts: Vec::new(),
+            check_failed: None,
             scan: SpendScan {
                 lookup: accumulator.as_ref().map(Accumulator::lookup),
                 accumulator,
@@ -616,11 +754,17 @@ impl SpendScanCollector {
         ours: &std::collections::HashSet<[u8; 32]>,
     ) -> Vec<(usize, ScannedCoin)> {
         let mut hash = Vec::new();
-        if self.unusable.is_some() {
-            return hash;
-        }
         for coin in page {
             let mine = ours.contains(&coin.address);
+            if self.unusable.is_some() && !self.check {
+                return hash;
+            }
+            if let Some(reason) = self.check_failed {
+                if mine {
+                    self.verdicts.push((coin.address, Err(reason)));
+                }
+                continue;
+            }
             if mine {
                 self.scan.owned.insert(coin.address, coin.position);
             }
@@ -628,7 +772,12 @@ impl SpendScanCollector {
                 Some(lookup) => match lookup.find(coin.position) {
                     Some(subtree) => subtree,
                     // Under no report: no path can be built for it yet.
-                    None => continue,
+                    None => {
+                        if mine {
+                            self.verdicts.push((coin.address, Err(UNCHECKED_NO_REPORT)));
+                        }
+                        continue;
+                    }
                 },
                 // No index: the whole application is one tree.
                 None => 0,
@@ -637,27 +786,67 @@ impl SpendScanCollector {
                 self.close(&mut hash);
                 if !self.listed.insert(subtree) {
                     self.abandon("the scan listed one subtree's coins apart");
-                    return Vec::new();
+                    if !self.check {
+                        return Vec::new();
+                    }
+                    hash.clear();
+                    self.fail_checks(UNCHECKED_LISTED_APART);
+                    if mine {
+                        self.verdicts
+                            .push((coin.address, Err(UNCHECKED_LISTED_APART)));
+                    }
+                    continue;
                 }
                 self.open = Some(OpenSubtree {
                     at: subtree,
                     needed: false,
                     spilled: false,
                     pending: Vec::new(),
+                    hashed: 0,
+                    oversized: false,
                 });
             }
+            if mine && self.check {
+                self.owned_at.entry(subtree).or_default().push(coin.address);
+            }
             let open = self.open.as_mut().expect("opened above");
+            if open.oversized {
+                continue;
+            }
             open.needed |= mine;
             open.pending.push(coin);
             if open.needed || open.pending.len() > SPEND_SCAN_PENDING_COINS {
                 open.spilled |= !open.needed;
+                open.hashed += open.pending.len();
                 let at = open.at;
+                if self.check && open.hashed > MAX_SPEND_SUBTREE_COINS {
+                    // Past what a check keeps: its coins stay unchecked.
+                    open.oversized = true;
+                    open.pending = Vec::new();
+                    hash.retain(|(subtree, _)| *subtree != at);
+                    self.scan.kept.retain(|coin| coin.subtree != at);
+                    continue;
+                }
                 hash.extend(open.pending.drain(..).map(|coin| (at, coin)));
             }
         }
-        if self.scan.kept.len() + hash.len() > MAX_WITNESS_SUBTREE_COINS {
-            self.abandon("the wallet's subtrees hold too many coins to keep");
-            return Vec::new();
+        if self.keep
+            && self.unusable.is_none()
+            && self.scan.kept.len() + hash.len() > MAX_WITNESS_SUBTREE_COINS
+        {
+            let reason = "the wallet's subtrees hold too many coins to keep";
+            if !self.check {
+                self.abandon(reason);
+                return Vec::new();
+            }
+            // The checks go on; only the leaves of checked subtrees go.
+            self.unusable = Some(reason);
+            let open = self.open.as_ref().map(|open| open.at);
+            let unchecked: std::collections::HashSet<usize> =
+                self.closed.iter().copied().chain(open).collect();
+            self.scan
+                .kept
+                .retain(|coin| unchecked.contains(&coin.subtree));
         }
         hash
     }
@@ -669,8 +858,15 @@ impl SpendScanCollector {
             return;
         };
         let at = open.at;
-        if open.needed {
+        if open.oversized {
+            for address in self.owned_at.remove(&at).unwrap_or_default() {
+                self.verdicts.push((address, Err(UNCHECKED_OVERSIZED)));
+            }
+        } else if open.needed {
             hash.extend(open.pending.into_iter().map(|coin| (at, coin)));
+            if self.check {
+                self.closed.push(at);
+            }
         } else if open.spilled {
             self.scan.kept.retain(|coin| coin.subtree != at);
             hash.retain(|(subtree, _)| *subtree != at);
@@ -683,13 +879,65 @@ impl SpendScanCollector {
         self.scan.kept = Vec::new();
     }
 
+    /// No further coin can be checked: every one not yet checked is left
+    /// out for `reason`.
+    fn fail_checks(&mut self, reason: &'static str) {
+        self.check_failed = Some(reason);
+        self.closed.clear();
+        for (_, addresses) in self.owned_at.drain() {
+            for address in addresses {
+                self.verdicts.push((address, Err(reason)));
+            }
+        }
+    }
+
     /// The scan ended: the last subtree's coins to hash.
     fn finish(&mut self) -> Vec<(usize, ScannedCoin)> {
         let mut hash = Vec::new();
-        if self.unusable.is_none() {
+        if self.check_failed.is_none() && (self.check || self.unusable.is_none()) {
             self.close(&mut hash);
         }
         hash
+    }
+
+    /// Check the subtrees left since the last call, their leaves hashed, and
+    /// take every verdict reached: each coin of ours, checked or why not.
+    async fn verdicts(&mut self) -> anyhow::Result<Vec<([u8; 32], Result<(), &'static str>)>> {
+        let keeping = self.keep && self.unusable.is_none();
+        for at in std::mem::take(&mut self.closed) {
+            let owned = self.owned_at.remove(&at).unwrap_or_default();
+            let report = &self
+                .scan
+                .accumulator
+                .as_ref()
+                .expect("checks run under an index")
+                .subtrees[at];
+            let (level, count, root) = (report.level, report.coins, report.root.clone());
+            let (leaves, rest): (Vec<KeptCoin>, Vec<KeptCoin>) =
+                std::mem::take(&mut self.scan.kept)
+                    .into_iter()
+                    .partition(|coin| coin.subtree == at);
+            self.scan.kept = rest;
+            let context = self.context;
+            let (leaves, covered) = tokio::task::spawn_blocking(move || {
+                check_subtree(&context, level, count, &root, leaves)
+            })
+            .await?;
+            if keeping {
+                self.scan.kept.extend(leaves);
+            }
+            for address in owned {
+                let verdict = match &covered {
+                    Err(reason) => Err(*reason),
+                    Ok(covered) => match self.scan.owned.get(&address) {
+                        Some(position) if covered.contains(position) => Ok(()),
+                        _ => Err(UNCHECKED_NEWER),
+                    },
+                };
+                self.verdicts.push((address, verdict));
+            }
+        }
+        Ok(std::mem::take(&mut self.verdicts))
     }
 }
 
@@ -882,6 +1130,10 @@ pub(super) struct ScanReport {
     duplicates: SkipList,
     /// Coins past the scan's coin limit: the smallest, left out.
     limited: SkipList,
+    /// Coins of this wallet the listing carries that the scan could not
+    /// check against GLOBAL's accumulator, and why.
+    unchecked: SkipList,
+    unchecked_why: std::collections::BTreeSet<&'static str>,
     /// Coins a command names, each with the kind of skip it met, if any.
     wanted: Vec<([u8; 32], Option<SkipKind>)>,
 }
@@ -892,6 +1144,7 @@ enum SkipKind {
     Mismatched,
     Duplicate,
     Limited,
+    Unchecked,
 }
 
 /// Coins a scan's warning names per kind; it counts all of them.
@@ -1000,7 +1253,10 @@ impl ScanReport {
             elapsed.as_secs_f64(),
             self.opened,
             self.spent_checks,
-            self.mismatched.count + self.duplicates.count + self.limited.count
+            self.mismatched.count
+                + self.duplicates.count
+                + self.limited.count
+                + self.unchecked.count
         )
     }
 
@@ -1017,6 +1273,12 @@ impl ScanReport {
     fn skip_limited(&mut self, address: [u8; 32]) {
         self.limited.add(address);
         self.mark(address, SkipKind::Limited);
+    }
+
+    fn skip_unchecked(&mut self, address: [u8; 32], why: &'static str) {
+        self.unchecked.add(address);
+        self.unchecked_why.insert(why);
+        self.mark(address, SkipKind::Unchecked);
     }
 
     /// Records why a coin a command names was left out.
@@ -1050,6 +1312,15 @@ impl ScanReport {
             Some(SkipKind::Mismatched) => anyhow::anyhow!(
                 "{coin} has a memo that opens for this wallet but does not match the coin; it \
                  can never be spent"
+            ),
+            Some(SkipKind::Unchecked) => anyhow::anyhow!(
+                "{coin} could not be checked against GLOBAL's coin accumulator ({}); it is not \
+                 spent until a later scan checks it",
+                self.unchecked_why
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("; ")
             ),
             None => anyhow::anyhow!("{coin} is not an unspent coin of this wallet"),
         }
@@ -1092,6 +1363,21 @@ impl ScanReport {
                  the count: {}",
                 self.limited.count,
                 self.limited.list()
+            ));
+        }
+        if self.unchecked.count > 0 {
+            out.push(format!(
+                "warning: left out {} coin(s) of this wallet that could not be checked against \
+                 GLOBAL's coin accumulator ({}); they are not in the balance and are not spent \
+                 until a later scan checks them; if this persists, the node's peers serving \
+                 this application are behind GLOBAL or list coins it never recorded: {}",
+                self.unchecked.count,
+                self.unchecked_why
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                self.unchecked.list()
             ));
         }
         out
@@ -2955,14 +3241,13 @@ impl RecipientWallet {
         max_owned: usize,
         report: &mut ScanReport,
     ) -> anyhow::Result<Option<Vec<OwnedCoin>>> {
-        self.scan_owned(client, max_pages, max_owned, report, None)
+        self.scan_owned(client, max_pages, max_owned, report, false)
             .await
     }
 
     /// [`Self::scan_unspent`] for a spend: the same single scan also keeps
     /// what the spend's witnesses need ([`SpendScan`]), so they take no
-    /// second scan. GLOBAL's accumulator is read first; if that read fails,
-    /// the witnesses rescan instead.
+    /// second scan.
     pub(super) async fn scan_spendable(
         self: std::sync::Arc<Self>,
         client: &quil_types::proto::node::node_service_client::NodeServiceClient<
@@ -3027,19 +3312,89 @@ impl RecipientWallet {
         report: &mut ScanReport,
     ) -> anyhow::Result<Vec<OwnedCoin>> {
         *self.prepared.lock().expect("spend scan lock") = None;
-        let collector = match self.read_accumulator(client).await {
-            Ok(accumulator) => Some(SpendScanCollector::new(accumulator, &self.context)),
-            Err(error) => {
-                super::output::detail(format!(
-                    "Spend witnesses will need a second coin scan: {error}."
-                ));
-                None
-            }
-        };
         Ok(self
-            .scan_owned(client, max_pages, max_owned, report, collector)
+            .scan_owned(client, max_pages, max_owned, report, true)
             .await?
             .unwrap_or_default())
+    }
+
+    /// [`Self::read_accumulator`], asked again while its records change
+    /// between reads, as a witness rebuild does.
+    async fn settled_accumulator(
+        &self,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+    ) -> anyhow::Result<Option<Accumulator>> {
+        let mut attempt = 1;
+        loop {
+            match self.read_accumulator(client).await {
+                Err(error)
+                    if attempt < WITNESS_ATTEMPTS
+                        && error.downcast_ref::<StaleWitness>().is_some() =>
+                {
+                    super::output::detail(format!(
+                        "GLOBAL's coin accumulator changed while read ({error}); reading again, \
+                         attempt {} of {WITNESS_ATTEMPTS}.",
+                        attempt + 1
+                    ));
+                    tokio::time::sleep(WITNESS_RETRY_DELAY).await;
+                    attempt += 1;
+                }
+                read => return read,
+            }
+        }
+    }
+
+    /// Compare a finished scan's root with GLOBAL's root history, one read.
+    /// A listing without a root while GLOBAL has published one lacks the
+    /// coins: refused, so a missing answer never reads as no coin. A root
+    /// GLOBAL has since replaced is said to be behind. A root the history
+    /// lacks is newer than GLOBAL's last report or one GLOBAL never
+    /// published; the coins were checked against the reports either way.
+    async fn check_listing_root(
+        &self,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        scan: &CoinScan,
+    ) -> anyhow::Result<()> {
+        use quil_execution::token_intrinsic::global_accumulator as records;
+        let (present, blob) = self
+            .global_record(client, &records::root_history_address(&self.application)?)
+            .await?;
+        let Some(current) = present
+            .then(|| records::decode_root_history_record(&blob, &self.context))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let application = hex::encode(self.application);
+        let Some(root) = scan.root.as_ref().filter(|_| !scan.rootless) else {
+            anyhow::bail!(
+                "the coin listing for application {application} has no coin root, but GLOBAL has \
+                 published one over {} coins: the peer that served the listing lacks the \
+                 application's coins, so this wallet's coins are unknown, not none; try again \
+                 later, and if this persists, the node's peers serving this application are \
+                 behind GLOBAL",
+                current.coins
+            );
+        };
+        match records::decode_root_history_age(&blob, &self.context, root.depth, &root.root)? {
+            Some(0) => {}
+            Some(age) => super::output::err_line(format!(
+                "warning: the coin listing for application {application} is at a root {age} \
+                 root(s) behind GLOBAL's current one: the peer that served it is behind, so \
+                 coins received since are missing from it; try again later"
+            )),
+            None => super::output::detail(format!(
+                "The coin listing's root for application {application} is not in GLOBAL's root \
+                 history (newer than GLOBAL's last report, or not one it published); each coin \
+                 was checked against GLOBAL's subtree reports."
+            )),
+        }
+        Ok(())
     }
 
     async fn scan_owned(
@@ -3050,9 +3405,38 @@ impl RecipientWallet {
         max_pages: usize,
         max_owned: usize,
         report: &mut ScanReport,
-        mut collector: Option<SpendScanCollector>,
+        keep: bool,
     ) -> anyhow::Result<Option<Vec<OwnedCoin>>> {
         anyhow::ensure!(max_owned > 0, "owned coin limit must be positive");
+        // GLOBAL's reports, read before the scan so that its snapshot holds
+        // every coin they cover: what each listed coin of ours is checked
+        // against before it counts. An application no shard reports for
+        // has none, and its listing is taken as served. One that kept
+        // changing while read, past every retry, checks nothing: the listing
+        // goes on with our coins left out as unchecked, while a spend scan
+        // keeps them for a witness rebuild, whose own read checks each coin
+        // it spends.
+        let (accumulator, stale) = match self.settled_accumulator(client).await {
+            Ok(accumulator) => (accumulator, false),
+            Err(error) if error.downcast_ref::<StaleWitness>().is_some() => {
+                if keep {
+                    super::output::detail(format!(
+                        "Spend witnesses will need a second coin scan: {error}."
+                    ));
+                }
+                (None, true)
+            }
+            Err(error) => anyhow::bail!(
+                "cannot read GLOBAL's coin accumulator for application {} to check the coin \
+                 listing against: {error:#}",
+                hex::encode(self.application)
+            ),
+        };
+        let checking = accumulator.is_some();
+        let mut collector = (checking || (keep && !stale))
+            .then(|| SpendScanCollector::new(accumulator, &self.context, keep));
+        // Our coins listed, each with its creation frame, until checked.
+        let mut awaiting = std::collections::HashMap::<[u8; 32], (OwnedCoin, u64)>::new();
         let mut scan = CoinScan::new(max_pages)?;
         // A spend's witness rebuild that must rescan uses the same page cap.
         self.scan_pages
@@ -3125,52 +3509,72 @@ impl RecipientWallet {
                 if !unspent_hint {
                     continue;
                 }
-                // A sender can give two coins one spend image (a reused
-                // nonce, or one output again in a later frame). Spending
-                // either consumes the image, so one coin per image counts.
                 let frame = frames.get(&coin.address).copied().unwrap_or(u64::MAX);
-                match by_image.get(&coin.image).copied() {
-                    Some(kept)
-                        if keeps_over((&coin, frame), (&unspent[kept].0, unspent[kept].1)) =>
-                    {
-                        ours.insert(coin.address);
-                        let (dropped, _) = std::mem::replace(&mut unspent[kept], (coin, frame));
-                        report.skip_duplicate(dropped.address);
-                    }
-                    Some(_) => report.skip_duplicate(coin.address),
-                    None => {
-                        ours.insert(coin.address);
-                        by_image.insert(coin.image, unspent.len());
-                        unspent.push((coin, frame));
-                        // Bounded memory: trim once twice the limit is held.
-                        if unspent.len() >= max_owned.saturating_mul(2) {
-                            keep_largest_coins(&mut unspent, &mut by_image, max_owned, report);
-                        }
-                    }
+                ours.insert(coin.address);
+                if checking {
+                    awaiting.insert(coin.address, (coin, frame));
+                } else if stale && !keep {
+                    report.skip_unchecked(coin.address, UNCHECKED_STALE);
+                } else {
+                    admit_coin(
+                        &mut unspent,
+                        &mut by_image,
+                        (coin, frame),
+                        max_owned,
+                        report,
+                    );
                 }
             }
             if let (Some(collector), Some(records)) = (collector.as_mut(), records) {
                 let batch = collector.take_page(records, &ours);
                 let leaves = hash_kept(collector.key.clone(), batch).await?;
                 collector.scan.kept.extend(leaves);
+                for (address, verdict) in collector.verdicts().await? {
+                    settle_coin(
+                        &mut awaiting,
+                        &mut unspent,
+                        &mut by_image,
+                        (address, verdict),
+                        max_owned,
+                        report,
+                    );
+                }
             }
             next = read_ahead
                 .transpose()
                 .map_err(|error| report.stopped(error, scan.elapsed()))?;
         }
+        if let Some(collector) = collector.as_mut().filter(|_| !scan.rootless) {
+            let batch = collector.finish();
+            let leaves = hash_kept(collector.key.clone(), batch).await?;
+            collector.scan.kept.extend(leaves);
+            for (address, verdict) in collector.verdicts().await? {
+                settle_coin(
+                    &mut awaiting,
+                    &mut unspent,
+                    &mut by_image,
+                    (address, verdict),
+                    max_owned,
+                    report,
+                );
+            }
+        }
+        // Every listed coin of ours under a subtree has a verdict by now.
+        for (address, _) in awaiting.drain() {
+            report.skip_unchecked(address, UNCHECKED_NO_REPORT);
+        }
         keep_largest_coins(&mut unspent, &mut by_image, max_owned, report);
+        self.check_listing_root(client, &scan).await?;
         for warning in report.warnings() {
             super::output::err_line(warning);
         }
-        if let Some(mut collector) = collector.filter(|_| !scan.rootless) {
-            let batch = collector.finish();
-            let leaves = hash_kept(collector.key.clone(), batch).await?;
+        if let Some(mut collector) = collector.filter(|collector| collector.keep && !scan.rootless)
+        {
             match collector.unusable {
                 Some(reason) => super::output::detail(format!(
                     "Spend witnesses will need a second coin scan: {reason}."
                 )),
                 None => {
-                    collector.scan.kept.extend(leaves);
                     collector.scan.root = scan.root.clone();
                     *self.prepared.lock().expect("spend scan lock") = Some(collector.scan);
                 }

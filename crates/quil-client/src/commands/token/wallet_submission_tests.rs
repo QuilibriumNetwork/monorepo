@@ -2817,7 +2817,9 @@ where
                 gauge.progress.notify_waiters();
                 return inner.call(request).await;
             }
-            if !path.ends_with("/GetVertexData") {
+            // The GLOBAL reports a scan reads before its first page are no
+            // spent checks.
+            if !path.ends_with("/GetVertexData") || gauge.pages.load(SeqCst) == 0 {
                 return inner.call(request).await;
             }
             let check = gauge.checks.fetch_add(1, SeqCst);
@@ -6679,6 +6681,25 @@ struct StaleReadsRun {
     landed: bool,
 }
 
+#[cfg(feature = "native-proof")]
+impl StaleReadsRun {
+    /// The path the stale-read tests take: the selection scan's reads stay
+    /// stale past its retries, so it keeps no witnesses, and a full rescan
+    /// rebuilds them.
+    fn assert_rebuilt_after_stale_scan(&self) {
+        let stale = "Spend witnesses will need a second coin scan: the accumulator records \
+                     changed while being read.";
+        let rebuilt = "Rebuilding spend witnesses from a full coin scan;";
+        assert!(
+            self.lines.iter().any(|line| line == stale)
+                && self.lines.iter().any(|line| line.starts_with(rebuilt)),
+            "STALE-SCAN-UNREACHED: the selection scan did not leave the witnesses to a rebuild: \
+             {:?}",
+            self.lines
+        );
+    }
+}
+
 /// A batch merge of nine reported coins of five, with a coin of another
 /// wallet, newer than any report, in each of their blocks; GLOBAL's records
 /// read through [`GlobalReads`] with `good_from` and `land_after`. The cap
@@ -7357,13 +7378,14 @@ async fn a_batch_merge_wider_than_one_witness_pass_merges_in_segments() {
 /// A witness pass's rebuild keeps only the coins its reports cover, plus
 /// one per subtree to show where a report ends: coins newer than every
 /// report do not count against the cap the pass was sized on. Here the
-/// selection scan's read is stale, so the witnesses are rebuilt by a full
-/// scan, and the merges' subtrees hold one newer coin each past the cap:
-/// both merges are proved and submitted.
+/// selection scan's reads stay stale past its retries, so the witnesses are
+/// rebuilt by a full scan, and the merges' subtrees hold one newer coin
+/// each past the cap: both merges are proved and submitted.
 #[cfg(feature = "native-proof")]
 #[tokio::test]
 async fn a_witness_rebuild_keeps_only_what_the_reports_cover() {
-    let run = merge_through_stale_reads(2, None).await;
+    let run = merge_through_stale_reads(WITNESS_ATTEMPTS + 1, None).await;
+    run.assert_rebuilt_after_stale_scan();
     if let Err(error) = &run.result {
         panic!("KEPT-COUNTS-NEWER: the rebuild refused coins no report covers: {error:#}");
     }
@@ -7372,12 +7394,14 @@ async fn a_witness_rebuild_keeps_only_what_the_reports_cover() {
 }
 
 /// A rebuild whose accumulator read is stale is retried whole: sized again
-/// on the next read, not refused. Here the selection scan's read and the
-/// first rebuild's are stale; the second rebuild merges both.
+/// on the next read, not refused. Here the selection scan's reads stay
+/// stale past its retries, and the first rebuild's read is stale too; the
+/// second rebuild merges both.
 #[cfg(feature = "native-proof")]
 #[tokio::test]
 async fn a_stale_sizing_read_is_retried() {
-    let run = merge_through_stale_reads(3, None).await;
+    let run = merge_through_stale_reads(WITNESS_ATTEMPTS + 2, None).await;
+    run.assert_rebuilt_after_stale_scan();
     let retried = "Spend witnesses not ready (the accumulator records changed while being read); rescanning, attempt 2 of 3.";
     assert!(
         run.result.is_ok() && run.lines.iter().any(|line| line == retried),
@@ -7389,19 +7413,25 @@ async fn a_stale_sizing_read_is_retried() {
 }
 
 /// A witness pass builds from the accumulator read it was sized on. Here
-/// the late coins' reports land, publishing a newer root, just after the
-/// first rebuild's read: both merges still cite the root that read folds
-/// to, as a later read's subtrees were never sized.
+/// the selection scan's reads stay stale past its retries, and the late
+/// coins' reports land, publishing a newer root, just after the first
+/// rebuild's read: both merges still cite the root that read folds to, as
+/// a later read's subtrees were never sized.
 #[cfg(feature = "native-proof")]
 #[tokio::test]
 async fn a_witness_pass_builds_from_the_read_it_sized_on() {
-    let run = merge_through_stale_reads(2, Some(2)).await;
+    let run = merge_through_stale_reads(WITNESS_ATTEMPTS + 1, Some(WITNESS_ATTEMPTS + 1)).await;
+    run.assert_rebuilt_after_stale_scan();
     assert!(run.landed, "the late reports landed");
-    run.result.as_ref().unwrap();
-    assert_eq!(run.cited.len(), 2, "{:?}", run.lines);
     assert!(
-        run.cited.iter().all(|root| *root == run.root),
-        "SIZED-FROM-EARLIER-READ: a merge cites a root other than its pass's sizing read"
+        run.result.is_ok()
+            && run.cited.len() == 2
+            && run.cited.iter().all(|root| *root == run.root),
+        "SIZED-FROM-EARLIER-READ: the merges do not both cite their pass's sizing read: {:?} \
+         {} cited {:?}",
+        run.result,
+        run.cited.len(),
+        run.lines
     );
 }
 
