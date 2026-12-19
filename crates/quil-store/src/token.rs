@@ -26,8 +26,10 @@ impl RocksTokenStore {
     }
 
     /// Create a RocksDB iterator over a key range. This materializes all
-    /// entries into memory so the returned iterator is Send + 'static.
-    fn make_iter(&self, lower: &[u8], upper: &[u8]) -> RocksTokenIterator {
+    /// entries into memory so the returned iterator is Send + 'static: its
+    /// callers read the whole range. A read error fails it, never a shorter
+    /// range.
+    fn make_iter(&self, lower: &[u8], upper: &[u8]) -> Result<RocksTokenIterator> {
         let mut read_opts = rocksdb::ReadOptions::default();
         read_opts.set_iterate_lower_bound(lower.to_vec());
         read_opts.set_iterate_upper_bound(upper.to_vec());
@@ -39,11 +41,11 @@ impl RocksTokenStore {
         for item in iter {
             match item {
                 Ok((k, v)) => entries.push((k.to_vec(), v.to_vec())),
-                Err(_) => break,
+                Err(e) => return Err(QuilError::Store(format!("token range read failed: {e}"))),
             }
         }
 
-        RocksTokenIterator { entries, pos: -1 }
+        Ok(RocksTokenIterator { entries, pos: -1 })
     }
 }
 
@@ -104,7 +106,7 @@ impl store::TokenStore for RocksTokenStore {
     ) -> Result<(Vec<u64>, Vec<Vec<u8>>, Vec<node::Coin>)> {
         let lower = encoding::coin_by_owner_key(owner, &[0x00; 32]);
         let upper = encoding::coin_by_owner_key(owner, &[0xff; 32]);
-        let mut iter = self.make_iter(&lower, &upper);
+        let mut iter = self.make_iter(&lower, &upper)?;
 
         let mut frame_numbers = Vec::new();
         let mut addresses = Vec::new();
@@ -210,7 +212,7 @@ impl store::TokenStore for RocksTokenStore {
     ) -> Result<Vec<node::MaterializedTransaction>> {
         let lower = encoding::transaction_by_owner_key(domain, owner, &[0x00; 32]);
         let upper = encoding::transaction_by_owner_key(domain, owner, &[0xff; 32]);
-        let mut iter = self.make_iter(&lower, &upper);
+        let mut iter = self.make_iter(&lower, &upper)?;
 
         let mut transactions = Vec::new();
 
@@ -292,7 +294,7 @@ impl store::TokenStore for RocksTokenStore {
     ) -> Result<Vec<node::MaterializedPendingTransaction>> {
         let lower = encoding::pending_transaction_by_owner_key(domain, owner, &[0x00; 32]);
         let upper = encoding::pending_transaction_by_owner_key(domain, owner, &[0xff; 32]);
-        let mut iter = self.make_iter(&lower, &upper);
+        let mut iter = self.make_iter(&lower, &upper)?;
 
         let mut pending = Vec::new();
 

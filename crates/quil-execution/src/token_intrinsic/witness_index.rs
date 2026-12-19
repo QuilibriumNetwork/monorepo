@@ -1177,10 +1177,34 @@ mod tests {
             &network,
             &application,
             &addresses[..1],
-            next,
+            next.clone(),
             &index
         )
         .is_ok());
+        // A staged range that cannot be read to its end is an error from the
+        // step, not a shorter range: nothing it read is published.
+        let mut damaged = WitnessBootstrap::new(
+            db.clone(),
+            store.capture_snapshot().unwrap(),
+            &network,
+            &application,
+        )
+        .unwrap();
+        while damaged.scanning {
+            assert!(!damaged.step().unwrap());
+        }
+        quil_store::testing::fail_next_range_read();
+        let failure = damaged
+            .step()
+            .expect_err("a failed range read must fail the step");
+        assert!(
+            failure.to_string().contains("range read failed"),
+            "CLOSE-OK: the step ended on {failure}, not on the read error"
+        );
+        assert_eq!(
+            LocalWitnessIndex::ready_root(db.as_ref(), &context).unwrap(),
+            Some(next)
+        );
     }
 
     #[test]
