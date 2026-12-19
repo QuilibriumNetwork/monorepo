@@ -3385,6 +3385,10 @@ pub enum Refusal {
     /// two, from a sender with no check left until the next frame finalizes
     /// ([`precommit_copy`]).
     PrecommitUnchecked,
+    /// A GLOBAL message bundle no GLOBAL frame carries: one with an empty
+    /// request or more requests than a frame holds
+    /// ([`crate::frame_bound::unproposable_global_message`]).
+    UnproposableBundle,
 }
 
 impl Refusal {
@@ -3435,6 +3439,7 @@ impl Refusal {
             Self::VerifierBusy => "shard frame not verifiable now: every verification slot is busy, and this node holds frames unverified only from active provers",
             Self::NotCanonical => "message bundle not in its canonical encoding: bytes after its timestamp or inside a request",
             Self::PrecommitUnchecked => "another copy of this precommit is held, and this sender has no signature check left until the next GLOBAL frame finalizes",
+            Self::UnproposableBundle => "message bundle no GLOBAL frame carries: an empty request, or more requests than a frame holds",
         }
     }
 
@@ -3624,15 +3629,27 @@ struct Copied<'a> {
     taken: Vec<Candidate<'a>>,
     bytes: usize,
     max_items: usize,
+    /// For a GLOBAL proposal, the bundles and requests its block carries
+    /// so far: neither `max_items` messages nor the bytes bound them.
+    block: Option<crate::frame_bound::GlobalBlockBudget>,
 }
 
 impl<'a> Copied<'a> {
-    /// Take all of `candidates` if together they fit under `cap` bytes.
+    /// Take all of `candidates` if together they fit under `cap` bytes,
+    /// and a GLOBAL proposal's block carries them.
     fn take(&mut self, candidates: Vec<Candidate<'a>>, cap: usize) -> bool {
         let bytes: usize = candidates.iter().map(|c| c.2.data.len()).sum();
-        let fits = self.taken.len() + candidates.len() <= self.max_items
+        let mut block = self.block.clone();
+        let carried = block.as_mut().is_none_or(|block| {
+            candidates
+                .iter()
+                .all(|c| block.take(crate::frame_bound::global_message_requests(&c.2.data)))
+        });
+        let fits = carried
+            && self.taken.len() + candidates.len() <= self.max_items
             && self.bytes.saturating_add(bytes) <= cap;
         if fits {
+            self.block = block;
             self.bytes += bytes;
             self.taken.extend(candidates);
         }
@@ -5806,6 +5823,13 @@ impl MessageCollector {
             return SubmitOutcome::Filtered(Refusal::NotCanonical);
         };
 
+        // Held, a bundle no GLOBAL block carries took room until it aged
+        // out, and one past a block's items, copied whole, made a block
+        // every member refused. Its sender gains nothing by sending it again.
+        if self.class_shares() && crate::frame_bound::unproposable_global_message(&data) {
+            return SubmitOutcome::Filtered(Refusal::UnproposableBundle);
+        }
+
         // Execution does not verify this op: only a message nothing else may
         // carry stops here. No duty, frame or reader waits on one, so refusing
         // it for good stalls nothing; a verifier that accepts one lifts this.
@@ -6961,6 +6985,7 @@ impl MessageCollector {
             taken: Vec::new(),
             bytes: 0,
             max_items,
+            block: frame.map(|_| crate::frame_bound::GlobalBlockBudget::default()),
         };
         let mut waiting = Vec::new();
         // Storage epoch proofs are large (about 0.5–0.75 MB each) and cluster

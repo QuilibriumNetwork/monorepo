@@ -65,6 +65,9 @@ pub struct GlobalParentLimits {
     pub max_ancestors: usize,
     pub max_ancestry_bytes: usize,
     pub max_proposal_message_bytes: usize,
+    /// Messages a proposal copies. Their bundles and requests are bounded
+    /// apart, by what a block carries
+    /// ([`crate::frame_bound::GlobalBlockBudget`]).
     pub max_proposal_message_items: usize,
     /// Cooperative deadline, checked between reads, execution and proving.
     /// Blocking crypto is not preempted; hard lifetime/disk policy is separate.
