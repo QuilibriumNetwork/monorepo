@@ -48,7 +48,13 @@ pub(crate) fn transport_error(cause: &ConnectionError) -> Option<(ClosedBy, Stri
     let ConnectionError::IO(io) = cause else {
         return None;
     };
-    match io.get_ref()?.downcast_ref::<libp2p::quic::Error>()? {
+    // Each `StreamMuxerBox` around the connection wraps its error in an
+    // `io::Error`, and a transport given to `SwarmBuilder` is boxed again.
+    let mut error = io.get_ref()?;
+    while let Some(io) = error.downcast_ref::<std::io::Error>() {
+        error = io.get_ref()?;
+    }
+    match error.downcast_ref::<libp2p::quic::Error>()? {
         libp2p::quic::Error::Connection(e) => classify(&e.to_string()),
         _ => None,
     }
