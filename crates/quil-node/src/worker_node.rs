@@ -8,6 +8,53 @@ use quil_keys::KeyManager as _;
 
 use quil_lifecycle::{ShutdownReason, Supervisor};
 
+/// This worker process's hypergraph over its own store.
+fn open_hypergraph(
+    db: &Arc<quil_store::RocksDb>,
+    inclusion_prover: Arc<dyn quil_types::crypto::InclusionProver>,
+    mainnet_quil_grid: bool,
+) -> quil_types::error::Result<Arc<quil_hypergraph::HypergraphCrdt>> {
+    use quil_types::store::ClockStore as _;
+    let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
+        inclusion_prover,
+    ));
+    // Commit state into the JMT forest. Install the persistent forest on
+    // a migrated OR brand-new/fresh worker store (a fresh worker builds on the
+    // persistent forest from the start rather than the ephemeral in-memory
+    // default). A store with un-migrated legacy state is skipped (must
+    // `--migrate-db`).
+    let store_is_fresh = quil_store::RocksClockStore::new(db.inner())
+        .get_latest_global_clock_frame()
+        .ok()
+        .and_then(|f| f.header.map(|h| h.frame_number))
+        .map(|n| n == 0)
+        .unwrap_or(true);
+    if quil_forest_migrate::install_forest_boot(
+        crdt.as_ref(),
+        hg_store.as_ref(),
+        store_is_fresh,
+        mainnet_quil_grid,
+    ) {
+        tracing::info!("Phase-3 JMT forest installed — committing state to the forest");
+    }
+    crate::master_node::worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
+    if let (true, Some(policy)) = (
+        crdt.forest_is_persistent(),
+        quil_hypergraph::RetentionPolicy::from_env(false),
+    ) {
+        tracing::info!(
+            ?policy,
+            "retained-version pruning enabled on the worker CRDT"
+        );
+        quil_hypergraph::spawn_retention_pruner(&crdt, policy, "worker".into());
+    }
+    crate::clock_retention::apply_snapshot_pin_limit(&crdt, "worker");
+    crate::clock_retention::spawn_staged_cleanup(&db.inner(), "worker".into());
+    Ok(crdt)
+}
+
 pub(crate) async fn start(
     mut sup: Supervisor<anyhow::Error>,
     config: &quil_config::Config,
@@ -66,42 +113,7 @@ pub(crate) async fn start(
         Arc::new(quil_tries::ShaInclusionProver);
     let key_manager: Arc<dyn quil_types::crypto::KeyManager> =
         Arc::new(quil_crypto::DefaultKeyManager::new());
-    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-        hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
-        inclusion_prover.clone(),
-    ));
-    // Commit state into the JMT forest. Install the persistent forest on
-    // a migrated OR brand-new/fresh worker store (a fresh worker builds on the
-    // persistent forest from the start rather than the ephemeral in-memory
-    // default). A store with un-migrated legacy state is skipped (must
-    // `--migrate-db`).
-    let store_is_fresh = clock_store
-        .get_latest_global_clock_frame()
-        .ok()
-        .and_then(|f| f.header.map(|h| h.frame_number))
-        .map(|n| n == 0)
-        .unwrap_or(true);
-    if quil_forest_migrate::install_forest_boot(
-        crdt.as_ref(),
-        hg_store.as_ref(),
-        store_is_fresh,
-        config.p2p.network == 0,
-    ) {
-        tracing::info!("Phase-3 JMT forest installed — committing state to the forest");
-    }
-    crate::master_node::worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
-    if let (true, Some(policy)) = (
-        crdt.forest_is_persistent(),
-        quil_hypergraph::RetentionPolicy::from_env(false),
-    ) {
-        tracing::info!(
-            ?policy,
-            "retained-version pruning enabled on the worker CRDT"
-        );
-        quil_hypergraph::spawn_retention_pruner(&crdt, policy, "worker".into());
-    }
-    crate::clock_retention::apply_snapshot_pin_limit(&crdt, "worker");
-    crate::clock_retention::spawn_staged_cleanup(&db_arc.inner(), "worker".into());
+    let crdt = open_hypergraph(&db_arc, inclusion_prover.clone(), config.p2p.network == 0)?;
     // Before any thread writes to the store.
     mark_worker_store(&rocks_clock, core_id);
     // Its own shard chain: only frames its engine can no longer read go.
