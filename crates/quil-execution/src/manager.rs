@@ -1795,10 +1795,17 @@ impl ExecutionEngineManager {
 
     /// Whether this state shows every seat part a GLOBAL message's storage
     /// epoch proofs claim still owed by its member
-    /// ([`crate::global_intrinsic::storage_epoch_proof::seat_claims_owed`]).
-    pub fn seat_claims_owed(&self, message: &[u8]) -> bool {
+    /// ([`crate::global_intrinsic::storage_epoch_proof::seat_claims_owed`]),
+    /// `frame` the GLOBAL frame last finalized and `owed` the parts shown
+    /// owed since.
+    pub fn seat_claims_owed(
+        &self,
+        message: &[u8],
+        frame: u64,
+        owed: &crate::global_intrinsic::storage_epoch_proof::OwedParts,
+    ) -> bool {
         let state = crate::hypergraph_state::HypergraphState::new(self.crdt());
-        crate::global_intrinsic::storage_epoch_proof::seat_claims_owed(&state, message)
+        crate::global_intrinsic::storage_epoch_proof::seat_claims_owed(&state, message, frame, owed)
     }
 
     /// Whether a GLOBAL message is a bundle of one precommit signed by the

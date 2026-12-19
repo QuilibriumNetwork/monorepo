@@ -88,7 +88,7 @@ fn global_collector() -> MessageCollector {
 fn knowing_members() -> MessageCollector {
     let mc = global_collector();
     mc.set_sender_member(|peer| Some(member(peer)));
-    mc.set_seat_claims(|_| true);
+    mc.set_seat_claims(|_, _| true);
     mc
 }
 

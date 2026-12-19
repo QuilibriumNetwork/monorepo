@@ -534,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_valid_coins_require_reset_even_with_padding_before_the_owner_field() {
+    fn padded_coins_are_listed_or_reset_the_feed_by_size() {
         use quil_tries::VectorCommitmentNode;
         let domain = [3; 32];
         let (db, crdt) = store();
@@ -550,27 +550,36 @@ mod tests {
             "vertex", "adds", &shard, &vertex, 7,
         );
         let original = db.inner().get(&key).unwrap().unwrap();
-        let mut trailing = original.clone();
-        trailing.resize(80 * 1024, 0);
-        let mut root = quil_tries::deserialize_go_tree(&original).unwrap();
-        fn pad_frame_metadata(node: &mut VectorCommitmentNode) -> bool {
+        fn pad_frame_metadata(node: &mut VectorCommitmentNode, size: usize) -> bool {
             match node {
                 VectorCommitmentNode::Leaf(leaf) if leaf.key == [0] => {
-                    leaf.commitment.resize(80 * 1024, 0);
+                    leaf.commitment.resize(size, 0);
                     true
                 }
                 VectorCommitmentNode::Branch(branch) => branch
                     .children
                     .iter_mut()
                     .flatten()
-                    .any(|child| pad_frame_metadata(child)),
+                    .any(|child| pad_frame_metadata(child, size)),
                 _ => false,
             }
         }
-        assert!(pad_frame_metadata(root.as_mut().unwrap()));
-        let leading = quil_tries::serialize_go_tree(root.as_ref()).unwrap();
+        // The padding follows the tree, or is cached metadata before the owner.
+        let padded = |size: usize| {
+            let mut trailing = original.clone();
+            trailing.resize(size, 0);
+            let mut root = quil_tries::deserialize_go_tree(&original).unwrap();
+            assert!(pad_frame_metadata(root.as_mut().unwrap(), size));
+            let leading = quil_tries::serialize_go_tree(root.as_ref()).unwrap();
+            [trailing, leading]
+        };
+        let small = [original.clone()].into_iter().chain(padded(32 * 1024));
+        let cases = small
+            .map(|blob| (blob, false))
+            .chain(padded(80 * 1024).map(|blob| (blob, true)));
         let context = quil_lattice_ct::confidential::transfer::parameter_context(&[1; 32], &domain);
-        for blob in [trailing, leading] {
+        for (blob, oversized) in cases {
+            assert_eq!(blob.len() > 64 << 10, oversized);
             assert!(
                 quil_execution::token_intrinsic::state::decode_stored_snapshot_coin(
                     &context, &domain, &vertex, &blob,
@@ -586,6 +595,7 @@ mod tests {
                 vec![(domain.to_vec(), stored_cursor(&db, &domain))],
             )
             .unwrap();
+            let bytes = blob.len();
             db.inner().put(&key, blob).unwrap();
             let result = page(
                 [1; 32],
@@ -597,7 +607,12 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert!(result.reset && result.coins.is_empty());
+            eprintln!("REACH coin-encoding bytes={} reset={}", bytes, result.reset);
+            assert_eq!(
+                (result.reset, result.coins.len()),
+                (oversized, usize::from(!oversized)),
+                "COIN-LOST: a coin row of {bytes} bytes left the feed silently"
+            );
         }
     }
 }

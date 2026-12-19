@@ -6,8 +6,10 @@
 use rocksdb::{WriteBatch, DB};
 
 // These bound optional work per publication, independently of retained history.
-pub(crate) const MAX_INPUT_BYTES: usize = 8 << 20;
-const MAX_OUTPUT_BYTES: usize = 1 << 20;
+// The coin journal records up to 16 MiB of a frame's rows, which commit in one
+// write with the frame's other rows.
+pub(crate) const MAX_INPUT_BYTES: usize = 32 << 20;
+const MAX_OUTPUT_BYTES: usize = 17 << 20;
 const MAX_READ_RECORD_BYTES: usize = 128 << 10;
 
 pub trait LocalBatchProjection: Send + Sync {

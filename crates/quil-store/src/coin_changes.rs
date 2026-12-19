@@ -29,9 +29,15 @@ const EVENTS_END: &[u8] = b"quil/local/coin-changes/v1/events0";
 const MAX_LOG_BYTES: usize = 64 << 20;
 const MAX_RECORD_BYTES: usize = 64 << 10;
 const MAX_EXAMINED: usize = 1024;
-const MAX_RECLAIMED: usize = 64;
-const MAX_BATCH_EVENT_BYTES: usize = 512 << 10;
-const MAX_BATCH_EVENTS: usize = 128;
+/// Events of one write, one row each. A frame commits in one write, and a
+/// write past this resets every cursor of the store, whatever application it
+/// reads: above the 1024 coins of over 11 KB that the 64 operations an
+/// application shard relays in a frame create at 16 outputs each.
+const MAX_BATCH_EVENT_BYTES: usize = 16 << 20;
+/// The oldest events one write may drop. An event is larger than the
+/// smallest row recorded, so this many make room for any write.
+const MAX_RECLAIMED: usize =
+    MAX_BATCH_EVENT_BYTES / crate::large_vertex_index::LARGE_VERTEX_MIN_BYTES;
 
 #[derive(Debug)]
 pub struct RawCoinChange {
@@ -718,17 +724,16 @@ impl LocalBatchProjection for CoinProjection {
                             return;
                         }
                         if value.len() > MAX_RECORD_BYTES {
-                            if !may_contain_coin_owner(value) {
-                                return;
+                            if is_possible_coin(value) {
+                                overflow = true;
                             }
-                            overflow = true;
                             return;
                         }
                         if is_proven_non_coin(value) {
                             return;
                         }
                         bytes = bytes.saturating_add(event_bytes(value.len()));
-                        if bytes > MAX_BATCH_EVENT_BYTES || candidates.len() >= MAX_BATCH_EVENTS {
+                        if bytes > MAX_BATCH_EVENT_BYTES {
                             work_limit = true;
                             overflow = true;
                             candidates.clear();
@@ -1022,23 +1027,42 @@ fn range_touches_rows(lower: &[u8], upper: &[u8]) -> bool {
 fn may_contain_coin_owner(blob: &[u8]) -> bool {
     // Go leaves encode owner key 4 and 3648 owner bytes with this header.
     // Scan the whole blob: cached metadata may precede the owner and padding
-    // may follow it. Absence rules out a valid Coin in the oversized-row path.
+    // may follow it. Absence rules out a valid Coin; presence proves nothing,
+    // as a vertex's sender picks its bytes.
     const HEADER: [u8; 18] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 14, 64];
     blob.windows(HEADER.len()).any(|bytes| bytes == HEADER)
 }
 
+fn parsed_row(blob: &[u8]) -> Option<quil_tries::VectorCommitmentTree> {
+    let root = quil_tries::deserialize_go_tree(blob).ok()?;
+    Some(quil_tries::VectorCommitmentTree { root })
+}
+
+fn has_type_marker(tree: &quil_tries::VectorCommitmentTree) -> bool {
+    tree.get(&[0xff; 32])
+        .is_some_and(|marker| marker.len() == 32)
+}
+
+/// Whether a row small enough to record holds no Coin. Keeps malformed
+/// encodings for the node's Coin decoder: excludes only parsed trees with no
+/// 32-byte Coin type marker, whatever bytes their fields hold.
 fn is_proven_non_coin(blob: &[u8]) -> bool {
-    if may_contain_coin_owner(blob) {
-        return false;
-    }
-    // Keep malformed encodings for the node's Coin decoder. Exclude only
-    // parsed trees with no possible 32-byte Coin type marker.
-    let Ok(root) = quil_tries::deserialize_go_tree(blob) else {
-        return false;
-    };
-    quil_tries::VectorCommitmentTree { root }
-        .get(&[0xff; 32])
-        .is_none_or(|marker| marker.len() != 32)
+    parsed_row(blob).is_some_and(|tree| !has_type_marker(&tree))
+}
+
+/// Whether a row too large to record may hold a Coin, so that every cursor
+/// must be reset for wallets to find it. The node's decoder reads a Coin only
+/// from a tree it parses, with a type marker and an owner at their own keys.
+/// So neither a malformed row nor one with the owner's header in another
+/// field can be one, and a sender, who picks a field's bytes but not its key,
+/// resets nothing. An application's metadata has the marker and a schema its
+/// sender picks, but no owner. Only a row with the header is parsed, and a
+/// projected write is at most 32 MiB.
+fn is_possible_coin(blob: &[u8]) -> bool {
+    may_contain_coin_owner(blob)
+        && parsed_row(blob).is_some_and(|tree| {
+            has_type_marker(&tree) && tree.get(&[4]).is_some_and(|owner| owner.len() == 3648)
+        })
 }
 
 /// Reserved token metadata and root-history addresses, matching token_intrinsic::state.

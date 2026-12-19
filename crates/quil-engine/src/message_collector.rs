@@ -3053,9 +3053,9 @@ impl RankBuffer {
     /// proofs refused for good aside ([`yield_refused`]).
     fn has_room_past_refused(&self, len: usize) -> bool {
         let refused = self.shares.refused.seals;
-        self.messages.len() - refused.total() < MAX_MESSAGES_PER_RANK
-            && (self.bytes - refused.prover.1 - refused.other.1).saturating_add(len)
-                <= MAX_BYTES_PER_RANK
+        let refused_bytes = refused.prover.1.saturating_add(refused.other.1);
+        self.messages.len().saturating_sub(refused.total()) < MAX_MESSAGES_PER_RANK
+            && self.bytes.saturating_sub(refused_bytes).saturating_add(len) <= MAX_BYTES_PER_RANK
     }
 
     /// Hold `message`, not held yet, at `arrival`, and index it.
@@ -4128,9 +4128,9 @@ pub struct MessageCollector {
 type SenderMember = Box<dyn Fn(&[u8]) -> Option<[u8; 32]> + Send + Sync>;
 
 /// Whether committed state shows every seat part a message's storage epoch
-/// proofs claim still owed by its member
+/// proofs claim still owed by its member, with the frame last finalized
 /// ([`MessageCollector::set_seat_claims`]).
-type SeatClaims = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
+type SeatClaims = Box<dyn Fn(&[u8], u64) -> bool + Send + Sync>;
 
 /// How often submits refused for a full rank buffer are logged while they
 /// continue: every submit path (peer messages, gRPC, the node's own ops)
@@ -5243,8 +5243,9 @@ impl MessageCollector {
     /// message's storage epoch proofs claim is still owed by its member
     /// (`ExecutionEngineManager::seat_claims_owed`): a peer's proof is
     /// vouched for only if so ([`Self::vouches`]). Without it, no peer's
-    /// proof is.
-    pub fn set_seat_claims(&self, owed: impl Fn(&[u8]) -> bool + Send + Sync + 'static) {
+    /// proof is. It is given the frame last finalized, 0 before one, and may
+    /// answer from what it read since then.
+    pub fn set_seat_claims(&self, owed: impl Fn(&[u8], u64) -> bool + Send + Sync + 'static) {
         let _ = self.seat_claims.set(Box::new(owed));
     }
 
@@ -5300,7 +5301,7 @@ impl MessageCollector {
                 }
             }
         }
-        let owed = self.seat_claims_owed(message);
+        let owed = self.seat_claims_owed_at(message, frame);
         if let Some(owed) = owed.filter(|_| frame > 0) {
             let mut verdicts = self.seat_verdicts.lock().unwrap();
             if verdicts.0 < frame {
@@ -5317,7 +5318,16 @@ impl MessageCollector {
     /// epoch proofs claim still owed by its member, as the node reads it
     /// ([`Self::set_seat_claims`]); `None` while it reads none.
     pub fn seat_claims_owed(&self, message: &[u8]) -> Option<bool> {
-        self.seat_claims.get().map(|owed| owed(message))
+        self.seat_claims_owed_at(
+            message,
+            self.finalized_frame
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    /// [`Self::seat_claims_owed`], `frame` the frame last finalized.
+    fn seat_claims_owed_at(&self, message: &[u8], frame: u64) -> Option<bool> {
+        self.seat_claims.get().map(|owed| owed(message, frame))
     }
 
     /// Whether a buffer holds the message with `key` vouched for.

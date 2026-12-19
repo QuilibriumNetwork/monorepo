@@ -399,12 +399,15 @@ pub(crate) fn init(
 /// Gives the GLOBAL collector, which feeds GLOBAL proposals, its read of
 /// committed state: a peer's storage epoch proof rides by the window end it
 /// claims, or makes room for it, only once `manager`'s state shows its
-/// member's seats owing what it claims.
+/// member's seats owing what it claims. Parts shown owed are kept until
+/// another frame finalizes: the read runs on the GLOBAL receive loop.
 fn read_seat_claims(
     collector: &quil_engine::message_collector::MessageCollector,
     manager: Arc<quil_execution::ExecutionEngineManager>,
 ) {
-    collector.set_seat_claims(move |message| manager.seat_claims_owed(message));
+    let owed = quil_execution::global_intrinsic::storage_epoch_proof::OwedParts::default();
+    collector
+        .set_seat_claims(move |message, frame| manager.seat_claims_owed(message, frame, &owed));
 }
 
 /// Gives the GLOBAL collector its check of a precommit's signature against
@@ -428,6 +431,11 @@ mod tests {
 
     /// A message of `member`'s proof settling `epoch` on `filter`.
     fn settlement(member: [u8; 32], filter: &[u8], epoch: u64) -> Vec<u8> {
+        settlement_with(member, filter, epoch, Vec::new())
+    }
+
+    /// [`settlement`], with `proof` for its proof bytes.
+    fn settlement_with(member: [u8; 32], filter: &[u8], epoch: u64, proof: Vec<u8>) -> Vec<u8> {
         let proof = StorageEpochProof {
             member,
             seats: vec![SeatProof {
@@ -436,7 +444,7 @@ mod tests {
                 settles: true,
                 ..Default::default()
             }],
-            proof: Vec::new(),
+            proof,
         };
         CanonicalMessageBundle {
             requests: vec![Some(CanonicalMessageRequest {
@@ -602,6 +610,52 @@ mod tests {
                 SubmitOutcome::Accepted,
                 SubmitOutcome::Duplicate
             ]
+        );
+    }
+
+    /// A member's proofs that claim one owed seat and differ only in their
+    /// proof bytes, which nothing has checked, read the seat once while one
+    /// GLOBAL frame stands: the seat changed in between is seen only once
+    /// another frame finalizes.
+    #[test]
+    fn a_proof_of_other_bytes_reads_no_seat_again() {
+        let (manager, crdt) = manager_over_empty_state();
+        let state = quil_execution::hypergraph_state::HypergraphState::new(crdt);
+        let (member, filter, epoch) = ([0x47u8; 32], vec![1u8; 35], 7);
+        let registered_at = (epoch - 1) * quil_types::consensus::epoch_length_frames() + 5;
+        let mut seat = storage_seat::Seat::new(member, filter.clone());
+        seat.register(epoch, &[vec![0]], registered_at);
+        assert!(seat.seal(epoch, registered_at + 2), "premise: sealed");
+        let nothing_to_settle = seat.clone();
+        let at = registered_at + 3;
+        assert!(
+            seat.commit(epoch, at, at, at + 1, &[0], &[0; 32]),
+            "premise: a frame committed to settle"
+        );
+        storage_seat::write(&state, at, &seat).unwrap();
+        state.commit().unwrap();
+
+        let collector = quil_engine::message_collector::MessageCollector::new();
+        read_seat_claims(&collector, manager);
+        collector.note_finalized_frame(at);
+        let claim = |n: u8| settlement_with(member, &filter, epoch, vec![n]);
+        let first = collector.seat_claims_owed(&claim(1));
+        assert_eq!(first, Some(true), "premise: owed");
+        storage_seat::write(&state, at, &nothing_to_settle).unwrap();
+        state.commit().unwrap();
+        let other = collector.seat_claims_owed(&claim(2));
+        collector.note_finalized_frame(at + 1);
+        let next = collector.seat_claims_owed(&claim(3));
+        eprintln!("REACH seat-read-again other={other:?} next={next:?}");
+        assert_eq!(
+            next,
+            Some(false),
+            "another finalized frame reads the seat anew"
+        );
+        assert_eq!(
+            other,
+            Some(true),
+            "SEAT-READ-AGAIN: a proof differing only in its proof bytes read the seat again"
         );
     }
 }

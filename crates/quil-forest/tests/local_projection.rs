@@ -30,7 +30,7 @@ impl LocalBatchProjection for Projector {
         }
         output.put_owned(b"local-test/projected".to_vec(), b"same-batch".to_vec())?;
         if matches!(self, Self::OutputLimit) {
-            output.put(b"local-test/oversized", vec![0; 2 << 20])?;
+            output.put(b"local-test/oversized", vec![0; 18 << 20])?;
         }
         if matches!(self, Self::ReadLimit) {
             view.get(b"oversized-read")?;
