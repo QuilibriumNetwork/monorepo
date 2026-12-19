@@ -16894,6 +16894,199 @@ mod proposal_loop_tests {
         (proposed_leave_filters(&actions), actions)
     }
 
+    /// The halt-risk swap sheds a seat in the capacity sheds' order
+    /// (`ShedOrder`): by storage slot first, so a node short of a worker
+    /// for a waiting halt-risk shard gives up its seat with no slot, not
+    /// the credited one that scores lower.
+    #[test]
+    fn the_halt_risk_swap_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (left, actions) = plan_leaves_beside(false, false);
+        assert_eq!(left, vec![weak], "control: worst first: {actions:?}");
+        let (left, actions) = plan_leaves_beside(false, true);
+        println!("REACH swap-tier");
+        assert_eq!(
+            left,
+            vec![strong],
+            "SWAP-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// As above for a score replacement: its one candidate is paired with
+    /// the seat with no slot, not the credited one that scores lower.
+    #[test]
+    fn a_score_replacement_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (left, actions) = plan_leaves_beside(true, false);
+        assert_eq!(left, vec![weak], "control: worst first: {actions:?}");
+        let (left, actions) = plan_leaves_beside(true, true);
+        println!("REACH replace-tier");
+        assert_eq!(
+            left,
+            vec![strong],
+            "REPLACE-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// A node with two bound workers on healthy shards of ten provers, the
+    /// one on 0xE1 earning half the other's reward, and no free worker,
+    /// beside one shard it does not hold: a halt-risk one with no prover,
+    /// or (`replacement`) a healthy one a hundred times larger. Seat 0xE1's
+    /// storage slot is sealed, or there is none. The seats proposed to
+    /// leave at frame 800, and the actions.
+    fn plan_leaves_beside(
+        replacement: bool,
+        credited: bool,
+    ) -> (Vec<Vec<u8>>, Vec<LifecycleAction>) {
+        let actions = evaluate_beside(replacement, credited, false);
+        (proposed_leave_filters(&actions), actions)
+    }
+
+    /// The confirm boundary keeps the plan's order: with one better shard
+    /// to fund, it confirms the leave of the seat with no slot and rejects
+    /// the credited one's, though that one scores lower.
+    #[test]
+    fn a_score_confirm_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (confirmed, rejected, actions) = decide_leaves_beside(true, false);
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![weak.clone()], vec![strong.clone()]),
+            "control: worst first: {actions:?}"
+        );
+        let (confirmed, rejected, actions) = decide_leaves_beside(true, true);
+        println!("REACH confirm-tier");
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![strong], vec![weak]),
+            "CONFIRM-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// As above for the halt-risk swap's confirm: a node short of a worker
+    /// for a waiting halt-risk shard confirms its seat with no slot leaving.
+    #[test]
+    fn a_swap_confirm_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (confirmed, rejected, actions) = decide_leaves_beside(false, false);
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![weak.clone()], vec![strong.clone()]),
+            "control: worst first: {actions:?}"
+        );
+        let (confirmed, rejected, actions) = decide_leaves_beside(false, true);
+        println!("REACH swap-confirm-tier");
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![strong], vec![weak]),
+            "SWAP-CONFIRM-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// As [`plan_leaves_beside`], both seats' leaves proposed and not yet
+    /// decided: the seats confirmed to leave at frame 800, those rejected,
+    /// and the actions.
+    fn decide_leaves_beside(
+        replacement: bool,
+        credited: bool,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<LifecycleAction>) {
+        let actions = evaluate_beside(replacement, credited, true);
+        let decided = |confirm: bool| -> Vec<Vec<u8>> {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    LifecycleAction::ConfirmLeaves { filters, .. } if confirm => Some(filters),
+                    LifecycleAction::RejectLeaves { filters, .. } if !confirm => Some(filters),
+                    _ => None,
+                })
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        (decided(true), decided(false), actions)
+    }
+
+    /// The node of [`plan_leaves_beside`], its seats Active or, when
+    /// `leaving`, Leaving since frame 90; its actions at frame 800.
+    fn evaluate_beside(replacement: bool, credited: bool, leaving: bool) -> Vec<LifecycleAction> {
+        let (weak, strong, beside) = (filter_bytes(0xE1), filter_bytes(0xE2), filter_bytes(0xB0));
+        let peers: Vec<Vec<u8>> = (0x20u8..0x29).map(|b| vec![b; 32]).collect();
+        // A swap leave is proposed only by a member its shard would release
+        // (`proposer::releasable_member`): take one both shards release.
+        let address = (0x40u8..=0xFF)
+            .map(|b| vec![b; 32])
+            .find(|me| {
+                [&weak, &strong].iter().all(|filter| {
+                    let mut members = peers.clone();
+                    members.push(me.clone());
+                    proposer::releasable_member(me, filter, &members)
+                })
+            })
+            .unwrap();
+        let seats = |leaving: bool| {
+            [&weak, &strong]
+                .into_iter()
+                .map(|filter| {
+                    let mut seat = alloc(filter.clone(), ProverStatus::Active, 10);
+                    if leaving {
+                        seat.status = ProverStatus::Leaving;
+                        seat.leave_frame_number = 90;
+                    }
+                    seat
+                })
+                .collect::<Vec<_>>()
+        };
+        let ours = || {
+            let mut ours = prover(address.clone(), seats(leaving));
+            if leaving {
+                ours.status = ProverStatus::Leaving;
+            }
+            ours
+        };
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        let reg = Arc::new(ConfigurableRegistry::new());
+        wm.add(allocated_worker(1, weak.clone()));
+        wm.add(allocated_worker(2, strong.clone()));
+        let mut members: Vec<ProverInfo> = peers
+            .iter()
+            .map(|p| prover(p.clone(), seats(false)))
+            .collect();
+        members.push(ours());
+        reg.set_provers(members);
+        reg.set_prover(ours());
+        reg.set_summaries(vec![
+            ProverShardSummary {
+                total_size: 1_000_000,
+                ..shard_summary(weak.clone(), 10)
+            },
+            ProverShardSummary {
+                total_size: 2_000_000,
+                ..shard_summary(strong.clone(), 10)
+            },
+            if replacement {
+                ProverShardSummary {
+                    total_size: 100_000_000,
+                    ..shard_summary(beside, 10)
+                }
+            } else {
+                shard_summary(beside, 0)
+            },
+        ]);
+        if credited {
+            let epoch = quil_types::consensus::epoch_for_frame(800);
+            reg.set_storage_seat_slot(&address, &weak, seat_slot(epoch, true));
+        }
+        let lifecycle = make_lifecycle(
+            address,
+            wm.clone() as Arc<dyn WorkerManager>,
+            reg.clone() as Arc<dyn ProverRegistry>,
+        );
+        lifecycle.set_prover_root_verified_frame(800);
+        lifecycle
+            .evaluate(800, 1, reg.as_ref(), wm.as_ref())
+            .unwrap()
+    }
+
     /// An operator's case at scale: 48 configured, 103 seated workers, the
     /// seats of 30 draining workers on shards the shield holds. 55 seats are
     /// surplus and 73 eligible: the 25 draining seats the shield does not
