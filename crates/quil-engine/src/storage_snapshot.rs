@@ -2142,7 +2142,8 @@ struct SettlementGap {
     /// began: no later attempt finds the replica until it moves.
     generation: u64,
     since: std::time::Instant,
-    /// Attempts since the first: failed again, or held.
+    /// Checks since the first: each failed attempt, and each frame a
+    /// resend is held.
     repeats: u64,
 }
 
@@ -2190,6 +2191,9 @@ pub fn note_settlement_outcome(
             false
         }
         Err(error) if is_missing_replica(error) => {
+            if let Ok(member) = <[u8; 32]>::try_from(member) {
+                crate::storage_epoch_batch::note_settlement_missing_replica(&member, filter, epoch);
+            }
             match gaps.get_mut(&key).filter(|gap| gap.store.is(replicas)) {
                 Some(gap) => {
                     gap.generation = generation;
