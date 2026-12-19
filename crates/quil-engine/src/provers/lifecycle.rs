@@ -737,7 +737,8 @@ fn lend_due(lent: SlotTier, replacement: SlotTier, confirmed_at: Option<u64>, fr
 /// (`SlotTier`), then a draining worker's seat, then the lowest score, then
 /// an unbound seat. The surplus leave, the overcapacity sweep and the
 /// confirm boundary's capacity rule share it, so a seat one keeps is not the
-/// one another leaves.
+/// one another leaves; the score replacements and the halt-risk swap rank by
+/// its tiers too (`proposer::plan_leaves_releasing_spread`).
 struct ShedOrder<'a> {
     tiers: &'a HashMap<Vec<u8>, SlotTier>,
     draining: &'a std::collections::HashSet<Vec<u8>>,
@@ -4083,10 +4084,17 @@ impl ProverLifecycle {
                     )
                 })
                 .collect();
-            self.allocator.publish_allocation_priority_with_evidence(
+            // Workers bind seats in the order the sheds keep them: by
+            // storage slot below halt risk (`SlotTier`), then by score.
+            let slot_ranks = slot_tiers
+                .iter()
+                .map(|(f, tier)| (f.clone(), *tier as u8))
+                .collect();
+            self.allocator.publish_allocation_priority_ranked(
                 frame_number,
                 priority_entries,
                 evidence,
+                slot_ranks,
             );
         }
         if !shard_info_ready {
@@ -5221,6 +5229,9 @@ impl ProverLifecycle {
             // until the renewal lands or its grace frame passes: its leave
             // would skip the renewal and throw the encoding away. The next
             // eligible seat is paired with the replacement instead, or none.
+            // Both the replacements and the halt-risk swap leave seats by
+            // storage slot first, as the capacity sheds do (`ShedOrder`).
+            let slot_tier = |f: &[u8]| slot_tiers.get(f).copied().unwrap_or_default();
             let plan_leaves = |holding: &std::collections::HashSet<Vec<u8>>,
                                releasable: &dyn Fn(&[u8]) -> bool| {
                 proposer::plan_leaves_releasing_spread(
@@ -5234,6 +5245,7 @@ impl ProverLifecycle {
                     holding,
                     releasable,
                     Some(&self.prover_address),
+                    &slot_tier,
                 )
             };
             let leave_plan = if proposal_descriptors.is_empty() {
@@ -5675,7 +5687,9 @@ impl ProverLifecycle {
                 .map(|w| w.core_id)
                 .collect();
 
-            // Auto bucket: score-driven decide_leaves on auto-bound.
+            // Auto bucket: score-driven decide_leaves on auto-bound, by
+            // storage slot first as the plan paired them.
+            let slot_tier = |f: &[u8]| slot_tiers.get(f).copied().unwrap_or_default();
             let (mut auto_reject, auto_confirm) = proposer::decide_leaves_with_reserved_capacity(
                 &held_descriptors,
                 &available_replacements,
@@ -5685,6 +5699,7 @@ impl ProverLifecycle {
                 self.units,
                 self.strategy,
                 confirmed_departure_workers.len(),
+                &slot_tier,
             );
 
             // Halt-risk swap: `plan_leaves` sheds healthy allocations to
@@ -5701,7 +5716,8 @@ impl ProverLifecycle {
             .saturating_sub(confirmed_departure_workers.len())
             .saturating_sub(auto_confirm.len());
             // Coverage may override reward, but spend the least valuable
-            // eligible holdings first rather than registry iteration order.
+            // eligible holdings first rather than registry iteration order:
+            // by storage slot, then by score, as the swap was planned.
             let ranked = proposer::rank_allocated_by_score_ascending(
                 &held_descriptors,
                 difficulty,
@@ -5711,10 +5727,11 @@ impl ProverLifecycle {
                 &std::collections::HashSet::new(),
             );
             auto_reject.sort_by_key(|filter| {
-                ranked
+                let position = ranked
                     .iter()
                     .position(|(f, _)| f == filter)
-                    .unwrap_or(usize::MAX)
+                    .unwrap_or(usize::MAX);
+                (slot_tier(filter), position)
             });
             let mut swap_confirm: Vec<Vec<u8>> = Vec::new();
             auto_reject.retain(|filter| {
