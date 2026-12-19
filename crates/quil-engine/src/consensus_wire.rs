@@ -890,13 +890,6 @@ pub fn decode_global_frame(data: &[u8]) -> Result<quil_types::proto::global::Glo
     read_global_frame_head(data)?.decode_body()
 }
 
-/// The header of GLOBAL frame `data`, its requests left unread.
-pub fn decode_global_frame_header(
-    data: &[u8],
-) -> Result<quil_types::proto::global::GlobalFrameHeader> {
-    Ok(read_global_frame_head(data)?.header)
-}
-
 /// A GLOBAL frame's decoded header and the bytes it was read from, its
 /// requests unread: a caller that checks the header's certificate first
 /// decodes the body ([`GlobalFrameHead::decode_body`]) only for a frame
@@ -918,6 +911,15 @@ impl GlobalFrameHead<'_> {
     /// The whole frame: its requests decoded, its header this one.
     pub fn decode_body(self) -> Result<quil_types::proto::global::GlobalFrame> {
         decode_global_frame_body(self.data, self.body_at, self.header)
+    }
+
+    /// Refuses exactly the bodies [`Self::decode_body`] refuses, walking
+    /// their lengths and type tags without building a request. Only a
+    /// request of a type whose decode itself checks its payload (a seal
+    /// submission, presence report or storage epoch proof) is read by that
+    /// type's decoder, one at a time, as the body's decode reads it.
+    pub fn check_body(&self) -> Result<()> {
+        check_global_frame_body(self.data, self.body_at, self.header.frame_number)
     }
 }
 
@@ -978,6 +980,129 @@ fn decode_global_frame_body(
     })
 }
 
+/// [`decode_global_frame_body`]'s refusals for the body of `data` from
+/// offset `c`, in a frame numbered `frame_number`, without its allocations.
+fn check_global_frame_body(data: &[u8], mut c: usize, frame_number: u64) -> Result<()> {
+    let req_count = read_u32(data, &mut c)? as usize;
+    let remaining = data.len().saturating_sub(c);
+    if req_count > remaining / 4 {
+        return Err(QuilError::InvalidArgument(format!(
+            "GlobalFrame: requests count {} exceeds what {} remaining bytes can hold",
+            req_count, remaining
+        )));
+    }
+    for _ in 0..req_count {
+        let bundle = read_slice(data, &mut c)?;
+        check_message_bundle(bundle, EncodingGate::Global(frame_number))?;
+    }
+    Ok(())
+}
+
+/// The `u32`-length-prefixed bytes at `cursor` in `data`, borrowed: what
+/// [`read_bytes`] copies.
+fn read_slice<'a>(data: &'a [u8], cursor: &mut usize) -> Result<&'a [u8]> {
+    let len = read_u32(data, cursor)? as usize;
+    take(data, cursor, len)
+}
+
+/// The `len` bytes at `cursor` in `data`, borrowed.
+fn take<'a>(data: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8]> {
+    let start = *cursor;
+    let end = start
+        .checked_add(len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| {
+            QuilError::InvalidArgument(format!(
+                "short read bytes: need {len} at offset {start}, have {}",
+                data.len()
+            ))
+        })?;
+    *cursor = end;
+    Ok(&data[start..end])
+}
+
+/// Refuses what [`decode_message_bundle_gated`] refuses of canonical
+/// message bundle `data` under `gate` (other than an application's
+/// bundle past its frame bound), copying nothing: the envelope as
+/// `CanonicalMessageBundle::from_canonical_bytes` reads it, then each
+/// request's payload ([`check_request_payload`]).
+fn check_message_bundle(data: &[u8], gate: EncodingGate) -> Result<()> {
+    use quil_execution::message_envelope::TYPE_MESSAGE_BUNDLE;
+    let mut c = 0;
+    let tp = read_u32(data, &mut c)?;
+    if tp != TYPE_MESSAGE_BUNDLE {
+        return Err(QuilError::InvalidArgument(format!(
+            "MessageBundle: bad type 0x{tp:08x}"
+        )));
+    }
+    let count = read_u32(data, &mut c)?;
+    let requests_at = c;
+    // Each non-empty request's payload, in order, to `check`; the offset
+    // past the requests.
+    let walk = |check: &mut dyn FnMut(&[u8]) -> Result<()>| -> Result<usize> {
+        let mut c = requests_at;
+        for _ in 0..count {
+            let len = read_u32(data, &mut c)? as usize;
+            if len > 0 {
+                check(message_request_payload(take(data, &mut c, len)?)?)?;
+            }
+        }
+        Ok(c)
+    };
+    // The envelope whole first, as the decode reads it before any payload.
+    let end = walk(&mut |_| Ok(()))?;
+    if end + 8 > data.len() {
+        return Err(QuilError::InvalidArgument(
+            "MessageBundle: truncated timestamp".into(),
+        ));
+    }
+    walk(&mut |payload| check_request_payload(payload, gate)).map(drop)
+}
+
+/// The inner payload of canonical message request `data`, borrowed, where
+/// `CanonicalMessageRequest::from_canonical_bytes` reads one.
+fn message_request_payload(data: &[u8]) -> Result<&[u8]> {
+    use quil_execution::message_envelope::TYPE_MESSAGE_REQUEST;
+    let mut c = 0;
+    let tp = read_u32(data, &mut c)?;
+    if tp != TYPE_MESSAGE_REQUEST {
+        return Err(QuilError::InvalidArgument(format!(
+            "MessageRequest: bad type 0x{tp:08x}"
+        )));
+    }
+    let payload = read_slice(data, &mut c)?;
+    if payload.len() < 4 {
+        return Err(QuilError::InvalidArgument(
+            "MessageRequest: inner payload too short for type discriminator".into(),
+        ));
+    }
+    Ok(payload)
+}
+
+/// Refuses a request payload, at least four bytes, its type first, that a
+/// bundle's decode under `gate` refuses: a retired token carrier, or a
+/// type whose decoder checks its payload (seal submission, presence
+/// report, storage epoch proof) and refuses this one.
+fn check_request_payload(payload: &[u8], gate: EncodingGate) -> Result<()> {
+    use quil_execution::global_intrinsic::{handoff, storage_epoch_proof};
+    let tp = u32::from_be_bytes(payload[..4].try_into().unwrap());
+    if matches!(tp, 0x0509 | 0x050c | 0x050f) {
+        return Err(QuilError::InvalidArgument("retired token carrier".into()));
+    }
+    if tp == handoff::TYPE_COMMITTEE_HANDOFF {
+        // Known authorization messages must survive byte-for-byte.
+        // A malformed one must not become a default/empty request.
+        handoff::SealSubmission::from_canonical_bytes(payload)?;
+    }
+    if tp == handoff::TYPE_PRESENCE_REPORT {
+        handoff::presence::check_encoding_in(payload, gate)?;
+    }
+    if tp == storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF {
+        storage_epoch_proof::StorageEpochProof::from_canonical_bytes(payload)?;
+    }
+    Ok(())
+}
+
 /// Decode canonical-bytes MessageBundle into the prost proto type.
 ///
 /// Inner request payloads are routed by their type discriminator and
@@ -1031,29 +1156,7 @@ fn decode_message_bundle_gated(
         match entry {
             None => requests.push(pb::MessageRequest::default()),
             Some(req) => {
-                if matches!(req.inner_type_prefix, 0x0509 | 0x050c | 0x050f) {
-                    return Err(quil_types::error::QuilError::InvalidArgument(
-                        "retired token carrier".into(),
-                    ));
-                }
-                if req.inner_type_prefix
-                    == quil_execution::global_intrinsic::handoff::TYPE_COMMITTEE_HANDOFF
-                {
-                    // Known authorization messages must survive byte-for-byte.
-                    // A malformed one must not become a default/empty request.
-                    quil_execution::global_intrinsic::handoff::SealSubmission::from_canonical_bytes(&req.inner_bytes)?;
-                }
-                if req.inner_type_prefix
-                    == quil_execution::global_intrinsic::handoff::TYPE_PRESENCE_REPORT
-                {
-                    quil_execution::global_intrinsic::handoff::presence::check_encoding_in(
-                        &req.inner_bytes,
-                        gate,
-                    )?;
-                }
-                if req.inner_type_prefix == quil_execution::global_intrinsic::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF {
-                    quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof::from_canonical_bytes(&req.inner_bytes)?;
-                }
+                check_request_payload(&req.inner_bytes, gate)?;
                 requests.push(canonical_request_to_proto(req, gate));
             }
         }
@@ -2434,7 +2537,6 @@ mod tests {
              decode was read as {read:?}"
         );
         assert!(read.unwrap().decode_body().is_err());
-        assert!(decode_global_frame_header(&undecodable).is_ok());
 
         let empty = frame_of(None);
         let whole = decode_global_frame(&empty).unwrap();
@@ -2444,12 +2546,109 @@ mod tests {
 
         let mut wrong_type = empty.clone();
         wrong_type[..4].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(decode_global_frame_header(&wrong_type).is_err());
+        assert!(read_global_frame_head(&wrong_type).is_err());
         // Without its request count the header still reads; the body does not.
         let countless = &empty[..empty.len() - 4];
-        assert!(decode_global_frame_header(countless).is_ok());
+        assert!(read_global_frame_head(countless).is_ok());
         assert!(decode_global_frame(countless).is_err());
-        assert!(decode_global_frame_header(&empty[..10]).is_err());
+        assert!(read_global_frame_head(&empty[..10]).is_err());
+    }
+
+    /// A GLOBAL frame's body check refuses exactly the bodies its decode
+    /// refuses: every truncation and every one-byte change of a frame
+    /// whose bundles hold empty, unconverted and unknown requests, and a
+    /// request of each type whose decoder checks its payload, junk.
+    #[test]
+    fn a_global_frames_body_check_refuses_what_its_decode_refuses() {
+        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader as CanonicalGlobalHeader;
+        use quil_execution::global_intrinsic::{handoff, storage_epoch_proof};
+        use quil_execution::message_envelope::{TYPE_MESSAGE_BUNDLE, TYPE_MESSAGE_REQUEST};
+        let header = CanonicalGlobalHeader {
+            frame_number: 7,
+            ..Default::default()
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let request = |payload: &[u8]| {
+            let mut request = Vec::new();
+            put_u32(&mut request, TYPE_MESSAGE_REQUEST);
+            put_bytes(&mut request, payload);
+            request
+        };
+        let bundle = |requests: &[Vec<u8>]| {
+            let mut bundle = Vec::new();
+            put_u32(&mut bundle, TYPE_MESSAGE_BUNDLE);
+            put_u32(&mut bundle, requests.len() as u32);
+            for request in requests {
+                put_bytes(&mut bundle, request);
+            }
+            bundle.extend_from_slice(&1i64.to_be_bytes());
+            bundle
+        };
+        let frame = |bundles: &[Vec<u8>]| {
+            let mut frame = Vec::new();
+            put_u32(&mut frame, GLOBAL_FRAME_TYPE);
+            put_bytes(&mut frame, &header);
+            put_u32(&mut frame, bundles.len() as u32);
+            for bundle in bundles {
+                put_bytes(&mut frame, bundle);
+            }
+            frame
+        };
+        let checked = |data: &[u8]| read_global_frame_head(data).and_then(|head| head.check_body());
+        let agree = |data: &[u8], what: &str| {
+            let decoded = decode_global_frame(data).map(drop);
+            assert_eq!(
+                checked(data).is_ok(),
+                decoded.is_ok(),
+                "{what}: the body check answered {:?}, the decode {decoded:?}",
+                checked(data)
+            );
+        };
+
+        // An unknown type and an unconverted one (a prover join that does
+        // not decode) become empty requests; neither is refused.
+        let mut unknown = 0x0000_1234u32.to_be_bytes().to_vec();
+        unknown.extend_from_slice(&[9; 8]);
+        let mut unconverted = 0x0301u32.to_be_bytes().to_vec();
+        unconverted.extend_from_slice(&[1; 3]);
+        let valid = frame(&[
+            bundle(&[Vec::new(), request(&unknown), request(&unconverted)]),
+            bundle(&[]),
+        ]);
+        assert!(decode_global_frame(&valid).is_ok());
+        assert!(checked(&valid).is_ok());
+        for len in 0..valid.len() {
+            agree(&valid[..len], &format!("truncated to {len}"));
+        }
+        for at in 0..valid.len() {
+            for byte in [0, 1, 0xff, valid[at].wrapping_add(1), valid[at] ^ 0x80] {
+                let mut changed = valid.clone();
+                changed[at] = byte;
+                agree(&changed, &format!("byte {at} set to {byte:#04x}"));
+            }
+        }
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(&[0; 5]);
+        agree(&trailing, "trailing bytes");
+
+        for tp in [
+            0x0509,
+            0x050c,
+            0x050f,
+            handoff::TYPE_COMMITTEE_HANDOFF,
+            handoff::TYPE_PRESENCE_REPORT,
+            storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF,
+        ] {
+            let mut junk = tp.to_be_bytes().to_vec();
+            junk.extend_from_slice(&[7; 12]);
+            let data = frame(&[bundle(&[request(&unknown), request(&junk)])]);
+            assert!(
+                decode_global_frame(&data).is_err(),
+                "{tp:#06x} junk decodes"
+            );
+            agree(&data, &format!("a junk {tp:#06x} request"));
+        }
     }
 
     #[test]

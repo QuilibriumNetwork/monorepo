@@ -397,10 +397,11 @@ pub fn validator_global_prover() -> TopicValidator {
 /// `GLOBAL_FRAME_TYPE = 0x030E` prefix. A frame carrying more bundles or
 /// requests than a GLOBAL frame followed over gossip may is refused
 /// unread ([`crate::frame_bound::admit_global_frame`]): decoding it would
-/// build a request for every four bytes of its body. Of the rest only the
-/// header is decoded, so a truncated or malformed one is dropped before it
-/// reaches the queue; the receive loop decodes the body once the header's
-/// certificate verifies.
+/// build a request for every four bytes of its body. Of the rest the
+/// header is decoded and the body checked without building its requests
+/// ([`crate::consensus_wire::GlobalFrameHead::check_body`]), refusing
+/// what the full decode refuses, as deployed validators do; the receive
+/// loop decodes the body once the header's certificate verifies.
 pub fn validator_global_frame() -> TopicValidator {
     use ValidationOutcome::{Accept, Reject};
     Arc::new(|data: &[u8]| -> ValidationOutcome {
@@ -424,7 +425,10 @@ pub fn validator_global_frame() -> TopicValidator {
                 return Reject("frame_decode_failed");
             }
         }
-        if crate::consensus_wire::decode_global_frame_header(data).is_ok() {
+        if crate::consensus_wire::read_global_frame_head(data)
+            .and_then(|head| head.check_body())
+            .is_ok()
+        {
             Accept
         } else {
             Reject("frame_decode_failed")
@@ -814,13 +818,13 @@ mod tests {
         );
     }
 
-    /// The GLOBAL_FRAME validator decodes a frame's header and leaves its
-    /// body to the receive loop, which decodes it once the header's
-    /// certificate verifies: a frame within the gossip bound whose one
-    /// bundle has an unknown type is admitted, and a frame whose header
-    /// does not decode is refused.
+    /// The GLOBAL_FRAME validator refuses a frame whose body does not
+    /// decode, as every deployed validator does, so a node forwards
+    /// nothing its peers score against it: a frame within the gossip
+    /// bound, its header valid, whose one bundle has an unknown type is
+    /// refused, as is a frame whose header does not decode.
     #[test]
-    fn global_frames_are_admitted_on_their_header_alone() {
+    fn global_frames_whose_body_does_not_decode_are_refused() {
         let r = MessageRouter::new();
         r.register_validator(bitmasks::GLOBAL_FRAME.to_vec(), validator_global_frame());
 
@@ -832,9 +836,9 @@ mod tests {
         assert!(crate::consensus_wire::decode_global_frame(&undecodable_body).is_err());
         let outcome = r.route(bitmasks::GLOBAL_FRAME, &undecodable_body);
         assert!(
-            outcome == RouteOutcome::Accepted,
-            "GLOBAL-FRAME-BODY-DECODED: the GLOBAL_FRAME validator answered {outcome:?} to a \
-             frame whose body does not decode, before its certificate is checked"
+            outcome == RouteOutcome::Rejected("frame_decode_failed"),
+            "GLOBAL-FRAME-JUNK-BODY: the GLOBAL_FRAME validator answered {outcome:?} to a \
+             frame whose header is valid and whose body does not decode"
         );
 
         // The header's type prefix follows the frame's type and the
