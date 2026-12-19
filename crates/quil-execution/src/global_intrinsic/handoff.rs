@@ -1040,6 +1040,63 @@ pub fn set_presence_exclusion_frame_for_thread(frame: Option<u64>) {
     PRESENCE_EXCLUSION_OVERRIDE.with(|cell| cell.set(frame));
 }
 
+/// From this GLOBAL frame an archive materializes no shard through a header
+/// the frame carries that execution refuses for its relays, storage
+/// attestation bytes or accumulator report, and holds one whose report only
+/// execution can judge until the next GLOBAL frame. Below it a certified
+/// header whose anchor and output check moves its shard whatever execution
+/// makes of it. Consensus-affecting for GLOBAL: the rule decides the world
+/// size a GLOBAL frame records and rewards by, so every archive and GLOBAL
+/// prover must run a build with it before the frame. From the first such
+/// header on, a build without it records another size, and the two refuse
+/// each other's GLOBAL proposals. Not scheduled on mainnet;
+/// `QUIL_STRICT_VOUCH_FRAME` elsewhere, never by default.
+pub const MAINNET_STRICT_VOUCH_FRAME: Option<u64> = None;
+
+static STRICT_VOUCH_FRAME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+thread_local! {
+    static STRICT_VOUCH_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn strict_vouch_frame_for(network: u8, setting: Option<&str>) -> u64 {
+    if network == 0 {
+        return MAINNET_STRICT_VOUCH_FRAME.unwrap_or(u64::MAX);
+    }
+    setting
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Fix this process's strict vouch frame from its network, and return it.
+/// Called at startup before any frame is processed; the first call decides.
+pub fn init_strict_vouch_frame(network: u8) -> u64 {
+    *STRICT_VOUCH_FRAME.get_or_init(|| {
+        strict_vouch_frame_for(
+            network,
+            std::env::var("QUIL_STRICT_VOUCH_FRAME").ok().as_deref(),
+        )
+    })
+}
+
+/// The strict vouch frame: the mainnet value until
+/// [`init_strict_vouch_frame`] fixes the network, as
+/// [`presence_credit_frame`].
+pub fn strict_vouch_frame() -> u64 {
+    if let Some(frame) = STRICT_VOUCH_OVERRIDE.with(|cell| cell.get()) {
+        return frame;
+    }
+    STRICT_VOUCH_FRAME
+        .get()
+        .copied()
+        .unwrap_or_else(|| strict_vouch_frame_for(0, None))
+}
+
+/// Set the strict vouch frame for the calling thread only (tests).
+pub fn set_strict_vouch_frame_for_thread(frame: Option<u64>) {
+    STRICT_VOUCH_OVERRIDE.with(|cell| cell.set(frame));
+}
+
 /// From this GLOBAL frame GLOBAL fences a closing session that has not
 /// sealed two epochs after its closing request, instead of
 /// [`schedule::FENCE_AFTER_EPOCHS`] epochs ([`schedule::fence_due_frame`]).

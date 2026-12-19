@@ -659,6 +659,12 @@ async fn node_main() -> anyhow::Result<ExitCode> {
         presence_exclusion_frame = %if presence_exclusion_from == u64::MAX { "never".to_string() } else { presence_exclusion_from.to_string() },
         "committee successors leaving out members recorded absent from a stalled session"
     );
+    let strict_vouch_from =
+        quil_execution::global_intrinsic::handoff::init_strict_vouch_frame(args.network);
+    info!(
+        strict_vouch_frame = %if strict_vouch_from == u64::MAX { "never".to_string() } else { strict_vouch_from.to_string() },
+        "archives materializing no shard through a header GLOBAL execution refuses for its relays or report"
+    );
     let early_fence_from =
         quil_execution::global_intrinsic::handoff::init_early_fence_frame(args.network);
     info!(

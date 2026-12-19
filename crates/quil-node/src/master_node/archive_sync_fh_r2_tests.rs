@@ -20,6 +20,23 @@ use quil_engine::leader_provider::{ShardBodyAsk, ShardBodyNeed};
 /// A GLOBAL frame whose window is `[7, 19]`.
 const FRAME: u64 = 20;
 
+/// This thread's strict vouch frame, until dropped. Its absence is a build
+/// that never schedules it.
+pub(super) struct StrictVouch;
+
+impl StrictVouch {
+    pub(super) fn from(frame: u64) -> Self {
+        quil_execution::global_intrinsic::handoff::set_strict_vouch_frame_for_thread(Some(frame));
+        Self
+    }
+}
+
+impl Drop for StrictVouch {
+    fn drop(&mut self) {
+        quil_execution::global_intrinsic::handoff::set_strict_vouch_frame_for_thread(None);
+    }
+}
+
 fn vouched(rig: &Rig, frame: &GlobalFrame) -> VouchedHeaders {
     vouched_shard_headers(
         frame,
@@ -142,6 +159,7 @@ fn hook_refuses_a_certified_header(case: &str, edit: impl FnOnce(&mut FrameHeade
 
 /// [`hook_refuses_a_certified_header`] on `rig`'s state and shard.
 fn hook_refuses_on(rig: &Rig, case: &str, edit: impl FnOnce(&mut FrameHeader)) {
+    let _strict = StrictVouch::from(0);
     use quil_execution::global_intrinsic::{
         conversions, intrinsic::GlobalIntrinsic, prover_shard_update,
     };
@@ -181,6 +199,7 @@ fn hook_refuses_on(rig: &Rig, case: &str, edit: impl FnOnce(&mut FrameHeader)) {
         &HypergraphState::new(rig.crdt.clone()),
         &StubFrameProver,
         rig.registry.as_ref(),
+        true,
     );
     assert!(
         matches!(verdict, HeaderVouch::Refused(_)),
@@ -207,7 +226,7 @@ fn malformed_settlements(header: &mut FrameHeader) {
 }
 
 /// An accumulator report that does not decode.
-fn malformed_report(header: &mut FrameHeader) {
+pub(super) fn malformed_report(header: &mut FrameHeader) {
     header.accumulator = vec![0xff; 3];
 }
 
@@ -261,6 +280,7 @@ fn attestation_bytes_are_not_read_from_the_hash_storage_epoch() {
         &HypergraphState::new(rig.crdt.clone()),
         &StubFrameProver,
         rig.registry.as_ref(),
+        true,
     );
     quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     assert!(
@@ -271,7 +291,7 @@ fn attestation_bytes_are_not_read_from_the_hash_storage_epoch() {
 
 /// A well-formed report of a whole application: `coins` under a root made of
 /// `root`.
-fn report(context: u8, coins: u64, root: u8) -> Vec<u8> {
+pub(super) fn report(context: u8, coins: u64, root: u8) -> Vec<u8> {
     use quil_execution::token_intrinsic::shard_accumulator::{ShardReport, SubtreeReport};
     use quil_lattice_ct::confidential::relation::membership::{Node, NODE_BYTES};
     let mut bytes = [0; NODE_BYTES];
@@ -377,7 +397,7 @@ fn hook_refuses_a_certified_header_reporting_under_another_context() {
 
 /// The rig's shard frame `frame` over `parent`, anchored to GLOBAL frame 2
 /// and carrying `accumulator`, its body held.
-fn reporting(rig: &Rig, frame: u64, parent: &[u8], accumulator: Vec<u8>) -> FrameHeader {
+pub(super) fn reporting(rig: &Rig, frame: u64, parent: &[u8], accumulator: Vec<u8>) -> FrameHeader {
     let header = rig.certified_as(frame, 2, parent.to_vec(), |header| {
         header.accumulator = accumulator;
     });
@@ -386,7 +406,7 @@ fn reporting(rig: &Rig, frame: u64, parent: &[u8], accumulator: Vec<u8>) -> Fram
 }
 
 /// What a child of `header` names as its parent.
-fn named(header: &FrameHeader) -> [u8; 32] {
+pub(super) fn named(header: &FrameHeader) -> [u8; 32] {
     quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap()
 }
 
@@ -396,6 +416,7 @@ fn named(header: &FrameHeader) -> [u8; 32] {
 /// the valid frame of the same number moves it.
 #[test]
 fn the_shard_does_not_move_through_an_equivocating_report() {
+    let _strict = StrictVouch::from(0);
     for together in [false, true] {
         let case = if together { "same frame" } else { "committed" };
         let rig = Rig::new();
@@ -448,6 +469,7 @@ fn the_shard_does_not_move_through_an_equivocating_report() {
 /// which carries nothing of the shard.
 #[test]
 fn a_header_execution_accepted_moves_the_shard_by_the_next_global_frame() {
+    let _strict = StrictVouch::from(0);
     let rig = Rig::new();
     let pipeline = rig.pipeline();
     let parent = rig.publish_through(&pipeline, 2);
@@ -561,6 +583,7 @@ fn a_drained_report_counts_against_the_later_headers() {
 /// would freeze a shard GLOBAL goes on rewarding.
 #[test]
 fn a_shard_follows_the_header_global_accepts_after_a_refused_one() {
+    let _strict = StrictVouch::from(0);
     let rig = Rig::new();
     let pipeline = rig.pipeline();
     let parent = rig.publish_through(&pipeline, 2);
@@ -589,6 +612,7 @@ fn a_shard_follows_the_header_global_accepts_after_a_refused_one() {
 /// bytes execution refuses, and asks for no body of it.
 #[test]
 fn a_voter_refuses_a_certified_header_with_malformed_relays() {
+    let _strict = StrictVouch::from(0);
     type Edit = fn(&mut FrameHeader);
     let cases: [(&str, Edit); 4] = [
         ("settlement relay", malformed_settlements),
@@ -629,7 +653,7 @@ fn a_voter_refuses_a_certified_header_with_malformed_relays() {
 }
 
 /// The highest frame of the rig's session that GLOBAL execution committed.
-fn executed_tip(rig: &Rig) -> Option<u64> {
+pub(super) fn executed_tip(rig: &Rig) -> Option<u64> {
     let state = HypergraphState::new(rig.crdt.clone());
     let id = rig.session.id().unwrap();
     let tip = quil_execution::global_intrinsic::handoff::session_tip(&state, &id).unwrap();
@@ -643,6 +667,7 @@ fn executed_tip(rig: &Rig) -> Option<u64> {
 /// its message may still count as processed.
 #[test]
 fn finalization_skips_a_malformed_relay_and_leaves_the_shard_unmoved() {
+    let _strict = StrictVouch::from(0);
     type Edit = fn(&mut FrameHeader);
     let cases: [(&str, Edit); 4] = [
         ("settlement relay", malformed_settlements),

@@ -2654,28 +2654,34 @@ fn sequenced_ingest_hook(
             prover_registry.as_ref(),
         );
         // The previous frame's held headers have been executed or refused.
+        // One below the strict vouch frame held none.
         let previous = frame_number.saturating_sub(1);
-        let cursor = crdt
-            .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key())
-            .ok();
-        let height = |address: &[u8]| {
-            quil_engine::archive_ingest::lock_ingest(ingest).materialized_height(address)
-        };
-        match clock.get_global_clock_frame(previous) {
-            Ok(executed) => {
-                for header in accepted_shard_headers(&executed, clock.as_ref(), &state, height)? {
-                    vouched
-                        .entry(header.address.clone())
-                        .or_default()
-                        .insert(header.frame_number, header);
+        if strict_vouch_at(previous) {
+            let cursor = crdt
+                .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key())
+                .ok();
+            let height = |address: &[u8]| {
+                quil_engine::archive_ingest::lock_ingest(ingest).materialized_height(address)
+            };
+            match clock.get_global_clock_frame(previous) {
+                Ok(executed) => {
+                    let (accepted, anchors) =
+                        accepted_shard_headers(&executed, clock.as_ref(), &state, height)?;
+                    unheld_anchors.extend(anchors);
+                    for header in accepted {
+                        vouched
+                            .entry(header.address.clone())
+                            .or_default()
+                            .insert(header.frame_number, header);
+                    }
                 }
+                // Which of its headers were held is unknown without the
+                // record: waited for, like a header's anchor.
+                Err(_) if previous > 0 && cursor == Some(previous) => {
+                    unheld_anchors.insert(previous);
+                }
+                Err(_) => {}
             }
-            // Which of its headers were held is unknown without the record:
-            // waited for, like a header's anchor.
-            Err(_) if previous > 0 && cursor == Some(previous) => {
-                unheld_anchors.insert(previous);
-            }
-            Err(_) => {}
         }
         let vouch = sequencing.elapsed();
         // Verify the frames' confidential proofs before taking the ingest:
@@ -2828,6 +2834,13 @@ fn sequenced_ingest_hook(
     quil_engine::global_finalization::SequencedIngest::new(sequence)
 }
 
+/// Whether the headers GLOBAL frame `frame_number` carries are vouched for
+/// only as execution judges them
+/// ([`quil_execution::global_intrinsic::handoff::strict_vouch_frame`]).
+fn strict_vouch_at(frame_number: u64) -> bool {
+    frame_number >= quil_execution::global_intrinsic::handoff::strict_vouch_frame()
+}
+
 /// What a GLOBAL frame's shard headers require before it executes.
 struct VouchedHeaders {
     /// Per shard: the headers vouched for, by frame number. The highest is
@@ -2956,60 +2969,94 @@ fn held_reports(
     held
 }
 
+/// The authorized session whose certificate `op` carries, read as history:
+/// its session may have sealed since. `None` for a legacy certificate, and
+/// for one that does not verify.
+fn certifying_session(
+    state: &quil_execution::hypergraph_state::HypergraphState,
+    op: &quil_execution::global_intrinsic::frame_header::FrameHeader,
+) -> quil_types::error::Result<Option<quil_cw_consensus::handoff::Session>> {
+    use quil_execution::global_intrinsic::handoff::frames;
+    let Some(certificate) =
+        quil_cw_consensus::app_cert::unwrap_cert_from_header(&op.public_key_signature_bls48581)
+    else {
+        return Ok(None);
+    };
+    let claim = frames::FrameClaim {
+        filter: &op.address,
+        frame: op.frame_number,
+        view: op.rank,
+        parent: &op.parent_selector,
+        digest: quil_crypto::poseidon::hash_bytes_to_32(&op.output)?,
+    };
+    match frames::verify_history(state, &claim, certificate) {
+        Ok(verified) => Ok(verified.map(|verified| verified.session)),
+        Err(quil_types::error::QuilError::InvalidSignature(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The headers of `executed`, the GLOBAL frame `state` was last committed at,
 /// that report, that this archive has not materialized their shard through
-/// (`height`) and that execution accepted: the session's executed tip is that
-/// very frame. They were held before it executed ([`held_reports`]); every
-/// other such header execution refused, or a later frame of its shard covers
-/// it. So a hold ends with the next GLOBAL frame, whatever that one carries.
+/// (`height`) and that execution went through: the session's executed tip is
+/// that very frame, or a later one, which a later header or a seal's drain
+/// left. They were held before it executed ([`held_reports`]); every other
+/// such header execution refused. So a hold ends with the next GLOBAL frame,
+/// whatever that one carries, also when the shard never has another header.
+/// With them the anchors this archive lacks (it took this state from a peer):
+/// without one a header cannot be told from a rewritten copy.
 fn accepted_shard_headers(
     executed: &quil_types::proto::global::GlobalFrame,
     clock: &dyn quil_types::store::ClockStore,
     state: &quil_execution::hypergraph_state::HypergraphState,
     height: impl Fn(&[u8]) -> quil_types::error::Result<u64>,
-) -> quil_types::error::Result<Vec<quil_types::proto::global::FrameHeader>> {
-    use quil_cw_consensus::app_cert;
+) -> quil_types::error::Result<(
+    Vec<quil_types::proto::global::FrameHeader>,
+    std::collections::BTreeSet<u64>,
+)> {
     use quil_execution::global_intrinsic::{conversions, handoff, intrinsic::GlobalIntrinsic};
     let number = executed.header.as_ref().map_or(0, |h| h.frame_number);
     let mut accepted = Vec::new();
+    let mut unheld_anchors = std::collections::BTreeSet::new();
     for header in shard_headers(executed) {
         if header.accumulator.is_empty() || header.frame_number <= height(&header.address)? {
             continue;
         }
-        let Some(generation) = header
-            .public_key_signature_bls48581
-            .as_ref()
-            .and_then(|signature| app_cert::unwrap_cert_from_header(&signature.signature))
-            .and_then(app_cert::unverified_finalization_epoch)
-        else {
-            continue;
-        };
-        let Some(session) = handoff::session_at_generation(state, &header.address, generation)?
-        else {
+        let op = conversions::frame_header_from_proto(header);
+        let Some(session) = certifying_session(state, &op)? else {
             continue;
         };
         let Some(tip) = handoff::session_tip(state, &session.id()?)? else {
             continue;
         };
-        // The output names the frame; the check binds this copy's other
-        // fields to it.
-        let op = conversions::frame_header_from_proto(header);
-        if tip.frame == header.frame_number
-            && tip.digest == quil_crypto::poseidon::hash_bytes_to_32(&header.output)?
-            && GlobalIntrinsic::check_anchor_and_output(Some(clock), number, &op).is_ok()
-        {
-            accepted.push(header.clone());
+        // A session finalizes one frame of each number, so a tip above this
+        // one's is built on it.
+        let executed = tip.frame > header.frame_number
+            || (tip.frame == header.frame_number
+                && tip.digest == quil_crypto::poseidon::hash_bytes_to_32(&header.output)?);
+        if !executed {
+            continue;
+        }
+        // The certificate names the output; the check binds this copy's
+        // other fields to it.
+        match GlobalIntrinsic::check_anchor_and_output(Some(clock), number, &op) {
+            Ok(()) => accepted.push(header.clone()),
+            Err(error) if error.is_execution_unavailable() => {
+                unheld_anchors.insert(op.global_frame_number);
+            }
+            Err(_) => {}
         }
     }
-    Ok(accepted)
+    Ok((accepted, unheld_anchors))
 }
 
 /// The headers `frame` vouches for: each passes [`vouch_shard_header`]. The
 /// certificate signs only the view and the digest of the output, so a
 /// header's other fields, the frame number the hook waits for among them,
 /// count only once they reproduce that output: a rewritten copy of a genuine
-/// header, whose certificate still verifies, requires nothing. One whose
-/// report only execution can judge is held ([`held_reports`]).
+/// header, whose certificate still verifies, requires nothing. From the
+/// strict vouch frame ([`strict_vouch_at`]) one whose report only execution
+/// can judge is held ([`held_reports`]).
 fn vouched_shard_headers(
     frame: &quil_types::proto::global::GlobalFrame,
     frame_number: u64,
@@ -3025,6 +3072,7 @@ fn vouched_shard_headers(
         held: Default::default(),
     };
     let headers: Vec<&quil_types::proto::global::FrameHeader> = shard_headers(frame).collect();
+    let strict = strict_vouch_at(frame_number);
     // Each check only reads (the clock, committed state, the registry) and
     // verifies a certificate, so the frame's headers are checked at once;
     // their verdicts are taken in the frame's order, as one by one.
@@ -3038,11 +3086,25 @@ fn vouched_shard_headers(
                 state,
                 frame_prover,
                 prover_registry,
+                strict,
             )
         })
         .collect();
-    let mut held = held_reports(frame, frame_number, state, |position| {
-        matches!(verdicts[position], HeaderVouch::Refused(_))
+    let mut held = if strict {
+        held_reports(frame, frame_number, state, |position| {
+            matches!(verdicts[position], HeaderVouch::Refused(_))
+        })
+    } else {
+        Default::default()
+    };
+    // Only a session records what execution accepted, so a legacy header's
+    // hold could not be ended: it moves its shard, as below the strict vouch
+    // frame. Mainnet accepts none from the committee-handoff flag day.
+    held.retain(|&position, _| {
+        let op = quil_execution::global_intrinsic::conversions::frame_header_from_proto(
+            headers[position],
+        );
+        !matches!(certifying_session(state, &op), Ok(None))
     });
     for (position, (header, verdict)) in headers.into_iter().zip(verdicts).enumerate() {
         match verdict {
@@ -3074,7 +3136,8 @@ fn vouched_shard_headers(
 /// it carries ([`vouch_shard_header`]).
 #[derive(Debug)]
 enum HeaderVouch {
-    /// Its anchor, output, certificate, relays and report all check.
+    /// Its anchor, output and certificate check, and from the strict vouch
+    /// frame its relays and report.
     Vouched,
     /// Its anchor, inside the frame's window, is missing from this node's
     /// clock: not judged yet.
@@ -3092,7 +3155,8 @@ enum HeaderVouch {
 /// report the header carries ([`verify_header_relays`]), its storage
 /// attestation bytes ([`GlobalIntrinsic::decode_storage_attestation`]) and
 /// what committed state refuses of its report whatever the frame executes
-/// before it ([`refuse_header_report`]). A header whose fee
+/// before it ([`refuse_header_report`]), these three only if `strict`
+/// ([`strict_vouch_at`]). A header whose fee
 /// vote is out of bounds is refused by the first: execution only fences its
 /// session and executes nothing of the frame. A GLOBAL voter applies the same
 /// check before it asks for a header's bodies ([`shard_body_fetch`]), so a
@@ -3109,6 +3173,7 @@ fn vouch_shard_header(
     state: &quil_execution::hypergraph_state::HypergraphState,
     frame_prover: &dyn quil_types::crypto::FrameProver,
     prover_registry: &quil_execution::SharedProverRegistry,
+    strict: bool,
 ) -> HeaderVouch {
     use quil_execution::global_intrinsic::{
         conversions, intrinsic::GlobalIntrinsic, prover_shard_update,
@@ -3140,6 +3205,9 @@ fn vouch_shard_header(
             return HeaderVouch::Unavailable(error.to_string());
         }
         Err(error) => return HeaderVouch::Refused(error.to_string()),
+    }
+    if !strict {
+        return HeaderVouch::Vouched;
     }
     let judged = prover_shard_update::verify_header_relays(frame_number, &op)
         .and_then(|()| GlobalIntrinsic::decode_storage_attestation(&op).map(drop))
@@ -3343,6 +3411,7 @@ fn live_header_judge(
             &quil_execution::hypergraph_state::HypergraphState::new(crdt.clone()),
             frame_prover.as_ref(),
             &prover_registry,
+            strict_vouch_at(frame_number),
         );
         let executed = crdt
             .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key())
@@ -6858,6 +6927,9 @@ mod fh_r1_tests;
 #[cfg(test)]
 #[path = "archive_sync_fh_r2_tests.rs"]
 mod fh_r2_tests;
+#[cfg(test)]
+#[path = "archive_sync_strict_vouch_tests.rs"]
+mod strict_vouch_tests;
 
 #[cfg(test)]
 mod bootstrap_sync_tests {
