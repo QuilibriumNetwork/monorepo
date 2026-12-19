@@ -97,6 +97,9 @@ pub(crate) struct DatabaseInner {
     uncaptured: Mutex<Option<UncapturedWatchedWrite>>,
     /// How long this store's writes took ([`CoordinatedDb::take_write_times`]).
     times: WriteTimes,
+    /// What [`CoordinatedDb::holding`] was given, dropped once `db` is
+    /// closed.
+    _held: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -173,7 +176,7 @@ impl UncapturedWatchedWrite {
 }
 
 /// [`DatabaseInner::sized_files`]: the default column family's table files
-/// and each other column family's bytes.
+/// and the bytes of its blob files and of each other column family.
 pub(crate) type SizedFiles = (Vec<rocksdb::LiveFile>, Vec<(&'static str, u64)>);
 
 impl DatabaseInner {
@@ -183,14 +186,22 @@ impl DatabaseInner {
     }
 
     /// The default column family's table files, from RocksDB's file
-    /// metadata (no scan), and what each other column family's files take
-    /// ([`FileBytes::total`]); `None` when either cannot be read.
+    /// metadata (no scan), then what its blob files take as `blobs`
+    /// (RocksDB gives no key range for them) and what each other column
+    /// family's files take ([`FileBytes::total`]); `None` when any cannot
+    /// be read.
     pub(crate) fn sized_files(&self) -> Option<SizedFiles> {
         let files = self.db.live_files().ok()?;
-        let families = FAMILIES
-            .iter()
-            .filter_map(|name| Some((*name, self.db.cf_handle(name)?)))
-            .map(|(name, family)| Some((name, family_file_bytes(&self.db, Some(family))?.total())))
+        let blobs = family_file_bytes(&self.db, None)?.blobs;
+        let families = std::iter::once(Some(("blobs", blobs)))
+            .chain(
+                FAMILIES
+                    .iter()
+                    .filter_map(|name| Some((*name, self.db.cf_handle(name)?)))
+                    .map(|(name, family)| {
+                        Some((name, family_file_bytes(&self.db, Some(family))?.total()))
+                    }),
+            )
             .collect::<Option<Vec<_>>>()?;
         let default = files
             .into_iter()
@@ -201,8 +212,9 @@ impl DatabaseInner {
 }
 
 /// The column family in which a worker's store keeps its replica chunks,
-/// beside the default one holding the rest: the one family with blob
-/// files, so what they hold and free is the chunks'.
+/// beside the default one holding the rest: the one family of that store
+/// with blob files, so what they hold and free is the chunks'. A master's
+/// store has no such family and keeps blob files in its default one.
 pub const REPLICA_CHUNKS_FAMILY: &str = "replica_chunks";
 
 /// The column families a store may hold beside the default one.
@@ -236,7 +248,8 @@ pub struct FileBytes {
     /// Its table files, those only an older version still reads included.
     pub tables: u64,
     /// Its blob files, those only an older version still reads included:
-    /// the replica chunks a worker's store keeps beside its table files.
+    /// the replica chunks a worker's store keeps beside its table files, or
+    /// a master's GLOBAL request bodies.
     pub blobs: u64,
     /// Of those, the live version's blob files.
     pub live_blobs: u64,
@@ -885,7 +898,13 @@ impl CoordinatedDb {
     }
 
     pub fn new(db: DB) -> Self {
-        Self::open(db, None)
+        Self::open(db, None, None)
+    }
+
+    /// [`Self::new`], keeping `held`, which `db` reads through, until the
+    /// last handle has closed `db`.
+    pub fn holding(db: DB, held: Box<dyn std::any::Any + Send + Sync>) -> Self {
+        Self::open(db, None, Some(held))
     }
 
     /// Also record the last write that may have written a key under one of
@@ -893,10 +912,14 @@ impl CoordinatedDb {
     /// [`CapturePoint`](quil_types::store::CapturePoint)). Every batch is
     /// parsed; one that cannot be fully accounted for counts as such a write.
     pub fn with_watched_prefixes(db: DB, prefixes: Vec<Vec<u8>>) -> Self {
-        Self::open(db, Some(prefixes))
+        Self::open(db, Some(prefixes), None)
     }
 
-    fn open(db: DB, watched: Option<Vec<Vec<u8>>>) -> Self {
+    fn open(
+        db: DB,
+        watched: Option<Vec<Vec<u8>>>,
+        held: Option<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
         wait_at_exit();
         let general = db.latest_sequence_number();
         let state = Arc::new(StoreState::new(db.path().to_path_buf()));
@@ -918,6 +941,7 @@ impl CoordinatedDb {
             watched_now: AtomicU64::new(general),
             uncaptured: Mutex::new(None),
             times: WriteTimes::default(),
+            _held: held,
         });
         let mut open = OPEN_STORES.lock().unwrap_or_else(PoisonError::into_inner);
         open.retain(|store| store.strong_count() > 0);

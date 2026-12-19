@@ -9,6 +9,7 @@ mod hypergraph;
 pub mod import;
 mod key;
 pub mod large_vertex_index;
+mod live_view;
 pub mod migration;
 pub mod open_files;
 mod overlay;
