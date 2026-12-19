@@ -4055,6 +4055,62 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// A seal shares the sealed bodies and the notarized path with data
+    /// frames; reading one there is no refused frame, so it neither counts
+    /// nor takes the refusal line a peer's oversized frame needs.
+    #[test]
+    fn a_held_seal_is_no_refused_frame() {
+        use quil_cw_consensus::handoff::Checkpoint;
+        let seal = Seal {
+            request: [1; 32],
+            session: [2; 32],
+            view: 9,
+            checkpoint: Checkpoint {
+                frame: 6,
+                view: 7,
+                digest: [3; 32],
+                state_roots: [[4; 32]; 4],
+                history_root: [5; 32],
+            },
+        };
+        let directory = sealed_bodies_test_dir("held-seal");
+        let bodies = SealedBodies::open(directory.clone()).unwrap();
+        let seal_digest = digest_from_identity(seal.digest());
+        bodies.persist(&seal_digest, &seal.encode()).unwrap();
+        let frame = finalized_test_frame(5);
+        bodies
+            .persist(
+                &app_frame_digest(&frame).unwrap(),
+                &encode_app_frame(&frame),
+            )
+            .unwrap();
+        let notarized = Arc::new(Mutex::new(0usize));
+        let finalizer = AppSeamFinalizer::new(
+            Arc::new({
+                let notarized = notarized.clone();
+                move |_| *notarized.lock().unwrap() += 1
+            }),
+            Arc::new(|_, _, _, _| true),
+            BlockStore::new(),
+            vec![1; 32],
+        );
+        let before = crate::frame_bound::refused_here();
+        bodies.prune_through(6);
+        finalizer.on_notarized(9, seal_digest, Some(seal.encode()));
+        assert_eq!(
+            crate::frame_bound::refused_here(),
+            before,
+            "a seal is no refused frame"
+        );
+        assert_eq!(*notarized.lock().unwrap(), 0, "a seal is no data frame");
+        assert_eq!(
+            bodies.load().unwrap(),
+            vec![(seal_digest, seal.encode())],
+            "the data frame is pruned, the seal is kept"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     fn sealed_bodies_test_dir(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "quil-sealed-{tag}-{}-{:?}",
