@@ -587,11 +587,13 @@ fn node_build(report: &HealthReport) -> String {
 }
 
 /// A worker's BUILD cell: the build it reports, the node's (`node`) when
-/// it reports that one, `unknown` when the report names none.
-fn build_cell(worker: &WorkerHealth, node: &str) -> String {
+/// it reports that one, `withheld` when the grant does not share it
+/// (`withheld`), `unknown` when the report names none.
+fn build_cell(worker: &WorkerHealth, node: &str, withheld: bool) -> String {
     match (&worker.build, worker.build_is_node) {
         (Some(build), _) => worker_build(build),
         (None, true) => node.into(),
+        (None, false) if withheld => "withheld".into(),
         (None, false) => "unknown".into(),
     }
 }
@@ -690,7 +692,7 @@ fn join_reason(worker: &WorkerHealth) -> Option<String> {
     }
 }
 
-fn row(worker: &WorkerHealth, now: u64, node: &str) -> [String; 12] {
+fn row(worker: &WorkerHealth, now: u64, node: &str, build_withheld: bool) -> [String; 12] {
     let blocker = Blocker::try_from(worker.blocker).map_or("unrecognized", diag::blocker_text);
     let waiting = worker.phase == Phase::Waiting as i32;
     let mut reason = match (join_reason(worker), worker.awaited_frame) {
@@ -735,7 +737,7 @@ fn row(worker: &WorkerHealth, now: u64, node: &str) -> [String; 12] {
             .map_or_else(|| "-".into(), |generation| format!("g{generation}")),
         age(worker.last_advance_unix_ms, now).into(),
         seal,
-        build_cell(worker, node),
+        build_cell(worker, node, build_withheld),
         if worker.filter.is_empty() {
             "-".into()
         } else {
@@ -913,11 +915,16 @@ fn machine_line(machine: Option<&Machine>) -> Option<String> {
 /// worker.
 /// The node's health conditions, one `[HH:MM:SS UTC] <LEVEL> <text>` line
 /// each with its scope and next check under it, and the kinds it judged
-/// without fresh observations; a node that predates them says so.
-fn health_lines(health: Option<&HealthConditions>) -> String {
+/// without fresh observations; it says when the grant does not share them
+/// (`withheld`) or the node predates them.
+fn health_lines(health: Option<&HealthConditions>, withheld: bool) -> String {
     use quil_rpc::health_conditions as hc;
     let Some(health) = health else {
-        return "Health conditions: not reported by this node version.\n".into();
+        return match withheld {
+            true => "Health conditions: withheld from this grant.\n",
+            false => "Health conditions: not reported by this node version.\n",
+        }
+        .into();
     };
     let mut out = String::new();
     for c in &health.conditions {
@@ -960,10 +967,12 @@ fn health_lines(health: Option<&HealthConditions>) -> String {
 
 /// The report's source commit, its first 4 bytes: `commit 0123abcd`,
 /// `+dirty` appended when tracked files differed from it; `commit unknown`
-/// when the node's build could not read one, `commit not reported` from
-/// nodes that predate the field.
-fn commit_label(report: &HealthReport) -> String {
+/// when the node's build could not read one, `commit withheld` when the
+/// grant does not share it (`withheld`), `commit not reported` from nodes
+/// that predate the field.
+fn commit_label(report: &HealthReport, withheld: bool) -> String {
     match report.build_commit.as_deref() {
+        None if withheld => "commit withheld".to_string(),
         None => "commit not reported".to_string(),
         Some([]) => "commit unknown".to_string(),
         Some(id) => {
@@ -973,7 +982,18 @@ fn commit_label(report: &HealthReport) -> String {
     }
 }
 
+/// The field groups the node withheld from this report by its grant's
+/// consent level; none from the node's own request, or from nodes that
+/// do not say the level.
+fn withheld_groups(report: &HealthReport) -> Vec<&'static str> {
+    report.consent_level.map_or_else(Vec::new, |level| {
+        super::diagnostics_grants::groups_withheld(level, report.consent_levels)
+    })
+}
+
 pub(crate) fn render_report(target: &str, report: &HealthReport) -> String {
+    let withheld = withheld_groups(report);
+    let withholds = |group: &str| withheld.contains(&group);
     let mut out = String::new();
     let build = report
         .build_fingerprint
@@ -996,10 +1016,17 @@ pub(crate) fn render_report(target: &str, report: &HealthReport) -> String {
         out,
         "Health report of {target}: release {}, build {build}, {}, GLOBAL head frame {}; {} workers{configured}{omitted}.",
         release(report),
-        commit_label(report),
+        commit_label(report, withholds("source commit")),
         report.global_head_frame,
         report.workers.len()
     );
+    // What the grant does not share, and who can change that.
+    if let Some(groups) = super::diagnostics_grants::groups_text(&withheld) {
+        let _ = writeln!(
+            out,
+            "{target} shares no {groups} with this grant until its operator allows this peer again."
+        );
+    }
     // A verdict the node also reports as a condition prints once, there.
     let has_condition = |kind: ConditionKind| {
         report
@@ -1021,16 +1048,17 @@ pub(crate) fn render_report(target: &str, report: &HealthReport) -> String {
     if let Some(line) = machine_line(report.machine.as_ref()) {
         let _ = writeln!(out, "{line}");
     }
-    out += &health_lines(report.health.as_ref());
+    out += &health_lines(report.health.as_ref(), withholds("health conditions"));
     if report.workers.is_empty() {
         let _ = writeln!(out, "No data workers reported.");
         return out;
     }
     let node = node_build(report);
+    let build_withheld = withholds("worker build");
     let rows: Vec<[String; 12]> = report
         .workers
         .iter()
-        .map(|w| row(w, report.generated_unix_ms, &node))
+        .map(|w| row(w, report.generated_unix_ms, &node, build_withheld))
         .collect();
     let mut widths = COLUMNS.map(|(title, _)| title.len());
     for row in &rows {
@@ -1239,6 +1267,8 @@ mod tests {
             machine: None,
             build_commit: None,
             build_dirty: false,
+            consent_level: None,
+            consent_levels: 0,
         }
     }
 
@@ -1922,7 +1952,7 @@ CORE  ALLOC  PHASE    REASON             LOCAL  COMMITTEE  GEN  ADVANCE  SEAL   
             ..Default::default()
         };
         assert_eq!(
-            build_cell(&worker, "node"),
+            build_cell(&worker, "node", false),
             "2.1.0.26.3 0123abcd+dirty",
             "worker_build_text"
         );

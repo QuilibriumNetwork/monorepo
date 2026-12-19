@@ -420,6 +420,11 @@ pub fn build_report(
     requester: Requester,
 ) -> HealthReport {
     let own = quil_engine::worker_execution::own_build();
+    // The level of a peer's grant; the node itself is withheld nothing.
+    let consent = match requester {
+        Requester::Own => None,
+        Requester::Peer(_, consent) => Some(consent),
+    };
     let mut report = HealthReport {
         schema: SCHEMA,
         version: own.version,
@@ -435,6 +440,9 @@ pub fn build_report(
         machine: inputs.machine,
         build_commit: quil_engine::worker_execution::build_commit_recorded().then_some(own.commit),
         build_dirty: own.dirty,
+        // What a peer's grant withholds, so its client says so.
+        consent_level: consent,
+        consent_levels: quil_config::HEALTH_REPORT_CONSENT,
         // Before the workers, within half the size bound; a peer gets no
         // kind local to this node.
         health: inputs
@@ -449,10 +457,6 @@ pub fn build_report(
     };
     // Before the size bound: a withheld field takes no room. A peer's
     // workers are withheld one by one below, as each is added.
-    let consent = match requester {
-        Requester::Own => None,
-        Requester::Peer(_, consent) => Some(consent),
-    };
     if let Some(consent) = consent {
         withhold_unconsented(&mut report, consent);
     }
@@ -514,6 +518,10 @@ pub fn withhold_unconsented(report: &mut HealthReport, level: u32) {
         machine,
         build_commit,
         build_dirty,
+        // The grant's own level and the levels known: they say what was
+        // withheld, never withheld themselves.
+        consent_level: _,
+        consent_levels: _,
     } = report;
     // 0: what the first `allow` listed, and grants that record no level.
     withhold_below(0, level, schema);
@@ -1198,6 +1206,31 @@ mod tests {
                     (Some(vec![0x34; 20]), true)
                 ),
                 "REPORT-COMMIT {requester:?}"
+            );
+        }
+    }
+
+    /// A peer's report says its grant's consent level and the levels this
+    /// node knows, so its client can say what was withheld; the node's own
+    /// request withholds nothing and says no level.
+    #[test]
+    fn a_peer_report_says_its_grants_consent_level() {
+        for (requester, level) in [
+            (Requester::Own, None),
+            (
+                Requester::Peer(peer(), HEALTH_REPORT_CONSENT_UNRECORDED),
+                Some(0),
+            ),
+            (
+                Requester::Peer(peer(), HEALTH_REPORT_CONSENT),
+                Some(HEALTH_REPORT_CONSENT),
+            ),
+        ] {
+            let report = build_report(&HealthInputs::default(), &[], 1, requester);
+            assert_eq!(
+                (report.consent_level, report.consent_levels),
+                (level, HEALTH_REPORT_CONSENT),
+                "REPORT-CONSENT {requester:?}"
             );
         }
     }
