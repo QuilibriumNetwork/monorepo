@@ -15,6 +15,8 @@ mod fh_anchor_repro_tests;
 mod finalization_tests;
 #[path = "frame_materializer_pipeline_tests.rs"]
 mod pipeline_tests;
+#[path = "frame_materializer_trial_stop_tests.rs"]
+mod trial_stop_tests;
 
 // Structure-only VDF service: these tests exercise actual state execution and
 // the consensus adapter, not the cryptographic VDF implementation.
@@ -219,17 +221,20 @@ impl Rig {
             GlobalFrameVerifier::new(prover)
                 .with_global_committee(vec![signer.public_key().to_vec()]),
         );
-        let executor = Arc::new(GlobalParentExecutor::new(
-            source.clone(),
-            leader.clone(),
-            0,
-            0,
-            genesis,
-            GlobalParentLimits {
-                branch: limits(),
-                ..GlobalParentLimits::default()
-            },
-        ));
+        let executor = Arc::new(
+            GlobalParentExecutor::new(
+                source.clone(),
+                leader.clone(),
+                0,
+                0,
+                genesis,
+                GlobalParentLimits {
+                    branch: limits(),
+                    ..GlobalParentLimits::default()
+                },
+            )
+            .with_trial_clock(Arc::new(|| std::time::Duration::ZERO)),
+        );
         Self {
             db: fixture.db,
             source,
@@ -2431,8 +2436,17 @@ fn least_delta_cap(rig: &Rig, frames: &[&GlobalFrame]) -> usize {
 
 /// An executor over the rig whose per-frame delta byte cap is `cap`.
 fn capped_executor(rig: &Rig, cap: usize) -> GlobalParentExecutor {
+    executor_within(rig, |overlay| overlay.max_delta_bytes = cap)
+}
+
+/// An executor over the rig whose per-frame overlay caps `lower` lowers.
+/// Its leader's trials take no time.
+fn executor_within(
+    rig: &Rig,
+    lower: impl FnOnce(&mut quil_forest::OverlayLimits),
+) -> GlobalParentExecutor {
     let mut branch = limits();
-    branch.execution.state.overlay.max_delta_bytes = cap;
+    lower(&mut branch.execution.state.overlay);
     GlobalParentExecutor::new(
         rig.source.clone(),
         rig.leader.clone(),
@@ -2444,6 +2458,7 @@ fn capped_executor(rig: &Rig, cap: usize) -> GlobalParentExecutor {
             ..GlobalParentLimits::default()
         },
     )
+    .with_trial_clock(Arc::new(|| std::time::Duration::ZERO))
 }
 
 /// GLOBAL halted at a certified frame no member could execute as a parent:
@@ -2572,6 +2587,338 @@ fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
         vec![raw],
         "and rides a proposal it fits"
     );
+}
+
+/// A rig whose genesis pays for each of `bundles`, and those bundles as
+/// its mempool takes them. A bundle is the lengths of its deploys' names.
+fn rig_with_paid_bundles(bundles: &[&[usize]]) -> (Rig, Vec<Vec<u8>>) {
+    let own: Vec<_> = (0..bundles.len()).collect();
+    rig_with_bundles_paid_by(bundles, &own)
+}
+
+/// [`rig_with_paid_bundles`], bundle `at` paid by the settlement record
+/// `receipts[at]`, pre-funded where bundles share it.
+fn rig_with_bundles_paid_by(bundles: &[&[usize]], receipts: &[usize]) -> (Rig, Vec<Vec<u8>>) {
+    let claimant = quil_crypto::FalconSigner::generate();
+    let paid: Vec<PaidDeploy> = bundles
+        .iter()
+        .enumerate()
+        .map(|(at, names)| {
+            let deploys: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(nth, length)| {
+                    let mut name = format!("bundle {at} deploy {nth} ").into_bytes();
+                    name.resize(name.len().max(*length), b'n');
+                    let config = quil_execution::token_intrinsic::config::TokenConfiguration {
+                        behavior: quil_execution::token_intrinsic::constants::DIVISIBLE as u32,
+                        name,
+                        owner_public_key: vec![1; 32],
+                        ..Default::default()
+                    };
+                    quil_execution::token_intrinsic::TokenDeploy {
+                        config: config.to_canonical_bytes().unwrap(),
+                        rdf_schema: Vec::new(),
+                    }
+                })
+                .collect();
+            let paid = PaidDeploy::paying(&deploys, [0x60 + receipts[at] as u8; 32]);
+            let citing = receipts.iter().filter(|r| **r == receipts[at]).count();
+            if citing > 1 {
+                paid.prefunded_by(&claimant)
+            } else {
+                paid
+            }
+        })
+        .collect();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let fixture = Fixture::seeded(Some(signer.public_key()), |crdt| {
+        paid.iter().for_each(|paid| paid.seed(crdt))
+    });
+    let rig = Rig::over(signer, fixture);
+    let root: [u8; 32] = rig
+        .clock
+        .get_global_clock_frame(0)
+        .unwrap()
+        .header
+        .unwrap()
+        .prover_tree_commitment
+        .try_into()
+        .unwrap();
+    let raw = paid
+        .iter()
+        .map(|paid| canonical_bundle(&paid.bundle(&rig.source.hypergraph, root)))
+        .collect();
+    (rig, raw)
+}
+
+/// What executing `frame` on `parent` adds to a branch: delta bytes and
+/// entries. Every message it carries must change state.
+#[track_caller]
+fn writes_of(rig: &Rig, parent: &GlobalFrame, frame: &GlobalFrame) -> (usize, usize) {
+    let mut wide = limits();
+    wide.execution.state.overlay.max_delta_bytes = 1 << 30;
+    wide.execution.state.overlay.max_delta_entries = 10_000_000;
+    let mut branch = rig.source.capture_execution_branch(wide).unwrap();
+    let mut execute = |frame: &GlobalFrame| {
+        let clock = branch.execution().clock_store().clone();
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        let result = branch.materialize(frame).unwrap();
+        (branch.storage_usage(), result.processed)
+    };
+    let (before, _) = execute(parent);
+    let (after, processed) = execute(frame);
+    let outcomes = branch
+        .execution()
+        .clock_store()
+        .get_global_clock_frame_outcomes(frame.header.as_ref().unwrap().frame_number)
+        .unwrap();
+    let refused: Vec<_> = outcomes
+        .iter()
+        .enumerate()
+        .filter(|(_, outcome)| !outcome.error.is_empty())
+        .map(|(at, outcome)| format!("message {at}: {}", outcome.error))
+        .collect();
+    assert_eq!(
+        processed,
+        frame.requests.len(),
+        "every message executes; refused: {refused:?}"
+    );
+    (
+        after.delta_bytes - before.delta_bytes,
+        after.delta_entries - before.delta_entries,
+    )
+}
+
+/// Whether a member under `executor`'s caps can execute `frame` as a
+/// parent, once it is a candidate.
+fn executes_as_parent(
+    rig: &Rig,
+    executor: &GlobalParentExecutor,
+    frame: &GlobalFrame,
+) -> std::result::Result<(), String> {
+    rig.put(frame);
+    let header = frame.header.as_ref().unwrap();
+    let context = ProposalContext {
+        epoch: 0,
+        view: header.rank + 1,
+        parent_view: header.rank,
+        parent: id(frame),
+        leader: None,
+    };
+    executor
+        .prepare(
+            context,
+            header.frame_number,
+            &rig.blocks,
+            &rig.verifier,
+            false,
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// A message whose writes alone pass one frame's budget, collected ahead
+/// of light ones: every proposal carries the light ones, and the heavy one
+/// stays pending. Cut by their count, the messages left after the trim
+/// were the heavy one again or none, at every proposal.
+#[test]
+fn a_message_past_the_write_budget_does_not_keep_the_light_ones_out() {
+    let (rig, raw) = rig_with_paid_bundles(&[&[400_000], &[0], &[0], &[0], &[0], &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for light in &raw[1..] {
+        assert!(rig.collector.add_message(1, light.clone()));
+    }
+    let light = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&light.requests), raw[1..].to_vec());
+    let (light_bytes, _) = writes_of(&rig, &parent, &light);
+    let cap = light_bytes.max(least_delta_cap(&rig, &[&parent])) * 3 / 2;
+
+    let (rig, raw) = rig_with_paid_bundles(&[&[400_000], &[0], &[0], &[0], &[0], &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), raw, "the heavy message is first");
+    let (full_bytes, _) = writes_of(&rig, &parent, &full);
+    eprintln!("REACH light {light_bytes}, with the heavy one {full_bytes}, cap {cap}");
+    assert!(full_bytes - light_bytes > cap, "it passes the cap alone");
+    let capped = Arc::new(capped_executor(&rig, cap));
+    for proposal in 0..3 {
+        let trimmed = proposed_frame(&rig, &capped, &parent);
+        eprintln!(
+            "REACH proposal {proposal} carries {}",
+            trimmed.requests.len()
+        );
+        assert_eq!(
+            carried(&trimmed.requests),
+            raw[1..].to_vec(),
+            "HEAVY-FIRST: a message past the budget kept the light ones out"
+        );
+        assert!(writes_of(&rig, &parent, &trimmed).0 <= cap);
+        executes_as_parent(&rig, &capped, &trimmed).unwrap();
+    }
+    assert_eq!(
+        rig.collector.collect_for_rank(1),
+        raw,
+        "the heavy message stays pending"
+    );
+}
+
+/// Two heavy messages paid by one settlement record: the trial refuses the
+/// second, which then writes nothing. Weighed by that, it took the place of
+/// the first in the proof that followed, ran, and emptied the proposal.
+#[test]
+fn a_message_refused_in_the_trial_is_not_weighed_as_light() {
+    let many = [0usize; 64];
+    let (rig, raw) = rig_with_bundles_paid_by(&[&[0], &[0], &[0], &many, &many], &[0, 1, 2, 3, 3]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let collect = |messages: &[Vec<u8>]| {
+        for message in messages {
+            assert!(rig.collector.add_message(1, message.clone()));
+        }
+        proposed_frame(&rig, &rig.executor, &parent)
+    };
+    let light = collect(&raw[..3]);
+    let one_heavy = collect(&raw[3..4]);
+    let full = collect(&raw[4..]);
+    assert_eq!(carried(&full.requests), raw);
+    let (light_bytes, _) = writes_of(&rig, &parent, &light);
+    let (heavy_bytes, _) = writes_of(&rig, &parent, &one_heavy);
+    let mut second = light.clone();
+    second.requests.push(full.requests[4].clone());
+    let (second_bytes, _) = writes_of(&rig, &parent, &second);
+    let cap = heavy_bytes / 2;
+    eprintln!("REACH light {light_bytes}, with either heavy one {heavy_bytes} and {second_bytes}, cap {cap}");
+    assert!(light_bytes * 2 < cap && second_bytes > cap);
+
+    let mut branch = rig.source.capture_execution_branch(limits()).unwrap();
+    for frame in [&parent, &full] {
+        let clock = branch.execution().clock_store().clone();
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        branch.materialize(frame).unwrap();
+    }
+    let refused: Vec<_> = branch.bundle_writes().iter().map(Option::is_none).collect();
+    assert_eq!(refused, [false, false, false, false, true]);
+
+    let capped = Arc::new(capped_executor(&rig, cap));
+    for _ in 0..3 {
+        let trimmed = proposed_frame(&rig, &capped, &parent);
+        assert_eq!(
+            carried(&trimmed.requests),
+            raw[..3].to_vec(),
+            "REFUSED-WEIGHT: a message the trial refused was weighed as light"
+        );
+    }
+    assert_eq!(rig.collector.collect_for_rank(1), raw, "both stay pending");
+}
+
+/// The same where the entry cap is the one passed, by a message of many
+/// small writes behind one of few large writes: the first is left out.
+#[test]
+fn a_message_past_the_entry_budget_is_left_out_before_one_of_more_bytes() {
+    let many = [0usize; 24];
+    let bundles: [&[usize]; 4] = [&[200_000], &many, &[0], &[0]];
+    let (rig, raw) = rig_with_paid_bundles(&bundles);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), raw);
+    let (_, entries) = writes_of(&rig, &parent, &full);
+    let cap = entries * 2 / 3;
+    let capped = Arc::new(executor_within(&rig, |overlay| {
+        overlay.max_delta_entries = cap
+    }));
+    let trimmed = proposed_frame(&rig, &capped, &parent);
+    let (_, kept) = writes_of(&rig, &parent, &trimmed);
+    eprintln!("REACH entries {entries}, cap {cap}, kept {kept}");
+    assert_eq!(
+        carried(&trimmed.requests),
+        vec![raw[0].clone(), raw[2].clone(), raw[3].clone()],
+        "ENTRY-WEIGHT: the messages were not weighed by the budget passed"
+    );
+    assert!(kept <= cap);
+}
+
+/// A message far past the budget, then one past it, then a light one. The
+/// trial ended at the first, so the second was weighed by its size alone,
+/// taken for one that fits, and the proposal went out empty.
+#[test]
+fn messages_behind_a_stopped_one_are_weighed_by_what_they_write() {
+    let (huge, heavy) = ([0usize; 400], [0usize; 12]);
+    let (rig, raw) = rig_with_paid_bundles(&[&huge, &heavy, &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, raw[2].clone()));
+    let light = proposed_frame(&rig, &rig.executor, &parent);
+    let (_, light_entries) = writes_of(&rig, &parent, &light);
+    for message in &raw[..2] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(full.requests.len(), 3);
+    let (_, entries) = writes_of(&rig, &parent, &full);
+    let mut two = full.clone();
+    two.requests
+        .retain(|request| carried(std::slice::from_ref(request))[0] != raw[0]);
+    let (_, two_entries) = writes_of(&rig, &parent, &two);
+    let cap = (light_entries + two_entries) / 2;
+    eprintln!(
+        "REACH entries: light {light_entries}, with the heavy {two_entries}, all {entries}, cap {cap}"
+    );
+    assert!(entries > cap * 32, "the huge one passes the trial's caps");
+    let capped = Arc::new(executor_within(&rig, |overlay| {
+        overlay.max_delta_entries = cap
+    }));
+    executes_as_parent(&rig, &capped, &parent).expect("the parent fits the cap");
+    let trimmed = proposed_frame(&rig, &capped, &parent);
+    assert_eq!(
+        carried(&trimmed.requests),
+        raw[2..].to_vec(),
+        "BEHIND-STOPPED: the light message was not proposed"
+    );
+}
+
+/// A frame whose execution a cap other than the delta's refuses (here one
+/// record's) is no more a parent members can execute than one past the
+/// delta cap: the leader proves it again without the message that did it.
+#[test]
+fn a_proposal_past_the_record_cap_is_trimmed_to_one_members_execute() {
+    let (rig, raw) = rig_with_paid_bundles(&[&[400_000], &[0], &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let capped = Arc::new(executor_within(&rig, |overlay| {
+        overlay.max_record_bytes = 200_000
+    }));
+    executes_as_parent(&rig, &capped, &parent).expect("the parent fits the record cap");
+    let proposed = proposed_frame(&rig, &capped, &parent);
+    let executed = executes_as_parent(&rig, &capped, &proposed);
+    eprintln!(
+        "REACH record cap: proposal carries {}, as a parent {executed:?}",
+        proposed.requests.len()
+    );
+    assert_eq!(
+        executed,
+        Ok(()),
+        "RECORD-CAP: a frame no member can execute as a parent was proposed"
+    );
+    assert!(!proposed.requests.is_empty());
+    assert!(!carried(&proposed.requests).contains(&raw[0]));
+    assert_eq!(rig.collector.collect_for_rank(1), raw);
 }
 
 fn certify(frame: &mut GlobalFrame, signer: &quil_crypto::FalconSigner, epoch: u64) {
@@ -3350,5 +3697,57 @@ fn a_branch_leader_takes_a_proof_its_base_applied_from_the_mempool() {
         rig.collector.total_pending(),
         0,
         "BRANCH-RELEASE: a proof of a seal the executed base applied stayed in the mempool"
+    );
+}
+
+/// A cap met while a message executes names that message, whose writes the
+/// trial could not measure; a frame that ends names none.
+#[test]
+fn a_stopped_execution_names_the_message_that_met_the_cap() {
+    let many = [0usize; 24];
+    let bundles: [&[usize]; 3] = [&[200_000], &many, &[0]];
+    let (rig, raw) = rig_with_paid_bundles(&bundles);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), raw);
+    let on_parent = |max_read_operations| {
+        let mut capped = limits();
+        capped.execution.state.overlay.max_read_operations = max_read_operations;
+        let mut branch = rig.source.capture_execution_branch(capped).unwrap();
+        let clock = branch.execution().clock_store().clone();
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(&parent, txn.as_ref()).unwrap();
+        clock.put_global_clock_frame(&full, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        branch.materialize(&parent).unwrap();
+        branch
+    };
+    let mut whole = on_parent(10_000_000);
+    let before = whole.storage_usage().read_operations;
+    whole.materialize(&full).unwrap();
+    assert_eq!(whole.stopped_at(full.requests.len()), None);
+    assert_eq!(whole.bundle_writes().len(), full.requests.len());
+    let reads = whole.storage_usage().read_operations - before;
+    // Execution reads as each message runs, the second one most; the flush
+    // at the frame's end reads too, and stops inside none.
+    let stops: Vec<_> = (1..16)
+        .map(|part| {
+            let mut branch = on_parent(before + reads * part / 16);
+            let error = branch.materialize(&full).unwrap_err().to_string();
+            assert!(error.contains(" limit"), "{error}");
+            let stopped = branch.stopped_at(full.requests.len());
+            if let Some(at) = stopped {
+                assert_eq!(branch.bundle_writes().len(), at);
+            }
+            stopped
+        })
+        .collect();
+    assert!(
+        stops.contains(&Some(1)),
+        "STOPPED-AT: no cap named the message that met it: {reads} reads, {stops:?}"
     );
 }

@@ -174,6 +174,34 @@ impl MaterializerBranch {
         self.execution.overlay().stats()
     }
 
+    /// The bundle, of `bundles`, whose execution ended the last frame's here
+    /// early.
+    pub(super) fn stopped_at(&self, bundles: usize) -> Option<usize> {
+        self.materializer
+            .bundle_marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            .checked_sub(1)
+            .filter(|&at| at < bundles)
+    }
+
+    /// What each bundle of the last frame executed here staged, in the
+    /// frame's order, for as many as its execution finished; `None` for one
+    /// it refused.
+    pub(super) fn bundle_writes(&self) -> Vec<Option<quil_hypergraph::StagedWrites>> {
+        self.materializer
+            .bundle_marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .windows(2)
+            .map(|marks| {
+                let ((before, refused), (after, refused_after)) = (marks[0], marks[1]);
+                (refused == refused_after).then(|| after.since(before))
+            })
+            .collect()
+    }
+
     pub fn metadata_usage(&self) -> MaterializerMetadataUsage {
         self.metadata
     }
@@ -234,6 +262,11 @@ impl MaterializerBranch {
                 "tentative frame must immediately follow its captured cursor",
             ));
         }
+        self.materializer
+            .bundle_marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let result = self.materializer.materialize(frame)?;
         self.check_open()?;
         let root: [u8; 32] = result

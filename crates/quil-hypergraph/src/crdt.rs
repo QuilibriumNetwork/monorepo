@@ -306,6 +306,50 @@ pub fn commit_lock_wait_on_this_thread() -> std::time::Duration {
     COMMIT_LOCK_WAIT.with(std::cell::Cell::get)
 }
 
+/// Mutations staged in a CRDT, and the bytes of their ids and values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagedWrites {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+impl StagedWrites {
+    /// What was staged since `earlier`.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            count: self.count.saturating_sub(earlier.count),
+            bytes: self.bytes.saturating_sub(earlier.bytes),
+        }
+    }
+}
+
+thread_local! {
+    static STAGED_WRITES: std::cell::Cell<StagedWrites> =
+        const { std::cell::Cell::new(StagedWrites { count: 0, bytes: 0 }) };
+}
+
+/// What this thread has staged, in total, in any CRDT. The difference across
+/// the execution of one message is what that message wrote.
+pub fn staged_writes_on_this_thread() -> StagedWrites {
+    STAGED_WRITES.with(std::cell::Cell::get)
+}
+
+fn note_staged_writes(mutations: &[Mutation<'_>]) {
+    let mut staged = staged_writes_on_this_thread();
+    for mutation in mutations {
+        let bytes = match mutation {
+            Mutation::AddVertex(_, data) | Mutation::AddHyperedge(_, data) => 64 + data.len(),
+            Mutation::RemoveVertex(_) | Mutation::RemoveHyperedge(_) => 64,
+            Mutation::Record(record) => {
+                record.key.len() + record.value.as_ref().map_or(0, |value| value.len())
+            }
+        };
+        staged.count = staged.count.saturating_add(1);
+        staged.bytes = staged.bytes.saturating_add(bytes as u64);
+    }
+    STAGED_WRITES.with(|total| total.set(staged));
+}
+
 /// A held [`CommitLock`]; its release is counted before the lock is free.
 pub(crate) struct CommitGuard<'a> {
     _guard: std::sync::MutexGuard<'a, ()>,
@@ -1384,6 +1428,9 @@ pub struct HypergraphCrdt {
     /// `MemStore`-backed tests work; production installs the namespaced RocksDB
     /// forest via [`set_forest`](Self::set_forest).
     forest: RwLock<Forest>,
+    /// Set while a GLOBAL leader tries its own proposal here
+    /// ([`Self::limit_trial`]).
+    pub(crate) trial: std::sync::OnceLock<Arc<crate::trial_limit::TrialLimit>>,
     /// Monotonic JMT commit version (roots are content-addressed, so only
     /// monotonicity matters).
     forest_version: AtomicU64,
@@ -1639,6 +1686,7 @@ impl HypergraphCrdt {
             store,
             prover,
             forest: RwLock::new(Forest::in_memory()),
+            trial: Default::default(),
             forest_version: AtomicU64::new(0),
             forest_write_lock: std::sync::Mutex::new(()),
             prover_root_by_frame: RwLock::new(std::collections::BTreeMap::new()),
@@ -2433,6 +2481,26 @@ impl HypergraphCrdt {
         }
     }
 
+    /// Hold what executes here to `limit`: only for a GLOBAL leader's trial
+    /// of its own proposal, on a branch it then drops. A fork of this CRDT
+    /// is not held to it. A second limit is ignored.
+    pub fn limit_trial(&self, limit: Arc<crate::trial_limit::TrialLimit>) {
+        let _ = self.trial.set(limit);
+    }
+
+    /// The limit of the trial executing here, if one is.
+    pub fn trial_limit(&self) -> Option<&Arc<crate::trial_limit::TrialLimit>> {
+        self.trial.get()
+    }
+
+    /// Count a write of `bytes` to `row`, its domain, address and kind,
+    /// against the trial executing here, if one is.
+    pub fn admit_trial_write(&self, row: [&[u8]; 3], bytes: usize) -> Result<()> {
+        self.trial
+            .get()
+            .map_or(Ok(()), |trial| trial.admit_write(row, bytes))
+    }
+
     /// The deterministic global-prover-shard root as of the END of `frame`
     /// (post-materialization). `None` if that frame hasn't been recorded yet
     /// (fresh node / pruned). The leader binds `prover_root_at(N-1)` into frame
@@ -2706,6 +2774,7 @@ impl HypergraphCrdt {
         }
         metadata.extend(next_metadata);
         records.extend(prepared.records);
+        note_staged_writes(mutations);
         Ok(())
     }
 

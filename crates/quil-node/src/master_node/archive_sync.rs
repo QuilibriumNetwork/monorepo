@@ -5765,7 +5765,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 Arc::new(quil_engine::frame_materializer::GlobalParentExecutor::new(
                                                     materializer.clone(), leader_provider.clone(), consensus_epoch,
                                                     genesis_frame_number, genesis_digest,
-                                                    quil_engine::frame_materializer::GlobalParentLimits::default(),
+                                                    quil_engine::frame_materializer::GlobalParentLimits::default()
+                                                        .with_leader_timeout_secs(sync_consensus_leader_timeout_secs),
                                                 ))
                                             });
 

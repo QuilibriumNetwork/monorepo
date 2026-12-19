@@ -73,6 +73,11 @@ use window_seats::SeatEvent;
 /// it, until it rides, is evicted or its window ends.
 pub(crate) const RETENTION_WINDOW: u64 = 10;
 
+/// Most messages a leader leaves out of its GLOBAL proposals at once
+/// ([`MessageCollector::set_aside`]), 32 bytes each. Past it the oldest is
+/// tried again.
+const SET_ASIDE_HELD: usize = 1024;
+
 /// The one shard frame a message carries.
 #[derive(Clone)]
 struct ShardFrame {
@@ -3997,6 +4002,9 @@ pub struct MessageCollector {
     /// Ranks of the latest finalized frames, oldest first, at most
     /// `RETENTION_WINDOW + 1` ([`Self::prune_after_finalization`]).
     finalized_ranks: std::sync::Mutex<VecDeque<u64>>,
+    /// Keys of held messages this node leaves out of its GLOBAL proposals,
+    /// oldest first, at most [`SET_ASIDE_HELD`] ([`Self::set_aside`]).
+    set_aside: std::sync::Mutex<VecDeque<[u8; 32]>>,
     /// Admission check of shard frames. With one installed, a shard frame is
     /// held only once verified, and a verified frame supersedes its shard's
     /// lower frames: a stall then holds one proof per shard instead of every
@@ -5175,6 +5183,7 @@ impl MessageCollector {
             admission_refresh: std::sync::Mutex::new(AdmissionRefresh::default()),
             newest_rank: std::sync::atomic::AtomicU64::new(0),
             finalized_ranks: std::sync::Mutex::new(VecDeque::new()),
+            set_aside: Default::default(),
             shard_frame_verifier: RwLock::new(None),
             verifications: std::sync::atomic::AtomicUsize::new(0),
             verified_tips: std::sync::Mutex::new(HashMap::new()),
@@ -6521,6 +6530,33 @@ impl MessageCollector {
         messages
     }
 
+    /// Leave `raw` out of this node's GLOBAL proposals while it is held
+    /// here: alone, it cost a proposal more than one may. It stays pending
+    /// and ages out like any other, and other nodes' proposals may carry it.
+    pub(crate) fn set_aside(&self, raw: &[u8]) {
+        let key = message_key(raw);
+        let mut kept = self.set_aside.lock().unwrap();
+        if !kept.contains(&key) {
+            if kept.len() >= SET_ASIDE_HELD {
+                kept.pop_front();
+            }
+            kept.push_back(key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_aside_held(&self) -> usize {
+        self.set_aside.lock().unwrap().len()
+    }
+
+    /// The messages set aside ([`Self::set_aside`]) that `buffers` still
+    /// hold; the others are forgotten.
+    fn still_set_aside(&self, buffers: &HashMap<u64, RankBuffer>) -> HashSet<[u8; 32]> {
+        let mut kept = self.set_aside.lock().unwrap();
+        kept.retain(|key| buffers.values().any(|held| held.contains(key)));
+        kept.iter().copied().collect()
+    }
+
     /// Copy proposal inputs without pruning, consuming or changing admission
     /// state in the public collector: at most `max_items` messages and
     /// `max_bytes` bytes. What does not fit waits for a later proposal. The
@@ -6666,8 +6702,15 @@ impl MessageCollector {
                 None
             }
         };
+        let set_aside = match frame {
+            Some(_) => self.still_set_aside(&buffers),
+            None => HashSet::new(),
+        };
         for rank in ranks {
             for (arrival, m) in buffers[&rank].iter() {
+                if set_aside.contains(&m.hash) {
+                    continue;
+                }
                 if let Some(why) = gone(m) {
                     tally(m, Some(why));
                     continue;
@@ -12814,6 +12857,60 @@ mod tests {
         mc.prune_after_finalization(1010);
         assert_eq!(mc.pending_count(0), 0);
         assert_eq!(mc.pending_count(1009), 1);
+    }
+
+    /// What a GLOBAL proposal of frame 9 copies from `mc`.
+    fn proposable(mc: &MessageCollector) -> Vec<Vec<u8>> {
+        mc.snapshot_for_proposal(u64::MAX, 4096, 100, Some(9), &[])
+            .unwrap()
+            .into_iter()
+            .map(|(raw, _)| raw)
+            .collect()
+    }
+
+    #[test]
+    fn a_message_set_aside_is_left_out_of_proposals_until_it_ages_out() {
+        let mc = MessageCollector::new();
+        let (heavy, light) = (b"heavy".to_vec(), b"light".to_vec());
+        assert!(mc.add_message(1, heavy.clone()));
+        mc.set_aside(&heavy);
+        mc.set_aside(&heavy);
+        for rank in 1000..1010 {
+            mc.prune_after_finalization(rank);
+            assert!(
+                proposable(&mc).is_empty(),
+                "SET-ASIDE: a message set aside was copied for a proposal"
+            );
+            assert_eq!(mc.set_aside_held(), 1);
+        }
+        assert_eq!(mc.pending_count(1), 1, "it stays pending");
+        mc.prune_after_finalization(1010);
+        assert!(mc.add_message(1010, light.clone()));
+        assert_eq!(proposable(&mc), vec![light.clone()]);
+        assert_eq!(
+            mc.set_aside_held(),
+            0,
+            "SET-ASIDE-AGED: a message that aged out is still set aside"
+        );
+        assert!(mc.add_message(1010, heavy.clone()));
+        assert_eq!(proposable(&mc).len(), 2, "sent again, it is tried again");
+    }
+
+    #[test]
+    fn messages_set_aside_are_bounded_and_the_oldest_is_tried_again() {
+        let mc = MessageCollector::new();
+        let raw = |at: usize| format!("message {at}").into_bytes();
+        for at in 0..SET_ASIDE_HELD + 5 {
+            mc.set_aside(&raw(at));
+        }
+        assert_eq!(
+            mc.set_aside_held(),
+            SET_ASIDE_HELD,
+            "SET-ASIDE-BOUND: the set grew past its bound"
+        );
+        let kept = mc.set_aside.lock().unwrap().clone();
+        assert!(!kept.contains(&message_key(&raw(4))));
+        assert!(kept.contains(&message_key(&raw(5))));
     }
 
     #[test]

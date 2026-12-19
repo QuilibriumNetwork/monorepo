@@ -323,6 +323,10 @@ pub struct FrameMaterializer {
     /// What its executions are for, as execution timing logs them. In
     /// place unless the branch constructor's caller names another role.
     execution_role: crate::execution_summary::ExecutionRole,
+    /// What this thread had staged, and how many bundles were refused, as
+    /// the last tentative execution reached each bundle, and after its last
+    /// one ([`Self::bundle_writes`]).
+    bundle_marks: std::sync::Mutex<Vec<(quil_hypergraph::StagedWrites, usize)>>,
     /// Immutable policy; receives this materializer's providers on every call.
     global_maintenance: Option<crate::frame_maintenance::GlobalMaintenance>,
     /// Execution manager for processing frame requests.
@@ -636,6 +640,7 @@ impl FrameMaterializer {
             frame_execution: std::sync::Mutex::new(()),
             tentative_execution: false,
             execution_role: crate::execution_summary::ExecutionRole::InPlace,
+            bundle_marks: Default::default(),
             global_maintenance: None,
             execution_manager,
             prover_registry,
@@ -1313,7 +1318,27 @@ impl FrameMaterializer {
                 process_us,
             );
         };
+        let mark_writes = |refused: usize| {
+            if self.tentative_execution {
+                self.bundle_marks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((quil_hypergraph::staged_writes_on_this_thread(), refused));
+            }
+        };
+        // Only a leader's trial of its own proposal has one; it can refuse a
+        // message for what it costs, which no other execution does.
+        let trial = self.hypergraph.trial_limit();
         for bundle in &frame.requests {
+            mark_writes(skipped);
+            if let Some(Err(stopped)) = trial.map(|trial| trial.begin_message()) {
+                skipped += 1;
+                outcomes.push(RequestOutcome {
+                    status: RequestStatus::Skipped,
+                    error: stopped.to_string(),
+                });
+                continue;
+            }
             // Per-bundle routing address. Default: the global engine
             // (0xff). At/after the fork, a DATA op (token transfer /
             // hypergraph / compute op) that targets an UNCOVERED shard
@@ -1476,19 +1501,22 @@ impl FrameMaterializer {
                 continue;
             }
             let process_started = std::time::Instant::now();
-            let result = self.execution_manager.process_message_with_context(
-                quil_types::execution::FrameExecutionContext {
-                    frame_number,
-                    finalized_global_frame: frame_number.checked_sub(1),
-                    // The global venue is not a sub-shard of any application.
-                    shard: quil_types::execution::ShardPath::WHOLE,
-                    venue: Some(quil_types::execution::Venue::Global),
-                    pomw_basis,
-                },
-                &fee_multiplier,
-                &route_addr,
-                &bundle_bytes,
-            );
+            let admitted = trial.map_or(Ok(()), |trial| trial.check());
+            let result = admitted.and_then(|()| {
+                self.execution_manager.process_message_with_context(
+                    quil_types::execution::FrameExecutionContext {
+                        frame_number,
+                        finalized_global_frame: frame_number.checked_sub(1),
+                        // The global venue is not a sub-shard of any application.
+                        shard: quil_types::execution::ShardPath::WHOLE,
+                        venue: Some(quil_types::execution::Venue::Global),
+                        pomw_basis,
+                    },
+                    &fee_multiplier,
+                    &route_addr,
+                    &bundle_bytes,
+                )
+            });
             record_execution(
                 &bundle_bytes,
                 validate_us,
@@ -1497,6 +1525,9 @@ impl FrameMaterializer {
             prover_ops.record(&bundle_bytes, result.is_ok());
             match result {
                 Ok(result) => {
+                    if let Some(trial) = trial {
+                        trial.keep();
+                    }
                     processed += 1;
                     if let Some(tally) = proof_outcomes.as_mut() {
                         tally.record(
@@ -1544,6 +1575,10 @@ impl FrameMaterializer {
                     skipped_bundles.push(bundle_bytes);
                 }
             }
+        }
+        mark_writes(skipped);
+        if let Some(trial) = trial {
+            trial.finish();
         }
         drop(archive_reads);
         let (sections, activity) = sections.finish_with_activity();

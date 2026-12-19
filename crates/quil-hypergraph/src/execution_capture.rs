@@ -361,6 +361,7 @@ impl ExecutionCapture<'_> {
                 store,
                 prover: source.prover.clone(),
                 forest: RwLock::new(fork_forest),
+                trial: Default::default(),
                 forest_version: AtomicU64::new(source.forest_version.load(Ordering::Acquire)),
                 forest_write_lock: std::sync::Mutex::new(()),
                 prover_root_by_frame: RwLock::new(

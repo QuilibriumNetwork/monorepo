@@ -4,6 +4,7 @@ pub mod committed_rows;
 pub mod crdt;
 pub mod retention;
 pub mod snapshot;
+pub mod trial_limit;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
@@ -12,9 +13,10 @@ pub use addressing::{shard_key_for_location, Location};
 pub use commit_timing::{take_commit_timing, CommitTiming};
 pub use committed_rows::{thread_row_reads, CommittedRowStats, RowOfKey, ThreadRowReads};
 pub use crdt::{
-    commit_lock_wait_on_this_thread, ApplicationChange, ApplicationState, ExecutionCapture,
-    ExecutionFork, ExecutionForkLimits, ExecutionMetadataUsage, ForestConfinement,
-    ForestWriteGuard, HypergraphCrdt, LineageRecord, Mutation, PreparedCrdtAdoption, ShardMetadata,
+    commit_lock_wait_on_this_thread, staged_writes_on_this_thread, ApplicationChange,
+    ApplicationState, ExecutionCapture, ExecutionFork, ExecutionForkLimits, ExecutionMetadataUsage,
+    ForestConfinement, ForestWriteGuard, HypergraphCrdt, LineageRecord, Mutation,
+    PreparedCrdtAdoption, ShardMetadata, StagedWrites,
 };
 pub use retention::{
     snapshot_pin_limit_from_env, spawn_retention_pruner, RetentionPacing, RetentionPass,

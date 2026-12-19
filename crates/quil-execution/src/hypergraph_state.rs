@@ -309,6 +309,9 @@ impl HypergraphState {
                 "HypergraphState::set: invalid discriminator".into(),
             ));
         }
+        // An id is the 32-byte domain and address.
+        self.crdt
+            .admit_trial_write([domain, address, discriminator], 64 + value.len())?;
 
         self.changeset
             .lock()
@@ -425,6 +428,8 @@ impl HypergraphState {
         discriminator: &[u8],
         _frame_number: u64,
     ) -> Result<()> {
+        self.crdt
+            .admit_trial_write([domain, address, discriminator], 64)?;
         self.changeset
             .lock()
             .unwrap()
