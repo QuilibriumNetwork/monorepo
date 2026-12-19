@@ -394,11 +394,12 @@ pub fn validator_global_prover() -> TopicValidator {
 
 /// Validator for `GLOBAL_FRAME_BITMASK`. The wire format is a
 /// `GlobalFrame` canonical-bytes blob with the 4-byte
-/// `GLOBAL_FRAME_TYPE = 0x030E` prefix. A frame carrying more bundles or
-/// requests than a GLOBAL frame followed over gossip may is refused
-/// unread ([`crate::frame_bound::admit_global_frame`]): decoding it would
-/// build a request for every four bytes of its body. Of the rest the
-/// header is decoded and the body checked without building its requests
+/// `GLOBAL_FRAME_TYPE = 0x030E` prefix. A frame carrying more bundles,
+/// requests or header roots than a GLOBAL frame followed over gossip may
+/// is refused unread ([`crate::frame_bound::admit_global_frame`]):
+/// decoding it would build a request or a root for every four of its
+/// bytes. Of the rest the header is decoded and the body checked without
+/// building its requests
 /// ([`crate::consensus_wire::GlobalFrameHead::check_body`]), refusing
 /// what the full decode refuses, as deployed validators do; the receive
 /// loop decodes the body once the header's certificate verifies.
@@ -417,7 +418,8 @@ pub fn validator_global_frame() -> TopicValidator {
             Err(
                 crate::frame_bound::FrameRefusal::TooMany(_)
                 | crate::frame_bound::FrameRefusal::TooLarge { .. }
-                | crate::frame_bound::FrameRefusal::Unproposable { .. },
+                | crate::frame_bound::FrameRefusal::Unproposable { .. }
+                | crate::frame_bound::FrameRefusal::HeaderRoots { .. },
             ) => {
                 return Reject("frame_past_gossip_bound");
             }
@@ -818,9 +820,88 @@ mod tests {
         );
     }
 
+    /// What the GLOBAL_FRAME validator answers to a frame whose header
+    /// carries `commitments` and `aux_roots` roots of `root` each, and the
+    /// heap it held at its peak.
+    fn judge_header(commitments: usize, aux_roots: usize, root: &[u8]) -> (RouteOutcome, isize) {
+        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader;
+        let header = GlobalFrameHeader {
+            output: vec![1; 516],
+            parent_selector: vec![2; 32],
+            global_commitments: vec![root.to_vec(); commitments],
+            prover_tree_commitment: vec![3; 64],
+            requests_root: vec![4; 64],
+            prover_tree_aux_roots: vec![root.to_vec(); aux_roots],
+            prover: vec![5; 32],
+            world_state_size: 6,
+            ..Default::default()
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let mut frame = crate::consensus_wire::GLOBAL_FRAME_TYPE
+            .to_be_bytes()
+            .to_vec();
+        frame.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        assert!(frame.len() <= 16 << 20, "premise: a message gossip carries");
+        let r = MessageRouter::new();
+        r.register_validator(bitmasks::GLOBAL_FRAME.to_vec(), validator_global_frame());
+        let (outcome, held) =
+            crate::test_alloc::peak_by(|| r.route(bitmasks::GLOBAL_FRAME, &frame));
+        eprintln!(
+            "HEADER-MEASURE wire_bytes={} commitments={commitments} aux_roots={aux_roots} \
+             held={held} outcome={outcome:?}",
+            frame.len()
+        );
+        (outcome, held)
+    }
+
+    /// Empty roots, four bytes each, filling the 16 MiB a gossiped message
+    /// may have but for 2 KiB of its other fields.
+    const ROOTS_FILLING_A_MESSAGE: usize = ((16 << 20) - 2048) / 4;
+
+    /// The validator runs before the frame's certificate is checked, so a
+    /// peer needs no key to have it run: a header of empty commitments is
+    /// refused without building one.
+    #[test]
+    fn global_frames_of_inflated_commitments_are_refused_unread() {
+        let (outcome, held) = judge_header(ROOTS_FILLING_A_MESSAGE, 3, &[]);
+        assert!(
+            outcome.reject_reason() == Some("frame_past_gossip_bound") && held < 64 << 10,
+            "HEADER-COMMITMENTS: {ROOTS_FILLING_A_MESSAGE} commitments were answered \
+             {outcome:?}, {held} bytes held"
+        );
+    }
+
+    /// The same of the auxiliary prover-tree roots.
+    #[test]
+    fn global_frames_of_inflated_aux_roots_are_refused_unread() {
+        let aux_roots = ROOTS_FILLING_A_MESSAGE - 256;
+        let (outcome, held) = judge_header(256, aux_roots, &[]);
+        assert!(
+            outcome.reject_reason() == Some("frame_past_gossip_bound") && held < 64 << 10,
+            "HEADER-AUX-ROOTS: {aux_roots} auxiliary roots were answered {outcome:?}, {held} \
+             bytes held"
+        );
+    }
+
+    /// The largest header a release writes, 256 commitments and 3 auxiliary
+    /// roots of 64 bytes, is admitted, as is one of a release that wrote no
+    /// auxiliary root.
+    #[test]
+    fn global_frames_of_a_genuine_header_are_admitted() {
+        for aux_roots in [3, 0] {
+            let (outcome, _) = judge_header(256, aux_roots, &[7; 64]);
+            assert!(
+                outcome.reject_reason().is_none(),
+                "HEADER-GENUINE: {aux_roots} auxiliary roots were answered {outcome:?}"
+            );
+        }
+    }
+
     /// The GLOBAL_FRAME validator refuses a frame whose body does not
-    /// decode, as every deployed validator does, so a node forwards
-    /// nothing its peers score against it: a frame within the gossip
+    /// decode, as every deployed validator does: a frame within the gossip
     /// bound, its header valid, whose one bundle has an unknown type is
     /// refused, as is a frame whose header does not decode.
     #[test]

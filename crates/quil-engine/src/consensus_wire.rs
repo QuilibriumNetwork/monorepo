@@ -933,7 +933,7 @@ pub fn read_global_frame_head(data: &[u8]) -> Result<GlobalFrameHead<'_>> {
             tp
         )));
     }
-    let header = decode_frame_header(&read_bytes(data, &mut c)?)?;
+    let header = decode_frame_header(read_slice(data, &mut c)?)?;
     Ok(GlobalFrameHead {
         header,
         data,
@@ -1650,13 +1650,13 @@ fn decode_frame_header(data: &[u8]) -> Result<quil_types::proto::global::GlobalF
         .map_err(|e| QuilError::InvalidArgument(format!("prover at {}/{}: {}", c, total, e)))?;
 
     // Signature (BLS48581AggregateSignature — variable length)
-    let sig_bytes = read_bytes(data, &mut c)
+    let sig_bytes = read_slice(data, &mut c)
         .map_err(|e| QuilError::InvalidArgument(format!("signature at {}/{}: {}", c, total, e)))?;
     let public_key_signature_bls48581 = if sig_bytes.is_empty() {
         None
     } else {
         let mut sc = 0usize;
-        let agg = AggregateSignature::from_canonical_bytes(&sig_bytes, &mut sc)?;
+        let agg = AggregateSignature::from_canonical_bytes(sig_bytes, &mut sc)?;
         Some(quil_types::proto::keys::Bls48581AggregateSignature {
             signature: agg.signature,
             public_key: Some(quil_types::proto::keys::Bls48581g2PublicKey {
@@ -2237,6 +2237,30 @@ mod tests {
         assert_eq!(decoded.requests[1].requests.len(), 1);
         let req1 = &decoded.requests[1].requests[0];
         assert!(req1.request.is_none());
+    }
+
+    /// Reading a GLOBAL frame's header copies each of its fields once, not
+    /// the header whole as well.
+    #[test]
+    fn a_global_frames_header_is_read_without_a_copy_of_it() {
+        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader as CanonicalGlobalHeader;
+        let size = 4 << 20;
+        let header = CanonicalGlobalHeader {
+            output: vec![1; size],
+            ..Default::default()
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let mut frame = Vec::new();
+        put_u32(&mut frame, GLOBAL_FRAME_TYPE);
+        put_bytes(&mut frame, &header);
+        put_u32(&mut frame, 0);
+        let (head, held) = crate::test_alloc::peak_by(|| read_global_frame_head(&frame));
+        assert_eq!(head.unwrap().header().output.len(), size);
+        assert!(
+            held < (size + size / 2) as isize,
+            "HEADER-COPIED: reading a header of {size} bytes held {held}"
+        );
     }
 
     /// GLOBAL frame `number`, its body one bundle of one request, `inner`.

@@ -405,6 +405,17 @@ fn selected_parent_proposal_and_vote_use_executed_state_without_publishing_it() 
         proposed.header.as_ref().unwrap().global_commitments,
         expected_child.header.as_ref().unwrap().global_commitments
     );
+    // The counts the gossip limits on a header's roots stand above.
+    let header = proposed.header.as_ref().unwrap();
+    assert_eq!(
+        (
+            header.global_commitments.len(),
+            header.prover_tree_aux_roots.len()
+        ),
+        (256, 3),
+        "GENUINE-HEADER-ROOTS: a leader writes other counts than the gossip limits assume"
+    );
+    assert!(crate::frame_bound::check_global_frame(&bytes).is_ok());
     assert!(seam.verify_with_context(context, digest, Some(bytes)));
     assert_eq!(rig.source.last_materialized_frame(), 0);
     assert_eq!(rig.source.current_frame.as_ref().unwrap().materialized(), 0);
