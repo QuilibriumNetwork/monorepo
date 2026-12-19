@@ -887,18 +887,42 @@ fn encode_frame_header(header: &quil_types::proto::global::GlobalFrameHeader) ->
 }
 
 pub fn decode_global_frame(data: &[u8]) -> Result<quil_types::proto::global::GlobalFrame> {
+    let header = decode_global_frame_header(data)?;
+    decode_global_frame_body(data, header)
+}
+
+/// The header of GLOBAL frame `data`, its requests left unread: a caller
+/// that checks the header's certificate first decodes the body only for
+/// a frame that passes ([`decode_global_frame_body`]).
+pub fn decode_global_frame_header(
+    data: &[u8],
+) -> Result<quil_types::proto::global::GlobalFrameHeader> {
     let mut c = 0usize;
-    let tp = read_u32(data, &mut c)?;
+    decode_frame_header(&read_global_frame_header(data, &mut c)?)
+}
+
+/// The type prefix of GLOBAL frame `data`, checked, and its header's
+/// bytes, undecoded; `c` is left at the request count.
+fn read_global_frame_header(data: &[u8], c: &mut usize) -> Result<Vec<u8>> {
+    let tp = read_u32(data, c)?;
     if tp != GLOBAL_FRAME_TYPE {
         return Err(QuilError::InvalidArgument(format!(
             "GlobalFrame: bad type prefix 0x{:08x}",
             tp
         )));
     }
+    read_bytes(data, c)
+}
 
-    // Header
-    let header_bytes = read_bytes(data, &mut c)?;
-    let header = decode_frame_header(&header_bytes)?;
+/// GLOBAL frame `data` with `header`, the header
+/// [`decode_global_frame_header`] decoded from that `data`: its requests are
+/// decoded here, the header's bytes skipped.
+pub fn decode_global_frame_body(
+    data: &[u8],
+    header: quil_types::proto::global::GlobalFrameHeader,
+) -> Result<quil_types::proto::global::GlobalFrame> {
+    let mut c = 0usize;
+    read_global_frame_header(data, &mut c)?;
 
     // Requests: each entry is a length-prefixed MessageBundle in canonical
     // bytes form (see Go: protobufs/global.go GlobalFrame.FromCanonicalBytes).
@@ -2351,6 +2375,57 @@ mod tests {
         );
         assert!(decode_app_message_bundle(&canonical(inner)).is_ok());
         handoff::set_presence_exclusion_frame_for_thread(None);
+    }
+
+    /// A GLOBAL frame's header decodes without its body, so a caller can
+    /// check the header's certificate before paying for the body; the body
+    /// then decodes against that header as the whole frame does.
+    #[test]
+    fn a_global_frames_header_decodes_without_its_body() {
+        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader as CanonicalGlobalHeader;
+        let header = CanonicalGlobalHeader {
+            frame_number: 7,
+            ..Default::default()
+        };
+        let frame_of = |bundle: Option<&[u8]>| {
+            let mut frame = Vec::new();
+            put_u32(&mut frame, GLOBAL_FRAME_TYPE);
+            put_bytes(&mut frame, &header.to_canonical_bytes().unwrap());
+            put_u32(&mut frame, bundle.is_some() as u32);
+            if let Some(bundle) = bundle {
+                put_bytes(&mut frame, bundle);
+            }
+            frame
+        };
+        // A bundle of an unknown type, no requests and a timestamp.
+        let mut unknown_bundle = Vec::new();
+        put_u32(&mut unknown_bundle, u32::MAX);
+        put_u32(&mut unknown_bundle, 0);
+        unknown_bundle.extend_from_slice(&1i64.to_be_bytes());
+        let undecodable = frame_of(Some(&unknown_bundle));
+        assert!(decode_global_frame(&undecodable).is_err());
+        let read = decode_global_frame_header(&undecodable);
+        assert!(
+            read.as_ref().is_ok_and(|read| read.frame_number == 7),
+            "GLOBAL-FRAME-HEADER-READ-BODY: the header of a frame whose body does not \
+             decode was read as {read:?}"
+        );
+        assert!(decode_global_frame_body(&undecodable, read.unwrap()).is_err());
+
+        let empty = frame_of(None);
+        let whole = decode_global_frame(&empty).unwrap();
+        let read = decode_global_frame_header(&empty).unwrap();
+        assert_eq!(Some(&read), whole.header.as_ref());
+        assert_eq!(decode_global_frame_body(&empty, read).unwrap(), whole);
+
+        let mut wrong_type = empty.clone();
+        wrong_type[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_global_frame_header(&wrong_type).is_err());
+        // Without its request count the header still reads; the body does not.
+        let countless = &empty[..empty.len() - 4];
+        assert!(decode_global_frame_header(countless).is_ok());
+        assert!(decode_global_frame(countless).is_err());
+        assert!(decode_global_frame_header(&empty[..10]).is_err());
     }
 
     #[test]

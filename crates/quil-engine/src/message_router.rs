@@ -394,12 +394,13 @@ pub fn validator_global_prover() -> TopicValidator {
 
 /// Validator for `GLOBAL_FRAME_BITMASK`. The wire format is a
 /// `GlobalFrame` canonical-bytes blob with the 4-byte
-/// `GLOBAL_FRAME_TYPE = 0x030E` prefix; we round-trip through the
-/// canonical decoder so partially-truncated frames are dropped before
-/// they reach the queue. A frame carrying more bundles or requests than a
-/// GLOBAL frame followed over gossip may is refused first, unread
-/// ([`crate::frame_bound::admit_global_frame`]): decoding it would build a
-/// request for every four bytes of its body.
+/// `GLOBAL_FRAME_TYPE = 0x030E` prefix. A frame carrying more bundles or
+/// requests than a GLOBAL frame followed over gossip may is refused
+/// unread ([`crate::frame_bound::admit_global_frame`]): decoding it would
+/// build a request for every four bytes of its body. Of the rest only the
+/// header is decoded, so a truncated or malformed one is dropped before it
+/// reaches the queue; the receive loop decodes the body once the header's
+/// certificate verifies.
 pub fn validator_global_frame() -> TopicValidator {
     use ValidationOutcome::{Accept, Reject};
     Arc::new(|data: &[u8]| -> ValidationOutcome {
@@ -423,7 +424,7 @@ pub fn validator_global_frame() -> TopicValidator {
                 return Reject("frame_decode_failed");
             }
         }
-        if crate::consensus_wire::decode_global_frame(data).is_ok() {
+        if crate::consensus_wire::decode_global_frame_header(data).is_ok() {
             Accept
         } else {
             Reject("frame_decode_failed")
@@ -805,10 +806,48 @@ mod tests {
         drop(decoded);
         let outcome = r.route(bitmasks::GLOBAL_FRAME, &frame);
         assert!(
-            !matches!(outcome, RouteOutcome::Accepted) || requests <= GOSSIP_GLOBAL_LIMIT,
-            "GLOBAL-FRAME-AMPLIFY: the GLOBAL_FRAME validator decoded and accepted {requests} \
-             requests (bound {GOSSIP_GLOBAL_LIMIT}) from {} wire bytes, at least {heap} heap bytes",
+            outcome.reject_reason() == Some("frame_past_gossip_bound"),
+            "GLOBAL-FRAME-AMPLIFY: the GLOBAL_FRAME validator answered {outcome:?}, not the \
+             gossip bound's refusal, to {requests} requests (bound {GOSSIP_GLOBAL_LIMIT}) from {} \
+             wire bytes, at least {heap} heap bytes decoded",
             frame.len()
+        );
+    }
+
+    /// The GLOBAL_FRAME validator decodes a frame's header and leaves its
+    /// body to the receive loop, which decodes it once the header's
+    /// certificate verifies: a frame within the gossip bound whose one
+    /// bundle has an unknown type is admitted, and a frame whose header
+    /// does not decode is refused.
+    #[test]
+    fn global_frames_are_admitted_on_their_header_alone() {
+        let r = MessageRouter::new();
+        r.register_validator(bitmasks::GLOBAL_FRAME.to_vec(), validator_global_frame());
+
+        // The bundle is the frame's last 16 bytes: type, request count,
+        // timestamp.
+        let mut undecodable_body = global_frame_of(1, 0);
+        let bundle = undecodable_body.len() - 16;
+        undecodable_body[bundle..bundle + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(crate::consensus_wire::decode_global_frame(&undecodable_body).is_err());
+        let outcome = r.route(bitmasks::GLOBAL_FRAME, &undecodable_body);
+        assert!(
+            outcome == RouteOutcome::Accepted,
+            "GLOBAL-FRAME-BODY-DECODED: the GLOBAL_FRAME validator answered {outcome:?} to a \
+             frame whose body does not decode, before its certificate is checked"
+        );
+
+        // The header's type prefix follows the frame's type and the
+        // header's length.
+        let mut undecodable_header = global_frame_of(1, 0);
+        undecodable_header[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            r.route(bitmasks::GLOBAL_FRAME, &undecodable_header),
+            RouteOutcome::Rejected("frame_decode_failed")
+        );
+        assert_eq!(
+            r.route(bitmasks::GLOBAL_FRAME, &global_frame_of(1, 0)),
+            RouteOutcome::Accepted
         );
     }
 }

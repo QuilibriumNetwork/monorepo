@@ -3377,33 +3377,24 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             }
                             GLOBAL_FRAME => {
                                 probe::step(ProbeSection::LoopGlobalFrame);
-                                // Try canonical bytes first (the wire format),
-                                // fall back to proto decode (archive poller uses proto).
-                                let frame_result: std::result::Result<quil_types::proto::global::GlobalFrame, _> =
-                                    quil_engine::consensus_wire::decode_global_frame(&received.data)
-                                        .or_else(|canonical_err| {
-                                            debug!(error = %canonical_err, "canonical decode failed, trying proto");
-                                            prost::Message::decode(received.data.as_slice())
-                                                .map_err(|e| quil_types::error::QuilError::InvalidArgument(
-                                                    format!("failed to decode Protobuf message: {} (canonical: {})", e, canonical_err)
-                                                ))
-                                        });
-                                match frame_result {
-                                    Ok(frame) => {
-                                        let frame_num = frame.header.as_ref()
-                                            .map(|h| h.frame_number).unwrap_or(0);
+                                // The topic's validator admits only the canonical
+                                // wire format. Its header is decoded first: the body
+                                // is decoded once the header's certificate verifies.
+                                let header_result =
+                                    quil_engine::consensus_wire::decode_global_frame_header(&received.data);
+                                match header_result {
+                                    Ok(h) => {
+                                        let frame_num = h.frame_number;
 
                                         // Validate prover is a genesis prover
-                                        if let Some(h) = frame.header.as_ref() {
-                                            if !genesis_prover_addrs_for_recv.contains(&h.prover) {
-                                                debug!(
-                                                    frame = frame_num,
-                                                    prover = hex::encode(&h.prover),
-                                                    from = bs58::encode(&received.from).into_string(),
-                                                    "INVALID PROVER — not a genesis prover, possible attacker"
-                                                );
-                                                continue;
-                                            }
+                                        if !genesis_prover_addrs_for_recv.contains(&h.prover) {
+                                            debug!(
+                                                frame = frame_num,
+                                                prover = hex::encode(&h.prover),
+                                                from = bs58::encode(&received.from).into_string(),
+                                                "INVALID PROVER — not a genesis prover, possible attacker"
+                                            );
+                                            continue;
                                         }
 
                                         // Frame-number sanity (cheap, pre-cert). Gossip is
@@ -3434,16 +3425,13 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                         // both checks; its body is still bound to the requests
                                         // root below. Keyed by the decoded header, so encoding
                                         // variants of one header share an entry.
-                                        let header_digest: Option<[u8; 32]> =
-                                            frame.header.as_ref().map(|h| {
-                                                <sha2::Sha256 as sha2::Digest>::digest(
-                                                    prost::Message::encode_to_vec(h),
-                                                )
-                                                .into()
-                                            });
-                                        let header_verified = header_digest.is_some_and(|digest| {
-                                            global_frame_gate_for_recv.header_verified(&digest)
-                                        });
+                                        let header_digest: [u8; 32] =
+                                            <sha2::Sha256 as sha2::Digest>::digest(
+                                                prost::Message::encode_to_vec(&h),
+                                            )
+                                            .into();
+                                        let header_verified =
+                                            global_frame_gate_for_recv.header_verified(&header_digest);
 
                                         // UNTRUSTED SOURCE GATE. This frame came off the open
                                         // GLOBAL_FRAME gossip mesh (any peer can publish), not the
@@ -3456,19 +3444,35 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                         // (no committee / no cert / bad cert ⇒ drop) and runs BEFORE
                                         // the expensive VDF verify so forged frames are cheap to shed.
                                         // Legit gossip + archive frames both carry this cert.
-                                        match frame.header.as_ref() {
-                                            Some(h) if header_verified
-                                                || frame_validator_for_recv
-                                                    .verify_global_finalization_cert(h) => {}
-                                            _ => {
+                                        if !header_verified
+                                            && !frame_validator_for_recv
+                                                .verify_global_finalization_cert(&h)
+                                        {
+                                            debug!(
+                                                frame = frame_num,
+                                                from = bs58::encode(&received.from).into_string(),
+                                                "gossip global frame missing/invalid committee finalization cert — dropping",
+                                            );
+                                            continue;
+                                        }
+
+                                        // The header is authenticated: decode the body,
+                                        // which the validator only bounded.
+                                        let frame = match quil_engine::consensus_wire::decode_global_frame_body(
+                                            &received.data,
+                                            h,
+                                        ) {
+                                            Ok(frame) => frame,
+                                            Err(e) => {
                                                 debug!(
                                                     frame = frame_num,
+                                                    error = %e,
                                                     from = bs58::encode(&received.from).into_string(),
-                                                    "gossip global frame missing/invalid committee finalization cert — dropping",
+                                                    "gossip global frame body decode failed — dropping",
                                                 );
                                                 continue;
                                             }
-                                        }
+                                        };
 
                                         // Verify VDF proof before storing.
                                         // Wrap in catch_unwind — the classgroup can panic
@@ -3505,8 +3509,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                 continue;
                                             }
                                         }
-                                        if let Some(digest) = header_digest.filter(|_| !header_verified) {
-                                            global_frame_gate_for_recv.mark_header_verified(digest, frame_num);
+                                        if !header_verified {
+                                            global_frame_gate_for_recv
+                                                .mark_header_verified(header_digest, frame_num);
                                         }
 
                                         // BIND THE BODY TO THE AUTHENTICATED HEADER. The cert + VDF
@@ -3853,7 +3858,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                             error = %e,
                                             bytes = received.data.len(),
                                             prefix = %prefix,
-                                            "GLOBAL_FRAME decode failed"
+                                            "GLOBAL_FRAME header decode failed"
                                         );
                                     }
                                 }
