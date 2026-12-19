@@ -1050,3 +1050,57 @@ pub fn global_frame_finalized_at(
         requests: Vec::new(),
     }
 }
+
+/// Starts an archive state sync of `global`'s GLOBAL tree and installs
+/// only its first chunk on a node that then kept no committed view from
+/// before it, as after a restart: until the last one is in, the committed
+/// view is withheld
+/// ([`quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS`]).
+#[cfg(test)]
+pub(crate) fn begin_global_sync(global: &std::sync::Arc<quil_hypergraph::HypergraphCrdt>) {
+    use quil_execution::global_intrinsic::handoff::{global_sync_in_progress, CommittedView};
+    use std::sync::Arc;
+    // GLOBAL's address.
+    let address = [0xff; 32];
+    let archive = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_hypergraph::testing::MemStore::new()),
+        Arc::new(quil_hypergraph::testing::StubProver),
+    ));
+    for byte in 1..=3u8 {
+        let location = quil_hypergraph::Location {
+            app_address: address,
+            data_address: [byte; 32],
+        };
+        archive.add_vertex(&location, &[byte; 48]).unwrap();
+    }
+    archive.commit(1).unwrap();
+    let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
+    let reader = quil_hypergraph::testing::CrdtTreeReader {
+        source: archive,
+        shard_id: address.to_vec(),
+        phase: 0,
+    };
+    let mut plan = global
+        .prepare_phase_sync(
+            &reader,
+            version,
+            &address,
+            0,
+            &[],
+            Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+        )
+        .unwrap();
+    let (key, leaf) = &plan.remaining()[0];
+    let first = vec![if leaf.is_some() {
+        vec![key[0]; 48]
+    } else {
+        Vec::new()
+    }];
+    global.apply_sync_chunk(&mut plan, &first).unwrap();
+    assert!(!plan.remaining().is_empty());
+    global.forget_whole_views_for_test();
+    let error = CommittedView::capture(global)
+        .err()
+        .expect("no committed view between a sync's chunks");
+    assert!(global_sync_in_progress(&error), "{error}");
+}

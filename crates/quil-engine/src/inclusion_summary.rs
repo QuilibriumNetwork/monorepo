@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use crate::leader_provider::HeldShard;
+use crate::missing_frames::MissingFrames;
 use crate::proposal_pool::ProposalPool;
 
 /// How often the summary is logged: at the first event after this long.
@@ -130,6 +131,7 @@ struct Window {
     relief_carries: u64,
     relief_most_behind: u64,
     relief_longest_wait: u64,
+    missing_frames: MissingFrames,
 }
 
 struct Stall {
@@ -619,6 +621,12 @@ pub(crate) fn note_pool(frame: u64, pool: &ProposalPool) {
     });
 }
 
+/// The interval's numbered shard frame reads answered without a frame, which
+/// have a line of their own.
+pub(crate) fn with_missing_frames(record: impl FnOnce(&mut MissingFrames)) {
+    with_state(|state| record(&mut state.window.missing_frames));
+}
+
 /// Log the summary and start the next interval now, as one elapsing does.
 #[cfg(test)]
 pub(crate) fn roll_now() {
@@ -701,6 +709,8 @@ impl State {
     /// Log the interval's summary and start the next.
     fn roll(&mut self) {
         self.log();
+        let interval_secs = self.since.elapsed().as_secs();
+        self.window.missing_frames.log(interval_secs);
         self.since = Instant::now();
         self.window = Window::default();
     }
