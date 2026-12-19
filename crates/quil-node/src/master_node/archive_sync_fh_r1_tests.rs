@@ -332,6 +332,11 @@ pub(super) struct Rig {
 
 impl Rig {
     pub(super) fn new() -> Self {
+        Self::on(vec![0x68; 32])
+    }
+
+    /// The same with the session on shard `filter`.
+    pub(super) fn on(filter: Vec<u8>) -> Self {
         let members: Vec<_> = (0..4)
             .map(|_| quil_crypto::FalconSigner::generate())
             .collect();
@@ -341,6 +346,7 @@ impl Rig {
             Arc::new(quil_crypto::FalconSigner::generate()),
             members.iter().map(falcon_key).collect(),
             sorted,
+            filter,
         )
     }
 
@@ -350,6 +356,7 @@ impl Rig {
             self.signer.clone(),
             self.keys.clone(),
             self.session.members.clone(),
+            self.session.filter.clone(),
         )
     }
 
@@ -357,11 +364,12 @@ impl Rig {
         signer: Arc<quil_crypto::FalconSigner>,
         keys: Vec<FalconPrivateKey>,
         sorted: Vec<Vec<u8>>,
+        filter: Vec<u8>,
     ) -> Self {
         crate::consensus_settings::initialize(1);
         let session = Session {
             chain_id: [0x21; 32],
-            filter: vec![0x68; 32],
+            filter,
             generation: 1,
             genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
             base_frame: 0,

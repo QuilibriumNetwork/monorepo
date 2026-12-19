@@ -7842,6 +7842,32 @@ mod tests {
         quil_types::consensus::set_strict_validation_epoch_for_thread(None);
     }
 
+    /// A seal's drain refuses a header whose relays or report do not decode,
+    /// as `invoke_frame_header` does, though its output covers them.
+    #[test]
+    fn a_seal_drain_header_with_a_malformed_relay_is_refused() {
+        type Edit = fn(&mut crate::global_intrinsic::frame_header::FrameHeader);
+        let cases: [(&str, Edit); 3] = [
+            ("settlement relay", |op| op.settlements = vec![0xff; 3]),
+            ("accumulator report", |op| op.accumulator = vec![0xff; 3]),
+            ("spend relay", |op| op.spends = vec![0xff; 3]),
+        ];
+        let gi = GlobalIntrinsic::new(std::sync::Arc::new(crate::testing::NoopKeyManager));
+        gi.check_seal_certified_header(100, &header_with_fee_total(Vec::new()))
+            .expect("harness: a drain header without relays passes");
+        for (case, edit) in cases {
+            let mut op = header_with_fee_total(Vec::new());
+            edit(&mut op);
+            stamp_unanchored(&mut op);
+            gi.verify_shard_frame_output(&op)
+                .expect("harness: the output covers the malformed field");
+            assert!(
+                gi.check_seal_certified_header(100, &op).is_err(),
+                "DRAIN-RELAY-ACCEPTED: a drain header with a malformed {case} was accepted"
+            );
+        }
+    }
+
     /// From the required-anchor epoch GLOBAL refuses a shard frame header
     /// without a GLOBAL anchor, before any verification; an anchored header
     /// and frames before the epoch are unaffected.
