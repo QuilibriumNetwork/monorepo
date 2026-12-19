@@ -1739,6 +1739,43 @@ pub fn settlement_closed(epoch: u64, frame: u64) -> bool {
     global_frame().unwrap_or(0).max(frame) >= until
 }
 
+/// Whether the settlement window of `epoch` ends within its last
+/// [`NEAR_GRACE_SHARE`]th at the latest GLOBAL frame this process saw: a
+/// settlement then may start alone on the host within its room
+/// ([`settlement_memory`]).
+fn settlement_near_end(epoch: u64) -> bool {
+    let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    let near = (until.saturating_sub(from) / NEAR_GRACE_SHARE).max(1);
+    global_frame().is_some_and(|frame| until.saturating_sub(frame) <= near)
+}
+
+/// Reserve `bytes` for the settlement of `epoch`
+/// (`crate::storage_jobs::Admission::reserve_settlement_until`) until its
+/// window closes ([`settlement_closed`]); `None`, warned, once it closed
+/// first.
+pub(crate) fn settlement_memory(
+    bytes: u64,
+    epoch: u64,
+) -> Option<crate::storage_jobs::Reservation> {
+    settlement_memory_in(crate::storage_jobs::admission(), bytes, epoch)
+}
+
+/// [`settlement_memory`] under `admission`.
+pub(crate) fn settlement_memory_in(
+    admission: &'static crate::storage_jobs::Admission,
+    bytes: u64,
+    epoch: u64,
+) -> Option<crate::storage_jobs::Reservation> {
+    let (_, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    admission.reserve_settlement_until(
+        bytes,
+        epoch,
+        until,
+        &|| settlement_closed(epoch, 0),
+        &|| settlement_near_end(epoch),
+    )
+}
+
 fn keep(captured: Arc<Captured>) {
     if let Ok(mut kept) = kept().lock() {
         // A registration is sealed before its epoch begins.
@@ -2568,7 +2605,8 @@ pub fn prepare_member_seat(
     // share (before epoch 1342: kicks it) when its roots go unproven by the
     // window's end.
     let _memory = if seal.is_none() && !quil_types::consensus::persistent_storage_at(epoch) {
-        crate::storage_jobs::reserve_settlement(bytes)
+        settlement_memory(bytes, epoch)
+            .ok_or_else(|| unavailable(crate::storage_epoch_batch::memory_gave_up_error(epoch)))?
     } else {
         crate::storage_jobs::reserve(bytes)
     };

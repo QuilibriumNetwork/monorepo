@@ -964,13 +964,16 @@ pub fn settlement_view_ready(
     wait == ViewWait::Overrun
 }
 
-/// What a worker sent of a seat's settlement: the GLOBAL frames of its first
-/// and last sends, how many, and the last sent alone.
+/// What a worker asked and handed of a seat's settlement: the GLOBAL
+/// frame of its first ask, those of the first and last parts it handed to
+/// the node's proof batch ([`note_settlement_handed`]), how many, and the
+/// last ask alone.
 #[derive(Debug, Clone, Copy)]
 struct SettlementSends {
-    first: u64,
-    last: u64,
-    sends: u32,
+    asked: u64,
+    first: Option<u64>,
+    last: Option<u64>,
+    handed: u32,
     alone_at: Option<u64>,
 }
 
@@ -979,9 +982,18 @@ fn settlement_sends() -> &'static Mutex<HashMap<SettlementKey, SettlementSends>>
     SENDS.get_or_init(Default::default)
 }
 
-/// Note that this worker sent `member`'s settlement of `epoch` on `filter`
-/// at GLOBAL frame `frame`, `alone` or in the member's collection.
-pub fn note_settlement_sent(member: &[u8; 32], filter: &[u8], epoch: u64, frame: u64, alone: bool) {
+/// Note that this worker asked for `member`'s settlement of `epoch` on
+/// `filter` at GLOBAL frame `frame`, `alone` or in the member's
+/// collection; it counts as handed once its part is prepared and handed
+/// to the node's proof batch ([`note_settlement_handed`]): a part that
+/// waits, fails or gives up before is none.
+pub fn note_settlement_asked(
+    member: &[u8; 32],
+    filter: &[u8],
+    epoch: u64,
+    frame: u64,
+    alone: bool,
+) {
     let Ok(mut sends) = settlement_sends().lock() else {
         return;
     };
@@ -989,20 +1001,42 @@ pub fn note_settlement_sent(member: &[u8; 32], filter: &[u8], epoch: u64, frame:
     let sent = sends
         .entry((*member, filter.to_vec(), epoch))
         .or_insert(SettlementSends {
-            first: frame,
-            last: frame,
-            sends: 0,
+            asked: frame,
+            first: None,
+            last: None,
+            handed: 0,
             alone_at: None,
         });
-    sent.last = sent.last.max(frame);
-    sent.sends = sent.sends.saturating_add(1);
     if alone {
         sent.alone_at = Some(sent.alone_at.map_or(frame, |at| at.max(frame)));
     }
 }
 
+/// Count a part of `member`'s settlement of `epoch` on `filter` handed to
+/// the node's proof batch at GLOBAL frame `frame`
+/// ([`note_settlement_asked`]). Not a send to GLOBAL: the batch publishes
+/// it, possibly in another process, and may still give it up waiting for
+/// memory (`crate::storage_snapshot::settlement_memory`).
+pub fn note_settlement_handed(member: &[u8; 32], filter: &[u8], epoch: u64, frame: u64) {
+    let Ok(mut sends) = settlement_sends().lock() else {
+        return;
+    };
+    let sent = sends
+        .entry((*member, filter.to_vec(), epoch))
+        .or_insert(SettlementSends {
+            asked: frame,
+            first: None,
+            last: None,
+            handed: 0,
+            alone_at: None,
+        });
+    sent.first.get_or_insert(frame);
+    sent.last = Some(sent.last.map_or(frame, |last| last.max(frame)));
+    sent.handed = sent.handed.saturating_add(1);
+}
+
 /// The GLOBAL frame this worker last sent `member`'s settlement of `epoch`
-/// on `filter` alone at ([`note_settlement_sent`]).
+/// on `filter` alone at ([`note_settlement_asked`]).
 pub fn settlement_sent_alone_at(member: &[u8; 32], filter: &[u8], epoch: u64) -> Option<u64> {
     settlement_sends()
         .lock()
@@ -1236,19 +1270,21 @@ pub fn settlement_outcomes(
         } else {
             return true;
         };
-        let resent = sent.sends.saturating_sub(1);
+        let resent = sent.handed.saturating_sub(1);
         match outcome {
             SettlementOutcome::Settled => {
-                info!(epoch, filter = %hex::encode(filter), first_sent_frame = sent.first, last_sent_frame = sent.last,
-                    resent, global_frame = frame, window_end = until,
+                info!(epoch, filter = %hex::encode(filter), asked_frame = sent.asked, first_handed_frame = sent.first,
+                    last_handed_frame = sent.last, handed = sent.handed, resent, global_frame = frame, window_end = until,
                     "storage settlement recorded: its slot shows GLOBAL settled it");
             }
             SettlementOutcome::Unsettled => {
-                warn!(epoch, filter = %hex::encode(filter), first_sent_frame = sent.first, last_sent_frame = sent.last,
-                    resent, global_frame = frame, window_end = until,
-                    "storage settlement not seen recorded by its window's end: no GLOBAL frame carried any of its sends in \
-                     this node's view (which may trail GLOBAL by a registry pull); GLOBAL withholds the member's storage share for the \
-                     unproven roots. Check this node's `storage epoch proof not delivered` lines and the GLOBAL frame rate");
+                warn!(epoch, filter = %hex::encode(filter), asked_frame = sent.asked, first_handed_frame = sent.first,
+                    last_handed_frame = sent.last, handed = sent.handed, resent, global_frame = frame, window_end = until,
+                    "storage settlement not seen recorded by its window's end: no GLOBAL frame carried any of its parts in this \
+                     node's view (which may trail GLOBAL by a registry pull); GLOBAL withholds the member's storage share for the \
+                     unproven roots. `handed` counts the parts this worker prepared for the node's proof batch, which sends them \
+                     to GLOBAL: at 0 none was prepared, see this lane's memory wait lines; above 0, check the node's `storage \
+                     settlement gave up waiting for memory` and `storage epoch proof not delivered` lines and the GLOBAL frame rate");
             }
         }
         ended.push((epoch, outcome, resent));
@@ -1585,6 +1621,41 @@ pub(crate) fn names_window_closed(error: &str) -> bool {
 
 const WINDOW_OF_EPOCH: &str = "the window of epoch ";
 const HAS_CLOSED: &str = " has closed";
+
+/// The refusal of a settlement of `epoch` that gave up waiting for memory
+/// once its window closed (`crate::storage_snapshot::settlement_memory`), a
+/// [`window_closed_error`]: its line was warned where it gave up.
+pub(crate) fn memory_gave_up_error(epoch: u64) -> String {
+    format!("{GAVE_UP_MEMORY}{}", window_closed_error(epoch))
+}
+
+const GAVE_UP_MEMORY: &str = "gave up waiting for memory: ";
+
+/// Log that a settlement part of `epoch` on `filter`, at `attempt`
+/// (`resend` if sent again apart from the attempts), failed with `error`
+/// once its window had closed: GLOBAL refuses it. One line per event: a
+/// part that gave up waiting for memory ([`memory_gave_up_error`]) was
+/// warned where it gave up, and logs nothing more here.
+pub(crate) fn note_settlement_window_closed(
+    epoch: u64,
+    attempt: u32,
+    resend: bool,
+    frames: u64,
+    filter: &[u8],
+    error: &quil_types::error::QuilError,
+) {
+    if error.to_string().contains(GAVE_UP_MEMORY) {
+        return;
+    }
+    let global_frame = crate::storage_snapshot::global_frame().unwrap_or(0);
+    if attempt == 1 && !resend {
+        warn!(epoch, frames, global_frame, %error, filter = %hex::encode(filter),
+            "storage settlement window closed before this node sent its part; unless an earlier run's part landed, GLOBAL withholds the member's storage share for the unproven roots (before epoch 1342: kicks it): check this shard's storage job backlog");
+    } else {
+        info!(epoch, attempt, frames, global_frame, %error, filter = %hex::encode(filter),
+            "storage settlement retry dropped: its window closed and its replicas are evicted; the slot shows whether an earlier part landed");
+    }
+}
 
 /// Whether `seat`'s window has closed ([`epoch_window_closed`]).
 fn window_closed(seat: &PreparedSeat) -> bool {
@@ -3170,7 +3241,7 @@ fn proof_reservation(seats: &[PreparedSeat], persistent: bool) -> Result<u64> {
 /// ([`claim_settlements`]). A settlement alone proves in a moment and seals
 /// nothing: it goes in a lane of its own, never behind the member's sealing
 /// proofs, and its memory never waits behind seals
-/// (`crate::storage_jobs::reserve_settlement`).
+/// (`crate::storage_snapshot::settlement_memory`), nor past its window.
 fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
     let held = Proving::hold(&seats);
     prove_held(seats, publish, held);
@@ -3184,7 +3255,9 @@ fn prove_held(seats: Vec<PreparedSeat>, publish: Publish, held: Arc<Proving>) {
         .all(|seat| seat.solo && seat.part.settles && !seat.part.seals);
     let persistent = persistent_schedule(&seats);
     let lane = proof_lane(&seats, alone, persistent);
-    crate::storage_jobs::spawn(&lane, "member epoch proof", move || {
+    // Its latest epoch names its waits.
+    let epoch = seats.iter().map(|seat| seat.part.epoch).max();
+    crate::storage_jobs::spawn_in_epoch(&lane, "member epoch proof", epoch, move || {
         let _held = held;
         // Dropped before the hold, unpublished, it takes its stamps back.
         let stamped = stamped;
@@ -3202,7 +3275,14 @@ fn prove_held(seats: Vec<PreparedSeat>, publish: Publish, held: Arc<Proving>) {
         }
         let bytes = proof_reservation(&seats, persistent)?;
         let _memory = if alone && !persistent {
-            crate::storage_jobs::reserve_settlement(bytes)
+            // Its latest epoch's window closes last: GLOBAL refuses every
+            // settlement it carries from then.
+            let epoch = seats.iter().map(|seat| seat.part.epoch).max().unwrap_or(0);
+            match crate::storage_snapshot::settlement_memory(bytes, epoch) {
+                Some(memory) => memory,
+                // Unpublished, its stamps go back as it drops.
+                None => return Ok(()),
+            }
         } else {
             crate::storage_jobs::reserve(bytes)
         };
@@ -4789,8 +4869,10 @@ mod tests {
         let (member, filter, epoch) = ([0x93; 32], vec![0x93], 5);
         let (from, until) =
             quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
-        note_settlement_sent(&member, &filter, epoch, from + 48, true);
-        note_settlement_sent(&member, &filter, epoch, from + 58, true);
+        note_settlement_asked(&member, &filter, epoch, from + 48, true);
+        note_settlement_handed(&member, &filter, epoch, from + 48);
+        note_settlement_asked(&member, &filter, epoch, from + 58, true);
+        note_settlement_handed(&member, &filter, epoch, from + 58);
         assert_eq!(
             settlement_sent_alone_at(&member, &filter, epoch),
             Some(from + 58)
@@ -4806,12 +4888,105 @@ mod tests {
         );
         assert_eq!(settlement_sent_alone_at(&member, &filter, epoch), None);
         let other = vec![0x94];
-        note_settlement_sent(&member, &other, epoch, until - 30, true);
+        note_settlement_asked(&member, &other, epoch, until - 30, true);
+        note_settlement_handed(&member, &other, epoch, until - 30);
         assert!(settlement_outcomes(&member, &other, until - 1, |_| Some(true)).is_empty());
         assert_eq!(
             settlement_outcomes(&member, &other, until, |_| Some(true)),
             vec![(epoch, SettlementOutcome::Unsettled, 0)]
         );
+    }
+
+    /// A settlement counts a part once this worker handed it to the node's
+    /// proof batch, never when asked for: asked three times while its part
+    /// waited for memory and handed once, it was not handed again; never
+    /// handed, its line says none was prepared, and no line calls a part
+    /// handed a send to GLOBAL, which the batch may still give up (a macOS
+    /// node's part waited hours, and its line would have counted each ask a
+    /// send).
+    #[test]
+    fn a_settlement_counts_its_parts_once_handed_to_the_node() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
+        let (member, filter, epoch) = ([0x95; 32], vec![0x95], 7);
+        let (from, until) =
+            quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        for frame in [from + 10, from + 20, from + 30] {
+            note_settlement_asked(&member, &filter, epoch, frame, true);
+        }
+        note_settlement_handed(&member, &filter, epoch, from + 31);
+        assert_eq!(
+            settlement_outcomes(&member, &filter, from + 40, |_| Some(false)),
+            vec![(epoch, SettlementOutcome::Settled, 0)],
+            "SENDS-ASKED: each ask counted as a part handed"
+        );
+        let settled = logs.lines_with("storage settlement recorded");
+        assert_eq!(settled.len(), 1, "{settled:?}");
+        assert!(
+            settled[0].contains(&format!("asked_frame={}", from + 10))
+                && settled[0].contains(&format!("first_handed_frame={}", from + 31))
+                && settled[0].contains("handed=1")
+                && settled[0].contains("resent=0"),
+            "SENDS-LINE: {settled:?}"
+        );
+
+        let other = vec![0x96];
+        note_settlement_asked(&member, &other, epoch, until - 30, true);
+        note_settlement_asked(&member, &other, epoch, until - 20, true);
+        assert_eq!(
+            settlement_outcomes(&member, &other, until, |_| Some(true)),
+            vec![(epoch, SettlementOutcome::Unsettled, 0)]
+        );
+        let unsettled = logs.lines_with("storage settlement not seen recorded");
+        assert_eq!(unsettled.len(), 1, "{unsettled:?}");
+        assert!(
+            unsettled[0].contains("handed=0") && !unsettled[0].contains("first_handed_frame"),
+            "SENDS-UNSENT: {unsettled:?}"
+        );
+        let lines = logs.lines_with("storage settlement");
+        assert!(
+            lines.iter().all(|line| !line.contains("sends=")
+                && !line.contains("_sent_frame")
+                && !line.contains("never published")),
+            "SENDS-NAMED: a part handed to the node is called a send: {lines:?}"
+        );
+    }
+
+    /// A settlement part that gave up waiting for memory once its window
+    /// closed was warned where it gave up
+    /// (`crate::storage_jobs::Admission::reserve_settlement_until`): its
+    /// caller logs nothing more of it, while any other failure past the
+    /// window still warns on its first attempt (a give-up was followed by a
+    /// second warning of the same event).
+    #[test]
+    fn a_settlement_that_gave_up_on_memory_warns_once() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
+        let epoch = 9;
+        let filter = vec![0x97];
+        let gave_up = QuilError::ExecutionUnavailable(memory_gave_up_error(epoch));
+        assert!(
+            names_window_closed(&gave_up.to_string()),
+            "a give-up is no longer a window closed"
+        );
+        note_settlement_window_closed(epoch, 1, false, 3, &filter, &gave_up);
+        let closed = "storage settlement window closed before this node sent its part";
+        let lines = logs.lines_with(closed);
+        assert!(lines.is_empty(), "GAVEUP-TWICE: {lines:?}");
+        assert!(
+            logs.lines_with("storage settlement retry dropped")
+                .is_empty(),
+            "GAVEUP-TWICE: a give-up logged as a retry dropped"
+        );
+
+        let refused = QuilError::ExecutionUnavailable(window_closed_error(epoch));
+        note_settlement_window_closed(epoch, 1, false, 3, &filter, &refused);
+        let lines = logs.lines_with(closed);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("WARN"), "{lines:?}");
+        note_settlement_window_closed(epoch, 2, false, 3, &filter, &refused);
+        assert_eq!(logs.lines_with("storage settlement retry dropped").len(), 1);
+        assert_eq!(logs.lines_with(closed).len(), 1);
     }
 
     /// No proof carries a part once this node saw GLOBAL past its window's
