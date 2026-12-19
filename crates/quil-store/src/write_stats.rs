@@ -113,7 +113,9 @@ mod tests {
         assert!(wrote.flush > 0, "flush_uncounted: {wrote:?}");
         // Overlapping table files: compaction merges them, never moves one.
         put_and_flush(&db, 64, 2);
-        db.inner().compact_range::<&[u8], &[u8]>(None, None);
+        db.inner()
+            .compact_range::<&[u8], &[u8]>(None, None)
+            .unwrap();
         let wrote = StoreClass::Workers.written().since(before.0);
         assert!(wrote.compaction > 0, "compaction_uncounted: {wrote:?}");
         assert_eq!(StoreClass::Master.written(), before.1, "other_class_moved");

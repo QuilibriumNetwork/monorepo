@@ -120,8 +120,9 @@ pub(crate) fn init(
     // pending change on every split/merge/leave at E+2, plus reset/fork churn).
     // `all_pending_shard_changes` range-scans this prefix EVERY frame on the
     // materialize hot path, and the uncompacted tombstones make it cost seconds
-    // even with 0 live entries. Cheap (2-byte prefix).
-    shards_store_concrete.compact_pending_changes();
+    // even with 0 live entries. Cheap (2-byte prefix). A damaged block it
+    // reads stops the store's writes, so the node does not start on it.
+    shards_store_concrete.compact_pending_changes()?;
     let shards_store: Arc<dyn quil_types::store::ShardsStore> = Arc::new(shards_store_concrete);
     let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db_arc.inner()));
 

@@ -331,7 +331,8 @@ impl RocksClockStore {
                 rocksdb::BottommostLevelCompaction::ForceOptimized,
             );
             self.db
-                .compact_range_opt(Some(&start), Some(&end), &options);
+                .compact_range_opt(Some(&start), Some(&end), &options)
+                .map_err(store)?;
             self.collect_mixed_blob_files()?;
         }
         Ok(RequestPrune {
@@ -1007,7 +1008,8 @@ mod tests {
         // Rewritten, not moved whole: a flush writes one file.
         let mut options = rocksdb::CompactOptions::default();
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
-        s.db.compact_range_opt::<&[u8], &[u8]>(None, None, &options);
+        s.db.compact_range_opt::<&[u8], &[u8]>(None, None, &options)
+            .unwrap();
         let request_files = s
             .db
             .live_files()
@@ -1511,7 +1513,7 @@ mod tests {
                     // The step the fix removed, as the pass ran it.
                     let first = encoding::clock_global_frame_request_key(previous, 0);
                     let end = encoding::clock_global_frame_request_key(limit, 0);
-                    s.db.compact_range(Some(&first), Some(&end));
+                    s.db.compact_range(Some(&first), Some(&end)).unwrap();
                 }
                 let this_pass_ms = timer.elapsed().as_millis();
                 settle(&s);

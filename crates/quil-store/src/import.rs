@@ -188,7 +188,8 @@ pub fn import_database(
 
     // Compact the database after bulk import
     info!("compacting database after import...");
-    db.compact_range::<&[u8], &[u8]>(None, None);
+    db.compact_range::<&[u8], &[u8]>(None, None)
+        .map_err(|e| QuilError::Store(e.to_string()))?;
 
     info!(
         imported,
@@ -307,7 +308,8 @@ pub fn import_from_reader<R: Read>(
 
     // Skip checksum verification for streaming (can't re-read stdin)
     info!("compacting database after streaming import...");
-    db.compact_range::<&[u8], &[u8]>(None, None);
+    db.compact_range::<&[u8], &[u8]>(None, None)
+        .map_err(|e| QuilError::Store(e.to_string()))?;
 
     info!(
         imported,

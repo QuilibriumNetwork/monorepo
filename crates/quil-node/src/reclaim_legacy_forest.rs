@@ -117,7 +117,7 @@ pub fn run_reclaim_legacy_forest(
     *upper.last_mut().unwrap() += 1;
     hg_store
         .raw_db()
-        .compact_range(Some(lower.as_slice()), Some(upper.as_slice()));
+        .compact_range(Some(lower.as_slice()), Some(upper.as_slice()))?;
     println!("compacted the forest namespace to release the tombstoned space.");
 
     // Safety proof: the unified app-phase root — the consensus-visible commitment —

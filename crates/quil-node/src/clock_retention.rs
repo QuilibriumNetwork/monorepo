@@ -1165,7 +1165,7 @@ fn prune_unserved(
     // A table file holds frames of several shards, so compacting a healthy
     // shard's range can read the block that damaged another's, which stops
     // the store's writes.
-    let damaged =
+    let mut damaged =
         totals.damage.is_some() || totals.error.is_some() || store.database().damage_known();
     let mut withheld = 0;
     for (filter, shard) in &shards {
@@ -1176,7 +1176,15 @@ fn prune_unserved(
             withheld += shard.bytes;
             continue;
         }
-        store.compact_pruned_shard_frames(filter, shard.below);
+        // A failed compaction logged its cause; the rest wait for its fix.
+        if store
+            .compact_pruned_shard_frames(filter, shard.below)
+            .is_err()
+        {
+            damaged = true;
+            withheld += shard.bytes;
+            continue;
+        }
         totals.compacted += 1;
     }
     if withheld > 0 {

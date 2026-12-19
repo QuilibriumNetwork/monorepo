@@ -6058,7 +6058,10 @@ impl HypergraphCrdt {
                 self.forest
                     .read()
                     .unwrap()
-                    .compact_shard_phase(&app, PHASES[phase_idx]);
+                    .compact_shard_phase(&app, PHASES[phase_idx])
+                    .map_err(|e| {
+                        QuilError::Store(format!("compact phase {phase_idx} records: {e}"))
+                    })?;
                 let txn = self.store.new_transaction(false)?;
                 txn.delete(&marker)?;
                 txn.commit()?;

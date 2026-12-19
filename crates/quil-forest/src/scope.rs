@@ -350,9 +350,10 @@ impl Forest {
     }
 
     /// Compact an application phase tree's key range after a scope deletion.
-    pub fn compact_shard_phase(&self, app: &[u8], phase: Phase) {
-        if let TreeStore::Rocks(store) = self.store(&TreeId::shard_phase(app, phase)) {
-            store.compact();
+    pub fn compact_shard_phase(&self, app: &[u8], phase: Phase) -> Result<()> {
+        match self.store(&TreeId::shard_phase(app, phase)) {
+            TreeStore::Rocks(store) => store.compact(),
+            _ => Ok(()),
         }
     }
 }

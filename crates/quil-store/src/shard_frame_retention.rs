@@ -584,13 +584,14 @@ impl RocksClockStore {
     /// ([`damage_known`](quil_forest::CoordinatedDb::damage_known)): a
     /// damaged block in any table file it reads, a neighbour's too, fails it
     /// and stops every later write.
-    pub fn compact_pruned_shard_frames(&self, filter: &[u8], below: u64) {
+    pub fn compact_pruned_shard_frames(&self, filter: &[u8], below: u64) -> Result<()> {
         let start = encoding::clock_shard_frame_key(filter, 0);
         let end = encoding::clock_shard_frame_key(filter, below);
         let mut options = rocksdb::CompactOptions::default();
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
         self.db
-            .compact_range_opt(Some(&start), Some(&end), &options);
+            .compact_range_opt(Some(&start), Some(&end), &options)
+            .map_err(store)
     }
 
     /// The timestamp of shard `filter`'s frame `head`; `None` when it is
@@ -1196,7 +1197,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pass.frames(), 199, "the old frames are deleted");
-        s.compact_pruned_shard_frames(&left, pass.pruned[0].below);
+        s.compact_pruned_shard_frames(&left, pass.pruned[0].below)
+            .unwrap();
         assert!(
             sst(&s) < before / 10,
             "compaction reclaims the pruned frames' space: {} of {before} bytes left",
@@ -1757,7 +1759,11 @@ mod tests {
         s.db.put(b"probe", b"1")
             .expect("a pruned store with a damaged block still writes");
 
-        s.compact_pruned_shard_frames(&healthy, pass.pruned[0].below);
+        let compacted = s
+            .compact_pruned_shard_frames(&healthy, pass.pruned[0].below)
+            .unwrap_err()
+            .to_string();
+        assert!(compacted.contains("Corruption"), "{compacted}");
 
         let error = s.db.put(b"probe", b"2").unwrap_err().to_string();
         assert!(error.contains("Corruption"), "{error}");

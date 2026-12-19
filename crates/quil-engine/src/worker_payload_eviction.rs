@@ -982,7 +982,8 @@ fn reclaim(db: &CoordinatedDb, gaps: &[(Vec<u8>, Vec<u8>)], outcome: &mut Outcom
             .map(|f| f.size as u64)
             .sum();
         if inside > 0 {
-            db.compact_range_opt(Some(lower), Some(upper), &options);
+            db.compact_range_opt(Some(lower), Some(upper), &options)
+                .map_err(store_error)?;
             outcome.compacted_ranges += 1;
             outcome.reclaimable_bytes += inside;
         }
@@ -995,7 +996,8 @@ fn reclaim(db: &CoordinatedDb, gaps: &[(Vec<u8>, Vec<u8>)], outcome: &mut Outcom
 /// what a snapshot kept.
 fn compact_deleted(db: &CoordinatedDb, ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
     for (lower, upper) in ranges {
-        db.compact_range(Some(lower), Some(upper));
+        db.compact_range(Some(lower), Some(upper))
+            .map_err(store_error)?;
     }
     Ok(())
 }

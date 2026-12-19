@@ -95,11 +95,12 @@ impl RocksShardsStore {
     /// uncompacted tombstones make that scan cost seconds even when 0 live entries
     /// remain — which shows up as a per-frame materialize floor. The range is a
     /// 2-byte prefix, so this is cheap; call once on boot.
-    pub fn compact_pending_changes(&self) {
+    pub fn compact_pending_changes(&self) -> Result<()> {
         let lower = [SHARD, PENDING_SHARD_CHANGE];
         let upper = [SHARD, PENDING_SHARD_CHANGE + 1];
         self.db
-            .compact_range(Some(lower.as_slice()), Some(upper.as_slice()));
+            .compact_range(Some(lower.as_slice()), Some(upper.as_slice()))
+            .map_err(|e| QuilError::Store(e.to_string()))
     }
 }
 

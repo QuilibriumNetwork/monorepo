@@ -3775,7 +3775,9 @@ mod tests {
         // one blob file, too few to collect.
         let mut compact = rocksdb::CompactOptions::default();
         compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
-        inner.compact_range_cf_opt::<&[u8], &[u8]>(family, None, None, &compact);
+        inner
+            .compact_range_cf_opt::<&[u8], &[u8]>(family, None, None, &compact)
+            .unwrap();
         let before = crate::write_stats::StoreClass::Workers.written();
         let mut evicted = 0;
         for epoch in 2..15u64 {

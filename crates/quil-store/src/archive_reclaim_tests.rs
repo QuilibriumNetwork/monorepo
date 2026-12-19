@@ -13,7 +13,8 @@ fn fixture() -> tempfile::TempDir {
         let mut compact = CompactOptions::default();
         compact.set_change_level(true);
         compact.set_target_level(6);
-        db.compact_range_opt(Some(start), Some(end), &compact);
+        db.compact_range_opt(Some(start), Some(end), &compact)
+            .unwrap();
     };
     for app in [QUIL, GLOBAL] {
         forest
@@ -1374,7 +1375,8 @@ fn blob_staging_retains_floor_forest_app_and_frames_and_drains_over_36_l0_files(
     let mut compact = CompactOptions::default();
     compact.set_change_level(true);
     compact.set_target_level(6);
-    db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &compact);
+    db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &compact)
+        .unwrap();
     drop(clock);
     drop(crdt);
     drop(db);

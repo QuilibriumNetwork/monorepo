@@ -499,17 +499,32 @@ fn one_store_moving(path: &Path) -> std::sync::MutexGuard<'static, ()> {
 /// twice. One store of the process moves at a time ([`MOVING`]). It logs
 /// its start, its progress every [`MOVE_PROGRESS`] and its end; a store
 /// with none to move costs one seek.
+fn moving_failed(error: String) -> QuilError {
+    QuilError::Store(format!(
+        "moving the replica chunks into their column family failed, so the worker's store \
+         does not open; its next open resumes the move: {error}"
+    ))
+}
+
+/// Compact `[start, end)` of the default family while the chunks move
+/// ([`quil_forest::compact_range_checked`]).
+fn compact_moved(db: &rocksdb::DB, start: &[u8], end: &[u8]) -> Result<()> {
+    quil_forest::compact_range_checked(
+        db,
+        None,
+        Some(start),
+        Some(end),
+        &rocksdb::CompactOptions::default(),
+    )
+    .map_err(moving_failed)
+}
+
 fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
     let Some(family) = db.cf_handle(quil_forest::REPLICA_CHUNKS_FAMILY) else {
         return Ok(());
     };
     let (start, end) = crate::replica_store::CHUNK_KEYS;
-    let failed = |error: rocksdb::Error| {
-        QuilError::Store(format!(
-            "moving the replica chunks into their column family failed, so the worker's store \
-             does not open; its next open resumes the move: {error}"
-        ))
-    };
+    let failed = |error: rocksdb::Error| moving_failed(error.into_string());
     let mut started = std::time::Instant::now();
     let mut logged = started;
     let (mut keys, mut bytes, mut compacted_at) = (0u64, 0u64, 0u64);
@@ -568,7 +583,7 @@ fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
         bytes += batch_bytes as u64;
         from = last;
         if bytes - compacted_at >= MOVE_COMPACT_BYTES {
-            db.compact_range(Some(start), Some(from.as_slice()));
+            compact_moved(db, start, &from)?;
             compacted_at = bytes;
         }
         if logged.elapsed() >= MOVE_PROGRESS {
@@ -586,7 +601,7 @@ fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
         // The moved chunks into blob files, so the write-ahead log holding
         // them can go.
         db.flush_cf(family).map_err(failed)?;
-        db.compact_range(Some(start), Some(end));
+        compact_moved(db, start, end)?;
         tracing::info!(
             store = %path.display(),
             keys,
@@ -1067,7 +1082,12 @@ impl RocksDb {
 
     /// Compact `[start, end)` with `options`, each part in its column
     /// family ([`parts`]).
-    fn compact_parts(&self, start: &[u8], end: &[u8], options: &rocksdb::CompactOptions) {
+    fn compact_parts(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        options: &rocksdb::CompactOptions,
+    ) -> Result<()> {
         for (family, start, end) in parts(&self.db, start, end) {
             match family {
                 Some(family) => {
@@ -1076,7 +1096,9 @@ impl RocksDb {
                 }
                 None => self.db.compact_range_opt(Some(start), Some(end), options),
             }
+            .map_err(|e| QuilError::Store(e.to_string()))?;
         }
+        Ok(())
     }
 
     /// Create an owned iterator over a key range.
@@ -1605,8 +1627,7 @@ impl store::KvDb for RocksDb {
     }
 
     fn compact(&self, start: &[u8], end: &[u8], _parallelize: bool) -> Result<()> {
-        self.compact_parts(start, end, &rocksdb::CompactOptions::default());
-        Ok(())
+        self.compact_parts(start, end, &rocksdb::CompactOptions::default())
     }
 
     fn holds_file_of(&self, start: &[u8], end: &[u8], min_file_bytes: u64) -> Result<bool> {
@@ -1686,19 +1707,24 @@ impl store::KvDb for RocksDb {
         let mut options = rocksdb::CompactOptions::default();
         options.set_exclusive_manual_compaction(false);
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
-        self.compact_parts(start, end, &options);
+        self.compact_parts(start, end, &options)?;
         Ok(true)
     }
 
     fn compact_all(&self) -> Result<()> {
-        self.db.compact_range::<&[u8], &[u8]>(None, None);
+        let failed = |e: quil_forest::DatabaseCommitError| QuilError::Store(e.to_string());
+        self.db
+            .compact_range::<&[u8], &[u8]>(None, None)
+            .map_err(failed)?;
         if let Some(family) = chunk_family(&self.db) {
-            self.db.compact_range_cf_opt::<&[u8], &[u8]>(
-                family,
-                None,
-                None,
-                &rocksdb::CompactOptions::default(),
-            );
+            self.db
+                .compact_range_cf_opt::<&[u8], &[u8]>(
+                    family,
+                    None,
+                    None,
+                    &rocksdb::CompactOptions::default(),
+                )
+                .map_err(failed)?;
         }
         Ok(())
     }
