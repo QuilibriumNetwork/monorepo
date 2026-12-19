@@ -313,9 +313,10 @@ pub(crate) enum SeatLog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SlotRead {
     pub epoch: u64,
-    /// An epoch proof sealed the registration: the seat earns held rewards
-    /// rather than being paid at once.
+    /// An epoch proof sealed the registration.
     pub sealed: bool,
+    /// The seat earns held rewards rather than being paid at once.
+    pub earns: bool,
     /// Roots GLOBAL chained, which the epoch proof must list.
     pub frames: u64,
     /// Proposals expected, in units of `storage_seat::PROPOSAL`.
@@ -330,10 +331,12 @@ pub(crate) struct SlotRead {
 }
 
 impl SlotRead {
-    pub(crate) fn of(slot: &SeatSlot) -> Self {
+    /// `slot` as one of `seat`'s slots.
+    pub(crate) fn of(_seat: &storage_seat::Seat, slot: &SeatSlot) -> Self {
         Self {
             epoch: slot.epoch,
             sealed: slot.is_sealed(),
+            earns: slot.is_sealed(),
             frames: slot.frames,
             expected: slot.expected,
             held: slot.pending_amount(),
@@ -345,14 +348,14 @@ impl SlotRead {
 
 /// How GLOBAL pays a seat's issuance share of a frame anchored in `epoch`
 /// (`prover_shard_update::materialize_prover_shard_update_with_fees`):
-/// `held` in a sealed seat until its settlement; `at_once` with the frame
-/// before the hash-proof epochs, and to an unsealed seat from the unsealed
-/// issuance epoch; else `fees_only`. Fees are paid at once to every kind.
-/// GLOBAL gates the unsealed payment on its executing frame's epoch, which
-/// trails the anchor's by under a lockstep window.
-fn kind(epoch: u64, sealed: bool) -> &'static str {
+/// `held` in a seat that `earns` until its settlement; `at_once` with the
+/// frame before the hash-proof epochs, and to an unsealed seat from the
+/// unsealed issuance epoch; else `fees_only`. Fees are paid at once to
+/// every kind. GLOBAL gates the unsealed payment on its executing frame's
+/// epoch, which trails the anchor's by under a lockstep window.
+fn kind(epoch: u64, earns: bool) -> &'static str {
     use quil_types::consensus::{hash_storage_proofs_at, unsealed_issuance_epoch};
-    if sealed {
+    if earns {
         "held"
     } else if !hash_storage_proofs_at(epoch) || epoch >= unsealed_issuance_epoch() {
         "at_once"
@@ -884,7 +887,7 @@ impl SeatCertificates {
                 filter: filter.to_vec(),
                 epoch,
                 stage,
-                kind: kind(epoch, slot.is_some_and(|slot| slot.sealed)),
+                kind: kind(epoch, slot.is_some_and(|slot| slot.earns)),
                 slot: slot.cloned(),
                 counts,
                 complete,
@@ -1074,7 +1077,12 @@ fn log_rewards(
                 for filter in due {
                     let slots: Vec<SlotRead> = match storage_seat::read(&state, &member, &filter) {
                         Ok(seat) => seat
-                            .map(|seat| seat.slots.iter().map(SlotRead::of).collect())
+                            .map(|seat| {
+                                seat.slots
+                                    .iter()
+                                    .map(|slot| SlotRead::of(&seat, slot))
+                                    .collect()
+                            })
                             .unwrap_or_default(),
                         Err(e) => {
                             tracing::debug!(filter = %hex::encode(&filter), error = %e,
@@ -1179,6 +1187,7 @@ fn log(line: &SeatLog) {
             let none = SlotRead {
                 epoch: *epoch,
                 sealed: false,
+                earns: false,
                 frames: 0,
                 expected: 0,
                 held: 0.into(),
@@ -1677,6 +1686,7 @@ mod tests {
         SlotRead {
             epoch,
             sealed,
+            earns: sealed,
             frames,
             expected: frames * storage_seat::PROPOSAL / 4,
             held: held.into(),
@@ -1888,10 +1898,52 @@ mod tests {
     #[test]
     fn the_reward_line_names_how_global_pays_the_seat() {
         use quil_types::consensus::{
-            set_hash_storage_proof_epoch_for_thread, set_unsealed_issuance_epoch_for_thread,
+            epoch_start_frame, set_hash_storage_proof_epoch_for_thread,
+            set_persistent_storage_epoch_for_thread, set_seal_gate_recovery_epoch_for_thread,
+            set_sealed_storage_epoch_for_thread, set_unsealed_issuance_epoch_for_thread,
         };
         set_hash_storage_proof_epoch_for_thread(Some(4));
         set_unsealed_issuance_epoch_for_thread(Some(6));
+        set_persistent_storage_epoch_for_thread(Some(u64::MAX));
+        set_sealed_storage_epoch_for_thread(Some(8));
+        set_seal_gate_recovery_epoch_for_thread(Some(10));
+        assert_eq!(kind(7, false), "at_once", "unsealed before sealed storage");
+        assert_eq!(
+            kind(8, false),
+            "fees_only",
+            "unsealed_from_sealed_storage: GLOBAL pays an unsealed seat fees only"
+        );
+        // A registration sealed at `sealed_at` for `epoch`, as read from
+        // committed state.
+        let label = |epoch: u64, sealed_at: u64| {
+            let slot = SeatSlot {
+                epoch,
+                leaves: vec![vec![0]],
+                sealed_at: Some(sealed_at),
+                ..Default::default()
+            };
+            let seat = storage_seat::Seat {
+                member: [1; 32],
+                filter: FILTER.to_vec(),
+                slots: vec![slot.clone()],
+            };
+            kind(epoch, SlotRead::of(&seat, &slot).earns)
+        };
+        assert_eq!(
+            label(9, epoch_start_frame(9)),
+            "held",
+            "sealed late before seal gate recovery"
+        );
+        assert_eq!(
+            label(10, epoch_start_frame(10) - 1),
+            "held",
+            "sealed before the epoch from seal gate recovery"
+        );
+        assert_eq!(
+            label(10, epoch_start_frame(10)),
+            "fees_only",
+            "sealed_late_from_recovery: GLOBAL holds nothing for a seat sealed late"
+        );
         assert_eq!(kind(3, false), "at_once", "before the hash-proof epochs");
         assert_eq!(
             kind(5, false),
@@ -1920,6 +1972,9 @@ mod tests {
         }
         set_hash_storage_proof_epoch_for_thread(None);
         set_unsealed_issuance_epoch_for_thread(None);
+        set_persistent_storage_epoch_for_thread(None);
+        set_sealed_storage_epoch_for_thread(None);
+        set_seal_gate_recovery_epoch_for_thread(None);
         assert_eq!(
             lines,
             [
@@ -2194,7 +2249,12 @@ mod tests {
             pending: vec![0x03, 0xE8],
             ..Default::default()
         };
-        let read = SlotRead::of(&slot);
+        let seat = storage_seat::Seat {
+            member: [1; 32],
+            filter: FILTER.to_vec(),
+            slots: vec![slot.clone()],
+        };
+        let read = SlotRead::of(&seat, &slot);
         assert_eq!(read.held, 1000.into());
         assert_eq!(
             read.release_at_most,
@@ -2203,7 +2263,7 @@ mod tests {
         );
         assert!(read.sealed);
         let all = SeatSlot { frames: 20, ..slot };
-        assert_eq!(SlotRead::of(&all).release_at_most, 1000.into());
+        assert_eq!(SlotRead::of(&seat, &all).release_at_most, 1000.into());
     }
 
     #[test]
