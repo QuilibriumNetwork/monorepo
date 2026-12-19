@@ -2,7 +2,7 @@
 //! A build without the raise says nothing at that frame: it differs only once
 //! a drain header it accepts and this one refuses is packed. So an archive
 //! warns about each older archive peer, from its verified PeerInfo, in time
-//! to upgrade it.
+//! to upgrade it, and stops at the raise's frame, where that time has passed.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -35,9 +35,9 @@ pub(super) fn peer_release(version: &[u8], patch: &[u8], subpatch: Option<u32>) 
 }
 
 /// Whether a peer archive on release `peer` is older than this node's `own`
-/// with GLOBAL head `head` and the raise at `raise_frame`. A peer stating no
-/// readable release is an older build; this node without a subpatch judges
-/// nothing.
+/// while GLOBAL head `head` is within the lead before the raise at
+/// `raise_frame`. A peer stating no readable release is an older build; this
+/// node without a subpatch judges nothing.
 pub(super) fn behind_raise(
     raise_frame: u64,
     head: u64,
@@ -46,8 +46,9 @@ pub(super) fn behind_raise(
 ) -> bool {
     raise_frame != u64::MAX
         && own.subpatch != 0
+        && head < raise_frame
         && head.saturating_add(LEAD_FRAMES) >= raise_frame
-        && peer.is_none_or(|peer| peer.subpatch < own.subpatch)
+        && peer.is_none_or(|peer| peer < own)
 }
 
 /// When each peer last warned.
