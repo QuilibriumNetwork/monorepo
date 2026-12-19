@@ -633,11 +633,16 @@ fn recovery(worker: &WorkerHealth, now: u64) -> String {
         return "-".into();
     }
     let mut text = format!(
-        "{phase} {}, attempts {} ({} failing in a row)",
+        "{phase} {}, attempts {}",
         age(worker.recovery_phase_since_unix_ms, now),
-        worker.recovery_attempts,
-        worker.recovery_consecutive_failures
+        worker.recovery_attempts
     );
+    if worker.recovery_consecutive_failures > 0 {
+        text += &format!(
+            " ({} failing in a row)",
+            worker.recovery_consecutive_failures
+        );
+    }
     let name = |class: i32| {
         RecoveryFailure::try_from(class).map_or("unrecognized", diag::recovery_failure_name)
     };
@@ -1302,7 +1307,7 @@ mod tests {
         assert_eq!(text, format!("\
 Health report of …Ab12cd: release 2.1.0.25.88, build abababab, commit not reported, GLOBAL head frame 90001; 2 workers.
 CORE  ALLOC  PHASE    REASON             LOCAL  COMMITTEE  GEN  ADVANCE  SEAL                BUILD        FILTER                                                            RECOVERY
-   1  yes    serve    -                   1204       1204  g7   <60s     -                   2.1.0.25.88  {a1}  idle >60s, attempts 1 (0 failing in a row)
+   1  yes    serve    -                   1204       1204  g7   <60s     -                   2.1.0.25.88  {a1}  idle >60s, attempts 1
   12  yes    blocked  state unavailable   1180       1204  g7   >60s     g6 awaiting GLOBAL  unknown      {b2}  installing_leaves >60s, attempts 5 (2 failing in a row), failed connect:2 archive_state:1, last failure connect <60s, longest turn wait 95s
 "));
     }

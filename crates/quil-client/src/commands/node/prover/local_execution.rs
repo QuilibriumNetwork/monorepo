@@ -243,7 +243,14 @@ pub fn recovery(r: &ShardRecovery) -> String {
         if r.permit_wait_ms >= 1000 {
             text += &format!(", waited {}s for a permit", r.permit_wait_ms / 1000);
         }
-        text += &format!(", {} leaves installed in it", r.attempt_installed_leaves);
+        // Only a download of the shard's tree data installs leaves: an
+        // attempt replaying frames, or fetching or adopting a checkpoint,
+        // installs none, so its 0 is no stall and stays unsaid.
+        if r.attempt_installed_leaves > 0 {
+            text += &format!(", {} leaves installed in it", r.attempt_installed_leaves);
+        } else if r.phase == "installing_leaves" {
+            text += ", no leaves installed in it yet";
+        }
     }
     if r.last_error_unix_ms > r.last_outcome_unix_ms {
         text += &format!(
@@ -433,6 +440,40 @@ mod tests {
         .contains("recorded by GLOBAL"));
     }
 
+    #[test]
+    fn an_attempt_names_its_installed_leaves_only_where_it_downloads_them() {
+        let mut r = ShardRecovery {
+            phase: "replaying_frames".into(),
+            attempts: 7,
+            attempt_started_unix_ms: 1,
+            ..Default::default()
+        };
+        let text = recovery(&r);
+        assert!(
+            text.contains("attempt 8") && !text.contains("leaves installed"),
+            "{text}"
+        );
+        r.phase = "idle".into();
+        r.last_outcome = "replayed to frame 3".into();
+        r.last_outcome_unix_ms = 5;
+        let text = recovery(&r);
+        assert!(
+            text.contains("attempt 7") && !text.contains("leaves installed"),
+            "{text}"
+        );
+        r.phase = "installing_leaves".into();
+        let text = recovery(&r);
+        assert!(
+            text.contains("attempt 8, no leaves installed in it yet"),
+            "{text}"
+        );
+        r.attempt_installed_leaves = 2_048;
+        let text = recovery(&r);
+        assert!(
+            text.contains("attempt 8, 2048 leaves installed in it"),
+            "{text}"
+        );
+    }
     #[test]
     fn phase_labels_preserve_freshness_and_legacy_observations() {
         for (state, label) in [
