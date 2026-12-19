@@ -321,6 +321,13 @@ pub fn effective_block_cache_bytes(archive: bool) -> usize {
 /// keeps them there ([`keep_large_values_in_blob_files`]): a whole replica
 /// chunk.
 const MIN_BLOB_BYTES: u64 = crate::replica_store::CHUNK_BYTES;
+/// Values at least this large go to blob files in the store of a regular
+/// node's master (not an archive's, which was not measured): the GLOBAL
+/// request bodies (about 13 KB), kept two days, which table files rewrote
+/// at every level before dropping them at the last, while vertex blobs
+/// (about 1.5 KB) and forest nodes, read and rewritten often, stay in
+/// table files.
+const MASTER_MIN_BLOB_BYTES: u64 = 8 << 10;
 /// Largest blob file a flush or compaction writes before it starts the
 /// next: a flush writes at most a memtable's.
 const BLOB_FILE_BYTES: u64 = 256 << 20;
@@ -328,39 +335,46 @@ const BLOB_FILE_BYTES: u64 = 256 << 20;
 /// store's blob files as compactions read their keys: the oldest hold the
 /// most dead chunks (evictions drop the oldest epochs'), so a byte freed
 /// costs least there.
-const BLOB_GC_AGE_CUTOFF: f64 = 0.25;
+pub(crate) const BLOB_GC_AGE_CUTOFF: f64 = 0.25;
 /// Once a quarter of the oldest blob files' bytes is dead, RocksDB
 /// compacts the table files that keep them, rewriting their live values:
 /// dead chunks there take at most about a third of the live ones' space,
 /// as an eviction's compaction allowed when it rewrote them all.
 const BLOB_GC_FORCE_THRESHOLD: f64 = 0.25;
 
-/// Keep values of [`MIN_BLOB_BYTES`] or more, a worker's replica chunks,
-/// in blob files beside the table files (RocksDB's integrated BlobDB): a
-/// flush writes each chunk there once, and compactions then rewrite only
-/// its key and reference. In table files every compaction through the
-/// levels wrote the chunks again, and an eviction's compaction wrote the
-/// kept ones again to drop the dead: on a regular node in 2026-11 its
-/// worker stores wrote 64 GB a day compacting and 47 GB evicting, 2.65
-/// bytes per byte freed. A dead chunk becomes blob garbage when a
-/// compaction drops its key; a blob file wholly garbage is deleted, and
-/// garbage collection ([`BLOB_GC_AGE_CUTOFF`], [`BLOB_GC_FORCE_THRESHOLD`])
-/// rewrites the live chunks of the oldest. Uncompressed: chunks are hash
-/// output.
+/// Keep values of `min_bytes` or more in blob files beside the table
+/// files (RocksDB's integrated BlobDB), compressed by `compression`: a
+/// worker's replica chunks ([`MIN_BLOB_BYTES`], uncompressed: they are hash
+/// output), and a regular node's master's request bodies
+/// ([`MASTER_MIN_BLOB_BYTES`]). A flush writes each value there once, and
+/// compactions then rewrite only its key and reference. In table files
+/// every compaction through the levels wrote the values again: on a
+/// regular node in 2026-11 its worker stores wrote 64 GB a day compacting
+/// chunks and 47 GB evicting them, 2.65 bytes per byte freed; in 2026-12
+/// its master store wrote 231 GB a day compacting, 79% of it rewrite, the
+/// request bodies 14-36% of what it took in. A dead value becomes blob
+/// garbage when a compaction drops its key; a blob file wholly garbage is
+/// deleted, and garbage collection ([`BLOB_GC_AGE_CUTOFF`],
+/// [`BLOB_GC_FORCE_THRESHOLD`]) rewrites the live values of the oldest.
 ///
 /// Blob files are written and synced by the flush or compaction whose
 /// table files reference them, before those enter the store, so a crash
-/// leaves none referenced and missing. Only a worker's store keeps them,
-/// and there only its replica chunks' column family
-/// ([`quil_forest::REPLICA_CHUNKS_FAMILY`]): the other values of the store
-/// (frames, vertices of up to megabytes) stay in the default family's table
-/// files, so the family's blob files hold chunks alone, and what they hold
-/// and free, which an eviction measures, is the chunks'.
-fn keep_large_values_in_blob_files(opts: &mut rocksdb::Options) {
+/// leaves none referenced and missing. A worker's store keeps them only in
+/// its replica chunks' column family ([`quil_forest::REPLICA_CHUNKS_FAMILY`]):
+/// the other values of the store (frames, vertices of up to megabytes) stay
+/// in the default family's table files, so the family's blob files hold
+/// chunks alone, and what they hold and free, which an eviction measures,
+/// is the chunks'. A master's store keeps them in its default family, with
+/// no new column family, so a build without them opens it and reads them.
+fn keep_large_values_in_blob_files(
+    opts: &mut rocksdb::Options,
+    min_bytes: u64,
+    compression: rocksdb::DBCompressionType,
+) {
     opts.set_enable_blob_files(true);
-    opts.set_min_blob_size(MIN_BLOB_BYTES);
+    opts.set_min_blob_size(min_bytes);
     opts.set_blob_file_size(BLOB_FILE_BYTES);
-    opts.set_blob_compression_type(rocksdb::DBCompressionType::None);
+    opts.set_blob_compression_type(compression);
     opts.set_enable_blob_gc(true);
     opts.set_blob_gc_age_cutoff(BLOB_GC_AGE_CUTOFF);
     opts.set_blob_gc_force_threshold(BLOB_GC_FORCE_THRESHOLD);
@@ -408,7 +422,11 @@ fn open_keeping_chunks_apart(
     let mut default = opts.clone();
     default.set_write_buffer_size(write_buffer_bytes);
     let mut chunks = default.clone();
-    keep_large_values_in_blob_files(&mut chunks);
+    keep_large_values_in_blob_files(
+        &mut chunks,
+        MIN_BLOB_BYTES,
+        rocksdb::DBCompressionType::None,
+    );
     let mut db_opts = default.clone();
     db_opts.create_missing_column_families(true);
     share_one_familys_write_budget(&mut db_opts, write_buffer_bytes);
@@ -818,6 +836,18 @@ impl RocksDb {
         // RocksDB's default is Snappy (worse ratio); LZ4 is the
         // standard pick for write-heavy workloads.
         opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+        // A regular node's master keeps its request bodies in blob files,
+        // LZ4 like its tables: they are protobuf, unlike a worker's chunks.
+        // An archive, which keeps every body and opens with a block cache of
+        // its own, was not measured and keeps them in table files.
+        let archive = block_cache_bytes.is_some();
+        if class == Some(crate::write_stats::StoreClass::Master) && !archive {
+            keep_large_values_in_blob_files(
+                &mut opts,
+                MASTER_MIN_BLOB_BYTES,
+                rocksdb::DBCompressionType::Lz4,
+            );
+        }
 
         // Block-cache budget. Without an explicit cache RocksDB
         // grows an internal cache that can balloon under churn.
@@ -864,19 +894,25 @@ impl RocksDb {
 
     /// Open a database another process is running, read-only, as the
     /// point-in-time view of its files and WAL at open. It takes no lock and
-    /// writes nothing. Every table file is opened up front, so a compaction
-    /// by the running process cannot delete a file this view still needs
-    /// (the open handles keep it readable); snapshots work, unlike on a
-    /// secondary instance.
+    /// writes nothing to the store. Every table file is opened up front and
+    /// every blob file held open ([`crate::live_view`]; on Linux), so a
+    /// compaction by the running process cannot delete a file this view
+    /// still needs (the open handles keep it readable); snapshots work,
+    /// unlike on a secondary instance.
     pub fn open_for_read_only_live(path: &Path) -> Result<Self> {
-        let mut opts = rocksdb::Options::default();
-        opts.set_max_open_files(-1);
-        let db = rocksdb::DB::open_cf_for_read_only(&opts, path, families_at(path), false)
-            .map_err(|e| {
-                QuilError::Store(format!("failed to open rocksdb read-only (live): {e}"))
-            })?;
+        let db = crate::live_view::open_holding_blob_files(path, |files| {
+            let mut opts = rocksdb::Options::default();
+            opts.set_max_open_files(-1);
+            if let Some(files) = files {
+                let files = rocksdb::DBPath::new(files, u64::MAX).map_err(|e| e.to_string())?;
+                opts.set_db_paths(&[files]);
+            }
+            rocksdb::DB::open_cf_for_read_only(&opts, path, families_at(path), false)
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| QuilError::Store(format!("failed to open rocksdb read-only (live): {e}")))?;
         Ok(Self {
-            db: quil_forest::CoordinatedDb::new(db),
+            db,
             shared_block_cache: false,
         })
     }
@@ -1592,11 +1628,12 @@ impl store::KvDb for RocksDb {
     }
 
     /// The chunks' column family's blob files, where the store keeps the
-    /// chunks apart; else the default family's, as one without blob files
-    /// has none.
+    /// chunks apart; else none: a master's blob files hold its large
+    /// values ([`MASTER_MIN_BLOB_BYTES`]), which the replica eviction would
+    /// count as dead chunks.
     fn blob_file_bytes(&self) -> Result<Option<store::BlobFileBytes>> {
         if chunk_family(&self.db).is_none() {
-            return Ok(self.file_bytes()?.live_blob_files());
+            return Ok(None);
         }
         let bytes = self
             .db
@@ -2025,3 +2062,7 @@ mod first_key_tests {
 #[cfg(test)]
 #[path = "chunk_move_space_tests.rs"]
 mod chunk_move_space_tests;
+
+#[cfg(test)]
+#[path = "master_blob_tests.rs"]
+mod master_blob_tests;

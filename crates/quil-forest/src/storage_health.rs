@@ -1321,8 +1321,8 @@ pub const SIZE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Bytes a store's files take, by keyspace name, in `keyspaces`' order, then
 /// `spanning` (default-family files whose keys span keyspaces), `unlisted`
-/// (default-family files outside every keyspace), then each other column
-/// family by name.
+/// (default-family files outside every keyspace), `blobs` (the default
+/// family's blob files), then each other column family by name.
 pub type StoreSizes = Vec<(String, u64)>;
 
 /// The bytes of the default column family's table `files` by keyspace
@@ -2431,5 +2431,34 @@ mod tests {
             "{sizes:?}"
         );
         assert_eq!(bytes("spanning"), 0, "{sizes:?}");
+    }
+
+    /// The size line counts the default family's blob files, where a
+    /// master's store keeps its request bodies, beside its table files.
+    #[test]
+    fn a_stores_sizes_count_its_default_familys_blob_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.set_enable_blob_files(true);
+        opts.set_min_blob_size(16 << 10);
+        let db = CoordinatedDb::new(rocksdb::DB::open(&opts, dir.path()).unwrap());
+        db.register_store(StoreRole::Worker(7_052));
+        for key in 0..4u8 {
+            db.put([0x00, key], vec![key; MIB as usize]).unwrap();
+        }
+        db.flush().unwrap();
+        let sizes = open_databases()
+            .into_iter()
+            .find(|(store, _)| store.role() == Some(StoreRole::Worker(7_052)))
+            .and_then(|(_, database)| store_size(&database, &[keyspace("clock", &[0], &[1])]))
+            .expect("the open registered store is sized");
+        let total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+        assert_eq!(
+            Some(total),
+            db.file_bytes().map(crate::FileBytes::total),
+            "BLOBS-UNSIZED: {sizes:?}"
+        );
+        assert!(total >= 4 * MIB, "BLOBS-UNSIZED: {sizes:?}");
     }
 }
