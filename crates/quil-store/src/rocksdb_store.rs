@@ -2143,9 +2143,9 @@ mod first_key_tests {
 }
 
 #[cfg(test)]
-#[path = "chunk_move_space_tests.rs"]
-mod chunk_move_space_tests;
-
-#[cfg(test)]
 #[path = "rocks_iterator_tests.rs"]
 mod rocks_iterator_tests;
+
+#[cfg(test)]
+#[path = "chunk_move_space_tests.rs"]
+mod chunk_move_space_tests;
