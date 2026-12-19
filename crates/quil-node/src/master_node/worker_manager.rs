@@ -942,7 +942,7 @@ pub(crate) fn init(
                         // The transport logs each failure at its level (a
                         // retry at info, a drop as a warn) and counts it in
                         // its interval's summary: reward proofs in theirs,
-                        // other messages at their first send.
+                        // other messages in the transport's sends.
                         debug!(kind, filter = %filter, error = %error, "coverage publish: {reason}");
                         return;
                     }
