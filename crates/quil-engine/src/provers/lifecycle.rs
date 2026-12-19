@@ -5698,6 +5698,7 @@ impl ProverLifecycle {
                 self.units,
                 self.strategy,
                 confirmed_departure_workers.len(),
+                Some(&self.prover_address),
                 &slot_tier,
             );
 
