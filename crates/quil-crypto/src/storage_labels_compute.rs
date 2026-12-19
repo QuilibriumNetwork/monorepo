@@ -474,6 +474,7 @@ pub(crate) fn label(
 /// fresh workers. Kept layers are never handed to the writer again. Should the
 /// kernel go off, every layer is folded again, `kept` ones read again and the
 /// others labelled again: they are generic, so none is handed over twice.
+#[allow(clippy::too_many_arguments)] // label's, and the kept layers with their reader
 pub(crate) fn label_resume(
     labeller: &Labeller,
     n: usize,
