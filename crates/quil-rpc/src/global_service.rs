@@ -288,6 +288,64 @@ const HEAD_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) static HEAD_READS: FrameReadBound =
     FrameReadBound::new(HEAD_READ_SLOTS, MAX_HEAD_READ_WAITERS, HEAD_READ_WAIT);
 
+/// Numbered header reads (a historical anchor and the frames certifying it)
+/// one peer may run or queue at once: twice what a node keeps in flight. It
+/// reads an anchor run 4 at a time and its historical committees one at a
+/// time beside it, and a read keeps its slot until it finishes here, so a
+/// read the node gave up on and asked again holds two for a while.
+pub const HEADER_READ_SLOTS_PER_PEER: usize = 8;
+/// Head read slots that numbered header reads may hold together, queued or
+/// running, so head polls always find the rest free of them.
+const HEADER_READ_SHARE: usize = HEAD_READ_SLOTS - 8;
+static HEADER_READ_ADMITTED: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(HEADER_READ_SHARE);
+static HEADER_READ_PEER_SLOTS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<Vec<u8>, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A numbered header read's place in [`HEADER_READ_SHARE`] and, for an
+/// authenticated peer, among its [`HEADER_READ_SLOTS_PER_PEER`]; released
+/// on drop, once the read has finished.
+struct HeaderReadSlot {
+    _share: tokio::sync::SemaphorePermit<'static>,
+    peer: Option<Vec<u8>>,
+}
+
+impl HeaderReadSlot {
+    fn take(peer: Option<Vec<u8>>) -> Result<Self, Box<Status>> {
+        let Ok(share) = HEADER_READ_ADMITTED.try_acquire() else {
+            return Err(Box::new(HEAD_READS.busy()));
+        };
+        if let Some(peer) = &peer {
+            let mut slots = HEADER_READ_PEER_SLOTS.lock();
+            let held = slots.entry(peer.clone()).or_insert(0);
+            if *held >= HEADER_READ_SLOTS_PER_PEER {
+                return Err(Box::new(Status::resource_exhausted(
+                    "header reads for this peer at their limit; retry later",
+                )));
+            }
+            *held += 1;
+        }
+        Ok(Self {
+            _share: share,
+            peer,
+        })
+    }
+}
+
+impl Drop for HeaderReadSlot {
+    fn drop(&mut self) {
+        let Some(peer) = self.peer.take() else { return };
+        let mut slots = HEADER_READ_PEER_SLOTS.lock();
+        if let Some(held) = slots.get_mut(&peer) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                slots.remove(&peer);
+            }
+        }
+    }
+}
+
 /// Slots for blocking frame reads and a bounded queue for them. A read keeps
 /// its slot until its storage work and copy finish, even when its caller has
 /// gone.
@@ -1345,6 +1403,7 @@ impl GlobalService for GlobalRpcServer {
         // Only this node's own worker may ask for an anchor; from anyone else
         // the flag is ignored. The latest-frame alias is never an anchor.
         let own = self.is_own_identity(request.extensions());
+        let peer = forest_reader(request.extensions());
         let anchor =
             request.get_ref().historical_anchor && request.get_ref().frame_number != 0 && own;
         let req = request.into_inner();
@@ -1360,11 +1419,21 @@ impl GlobalService for GlobalRpcServer {
         // anchor and the frames certifying it) asks for the header alone:
         // the bundles are never read or sent, which keeps the answer small
         // enough for its short deadline.
+        // A numbered header takes a head read slot within the share and the
+        // peer's limit; the head's header, a poll, takes one as before.
         if req.header_only {
             let frames = self.frames.clone();
             let read = move || frames.get_frame_header(frame_number);
             let task = if own {
                 tokio::task::spawn_blocking(read)
+            } else if frame_number != 0 {
+                let held = HeaderReadSlot::take(peer).map_err(|s| *s)?;
+                HEAD_READS
+                    .spawn(move || {
+                        let _held = held;
+                        read()
+                    })
+                    .await?
             } else {
                 HEAD_READS.spawn(read).await?
             };
@@ -3978,6 +4047,97 @@ mod global_anchor_tests {
         assert_eq!(full.requests.len(), 1);
         assert_eq!(full.header, frame(3).header);
         assert_eq!(whole.load(Ordering::SeqCst), 1);
+    }
+
+    /// A peer holding its numbered header reads is refused another, while
+    /// another peer's header read and the first peer's head poll are served:
+    /// header reads cannot take the slots head polls need.
+    #[tokio::test]
+    async fn one_peer_cannot_hold_the_header_read_slots() {
+        const _: () = assert!(HEADER_READ_SHARE < HEAD_READ_SLOTS);
+        const _: () = assert!(HEADER_READ_SLOTS_PER_PEER < HEADER_READ_SHARE);
+        let lookup = CachingFrameLookup::new(
+            BundledLookup(Arc::new(AtomicUsize::new(0))),
+            16,
+            std::time::Duration::from_secs(1),
+        );
+        let server = GlobalRpcServer::new(Arc::new(lookup));
+        let busy = quil_p2p::PeerId::random();
+        let ask = |peer, frame_number, header_only, if_newer_than| {
+            let mut request = Request::new(global::GetGlobalFrameRequest {
+                frame_number,
+                historical_anchor: false,
+                header_only,
+                if_newer_than,
+            });
+            request.extensions_mut().insert(AuthenticatedPeer {
+                peer_id: peer,
+                falcon_public_key: Vec::new(),
+            });
+            request
+        };
+        let held: Vec<_> = (0..HEADER_READ_SLOTS_PER_PEER)
+            .map(|_| HeaderReadSlot::take(Some(busy.to_bytes())).unwrap())
+            .collect();
+        let refused = server.get_global_frame(ask(busy, 3, true, 0)).await;
+        let code = match refused {
+            Ok(_) => panic!("a peer past its header reads is refused another: it was served"),
+            Err(status) => status.code(),
+        };
+        assert_eq!(
+            code,
+            tonic::Code::ResourceExhausted,
+            "a peer past its header reads is refused another"
+        );
+        let other = server
+            .get_global_frame(ask(quil_p2p::PeerId::random(), 3, true, 0))
+            .await
+            .unwrap();
+        assert_eq!(other.into_inner().frame.unwrap(), frame(3));
+        let poll = server
+            .get_global_frame(ask(busy, 0, false, 3))
+            .await
+            .unwrap();
+        assert_eq!(poll.into_inner().frame.unwrap(), frame(3), "head poll");
+        // Released slots serve the peer again.
+        drop(held);
+        server
+            .get_global_frame(ask(busy, 3, true, 0))
+            .await
+            .unwrap();
+    }
+
+    /// A node reads an anchor run 4 headers at a time and its historical
+    /// committees one at a time beside it: with a run's 4 held, the
+    /// committee's read is served.
+    #[tokio::test]
+    async fn a_run_and_a_committee_read_are_served_together() {
+        let lookup = CachingFrameLookup::new(
+            BundledLookup(Arc::new(AtomicUsize::new(0))),
+            16,
+            std::time::Duration::from_secs(1),
+        );
+        let server = GlobalRpcServer::new(Arc::new(lookup));
+        let node = quil_p2p::PeerId::random();
+        let _run: Vec<_> = (0..4)
+            .map(|_| HeaderReadSlot::take(Some(node.to_bytes())).unwrap())
+            .collect();
+        let mut request = Request::new(global::GetGlobalFrameRequest {
+            frame_number: 3,
+            historical_anchor: false,
+            header_only: true,
+            if_newer_than: 0,
+        });
+        request.extensions_mut().insert(AuthenticatedPeer {
+            peer_id: node,
+            falcon_public_key: Vec::new(),
+        });
+        let served = server.get_global_frame(request).await;
+        assert!(
+            served.is_ok(),
+            "a node's fifth header read is refused: {:?}",
+            served.err().map(|status| status.code())
+        );
     }
 
     /// A peer asking for the head whole only if it is newer than its own gets

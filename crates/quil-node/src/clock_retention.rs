@@ -143,13 +143,6 @@ pub(crate) fn spawn_candidate_pruner(clock: &Arc<quil_store::RocksClockStore>, l
     }
 }
 
-/// `QUIL_PRUNE_GLOBAL_REQUESTS` (default on): on a node that neither executes
-/// GLOBAL frames nor serves their history, prune old request bodies every
-/// interval until the store is dropped. The caller decides that role.
-pub(crate) fn spawn_request_pruner(clock: &Arc<quil_store::RocksClockStore>, label: String) {
-    spawn_request_pruner_for_core(clock, label, 0);
-}
-
 /// When the first request prune of core `core_id`'s store runs: one interval
 /// after start for the master (core 0), and a slot of
 /// [`WORKER_FIRST_PRUNE_STEP`] later per worker core, so the workers of one
@@ -158,13 +151,10 @@ fn first_request_prune(interval: Duration, core_id: u32) -> Duration {
     interval + WORKER_FIRST_PRUNE_STEP * (core_id % WORKER_FIRST_PRUNE_SLOTS)
 }
 
-/// [`spawn_request_pruner`] for the store of core `core_id`, whose first pass
-/// waits for [`first_request_prune`].
-pub(crate) fn spawn_request_pruner_for_core(
-    clock: &Arc<quil_store::RocksClockStore>,
-    label: String,
-    core_id: u32,
-) {
+/// `QUIL_PRUNE_GLOBAL_REQUESTS` (default on): on a node that neither executes
+/// GLOBAL frames nor serves their history, prune old request bodies every
+/// interval until the store is dropped. The caller decides that role.
+pub(crate) fn spawn_request_pruner(clock: &Arc<quil_store::RocksClockStore>, label: String) {
     if !enabled("QUIL_PRUNE_GLOBAL_REQUESTS") {
         return;
     }
@@ -173,7 +163,7 @@ pub(crate) fn spawn_request_pruner_for_core(
         .unwrap_or(MIN_REQUEST_KEEP)
         .max(MIN_REQUEST_KEEP);
     let interval = Duration::from_secs(setting("QUIL_PRUNE_INTERVAL_SECS").unwrap_or(600).max(10));
-    let first = first_request_prune(interval, core_id);
+    let first = first_request_prune(interval, 0);
     let spawned = std::thread::Builder::new()
         .name(format!("request-prune-{label}"))
         .spawn(move || {

@@ -16,8 +16,10 @@ pub const MAX_GLOBAL_ANCHOR_BYTES: usize = 64 * 1024 * 1024;
 pub type GlobalAnchorSource =
     Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = Result<GlobalFrame>> + Send>> + Send + Sync>;
 
-/// Backfill one missing historical frame. Never fetch the latest-frame alias,
-/// advance the known GLOBAL head, or turn a local read failure into a miss.
+/// Backfill one missing historical frame's header, the part a worker reads.
+/// Never fetch the latest-frame alias, advance the known GLOBAL head, or turn
+/// a local read failure into a miss. The source may answer with the header
+/// alone; the store keeps such a frame apart where it keeps bodies.
 pub async fn ensure_global_anchor(
     store: &dyn ClockStore,
     source: &GlobalAnchorSource,
@@ -26,7 +28,7 @@ pub async fn ensure_global_anchor(
     if number == 0 {
         return Ok(());
     }
-    match store.get_global_clock_frame(number) {
+    match store.get_global_clock_frame_header(number) {
         Ok(_) => return Ok(()),
         Err(QuilError::NotFound(_)) => {}
         Err(error) => return Err(error),

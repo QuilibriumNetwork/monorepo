@@ -564,6 +564,184 @@ mod tests {
         );
     }
 
+    /// Frame `number`, whole, its header committing to its requests.
+    fn committed(number: u64) -> global::GlobalFrame {
+        let mut frame = candidate(number, number as u8);
+        frame.header.as_mut().unwrap().requests_root = vec![7; 64];
+        frame
+    }
+
+    /// Frame `number`'s header alone.
+    fn bare(number: u64) -> global::GlobalFrame {
+        let mut frame = committed(number);
+        frame.requests.clear();
+        frame
+    }
+
+    /// A header without the requests it commits to is kept apart where the
+    /// store keeps bodies (from the boundary up, or everywhere without one)
+    /// by every writer: whole-frame reads and the head do not see it, header
+    /// reads do, and the whole frame replaces it. Below the boundary it is
+    /// the frame's record. A frame with no requests is whole as it is.
+    #[test]
+    fn a_header_without_its_kept_body_is_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        for n in (1..=10).filter(|n| ![3, 8].contains(n)) {
+            s.put_global_frame(&committed(n), None).unwrap();
+        }
+        let apart = |s: &RocksClockStore, n: u64| s.header_apart_key(n).unwrap().is_some();
+
+        s.put_global_frame(&bare(12), None).unwrap();
+        assert!(s.get_global_frame(12).is_err(), "no boundary: kept apart");
+        assert_eq!(
+            s.get_global_frame_header(12).unwrap(),
+            bare(12).header.unwrap()
+        );
+        assert_eq!(s.get_latest_frame_number(), Some(10));
+        s.put_global_frame(&committed(12), None).unwrap();
+        assert_eq!(s.get_global_frame(12).unwrap(), committed(12));
+        assert!(!apart(&s, 12), "the whole frame replaces it");
+
+        let txn = s.new_transaction(false).unwrap();
+        s.put_global_clock_frame(&bare(11), txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        assert!(
+            s.get_global_frame(11).is_err() && apart(&s, 11),
+            "a txn writer"
+        );
+        let txn = s.new_transaction(false).unwrap();
+        s.put_global_clock_frame(&committed(11), txn.as_ref())
+            .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(s.get_global_frame(11).unwrap(), committed(11));
+        assert!(!apart(&s, 11), "the whole frame replaces it in a txn too");
+
+        let empty = candidate(13, 13);
+        let mut empty = global::GlobalFrame {
+            requests: Vec::new(),
+            ..empty
+        };
+        empty.header.as_mut().unwrap().requests_root = vec![0; 64];
+        s.put_global_frame(&empty, None).unwrap();
+        assert_eq!(s.get_global_frame(13).unwrap(), empty, "no requests: whole");
+
+        assert_eq!(
+            s.prune_global_frame_requests(6).unwrap().retained_from,
+            Some(7)
+        );
+        s.fill_global_frame(&bare(8)).unwrap();
+        assert!(s.get_global_frame(8).is_err(), "above the boundary: apart");
+        assert_eq!(
+            s.get_global_frame_header(8).unwrap(),
+            bare(8).header.unwrap()
+        );
+        s.put_global_frame(&bare(9), None).unwrap();
+        assert_eq!(
+            s.get_global_frame(9).unwrap(),
+            committed(9),
+            "a stored frame stays whole"
+        );
+        assert!(!apart(&s, 9));
+        s.put_global_frame(&bare(3), None).unwrap();
+        assert_eq!(s.get_global_frame(3).unwrap(), bare(3), "below: the record");
+        s.delete_global_frame_range(8, 8).unwrap();
+        assert!(s.get_global_frame_header(8).is_err() && !apart(&s, 8));
+    }
+
+    /// A worker store the request pruner pruned before the headers-only mark
+    /// existed is marked all the same: its boundary rises above every frame,
+    /// the bodies it still held go, and the headers it is given next are its
+    /// frames, so its head moves with them.
+    #[test]
+    fn a_pruned_store_is_marked_headers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        for n in 1..=10 {
+            s.put_global_frame(&candidate(n, n as u8), None).unwrap();
+        }
+        assert_eq!(
+            s.prune_global_frame_requests(3).unwrap().retained_from,
+            Some(7),
+            "premise: a boundary is recorded"
+        );
+        assert_eq!(s.get_global_frame(9).unwrap().requests.len(), 2);
+        s.put_global_clock_frame_header(bare(11).header.as_ref().unwrap())
+            .expect("a pruned store refused the headers-only mark");
+        assert_eq!(s.global_requests_retained_from(), Some(u64::MAX));
+        assert_eq!(s.get_global_frame(11).unwrap(), bare(11));
+        assert_eq!(s.get_latest_frame_number(), Some(11));
+        for n in 1..=10 {
+            let frame = s.get_global_frame(n).unwrap();
+            assert_eq!(frame.header, candidate(n, n as u8).header, "headers stay");
+            assert!(frame.requests.is_empty(), "frame {n}'s body went");
+        }
+        s.put_global_clock_frame_header(bare(12).header.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(s.get_latest_frame_number(), Some(12));
+    }
+
+    /// A store keeping no request body, as a standalone worker's, holds the
+    /// headers it is given as its frames, and its head moves with them.
+    #[test]
+    fn a_headers_only_store_holds_headers_as_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        for n in [5, 6] {
+            s.put_global_clock_frame_header(bare(n).header.as_ref().unwrap())
+                .unwrap();
+        }
+        assert_eq!(s.global_requests_retained_from(), Some(u64::MAX));
+        assert_eq!(s.get_global_frame(6).unwrap(), bare(6));
+        assert_eq!(s.get_latest_frame_number(), Some(6));
+        assert_eq!(
+            s.prune_global_frame_requests(0).unwrap().retained_from,
+            Some(u64::MAX),
+            "pruning has nothing to do"
+        );
+    }
+
+    /// A store that executes GLOBAL frames, as a master's, refuses the mark
+    /// and a lone header from a caller that does not know its role, and keeps
+    /// every body.
+    #[test]
+    fn a_store_executing_global_frames_refuses_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        for n in 1..=5 {
+            s.put_global_frame(&committed(n), None).unwrap();
+        }
+        s.put_global_materialized_cursor(5).unwrap();
+        assert!(
+            s.keep_global_headers_only().is_err(),
+            "a store executing GLOBAL frames took the headers-only mark"
+        );
+        assert!(s
+            .put_global_clock_frame_header(bare(6).header.as_ref().unwrap())
+            .is_err());
+        drop(s);
+        let s = open(dir.path());
+        assert_eq!(s.global_requests_retained_from(), None);
+        assert_eq!(s.get_latest_frame_number(), Some(5));
+        for n in 1..=5 {
+            assert_eq!(s.get_global_frame(n).unwrap(), committed(n), "frame {n}");
+        }
+    }
+
+    /// A marked store takes headers whatever its cursor: a worker records
+    /// one later, at each GLOBAL root it verified.
+    #[test]
+    fn a_marked_store_takes_headers_after_a_cursor_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        s.put_global_clock_frame_header(bare(5).header.as_ref().unwrap())
+            .unwrap();
+        s.put_global_materialized_cursor(4).unwrap();
+        s.put_global_clock_frame_header(bare(6).header.as_ref().unwrap())
+            .expect("a marked store refused a header for its cursor");
+        assert_eq!(s.get_latest_frame_number(), Some(6));
+    }
+
     /// Request bodies more than `keep` frames below the head go, headers stay,
     /// the boundary is recorded, and each pass also clears bodies written back
     /// below it.

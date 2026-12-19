@@ -57,6 +57,24 @@ const ANCHOR_DESCENT: u64 = 8;
 const ANCHOR_WARN_REPEAT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// GLOBAL frames whose last warning is remembered; the oldest is forgotten.
 const ANCHOR_WARNED_KEPT: usize = 64;
+/// Headers read in one run from an anchor this node lacks: the anchor and
+/// those above it, which its workers ask for next as they replay.
+const ANCHOR_RUN: u64 = 32;
+/// Encoded bytes of one run's headers; the run ends before the header that
+/// would cross it (the anchor itself is always read).
+const ANCHOR_RUN_BYTES: usize = 1 << 20;
+/// Header reads of a run in flight at once on one archive connection.
+const ANCHOR_RUN_PARALLEL: usize = 4;
+// An archive serves a run and a committee read (`authenticated_headers`)
+// together from one node.
+const _: () = assert!(ANCHOR_RUN_PARALLEL < quil_rpc::global_service::HEADER_READ_SLOTS_PER_PEER);
+/// How often a running anchor backfill is summarized; one with no request
+/// over a whole interval has ended.
+const BACKFILL_SUMMARY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Failed anchors remembered to count their retries.
+const BACKFILL_FAILED_KEPT: usize = 64;
+/// Archives named in a backfill summary.
+const BACKFILL_ARCHIVES_NAMED: usize = 3;
 
 /// Connects to an archive (`:8340` mTLS under the node's identity).
 pub(crate) type ArchiveConnector = Arc<
@@ -81,6 +99,176 @@ pub(crate) struct HistoricalCommittees {
     /// find it stored once the first fetch lands.
     anchor_fetch: tokio::sync::Mutex<()>,
     anchor_warnings: std::sync::Mutex<AnchorWarnings>,
+    backfill: Arc<std::sync::Mutex<Backfill>>,
+}
+
+/// What this node's anchor backfill did in one summary interval.
+#[derive(Default)]
+struct BackfillCounts {
+    /// Anchors asked for that the clock store did not hold.
+    requests: u64,
+    /// Of those, served from headers an earlier run accepted.
+    from_runs: u64,
+    /// Runs read from archives, and the headers they had accepted.
+    runs: u64,
+    headers: u64,
+    /// Requests no archive served.
+    failures: u64,
+    /// Requests for a frame whose previous request failed, and those of
+    /// them for the frame at the request-retention boundary.
+    retries: u64,
+    boundary_retries: u64,
+    /// Headers accepted per archive.
+    by_archive: std::collections::BTreeMap<String, u64>,
+}
+
+impl BackfillCounts {
+    fn add(&mut self, other: &BackfillCounts) {
+        self.requests += other.requests;
+        self.from_runs += other.from_runs;
+        self.runs += other.runs;
+        self.headers += other.headers;
+        self.failures += other.failures;
+        self.retries += other.retries;
+        self.boundary_retries += other.boundary_retries;
+        for (addr, n) in &other.by_archive {
+            *self.by_archive.entry(addr.clone()).or_default() += n;
+        }
+    }
+
+    /// The archives that served most, then how many others did.
+    fn archives(&self) -> String {
+        let mut ranked: Vec<(&String, &u64)> = self.by_archive.iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let mut text: Vec<String> = ranked
+            .iter()
+            .take(BACKFILL_ARCHIVES_NAMED)
+            .map(|(addr, n)| format!("{addr}={n}"))
+            .collect();
+        if ranked.len() > BACKFILL_ARCHIVES_NAMED {
+            text.push(format!("{} others", ranked.len() - BACKFILL_ARCHIVES_NAMED));
+        }
+        if text.is_empty() {
+            "none".into()
+        } else {
+            text.join(", ")
+        }
+    }
+}
+
+/// A backfill: from the first anchor this node lacked until a whole
+/// [`BACKFILL_SUMMARY`] passes with none asked for.
+#[derive(Default)]
+struct Backfill {
+    /// When the running backfill started; `None` while none runs.
+    since: Option<std::time::Instant>,
+    interval: BackfillCounts,
+    total: BackfillCounts,
+    /// Highest anchor asked for and this node's head, now and at the last
+    /// summary (or the start).
+    highest: u64,
+    head: u64,
+    last_highest: u64,
+    last_head: u64,
+    /// Anchors whose last request failed, the oldest forgotten first.
+    failed: VecDeque<u64>,
+}
+
+/// One summary interval's close.
+#[derive(Debug, PartialEq)]
+enum BackfillClose {
+    /// Requests came in: how far the highest anchor is behind the head, and
+    /// at this interval's pace the seconds until it reaches it (`None` when
+    /// it is not closing on the head).
+    Running { behind: u64, tip_secs: Option<u64> },
+    /// None came in: the backfill ended, after this long.
+    Ended { secs: u64 },
+}
+
+impl Backfill {
+    /// An anchor this node lacks was asked for at `now`, with `head` this
+    /// node's GLOBAL head and `boundary` its request-retention boundary.
+    /// True when this starts a backfill.
+    fn request(
+        &mut self,
+        number: u64,
+        head: u64,
+        boundary: Option<u64>,
+        now: std::time::Instant,
+    ) -> bool {
+        let started = self.since.is_none();
+        if started {
+            self.since = Some(now);
+            self.last_highest = number;
+            self.last_head = head;
+        }
+        self.interval.requests += 1;
+        if self.failed.contains(&number) {
+            self.interval.retries += 1;
+            if boundary == Some(number) {
+                self.interval.boundary_retries += 1;
+            }
+        }
+        self.highest = self.highest.max(number);
+        self.head = self.head.max(head);
+        started
+    }
+
+    /// Anchor `number` was served, from an earlier run's headers or not.
+    fn served(&mut self, number: u64, from_run: bool) {
+        self.failed.retain(|&n| n != number);
+        if from_run {
+            self.interval.from_runs += 1;
+        }
+    }
+
+    /// `archive` served a run of which `headers` were accepted.
+    fn fetched(&mut self, archive: &str, headers: u64) {
+        self.interval.runs += 1;
+        self.interval.headers += headers;
+        *self
+            .interval
+            .by_archive
+            .entry(archive.to_string())
+            .or_default() += headers;
+    }
+
+    /// No archive served anchor `number`.
+    fn failed(&mut self, number: u64) {
+        self.interval.failures += 1;
+        if !self.failed.contains(&number) {
+            self.failed.push_back(number);
+            while self.failed.len() > BACKFILL_FAILED_KEPT {
+                self.failed.pop_front();
+            }
+        }
+    }
+
+    /// Closes the interval of `secs` seconds ending at `now`: its counts
+    /// join the total, and the backfill ends when it had no request. Gives
+    /// the counts to report: the interval's, or once ended the total.
+    fn close(&mut self, secs: u64, now: std::time::Instant) -> (BackfillCounts, BackfillClose) {
+        let interval = std::mem::take(&mut self.interval);
+        self.total.add(&interval);
+        if interval.requests == 0 {
+            let since = self.since.unwrap_or(now);
+            let total = std::mem::take(&mut self.total);
+            *self = Backfill {
+                failed: std::mem::take(&mut self.failed),
+                ..Backfill::default()
+            };
+            let secs = now.saturating_duration_since(since).as_secs();
+            return (total, BackfillClose::Ended { secs });
+        }
+        let behind = self.head.saturating_sub(self.highest);
+        let gained = self.highest.saturating_sub(self.last_highest);
+        let moved = self.head.saturating_sub(self.last_head);
+        let closing = gained.saturating_sub(moved);
+        self.last_highest = self.highest;
+        self.last_head = self.head;
+        let tip_secs = (closing > 0).then(|| behind.saturating_mul(secs) / closing);
+        (interval, BackfillClose::Running { behind, tip_secs })
+    }
 }
 
 /// When each GLOBAL anchor no archive served was last warned about, so a
@@ -165,6 +353,7 @@ impl HistoricalCommittees {
             state: tokio::sync::Mutex::new(Scratch::default()),
             anchor_fetch: tokio::sync::Mutex::new(()),
             anchor_warnings: std::sync::Mutex::new(AnchorWarnings::default()),
+            backfill: Arc::new(std::sync::Mutex::new(Backfill::default())),
         }
     }
 
@@ -213,15 +402,11 @@ impl HistoricalCommittees {
         Ok(committees)
     }
 
-    /// Headers `lo..=hi`, each held locally or authenticated from an archive.
+    /// Headers `lo..=hi`, each held locally (with its frame, or kept apart as
+    /// an accepted anchor) or authenticated from an archive.
     async fn authenticated_headers(&self, lo: u64, hi: u64) -> Result<Vec<GlobalFrameHeader>> {
         let local: Vec<Option<GlobalFrameHeader>> = (lo..=hi)
-            .map(|n| {
-                self.clock_store
-                    .get_global_frame(n)
-                    .ok()
-                    .and_then(|frame| frame.header)
-            })
+            .map(|n| self.clock_store.get_global_frame_header(n).ok())
             .collect();
         if local.iter().all(Option::is_some) {
             return Ok(local.into_iter().flatten().collect());
@@ -252,11 +437,14 @@ impl HistoricalCommittees {
         let mut client = (self.connect)(addr.to_string()).await?;
         let mut run: Vec<GlobalFrame> = Vec::new();
         for n in lo..=hi + MAX_RUN {
-            let frame = match self.clock_store.get_global_frame(n) {
-                Ok(frame) => frame,
+            let frame = match self.clock_store.get_global_frame_header(n) {
+                Ok(header) => GlobalFrame {
+                    header: Some(header),
+                    requests: Vec::new(),
+                },
                 Err(_) => tokio::time::timeout(
                     std::time::Duration::from_secs(30),
-                    client.get_global_frame(n),
+                    client.get_global_frame_header_only(n),
                 )
                 .await
                 .map_err(|_| {
@@ -283,13 +471,14 @@ impl HistoricalCommittees {
     }
 
     /// GLOBAL frame `number` for this node's worker, which validates an app
-    /// frame anchored to it: from this node's store, else fetched from an
-    /// archive, accepted only when it passes the gossip check (genesis
-    /// prover, VDF and signature) and is certified (`anchor_accepted`), and
-    /// stored. Never the latest frame alias or a frame at or above this
-    /// node's head; at most [`ANCHOR_ARCHIVES`] archives, each within
-    /// [`ANCHOR_FETCH`]. Below this node's request-retention boundary only
-    /// the header is fetched, as that is all the store keeps there.
+    /// frame anchored to it and needs only its header: from this node's
+    /// store, else from the header an earlier run accepted, else read from
+    /// an archive as a run of headers from `number` up (`accepted_run`).
+    /// Never the latest frame alias or a frame at or above this node's head;
+    /// at most [`ANCHOR_ARCHIVES`] archives, each read within
+    /// [`ANCHOR_FETCH`]. Accepted headers are stored; the store keeps those
+    /// whose frames it would hold whole apart from its frames
+    /// (`RocksClockStore::put_global_frame`).
     pub(crate) async fn global_anchor(&self, number: u64) -> Result<GlobalFrame> {
         let _one = self.anchor_fetch.lock().await;
         match self.clock_store.get_global_frame(number) {
@@ -303,57 +492,74 @@ impl HistoricalCommittees {
                 "GLOBAL anchor {number} is not behind this node's head {head}"
             )));
         }
-        // The worker validates against the header alone, but a frame stored
-        // at or above the request-retention boundary counts as whole: the gap
-        // backfill skips it and peers are served it. Below the boundary the
-        // store keeps headers only and refuses them to peers, so a header is
-        // all the anchor needs, and it spares the archive reading and sending
-        // request bundles that can run to megabytes within `ANCHOR_FETCH`.
-        let header_only = self
-            .clock_store
-            .global_requests_retained_from()
-            .is_some_and(|from| number < from);
+        let boundary = self.clock_store.global_requests_retained_from();
+        self.note_request(number, head, boundary);
+        match self.clock_store.get_global_frame_header(number) {
+            Ok(header) => {
+                self.backfill.lock().unwrap().served(number, true);
+                return Ok(GlobalFrame {
+                    header: Some(header),
+                    requests: Vec::new(),
+                });
+            }
+            Err(QuilError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
         let mut refusals = Vec::new();
         for addr in self.pool.archives().await.into_iter().take(ANCHOR_ARCHIVES) {
-            let fetched = tokio::time::timeout(ANCHOR_FETCH, async {
-                let mut client = (self.connect)(addr.clone()).await?;
-                let read = if header_only {
-                    client.get_global_frame_header_only(number).await
-                } else {
-                    client.get_global_frame(number).await
-                };
-                let frame = read
-                    .map_err(|e| QuilError::ExecutionUnavailable(format!("archive read: {e}")))?;
-                // A whole frame is stored as whole and served onward, so its
-                // body must be the one its header commits.
-                let accepted = if !header_only
-                    && !quil_engine::frame_validator::archive_global_body_authenticated(&frame)
-                {
-                    Err("served a request body that does not match its requests_root".to_string())
-                } else {
-                    self.anchor_accepted(number, &frame, &mut client).await
-                };
-                Ok::<_, QuilError>((frame, accepted))
-            })
-            .await
-            .map_err(|_| QuilError::ExecutionUnavailable("timed out".into()))
-            .and_then(|fetched| fetched);
-            let frame = match fetched {
-                Ok((frame, Ok(()))) => frame,
-                Ok((_, Err(reason))) => {
-                    refusals.push(format!("{addr}: {reason}"));
-                    continue;
-                }
+            let deadline = tokio::time::Instant::now() + ANCHOR_FETCH;
+            let run = match self.fetch_anchor_run(&addr, number, deadline).await {
+                Ok(run) => run,
                 Err(error) => {
                     refusals.push(format!("{addr}: {error}"));
                     continue;
                 }
             };
-            self.clock_store.put_global_frame(&frame, None)?;
+            let validate = self.frame_validate.clone();
+            let verifier = self.verifier.clone();
+            let served = run.len();
+            let checking = std::time::Instant::now();
+            let check_deadline = deadline.into_std();
+            let accepted = tokio::task::spawn_blocking(move || {
+                accepted_run(
+                    number,
+                    run,
+                    |frame| validate(frame),
+                    |frame| super::archive_sync::frame_self_certified(frame, &verifier),
+                    || std::time::Instant::now() >= check_deadline,
+                )
+            })
+            .await
+            .map_err(|e| QuilError::Internal(format!("GLOBAL anchor check task: {e}")))?;
+            let check_ms = checking.elapsed().as_millis() as u64;
+            let accepted = match accepted {
+                Ok(accepted) => accepted,
+                Err(reason) => {
+                    refusals.push(format!("{addr}: {reason}"));
+                    continue;
+                }
+            };
+            let anchor = accepted[0].clone();
+            let mut kept = 0u64;
+            for frame in accepted {
+                let n = frame.header.as_ref().map_or(head, |h| h.frame_number);
+                if n >= head {
+                    break;
+                }
+                self.clock_store.put_global_frame(&frame, None)?;
+                kept += 1;
+            }
             self.anchor_warnings.lock().unwrap().recovered(number);
-            info!(frame = number, archive = %addr, "recovered a worker's historical GLOBAL anchor from an archive");
-            return Ok(frame);
+            {
+                let mut backfill = self.backfill.lock().unwrap();
+                backfill.fetched(&addr, kept);
+                backfill.served(number, false);
+            }
+            info!(frame = number, headers = kept, served, check_ms, archive = %addr,
+                "recovered a worker's historical GLOBAL anchor, with the headers above it, from an archive");
+            return Ok(anchor);
         }
+        self.backfill.lock().unwrap().failed(number);
         let reason = if refusals.is_empty() {
             "no archive is known to ask".to_string()
         } else {
@@ -376,59 +582,102 @@ impl HistoricalCommittees {
         )))
     }
 
-    /// Why an archive's `frame` is not GLOBAL anchor `number`, if it is not.
-    /// A valid frame without a certificate of its own is on the finalized
-    /// chain only if a certified frame links down to it, as in the archive
-    /// sync; a valid frame from a nullified view is not. So it is accepted
-    /// when frames from the same archive, each valid and the child of the
-    /// one below, reach a certified frame at most [`ANCHOR_DESCENT`] above.
-    /// Those frames are only checked, never stored, so only their headers
-    /// are fetched.
-    async fn anchor_accepted(
+    /// Counts a request for anchor `number` this node's store lacks. The
+    /// first of a backfill logs its start and starts its summaries, one per
+    /// [`BACKFILL_SUMMARY`] until one has no request, which logs its end.
+    fn note_request(&self, number: u64, head: u64, boundary: Option<u64>) {
+        let now = std::time::Instant::now();
+        let started = self
+            .backfill
+            .lock()
+            .unwrap()
+            .request(number, head, boundary, now);
+        if !started {
+            return;
+        }
+        info!(frame = number, head, behind = head - number, retained_from = ?boundary,
+            summary_secs = BACKFILL_SUMMARY.as_secs(),
+            "GLOBAL anchor backfill started: this node's workers need GLOBAL headers it lacks; reading them from archives");
+        let backfill = self.backfill.clone();
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + BACKFILL_SUMMARY;
+            let mut ticks = tokio::time::interval_at(start, BACKFILL_SUMMARY);
+            loop {
+                ticks.tick().await;
+                let secs = BACKFILL_SUMMARY.as_secs();
+                let mut backfill = backfill.lock().unwrap();
+                match backfill.close(secs, std::time::Instant::now()) {
+                    (counts, BackfillClose::Running { behind, tip_secs }) => {
+                        info!(requests = counts.requests, from_runs = counts.from_runs,
+                            runs = counts.runs, headers = counts.headers,
+                            archives = %counts.archives(), failures = counts.failures,
+                            retries = counts.retries, boundary_retries = counts.boundary_retries,
+                            highest = backfill.highest, head = backfill.head, behind,
+                            tip_secs = ?tip_secs, interval_secs = secs,
+                            "GLOBAL anchor backfill running (tip_secs: at this interval's pace, None while not closing on the head)");
+                    }
+                    (total, BackfillClose::Ended { secs }) => {
+                        info!(secs, requests = total.requests, from_runs = total.from_runs,
+                            runs = total.runs, headers = total.headers,
+                            archives = %total.archives(), failures = total.failures,
+                            retries = total.retries, boundary_retries = total.boundary_retries,
+                            "GLOBAL anchor backfill ended: no anchor was missing for a whole interval");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Headers from `number` up as `addr` serves them by `deadline`: at most
+    /// [`ANCHOR_RUN`] of them within [`ANCHOR_RUN_BYTES`], read
+    /// [`ANCHOR_RUN_PARALLEL`] at a time on one connection, ending at the
+    /// first the archive does not serve. Unchecked: see `accepted_run`.
+    async fn fetch_anchor_run(
         &self,
+        addr: &str,
         number: u64,
-        frame: &GlobalFrame,
-        client: &mut quil_rpc::ArchiveClient,
-    ) -> std::result::Result<(), String> {
-        if frame.header.as_ref().map(|h| h.frame_number) != Some(number) {
-            return Err("served another height".into());
-        }
-        if !(self.frame_validate)(frame) {
-            return Err("failed the genesis-prover, VDF and signature check".into());
-        }
-        let mut below = std::borrow::Cow::Borrowed(frame);
-        for above_number in number + 1..=number + ANCHOR_DESCENT {
-            if super::archive_sync::frame_self_certified(&below, &self.verifier) {
-                return Ok(());
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<GlobalFrame>> {
+        use futures::StreamExt as _;
+        use prost::Message as _;
+        let timed_out = || QuilError::ExecutionUnavailable("timed out".into());
+        let client = tokio::time::timeout_at(deadline, (self.connect)(addr.to_string()))
+            .await
+            .map_err(|_| timed_out())??;
+        let mut reads = futures::stream::iter(number..number + ANCHOR_RUN)
+            .map(|n| {
+                let mut client = client.clone();
+                async move { client.get_global_frame_header_only(n).await }
+            })
+            .buffered(ANCHOR_RUN_PARALLEL);
+        let mut run: Vec<GlobalFrame> = Vec::new();
+        let mut bytes = 0usize;
+        loop {
+            let read = match tokio::time::timeout_at(deadline, reads.next()).await {
+                Ok(Some(read)) => read,
+                Ok(None) => break,
+                Err(_) if run.is_empty() => return Err(timed_out()),
+                Err(_) => break,
+            };
+            match read {
+                Ok(frame) => {
+                    let size = frame.encoded_len();
+                    if !run_takes(run.len(), bytes, size) {
+                        break;
+                    }
+                    bytes += size;
+                    run.push(frame);
+                }
+                Err(e) if run.is_empty() => {
+                    return Err(QuilError::ExecutionUnavailable(format!(
+                        "archive read: {e}"
+                    )));
+                }
+                Err(_) => break,
             }
-            let above = client.get_global_frame_header_only(above_number).await.map_err(|e| {
-                format!("carries no certificate of its own, and frame {above_number} above it is unavailable: {e}")
-            })?;
-            let identity = below
-                .header
-                .as_ref()
-                .and_then(|h| quil_crypto::poseidon::hash_bytes_to_32(&h.output).ok());
-            let links = above.header.as_ref().is_some_and(|h| {
-                h.frame_number == above_number
-                    && identity.is_some_and(|id| h.parent_selector.as_slice() == id.as_slice())
-            });
-            if !links {
-                return Err(format!("carries no certificate of its own, and frame {above_number} does not link down to it"));
-            }
-            if !(self.frame_validate)(&above) {
-                return Err(format!(
-                    "carries no certificate of its own, and frame {above_number} above it failed the genesis-prover, VDF and signature check"
-                ));
-            }
-            below = std::borrow::Cow::Owned(above);
         }
-        if super::archive_sync::frame_self_certified(&below, &self.verifier) {
-            return Ok(());
-        }
-        Err(format!(
-            "carries no certificate of its own, nor does a frame up to {} linking down to it",
-            number + ANCHOR_DESCENT
-        ))
+        Ok(run)
     }
 
     /// A frame carrying a GLOBAL finalization certificate that verifies
@@ -585,6 +834,94 @@ fn linked_headers(run: Vec<GlobalFrame>, needed: u64) -> Result<Vec<GlobalFrameH
         }
     }
     Ok(headers.into_iter().take(needed as usize).collect())
+}
+
+/// Whether a run of `count` headers of `bytes` encoded bytes takes one more
+/// of `size`: the anchor always, then up to [`ANCHOR_RUN`] headers within
+/// [`ANCHOR_RUN_BYTES`].
+fn run_takes(count: usize, bytes: usize, size: usize) -> bool {
+    count == 0 || (count < ANCHOR_RUN as usize && bytes + size <= ANCHOR_RUN_BYTES)
+}
+
+/// The frames of `run`, headers one archive served from `number` up,
+/// accepted as GLOBAL anchors, `number` first; else why `number` is not.
+/// The run is cut at the first frame not at its height, not naming the
+/// frame below as its parent, or failing `validate` (the genesis-prover,
+/// VDF and signature check). A valid frame without a certificate of its own
+/// is on the finalized chain only if a certified frame links down to it (a
+/// valid frame from a nullified view is not), so of the cut run a frame is
+/// accepted when one at most [`ANCHOR_DESCENT`] above it is `certified`.
+/// Once `past_deadline` and the anchor's fate is settled (a certified frame
+/// close enough above it found, or none can still be), the run is cut
+/// there too: the headers above wait for a later run rather than hold the
+/// worker past the fetch's deadline.
+fn accepted_run(
+    number: u64,
+    run: Vec<GlobalFrame>,
+    validate: impl Fn(&GlobalFrame) -> bool,
+    certified: impl Fn(&GlobalFrame) -> bool,
+    past_deadline: impl Fn() -> bool,
+) -> std::result::Result<Vec<GlobalFrame>, String> {
+    let mut linked: Vec<GlobalFrame> = Vec::with_capacity(run.len());
+    let mut is_certified: Vec<bool> = Vec::with_capacity(run.len());
+    for (i, frame) in run.into_iter().enumerate() {
+        let n = number + i as u64;
+        let header = frame.header.as_ref().filter(|h| h.frame_number == n);
+        let reason = match (
+            header,
+            linked.last().and_then(|below| below.header.as_ref()),
+        ) {
+            (None, _) => Some("served another height"),
+            (Some(header), Some(below)) if !links_down(below, header) => {
+                Some("does not link down to the frame below it")
+            }
+            _ if !validate(&frame) => Some("failed the genesis-prover, VDF and signature check"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            if i == 0 {
+                return Err(reason.into());
+            }
+            break;
+        }
+        is_certified.push(certified(&frame));
+        linked.push(frame);
+        let settled = i as u64 >= ANCHOR_DESCENT || is_certified.contains(&true);
+        if settled && past_deadline() {
+            break;
+        }
+    }
+    if linked.is_empty() {
+        return Err("served no frame".into());
+    }
+    let mut nearest_certified: Option<usize> = None;
+    let mut accepted = vec![false; linked.len()];
+    for i in (0..linked.len()).rev() {
+        if is_certified[i] {
+            nearest_certified = Some(i);
+        }
+        accepted[i] = nearest_certified.is_some_and(|j| (j - i) as u64 <= ANCHOR_DESCENT);
+    }
+    if !accepted[0] {
+        return Err(format!(
+            "carries no certificate of its own, nor does a frame up to {} linking down to it \
+             (the linked run read reaches {})",
+            number + ANCHOR_DESCENT,
+            number + linked.len() as u64 - 1,
+        ));
+    }
+    Ok(linked
+        .into_iter()
+        .zip(accepted)
+        .filter_map(|(frame, accepted)| accepted.then_some(frame))
+        .collect())
+}
+
+/// Whether `above` names `below` as its parent, one height up.
+fn links_down(below: &GlobalFrameHeader, above: &GlobalFrameHeader) -> bool {
+    above.frame_number == below.frame_number + 1
+        && quil_crypto::poseidon::hash_bytes_to_32(&below.output)
+            .is_ok_and(|id| above.parent_selector.as_slice() == id.as_slice())
 }
 
 #[cfg(test)]
@@ -796,12 +1133,15 @@ mod tests {
     }
 
     /// A GLOBAL frame from prover `[1; 32]` (the test's allowlist) or not,
-    /// carrying a legacy aggregate signature or none.
+    /// carrying a legacy aggregate signature or none. Its header commits to
+    /// requests (a `requests_root` not all zero), so without them it is the
+    /// header alone.
     fn anchor(number: u64, allowed: bool, signed: bool) -> GlobalFrame {
         use quil_types::proto::keys::{Bls48581AggregateSignature, Bls48581g2PublicKey};
         GlobalFrame {
             header: Some(GlobalFrameHeader {
                 frame_number: number,
+                requests_root: vec![7; 64],
                 prover: vec![if allowed { 1 } else { 2 }; 32],
                 public_key_signature_bls48581: signed.then(|| Bls48581AggregateSignature {
                     public_key: Some(Bls48581g2PublicKey {
@@ -834,6 +1174,18 @@ mod tests {
         }
     }
 
+    /// GLOBAL frame 100, whole: this node's head in [`anchor_service`].
+    fn head() -> GlobalFrame {
+        let mut frame = anchor(100, true, true);
+        frame
+            .requests
+            .push(quil_types::proto::global::MessageBundle {
+                timestamp: 100,
+                ..Default::default()
+            });
+        frame
+    }
+
     /// This node's anchor fetch from one plaintext archive serving `archive`,
     /// with GLOBAL frame 100 as this node's head; the guards keep the stores.
     async fn anchor_service<L: quil_rpc::global_service::FrameLookup + Send + Sync + 'static>(
@@ -862,9 +1214,7 @@ mod tests {
         let clock_dir = tempfile::tempdir().unwrap();
         let clock_db = quil_store::RocksDb::open(clock_dir.path()).unwrap();
         let clock = Arc::new(quil_store::RocksClockStore::new(clock_db.inner()));
-        clock
-            .put_global_frame(&anchor(100, true, true), None)
-            .unwrap();
+        clock.put_global_frame(&head(), None).unwrap();
         let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
             std::time::Duration::from_secs(60),
         ));
@@ -896,7 +1246,7 @@ mod tests {
     }
 
     /// A worker's GLOBAL anchor this node never held is fetched from an
-    /// archive and stored only when it passes validation and is certified.
+    /// archive and kept only when it passes validation and is certified.
     /// Nothing at or above this node's head, nor the latest-frame alias, is
     /// fetched, and the head does not move.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -906,7 +1256,14 @@ mod tests {
             service.global_anchor(50).await.unwrap(),
             anchor(50, true, true)
         );
-        assert_eq!(clock.get_global_frame(50).unwrap(), anchor(50, true, true));
+        assert!(
+            clock.get_global_frame(50).is_err(),
+            "kept apart: nothing is pruned, so a stored frame counts as whole"
+        );
+        assert_eq!(
+            service.global_anchor(50).await.unwrap(),
+            anchor(50, true, true)
+        );
         for n in [60, 70, 80, 150, 0] {
             assert!(service.global_anchor(n).await.is_err(), "frame {n}");
             assert!(
@@ -916,7 +1273,7 @@ mod tests {
         }
         assert_eq!(
             service.global_anchor(100).await.unwrap(),
-            anchor(100, true, true),
+            head(),
             "held frames are served"
         );
         assert_eq!(clock.get_latest_frame_number(), Some(100));
@@ -974,7 +1331,8 @@ mod tests {
                 "frame {n} is not stored"
             );
         }
-        assert_eq!(clock.get_global_frame(40).unwrap(), linked(40, false));
+        assert!(clock.get_global_frame(40).is_err(), "kept apart");
+        assert_eq!(service.global_anchor(40).await.unwrap(), linked(40, false));
         assert_eq!(clock.get_latest_frame_number(), Some(100));
     }
 
@@ -1004,12 +1362,13 @@ mod tests {
         }
     }
 
-    /// Below this node's request-retention boundary an anchor is fetched as
-    /// its header alone, as are the frames above it fetched to find its
-    /// certificate, so the archive reads no request bundle. At or above the
-    /// boundary the stored anchor counts as whole and keeps its bundles.
+    /// An anchor is read as its header alone, as are the frames above it read
+    /// to find its certificate, so the archive reads no request bundle.
+    /// Below this node's request-retention boundary, where the store keeps
+    /// headers only, it is stored; at or above it, where a stored frame
+    /// counts as whole, the store keeps it apart.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn anchors_below_the_retention_boundary_are_fetched_as_headers() {
+    async fn anchors_are_fetched_as_headers() {
         let whole = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let read_whole = || whole.load(std::sync::atomic::Ordering::SeqCst);
         let (service, clock, _stores) = anchor_service(BundledArchive(whole.clone())).await;
@@ -1026,32 +1385,296 @@ mod tests {
         assert_eq!(
             read_whole(),
             0,
-            "the anchor and the 8 frames above it, as headers"
+            "the anchor and the frames above it, as headers"
         );
         assert_eq!(clock.get_global_frame(21).unwrap(), linked(21, false));
 
-        let anchor = service.global_anchor(40).await.unwrap();
-        assert_eq!(
-            anchor.requests.len(),
-            1,
-            "a whole frame at the boundary or above"
-        );
-        assert_eq!(anchor.header, linked(40, false).header);
-        assert_eq!(read_whole(), 1, "its certified child, as a header");
-        assert_eq!(clock.get_global_frame(40).unwrap(), anchor);
+        assert_eq!(service.global_anchor(40).await.unwrap(), linked(40, false));
+        assert_eq!(read_whole(), 0, "above the boundary too");
+        assert!(clock.get_global_frame(40).is_err(), "kept apart");
     }
 
-    /// From the GLOBAL sync authentication frame on, an anchor read whole is
-    /// stored only with the request body its header commits.
+    /// Serves [`UncertifiedArchive`]'s chain as headers, counting them; a
+    /// whole frame it never serves in time, as an archive answering a
+    /// regular node within its anchor deadline.
+    struct HeaderArchive(Arc<std::sync::atomic::AtomicUsize>);
+    impl quil_rpc::global_service::FrameLookup for HeaderArchive {
+        fn get_latest_frame(&self) -> std::result::Result<GlobalFrame, String> {
+            UncertifiedArchive.get_latest_frame()
+        }
+        fn get_frame(&self, n: u64) -> std::result::Result<GlobalFrame, String> {
+            Err(format!("frame {n} whole: timed out"))
+        }
+        fn get_frame_header(&self, n: u64) -> std::result::Result<GlobalFrameHeader, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            UncertifiedArchive
+                .get_frame(n)?
+                .header
+                .ok_or_else(|| "no header".to_string())
+        }
+    }
+
+    /// The anchor at this node's request-retention boundary is read as its
+    /// header, as those below it are, and kept apart in the clock store,
+    /// where a frame at the boundary counts as whole; asked for again, it is
+    /// served without a read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_whole_anchor_whose_body_its_header_does_not_commit_is_not_stored() {
-        // The test body runs on this thread; the anchor fetch is awaited here.
-        quil_types::consensus::set_global_sync_authentication_frame_for_thread(Some(0));
-        let whole = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (service, clock, _stores) = anchor_service(BundledArchive(whole)).await;
-        let error = service.global_anchor(40).await.unwrap_err().to_string();
-        quil_types::consensus::set_global_sync_authentication_frame_for_thread(None);
-        assert!(error.contains("requests_root"), "{error}");
-        assert!(clock.get_global_frame(40).is_err());
+    async fn the_anchor_at_the_retention_boundary_is_read_as_a_header() {
+        let headers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = || headers.load(std::sync::atomic::Ordering::SeqCst);
+        let (service, clock, _stores) = anchor_service(HeaderArchive(headers.clone())).await;
+        assert_eq!(
+            clock.prune_global_frame_requests(60).unwrap().retained_from,
+            Some(40)
+        );
+        let anchor = service.global_anchor(40).await.unwrap_or_else(|error| {
+            panic!("BOUNDARY: the anchor at the retention boundary needed a whole frame: {error}")
+        });
+        assert_eq!(anchor, linked(40, false));
+        assert!(
+            clock.get_global_frame(40).is_err(),
+            "BOUNDARY-STORED: a header at the boundary was stored as a whole frame"
+        );
+        let reads = read();
+        assert_eq!(service.global_anchor(40).await.unwrap(), linked(40, false));
+        assert_eq!(read(), reads, "served again without a read");
+    }
+
+    /// A worker's anchor fetched through this node's source and stored in
+    /// this node's clock store, as a thread worker does, is its header: at
+    /// the request-retention boundary, and with no boundary at all, it is
+    /// never read as a whole frame there, so neither a peer nor the gap
+    /// backfill takes it for one. Its header still reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_anchor_is_never_stored_as_a_whole_frame() {
+        for keep in [Some(60), None] {
+            let headers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (service, clock, _stores) = anchor_service(HeaderArchive(headers)).await;
+            if let Some(keep) = keep {
+                assert_eq!(
+                    clock
+                        .prune_global_frame_requests(keep)
+                        .unwrap()
+                        .retained_from,
+                    Some(40)
+                );
+            }
+            let cell = Arc::new(std::sync::OnceLock::new());
+            assert!(cell.set(Arc::new(service)).is_ok());
+            let store: &dyn quil_types::store::ClockStore = &*clock;
+            quil_engine::global_anchor::ensure_global_anchor(
+                store,
+                &global_anchor_source(cell),
+                40,
+            )
+            .await
+            .unwrap();
+            assert!(
+                clock.get_global_frame(40).is_err(),
+                "STORED-WHOLE: the anchor's header was stored as a whole frame \
+                 (boundary {keep:?})"
+            );
+            assert_eq!(
+                clock.get_global_frame_header(40).unwrap(),
+                linked(40, false).header.unwrap(),
+                "the header reads"
+            );
+            assert_eq!(clock.get_latest_frame_number(), Some(100));
+        }
+    }
+
+    /// One run read for an anchor serves the anchors above it that a
+    /// certified frame at most `ANCHOR_DESCENT` above reaches, with no
+    /// further read; an anchor it did not accept is read again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_headers_above_an_anchor_are_read_in_one_run() {
+        let headers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = || headers.load(std::sync::atomic::Ordering::SeqCst);
+        let (service, clock, _stores) = anchor_service(HeaderArchive(headers.clone())).await;
+        assert_eq!(service.global_anchor(21).await.unwrap(), linked(21, false));
+        let reads = read();
+        assert!(reads <= ANCHOR_RUN as usize, "{reads} headers read");
+        for n in 22..=29 {
+            assert_eq!(service.global_anchor(n).await.unwrap(), linked(n, n == 29));
+        }
+        assert_eq!(
+            read(),
+            reads,
+            "RUN-ONCE: an anchor the run accepted was read again"
+        );
+        assert!(clock.get_global_frame(25).is_err(), "kept apart");
+        assert!(service.global_anchor(30).await.is_err());
+        assert!(read() > reads, "an anchor the run did not accept is read");
+    }
+
+    /// Serves a chain of certified [`linked`] frames as headers, each padded
+    /// by the given number of bytes.
+    struct PaddedArchive(usize);
+    impl quil_rpc::global_service::FrameLookup for PaddedArchive {
+        fn get_latest_frame(&self) -> std::result::Result<GlobalFrame, String> {
+            Ok(linked(200, true))
+        }
+        fn get_frame(&self, n: u64) -> std::result::Result<GlobalFrame, String> {
+            Err(format!("frame {n} whole: timed out"))
+        }
+        fn get_frame_header(&self, n: u64) -> std::result::Result<GlobalFrameHeader, String> {
+            let mut header = linked(n, true).header.unwrap();
+            header.prover_tree_aux_roots = vec![vec![0; self.0]];
+            Ok(header)
+        }
+    }
+
+    /// A run ends at `ANCHOR_RUN` headers, or before the header that would
+    /// take it past `ANCHOR_RUN_BYTES`; the anchor above it is read anew.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_is_bounded_in_headers_and_bytes() {
+        // Reads past the bound may be in flight when the run ends, so what
+        // the run accepted is told by the anchors served from it.
+        let from_runs =
+            |service: &HistoricalCommittees| service.backfill.lock().unwrap().interval.from_runs;
+        for (pad, kept) in [(0, ANCHOR_RUN), (ANCHOR_RUN_BYTES / 4, 3)] {
+            let archive = PaddedArchive(pad);
+            let (service, _clock, _stores) = anchor_service(archive).await;
+            service.global_anchor(10).await.unwrap();
+            service.global_anchor(10 + kept - 1).await.unwrap();
+            assert_eq!(from_runs(&service), 1, "the run's last header, pad {pad}");
+            service.global_anchor(10 + kept).await.unwrap();
+            assert_eq!(
+                from_runs(&service),
+                1,
+                "RUN-BOUND: a run took a header past its bound (pad {pad})"
+            );
+        }
+    }
+
+    /// A run's anchor is accepted only through unbroken links to a certified
+    /// frame above it: a header naming another parent, or at another height,
+    /// cuts the run there.
+    #[test]
+    fn a_run_is_cut_at_its_first_unlinked_header() {
+        let never = || false;
+        let validate = |_: &GlobalFrame| true;
+        let certified = |frame: &GlobalFrame| {
+            frame
+                .header
+                .as_ref()
+                .is_some_and(|h| h.public_key_signature_bls48581.is_some())
+        };
+        let run: Vec<GlobalFrame> = (10..=15).map(|n| linked(n, n == 15)).collect();
+        assert_eq!(
+            accepted_run(10, run.clone(), validate, certified, never).unwrap(),
+            run
+        );
+
+        let mut forged = run.clone();
+        forged[3].header.as_mut().unwrap().parent_selector = vec![9; 32];
+        let Err(error) = accepted_run(10, forged, validate, certified, never) else {
+            panic!("LINK: a header naming another parent was trusted");
+        };
+        assert!(error.contains("no certificate"), "{error}");
+
+        let mut skipped = run.clone();
+        skipped.remove(3);
+        assert!(
+            accepted_run(10, skipped, validate, certified, never).is_err(),
+            "a skipped height"
+        );
+        assert_eq!(
+            accepted_run(11, run.clone(), validate, certified, never).unwrap_err(),
+            "served another height"
+        );
+        assert_eq!(
+            accepted_run(10, run, |_: &GlobalFrame| false, certified, never).unwrap_err(),
+            "failed the genesis-prover, VDF and signature check"
+        );
+    }
+
+    /// Past the fetch's deadline a run's headers are checked only until the
+    /// anchor's fate is settled: a certified frame close enough above it,
+    /// or `ANCHOR_DESCENT` headers above it without one. Before it, all are.
+    #[test]
+    fn a_run_past_its_deadline_is_checked_only_until_its_anchor_settles() {
+        let certified = |frame: &GlobalFrame| {
+            frame
+                .header
+                .as_ref()
+                .is_some_and(|h| h.public_key_signature_bls48581.is_some())
+        };
+        let checks = std::cell::Cell::new(0u64);
+        let validate = |_: &GlobalFrame| {
+            checks.set(checks.get() + 1);
+            true
+        };
+        let last = 10 + ANCHOR_RUN - 1;
+        for (signed, past, expect_checks, expect_kept) in [
+            (10, false, ANCHOR_RUN, 1),
+            (10, true, 1, 1),
+            (13, true, 4, 4),
+            (last, true, ANCHOR_DESCENT + 1, 0),
+        ] {
+            checks.set(0);
+            let run: Vec<GlobalFrame> = (10..=last).map(|n| linked(n, n == signed)).collect();
+            let kept = accepted_run(10, run, validate, certified, || past)
+                .map_or(0, |accepted| accepted.len() as u64);
+            assert_eq!(
+                checks.get(),
+                expect_checks,
+                "CHECK-DEADLINE: headers checked past the anchor's settling \
+                 (certified {signed}, past deadline {past})"
+            );
+            assert_eq!(
+                kept, expect_kept,
+                "certified {signed}, past deadline {past}"
+            );
+        }
+    }
+
+    /// A backfill starts at the first missing anchor, is summarized each
+    /// interval (retries at the boundary counted, the time to the tip at
+    /// the interval's pace) and ends after an interval without a request.
+    #[test]
+    fn a_backfill_is_summarized_until_an_interval_without_requests() {
+        let t = std::time::Instant::now();
+        let at = |secs: u64| t + std::time::Duration::from_secs(secs);
+        let mut backfill = Backfill::default();
+        assert!(backfill.request(100, 1000, Some(500), t), "started");
+        assert!(!backfill.request(500, 1000, Some(500), t));
+        backfill.failed(500);
+        assert!(!backfill.request(500, 1010, Some(500), at(10)));
+        backfill.fetched("a", 32);
+        backfill.served(500, false);
+        let (counts, close) = backfill.close(300, at(300));
+        assert_eq!(
+            (counts.requests, counts.failures, counts.retries),
+            (3, 1, 1)
+        );
+        assert_eq!((counts.boundary_retries, counts.headers), (1, 32));
+        assert_eq!(counts.archives(), "a=32");
+        // 400 gained on a head that moved 10: 510 behind, closing by 390 per interval.
+        assert_eq!(
+            close,
+            BackfillClose::Running {
+                behind: 510,
+                tip_secs: Some(392)
+            }
+        );
+        backfill.request(500, 1020, Some(510), at(400));
+        backfill.served(500, true);
+        assert_eq!(
+            backfill.close(300, at(600)).1,
+            BackfillClose::Running {
+                behind: 520,
+                tip_secs: None
+            },
+            "not closing on the head"
+        );
+        let (total, close) = backfill.close(300, at(900));
+        assert_eq!(
+            close,
+            BackfillClose::Ended { secs: 900 },
+            "END: a backfill without a request for a whole interval did not end"
+        );
+        assert_eq!((total.requests, total.from_runs, total.runs), (4, 1, 1));
+        assert!(backfill.request(600, 1100, None, at(1000)), "a new one");
     }
 }

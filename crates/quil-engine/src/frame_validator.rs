@@ -1310,7 +1310,7 @@ impl BlsAppFrameValidator {
         let Some(clock) = self.clock_store.as_ref() else {
             return Some((wanted, None));
         };
-        if clock.get_global_clock_frame(wanted).is_ok() {
+        if clock.get_global_clock_frame_header(wanted).is_ok() {
             return None;
         }
         Some((wanted, latest_global_frame_number(clock.as_ref())))
@@ -1412,16 +1412,13 @@ impl BlsAppFrameValidator {
         if attestation.openings.is_empty() {
             return Ok(());
         }
-        let global = self
+        let global_header = self
             .clock_store
             .as_ref()
             .ok_or_else(|| {
                 QuilError::ExecutionUnavailable("storage history has no clock source".into())
             })?
-            .get_global_clock_frame(header.global_frame_number)?;
-        let global_header = global.header.as_ref().ok_or_else(|| {
-            QuilError::ExecutionUnavailable("storage history anchor lacks header".into())
-        })?;
+            .get_global_clock_frame_header(header.global_frame_number)?;
         let Ok(root) = <[u8; 32]>::try_from(global_header.prover_tree_commitment.as_slice()) else {
             // Historical proofs apply to forest roots. Legacy commitments
             // retain their existing live-registry validation path.
@@ -1571,8 +1568,11 @@ impl BlsAppFrameValidator {
             let global_anchor = self
                 .clock_store
                 .as_ref()
-                .and_then(|cs| cs.get_global_clock_frame(header.global_frame_number).ok())
-                .and_then(|gf| gf.header.map(|h| (h.output, h.timestamp)));
+                .and_then(|cs| {
+                    cs.get_global_clock_frame_header(header.global_frame_number)
+                        .ok()
+                })
+                .map(|h| (h.output, h.timestamp));
             let (global_output, global_timestamp) = match global_anchor {
                 Some(o) => o,
                 None => {
@@ -1902,18 +1902,14 @@ impl BlsAppFrameValidator {
         if verify_storage && !hash_epoch && !header.storage_attestation_root.is_empty() {
             if let Some(clock_store) = self.clock_store.as_ref() {
                 let global = clock_store
-                    .get_global_clock_frame(header.global_frame_number)
+                    .get_global_clock_frame_header(header.global_frame_number)
                     .map_err(|e| {
                         QuilError::Crypto(format!(
                             "storage attestation: global frame {} unavailable: {}",
                             header.global_frame_number, e
                         ))
                     })?;
-                let global_output = global
-                    .header
-                    .as_ref()
-                    .map(|h| h.output.clone())
-                    .unwrap_or_default();
+                let global_output = global.output.clone();
                 let rho_n = quil_crypto::porep::derive_storage_beacon(
                     header.global_frame_number,
                     &global_output,
@@ -1926,10 +1922,8 @@ impl BlsAppFrameValidator {
                     .as_ref()
                     .map(|s| s.bitmask.clone())
                     .unwrap_or_default();
-                let registration_root = global
-                    .header
-                    .as_ref()
-                    .and_then(|h| h.prover_tree_commitment.as_slice().try_into().ok());
+                let registration_root: Option<[u8; 32]> =
+                    global.prover_tree_commitment.as_slice().try_into().ok();
                 let lookup_error = std::cell::RefCell::new(None);
                 let verdict = quil_crypto::porep::explain_frame_storage_attestation_registered(
                     &header.storage_attestation_root,

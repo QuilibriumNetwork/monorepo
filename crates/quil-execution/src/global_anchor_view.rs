@@ -47,6 +47,9 @@ impl ClockStore for GlobalAnchorView {
     fn get_latest_global_clock_frame(&self) -> Result<proto::global::GlobalFrame> {
         self.inner.get_global_clock_frame(self.max_frame)
     }
+    fn get_latest_global_clock_frame_header(&self) -> Result<proto::global::GlobalFrameHeader> {
+        self.inner.get_global_clock_frame_header(self.max_frame)
+    }
     fn app_frame_history_discarded(&self) -> Result<Option<u64>> {
         self.inner.app_frame_history_discarded()
     }

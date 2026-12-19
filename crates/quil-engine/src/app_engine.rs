@@ -847,10 +847,12 @@ fn app_proposal_duration() -> Duration {
     Duration::from_millis(APP_PROPOSAL_DURATION_MS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// No-op transaction for direct clock-store writes (the RocksClockStore takes a
-/// direct-write fallback when the txn isn't its own `RocksClockTxn`). Used to
-/// persist received global frames into a cluster worker's clock store.
+/// No-op transaction for direct clock-store writes in tests (the
+/// RocksClockStore takes a direct-write fallback when the txn isn't its own
+/// `RocksClockTxn`).
+#[cfg(test)]
 struct AppNoopTxn;
+#[cfg(test)]
 impl quil_types::store::Transaction for AppNoopTxn {
     fn get(&self, _: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(None)
@@ -1151,8 +1153,8 @@ pub(crate) fn resolve_global_anchor(store: &dyn ClockStore) -> (u64, Vec<u8>) {
         .unwrap_or(0);
     if latest_gfn > GLOBAL_ANCHOR_SAFETY_MARGIN {
         let target = latest_gfn - GLOBAL_ANCHOR_SAFETY_MARGIN;
-        match store.get_global_clock_frame(target) {
-            Ok(f) => gf_to_anchor(f),
+        match store.get_global_clock_frame_header(target) {
+            Ok(h) => (h.frame_number, h.output),
             Err(_) => match store.get_latest_global_clock_frame() {
                 Ok(f) => gf_to_anchor(f),
                 Err(_) => (0u64, Vec::new()),
@@ -7279,7 +7281,7 @@ impl AppConsensusEngine {
                     global > 0
                         && self
                             .global_anchor_store
-                            .get_global_clock_frame(global)
+                            .get_global_clock_frame_header(global)
                             .is_err()
                 })
             })
@@ -12920,9 +12922,7 @@ impl AppConsensusEngine {
         let due = self
             .anchor_waits
             .take_due(self.last_materialized_frame, now, |anchor| {
-                store
-                    .get_global_clock_frame(anchor)
-                    .is_ok_and(|frame| frame.header.is_some())
+                store.get_global_clock_frame_header(anchor).is_ok()
             });
         let before = self.last_materialized_frame;
         for (_, held) in due {
@@ -14092,16 +14092,42 @@ impl AppConsensusEngine {
         // Only the header is stored: every reader of a worker's GLOBAL frames
         // (anchor, beacons, world size, reward root, frame validation) takes
         // the header, and the request bodies stay with the master, which
-        // prunes them. Only a standalone worker receives these messages.
-        let header_only = quil_types::proto::global::GlobalFrame {
-            header: global_frame.header,
-            requests: Vec::new(),
-        };
-        if let Err(e) = self
-            .clock_store
-            .put_global_clock_frame(&header_only, &AppNoopTxn)
-        {
-            debug!(core_id = self.core_id, error = %e, "worker: store global frame for anchor failed");
+        // prunes them. Only a standalone worker receives these messages; its
+        // store is marked as keeping headers only, so none of them counts as
+        // a whole frame there.
+        let key = (
+            "worker GLOBAL header store",
+            Vec::new(),
+            u64::from(self.core_id),
+            0,
+        );
+        match self.clock_store.put_global_clock_frame_header(header) {
+            Ok(()) => {
+                if let Some(Report::Recovered { attempts, duration }) =
+                    bounded_warn::succeeded(&key, global_frame_number)
+                {
+                    info!(
+                        core_id = self.core_id,
+                        global_frame = global_frame_number,
+                        attempts,
+                        duration_secs = duration.as_secs(),
+                        "worker: GLOBAL headers stored again; its GLOBAL anchor advances",
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(Report::Failing { attempts, duration }) =
+                    bounded_warn::failed(&key, global_frame_number)
+                {
+                    warn!(
+                        core_id = self.core_id, global_frame = global_frame_number, attempts,
+                        ongoing_secs = duration.as_secs(), %error,
+                        "worker: GLOBAL header not stored; this worker's GLOBAL anchor stays \
+                         behind and its committee anchors are refused until it is; check \
+                         this worker's store",
+                    );
+                }
+            }
         }
     }
 
@@ -15973,14 +15999,14 @@ pub(crate) fn certified_world_size(
     if global_frame_number == 0 {
         return Ok(0);
     }
-    let frame = store
-        .get_global_clock_frame(global_frame_number)
+    let header = store
+        .get_global_clock_frame_header(global_frame_number)
         .map_err(|e| {
             QuilError::ExecutionUnavailable(format!(
                 "anchored global frame {global_frame_number} unavailable for fee pricing: {e}"
             ))
         })?;
-    Ok(frame.header.map(|h| h.world_state_size).unwrap_or(0))
+    Ok(header.world_state_size)
 }
 
 /// Per-frame outflow records of a shard: the fee total and the settlement
@@ -16484,7 +16510,7 @@ fn cited_frames_not_held(
     }
     cited
         .into_iter()
-        .filter(|&number| store.get_global_clock_frame(number).is_err())
+        .filter(|&number| store.get_global_clock_frame_header(number).is_err())
         .collect()
 }
 

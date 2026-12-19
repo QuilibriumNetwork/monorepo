@@ -787,6 +787,41 @@ mod tests {
         set_global_citation_window_epoch_for_thread(None);
     }
 
+    /// A cited frame this store holds only as its header (an accepted anchor
+    /// whose body it never received) yields its root: the cited-frame wait
+    /// counts it as held, so a whole-frame read would hold execution until a
+    /// gap fill.
+    #[test]
+    fn clock_reward_root_reads_a_frame_held_as_a_header() {
+        use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
+        use quil_types::store::ClockStore as _;
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let frame = GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: 5,
+                prover_tree_commitment: vec![3; 32],
+                requests_root: vec![1; 64],
+                ..Default::default()
+            }),
+            requests: Vec::new(),
+        };
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(&frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        assert!(
+            clock.get_global_clock_frame(5).is_err(),
+            "premise: frame 5 is held as its header alone"
+        );
+        assert!(clock.get_global_clock_frame_header(5).is_ok());
+        let root = clock_reward_root(&clock, 5, 5);
+        assert_eq!(
+            root.ok(),
+            Some([3; 32]),
+            "a cited frame held as its header has no reward root"
+        );
+    }
+
     /// Witnesses cite the newest root their node retains, at most the reward
     /// witness lookback before their cap, and a mint claim's cap trails the
     /// latest frame by the citation lag. The window holds twice that.
@@ -833,15 +868,17 @@ pub(crate) fn clock_reward_root(
              anchor {finalized_global_frame}, window {GLOBAL_CITATION_WINDOW_FRAMES})"
         )));
     }
-    let frame = clock.get_global_clock_frame(cited_frame).map_err(|_| {
-        QuilError::missing_global_record(
-            "mint: cannot load canonical global reward frame",
-            cited_frame,
-        )
-    })?;
-    let header = frame
-        .header
-        .ok_or_else(|| unavailable("global reward frame has no header".into()))?;
+    // The header alone: a frame held as a header (an accepted anchor whose
+    // body this store never received) is held for this read, as for the
+    // cited-frame wait (`cited_frames_not_held`).
+    let header = clock
+        .get_global_clock_frame_header(cited_frame)
+        .map_err(|_| {
+            QuilError::missing_global_record(
+                "mint: cannot load canonical global reward frame",
+                cited_frame,
+            )
+        })?;
     if header.frame_number != cited_frame {
         return Err(unavailable("global reward frame number mismatch".into()));
     }
