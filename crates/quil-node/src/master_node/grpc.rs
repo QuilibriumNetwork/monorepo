@@ -7430,10 +7430,11 @@ mod owned_filter_tests {
     /// A registry that keys `get_provers` by filter, the way the production
     /// `SharedProverRegistry` does.
     ///
-    /// `quil_engine::test_support::TestProverRegistry` returns every prover for
-    /// any filter, which is exactly why an address handed to a filter-keyed
-    /// lookup passed unnoticed: under that stub the buggy call and the correct
-    /// one are indistinguishable.
+    /// `quil_engine::test_support::TestProverRegistry` returned every prover
+    /// for any filter, which is exactly why an address handed to a
+    /// filter-keyed lookup passed unnoticed: under that stub the buggy call
+    /// and the correct one were indistinguishable. It still lists an
+    /// allocation-free prover under every filter.
     struct FilterKeyedRegistry {
         provers: Vec<ProverInfo>,
     }
