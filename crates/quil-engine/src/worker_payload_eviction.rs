@@ -990,6 +990,16 @@ fn reclaim(db: &CoordinatedDb, gaps: &[(Vec<u8>, Vec<u8>)], outcome: &mut Outcom
     Ok(())
 }
 
+/// Compact the deleted `ranges` now where no older snapshot holds their
+/// records; boundary files are rewritten without them. [`reclaim`] retries
+/// what a snapshot kept.
+fn compact_deleted(db: &CoordinatedDb, ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+    for (lower, upper) in ranges {
+        db.compact_range(Some(lower), Some(upper));
+    }
+    Ok(())
+}
+
 fn delete(
     crdt: &HypergraphCrdt,
     db: &CoordinatedDb,
@@ -1056,11 +1066,7 @@ fn delete(
             .into());
         }
     }
-    // Reclaim now where no older snapshot holds the records; boundary files
-    // are rewritten without them. `reclaim` retries what a snapshot kept.
-    for (lower, upper) in &planned.ranges {
-        db.compact_range(Some(lower), Some(upper));
-    }
+    compact_deleted(db, &planned.ranges)?;
     Ok(Outcome {
         removed_records: planned.records,
         removed_bytes: planned.bytes,
@@ -2140,6 +2146,47 @@ mod tests {
         assert_eq!(
             evict_outside(&crdt, &lower_half()).unwrap(),
             Outcome::default()
+        );
+    }
+
+    /// A store whose `k` range holds a damaged block, named `role`.
+    fn damaged(dir: &std::path::Path, role: quil_forest::StoreRole) -> CoordinatedDb {
+        let db = quil_forest::table_damage::overlapped_store(dir, true);
+        assert!(db.register_store(role));
+        db
+    }
+
+    fn k_range() -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![(b"k".to_vec(), b"l".to_vec())]
+    }
+
+    /// The reclaim of a gap whose files hold a damaged block fails, naming
+    /// the store damaged, rather than counting the space as reclaimed.
+    #[test]
+    fn a_reclaim_over_a_damaged_block_fails_and_tells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = quil_forest::StoreRole::Worker(9_611);
+        let db = damaged(dir.path(), role);
+        let mut outcome = Outcome::default();
+        let reclaimed = reclaim(&db, &k_range(), &mut outcome);
+        assert!(
+            reclaimed.is_err() && quil_forest::storage_health::store_damaged(role),
+            "the reclaim reports the damaged block: {reclaimed:?} {outcome:?}"
+        );
+        assert_eq!(outcome.compacted_ranges, 0, "nothing counts as reclaimed");
+    }
+
+    /// The compaction after a delete fails over a damaged block, naming the
+    /// store damaged.
+    #[test]
+    fn a_compaction_after_a_delete_over_a_damaged_block_fails_and_tells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = quil_forest::StoreRole::Worker(9_612);
+        let db = damaged(dir.path(), role);
+        let compacted = compact_deleted(&db, &k_range());
+        assert!(
+            compacted.is_err() && quil_forest::storage_health::store_damaged(role),
+            "the compaction reports the damaged block: {compacted:?}"
         );
     }
 }

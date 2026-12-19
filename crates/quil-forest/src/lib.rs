@@ -44,6 +44,8 @@ pub mod store_io;
 // (crates/jmt: gen_child_node_key + NibblePath::new made pub).
 pub mod subtree_proof;
 mod sync;
+#[doc(hidden)]
+pub mod table_damage;
 mod view_life;
 
 pub use forest::tree_generation;

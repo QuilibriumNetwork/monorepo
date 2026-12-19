@@ -1861,6 +1861,10 @@ fn watched_writes(batch: &[u8], prefixes: &[Vec<u8>], list: bool) -> WatchedWrit
 }
 
 #[cfg(test)]
+#[path = "compaction_damage_tests.rs"]
+mod compaction_damage_tests;
+
+#[cfg(test)]
 mod watched_write_tests {
     use super::*;
 

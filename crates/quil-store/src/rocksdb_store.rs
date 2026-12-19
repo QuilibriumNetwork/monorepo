@@ -2098,6 +2098,71 @@ impl store::Iterator for RocksIterator {
 }
 
 #[cfg(test)]
+mod compaction_damage_tests {
+    use super::*;
+    use quil_forest::table_damage::{damage_table_file, table_files};
+    use quil_types::store::KvDb;
+
+    const KEYS: u32 = 2_000;
+
+    fn key(n: u32) -> Vec<u8> {
+        format!("k{n:06}").into_bytes()
+    }
+
+    /// 100 bytes that do not compress, so the first data block starts the
+    /// table file.
+    fn value(n: u32) -> Vec<u8> {
+        let mut state = u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..100)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// A store at `dir` whose `k` keys sit in one table file with a damaged
+    /// first block, and in a second file overlapping it. It opens without
+    /// migrations, whose version key would share that block.
+    fn damaged(dir: &Path) -> RocksDb {
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        let store = RocksDb::open_with_options(dir, &options).unwrap();
+        for n in 0..KEYS {
+            store.inner().put(key(n), value(n)).unwrap();
+        }
+        store.inner().flush().unwrap();
+        drop(store);
+        for file in table_files(dir) {
+            damage_table_file(&file);
+        }
+        let store = RocksDb::open_with_options(dir, &options).unwrap();
+        for n in (0..KEYS).step_by(7) {
+            store.inner().put(key(n), b"new").unwrap();
+        }
+        store.inner().flush().unwrap();
+        store
+    }
+
+    /// A reclaiming compaction over a damaged block fails, naming the store
+    /// damaged, rather than reporting the range compacted.
+    #[test]
+    fn a_reclaiming_compaction_over_a_damaged_block_fails_and_tells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = damaged(dir.path());
+        let role = quil_forest::StoreRole::Worker(9_621);
+        assert!(store.inner().register_store(role));
+        let compacted = KvDb::compact_reclaiming(&store, b"k", b"l", 0);
+        assert!(
+            compacted.is_err() && quil_forest::storage_health::store_damaged(role),
+            "the compaction reports the damaged block: {compacted:?}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod first_key_tests {
     use super::*;
     use quil_types::store::KvDb;
