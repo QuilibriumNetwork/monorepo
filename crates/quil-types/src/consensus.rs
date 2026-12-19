@@ -800,13 +800,15 @@ pub fn set_required_anchor_epoch_for_thread(epoch: Option<u64>) {
     REQUIRED_ANCHOR_OVERRIDE.with(|cell| cell.set(epoch));
 }
 
-/// The epoch from which execution refuses three inputs no honest node
+/// The epoch from which execution refuses four inputs no honest node
 /// makes: a hypergraph vertex write or removal at an application's
 /// metadata address (only its owner's update changes that vertex), a
 /// shard split leaving an empty spine shard that output addresses reach
-/// (no committee would deliver an output there), and a shard frame header
+/// (no committee would deliver an output there), a shard frame header
 /// whose fee total is neither empty nor 16 bytes (its output binds only
-/// the decoded value). Consensus-affecting: every node that executes
+/// the decoded value), and one whose state roots are not four of 32 bytes
+/// (it never becomes its session's executed tip, so each GLOBAL frame that
+/// carried it credited it again). Consensus-affecting: every node that executes
 /// GLOBAL or application frames must run a build with it before the epoch;
 /// an older build applies what the others refuse and its roots diverge.
 /// An application frame is judged by its certified GLOBAL anchor. Mainnet:

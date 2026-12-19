@@ -3003,10 +3003,11 @@ impl GlobalIntrinsic {
 
     /// What GLOBAL frame `frame_number` checks of a shard frame header before
     /// its certificate: it names an anchor, the anchor lies in the frame's
-    /// window, its fee vote lies in bounds, and the header's fields reproduce
-    /// its output. The certificate signs only the view and the output's
-    /// digest, so until this passes a header's other fields, its frame number
-    /// among them, are claims.
+    /// window, its fee vote lies in bounds, the header's fields reproduce its
+    /// output, and from the strict validation epoch its fee total and state
+    /// roots are well formed. The certificate signs only the view and the
+    /// output's digest, so until this passes a header's other fields, its
+    /// frame number among them, are claims.
     /// An error of the unavailable class is a local gap: an anchor in the
     /// window this node lacks. Any other error means the frame never
     /// executes, whatever its certificate: archives vouch for no such header,
@@ -3020,7 +3021,8 @@ impl GlobalIntrinsic {
         Self::require_global_anchor(frame_number, op)?;
         Self::refuse_malformed_fee_total(frame_number, op)?;
         Self::refuse_anchor_outside_window(frame_number, op)?;
-        Self::verify_anchored_output(clock_store, op)
+        Self::verify_anchored_output(clock_store, op)?;
+        Self::refuse_malformed_state_roots(frame_number, op)
     }
 
     /// [`Self::check_anchor_and_output`] as GLOBAL header admission and
@@ -3046,6 +3048,9 @@ impl GlobalIntrinsic {
         ) {
             return Ok(HeaderAdmission::FeeFence);
         }
+        // After the fee vote: a header that fences its session executes
+        // nothing, so its roots must not keep the fence out.
+        Self::refuse_malformed_state_roots(frame_number, op)?;
         Ok(HeaderAdmission::Frame)
     }
 
@@ -3091,6 +3096,30 @@ impl GlobalIntrinsic {
              (empty or 16 bytes)",
             hex::encode(&op.address),
             op.frame_number
+        )))
+    }
+
+    /// From the strict validation epoch GLOBAL frame `frame_number` refuses
+    /// a shard frame header whose state roots are not four of 32 bytes, as a
+    /// seal drain always does. Such a header cannot become its session's
+    /// executed tip, which is what keeps a frame from being credited again:
+    /// each GLOBAL frame of its anchor's window that carried it credited it.
+    fn refuse_malformed_state_roots(
+        frame_number: u64,
+        op: &super::frame_header::FrameHeader,
+    ) -> Result<()> {
+        if !quil_types::consensus::strict_validation_active(frame_number)
+            || header_state_roots(op).is_some()
+        {
+            return Ok(());
+        }
+        let lengths: Vec<usize> = op.state_roots.iter().take(5).map(Vec::len).collect();
+        Err(QuilError::InvalidArgument(format!(
+            "FrameHeader: shard {} frame {} carries {} state roots, the first of {lengths:?} \
+             bytes (four of 32 bytes)",
+            hex::encode(&op.address),
+            op.frame_number,
+            op.state_roots.len()
         )))
     }
 
@@ -3538,13 +3567,7 @@ impl GlobalIntrinsic {
             } else {
                 self.check_drain_header(frame_number, &op, state, &id)?;
             }
-            let roots: Option<Vec<[u8; 32]>> = op
-                .state_roots
-                .iter()
-                .map(|root| <[u8; 32]>::try_from(root.as_slice()).ok())
-                .collect();
-            let state_roots = roots
-                .and_then(|roots| <[[u8; 32]; 4]>::try_from(roots).ok())
+            let state_roots = header_state_roots(&op)
                 .ok_or_else(|| invalid("header state roots are malformed"))?;
             let tip = quil_cw_consensus::handoff::Checkpoint {
                 frame: op.frame_number,
@@ -4037,12 +4060,7 @@ impl GlobalIntrinsic {
         // The authorized session's executed tip: a seal is accepted only once
         // it reaches the sealed checkpoint.
         if let Some(session) = session {
-            let roots: Option<Vec<[u8; 32]>> = op
-                .state_roots
-                .iter()
-                .map(|root| <[u8; 32]>::try_from(root.as_slice()).ok())
-                .collect();
-            if let Some(Ok(state_roots)) = roots.map(<[[u8; 32]; 4]>::try_from) {
+            if let Some(state_roots) = header_state_roots(op) {
                 let tip = quil_cw_consensus::handoff::Checkpoint {
                     frame: op.frame_number,
                     view: op.rank,
@@ -4057,12 +4075,7 @@ impl GlobalIntrinsic {
         {
             // A legacy-verified header: its shard's generation-0 source is
             // registered from the highest one (`handoff::legacy`).
-            let roots: Option<Vec<[u8; 32]>> = op
-                .state_roots
-                .iter()
-                .map(|root| <[u8; 32]>::try_from(root.as_slice()).ok())
-                .collect();
-            if let Some(Ok(state_roots)) = roots.map(<[[u8; 32]; 4]>::try_from) {
+            if let Some(state_roots) = header_state_roots(op) {
                 let tip = super::handoff::legacy::LegacyTip {
                     checkpoint: quil_cw_consensus::handoff::Checkpoint {
                         frame: op.frame_number,
@@ -7477,6 +7490,17 @@ fn storage_reward_withheld(global_frame_number: u64, state_size: u64, attested: 
         && !quil_types::consensus::storage_attestation_paused(epoch)
 }
 
+/// The header's state roots as the executed tip records them: four of 32
+/// bytes. `None` for any other list.
+fn header_state_roots(op: &super::frame_header::FrameHeader) -> Option<[[u8; 32]; 4]> {
+    let roots: Option<Vec<[u8; 32]>> = op
+        .state_roots
+        .iter()
+        .map(|root| <[u8; 32]>::try_from(root.as_slice()).ok())
+        .collect();
+    <[[u8; 32]; 4]>::try_from(roots?).ok()
+}
+
 /// A seal's drain header missed its window, so no window bounds the GLOBAL
 /// frame it names as its anchor, and its output check reads that frame. The
 /// certificate signs the output, which commits to the anchor only through
@@ -7682,8 +7706,15 @@ mod tests {
             frame_number: 7,
             fee_multiplier_vote: 100,
             fee_total,
+            state_roots: vec![vec![0; 32]; 4],
             ..Default::default()
         };
+        stamp_unanchored(&mut op);
+        op
+    }
+
+    /// Give `op`, which names no anchor, the output its fields reproduce.
+    fn stamp_unanchored(op: &mut crate::global_intrinsic::frame_header::FrameHeader) {
         op.output = quil_crypto::porep::deterministic_app_frame_output(
             &op.parent_selector,
             &op.requests_root,
@@ -7701,7 +7732,6 @@ mod tests {
             &op.accumulator,
             &op.spends,
         );
-        op
     }
 
     /// A shard frame header's fee total is 16 big-endian bytes, or empty for
@@ -7753,6 +7783,58 @@ mod tests {
                 HeaderAdmission::Frame
             );
         }
+        quil_types::consensus::set_strict_validation_epoch_for_thread(None);
+    }
+
+    /// A shard frame header carries four state roots of 32 bytes. From the
+    /// strict validation epoch, not before, admission, execution and vouching
+    /// refuse any other list. A header voting out of bounds still fences its
+    /// session, whatever its roots.
+    #[test]
+    fn malformed_state_roots_are_refused_only_from_the_strict_epoch() {
+        quil_types::consensus::set_strict_validation_epoch_for_thread(Some(10));
+        crate::fee_vote::set_fee_vote_bound_frame_for_thread(Some(0));
+        let first = 10 * quil_types::consensus::epoch_length_frames();
+        for state_roots in [
+            Vec::new(),
+            vec![vec![0; 32]; 3],
+            vec![vec![0; 32]; 5],
+            vec![vec![0; 64]; 4],
+            vec![vec![0; 32], vec![0; 32], vec![0; 32], vec![0; 31]],
+        ] {
+            let mut op = header_with_fee_total(Vec::new());
+            op.state_roots = state_roots;
+            stamp_unanchored(&mut op);
+            GlobalIntrinsic::check_anchor_and_output(None, first - 1, &op)
+                .expect("ROOTS-GATE-EDGE: vouched before the epoch as before");
+            assert_eq!(
+                GlobalIntrinsic::admit_anchor_and_output(None, first - 1, &op)
+                    .expect("ROOTS-GATE-EDGE: admitted before the epoch as before"),
+                HeaderAdmission::Frame
+            );
+            let checked = GlobalIntrinsic::check_anchor_and_output(None, first, &op);
+            assert!(
+                checked
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("state roots")),
+                "ROOTS-VOUCHED: {checked:?}"
+            );
+            let admitted = GlobalIntrinsic::admit_anchor_and_output(None, first, &op);
+            assert!(
+                admitted
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("state roots")),
+                "ROOTS-ADMITTED: {admitted:?}"
+            );
+            op.fee_multiplier_vote = 0;
+            stamp_unanchored(&mut op);
+            let fenced = GlobalIntrinsic::admit_anchor_and_output(None, first, &op);
+            assert!(
+                matches!(fenced, Ok(HeaderAdmission::FeeFence)),
+                "ROOTS-FENCE-LOST: {fenced:?}"
+            );
+        }
+        crate::fee_vote::set_fee_vote_bound_frame_for_thread(None);
         quil_types::consensus::set_strict_validation_epoch_for_thread(None);
     }
 

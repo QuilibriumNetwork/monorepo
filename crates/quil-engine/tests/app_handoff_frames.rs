@@ -250,6 +250,20 @@ impl RewardIssuance for DifficultyProbe {
     }
 }
 
+/// Pays every ring the same, whatever its state.
+struct FixedRewards;
+impl RewardIssuance for FixedRewards {
+    fn calculate(
+        &self,
+        _: u64,
+        _: u64,
+        _: u64,
+        provers: &[HashMap<String, ProverAllocation>],
+    ) -> Result<Vec<BigInt>> {
+        Ok(vec![BigInt::from(8_000_000); provers.len()])
+    }
+}
+
 struct Fixture {
     _db: quil_store::RocksDb,
     store: Arc<quil_store::RocksHypergraphStore>,
@@ -525,6 +539,32 @@ fn anchored_frame(
     anchor: u64,
     anchor_output: &[u8],
 ) -> AppShardFrame {
+    anchored_frame_with_roots(
+        session,
+        keys,
+        number,
+        view,
+        parent_view,
+        parent,
+        anchor,
+        anchor_output,
+        vec![vec![0; 32]; 4],
+    )
+}
+
+/// [`anchored_frame`] carrying `state_roots`, which its output binds.
+#[allow(clippy::too_many_arguments)]
+fn anchored_frame_with_roots(
+    session: &Session,
+    keys: &[FalconPrivateKey],
+    number: u64,
+    view: u64,
+    parent_view: u64,
+    parent: Vec<u8>,
+    anchor: u64,
+    anchor_output: &[u8],
+    state_roots: Vec<Vec<u8>>,
+) -> AppShardFrame {
     let mut header = FrameHeader {
         address: session.filter.clone(),
         frame_number: number,
@@ -537,7 +577,7 @@ fn anchored_frame(
         global_frame_number: anchor,
         parent_selector: parent,
         requests_root: vec![0; 32],
-        state_roots: vec![vec![0; 32]; 4],
+        state_roots,
         ..Default::default()
     };
     header.output = quil_crypto::porep::deterministic_app_frame_output(
@@ -1725,6 +1765,199 @@ fn a_header_executed_after_its_successor_is_credited_once() {
         3,
         "late_header_not_credited: from the epoch frame 2 is credited too, once"
     );
+}
+
+/// State root lists no honest leader makes: none, a wrong count, a wrong
+/// length.
+fn malformed_state_roots() -> [Vec<Vec<u8>>; 5] {
+    [
+        Vec::new(),
+        vec![vec![0; 32]; 3],
+        vec![vec![0; 32]; 5],
+        vec![vec![0; 64]; 4],
+        vec![vec![0; 32], vec![0; 32], vec![0; 32], vec![0; 31]],
+    ]
+}
+
+/// What GLOBAL did with one certified header whose state roots are malformed,
+/// carried by every GLOBAL frame of its anchor's window.
+struct RootsRun {
+    /// The GLOBAL frames whose validation accepted it.
+    validated: Vec<u64>,
+    /// The GLOBAL frames that raised its signers' balances.
+    credited: Vec<u64>,
+    /// The session's executed tip after them.
+    tip: Option<u64>,
+    /// Whether the first GLOBAL frame past the window accepted it.
+    past_window: bool,
+    /// Whether GLOBAL then executed and credited its well-formed successor.
+    successor: bool,
+}
+
+/// Execute a header carrying `state_roots` under the rules mainnet runs, with
+/// the strict validation epoch at `strict`. `with_tip`: it is frame 2, after a
+/// well-formed frame 1; otherwise it is its session's first.
+fn run_malformed_roots(state_roots: &[Vec<u8>], with_tip: bool, strict: u64) -> RootsRun {
+    quil_types::consensus::set_required_anchor_epoch_for_thread(Some(0));
+    quil_types::consensus::set_anchored_issuance_epoch_for_thread(Some(0));
+    quil_types::consensus::set_late_header_credit_epoch_for_thread(Some(0));
+    quil_types::consensus::set_strict_validation_epoch_for_thread(Some(strict));
+    let keys = keys();
+    let source = session(&keys, vec![0x69; 32]);
+    let anchor_output = vec![0x47; 32];
+    let fixture = Fixture::new(&source);
+    handoff::initialize(&fixture.state, 2, &source).unwrap();
+    commit(&fixture.state, 2);
+    store_global_frame_at(&fixture, 2, &anchor_output, 160_000);
+    store_global_frame_at(&fixture, 15, &anchor_output, 160_000);
+    let intrinsic = fixture.intrinsic_with(Arc::new(FixedRewards));
+    let digest = |frame: &AppShardFrame| {
+        quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+            .unwrap()
+            .to_vec()
+    };
+    let wire = |frame: &AppShardFrame| canonical_anchored(frame).to_canonical_bytes().unwrap();
+    let balance = || -> BigInt {
+        source
+            .members
+            .iter()
+            .map(|key| {
+                let address = quil_crypto::poseidon::hash_bytes_to_32(key).unwrap();
+                quil_execution::global_intrinsic::prover_shard_update::read_reward_balance_for(
+                    fixture.state.crdt(),
+                    &address,
+                )
+                .unwrap()
+            })
+            .sum()
+    };
+    // Whether GLOBAL frame `number` executed `wire`, as a leader's frame does:
+    // a refused operation writes nothing and the frame goes on.
+    let execute = |number: u64, wire: &[u8]| {
+        let checkpoint = fixture.state.changeset_len();
+        let executed = match intrinsic.invoke_step(number, wire, &fixture.state) {
+            Ok(_) => true,
+            Err(error) => {
+                assert!(
+                    matches!(&error, quil_types::error::QuilError::InvalidArgument(_)),
+                    "refused by its own content, not a local gap: {error}"
+                );
+                assert_eq!(
+                    fixture.state.changeset_len(),
+                    checkpoint,
+                    "a refused header writes nothing"
+                );
+                false
+            }
+        };
+        commit(&fixture.state, number);
+        executed
+    };
+
+    let mut first_carrier = 3;
+    let (mut number, mut view, mut parent_view) = (1, 5, 0);
+    let mut parent = source.genesis.to_vec();
+    if with_tip {
+        let first = anchored_first_frame(&source, &keys, 2, &anchor_output);
+        assert!(execute(3, &wire(&first)));
+        first_carrier = 4;
+        (number, view, parent_view) = (2, 7, 5);
+        parent = digest(&first);
+    }
+    let malformed = anchored_frame_with_roots(
+        &source,
+        &keys,
+        number,
+        view,
+        parent_view,
+        parent,
+        2,
+        &anchor_output,
+        state_roots.to_vec(),
+    );
+    let bytes = wire(&malformed);
+    let (mut validated, mut credited) = (Vec::new(), Vec::new());
+    let mut paid = balance();
+    for carrier in first_carrier..=15 {
+        if matches!(intrinsic.validate(carrier, &bytes, None, None), Ok(true)) {
+            validated.push(carrier);
+        }
+        execute(carrier, &bytes);
+        let now = balance();
+        if now > paid {
+            credited.push(carrier);
+        }
+        paid = now;
+    }
+    let tip = handoff::session_tip(&fixture.state, &source.id().unwrap())
+        .unwrap()
+        .map(|tip| tip.frame);
+    let past_window = execute(16, &bytes);
+    let successor = anchored_frame(
+        &source,
+        &keys,
+        number + 1,
+        view + 2,
+        view,
+        digest(&malformed),
+        15,
+        &anchor_output,
+    );
+    let successor = execute(17, &wire(&successor)) && balance() > paid;
+    quil_types::consensus::set_strict_validation_epoch_for_thread(None);
+    quil_types::consensus::set_late_header_credit_epoch_for_thread(None);
+    quil_types::consensus::set_anchored_issuance_epoch_for_thread(None);
+    quil_types::consensus::set_required_anchor_epoch_for_thread(None);
+    RootsRun {
+        validated,
+        credited,
+        tip,
+        past_window,
+        successor,
+    }
+}
+
+/// GLOBAL credits a session's frame once because executing it moves the
+/// session's executed tip. A header whose state roots are not four of 32 bytes
+/// moves no tip, so before the strict validation epoch every GLOBAL frame that
+/// carries it credits it again, until its anchor leaves the window.
+#[test]
+fn before_the_strict_epoch_malformed_state_roots_are_credited_in_every_frame() {
+    for state_roots in malformed_state_roots() {
+        for (with_tip, carriers) in [(false, 3..=15), (true, 4..=15)] {
+            let run = run_malformed_roots(&state_roots, with_tip, u64::MAX);
+            let carriers: Vec<u64> = carriers.collect();
+            assert_eq!(run.validated, carriers, "ROOTS-OFF-CHANGED: validated");
+            assert_eq!(run.credited, carriers, "ROOTS-OFF-CHANGED: credited");
+            assert_eq!(run.tip, with_tip.then_some(1));
+            assert!(!run.past_window, "the anchor's window ends the credit");
+            assert!(run.successor);
+        }
+    }
+}
+
+/// From the strict validation epoch GLOBAL refuses such a header: no frame
+/// validates or credits it, the tip stays, and the session's next well-formed
+/// frame is executed and credited.
+#[test]
+fn from_the_strict_epoch_malformed_state_roots_are_never_credited() {
+    for state_roots in malformed_state_roots() {
+        for with_tip in [false, true] {
+            let run = run_malformed_roots(&state_roots, with_tip, 0);
+            assert!(
+                run.credited.is_empty(),
+                "ROOTS-CREDITED-AGAIN: one frame credited in GLOBAL frames {:?}",
+                run.credited
+            );
+            assert!(
+                run.validated.is_empty(),
+                "ROOTS-VALIDATED: {:?}",
+                run.validated
+            );
+            assert_eq!(run.tip, with_tip.then_some(1));
+            assert!(run.successor, "the session goes on past a refused header");
+        }
+    }
 }
 
 /// A sealed session's last headers can miss their lockstep window for good,
