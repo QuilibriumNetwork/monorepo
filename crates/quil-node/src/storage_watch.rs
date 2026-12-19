@@ -53,7 +53,7 @@ pub(crate) fn start(db: &quil_config::DbConfig) {
         defaults
     });
     let _ = THRESHOLDS.set(thresholds);
-    storage_health::spawn_storage_watch(thresholds);
+    storage_health::spawn_storage_watch(thresholds, quil_store::encoding::size_keyspaces());
 }
 
 /// Whether a filesystem has room to reopen a store

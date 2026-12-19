@@ -1284,9 +1284,10 @@ pub fn check_stores(
 /// How often the storage watch checks this process's stores.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Start this process's storage watch: [`check_stores`] at start and every
+/// Start this process's storage watch: [`check_stores`] and
+/// [`log_store_sizes`] over `keyspaces` at start and every
 /// [`WATCH_INTERVAL`] on its own thread. Only the first call starts one.
-pub fn spawn_storage_watch(thresholds: DiskThresholds) -> bool {
+pub fn spawn_storage_watch(thresholds: DiskThresholds, keyspaces: Vec<Keyspace>) -> bool {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
         return false;
@@ -1295,12 +1296,224 @@ pub fn spawn_storage_watch(thresholds: DiskThresholds) -> bool {
         .name("storage-watch".into())
         .spawn(move || {
             let mut watch = StorageWatch::new(thresholds);
+            let mut sizes = SizeWatch::new(keyspaces);
             loop {
                 check_stores(&mut watch, Instant::now(), &fs_usage);
+                log_store_sizes(&mut sizes, Instant::now());
                 std::thread::sleep(WATCH_INTERVAL);
             }
         })
         .is_ok()
+}
+
+/// A named range of keys of a store's default column family, from `start`
+/// up to but excluding `end` (empty: no end). The ranges of one name count
+/// together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keyspace {
+    pub name: &'static str,
+    pub start: Vec<u8>,
+    pub end: Vec<u8>,
+}
+
+/// How often the storage watch logs each store's size by keyspace.
+pub const SIZE_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Bytes a store's files take, by keyspace name, in `keyspaces`' order, then
+/// `spanning` (default-family files whose keys span keyspaces), `unlisted`
+/// (default-family files outside every keyspace), then each other column
+/// family by name.
+pub type StoreSizes = Vec<(String, u64)>;
+
+/// The bytes of the default column family's table `files` by keyspace
+/// name, as each file's smallest and largest key place it
+/// ([`StoreSizes`]), then `families`' bytes. `keyspaces` are disjoint and
+/// sorted by start.
+pub fn keyspace_bytes(
+    keyspaces: &[Keyspace],
+    files: &[rocksdb::LiveFile],
+    families: &[(&str, u64)],
+) -> StoreSizes {
+    let mut bytes = vec![0u64; keyspaces.len() + 2];
+    let (spanning, unlisted) = (keyspaces.len(), keyspaces.len() + 1);
+    for file in files {
+        let (Some(first), Some(last)) = (file.start_key.as_deref(), file.end_key.as_deref()) else {
+            bytes[unlisted] += file.size as u64;
+            continue;
+        };
+        // The keyspaces starting at or below `key`; the last of them holds
+        // it, unless `key` lies at or past its end.
+        let below = |key: &[u8]| keyspaces.partition_point(|space| space.start.as_slice() <= key);
+        let within = |key: &[u8]| {
+            let index = below(key).checked_sub(1)?;
+            let end = keyspaces[index].end.as_slice();
+            (end.is_empty() || key < end).then_some(index)
+        };
+        let slot = match (within(first), within(last)) {
+            (Some(a), Some(b)) if a == b => a,
+            // Between the same two keyspaces: none starts in the file.
+            (None, None) if below(first) == below(last) => unlisted,
+            _ => spanning,
+        };
+        bytes[slot] += file.size as u64;
+    }
+    let names = keyspaces
+        .iter()
+        .map(|space| space.name)
+        .chain(["spanning", "unlisted"]);
+    let mut sizes: StoreSizes = Vec::new();
+    for (name, bytes) in names.zip(bytes).chain(families.iter().copied()) {
+        match sizes.iter_mut().find(|(known, _)| known == name) {
+            Some((_, sum)) => *sum += bytes,
+            None => sizes.push((name.to_string(), bytes)),
+        }
+    }
+    sizes
+}
+
+/// One store's size line: its total, its non-empty keyspaces in MiB, and
+/// each keyspace's change since `previous` (`None`: the first line).
+#[derive(Debug, PartialEq, Eq)]
+pub struct SizeLine {
+    pub total_mib: u64,
+    pub sizes: String,
+    pub change: Option<String>,
+    pub window_s: u64,
+}
+
+const MIB: u64 = 1 << 20;
+
+fn size_line(sizes: &StoreSizes, previous: Option<(&StoreSizes, Duration)>) -> SizeLine {
+    let total = sizes.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    let listed = sizes
+        .iter()
+        .filter(|(_, bytes)| *bytes >= MIB)
+        .map(|(name, bytes)| format!("{name}={}", bytes / MIB))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let change = previous.map(|(before, _)| {
+        sizes
+            .iter()
+            .map(|(name, bytes)| {
+                let was = before
+                    .iter()
+                    .find(|(old, _)| old == name)
+                    .map_or(0, |(_, bytes)| *bytes);
+                (name, (*bytes as i128 - was as i128) / MIB as i128)
+            })
+            .filter(|(_, mib)| *mib != 0)
+            .map(|(name, mib)| format!("{name}={mib:+}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    SizeLine {
+        total_mib: total / MIB,
+        sizes: listed,
+        change,
+        window_s: previous.map_or(0, |(_, window)| window.as_secs()),
+    }
+}
+
+/// Each store's last size line, so the next is due a [`SIZE_INTERVAL`]
+/// later and names the change since.
+#[derive(Debug)]
+pub struct SizeWatch {
+    keyspaces: Vec<Keyspace>,
+    last: BTreeMap<StoreRole, (Instant, StoreSizes)>,
+}
+
+impl SizeWatch {
+    pub fn new(mut keyspaces: Vec<Keyspace>) -> Self {
+        keyspaces.sort_by(|a, b| a.start.cmp(&b.start));
+        Self {
+            keyspaces,
+            last: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the store of `role` is due a line: none yet, or its last
+    /// one a [`SIZE_INTERVAL`] old.
+    pub fn due(&self, role: StoreRole, now: Instant) -> bool {
+        self.last
+            .get(&role)
+            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= SIZE_INTERVAL)
+    }
+
+    /// The line for the store of `role` now holding `sizes`, at most one
+    /// per [`SIZE_INTERVAL`]: `None` while its last line is younger.
+    pub fn observe(
+        &mut self,
+        role: StoreRole,
+        sizes: StoreSizes,
+        now: Instant,
+    ) -> Option<SizeLine> {
+        if !self.due(role, now) {
+            return None;
+        }
+        let previous = self.last.get(&role);
+        let line = size_line(
+            &sizes,
+            previous.map(|(at, before)| (before, now.saturating_duration_since(*at))),
+        );
+        self.last.insert(role, (now, sizes));
+        Some(line)
+    }
+}
+
+/// The [`StoreSizes`] of an open registered store over sorted
+/// `keyspaces`, from RocksDB's file metadata; `None` when it cannot be
+/// read.
+fn store_size(database: &Weak<DatabaseInner>, keyspaces: &[Keyspace]) -> Option<StoreSizes> {
+    let (files, families) = {
+        // RocksDB work on a thread of its own ([`crate::ExitHold`]).
+        let _exit = crate::ExitHold::start();
+        database.upgrade()?.sized_files()?
+    };
+    Some(keyspace_bytes(keyspaces, &files, &families))
+}
+
+/// Log each open registered store's size by keyspace once its line is due
+/// ([`SizeWatch::due`]): RocksDB's file metadata, never a scan, read only
+/// for a store whose line is due.
+pub fn log_store_sizes(watch: &mut SizeWatch, now: Instant) {
+    let stores = open_databases()
+        .into_iter()
+        .filter_map(|(store, database)| Some((store.role()?, database)));
+    log_due_sizes(watch, now, stores, store_size);
+}
+
+/// [`log_store_sizes`] over `stores`, each sized by `size` only when its
+/// line is due.
+fn log_due_sizes<S>(
+    watch: &mut SizeWatch,
+    now: Instant,
+    stores: impl IntoIterator<Item = (StoreRole, S)>,
+    mut size: impl FnMut(&S, &[Keyspace]) -> Option<StoreSizes>,
+) {
+    for (role, store) in stores {
+        if !watch.due(role, now) {
+            continue;
+        }
+        let Some(sizes) = size(&store, &watch.keyspaces) else {
+            continue;
+        };
+        let Some(line) = watch.observe(role, sizes, now) else {
+            continue;
+        };
+        let SizeLine {
+            total_mib,
+            sizes,
+            change,
+            window_s,
+        } = line;
+        let change = change.as_deref().unwrap_or("(first line)");
+        tracing::info!(
+            store = %role, total_mib, sizes = %sizes, change_mib = %change, window_s,
+            "store size by keyspace: MiB of this store's files per keyspace (RocksDB file metadata, no scan) \
+             and the change since its last such line; a keyspace that grows every line while the node runs \
+             normally is one nothing reclaims"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2070,5 +2283,153 @@ mod tests {
             !watch.failed(Some(&damaged), DAMAGED_BLOCK, now),
             "the stopped store already reported its damage"
         );
+    }
+
+    fn live_file(start: Option<&[u8]>, end: &[u8], size: usize) -> rocksdb::LiveFile {
+        rocksdb::LiveFile {
+            column_family_name: "default".into(),
+            name: format!("/{size}.sst"),
+            size,
+            level: 6,
+            start_key: start.map(<[u8]>::to_vec),
+            end_key: Some(end.to_vec()),
+            num_entries: 1,
+            num_deletions: 0,
+        }
+    }
+
+    fn keyspace(name: &'static str, start: &[u8], end: &[u8]) -> Keyspace {
+        Keyspace {
+            name,
+            start: start.to_vec(),
+            end: end.to_vec(),
+        }
+    }
+
+    /// A file counts for the keyspace holding both its smallest and its
+    /// largest key; one whose keys reach into another keyspace is
+    /// `spanning`, one between keyspaces `unlisted`; ranges of one name and
+    /// a keyspace without an end count as one.
+    #[test]
+    fn keyspace_bytes_place_each_file_by_both_its_key_bounds() {
+        let keyspaces = [
+            keyspace("a", &[0x10], &[0x20]),
+            keyspace("b", &[0x30], &[0x31]),
+            keyspace("b", &[0x40], &[0x41]),
+            keyspace("w", &[0xff], &[]),
+        ];
+        let files = [
+            live_file(Some(&[0x10, 1]), &[0x1f, 0xff], 1),
+            live_file(Some(&[0x30, 0]), &[0x30, 5], 2),
+            live_file(Some(&[0x40]), &[0x40, 9], 4),
+            live_file(Some(&[0x15]), &[0x30, 1], 8),
+            live_file(Some(&[0x50]), &[0x60], 16),
+            live_file(Some(&[0x21]), &[0x41], 32),
+            live_file(Some(&[0x22]), &[0x2f], 64),
+            live_file(Some(&[0x25]), &[0x35], 128),
+            live_file(Some(&[0xff, 0]), &[0xff, 0xff, 0xff], 256),
+            live_file(None, &[0x10], 512),
+        ];
+        let sizes = keyspace_bytes(&keyspaces, &files, &[("replica_chunks", 1024)]);
+        let expected: Vec<(String, u64)> = [
+            ("a", 1),
+            ("b", 6),
+            ("w", 256),
+            ("spanning", 8 + 32 + 128),
+            ("unlisted", 16 + 64 + 512),
+            ("replica_chunks", 1024),
+        ]
+        .iter()
+        .map(|(name, bytes)| (name.to_string(), *bytes))
+        .collect();
+        assert_eq!(sizes, expected);
+    }
+
+    /// A store's size line comes at its first check, then at most once per
+    /// [`SIZE_INTERVAL`], naming each keyspace's change since its last line.
+    #[test]
+    fn a_store_size_line_comes_at_most_once_an_hour_with_its_change() {
+        let sizes = |a: u64, b: u64| -> StoreSizes {
+            vec![
+                ("a".into(), a * MIB),
+                ("b".into(), b * MIB),
+                ("c".into(), 0),
+            ]
+        };
+        let mut watch = SizeWatch::new(Vec::new());
+        let start = Instant::now();
+        assert_eq!(
+            watch.observe(StoreRole::Master, sizes(10, 5), start),
+            Some(SizeLine {
+                total_mib: 15,
+                sizes: "a=10 b=5".into(),
+                change: None,
+                window_s: 0,
+            })
+        );
+        let early = start + SIZE_INTERVAL - Duration::from_secs(60);
+        assert_eq!(watch.observe(StoreRole::Master, sizes(11, 5), early), None);
+        assert!(
+            watch
+                .observe(StoreRole::Worker(1), sizes(1, 1), early)
+                .is_some(),
+            "each store keeps its own interval"
+        );
+        let due = start + SIZE_INTERVAL;
+        assert_eq!(
+            watch.observe(StoreRole::Master, sizes(12, 4), due),
+            Some(SizeLine {
+                total_mib: 16,
+                sizes: "a=12 b=4".into(),
+                change: Some("a=+2 b=-1".into()),
+                window_s: SIZE_INTERVAL.as_secs(),
+            })
+        );
+    }
+
+    /// A store is sized only when its line is due: once per
+    /// [`SIZE_INTERVAL`] at a [`WATCH_INTERVAL`] tick, not at every tick.
+    #[test]
+    fn a_store_is_sized_only_when_its_size_line_is_due() {
+        let mut watch = SizeWatch::new(Vec::new());
+        let start = Instant::now();
+        let per_line = SIZE_INTERVAL.as_secs() / WATCH_INTERVAL.as_secs();
+        let mut sized = Vec::new();
+        for tick in 0..=2 * per_line {
+            let now = start + Duration::from_secs(tick * WATCH_INTERVAL.as_secs());
+            log_due_sizes(&mut watch, now, [(StoreRole::Master, tick)], |tick, _| {
+                sized.push(*tick);
+                Some(vec![("a".into(), MIB)])
+            });
+        }
+        assert_eq!(sized, vec![0, per_line, 2 * per_line]);
+    }
+
+    /// A real store's sizes come from its own file metadata: each flushed
+    /// file in the keyspace of its keys, one outside them unlisted.
+    #[test]
+    fn a_real_stores_sizes_place_its_flushed_files_by_keyspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        db.register_store(StoreRole::Worker(7_051));
+        for key in [0x00u8, 0xf7, 0x50] {
+            db.put([key, 1], vec![key; 64 << 10]).unwrap();
+            db.flush().unwrap();
+        }
+        let keyspaces = [
+            keyspace("clock", &[0x00], &[0x01]),
+            keyspace("forest", &[0xf7], &[0xf8]),
+        ];
+        let sizes = open_databases()
+            .into_iter()
+            .find(|(store, _)| store.role() == Some(StoreRole::Worker(7_051)))
+            .and_then(|(_, database)| store_size(&database, &keyspaces))
+            .expect("the open registered store is sized");
+        let bytes = |name: &str| sizes.iter().find(|(known, _)| known == name).unwrap().1;
+        assert!(
+            bytes("clock") > 0 && bytes("forest") > 0 && bytes("unlisted") > 0,
+            "{sizes:?}"
+        );
+        assert_eq!(bytes("spanning"), 0, "{sizes:?}");
     }
 }

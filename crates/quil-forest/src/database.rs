@@ -172,10 +172,31 @@ impl UncapturedWatchedWrite {
     }
 }
 
+/// [`DatabaseInner::sized_files`]: the default column family's table files
+/// and each other column family's bytes.
+pub(crate) type SizedFiles = (Vec<rocksdb::LiveFile>, Vec<(&'static str, u64)>);
+
 impl DatabaseInner {
     /// [`file_bytes`] of the store.
     pub(crate) fn file_bytes(&self) -> Option<FileBytes> {
         file_bytes(&self.db)
+    }
+
+    /// The default column family's table files, from RocksDB's file
+    /// metadata (no scan), and what each other column family's files take
+    /// ([`FileBytes::total`]); `None` when either cannot be read.
+    pub(crate) fn sized_files(&self) -> Option<SizedFiles> {
+        let files = self.db.live_files().ok()?;
+        let families = FAMILIES
+            .iter()
+            .filter_map(|name| Some((*name, self.db.cf_handle(name)?)))
+            .map(|(name, family)| Some((name, family_file_bytes(&self.db, Some(family))?.total())))
+            .collect::<Option<Vec<_>>>()?;
+        let default = files
+            .into_iter()
+            .filter(|file| file.column_family_name == rocksdb::DEFAULT_COLUMN_FAMILY_NAME)
+            .collect();
+        Some((default, families))
     }
 }
 

@@ -7323,6 +7323,7 @@ impl HypergraphCrdt {
                         mut from,
                     } => {
                         if node_budget == 0 {
+                            pass.trees_left += 1;
                             continue;
                         }
                         let Some(min_ver) = checked_watermark(&shard_id, phase_idx) else {
@@ -7350,6 +7351,7 @@ impl HypergraphCrdt {
                                     if node_budget == 0 {
                                         // Deleted stale-index rows are the durable
                                         // cursor: the next pass resumes here.
+                                        pass.trees_left += 1;
                                         break false;
                                     }
                                     if stop() {

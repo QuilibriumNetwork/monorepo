@@ -255,7 +255,7 @@ impl OverlayHypergraphStore {
 /// disjoint from all hypergraph keys (whose tags are `< 0xF7`). Both the
 /// migration (which writes the forest into the migrated DB) and the runtime
 /// (which commits to it) must use this exact prefix.
-pub const FOREST_NAMESPACE: &[u8] = &[0xF7];
+pub const FOREST_NAMESPACE: &[u8] = &[crate::encoding::FOREST_PREFIX];
 
 /// Reverse of `encoding::set_type_byte` — recover the set-type string a
 /// versioned key encodes (0 ⇒ "vertex", 1 ⇒ "hyperedge"). `None` for an
