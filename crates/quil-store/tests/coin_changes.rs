@@ -1945,10 +1945,14 @@ fn projection_work_limits_preserve_canonical_rows_and_force_rescan() {
             assert_eq!(db.get(key).unwrap(), Some(value));
         }
         assert!(!db.write_failed());
-        assert!(db
-            .get(b"quil/local/coin-changes/v1/invalid")
-            .unwrap()
-            .is_some());
+        // Rows past the event limit rotate the feed in the same write; only
+        // an input too large to list leaves it invalid until the next one.
+        assert_eq!(
+            db.get(b"quil/local/coin-changes/v1/invalid")
+                .unwrap()
+                .is_some(),
+            large_input
+        );
         assert!(
             coin_changes::read_page(&db, &[1; 32], &start, 8, 100_000)
                 .unwrap()
@@ -1963,6 +1967,130 @@ fn projection_work_limits_preserve_canonical_rows_and_force_rescan() {
         assert_eq!(page.records.len(), 1);
         assert_eq!(page.records[0].key[32..], [99; 32]);
     }
+}
+
+/// Warnings of the store and its database, as `(target, message)`.
+#[derive(Clone, Default)]
+struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+impl Warnings {
+    fn of(&self, target: &str) -> Vec<String> {
+        let lines = self.0.lock().unwrap();
+        lines
+            .iter()
+            .filter(|(at, _)| at.starts_with(target))
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = Message::default();
+        event.record(&mut message);
+        let target = event.metadata().target().to_string();
+        self.0.lock().unwrap().push((target, message.0));
+    }
+}
+
+/// One write of `rows` rows of 64 KiB, a coin's largest, to application 1.
+fn write_rows(db: &CoordinatedDb, version: u64, rows: usize) {
+    let mut batch = rocksdb::WriteBatch::default();
+    for address in 0..rows {
+        batch.put(row(1, address as u8, version), vec![6; 64 << 10]);
+    }
+    db.write(batch).unwrap();
+}
+
+/// The most rows of 64 KiB whose events fit the 16 MiB a write records.
+const ROWS_UNDER_THE_EVENT_LIMIT: usize = 255;
+
+/// A write past the event limit keeps its rows, says so in one line, and
+/// leaves a feed whose old cursors reset and whose new ones read at once.
+#[test]
+fn a_write_past_the_coin_event_limit_rotates_the_feed_and_says_so() {
+    let db = memory_store();
+    let start = cursor(&db, 1);
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        write_rows(&db, 1, ROWS_UNDER_THE_EVENT_LIMIT + 1);
+        // A second write past the limit within the minute adds no line.
+        write_rows(&db, 2, ROWS_UNDER_THE_EVENT_LIMIT + 1);
+    });
+    let lines = warnings.of("quil_store::coin_changes");
+    assert_eq!(
+        lines.len(),
+        1,
+        "COIN-LIMIT-LINE: one line for writes past the event limit: {lines:?}"
+    );
+    assert!(lines[0].contains("rescans once"), "{lines:?}");
+    for address in 0..=ROWS_UNDER_THE_EVENT_LIMIT {
+        assert!(db.get(row(1, address as u8, 2)).unwrap().is_some());
+    }
+    assert!(!db.write_failed());
+    assert!(
+        db.get(b"quil/local/coin-changes/v1/invalid")
+            .unwrap()
+            .is_none(),
+        "COIN-LIMIT-ROTATE: the write past the limit left the feed invalid"
+    );
+    let failed = warnings.of("quil_forest");
+    assert!(
+        failed.is_empty(),
+        "COIN-LIMIT-PROJECTED: the write past the limit failed its projection: {failed:?}"
+    );
+    assert!(
+        coin_changes::read_page(&db, &[1; 32], &start, 8, 100_000)
+            .unwrap()
+            .reset
+    );
+    let resumed = cursor(&db, 1);
+    db.put(row(1, 99, 3), vec![7; 4096]).unwrap();
+    let page = coin_changes::read_page(&db, &[1; 32], &resumed, 8, 100_000).unwrap();
+    assert!(!page.reset);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].key[32..], [99; 32]);
+}
+
+/// A write just under the event limit records every row and logs nothing.
+#[test]
+fn a_write_just_under_the_coin_event_limit_resets_no_cursor() {
+    let db = memory_store();
+    let start = cursor(&db, 1);
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        write_rows(&db, 1, ROWS_UNDER_THE_EVENT_LIMIT);
+    });
+    let page = coin_changes::read_page(&db, &[1; 32], &start, 8, 100_000).unwrap();
+    assert!(
+        !page.reset,
+        "COIN-UNDER-LIMIT: a write under the event limit reset a cursor"
+    );
+    assert_eq!(page.records.len(), 1);
+    assert!(page.has_more);
+    let lines = warnings.0.lock().unwrap().clone();
+    assert!(lines.is_empty(), "COIN-UNDER-LIMIT-LINE: {lines:?}");
 }
 
 #[test]
