@@ -988,7 +988,9 @@ impl AppParentExecutor {
     fn walk(&self, attempt: &Attempt, tip: Tip) -> Result<Walked> {
         let (parent, parent_view, generation) = (attempt.parent, attempt.view, attempt.generation);
         if tip.digest == parent.0 {
-            return Err(unavailable("selected parent is the materialized tip"));
+            // It committed after the caller's read of the tip: asked again,
+            // the caller finds it canonical.
+            return Err(executing("selected parent is the materialized tip"));
         }
         tip.cursor
             .checked_add(1)
