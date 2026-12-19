@@ -3219,7 +3219,12 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                             if archive_mode_for_recv {
                                                 let (raise_frame, _) = quil_execution::global_intrinsic::handoff::drain_anchor_raise();
                                                 let head = lhf_for_recv.load(std::sync::atomic::Ordering::Relaxed);
-                                                if super::drain_raise_watch::behind_raise(raise_frame, head, quil_config::SUBPATCH_NUMBER, info.release_subpatch())
+                                                if super::drain_raise_watch::behind_raise(
+                                                    raise_frame,
+                                                    head,
+                                                    quil_execution::global_intrinsic::prover_release::Release::current(),
+                                                    super::drain_raise_watch::peer_release(&info.version, &info.patch_number, info.release_subpatch()),
+                                                )
                                                     && drain_raise_watch.due(&info.peer_id, std::time::Instant::now())
                                                 {
                                                     warn!(
