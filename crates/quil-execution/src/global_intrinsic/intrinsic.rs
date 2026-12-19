@@ -3425,7 +3425,6 @@ impl GlobalIntrinsic {
     /// [`Self::check_drain_header`] for a header the seal certifies
     /// ([`Self::drain_certified_by_seal`]): everything but its own certificate.
     /// Every drain header passes these checks, so they live only here.
-    #[cfg_attr(not(feature = "confidential-tokens"), allow(unused_variables))]
     fn check_seal_certified_header(
         &self,
         frame_number: u64,
@@ -3433,16 +3432,7 @@ impl GlobalIntrinsic {
     ) -> Result<()> {
         Self::refuse_malformed_fee_total(frame_number, op)?;
         self.verify_shard_frame_output(op)?;
-        super::prover_shard_update::verify_settlement_relay(op)?;
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_accumulator::verify_report(&op.address, &op.accumulator)?;
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_commit::verify_relay(
-            frame_number,
-            op.frame_number,
-            &op.spends,
-        )?;
-        Ok(())
+        super::prover_shard_update::verify_header_relays(frame_number, op)
     }
 
     /// Which drain headers, carrying no certificate of their own, the seal's
@@ -4018,17 +4008,7 @@ impl GlobalIntrinsic {
             )?;
             return Ok(());
         }
-        super::prover_shard_update::verify_settlement_relay(op)?;
-        // A certified header's accumulator report must be canonical and name
-        // subtrees its own shard can own; checked by every node, like the relay.
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_accumulator::verify_report(&op.address, &op.accumulator)?;
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_commit::verify_relay(
-            frame_number,
-            op.frame_number,
-            &op.spends,
-        )?;
+        super::prover_shard_update::verify_header_relays(frame_number, op)?;
         timing.mark("verify relay/report");
 
         // From the anchored issuance epoch GLOBAL credits each frame of an

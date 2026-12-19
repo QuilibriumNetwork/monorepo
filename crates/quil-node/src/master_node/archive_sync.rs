@@ -2808,14 +2808,6 @@ struct VouchedHeaders {
     unheld_anchors: std::collections::BTreeSet<u64>,
 }
 
-/// The headers `frame` vouches for: each passes what GLOBAL execution checks
-/// first ([`GlobalIntrinsic::check_anchor_and_output`]) and then its
-/// certificate. The certificate signs only the view and the digest of the
-/// output, so a header's other fields, the frame number the hook waits for
-/// among them, count only once they reproduce that output: a rewritten copy
-/// of a genuine header, whose certificate still verifies, requires nothing.
-///
-/// [`GlobalIntrinsic::check_anchor_and_output`]: quil_execution::global_intrinsic::intrinsic::GlobalIntrinsic::check_anchor_and_output
 /// The parts of one GLOBAL frame's sequenced application-frame ingest
 /// (`QUIL_MAT_STAGE_TIMING`), which runs between GLOBAL frames: `parts` are
 /// the header checks, the proof preverify, the ingest lock wait and the
@@ -2859,6 +2851,11 @@ fn log_sequenced_parts(
     );
 }
 
+/// The headers `frame` vouches for: each passes [`vouch_shard_header`]. The
+/// certificate signs only the view and the digest of the output, so a
+/// header's other fields, the frame number the hook waits for among them,
+/// count only once they reproduce that output: a rewritten copy of a genuine
+/// header, whose certificate still verifies, requires nothing.
 fn vouched_shard_headers(
     frame: &quil_types::proto::global::GlobalFrame,
     frame_number: u64,
@@ -2920,7 +2917,7 @@ fn vouched_shard_headers(
 /// it carries ([`vouch_shard_header`]).
 #[derive(Debug)]
 enum HeaderVouch {
-    /// Its anchor and output check and its certificate verifies.
+    /// Its anchor, output, certificate, relays and report all check.
     Vouched,
     /// Its anchor, inside the frame's window, is missing from this node's
     /// clock: not judged yet.
@@ -2934,12 +2931,15 @@ enum HeaderVouch {
 
 /// The check [`vouched_shard_headers`] applies to each header: what GLOBAL
 /// execution checks first ([`GlobalIntrinsic::check_anchor_and_output`]),
-/// then the certificate against the shard's session. A GLOBAL voter applies
-/// the same check before it asks for a header's bodies
-/// ([`shard_body_fetch`]), so a header execution would vouch for is always
-/// fetched.
+/// then the certificate against the shard's session, then the relays and
+/// report the header carries ([`verify_header_relays`]). A header whose fee
+/// vote is out of bounds is refused by the first: execution only fences its
+/// session and executes nothing of the frame. A GLOBAL voter applies the same
+/// check before it asks for a header's bodies ([`shard_body_fetch`]), so a
+/// header execution would vouch for is always fetched.
 ///
 /// [`GlobalIntrinsic::check_anchor_and_output`]: quil_execution::global_intrinsic::intrinsic::GlobalIntrinsic::check_anchor_and_output
+/// [`verify_header_relays`]: quil_execution::global_intrinsic::prover_shard_update::verify_header_relays
 fn vouch_shard_header(
     header: &quil_types::proto::global::FrameHeader,
     frame_number: u64,
@@ -2973,7 +2973,14 @@ fn vouch_shard_header(
         committee_frame,
         frame_number,
     ) {
-        Ok(_) => HeaderVouch::Vouched,
+        Ok(_) => {}
+        Err(error) if error.is_execution_unavailable() => {
+            return HeaderVouch::Unavailable(error.to_string());
+        }
+        Err(error) => return HeaderVouch::Refused(error.to_string()),
+    }
+    match prover_shard_update::verify_header_relays(frame_number, &op) {
+        Ok(()) => HeaderVouch::Vouched,
         Err(error) if error.is_execution_unavailable() => {
             HeaderVouch::Unavailable(error.to_string())
         }
