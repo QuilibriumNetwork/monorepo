@@ -102,21 +102,8 @@ pub(crate) async fn start(
     }
     crate::clock_retention::apply_snapshot_pin_limit(&crdt, "worker");
     crate::clock_retention::spawn_staged_cleanup(&db_arc.inner(), "worker".into());
-    // This store keeps the master's GLOBAL stream for the committee anchor as
-    // headers alone; it executes no GLOBAL frame and serves no history, even
-    // under an archive master. Marked here, before any thread writes to it:
-    // the mark raises a boundary the request pruner recorded before it
-    // existed and deletes the bodies still held, so no request pruner runs
-    // on this store (its pass has nothing left below the mark).
-    if let Err(error) = rocks_clock.keep_global_headers_only() {
-        warn!(
-            core_id,
-            %error,
-            "worker store not marked as keeping GLOBAL headers only: every GLOBAL \
-             header it receives will be refused, its GLOBAL anchor will not advance \
-             and its committee cannot form; check this worker's store"
-        );
-    }
+    // Before any thread writes to the store.
+    mark_worker_store(&rocks_clock, core_id);
     // Its own shard chain: only frames its engine can no longer read go.
     crate::clock_retention::spawn_worker_frame_pruner(
         &rocks_clock,
@@ -754,6 +741,24 @@ pub(crate) async fn start(
     Ok(reason)
 }
 
+/// Mark the store of the standalone worker `core_id`, at its open. It keeps
+/// the master's GLOBAL stream for the committee anchor as headers alone; it
+/// executes no GLOBAL frame and serves no history, even under an archive
+/// master. The mark raises a boundary the request pruner recorded before it
+/// existed and deletes the bodies still held, so no request pruner runs on
+/// this store (its pass has nothing left below the mark).
+fn mark_worker_store(clock: &quil_store::RocksClockStore, core_id: u32) {
+    if let Err(error) = clock.keep_global_headers_only() {
+        warn!(
+            core_id,
+            %error,
+            "worker store not marked as keeping GLOBAL headers only: every GLOBAL \
+             header it receives will be refused, its GLOBAL anchor will not advance \
+             and its committee cannot form; check this worker's store"
+        );
+    }
+}
+
 /// The tree syncer of a cluster worker process: it discovers archives
 /// through its authenticated master, then fetches app trees directly from
 /// them (a regular master has no app forest), over a pool whose genesis
@@ -795,7 +800,66 @@ fn worker_archive_pool(network: u8) -> Arc<quil_rpc::ArchiveEndpointPool> {
 
 #[cfg(test)]
 mod tests {
-    use super::worker_tree_syncer;
+    use super::{mark_worker_store, worker_tree_syncer};
+    use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
+    use quil_types::store::ClockStore;
+
+    /// GLOBAL frame `number`'s header, committing to requests.
+    fn global_header(number: u64) -> GlobalFrameHeader {
+        GlobalFrameHeader {
+            frame_number: number,
+            output: vec![number as u8; 516],
+            requests_root: vec![7; 64],
+            ..Default::default()
+        }
+    }
+
+    /// A worker store converted by `--migrate-db` holds a GLOBAL
+    /// materialization cursor though it executes no GLOBAL frame. Opened as
+    /// a worker's it takes every GLOBAL header, so its head moves with them,
+    /// also after a reopen, and it keeps the cursor, which committee session
+    /// reads need.
+    #[test]
+    fn a_migrated_worker_store_takes_global_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = quil_store::RocksDb::open(dir.path()).unwrap();
+            let clock = quil_store::RocksClockStore::new(db.inner());
+            (db, clock)
+        };
+        {
+            let (_db, clock) = open();
+            for n in 1..=5 {
+                let frame = GlobalFrame {
+                    header: Some(global_header(n)),
+                    requests: vec![MessageBundle::default()],
+                };
+                clock.put_global_frame(&frame, None).unwrap();
+            }
+        }
+        crate::forest_migration::run_migrate_db(dir.path(), &quil_config::Config::default())
+            .unwrap();
+        for next in [6, 7] {
+            let (_db, clock) = open();
+            assert_eq!(
+                clock.get_global_materialized_cursor(),
+                Some(5),
+                "premise: the migration seeded the cursor"
+            );
+            mark_worker_store(&clock, 1);
+            clock
+                .put_global_clock_frame_header(&global_header(next))
+                .expect("a migrated worker store refused a GLOBAL header");
+            assert_eq!(clock.get_latest_frame_number(), Some(next));
+            assert_eq!(
+                clock.get_global_frame(next).unwrap().header,
+                Some(global_header(next))
+            );
+            assert!(clock.get_global_frame(5).unwrap().requests.is_empty());
+        }
+        let (_db, clock) = open();
+        assert_eq!(clock.get_latest_frame_number(), Some(7));
+    }
 
     /// R112-D-2: a cluster worker process dials archives with its own pin
     /// map; the master's pins do not reach it. On mainnet it pins each

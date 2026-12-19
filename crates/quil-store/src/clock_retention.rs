@@ -701,6 +701,47 @@ mod tests {
         );
     }
 
+    /// A store that executes GLOBAL frames, as a master's, refuses the mark
+    /// and a lone header from a caller that does not know its role, and keeps
+    /// every body.
+    #[test]
+    fn a_store_executing_global_frames_refuses_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        for n in 1..=5 {
+            s.put_global_frame(&committed(n), None).unwrap();
+        }
+        s.put_global_materialized_cursor(5).unwrap();
+        assert!(
+            s.keep_global_headers_only().is_err(),
+            "a store executing GLOBAL frames took the headers-only mark"
+        );
+        assert!(s
+            .put_global_clock_frame_header(bare(6).header.as_ref().unwrap())
+            .is_err());
+        drop(s);
+        let s = open(dir.path());
+        assert_eq!(s.global_requests_retained_from(), None);
+        assert_eq!(s.get_latest_frame_number(), Some(5));
+        for n in 1..=5 {
+            assert_eq!(s.get_global_frame(n).unwrap(), committed(n), "frame {n}");
+        }
+    }
+
+    /// A marked store takes headers whatever its cursor: a worker records
+    /// one later, at each GLOBAL root it verified.
+    #[test]
+    fn a_marked_store_takes_headers_after_a_cursor_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        s.put_global_clock_frame_header(bare(5).header.as_ref().unwrap())
+            .unwrap();
+        s.put_global_materialized_cursor(4).unwrap();
+        s.put_global_clock_frame_header(bare(6).header.as_ref().unwrap())
+            .expect("a marked store refused a header for its cursor");
+        assert_eq!(s.get_latest_frame_number(), Some(6));
+    }
+
     /// Request bodies more than `keep` frames below the head go, headers stay,
     /// the boundary is recorded, and each pass also clears bodies written back
     /// below it.

@@ -67,6 +67,41 @@ fn put(store: &dyn ClockStore, f: &g::GlobalFrame) {
     t.commit().unwrap();
 }
 
+/// A header kept apart, its body never received, serves an execution branch's
+/// header reads as it does the primary store's; whole-frame reads still miss
+/// it, and a frame's own record comes first.
+#[test]
+fn a_branch_reads_a_header_kept_apart() {
+    let (_dir, db) = database();
+    let primary = RocksClockStore::new(db.clone());
+    primary.put_global_frame(&frame(5), None).unwrap();
+    let mut lone = frame(3);
+    lone.requests.clear();
+    lone.header.as_mut().unwrap().requests_root = vec![7; 64];
+    primary.put_global_frame(&lone, None).unwrap();
+    assert!(primary.get_global_frame(3).is_err(), "premise: kept apart");
+
+    let (overlay, store) = branch(db);
+    assert_eq!(
+        store
+            .get_global_clock_frame_header(3)
+            .expect("a branch misses a header kept apart"),
+        lone.header.unwrap()
+    );
+    for read in [
+        store.get_global_clock_frame(3).map(|_| ()),
+        store.get_global_clock_frame_header(4).map(|_| ()),
+    ] {
+        assert!(matches!(read, Err(QuilError::NotFound(_))));
+    }
+    put(&store, &frame(3));
+    assert_eq!(
+        store.get_global_clock_frame_header(3).unwrap(),
+        frame(3).header.unwrap()
+    );
+    overlay.close();
+}
+
 #[test]
 fn canonical_frame_replay_preserves_publication_and_real_writes_name_the_caller() {
     use quil_types::store::KvDb;
