@@ -963,10 +963,10 @@ impl ExecutionEngineManager {
                 application.to_vec(),
                 bundle_bytes.to_vec(),
             )]);
-            return !operations.is_empty()
+            !operations.is_empty()
                 && operations
                     .iter()
-                    .all(|(address, bytes, tp)| policy.verdict_accepted(address, bytes, *tp));
+                    .all(|(address, bytes, tp)| policy.verdict_accepted(address, bytes, *tp))
         }
         #[cfg(not(feature = "native-proof"))]
         {
