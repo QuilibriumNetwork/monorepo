@@ -508,6 +508,9 @@ pub struct AllocationPriorityEntry {
     /// active provers. Keeping a worker on it is worth more than any
     /// reward difference, so it forms a strictly higher tier.
     pub halt_risk: bool,
+    /// What the seat's storage slot earns, higher earning more: the rank
+    /// the lifecycle's capacity sheds leave seats by, lowest first.
+    pub slot_rank: u8,
     /// Expected-reward score under the node's configured strategy.
     pub score: BigInt,
     pub evidence: Option<AllocationPriorityEvidence>,
@@ -2478,16 +2481,31 @@ impl WorkerAllocator {
         &self,
         frame_number: u64,
         entries: Vec<(Vec<u8>, bool, BigInt)>,
+        evidence: HashMap<Vec<u8>, AllocationPriorityEvidence>,
+    ) {
+        self.publish_allocation_priority_ranked(frame_number, entries, evidence, HashMap::new());
+    }
+
+    /// As [`Self::publish_allocation_priority_with_evidence`], with each
+    /// seat's storage slot rank (`AllocationPriorityEntry::slot_rank`); a
+    /// filter absent from `slot_ranks` ranks 0.
+    pub fn publish_allocation_priority_ranked(
+        &self,
+        frame_number: u64,
+        entries: Vec<(Vec<u8>, bool, BigInt)>,
         mut evidence: HashMap<Vec<u8>, AllocationPriorityEvidence>,
+        slot_ranks: HashMap<Vec<u8>, u8>,
     ) {
         let entries = entries
             .into_iter()
             .map(|(filter, halt_risk, score)| {
                 let evidence = evidence.remove(&filter);
+                let slot_rank = slot_ranks.get(&filter).copied().unwrap_or(0);
                 (
                     filter,
                     AllocationPriorityEntry {
                         halt_risk,
+                        slot_rank,
                         score,
                         evidence,
                     },
@@ -3347,7 +3365,14 @@ impl WorkerAllocator {
                 if let Some(priority) = priority.as_ref() {
                     let ka = priority_key(priority, &a.confirmation_filter);
                     let kb = priority_key(priority, &b.confirmation_filter);
+                    // Below halt risk, by storage slot first, as the sheds
+                    // leave seats (`SlotTier`): a credited seat binds
+                    // before one with no slot that scores higher.
+                    let rank = |f: &[u8]| priority.get(f).map_or(0, |e| e.slot_rank);
                     kb.0.cmp(&ka.0)
+                        .then_with(|| {
+                            rank(&b.confirmation_filter).cmp(&rank(&a.confirmation_filter))
+                        })
                         .then_with(|| kb.1.cmp(&ka.1))
                         .then_with(|| a.confirmation_filter.cmp(&b.confirmation_filter))
                 } else {
@@ -7371,6 +7396,47 @@ mod tests {
             bound_filters(&wm),
             vec![filters[2].clone()],
             "the only worker must run the highest-scoring allocation"
+        );
+    }
+
+    /// Below halt risk, a worker binds seats in the order the sheds keep
+    /// them: a credited seat before one with no slot that scores higher.
+    #[test]
+    fn surplus_binds_a_credited_seat_before_a_higher_scoring_one() {
+        let bound = |ranked: bool| {
+            let wm = Arc::new(MockWorkerManager::new());
+            wm.allocate_worker(1, &[]).unwrap();
+            let frame = 10_000u64;
+            let filters = vec![vec![0x01; 32], vec![0x02; 32]];
+            let reg = Arc::new(TestProverRegistry::with_prover(prover_with_active(
+                &filters, frame,
+            )));
+            let alloc = WorkerAllocator::new(wm.clone(), reg, vec![0xAAu8; 32]);
+            let slot_ranks = if ranked {
+                HashMap::from([(filters[0].clone(), 2), (filters[1].clone(), 0)])
+            } else {
+                HashMap::new()
+            };
+            alloc.publish_allocation_priority_ranked(
+                frame,
+                vec![
+                    (filters[0].clone(), false, BigInt::from(100)),
+                    (filters[1].clone(), false, BigInt::from(900)),
+                ],
+                HashMap::new(),
+                slot_ranks,
+            );
+            alloc.on_new_frame(frame).unwrap();
+            (bound_filters(&wm), filters)
+        };
+        let (unranked, filters) = bound(false);
+        assert_eq!(unranked, vec![filters[1].clone()], "control: by score");
+        let (ranked, filters) = bound(true);
+        println!("REACH bind-tier");
+        assert_eq!(
+            ranked,
+            vec![filters[0].clone()],
+            "BIND-TIER: the credited seat binds before the one with no slot"
         );
     }
 

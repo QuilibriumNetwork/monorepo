@@ -339,11 +339,17 @@ pub fn plan_score_replacements(
         strategy,
         min_hold_filters,
         None,
+        &|_| (),
     )
 }
 
+/// [`plan_score_replacements`] with the allocator's per-node spread, its
+/// holdings paired in `shed_class` order, lowest class first, then by
+/// score. A holding passed over for scoring too well stands for its class:
+/// no holding of a higher class is paired after it, so a seat of a higher
+/// class never leaves in place of one of a lower class.
 #[allow(clippy::too_many_arguments)]
-fn plan_score_replacements_spread(
+fn plan_score_replacements_spread<K: Ord>(
     allocated_shards: &[ShardDescriptor],
     unallocated_shards: &[ShardDescriptor],
     difficulty: u64,
@@ -352,6 +358,7 @@ fn plan_score_replacements_spread(
     strategy: Strategy,
     min_hold_filters: &std::collections::HashSet<Vec<u8>>,
     spread: Option<&[u8]>,
+    shed_class: &dyn Fn(&[u8]) -> K,
 ) -> Vec<ScoreReplacement> {
     if allocated_shards.is_empty() || unallocated_shards.is_empty() {
         return Vec::new();
@@ -369,22 +376,34 @@ fn plan_score_replacements_spread(
                 && !min_hold_filters.contains(&shard.filter)
         })
         .collect();
-    holdings.sort_by(|a, b| a.score.cmp(&b.score));
+    let class_of = |score: &Scored| shed_class(&allocated_shards[score.idx].filter);
+    holdings.sort_by(|a, b| {
+        class_of(a)
+            .cmp(&class_of(b))
+            .then_with(|| a.score.cmp(&b.score))
+    });
 
-    replacements
-        .iter()
-        .zip(holdings)
-        .filter_map(|(replacement, holding)| {
-            let threshold = &replacement.score * BigInt::from(SCORE_LEAVE_THRESHOLD_PERCENT)
-                / BigInt::from(100);
-            (holding.score < threshold).then(|| ScoreReplacement {
+    let mut planned = Vec::new();
+    let mut ceiling: Option<K> = None;
+    for (replacement, holding) in replacements.iter().zip(holdings) {
+        let class = class_of(holding);
+        if ceiling.as_ref().is_some_and(|c| class > *c) {
+            break;
+        }
+        let threshold =
+            &replacement.score * BigInt::from(SCORE_LEAVE_THRESHOLD_PERCENT) / BigInt::from(100);
+        if holding.score < threshold {
+            planned.push(ScoreReplacement {
                 leave_filter: allocated_shards[holding.idx].filter.clone(),
                 join_filter: unallocated_shards[replacement.idx].filter.clone(),
                 leave_score: holding.score.clone(),
                 join_score: replacement.score.clone(),
-            })
-        })
-        .collect()
+            });
+        } else if ceiling.is_none() {
+            ceiling = Some(class);
+        }
+    }
+    planned
 }
 
 /// Plan which shards to join. Returns proposals for free workers.
@@ -827,13 +846,19 @@ pub fn plan_leaves_releasing(
         min_hold_filters,
         releasable,
         None,
+        &|_| (),
     )
 }
 
 /// [`plan_leaves_releasing`] with the same per-node halt-risk order as
-/// [`plan_and_allocate`].
+/// [`plan_and_allocate`], leaving holdings in `shed_class` order, lowest
+/// class first, then worst-scoring: the score replacements pair their
+/// candidates so ([`plan_score_replacements`]), and the halt-risk swap sheds
+/// so. A node passes what each seat's storage slot earns, the order its
+/// capacity sheds leave seats in, so no plan leaves a credited seat and
+/// keeps one with no slot.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_leaves_releasing_spread(
+pub fn plan_leaves_releasing_spread<K: Ord + std::fmt::Debug>(
     allocated_shards: &[ShardDescriptor],
     unallocated_shards: &[ShardDescriptor],
     difficulty: u64,
@@ -844,6 +869,7 @@ pub fn plan_leaves_releasing_spread(
     min_hold_filters: &std::collections::HashSet<Vec<u8>>,
     releasable: &dyn Fn(&[u8]) -> bool,
     spread: Option<&[u8]>,
+    shed_class: &dyn Fn(&[u8]) -> K,
 ) -> LeavePlan {
     if allocated_shards.is_empty() || unallocated_shards.is_empty() {
         return LeavePlan::default();
@@ -859,6 +885,7 @@ pub fn plan_leaves_releasing_spread(
         strategy,
         min_hold_filters,
         spread,
+        shed_class,
     );
     let score_replacement_filters: std::collections::HashSet<Vec<u8>> = score_replacements
         .iter()
@@ -912,16 +939,23 @@ pub fn plan_leaves_releasing_spread(
 
     // Halt-risk swap picks: when free workers can't cover the waiting
     // halt-risk shards, shed `halt_risk_deficit` of the worst-scoring
-    // healthy (non-shielded) allocations to make room. Sorted worst-first.
+    // healthy (non-shielded) allocations to make room. Sorted by class,
+    // then worst-first.
+    let shed_order = |a: &(Vec<u8>, BigInt), b: &(Vec<u8>, BigInt)| {
+        shed_class(&a.0)
+            .cmp(&shed_class(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    };
     let mut swap_candidates: Vec<(Vec<u8>, BigInt)> = shielded_scores
         .iter()
         .filter(|sc| !score_replacement_filters.contains(&allocated_shards[sc.idx].filter))
         .filter(|sc| releasable(&allocated_shards[sc.idx].filter))
         .map(|sc| (allocated_shards[sc.idx].filter.clone(), sc.score.clone()))
         .collect();
-    swap_candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    swap_candidates.sort_by(shed_order);
 
-    // Union below-threshold + halt-risk swap picks (deduped), worst-first.
+    // Union below-threshold + halt-risk swap picks (deduped), in the same
+    // order.
     let mut combined: Vec<(Vec<u8>, BigInt)> = below_threshold.clone();
     let swap_picks = halt_risk_deficit.min(swap_candidates.len());
     for c in swap_candidates.into_iter().take(swap_picks) {
@@ -929,7 +963,7 @@ pub fn plan_leaves_releasing_spread(
             combined.push(c);
         }
     }
-    combined.sort_by(|a, b| a.1.cmp(&b.1));
+    combined.sort_by(shed_order);
 
     let picks: Vec<Vec<u8>> = combined.iter().take(3).map(|(f, _)| f.clone()).collect();
 
@@ -937,7 +971,14 @@ pub fn plan_leaves_releasing_spread(
         let picks_summary: Vec<String> = combined
             .iter()
             .take(3)
-            .map(|(f, score)| format!("{}:score={}", hex::encode(f), score.to_str_radix(10),))
+            .map(|(f, score)| {
+                format!(
+                    "{}:score={}:class={:?}",
+                    hex::encode(f),
+                    score.to_str_radix(10),
+                    shed_class(f),
+                )
+            })
             .collect();
         tracing::info!(
             allocated = allocated_shards.len(),
@@ -1136,12 +1177,18 @@ pub fn decide_leaves_against_replacements(
         units,
         strategy,
         0,
+        &|_| (),
     )
 }
 
 /// Confirmed departures already supply future capacity for replacement demand.
+/// Pending leaves are confirmed in `shed_class` order, lowest class first,
+/// then by score, the order the plan paired them in
+/// ([`plan_leaves_releasing_spread`]): a leave that scores too well for its
+/// destination stops the rest, so no seat of a higher class leaves in place
+/// of one of a lower class.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decide_leaves_with_reserved_capacity(
+pub(crate) fn decide_leaves_with_reserved_capacity<K: Ord>(
     held: &[ShardDescriptor],
     available: &[ShardDescriptor],
     pending: &[Vec<u8>],
@@ -1150,6 +1197,7 @@ pub(crate) fn decide_leaves_with_reserved_capacity(
     units: u64,
     strategy: Strategy,
     reserved_capacity: usize,
+    shed_class: &dyn Fn(&[u8]) -> K,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let basis = pomw_basis(difficulty, world_bytes.try_into().unwrap_or(1), units);
     let held_scores: HashMap<&[u8], (&ShardDescriptor, BigInt)> =
@@ -1178,7 +1226,12 @@ pub(crate) fn decide_leaves_with_reserved_capacity(
             Some((*filter, score.clone()))
         })
         .collect();
-    eligible.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    eligible.sort_by(|a, b| {
+        shed_class(a.0)
+            .cmp(&shed_class(b.0))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(b.0))
+    });
     let mut destinations = score_shards(available, &basis, world_bytes, strategy);
     destinations.sort_by(|a, b| {
         b.score
@@ -1190,7 +1243,8 @@ pub(crate) fn decide_leaves_with_reserved_capacity(
     destinations.truncate(destinations.len().saturating_sub(reserved_capacity));
     let mut confirmed = std::collections::HashSet::new();
     // One destination supplies one future worker slot, never every holding
-    // below one global-best score. Spend scarce replacements on worst first.
+    // below one global-best score. Spend scarce replacements on the lowest
+    // class first, then the worst-scoring.
     for ((filter, score), destination) in eligible.into_iter().zip(destinations) {
         let threshold =
             destination.score * BigInt::from(SCORE_DECIDE_THRESHOLD_PERCENT) / BigInt::from(100);
@@ -2430,6 +2484,7 @@ mod tests {
                 &std::collections::HashSet::new(),
                 &|_| true,
                 Some(&prover),
+                &|_| (),
             )
             .filters;
             assert_eq!(
@@ -2639,6 +2694,82 @@ mod tests {
             &std::collections::HashSet::<Vec<u8>>::new(),
         );
         assert_eq!(filters.len(), 3, "should cap at 3 leave proposals");
+    }
+
+    /// The leaves of a node holding `allocated`, its seats on 0xA1 and 0xA2
+    /// credited and ranked after the others (`shed_class`), sizes as scores.
+    fn leaves_by_class(
+        allocated: &[ShardDescriptor],
+        unallocated: &[ShardDescriptor],
+    ) -> Vec<Vec<u8>> {
+        plan_leaves_releasing_spread(
+            allocated,
+            unallocated,
+            50_000,
+            &BigInt::from(450_000),
+            DEFAULT_UNITS,
+            Strategy::DataGreedy,
+            0,
+            &std::collections::HashSet::new(),
+            &|_| true,
+            None,
+            &|f: &[u8]| matches!(f, [0xA1] | [0xA2]),
+        )
+        .filters
+    }
+
+    /// A holding that scores too well for its candidate stands for its
+    /// class: a later, weaker candidate is not paired with a credited seat
+    /// while the seat with no slot stays.
+    #[test]
+    fn a_replacement_passes_over_a_credited_seat_once_a_lower_class_scores_too_well() {
+        let allocated = vec![
+            make_shard(vec![0xA1], 10_000, 0, 1),
+            make_shard(vec![0xC1], 50_000, 0, 1),
+        ];
+        let unallocated = vec![
+            make_shard(vec![0xB1], 100_000, 0, 1),
+            make_shard(vec![0xB2], 90_000, 0, 1),
+        ];
+        let unclassed = plan_leaves(
+            &allocated,
+            &unallocated,
+            50_000,
+            &BigInt::from(450_000),
+            DEFAULT_UNITS,
+            Strategy::DataGreedy,
+            0,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(unclassed, vec![vec![0xA1]], "control: worst first");
+        let leaves = leaves_by_class(&allocated, &unallocated);
+        println!("REACH ceiling");
+        assert!(
+            leaves.is_empty(),
+            "CEILING: a credited seat left while one with no slot stays: {leaves:?}"
+        );
+    }
+
+    /// Past the cap of three, the leaves kept are the lowest class first, as
+    /// the replacements paired them, not the worst-scoring.
+    #[test]
+    fn the_leave_cap_keeps_the_lowest_class_first() {
+        let allocated = vec![
+            make_shard(vec![0xA1], 1_000, 0, 1),
+            make_shard(vec![0xA2], 2_000, 0, 1),
+            make_shard(vec![0xC1], 10_000, 0, 1),
+            make_shard(vec![0xC2], 12_000, 0, 1),
+        ];
+        let unallocated: Vec<ShardDescriptor> = (0xB1..=0xB4u8)
+            .map(|b| make_shard(vec![b], 100_000, 0, 1))
+            .collect();
+        let leaves = leaves_by_class(&allocated, &unallocated);
+        println!("REACH cap-class");
+        assert_eq!(
+            leaves,
+            vec![vec![0xC1], vec![0xC2], vec![0xA1]],
+            "CAP-CLASS: the cap kept a credited seat over one with no slot"
+        );
     }
 
     #[test]
