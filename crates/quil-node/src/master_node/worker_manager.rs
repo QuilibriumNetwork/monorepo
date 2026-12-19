@@ -938,14 +938,17 @@ pub(crate) fn init(
                 let failed = move |reason: &str, error: &dyn std::fmt::Display| {
                     unpublished(&request, tracked);
                     let (kind, filter) = describe_request(&request);
-                    if kind == WorkerSubmission::FrameHeader.name() && reason == TRANSPORT_FAILED {
-                        // The transport counts what became of a reward
-                        // proof it was handed in the interval's summary, a
-                        // warn if it was dropped: a burst fails together.
+                    if reason == TRANSPORT_FAILED {
+                        // The transport logs each failure at its level (a
+                        // retry at info, a drop as a warn) and counts it in
+                        // its interval's summary: reward proofs in theirs,
+                        // other messages in the transport's sends.
                         debug!(kind, filter = %filter, error = %error, "coverage publish: {reason}");
                         return;
                     }
-                    warn!(kind, filter = %filter, error = %error, "coverage publish: {reason}");
+                    warn!(kind, filter = %filter, error = %error, scope = "this node",
+                        "coverage publish: {reason}; the message was not sent (this node's own failure: no archive \
+                         saw it)");
                 };
                 let req = match quil_execution::message_envelope::CanonicalMessageRequest::wrap(
                     header_canonical_bytes,

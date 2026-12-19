@@ -246,15 +246,34 @@ impl RewardProofTally {
         (secs >= REWARD_PROOF_SUMMARY_SECS).then(|| self.summary(now, secs))
     }
 
+    /// The interval's summary once it has passed at `now`, though nothing
+    /// was noted since ([`report_reward_proof_summary`]); an interval that
+    /// counted nothing has none, the next starting at `now`.
+    fn due(&mut self, now: std::time::Instant) -> Option<RewardProofSummary> {
+        let secs = now.saturating_duration_since(self.since?).as_secs();
+        if secs < REWARD_PROOF_SUMMARY_SECS {
+            return None;
+        }
+        if self.counted_nothing() {
+            self.since = Some(now);
+            return None;
+        }
+        Some(self.summary(now, secs))
+    }
+
     /// The open interval's summary, cut short at `now` as this node shuts
     /// down; None if it counted nothing.
     fn flush(&mut self, now: std::time::Instant) -> Option<RewardProofSummary> {
         let since = self.since?;
-        if self.thread == 0 && self.standalone == 0 && self.delivery == DeliveryCounts::default() {
+        if self.counted_nothing() {
             return None;
         }
         let secs = now.saturating_duration_since(since).as_secs();
         Some(self.summary(now, secs))
+    }
+
+    fn counted_nothing(&self) -> bool {
+        self.thread == 0 && self.standalone == 0 && self.delivery == DeliveryCounts::default()
     }
 
     /// The interval's summary, `secs` long, ending at `now`; the next
@@ -298,6 +317,20 @@ pub(crate) fn flush_reward_proof_summary() -> Option<DeliveryCounts> {
         .flush(std::time::Instant::now())?;
     log_summary(&summary, true);
     Some(summary.delivery)
+}
+
+/// Log the reward proof summary once its interval has passed at `now`,
+/// though no proof was noted since: otherwise the next proof writes it, and
+/// an interval's last counts wait for it.
+pub(crate) fn report_reward_proof_summary(now: std::time::Instant) {
+    let summary = REWARD_PROOFS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Default::default)
+        .due(now);
+    if let Some(summary) = summary {
+        log_summary(&summary, false);
+    }
 }
 
 /// Log one interval's reward proof summary; `shutting_down` when cut short
@@ -497,6 +530,44 @@ mod tests {
             tally.flush(at(6)),
             None,
             "the next interval starts from zero"
+        );
+    }
+
+    /// The periodic check writes an interval's summary though no proof was
+    /// noted since; an interval that counted nothing has none, and its idle
+    /// time does not stretch the next one's.
+    #[test]
+    fn the_periodic_check_writes_the_summary_without_a_later_proof() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let mut tally = RewardProofTally::default();
+        assert_eq!(tally.due(at(0)), None, "nothing counted");
+        assert_eq!(tally.note(at(0), Noted::Generated("thread", vec![1])), None);
+        assert_eq!(tally.due(at(REWARD_PROOF_SUMMARY_SECS - 1)), None);
+        let summary = tally
+            .due(at(REWARD_PROOF_SUMMARY_SECS))
+            .expect("periodic_reward: no summary once the interval passed without a proof");
+        assert_eq!(
+            (summary.secs, summary.thread),
+            (REWARD_PROOF_SUMMARY_SECS, 1)
+        );
+        assert_eq!(
+            tally.due(at(2 * REWARD_PROOF_SUMMARY_SECS)),
+            None,
+            "an idle interval"
+        );
+        let next = at(2 * REWARD_PROOF_SUMMARY_SECS + 5);
+        assert_eq!(
+            tally.note(next, Noted::Generated("thread", vec![1])),
+            None,
+            "periodic_reward: the idle interval stretched the next one"
+        );
+        let summary = tally
+            .due(at(3 * REWARD_PROOF_SUMMARY_SECS))
+            .expect("the next interval is over");
+        assert_eq!(
+            summary.secs, REWARD_PROOF_SUMMARY_SECS,
+            "periodic_reward: the idle interval stretched the next one"
         );
     }
 

@@ -1188,6 +1188,12 @@ pub(crate) async fn start(
             crate::prover_message_transport_prod::registry_slots(prover_registry.clone()),
         ),
     );
+    // The retry queue's worker runs only while it holds messages, so the
+    // transport's interval summaries take a tick of their own.
+    let summaries_queue = retry_queue.clone();
+    sup.run_until_cancelled("prover-message-summaries", move |_token| {
+        crate::prover_message_transport_prod::report_summaries(summaries_queue)
+    });
     let prover_message_transport: Arc<
         dyn quil_engine::prover_message_transport::ProverMessageTransport,
     > = Arc::new(
