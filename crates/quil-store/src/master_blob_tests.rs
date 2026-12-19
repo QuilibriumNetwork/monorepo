@@ -147,3 +147,34 @@ fn a_build_without_blob_files_reads_a_masters_store() {
         "NEW-BUILD-UNREAD the old build's body"
     );
 }
+
+/// An archive's master store keeps its request bodies in table files, and
+/// still reads the blob files it wrote as a regular node's.
+#[test]
+fn an_archive_master_store_keeps_request_bodies_in_table_files() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = RocksDb::open_archive_counted(dir.path(), StoreClass::Master).unwrap();
+        let db = store.inner();
+        let bodies = write_bodies(&db);
+        let blobs = property(&db, "rocksdb.total-blob-file-size");
+        let tables = property(&db, "rocksdb.total-sst-files-size");
+        assert!(
+            blobs == 0 && tables >= bodies,
+            "ARCHIVE-BLOBS: {bodies} bytes of bodies, {blobs} in blob files, {tables} in tables"
+        );
+        assert!(reads_back(&db), "BODY-UNREAD");
+    }
+    let switched = tempfile::tempdir().unwrap();
+    {
+        let store = RocksDb::open_counted(switched.path(), StoreClass::Master).unwrap();
+        write_bodies(&store.inner());
+    }
+    let store = RocksDb::open_archive_counted(switched.path(), StoreClass::Master).unwrap();
+    let db = store.inner();
+    assert!(
+        property(&db, "rocksdb.live-blob-file-size") > 0,
+        "the control: the regular node's blob files"
+    );
+    assert!(reads_back(&db), "BODY-UNREAD by the archive");
+}

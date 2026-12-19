@@ -55,9 +55,10 @@ pub struct RequestPrune {
     /// Frames whose bodies this pass removed (the previous boundary up to
     /// `retained_from`).
     pub frames: u64,
-    /// Bytes of the table files holding nothing but bodies below the new
-    /// boundary when the pass ran: space no compaction has reclaimed yet.
-    /// `0` when the pass removed nothing.
+    /// Bytes of bodies below the new boundary when the pass ran, space no
+    /// compaction has reclaimed yet: the table files holding nothing else,
+    /// or, in a store with blob files, an estimate of the bodies
+    /// themselves. `0` when the pass removed nothing.
     pub dead_bytes: u64,
     /// The pass compacted the pruned range itself, because `dead_bytes`
     /// reached [`RocksClockStore::REQUEST_RECLAIM_BYTES`]; otherwise the
@@ -241,15 +242,19 @@ impl RocksClockStore {
 }
 
 impl RocksClockStore {
-    /// Dead table bytes below the request boundary at which a prune pass
-    /// compacts the range itself. Below it the range deletion is left to
-    /// RocksDB, which ranks files by the bytes their range deletions cover:
-    /// over a simulated day of a regular node's store that alone kept them
-    /// under 540 MB. A compaction every pass rewrote every table file
-    /// overlapping the range, L0 included, about 480 MB per pass there. Twice
-    /// that peak, so only a store RocksDB leaves alone (a quiet one, or one
-    /// holding a backlog of bodies) is compacted.
+    /// Dead bytes below the request boundary at which a prune pass compacts
+    /// the range itself. Below it the range deletion is left to RocksDB,
+    /// which ranks files by the bytes their range deletions cover: over a
+    /// simulated day of a regular node's store, its bodies in table files,
+    /// that alone kept them under 540 MB. A compaction every pass rewrote
+    /// every table file overlapping the range, L0 included, about 480 MB per
+    /// pass there. Twice that peak, so only a store RocksDB leaves alone (a
+    /// quiet one, or one holding a backlog of bodies) is compacted.
     pub const REQUEST_RECLAIM_BYTES: u64 = 1 << 30;
+
+    /// Frames whose dead bodies a pass over a store with blob files reads
+    /// to estimate them all ([`Self::dead_body_bytes`]).
+    const DEAD_BODY_SAMPLES: u64 = 16;
 
     /// The lowest global frame whose request bodies are kept, or `None` when
     /// every stored frame keeps them.
@@ -266,9 +271,8 @@ impl RocksClockStore {
     /// GLOBAL frames nor serves history may call this.
     ///
     /// The pass does not compact: RocksDB's own compaction drops the bodies.
-    /// Once table files holding only pruned bodies reach
-    /// [`Self::REQUEST_RECLAIM_BYTES`], the pass compacts the range, so they
-    /// stay below that plus one pass's bodies.
+    /// Once the pruned bodies reach [`Self::REQUEST_RECLAIM_BYTES`], the pass
+    /// compacts the range, so they stay below that plus one pass's bodies.
     pub fn prune_global_frame_requests(&self, keep: u64) -> Result<RequestPrune> {
         self.prune_global_frame_requests_reclaiming_at(keep, Self::REQUEST_RECLAIM_BYTES)
     }
@@ -319,13 +323,16 @@ impl RocksClockStore {
         let withheld = due && self.db.damage_known();
         let compacted = due && !withheld;
         if compacted {
-            // Bottommost files too: there the bodies usually sit.
+            // Bottommost files too: there the bodies usually sit. Dropping
+            // their keys lets RocksDB delete a blob file of dead bodies
+            // alone.
             let mut options = rocksdb::CompactOptions::default();
             options.set_bottommost_level_compaction(
                 rocksdb::BottommostLevelCompaction::ForceOptimized,
             );
             self.db
                 .compact_range_opt(Some(&start), Some(&end), &options);
+            self.collect_mixed_blob_files()?;
         }
         Ok(RequestPrune {
             retained_from: Some(limit),
@@ -336,11 +343,40 @@ impl RocksClockStore {
         })
     }
 
-    /// Bytes of the table files lying wholly in `[start, end)`, the deleted
-    /// request range: no visible key is left in them. A file ending exactly
-    /// at `end` may hold the first retained body, so it is not counted.
+    /// Let RocksDB free the blob files that hold a live value beside dead
+    /// bodies. It moves the live values out of the oldest files up to its
+    /// age cutoff, on its own threads, but only once the cutoff covers every
+    /// file from the oldest to the next that a table file starts from: one
+    /// old value keeps all the dead files behind it. Bodies die in age
+    /// order, so the garbage sits in the oldest files: a cutoff at its share
+    /// of the blob bytes, and a tenth over, covers them and few of the
+    /// retained bodies, which a cutoff of 1.0 would rewrite. It holds until
+    /// the next pass that compacts sets its own.
+    fn collect_mixed_blob_files(&self) -> Result<()> {
+        let property = |name: &str| {
+            let value = self.db.property_int_value(name).map_err(store)?;
+            Ok::<u64, QuilError>(value.unwrap_or(0))
+        };
+        let total = property("rocksdb.live-blob-file-size")?;
+        if total == 0 {
+            return Ok(());
+        }
+        let garbage = property("rocksdb.live-blob-file-garbage-size")?;
+        let cutoff = (garbage as f64 / total as f64 + 0.1)
+            .clamp(crate::rocksdb_store::BLOB_GC_AGE_CUTOFF, 1.0);
+        self.db
+            .set_options(&[("blob_garbage_collection_age_cutoff", &cutoff.to_string())])
+            .map_err(store)
+    }
+
+    /// Bytes no compaction has reclaimed yet in `[start, end)`, the deleted
+    /// request range: the table files lying wholly in it, with no visible
+    /// key left (one ending exactly at `end` may hold the first retained
+    /// body, so it is not counted), or, if more, the bodies
+    /// ([`Self::dead_body_bytes`]) where the store has blob files, whose
+    /// table files hold only their keys.
     fn dead_request_bytes(&self, start: &[u8], end: &[u8]) -> Result<u64> {
-        Ok(self
+        let tables: u64 = self
             .db
             .live_files()
             .map_err(store)?
@@ -350,7 +386,62 @@ impl RocksClockStore {
                 _ => false,
             })
             .map(|f| f.size as u64)
-            .sum())
+            .sum();
+        let blobs = self
+            .db
+            .property_int_value("rocksdb.live-blob-file-size")
+            .map_err(store)?
+            .unwrap_or(0);
+        if blobs == 0 {
+            return Ok(tables);
+        }
+        Ok(tables.max(self.dead_body_bytes(start, end)?))
+    }
+
+    /// About how many bytes the deleted bodies in `[start, end)` hold whose
+    /// keys no compaction has dropped yet, uncompressed. RocksDB tells
+    /// neither a range's blob bytes nor those a range deletion covers, so
+    /// this reads under the deletion the bodies of
+    /// [`Self::DEAD_BODY_SAMPLES`] frames spread evenly from the first still
+    /// stored, each standing for the frames up to the next.
+    fn dead_body_bytes(&self, start: &[u8], end: &[u8]) -> Result<u64> {
+        let frame_of = |key: &[u8]| {
+            let number = key.get(2..10)?.try_into().ok()?;
+            Some(u64::from_be_bytes(number))
+        };
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_ignore_range_deletions(true);
+        options.fill_cache(false);
+        options.set_iterate_upper_bound(end);
+        let mut it = self.db.raw_iterator_opt(options);
+        it.seek(start);
+        let mut dead = 0u64;
+        if let (Some(first), Some(limit)) = (it.key().and_then(frame_of), frame_of(end)) {
+            let span = limit.saturating_sub(first);
+            let samples = span.min(Self::DEAD_BODY_SAMPLES);
+            for sample in 0..samples {
+                let from = first + span * sample / samples;
+                let to = first + span * (sample + 1) / samples;
+                it.seek(encoding::clock_global_frame_request_key(from, 0));
+                let Some(frame) = it.key().and_then(frame_of) else {
+                    break;
+                };
+                if frame >= to {
+                    continue;
+                }
+                let mut bytes = 0u64;
+                while let (Some(key), Some(body)) = (it.key(), it.value()) {
+                    if frame_of(key) != Some(frame) {
+                        break;
+                    }
+                    bytes += (key.len() + body.len()) as u64;
+                    it.next();
+                }
+                dead = dead.saturating_add(bytes.saturating_mul(to - frame));
+            }
+        }
+        it.status().map_err(store)?;
+        Ok(dead)
     }
 }
 
@@ -866,6 +957,174 @@ mod tests {
             deferred >= 2 && compacted >= 1,
             "both outcomes exercised: {deferred} deferred, {compacted} compacted"
         );
+    }
+
+    /// A regular node's master store with bodies of frames `1..=frames`, two
+    /// each, in blob files of four frames.
+    fn master_store(dir: &std::path::Path, frames: u64) -> RocksClockStore {
+        let class = crate::write_stats::StoreClass::Master;
+        let s = RocksClockStore::new(crate::RocksDb::open_counted(dir, class).unwrap().inner());
+        for n in 1..=frames {
+            s.put_global_frame(&frame_with_bodies(n, 2, BODY), None)
+                .unwrap();
+            if n % 4 == 0 {
+                s.db.flush().unwrap();
+            }
+        }
+        s
+    }
+
+    /// Bytes of the blob files in `dir`.
+    fn blob_bytes_on_disk(dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let blob = entry.path().extension().is_some_and(|e| e == "blob");
+                // One deleted since it was listed takes nothing.
+                blob.then(|| entry.metadata().map_or(0, |m| m.len()))
+            })
+            .sum()
+    }
+
+    /// The blob bytes in `dir` once at most `most`, or after a minute:
+    /// RocksDB deletes a compaction's inputs on its own threads.
+    fn blob_bytes_falling_to(dir: &std::path::Path, most: u64) -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let bytes = blob_bytes_on_disk(dir);
+            if bytes <= most || std::time::Instant::now() > deadline {
+                return bytes;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A master's bodies sit in blob files: a pass counts them as dead,
+    /// though its table files hold only their keys, and the compaction it
+    /// then runs frees their blob files and leaves none counted.
+    #[test]
+    fn a_request_prune_counts_and_frees_bodies_in_blob_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = master_store(dir.path(), 40);
+        let before = blob_bytes_on_disk(dir.path());
+        assert!(
+            before > 40 * 2 * BODY as u64,
+            "the control: {before} blob bytes"
+        );
+        // Frames 1..=32 go: eight blob files of the ten.
+        let dead = 32 * 2 * BODY as u64;
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(7, dead / 2)
+            .unwrap();
+        assert_eq!(pass.retained_from, Some(33));
+        assert!(
+            (dead..dead + dead / 10).contains(&pass.dead_bytes),
+            "BODIES-UNCOUNTED: {dead} bytes of dead bodies, {pass:?}"
+        );
+        assert!(pass.compacted, "BODIES-UNCOUNTED: {pass:?}");
+        let kept = before - dead;
+        let after = blob_bytes_falling_to(dir.path(), kept);
+        assert!(
+            after <= kept,
+            "BLOBS-KEPT: {after} blob bytes of {before} left, {dead} of them dead"
+        );
+        assert_eq!(dead_below(&s, 33), 0, "DEAD-RECOUNTED");
+        assert_bodies(&s, 33, 40, 40);
+    }
+
+    /// A blob file holding a live value beside the dead bodies is freed too:
+    /// RocksDB moves the live values of the mostly dead ones to a new one.
+    #[test]
+    fn a_request_prune_frees_blob_files_that_also_hold_live_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let class = crate::write_stats::StoreClass::Master;
+        let s = RocksClockStore::new(
+            crate::RocksDb::open_counted(dir.path(), class)
+                .unwrap()
+                .inner(),
+        );
+        // Table files of 64 KiB, and 448 KiB of small values between the
+        // bodies' keys and the kept values', so that no table file holds
+        // both, as in a store of a real size.
+        s.db.set_options(&[("target_file_size_base", "65536")])
+            .unwrap();
+        for n in 0..64u8 {
+            s.db.put([0x30, n], noise(n as u64, 7 << 10)).unwrap();
+        }
+        // Outside the request range, one in each blob file.
+        let kept = |n: u64| [&[0x50u8][..], &n.to_be_bytes()].concat();
+        for n in 1..=40u64 {
+            s.put_global_frame(&frame_with_bodies(n, 2, BODY), None)
+                .unwrap();
+            if n % 4 == 0 {
+                s.db.put(kept(n), vec![n as u8; BODY]).unwrap();
+                s.db.flush().unwrap();
+            }
+        }
+        let before = blob_bytes_on_disk(dir.path());
+        let pass = s.prune_global_frame_requests_reclaiming_at(7, 1).unwrap();
+        assert!(pass.compacted, "{pass:?}");
+        let after = blob_bytes_falling_to(dir.path(), before / 2);
+        assert!(
+            after <= before / 2,
+            "MIXED-BLOBS-KEPT: {after} blob bytes of {before} left"
+        );
+        for n in (4..=40u64).step_by(4) {
+            let value = s.db.get(kept(n)).unwrap();
+            assert_eq!(value, Some(vec![n as u8; BODY]), "value {n}");
+        }
+        assert_bodies(&s, 33, 40, 40);
+    }
+
+    /// Below the threshold a master's pass reports the dead bodies and
+    /// leaves them, and the next counts them again beside its own.
+    #[test]
+    fn a_request_prune_adds_up_dead_bodies_in_blob_files_across_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = master_store(dir.path(), 40);
+        let dead = |frames: u64| frames * 2 * BODY as u64;
+        for (keep, frames) in [(30, 9), (10, 29)] {
+            let pass = s.prune_global_frame_requests(keep).unwrap();
+            assert!(!pass.compacted, "{pass:?}");
+            let expected = dead(frames);
+            assert!(
+                (expected..expected + expected / 10).contains(&pass.dead_bytes),
+                "DEAD-MISCOUNTED: {expected} bytes of dead bodies, {pass:?}"
+            );
+        }
+        assert_bodies(&s, 30, 40, 40);
+    }
+
+    /// A view of a running node's store reads every body after the node has
+    /// pruned and compacted them away, none read through the view before:
+    /// RocksDB opens a blob file only at its first read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_view_reads_its_bodies_after_a_prune_deletes_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = master_store(dir.path(), 40);
+        let view = crate::RocksDb::open_for_read_only_live(dir.path()).unwrap();
+        let before = blob_bytes_on_disk(dir.path());
+        let dead = 32 * 2 * BODY as u64;
+        let pass = s.prune_global_frame_requests_reclaiming_at(7, 1).unwrap();
+        assert!(pass.compacted, "{pass:?}");
+        let after = blob_bytes_falling_to(dir.path(), before - dead);
+        assert!(after <= before - dead, "the control: {after} of {before}");
+        // The handle outlives the store it came from, and holds the files.
+        let db = view.inner();
+        drop(view);
+        for n in 1..=40 {
+            for index in 0..2 {
+                let key = encoding::clock_global_frame_request_key(n, index);
+                let body = db.get(key);
+                assert!(
+                    matches!(&body, Ok(Some(body)) if body.len() >= BODY),
+                    "VIEW-LOST-BODY: body {index} of frame {n}: {:?}",
+                    body.map(|body| body.map(|body| body.len()))
+                );
+            }
+        }
     }
 
     /// A/B of a regular node's store over a simulated day, run by hand on a

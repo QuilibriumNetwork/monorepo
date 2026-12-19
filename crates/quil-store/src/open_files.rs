@@ -162,7 +162,7 @@ pub struct OpenFilesPlan {
     pub hard_limit: u64,
     /// Why the limit could not be read or raised.
     pub limit_error: Option<String>,
-    /// Table files in the store's directory at open.
+    /// Table files in the store's directory at open, blob files included.
     pub table_files: u64,
     /// RocksDB's `max_open_files`, the tables' budget
     /// ([`table_file_budget`]): never -1, every table however many.
@@ -277,7 +277,16 @@ pub fn archive_plan(path: &Path, limits: &dyn FileLimits) -> OpenFilesPlan {
     }
 }
 
-/// Table files (`*.sst`) in the store directory at `path`; none when it does
+/// Whether `path` names a file RocksDB's table cache holds open, each a
+/// descriptor of `max_open_files`: a table file (`*.sst`), or a blob file
+/// (`*.blob`), opened at its first read.
+fn in_table_cache(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "sst" || ext == "blob")
+}
+
+/// Table files in the store directory at `path`, blob files included (a
+/// store that ran as a regular node's master has some); none when it does
 /// not exist yet.
 fn count_table_files(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -285,7 +294,7 @@ fn count_table_files(path: &Path) -> u64 {
     };
     let tables = entries
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sst"))
+        .filter(|entry| in_table_cache(&entry.path()))
         .count();
     u64::try_from(tables).unwrap_or(u64::MAX)
 }
@@ -375,16 +384,42 @@ mod tests {
             .unwrap()
     }
 
-    /// Table files under `path` this process holds open.
+    /// Table and blob files under `path` this process holds open.
     #[cfg(target_os = "linux")]
     fn open_table_descriptors(path: &Path) -> usize {
         std::fs::read_dir("/proc/self/fd")
             .unwrap()
             .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-            .filter(|target| {
-                target.starts_with(path) && target.extension().is_some_and(|ext| ext == "sst")
-            })
+            .filter(|target| target.starts_with(path) && in_table_cache(target))
             .count()
+    }
+
+    /// Blob files take slots of the same cache, so an archive's budget
+    /// counts those its store holds.
+    #[test]
+    fn an_archive_budgets_the_blob_files_its_store_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let class = crate::write_stats::StoreClass::Master;
+        {
+            let store = RocksDb::open_counted(directory.path(), class).unwrap();
+            for body in 0u8..3 {
+                store.inner().put([body], vec![body; 16 << 10]).unwrap();
+                store.inner().flush().unwrap();
+            }
+        }
+        let files = |extension: &str| {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .filter(|entry| {
+                    let path = entry.as_ref().unwrap().path();
+                    path.extension().is_some_and(|ext| ext == extension)
+                })
+                .count() as u64
+        };
+        let (tables, blobs) = (files("sst"), files("blob"));
+        assert!(blobs >= 3, "the control: {blobs} blob files");
+        let plan = archive_plan(directory.path(), &Limits::new(1024, 1 << 20, false));
+        assert_eq!(plan.table_files, tables + blobs, "BLOBS-UNBUDGETED");
     }
 
     #[test]
