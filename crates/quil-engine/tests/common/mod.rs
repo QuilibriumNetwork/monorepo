@@ -13,7 +13,6 @@
 //!
 //! ## Building blocks
 //!
-//! - `quil_store::testing::InMemoryClockStore` — full ClockStore.
 //! - `quil_engine::test_support::TestProverRegistry` — accessible.
 //! - `ConsensusConfig::startup_delay` + `config_override` — test-tunable.
 //! - `InMemoryNetwork` (this file) — routes consensus messages between
@@ -35,7 +34,6 @@ use quil_types::store::ClockStore;
 
 use quil_engine::cw_app_seams::CW_APP_BLOCK_CHANNEL;
 use quil_engine::test_support::TestProverRegistry;
-use quil_store::testing::InMemoryClockStore;
 
 // ===================================================================
 // Test helper — ExecutionEngineManager built with noop crypto stubs.
@@ -683,23 +681,8 @@ impl StorageHarness {
             "storage path needs a real global anchor"
         );
 
-        let store: Arc<dyn quil_types::store::HypergraphStore> =
-            Arc::new(quil_hypergraph::testing::MemStore::new());
-        let prover: Arc<dyn quil_types::crypto::InclusionProver> =
-            Arc::new(quil_hypergraph::testing::StubProver);
-        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(store, prover));
-        // Filter is `[0x55;32]` (== app_address) — matches `build_inner`.
-        for d in 0u8..4 {
-            crdt.add_vertex(
-                &quil_hypergraph::Location {
-                    app_address: [0x55; 32],
-                    data_address: [d; 32],
-                },
-                &vec![d.wrapping_add(1); 256],
-            )
-            .unwrap();
-        }
-        crdt.commit(1).unwrap();
+        let (_, crdt) = worker_store();
+        Self::seed(&crdt);
 
         let global_frame = gpb::GlobalFrame {
             header: Some(gpb::GlobalFrameHeader {
@@ -711,6 +694,44 @@ impl StorageHarness {
         };
         Self { crdt, global_frame }
     }
+
+    /// The committed vertices, for this CRDT and every worker's own.
+    fn seed(crdt: &quil_hypergraph::HypergraphCrdt) {
+        // Filter is `[0x55;32]` (== app_address) — matches `build_inner`.
+        for d in 0u8..4 {
+            crdt.add_vertex(
+                &quil_hypergraph::Location {
+                    app_address: [0x55; 32],
+                    data_address: [d; 32],
+                },
+                &vec![d.wrapping_add(1); 256],
+            )
+            .unwrap();
+        }
+        crdt.commit(0).unwrap();
+    }
+}
+
+/// A worker's database and the shard CRDT over it, on the persistent forest
+/// its voter reads the materialized tip through, as production opens them.
+///
+/// Not leaked: the CRDT and the clock store over it own the database, which
+/// closes once [`AppShardHarness::shutdown`] has joined the hosts holding
+/// them. A store left open at exit keeps RocksDB's periodic stats dump
+/// running while the process destroys its statics.
+fn worker_store() -> (quil_store::RocksDb, Arc<quil_hypergraph::HypergraphCrdt>) {
+    let rocks = quil_store::RocksDb::open_in_memory().unwrap();
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_store::RocksHypergraphStore::new(rocks.inner()))
+            as Arc<dyn quil_types::store::HypergraphStore>,
+        Arc::new(quil_hypergraph::testing::StubProver)
+            as Arc<dyn quil_types::crypto::InclusionProver>,
+    ));
+    crdt.set_forest(quil_forest::Forest::with_namespace(
+        rocks.inner(),
+        quil_store::FOREST_NAMESPACE,
+    ));
+    (rocks, crdt)
 }
 
 impl AppShardHarness {
@@ -873,22 +894,28 @@ impl AppShardHarness {
                     cp_for_callback.lock().push(bytes);
                 }));
 
-            let clock_store = Arc::new(InMemoryClockStore::new());
-            // A session member's per-frame history records (fee total,
-            // settlements, spends, accumulator) commit with its state into the
-            // CRDT's database, and production reads them back through a clock
-            // store over that same database. A separate in-memory clock store
+            let (worker_db, shard) = worker_store();
+            // A member's per-frame history records (fee total, settlements,
+            // spends, accumulator) commit with its state into the CRDT's
+            // database, and production reads them back through a clock store
+            // over that same database. A separate in-memory clock store
             // cannot see them once the engine's in-memory copy is gone, as for a
             // successor restarted under its new session.
-            let mut member_clock: Option<Arc<dyn ClockStore>> = None;
-            // Active-path PoRep wiring: seed the global beacon frame, build the
-            // worker's replica store + confirm its leaf replicas, and pass the
-            // shared CRDT so `storage_vote_openings` / the seal can run.
-            let (hypergraph_dep, kv_db_dep): (
-                Option<Arc<quil_hypergraph::HypergraphCrdt>>,
-                Option<Arc<dyn quil_types::store::KvDb>>,
-            ) = if let Some(sh) = storage.as_ref() {
-                clock_store.seed_frame(sh.global_frame.clone());
+            let clock_store: Arc<dyn ClockStore> =
+                Arc::new(quil_store::RocksClockStore::new(worker_db.inner()));
+            if let Some(seed) = seed {
+                seed(&shard);
+            }
+            // Active-path PoRep wiring: seed the global beacon frame and the
+            // storage state, build the worker's replica store + confirm its
+            // leaf replicas, so `storage_vote_openings` / the seal can run.
+            let kv_db_dep = storage.as_ref().map(|sh| {
+                StorageHarness::seed(&shard);
+                let txn = clock_store.new_transaction(false).unwrap();
+                clock_store
+                    .put_global_clock_frame(&sh.global_frame, txn.as_ref())
+                    .unwrap();
+                txn.commit().unwrap();
                 let rocks = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
                 let kv: Arc<dyn quil_types::store::KvDb> = rocks.clone();
                 let rs = quil_store::replica_store::ReplicaStore::new(kv.clone());
@@ -900,7 +927,7 @@ impl AppShardHarness {
                     .unwrap_or(0);
                 let epoch = quil_types::consensus::epoch_for_frame(gfn);
                 quil_engine::app_shard_metadata::compute_storage_confirm(
-                    &sh.crdt,
+                    &shard,
                     &rs,
                     std::slice::from_ref(&filter),
                     &prover.address,
@@ -911,41 +938,8 @@ impl AppShardHarness {
                     &[],
                 )
                 .expect("seed worker storage confirm");
-                (Some(sh.crdt.clone()), Some(kv))
-            } else if session_global.is_some() {
-                // Not leaked: the CRDT and clock store below own the database,
-                // which closes once `shutdown` has joined the hosts holding them.
-                // A store left open at exit keeps RocksDB's periodic stats
-                // dump running while the process destroys its statics.
-                let rocks = quil_store::RocksDb::open_in_memory().unwrap();
-                let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-                    Arc::new(quil_store::RocksHypergraphStore::new(rocks.inner()))
-                        as Arc<dyn quil_types::store::HypergraphStore>,
-                    Arc::new(quil_hypergraph::testing::StubProver)
-                        as Arc<dyn quil_types::crypto::InclusionProver>,
-                ));
-                crdt.set_forest(quil_forest::Forest::with_namespace(
-                    rocks.inner(),
-                    quil_store::FOREST_NAMESPACE,
-                ));
-                if let Some(seed) = seed {
-                    seed(&crdt);
-                }
-                member_clock = Some(Arc::new(quil_store::RocksClockStore::new(rocks.inner())));
-                (Some(crdt), None)
-            } else {
-                // No storage path, but the CW proposer and voter still need
-                // the request-root validator, which requires a hypergraph.
-                (
-                    Some(Arc::new(quil_hypergraph::HypergraphCrdt::new(
-                        Arc::new(quil_hypergraph::testing::MemStore::new())
-                            as Arc<dyn quil_types::store::HypergraphStore>,
-                        Arc::new(quil_hypergraph::testing::StubProver)
-                            as Arc<dyn quil_types::crypto::InclusionProver>,
-                    ))),
-                    None,
-                )
-            };
+                kv
+            });
             // Exercise the production app constructor under CW: it hashes the
             // full parent output and never solves an app VDF.
             let frame_prover: Arc<dyn FrameProver> = if app_cw {
@@ -958,25 +952,16 @@ impl AppShardHarness {
             let fee_manager: Arc<dyn quil_types::consensus::DynamicFeeManager> =
                 Arc::new(quil_engine::InMemoryDynamicFeeManager::new(32));
 
-            let execution_engine =
-                Arc::new(match (session_global.as_ref(), hypergraph_dep.as_ref()) {
-                    (Some(_), Some(crdt)) => build_test_exec_manager_on(
-                        crdt.clone(),
-                        Arc::new(NoopInclusionProver) as Arc<dyn InclusionProver>,
-                        false,
-                    ),
-                    _ => build_test_exec_manager(
-                        Arc::new(NoopInclusionProver) as Arc<dyn InclusionProver>,
-                        /* include_global */ false,
-                    ),
-                });
+            let execution_engine = Arc::new(build_test_exec_manager_on(
+                shard.clone(),
+                Arc::new(NoopInclusionProver) as Arc<dyn InclusionProver>,
+                /* include_global */ false,
+            ));
 
             let bls_signer = prover.signer_clone();
             let deps = quil_engine::app_engine::AppEngineDeps {
                 delivery_frame_source: None,
-                clock_store: member_clock
-                    .clone()
-                    .unwrap_or_else(|| clock_store as Arc<dyn ClockStore>),
+                clock_store: clock_store.clone(),
                 global_anchor_store: None,
                 global_hypergraph: session_global.clone(),
                 storage_source_hypergraph: None,
@@ -991,7 +976,7 @@ impl AppShardHarness {
                 reward_greedy: true,
                 min_active_provers_for_propose: 1,
                 coverage_publish,
-                hypergraph: hypergraph_dep.clone(),
+                hypergraph: Some(shard.clone()),
                 // Wire a minimal ExecutionEngineManager + InclusionProver
                 // so workers can carry real dispatch messages.
                 // `compute_requests_root` requires both whenever the
@@ -1038,8 +1023,8 @@ impl AppShardHarness {
                 coverage_published,
                 full_frames: Arc::new(Mutex::new(Vec::new())),
                 events: Arc::new(Mutex::new(Vec::new())),
-                shard: session_global.as_ref().and(hypergraph_dep.clone()),
-                clock: member_clock.clone(),
+                shard: session_global.is_some().then_some(shard),
+                clock: session_global.is_some().then_some(clock_store),
             });
             pendings.push(Pending {
                 engine,

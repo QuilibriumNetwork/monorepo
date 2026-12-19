@@ -442,6 +442,7 @@ async fn worker_activates_after_confirm_and_emits_proof() {
         got_coverage,
         "no worker emitted a coverage_publish frame within timeout. counts={counts:?}"
     );
+    harness.shutdown().await;
 }
 
 /// A single-prover shard driven by commonware-simplex + Falcon
@@ -1183,6 +1184,7 @@ async fn worker_carries_real_dispatch_message_in_shard_frame() {
         header.frame_number,
         hex::encode(&header.requests_root[..16.min(header.requests_root.len())]),
     );
+    harness.shutdown().await;
 }
 // =====================================================================
 // Tier 2 — full non-archive → confirm → activation flow
@@ -2278,6 +2280,7 @@ async fn tier2_shard_coverage_reaches_archive_materializer() {
         "worker prover must receive a non-zero reward (got {balance})"
     );
     eprintln!("worker prover reward balance: {balance}");
+    workers.shutdown().await;
 }
 
 /// Self-coverage composite-topology test: a node running both the
