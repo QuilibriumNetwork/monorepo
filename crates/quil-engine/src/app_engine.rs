@@ -4827,7 +4827,6 @@ impl StorageEpochCheck {
             shard.to_vec(),
             quil_store::replica_store::ReplicaStore::new(kv),
         );
-        let replicas_for_hold = replicas.clone();
         let crdt = self.hypergraph.clone();
         // This seat's part of the member's epoch proof goes to the node, which
         // proves it with the member's other seats (`storage_epoch_batch`),
@@ -4852,21 +4851,32 @@ impl StorageEpochCheck {
         let has_seal = seal.is_some();
         let settle_inputs_present = settle.is_some();
         let settle_alone = attempt > 1 || closing || resend || due.is_some_and(|due| due.alone);
-        if closing && settle_inputs_present && !resend {
+        // The node's collection waits only for what goes in it: not for a
+        // settlement sent alone.
+        let jobs =
+            crate::storage_epoch_batch::part_jobs(has_seal, settle_inputs_present, settle_alone);
+        // A settlement sent alone that failed on a replica its store does
+        // not hold, unchanged since, would fail again (2026-12-02: one
+        // seat's warned every few frames for hours). The one place whether
+        // a part is held is decided, before it is warned of or noted as
+        // sent: a held part is neither. Its lines say what `held` is.
+        let sent_alone =
+            |part: &crate::storage_epoch_batch::PartJob| !part.seals && !part.announced;
+        let settle_held = jobs.iter().any(sent_alone)
+            && crate::storage_snapshot::settlement_held_for_replica(
+                &replicas, &member, shard, epoch,
+            );
+        if closing && settle_inputs_present && !resend && !settle_held {
             warn!(epoch, attempt, global_frame = global_frame_number, window_end = until,
                 frames_left = until.saturating_sub(global_frame_number), filter = %hex::encode(shard),
                 "storage settlement not recorded near its window's end: sending it alone, apart from its seal. This node's storage \
                  work held it (a seal still being prepared, a restart, or the node waiting for another seat's part), or GLOBAL has \
                  not applied the part sent; GLOBAL withholds the member's storage share (before epoch 1342: kicks it) if none lands by the window's end");
         }
-        // The node's collection waits only for what goes in it: not for a
-        // settlement sent alone.
-        let jobs =
-            crate::storage_epoch_batch::part_jobs(has_seal, settle_inputs_present, settle_alone);
         for part in jobs.iter().filter(|part| part.announced) {
             announce(part.seals, part.settles);
         }
-        if settle_inputs_present {
+        if settle_inputs_present && !settle_held {
             crate::storage_epoch_batch::note_settlement_asked(
                 &member,
                 shard,
@@ -5085,20 +5095,8 @@ impl StorageEpochCheck {
             }
         };
         for part in jobs {
-            // A settlement sent alone that failed on a replica its store
-            // does not hold, unchanged since, would fail again
-            // (2026-12-02: one seat's warned every few frames for hours).
-            // The one place whether a part is held is decided: its lines
-            // say what `held` is.
-            let held = !part.seals && !part.announced;
-            if held
-                && crate::storage_snapshot::settlement_held_for_replica(
-                    &replicas_for_hold,
-                    &member,
-                    shard,
-                    epoch,
-                )
-            {
+            let held = sent_alone(&part);
+            if held && settle_held {
                 continue;
             }
             let job = job.clone();
