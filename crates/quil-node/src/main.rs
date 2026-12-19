@@ -70,6 +70,7 @@ mod clock_retention;
 mod master_node;
 
 mod jemalloc_purge;
+mod jemalloc_retained;
 mod mem_stats;
 mod storage_watch;
 

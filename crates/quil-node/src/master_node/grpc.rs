@@ -2643,6 +2643,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 // wallet scans name two holders.
                 let held = crdt.release_expired_snapshots();
                 let health = db.health();
+                crate::mem_stats::set_store_block_cache(health.block_cache);
                 latency.observe(super::store_latency::Sample {
                     fsync_ms: probe.measure().await,
                     pressure: super::store_latency::Pressure::read(),
