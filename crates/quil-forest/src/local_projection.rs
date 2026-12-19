@@ -3,6 +3,10 @@
 //! The projector sees the committed base and the final batch, never an
 //! execution candidate. Its output cannot write outside its own namespace.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
 use rocksdb::{WriteBatch, DB};
 
 // These bound optional work per publication, independently of retained history.
@@ -155,6 +159,43 @@ impl LocalProjectionBatch {
             }
         }
         true
+    }
+}
+
+/// Lets out at most one line a minute of a condition that can recur at every
+/// write, counting the lines it held back.
+#[derive(Default)]
+pub struct LogBound {
+    /// Milliseconds after [`LogBound::now`]'s first call, plus one, of the
+    /// last line; zero before the first.
+    last: AtomicU64,
+    held: AtomicU64,
+}
+
+impl LogBound {
+    const EVERY_MS: u64 = 60_000;
+
+    fn now() -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+        u64::try_from(elapsed).unwrap_or(u64::MAX - 1) + 1
+    }
+
+    /// The number of lines held back since the last one, when this one may
+    /// go out; `None` when it is held back.
+    pub fn admit(&self) -> Option<u64> {
+        let now = Self::now();
+        let last = self.last.load(Ordering::Relaxed);
+        if (last != 0 && now.saturating_sub(last) < Self::EVERY_MS)
+            || self
+                .last
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            self.held.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(self.held.swap(0, Ordering::Relaxed))
     }
 }
 

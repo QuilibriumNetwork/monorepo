@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use quil_forest::{CoordinatedDb, LocalBatchProjection, LocalProjectionBatch, LocalProjectionRead};
+use quil_forest::{
+    CoordinatedDb, LocalBatchProjection, LocalProjectionBatch, LocalProjectionRead, LogBound,
+};
 use quil_types::error::{QuilError, Result};
 use quil_types::store::SnapshotReadable;
 
@@ -220,7 +222,7 @@ pub(crate) fn configure(db: &CoordinatedDb, enabled: bool) -> Result<()> {
     if repair.len() > 0 {
         db.write(repair).map_err(error)?;
     }
-    db.register_local_projection(Arc::new(CoinProjection))
+    db.register_local_projection(Arc::new(CoinProjection::default()))
         .map_err(error)?;
     if fresh
         || invalid
@@ -616,7 +618,11 @@ pub fn read_page(
     })
 }
 
-struct CoinProjection;
+#[derive(Default)]
+struct CoinProjection {
+    /// Bounds the lines of writes past [`MAX_BATCH_EVENT_BYTES`].
+    work_limits: LogBound,
+}
 
 struct Candidate<'a> {
     key: [u8; 64],
@@ -638,7 +644,7 @@ impl LocalBatchProjection for CoinProjection {
         let mut candidates = BTreeMap::<Vec<u8>, Candidate<'_>>::new();
         let mut reset = false;
         let mut overflow = false;
-        let mut work_limit = false;
+        let mut work_limit = None;
         let mut bytes = 0usize;
         let mut order = 0u32;
         let mut install_requests = BTreeMap::<Vec<u8>, bool>::new();
@@ -734,7 +740,7 @@ impl LocalBatchProjection for CoinProjection {
                         }
                         bytes = bytes.saturating_add(event_bytes(value.len()));
                         if bytes > MAX_BATCH_EVENT_BYTES {
-                            work_limit = true;
+                            work_limit = Some((candidates.len() + 1, bytes));
                             overflow = true;
                             candidates.clear();
                             return;
@@ -768,13 +774,26 @@ impl LocalBatchProjection for CoinProjection {
                 }
             }
         });
-        if work_limit {
-            return Err("coin journal per-write event limit".into());
-        }
         if !parsed {
             // The unread suffix may contain a begin request. Retain the input
             // and invalidate the journal so recovery can replay it.
             return Err("unlistable coin journal input".into());
+        }
+        // Past the limit the write takes the overflow rotation below: every
+        // cursor resets once, and the new epoch is readable at once.
+        if let Some((rows, event_bytes)) = work_limit {
+            if let Some(held_back) = self.work_limits.admit() {
+                tracing::warn!(
+                    rows,
+                    event_bytes,
+                    limit_bytes = MAX_BATCH_EVENT_BYTES,
+                    write_bytes = batch.len(),
+                    held_back,
+                    "One state write held more coin rows than the coin feed records \
+                     per write; every wallet's feed resets and rescans once, missing \
+                     no coin. Nothing to do"
+                );
+            }
         }
         if candidates.is_empty()
             && install_requests.is_empty()

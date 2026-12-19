@@ -561,6 +561,8 @@ pub fn take_all_stores_write_times() -> WriteTimesSample {
 /// general. Execution publication compares these against its own footprint.
 struct WriteLedger {
     projection: Option<Arc<dyn crate::LocalBatchProjection>>,
+    /// Bounds the lines of writes that committed without their projection.
+    projection_failures: crate::LogBound,
     general: WriteStamp,
     disjoint: BTreeMap<&'static [u8], WriteStamp>,
     /// Sequence after the last write that may have written a watched key.
@@ -904,6 +906,7 @@ impl CoordinatedDb {
             db: ManuallyDrop::new(db),
             writes: Mutex::new(WriteLedger {
                 projection: None,
+                projection_failures: crate::LogBound::default(),
                 general: WriteStamp::at(general),
                 disjoint: BTreeMap::new(),
                 // Nothing written before the watch is known to be unwatched.
@@ -1493,10 +1496,27 @@ impl DatabaseWriteGuard<'_> {
                     &mut output,
                 )
             }));
-            if !matches!(projected, Ok(Ok(()))) || !output.append(&mut batch) {
+            let failure = match &projected {
+                Ok(Ok(())) => (!output.append(&mut batch))
+                    .then_some("its output left its namespace or byte limit"),
+                Ok(Err(reason)) => Some(reason.as_str()),
+                Err(_) => Some("the projector panicked"),
+            };
+            if let Some(reason) = failure {
                 // Never commit a state change with an apparently usable feed
                 // cursor when projecting its event failed or panicked.
                 batch.put(crate::local_projection_invalid_key(namespace), b"1");
+                if let Some(held_back) = self.ledger.projection_failures.admit() {
+                    tracing::warn!(
+                        namespace = %String::from_utf8_lossy(namespace),
+                        reason = %reason.chars().take(200).collect::<String>(),
+                        held_back,
+                        "A state write committed without its local feed records; \
+                         the feed's readers get a reset and rescan once, missing \
+                         nothing, and the next write rebuilds it. Nothing to do \
+                         unless this repeats at every write"
+                    );
+                }
             }
         }
         // Keys are listed only for a journal someone reads, or a capture.
