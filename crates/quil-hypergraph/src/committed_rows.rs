@@ -80,8 +80,8 @@ pub struct CommittedRowStats {
     /// nonempty rows.
     pub emptied_in_commit: u64,
     /// Sampled answers a store read contradicted once a watched write had
-    /// landed since the answer, which the read may have seen: every row
-    /// was dropped.
+    /// landed since the answer, which the read may have seen: no row was
+    /// dropped for it.
     pub raced: u64,
     /// Commits whose watched writes the rows could not account for (more
     /// than one batch, a range deletion, another database, a key no row
@@ -418,10 +418,14 @@ impl CommittedRows {
         }
     }
 
-    /// A sampled answer, given at `answered`, and the store disagree. When
-    /// a watched write had landed since the state the answer was given in,
-    /// the store read saw it and the answer did not: the rows are dropped.
-    /// Otherwise the rows were wrong: they never answer again.
+    /// A sampled answer, given at `answered`, and the store disagree. While
+    /// the store stands where the rows hold and they still hold at the
+    /// answer's sequence (a snapshot's may lie below, in an interval only
+    /// old-version deletes extended), the store read saw what the answer
+    /// did: the rows were wrong, and never answer again. Otherwise a watched
+    /// write landed since, which the read may have seen: no verdict, and the
+    /// rows stay, as [`Self::current`] or the commit that wrote it already
+    /// keeps them only where they hold.
     pub(crate) fn mismatch(&self, answered: Ticket, phase: usize, address: &[u8; 32]) {
         // Exact under the write barrier: every landed write has counted.
         let watched = self
@@ -431,12 +435,12 @@ impl CommittedRows {
             .and_then(|guard| guard.watched_write_sequence());
         let mut state = self.lock();
         state.stats.verified += 1;
-        state.clear();
-        if watched != Some(answered.valid_at) {
+        if watched != Some(state.valid_at) || !state.covers(answered.valid_at) {
             state.stats.raced += 1;
             return;
         }
         state.stats.mismatches += 1;
+        state.clear();
         drop(state);
         self.disable(phase, address);
     }
@@ -1640,7 +1644,7 @@ mod tests {
             Lookup::Miss(_) => panic!("unanswered"),
         };
         // A write that landed after the answer explains the difference: the
-        // rows are dropped and still kept afterwards.
+        // write drops the rows, which are still kept afterwards.
         rows.fill(ticket(&rows, 0, &A), 0, &A, Some(b"a"));
         let before = answered(&rows);
         db.put(key(0, &A), b"theirs").unwrap();
