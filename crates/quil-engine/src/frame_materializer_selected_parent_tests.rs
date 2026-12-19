@@ -3920,6 +3920,38 @@ fn a_leader_drops_a_message_no_block_carries() {
     );
 }
 
+/// Sent again after a leader dropped it, a message no block carries enters
+/// no block and leaves the mempool again; a GLOBAL collector, which keeps
+/// class shares, refuses it.
+#[test]
+fn a_message_no_block_carries_sent_again_enters_no_block() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    let rig = Rig::new();
+    let raw = empty_requests(crate::frame_bound::MAX_GLOBAL_FRAME_ITEMS);
+    assert!(rig.collector.add_message(1, raw.clone()));
+    propose_on_genesis(&rig);
+    rig.collector.add_message(1, raw.clone());
+    let state = rig
+        .leader
+        .prove_next_state(1, &[], 0, &rig.genesis.as_ref().to_vec())
+        .unwrap();
+    let checked = members_check(&state);
+    assert!(
+        checked.is_ok(),
+        "RESENT-BLOCK-REFUSED: the leader proposed a block every member refuses: {checked:?}"
+    );
+    assert_eq!(
+        rig.collector.total_pending(),
+        0,
+        "RESENT-KEPT: a message no block carries stayed in the mempool"
+    );
+    rig.collector.set_class_shares();
+    assert!(
+        !rig.collector.add_message(1, raw),
+        "RESENT-HELD: a GLOBAL collector held a message no block carries"
+    );
+}
+
 /// Of two bundles that fit a block each but not together (past the 65,536
 /// requests a follower takes over gossip), a leader over the public
 /// mempool carries the first and keeps the second pending: once a frame
@@ -3941,7 +3973,11 @@ fn a_leader_defers_what_its_block_has_no_room_for() {
         carried[0] == first || carried[0] == second,
         "the proposal carries a bundle as it was sent, byte for byte"
     );
-    assert_eq!(rig.collector.total_pending(), 2, "the second stays pending");
+    assert_eq!(
+        rig.collector.total_pending(),
+        2,
+        "LEADER-DEFERRED-DROPPED: the second bundle did not stay pending"
+    );
     rig.collector.mark_finalized(&carried);
     let rest = if carried[0] == first { second } else { first };
     assert_eq!(
