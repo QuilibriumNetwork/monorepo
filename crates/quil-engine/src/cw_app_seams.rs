@@ -187,8 +187,12 @@ fn encode_app_frame(frame: &AppShardFrame) -> Vec<u8> {
 
 /// A frame past the bundles and requests, or storage openings, a frame
 /// may carry (`frame_bound`) is refused unread: no member votes for one, as no
-/// follower or archive takes it.
+/// follower or archive takes it. A seal, held and notarized beside data
+/// frames, is none and no refusal: it is neither counted nor logged.
 pub(crate) fn decode_app_frame(bytes: &[u8]) -> Option<AppShardFrame> {
+    if Seal::is_encoding(bytes) {
+        return None;
+    }
     crate::frame_bound::decode_frame("consensus", bytes)
 }
 
