@@ -3,6 +3,8 @@
 //! without the rule; from it on a header execution refuses moves nothing, and
 //! every hold ends. Built on the reproducers' rig.
 
+use std::sync::Arc;
+
 use quil_consensus::leader_provider::LeaderProvider as _;
 use quil_engine::global_finalization::{FinalizationStep, GlobalFinalizationPipeline};
 use quil_execution::{
@@ -15,7 +17,7 @@ use quil_types::{
 };
 
 use super::{
-    fh_r1_tests::{single, Rig},
+    fh_r1_tests::{single, Rig, StubFrameProver},
     fh_r2_tests::{executed_tip, malformed_report, named, report, reporting, StrictVouch},
 };
 
@@ -349,12 +351,17 @@ fn a_hold_starts_at_the_frame() {
 /// An archive whose GLOBAL frame 4 held shard frame 3 and then accepted it:
 /// the shard is at frame 2, every body through 3 held.
 fn holding_an_accepted_header() -> Archive {
+    holding_an_accepted_header_behind(&[])
+}
+
+/// The same, with `others` before the shard's headers in GLOBAL frame 4.
+fn holding_an_accepted_header_behind(others: &[FrameHeader]) -> Archive {
     let mut archive = Archive::of(Rig::new());
     let first = reporting(&archive.rig, 1, &[0x33; 32], report(0x11, 5, 1));
     let second = reporting(&archive.rig, 2, &named(&first), report(0x11, 6, 2));
     let stale = reporting(&archive.rig, 3, &named(&second), report(0x11, 5, 3));
     archive.publish(&[first]);
-    archive.publish(&[second, stale]);
+    archive.publish(&[others, &[second, stale]].concat());
     assert_eq!(
         (executed_tip(&archive.rig), archive.rig.height()),
         (Some(3), 2),
@@ -465,4 +472,87 @@ fn a_hold_waits_for_an_anchor_a_state_jump_skipped() {
     let ready = (rig.hook)(&next);
     assert!(matches!(ready, Ok(true)), "jump: the wait ends: {ready:?}");
     assert_eq!(rig.height(), 3, "jump: and the held header moves the shard");
+}
+
+/// A header whose address is shorter than any shard's, which GLOBAL execution
+/// skips, in the frame that holds another shard's header. Reading its
+/// certificate fails the same way on every retry, so it must cost only
+/// itself: the next GLOBAL frame publishes and the held header moves its shard.
+#[test]
+fn a_header_with_a_short_address_does_not_stop_the_release() {
+    let _strict = StrictVouch::from(0);
+    let short = Rig::legacy().certified_as(1, 2, vec![0x33; 32], |header| {
+        header.address = vec![0x68; 8];
+        header.accumulator = report(0x11, 5, 1);
+    });
+    let mut archive = holding_an_accepted_header_behind(&[short]);
+    let next = archive.next(&[]);
+    let ready = (archive.rig.hook)(&next);
+    assert!(
+        matches!(ready, Ok(true)),
+        "short address: the header must not stop the release: {ready:?}"
+    );
+    assert_eq!(
+        archive.rig.height(),
+        3,
+        "short address: the held header of the other shard must be released"
+    );
+    archive.execute(&next);
+}
+
+/// A store that cannot read a held header's session says nothing about the
+/// header: the pass stops, the hold stays, and the retry ends it.
+#[test]
+fn a_store_read_error_stops_the_release_until_the_retry() {
+    let _strict = StrictVouch::from(0);
+    let archive = holding_an_accepted_header();
+    let rig = &archive.rig;
+    let id = rig.session.id().unwrap();
+    let tip = handoff::session_tip(&HypergraphState::new(rig.crdt.clone()), &id)
+        .unwrap()
+        .unwrap();
+    // The same session and tip in a store whose reads can be made to fail.
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        store.clone(),
+        Arc::new(quil_tries::ShaInclusionProver),
+    ));
+    let state = HypergraphState::new(crdt.clone());
+    handoff::initialize(&state, 0, &rig.session).unwrap();
+    handoff::record_session_tip(&state, 4, &id, &tip).unwrap();
+    state.commit().unwrap();
+    crdt.commit(4).unwrap();
+    let hook = super::sequenced_ingest_hook(
+        rig.ingest.clone(),
+        crdt,
+        Arc::new(StubFrameProver),
+        rig.registry.clone(),
+        rig.clock.clone(),
+        rig.wanted.clone(),
+    );
+    let next = archive.next(&[]);
+    store.fail_vertex_reads(Some("adds"));
+    for _ in 0..2 {
+        let ready = hook(&next);
+        assert!(
+            matches!(&ready, Err(error) if error.is_execution_unavailable()),
+            "store: an unreadable session must stop the pass: {ready:?}"
+        );
+        assert_eq!(
+            rig.height(),
+            2,
+            "store: the shard holds at frame 2 meanwhile"
+        );
+    }
+    store.fail_vertex_reads(None);
+    let ready = hook(&next);
+    assert!(
+        matches!(ready, Ok(true)),
+        "store: the retry ends it: {ready:?}"
+    );
+    assert_eq!(
+        rig.height(),
+        3,
+        "store: and the held header moves the shard"
+    );
 }

@@ -2971,7 +2971,9 @@ fn held_reports(
 
 /// The authorized session whose certificate `op` carries, read as history:
 /// its session may have sealed since. `None` for a legacy certificate, and
-/// for one that does not verify.
+/// for a header that does not verify, whatever is wrong with it: a pass over
+/// a frame's headers goes on. An error is this node's, its state unavailable
+/// or unreadable, and ends the pass until a retry.
 fn certifying_session(
     state: &quil_execution::hypergraph_state::HypergraphState,
     op: &quil_execution::global_intrinsic::frame_header::FrameHeader,
@@ -2982,17 +2984,20 @@ fn certifying_session(
     else {
         return Ok(None);
     };
-    let claim = frames::FrameClaim {
-        filter: &op.address,
-        frame: op.frame_number,
-        view: op.rank,
-        parent: &op.parent_selector,
-        digest: quil_crypto::poseidon::hash_bytes_to_32(&op.output)?,
-    };
-    match frames::verify_history(state, &claim, certificate) {
+    let verified = quil_crypto::poseidon::hash_bytes_to_32(&op.output).and_then(|digest| {
+        let claim = frames::FrameClaim {
+            filter: &op.address,
+            frame: op.frame_number,
+            view: op.rank,
+            parent: &op.parent_selector,
+            digest,
+        };
+        frames::verify_history(state, &claim, certificate)
+    });
+    match verified {
         Ok(verified) => Ok(verified.map(|verified| verified.session)),
-        Err(quil_types::error::QuilError::InvalidSignature(_)) => Ok(None),
-        Err(error) => Err(error),
+        Err(error) if error.is_execution_unavailable() => Err(error),
+        Err(_) => Ok(None),
     }
 }
 
