@@ -2755,13 +2755,25 @@ mod tests {
         (info, prover)
     }
 
-    /// A reader over `records`, whose provers the registry holds.
+    /// A devnet reader over `records`, whose provers the registry holds.
     fn reader_of(
         records: Vec<(
             quil_p2p::CanonicalPeerInfo,
             quil_types::consensus::ProverInfo,
         )>,
         pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    ) -> PeerCoinReader {
+        reader_on(records, pool, 1)
+    }
+
+    /// [`reader_of`] on `network`.
+    fn reader_on(
+        records: Vec<(
+            quil_p2p::CanonicalPeerInfo,
+            quil_types::consensus::ProverInfo,
+        )>,
+        pool: Arc<quil_rpc::ArchiveEndpointPool>,
+        network: u8,
     ) -> PeerCoinReader {
         let (cache, provers): (HashMap<_, _>, Vec<_>) = records
             .into_iter()
@@ -2771,7 +2783,7 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(cache)),
             pool,
             vec![0; 32],
-            1,
+            network,
         )
         .with_prover_registry(Arc::new(
             quil_engine::test_support::TestProverRegistry::with_provers(provers),
@@ -2899,6 +2911,46 @@ mod tests {
         assert_eq!(
             addrs(reader.covering_endpoints(&domain)),
             vec!["10.0.0.1:8340"]
+        );
+    }
+
+    /// On mainnet a covering peer is dialed only at an IP address its
+    /// signed record names: a DNS name resolves at dial time, past the
+    /// address rule, so a record naming `localhost` would point the read at
+    /// the node's own host. A devnet, whose containers announce DNS names,
+    /// still dials them.
+    #[test]
+    fn a_mainnet_covering_peer_is_not_dialed_at_a_dns_name() {
+        let domain = [0xAB; 32];
+        let root = domain.to_vec();
+        let named = [
+            "/dns4/localhost/tcp/8340",
+            "/dns6/localhost/tcp/8341",
+            "/dns/localhost/tcp/8342",
+            "/ip4/8.8.8.8/tcp/8340",
+        ];
+        let record = || {
+            let (mut info, prover) = registered(1, from_ref(&root), from_ref(&root), "8.8.8.8");
+            info.reachability[0].stream_multiaddrs = named.map(String::from).to_vec();
+            vec![(info, prover)]
+        };
+        let mut dialed = addrs(reader_on(record(), no_archives(), 0).covering_endpoints(&domain));
+        dialed.sort();
+        assert_eq!(
+            dialed,
+            vec!["8.8.8.8:8340"],
+            "a mainnet read dialed a DNS name a peer named"
+        );
+        let mut dialed = addrs(reader_on(record(), no_archives(), 1).covering_endpoints(&domain));
+        dialed.sort();
+        assert_eq!(
+            dialed,
+            vec![
+                "8.8.8.8:8340",
+                "localhost:8340",
+                "localhost:8341",
+                "localhost:8342"
+            ]
         );
     }
 

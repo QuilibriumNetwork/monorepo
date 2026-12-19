@@ -213,8 +213,9 @@ mod tests {
 
     /// On mainnet an archive address is kept only when globally routable,
     /// by the mesh's rule: documentation, shared (carrier-grade NAT),
-    /// benchmarking and reserved ranges and an IPv4-mapped private address
-    /// are dropped; another network keeps them.
+    /// benchmarking and reserved ranges, an IPv6 address embedding a
+    /// private IPv4 one and IPv6 documentation are dropped; another network
+    /// keeps them.
     #[test]
     fn a_mainnet_archive_address_must_be_globally_routable() {
         for unroutable in [
@@ -223,6 +224,10 @@ mod tests {
             "/ip4/198.18.0.1/tcp/8340",
             "/ip4/240.0.0.1/tcp/8340",
             "/ip6/::ffff:10.0.0.1/tcp/8340",
+            "/ip6/::a00:1/tcp/8340",
+            "/ip6/64:ff9b::a00:1/tcp/8340",
+            "/ip6/2002:a00:1::1/tcp/8340",
+            "/ip6/2001:db8::1/tcp/8340",
         ] {
             assert_eq!(
                 archive_multiaddr_to_host_port(unroutable, 0),

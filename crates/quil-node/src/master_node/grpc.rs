@@ -3508,6 +3508,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         current_frame: Arc<quil_engine::current_frame::CurrentFrame>,
         key_store: Arc<dyn quil_types::store::KeyStore>,
         peer_info_lookup: Arc<dyn Fn(&[u8]) -> Vec<String> + Send + Sync>,
+        /// The network id: on mainnet the prover is dialed only at a public
+        /// address.
+        network: u8,
         // The node's FALCON q-prover-key (1281 B) — the `:8340` PQNoise transport
         // identity for the outbound shard-info dial. `ed448_seed` is the legacy
         // Ed448 mTLS seed (57 B), kept only as a last-resort fallback: handing it
@@ -3660,6 +3663,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             use std::collections::HashMap;
             let key_store = self.key_store.clone();
             let peer_info_lookup = self.peer_info_lookup.clone();
+            let network = self.network;
             let clock_store = self.clock_store.clone();
             let shards_store = self.shards_store.clone();
             let archive_pool = self.archive_pool.clone();
@@ -3671,7 +3675,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         let unique_keys: Vec<Vec<u8>> = unique.into_keys().collect();
                         let mut clients: Vec<(quil_rpc::ArchiveClient, Option<SharedArchiveClient>)> = Vec::new();
                         match clock_store.get_latest_global_clock_frame() {
-                            Ok(frame) => match quil_rpc::peer_dial::dial_latest_frame_prover(&frame, key_store, move |peer_id| peer_info_lookup(peer_id), &seed).await {
+                            Ok(frame) => match quil_rpc::peer_dial::dial_latest_frame_prover(&frame, key_store, move |peer_id| peer_info_lookup(peer_id), &seed, network).await {
                                 Ok(c) => clients.push((c, None)),
                                 Err(e) => tracing::debug!(error = %e, "shard info: dial_latest_frame_prover failed"),
                             },
@@ -3949,6 +3953,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             current_frame: current_frame.clone(),
             key_store: key_store.clone() as Arc<dyn quil_types::store::KeyStore>,
             peer_info_lookup,
+            network,
             // Falcon transport identity for the outbound shard-info dial (gated by a
             // transport identity being present, same as the onion dialer / server).
             falcon_signing_key: if mtls_seed.is_some() {

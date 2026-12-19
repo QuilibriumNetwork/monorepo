@@ -10,16 +10,26 @@ use quil_types::store::KeyStore;
 
 use crate::archive_client::{ArchiveClient, ArchiveClientError};
 
+/// The socket address a dial to the latest frame's prover uses among the
+/// stream multiaddrs its PeerInfo names: the first that flattens to a
+/// socket address.
+pub(crate) fn dial_address(candidates: &[String], _network: u8) -> Option<String> {
+    candidates
+        .iter()
+        .find_map(|ma| multiaddr_to_socket_addr(ma))
+}
+
 /// `peer_info_lookup` returns candidate stream multiaddrs for the
-/// given peer id (e.g. `/ip4/10.0.0.1/tcp/8340`). The first that
-/// flattens to a parseable socket address is dialed, and must answer as
-/// the prover's peer: a record cannot name another node's address and
-/// have that node answer for the prover.
+/// given peer id (e.g. `/ip4/203.0.113.7/tcp/8340`); [`dial_address`]
+/// picks the one dialed on `network`, which must answer as the prover's
+/// peer: a record cannot name another node's address and have that node
+/// answer for the prover.
 pub async fn dial_latest_frame_prover<F>(
     frame: &GlobalFrame,
     key_store: Arc<dyn KeyStore>,
     peer_info_lookup: F,
     self_falcon_signing_key: &[u8],
+    network: u8,
 ) -> Result<ArchiveClient>
 where
     F: Fn(&[u8]) -> Vec<String> + Send + Sync,
@@ -58,15 +68,12 @@ where
         )));
     }
 
-    let socket_addr = candidates
-        .iter()
-        .find_map(|ma| multiaddr_to_socket_addr(ma))
-        .ok_or_else(|| {
-            QuilError::Internal(format!(
-                "dial_latest_frame_prover: no parseable stream multiaddrs (had {})",
-                candidates.len()
-            ))
-        })?;
+    let socket_addr = dial_address(&candidates, network).ok_or_else(|| {
+        QuilError::Internal(format!(
+            "dial_latest_frame_prover: no parseable stream multiaddrs (had {})",
+            candidates.len()
+        ))
+    })?;
 
     let peer = quil_p2p::PeerId::from_bytes(&peer_id).map_err(|e| {
         QuilError::Internal(format!("dial_latest_frame_prover: prover peer id: {e}"))
@@ -188,10 +195,13 @@ mod tests {
         format!("/ip4/127.0.0.1/tcp/{port}")
     }
 
-    /// Dials the latest frame's prover, registered with `prover_key`'s
-    /// public key, at an endpoint where a node holding `listener_key`
-    /// answers.
-    async fn dial(prover_key: &[u8], listener_key: Vec<u8>) -> Result<ArchiveClient> {
+    /// A devnet's network id: loopback and private addresses are dialed.
+    const DEVNET: u8 = 1;
+
+    /// Dials the latest frame's prover on `network`, registered with
+    /// `prover_key`'s public key, at an endpoint where a node holding
+    /// `listener_key` answers.
+    async fn dial(prover_key: &[u8], listener_key: Vec<u8>, network: u8) -> Result<ArchiveClient> {
         let endpoint = listener_as(listener_key).await;
         let registry = proto::keys::KeyRegistry {
             prover_key: Some(proto::keys::Bls48581g2PublicKey {
@@ -214,6 +224,7 @@ mod tests {
                 Arc::new(OneRegistry(registry)),
                 lookup,
                 &quil_p2p::generate_falcon_signing_key(),
+                network,
             ),
         )
         .await
@@ -228,14 +239,78 @@ mod tests {
     async fn the_latest_frame_prover_is_dialed_only_as_itself() {
         let prover = quil_p2p::generate_falcon_signing_key();
         let other = quil_p2p::generate_falcon_signing_key();
-        if dial(&prover, other).await.is_ok() {
+        if dial(&prover, other, DEVNET).await.is_ok() {
             panic!(
                 "VULNERABLE: an unpinned dial accepted a node answering with a \
                  different peer's identity as the latest frame's prover"
             );
         }
-        if let Err(error) = dial(&prover, prover.clone()).await {
+        if let Err(error) = dial(&prover, prover.clone(), DEVNET).await {
             panic!("the prover was refused at its own endpoint: {error}");
+        }
+    }
+
+    /// A stream address of each non-public class a prover's PeerInfo can
+    /// name: loopback, private, shared (carrier-grade NAT), link-local,
+    /// unspecified, unique-local, an IPv4-mapped loopback and a NAT64 one
+    /// embedding a private IPv4 address.
+    const NON_PUBLIC: [&str; 12] = [
+        "/ip4/127.0.0.1/tcp/8340",
+        "/ip4/10.0.0.1/tcp/8340",
+        "/ip4/172.16.0.1/tcp/8340",
+        "/ip4/192.168.1.1/tcp/8340",
+        "/ip4/100.64.0.1/tcp/8340",
+        "/ip4/169.254.1.1/tcp/8340",
+        "/ip4/0.0.0.0/tcp/8340",
+        "/ip6/::1/tcp/8340",
+        "/ip6/fd00::1/tcp/8340",
+        "/ip6/fe80::1/tcp/8340",
+        "/ip6/::ffff:127.0.0.1/tcp/8340",
+        "/ip6/64:ff9b::a00:1/tcp/8340",
+    ];
+
+    /// On mainnet the prover is dialed only at a public address its
+    /// PeerInfo names: a non-public one ahead of it is skipped, and one
+    /// naming only non-public addresses is not dialed; a devnet dials its
+    /// first address, whatever its range.
+    #[test]
+    fn a_mainnet_prover_is_dialed_only_at_a_public_address() {
+        for public in ["/ip4/8.8.8.8/tcp/8340", "/ip6/2606:4700::1111/tcp/8340"] {
+            let expected = multiaddr_to_socket_addr(public);
+            for private in NON_PUBLIC {
+                assert_eq!(
+                    dial_address(&[private.to_string()], 0),
+                    None,
+                    "a mainnet dial reached a non-public address: {private}"
+                );
+                let both = [private.to_string(), public.to_string()];
+                assert_eq!(
+                    dial_address(&both, 0),
+                    expected,
+                    "a mainnet dial reached a non-public address: {private} before {public}"
+                );
+                // The unspecified address names no host, also on a devnet.
+                let devnet = if private.starts_with("/ip4/0.0.0.0/") {
+                    public
+                } else {
+                    private
+                };
+                assert_eq!(
+                    dial_address(&both, DEVNET),
+                    multiaddr_to_socket_addr(devnet),
+                    "a devnet skipped {private}"
+                );
+            }
+        }
+    }
+
+    /// On mainnet a prover whose PeerInfo names a loopback endpoint is not
+    /// dialed, even where its own node answers there.
+    #[tokio::test]
+    async fn a_mainnet_prover_at_a_loopback_endpoint_is_not_dialed() {
+        let prover = quil_p2p::generate_falcon_signing_key();
+        if dial(&prover, prover.clone(), 0).await.is_ok() {
+            panic!("a mainnet dial reached a non-public address: the prover's loopback endpoint");
         }
     }
 }

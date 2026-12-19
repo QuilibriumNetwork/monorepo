@@ -3290,6 +3290,14 @@ mod tests {
         )));
         assert!(routable("/ip6/2606:4700::1111/tcp/8336"));
         assert!(routable("/ip4/100.128.0.1/tcp/8336"));
+        // 6to4 embedding a public IPv4 address.
+        assert!(routable("/ip6/2002:808:808::1/tcp/8336"));
+        // Global unicast next to the special ranges refused below.
+        assert!(routable("/ip6/2001:4860::8888/tcp/8336"));
+        assert!(routable("/ip6/2001:db9::1/tcp/8336"));
+        assert!(routable("/ip6/2a00:1450::1/tcp/8336"));
+        assert!(routable("/ip6/2400:cb00::1/tcp/8336"));
+        assert!(routable("/ip4/192.88.98.1/tcp/8336"));
     }
 
     /// Only an alert of exactly the canonical layout is forwarded; trailing
@@ -3314,9 +3322,54 @@ mod tests {
         assert_eq!(global_alert_verdict(truncated, true), Reject);
     }
 
-    /// Local, shared, reserved and mapped-local addresses are not.
+    /// Local, shared, reserved and mapped-local addresses are not, nor is
+    /// an IPv6 address outside global unicast (2000::/3), one embedding an
+    /// IPv4 address the network cannot judge or that is not routable
+    /// (IPv4-compatible, IPv4-translated, NAT64 even with a public IPv4
+    /// address, Teredo, 6to4 with a private one) or one of the special
+    /// ranges inside 2000::/3.
     #[test]
     fn local_shared_and_reserved_addresses_are_not_routable() {
+        let mut unroutable = vec![
+            // 6to4 relay anycast, 192.88.99.0/24.
+            "/ip4/192.88.99.1/tcp/8336",
+            // IPv4-compatible, ::/96.
+            "/ip6/::127.0.0.1/tcp/8336",
+            "/ip6/::a00:1/tcp/8336",
+            "/ip6/::808:808/tcp/8336",
+            // IPv4-translated, ::ffff:0:0:0/96.
+            "/ip6/::ffff:0:a00:1/tcp/8336",
+            // NAT64, 64:ff9b::/96 and 64:ff9b:1::/48.
+            "/ip6/64:ff9b::a00:1/tcp/8336",
+            "/ip6/64:ff9b::808:808/tcp/8336",
+            "/ip6/64:ff9b:1::1/tcp/8336",
+            // Discard-only, 100::/64.
+            "/ip6/100::1/tcp/8336",
+            // 6to4 embedding a private IPv4 address.
+            "/ip6/2002:a00:1::1/tcp/8336",
+            "/ip6/2002:7f00:1::1/tcp/8336",
+            // Teredo, 2001::/32.
+            "/ip6/2001::1/tcp/8336",
+            // Benchmarking, 2001:2::/48.
+            "/ip6/2001:2::1/tcp/8336",
+            // ORCHID, 2001:10::/28, and ORCHIDv2, 2001:20::/28.
+            "/ip6/2001:10::1/tcp/8336",
+            "/ip6/2001:2f::1/tcp/8336",
+            // Documentation, 2001:db8::/32 and 3fff::/20.
+            "/ip6/2001:db8::1/tcp/8336",
+            "/ip6/3fff::1/tcp/8336",
+            // Site-local, fec0::/10, and SRv6 SIDs, 5f00::/16.
+            "/ip6/fec0::1/tcp/8336",
+            "/ip6/5f00::1/tcp/8336",
+            // Outside 2000::/3.
+            "/ip6/4000::1/tcp/8336",
+            "/ip6/1fff::1/tcp/8336",
+        ];
+        unroutable.retain(|addr| routable(addr));
+        assert!(
+            unroutable.is_empty(),
+            "non-global addresses counted as routable: {unroutable:?}"
+        );
         for addr in [
             "/ip4/127.0.0.1/tcp/8337",
             "/ip4/10.0.0.1/tcp/8336",
