@@ -180,6 +180,18 @@ static APP_FRAME_COST: LazyLock<DecodeCost> = LazyLock::new(|| {
         .expect("the embedded descriptors hold the application shard frame")
 });
 
+/// The heap decoding `frame` took, when that is at most `limit`. Its encoding
+/// can be a twelfth of it: an empty element of a repeated field is two bytes
+/// encoded and a `Vec` decoded. Encodes the frame to count it, but not one
+/// whose encoding alone is past `limit`.
+pub(crate) fn decoded_within(frame: &AppShardFrame, limit: u64) -> Option<u64> {
+    use prost::Message as _;
+    if frame.encoded_len() as u64 > limit {
+        return None;
+    }
+    APP_FRAME_COST.bytes(&frame.encode_to_vec(), limit).ok()
+}
+
 /// What a frame or bundle carries, counted from its encoding.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FrameItems {

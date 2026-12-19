@@ -925,6 +925,32 @@ async fn an_archive_advances_through_a_run_larger_than_it_holds() {
     );
 }
 
+/// A frame without a certificate counts as recovered from an endpoint only
+/// with the certified frame that makes it final. On its own the endpoint may
+/// have made it up, so the fetch asks the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_frame_without_a_certificate_is_not_recovered() {
+    use crate::archive_ingest::{admit_fetched, prepare_gap_fetched, FetchedFrames};
+    let LargeRun { frames, ingest, .. } = large_run(10, |_| {});
+    let (validator, verifier) = (ingest.validator(), ingest.verifier());
+    let ingest = std::sync::Mutex::new(ingest);
+    let offered = |number: u64| frames.get((number - 95) as usize).cloned();
+    let (run, prepared) = prepare_gap_fetched(&validator, frames[0].clone(), |number| {
+        let child = offered(number);
+        async move { child }
+    })
+    .await;
+    prepared.unwrap();
+    assert_eq!(run, frames);
+    let admit = |run| admit_fetched(&ingest, &verifier, &[8; 32], run);
+    assert_eq!(admit(run[..1].to_vec()), FetchedFrames::Held);
+    assert_eq!(
+        admit(run),
+        FetchedFrames::Admitted,
+        "its certified descendant came with it"
+    );
+}
+
 /// The frames an endpoint serves above the one asked for prepare as a run,
 /// but one between fails verification: the frame waits for its certified
 /// descendant, and another endpoint may serve the run whole.

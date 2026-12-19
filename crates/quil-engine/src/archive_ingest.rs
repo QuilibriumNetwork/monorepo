@@ -39,8 +39,10 @@ use crate::frame_validator::BlsAppFrameValidator;
 use crate::leader_provider::ShardBodyNeed;
 use crate::missing_frames::{self, Outcome};
 
+mod held_frames;
 mod session_links;
 
+use held_frames::HeldFrames;
 use session_links::{Link, Links, Published, Verdict, ViewError};
 
 /// Warn with the `attempts` a [`crate::bounded_warn::due`] line counts, or
@@ -91,8 +93,8 @@ pub struct ArchiveAppShardIngest {
     /// without this ingest.
     held_bodies: HeldBodies,
     /// Validated frames without a certificate, waiting for a certified
-    /// descendant to link to them: address → ((frame, identity) → frame).
-    held: HashMap<Vec<u8>, std::collections::BTreeMap<(u64, [u8; 32]), AppShardFrame>>,
+    /// descendant to link to them.
+    held: HeldFrames,
     /// Global clock frames, for the certified world-state size app frames price from.
     clock_store: Arc<dyn quil_types::store::ClockStore>,
     /// Where to ask for a frame this archive is missing: `(shard filter, frame)`.
@@ -270,8 +272,7 @@ const GAP_WINDOW: u64 = 32;
 const PREFETCH_DEPTH: u64 = 64;
 const _: () = assert!(PREFETCH_DEPTH < MAX_BUFFERED_FRAMES_PER_SHARD as u64);
 /// Frames without a certificate held per shard until a certified descendant
-/// links to them. Keyed by output identity, so a well-formed impostor cannot
-/// displace the real frame at the same height.
+/// links to them. [`HeldFrames`] bounds what they take decoded too.
 const MAX_HELD_FRAMES_PER_SHARD: usize = 32;
 /// Frames of one shard that wait for GLOBAL execution to reach their anchor
 /// ([`ArchiveAppShardIngest::await_execution`]). Past it the farthest frame is
@@ -885,7 +886,7 @@ impl ArchiveAppShardIngest {
             stored: HashMap::new(),
             stored_runs: HashMap::new(),
             held_run_end: HashMap::new(),
-            held: HashMap::new(),
+            held: HeldFrames::default(),
             gap_requests: None,
             prefetch_requests: None,
             requested: HashMap::new(),
@@ -1445,8 +1446,7 @@ impl ArchiveAppShardIngest {
         self.tracked.refresh_if_due();
         self.tracked.report_ignored();
         self.expire_anchor_waits();
-        let holding: Vec<_> = self.held.keys().cloned().collect();
-        for address in holding {
+        for address in self.held.addresses() {
             self.serve_committed_held(&address);
         }
         self.take_missing_frame_reports();
@@ -1611,21 +1611,11 @@ impl ArchiveAppShardIngest {
             let Ok(identity) = quil_crypto::poseidon::hash_bytes_to_32(&header.output) else {
                 return;
             };
-            let held = self.held.entry(address.to_vec()).or_default();
-            held.insert((number, identity), frame);
-            let mut evicted = Vec::new();
-            while held.len() > MAX_HELD_FRAMES_PER_SHARD {
-                let Some(farthest) = held.keys().next_back().copied() else {
-                    break;
-                };
-                held.remove(&farthest);
-                evicted.push(farthest.0);
-            }
-            for number in evicted {
-                self.unhold(address, number);
+            for (address, number) in self.held.insert(address, (number, identity), frame) {
+                self.unhold(&address, number);
                 // Voters may have counted the evicted one as the copy there.
-                if let Some(copy) = self.held_copy(address, number) {
-                    self.held_bodies.renote_copy(address, number, copy);
+                if let Some(copy) = self.held_copy(&address, number) {
+                    self.held_bodies.renote_copy(&address, number, copy);
                 }
             }
             return;
@@ -1645,13 +1635,11 @@ impl ArchiveAppShardIngest {
     ) -> Vec<(u64, AppShardFrame)> {
         use crate::frame_validator::app_frame_links_to_child;
         let mut authenticated = Vec::new();
-        let Some(held) = self.held.get_mut(address) else {
-            return authenticated;
-        };
         while child.frame_number > 0 {
             let below = child.frame_number - 1;
-            let parent = held
-                .range((below, [0; 32])..=(below, [0xff; 32]))
+            let parent = self
+                .held
+                .at(address, below)
                 .find(|(_, parent)| {
                     parent
                         .header
@@ -1660,7 +1648,7 @@ impl ArchiveAppShardIngest {
                 })
                 .map(|(key, _)| *key);
             let Some(key) = parent else { break };
-            let parent = held.remove(&key).expect("found above");
+            let parent = self.held.remove(address, &key).expect("found above");
             child = parent.header.clone().expect("held frames have headers");
             authenticated.push((below, parent));
         }
@@ -1857,7 +1845,7 @@ impl ArchiveAppShardIngest {
     fn holds_body(&self, address: &[u8], number: u64, committed: &CommittedOnce) -> bool {
         self.body_held(address, number)
             || self.stored_run_end(address, number).is_some()
-            || self.committed_held(address, number, committed).is_some()
+            || self.committed_key(address, number, committed).is_some()
     }
 
     /// The highest frame of `address` through which every body above
@@ -1892,13 +1880,8 @@ impl ArchiveAppShardIngest {
         self.held_run_end.insert(address.to_vec(), through);
         // The held frame GLOBAL committed is the copy at its number, for
         // voters as for sequenced ingest, whatever else is held there.
-        let mut numbers: Vec<u64> = self
-            .held
-            .get(address)
-            .map(|held| held.keys().map(|&(number, _)| number).collect())
-            .unwrap_or_default();
+        let mut numbers = self.held.numbers(address);
         numbers.retain(|&number| number > cursor && number <= through);
-        numbers.dedup();
         for number in numbers {
             if let Some(frame) = self.committed_held(address, number, committed) {
                 self.held_bodies.note_copy(address, number, &frame, true);
@@ -1947,21 +1930,14 @@ impl ArchiveAppShardIngest {
     /// stays held: serving it neither buffers nor materializes it, which
     /// only a certified child or GLOBAL's sequencing does.
     fn serve_committed_held(&self, address: &[u8]) {
-        let Some(held) = self.held.get(address) else {
-            return;
-        };
         let committed = self.committed_once();
         let Some(Ok(Some(tip))) =
             committed.read(|view| crate::app_handoff::committed_tip_in(view, address))
         else {
             return;
         };
-        let at_tip = |identity: [u8; 32]| held.contains_key(&(tip, identity));
-        if held
-            .range((tip, [0; 32])..=(tip, [0xff; 32]))
-            .next()
-            .is_none()
-        {
+        let at_tip = |identity: [u8; 32]| self.held.get(address, &(tip, identity)).is_some();
+        if !self.is_held(address, tip) {
             return;
         }
         let served = self
@@ -1978,7 +1954,7 @@ impl ArchiveAppShardIngest {
         else {
             return;
         };
-        let Some(frame) = held.get(&(tip, digest)) else {
+        let Some(frame) = self.held.get(address, &(tip, digest)) else {
             return;
         };
         self.store_for_serving(frame);
@@ -3517,9 +3493,11 @@ impl ArchiveAppShardIngest {
         let waiting = !reached && through != u64::MAX;
         if missing && (ahead > 0 || waiting) {
             // A frame already held without a certificate needs its certified
-            // descendant, not itself: ask for the first frame above the run.
+            // descendant, not itself: ask for the first frame above the run,
+            // unless the held copy is doubted ([`Self::held_suffices`]).
             let mut wanted = next_needed;
-            while self.is_held(address, wanted) {
+            let committed = self.committed_once();
+            while self.held_suffices(address, wanted, u64::MAX, waiting, &committed) {
                 wanted += 1;
             }
             // While a GLOBAL frame waits, every missing frame it needs is asked
@@ -3557,7 +3535,7 @@ impl ArchiveAppShardIngest {
                 crate::inclusion_summary::note_gap(address, next_needed, requested);
             }
             if let Some(waited_secs) = self.gap_lines.due(address, next_needed) {
-                let skipped = self.skipped_asks(address, next_needed..=upto);
+                let skipped = self.skipped_asks(address, next_needed..=upto, waiting);
                 info!(address = %hex::encode(address), missing_from = next_needed, asked_from = wanted, upto,
                     named_missing = named_missing.unwrap_or(0),
                     requested, buffered_ahead = ahead, global_frame = global_frame.unwrap_or(0), waited_secs,
@@ -3581,12 +3559,7 @@ impl ArchiveAppShardIngest {
         // Bound the buffer to frames still ahead of us. An outstanding request
         // stays: a GLOBAL frame can need a frame with nothing buffered past it,
         // and advancing the cursor clears it.
-        if let Some(held) = self.held.get_mut(address) {
-            held.retain(|&(frame, _), _| frame > last);
-            if held.is_empty() {
-                self.held.remove(address);
-            }
-        }
+        self.held.remove_through(address, last);
         if let Some(m) = self.buffered.get_mut(address) {
             m.retain(|&f, _| f > last);
             if m.is_empty() {
@@ -3825,9 +3798,7 @@ impl ArchiveAppShardIngest {
     /// Whether the frame of identity `named` is held without a certificate at
     /// `number` of `address`.
     fn holds_named(&self, address: &[u8], number: u64, named: [u8; 32]) -> bool {
-        self.held
-            .get(address)
-            .is_some_and(|held| held.contains_key(&(number, named)))
+        self.held.get(address, &(number, named)).is_some()
     }
 
     /// Buffer the frame of `address` held without a certificate at `number`
@@ -3835,11 +3806,7 @@ impl ArchiveAppShardIngest {
     /// there: that authenticates it as a certified child would. Left held,
     /// every ask skipped it as held, and the frames above it waited for good.
     fn take_held_named(&mut self, address: &[u8], number: u64, named: [u8; 32]) -> bool {
-        let Some(frame) = self
-            .held
-            .get_mut(address)
-            .and_then(|held| held.remove(&(number, named)))
-        else {
+        let Some(frame) = self.held.remove(address, &(number, named)) else {
             return false;
         };
         if let Some(carried) = self
@@ -3859,9 +3826,7 @@ impl ArchiveAppShardIngest {
     /// Forget the frames held without a certificate at `number` of `address`,
     /// none of them the one the chain GLOBAL carries names there.
     fn forget_held(&mut self, address: &[u8], number: u64) {
-        if let Some(held) = self.held.get_mut(address) {
-            held.retain(|&(at, _), _| at != number);
-        }
+        self.held.remove_at(address, number);
     }
 
     /// The copy of frame `number` of `address` this archive would apply
@@ -4054,7 +4019,7 @@ impl ArchiveAppShardIngest {
             || self.buffered.contains_key(address)
             || self.stored.contains_key(address)
             || self.stored_runs.contains_key(address);
-        if known || self.held.contains_key(address) {
+        if known || self.held.holds_any_of(address) {
             // A stored run above counts as held: its frames are admitted
             // again only once GLOBAL sequences them.
             let upto = through.min(number.saturating_add(PREFETCH_DEPTH));
@@ -4077,7 +4042,7 @@ impl ArchiveAppShardIngest {
                 requested,
             );
             if let Some(waited_secs) = self.held_back_lines.due(address, number) {
-                let skipped = self.skipped_asks(address, number..=upto);
+                let skipped = self.skipped_asks(address, number..=upto, false);
                 info!(address = %hex::encode(address), missing_from = number, cursor = last, through,
                     upto, requested, waited_secs, held_uncertified = skipped.held_uncertified,
                     parked_anchor = skipped.parked_anchor, parked_execution = skipped.parked_execution,
@@ -4092,15 +4057,23 @@ impl ArchiveAppShardIngest {
     }
 
     /// Why frames of `frames` of `address` would not be asked for, for wait
-    /// lines ([`SkippedAsks`]).
-    fn skipped_asks(&self, address: &[u8], frames: RangeInclusive<u64>) -> SkippedAsks {
+    /// lines ([`SkippedAsks`]); `global_waits` as in [`Self::request_frames`].
+    fn skipped_asks(
+        &self,
+        address: &[u8],
+        frames: RangeInclusive<u64>,
+        global_waits: bool,
+    ) -> SkippedAsks {
+        let committed = self.committed_once();
         let parked = |waiting: Option<&BTreeMap<u64, (u64, Instant)>>| {
             waiting.map_or(0, |waiting| waiting.range(frames.clone()).count())
         };
         SkippedAsks {
             held_uncertified: frames
                 .clone()
-                .filter(|&number| self.is_held(address, number))
+                .filter(|&number| {
+                    self.held_suffices(address, number, *frames.end(), global_waits, &committed)
+                })
                 .count(),
             parked_anchor: parked(self.awaiting_anchor.get(address)),
             parked_execution: parked(self.awaiting_execution.get(address)),
@@ -4150,8 +4123,43 @@ impl ArchiveAppShardIngest {
         Ok(requested)
     }
 
-    /// Ask for each frame of `frames` neither buffered nor held, unless it was
-    /// asked for within `interval` (at this priority or above). `urgent` asks
+    /// Whether the copy held without a certificate at `number` of `address`
+    /// keeps that frame from being asked for, in a range of asks ending at
+    /// `last`. A frame above makes an honest copy final, so that one is asked
+    /// for instead. But such a copy needs no signature, so any endpoint asked
+    /// and any peer that gossips can make one up, and it kept the shard's own
+    /// frame from ever being asked for. The frame is asked for all the same:
+    /// - at `last`, since no ask above it can settle the copy;
+    /// - while a GLOBAL frame waits for it (`global_waits`);
+    /// - when the frame above is buffered, or held as the one GLOBAL
+    ///   committed: the copy is still held, so that frame does not link to it.
+    ///
+    /// The copy GLOBAL committed always suffices.
+    fn held_suffices(
+        &self,
+        address: &[u8],
+        number: u64,
+        last: u64,
+        global_waits: bool,
+        committed: &CommittedOnce,
+    ) -> bool {
+        if !self.is_held(address, number) {
+            return false;
+        }
+        let above = number.saturating_add(1);
+        let doubted = global_waits
+            || number == last
+            || self
+                .buffered
+                .get(address)
+                .is_some_and(|buffered| buffered.contains_key(&above))
+            || self.committed_key(address, above, committed).is_some();
+        !doubted || self.committed_key(address, number, committed).is_some()
+    }
+
+    /// Ask for each frame of `frames` neither buffered nor held by a copy that
+    /// suffices ([`Self::held_suffices`]), unless it was asked for within
+    /// `interval` (at this priority or above). `urgent` asks
     /// on `gap_requests`, otherwise on `prefetch_requests`. A full queue
     /// leaves the rest for the next pass.
     /// `global_waits`: a GLOBAL frame waits for these frames, so one parked
@@ -4177,8 +4185,12 @@ impl ArchiveAppShardIngest {
         let mut stored: HashMap<u64, bool> = HashMap::new();
         let mut executed: Option<Option<u64>> = None;
         let mut unparked = false;
+        let committed = self.committed_once();
+        let last = *frames.end();
         for number in frames {
-            if self.body_held(address, number) || self.is_held(address, number) {
+            if self.body_held(address, number)
+                || self.held_suffices(address, number, last, global_waits, &committed)
+            {
                 continue;
             }
             if let Some((anchor, since)) = self
@@ -4285,16 +4297,28 @@ impl ArchiveAppShardIngest {
         number: u64,
         committed: &CommittedOnce,
     ) -> Option<AppShardFrame> {
-        let held = self.held.get(address)?;
-        held.range((number, [0; 32])..=(number, [0xff; 32]))
-            .next()?;
+        let key = self.committed_key(address, number, committed)?;
+        self.held.get(address, &key).cloned()
+    }
+
+    /// The key [`Self::committed_held`]'s frame is held under.
+    fn committed_key(
+        &self,
+        address: &[u8],
+        number: u64,
+        committed: &CommittedOnce,
+    ) -> Option<(u64, [u8; 32])> {
+        if !self.is_held(address, number) {
+            return None;
+        }
         // The head's lookup finds the frames of its own sessions; a frame
         // sealed below a later session's base, the session based there.
         let digest = committed
             .read(|view| crate::app_handoff::committed_or_sealed_digest_in(view, address, number))?
             .ok()
             .flatten()?;
-        held.get(&(number, digest)).cloned()
+        let key = (number, digest);
+        self.held.get(address, &key).map(|_| key)
     }
 
     /// Buffer the frames of `address` held without a certificate, from `next`
@@ -4312,12 +4336,7 @@ impl ArchiveAppShardIngest {
         next: u64,
         committed: &CommittedOnce,
     ) -> usize {
-        let mut numbers: Vec<u64> = self
-            .held
-            .get(address)
-            .map(|held| held.keys().map(|&(number, _)| number).collect())
-            .unwrap_or_default();
-        numbers.dedup();
+        let mut numbers = self.held.numbers(address);
         numbers.retain(|&number| number > next && self.is_held(address, number - 1));
         let mut taken = 0;
         for number in numbers.into_iter().rev() {
@@ -4349,11 +4368,17 @@ impl ArchiveAppShardIngest {
 
     /// Whether a frame `number` of `address` is held without a certificate.
     fn is_held(&self, address: &[u8], number: u64) -> bool {
-        self.held.get(address).is_some_and(|held| {
-            held.range((number, [0; 32])..=(number, [0xff; 32]))
-                .next()
-                .is_some()
-        })
+        self.held.at(address, number).next().is_some()
+    }
+
+    /// Whether a copy of frame `number` of `address` admitted just now
+    /// recovered it: at or below the cursor, or held for proposals
+    /// ([`Self::holds_body`]), and not only waiting for a descendant.
+    fn recovered(&self, address: &[u8], number: u64) -> bool {
+        self.last_materialized
+            .get(address)
+            .is_some_and(|&cursor| number <= cursor)
+            || self.holds_body(address, number, &self.committed_once())
     }
 
     /// The frame `number` of `address`, rebuilt from the certified header the
@@ -6026,6 +6051,10 @@ pub enum FetchedFrames {
     /// ([`FrameCheck::AwaitExecution`]). Not recovered from this endpoint:
     /// another may serve a copy that verifies now.
     AwaitsExecution { anchor: u64, executed: u64 },
+    /// The frame asked for has no certificate, and no frame this archive has
+    /// makes it final. Unless preparing it found its certified descendant,
+    /// this endpoint may have made it up: another may serve the shard's own.
+    Held,
 }
 
 /// Whether the gap fetch asks its next source for a frame after the copy one
@@ -6068,6 +6097,8 @@ pub fn admit_fetched(
 ) -> FetchedFrames {
     let lock = || lock_ingest(ingest);
     let mut outcome = FetchedFrames::Admitted;
+    // The frame asked for, when only a frame after it can make it final.
+    let mut uncertified = None;
     for (index, frame) in frames.into_iter().enumerate() {
         let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
         if let Some(anchor) = verifier.missing_anchor(&frame) {
@@ -6081,7 +6112,12 @@ pub fn admit_fetched(
                     return FetchedFrames::Refused;
                 }
             }
-            FrameCheck::Admit { certified } => lock().admit_verified(frame, certified),
+            FrameCheck::Admit { certified } => {
+                lock().admit_verified(frame, certified);
+                if index == 0 && !certified {
+                    uncertified = Some(number);
+                }
+            }
             FrameCheck::AwaitExecution { anchor, executed } => {
                 lock().await_execution(address, number, anchor, executed);
                 if index == 0 {
@@ -6091,6 +6127,9 @@ pub fn admit_fetched(
             FrameCheck::Refused if index == 0 => return FetchedFrames::Refused,
             FrameCheck::Refused => {}
         }
+    }
+    if uncertified.is_some_and(|number| !lock().recovered(address, number)) {
+        return FetchedFrames::Held;
     }
     outcome
 }
@@ -6120,6 +6159,43 @@ fn has_certificate(frame: &AppShardFrame) -> bool {
         .is_some_and(|signature| !signature.signature.is_empty())
 }
 
+/// Check the header of a frame without a certificate whose body a gap fetch
+/// drops. A missing anchor is this node's lack, not the endpoint's
+/// ([`gap_fetch_asks_next_source`]).
+fn check_dropped(
+    validator: &BlsAppFrameValidator,
+    frame: &AppShardFrame,
+) -> quil_types::error::Result<()> {
+    use quil_types::error::QuilError;
+    if let Some((anchor, _)) = validator.missing_global_anchor(frame) {
+        return Err(QuilError::ExecutionUnavailable(format!(
+            "a frame below the certified descendant is anchored to GLOBAL frame {anchor}, not held"
+        )));
+    }
+    if !validator.validate_linked_without_storage(frame)? {
+        return Err(QuilError::InvalidArgument(
+            "a frame below the certified descendant is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// What [`crate::frame_validator::app_frame_links_to_child`] reads of a
+/// parent, without the rest of its header, which is as large as the peer that
+/// served it chose.
+fn link_of(header: quil_types::proto::global::FrameHeader) -> AppShardFrame {
+    AppShardFrame {
+        header: Some(quil_types::proto::global::FrameHeader {
+            address: header.address,
+            frame_number: header.frame_number,
+            rank: header.rank,
+            output: header.output,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// Prepare the historical storage registrations a gap-fetched frame's
 /// validation needs ([`BlsAppFrameValidator::prepare_storage_history`]),
 /// returning the frames to hand the ingest and whether preparing succeeded.
@@ -6132,6 +6208,15 @@ fn has_certificate(frame: &AppShardFrame) -> bool {
 /// frames only, so the ingest refused such a frame on every retry and never
 /// asked for its descendant: one archive sat at GLOBAL 870,123 for 20 hours
 /// on frames 291–292 of a shard (2026-10-12).
+///
+/// The frames above the one asked for are kept while what they take decoded
+/// fits `MAX_REPLAY_CHAIN_BYTES`, header included, as a replay's chain must.
+/// Past it the header is checked, which is all that authenticates the frames
+/// below, and only what the next frame links to is kept of it ([`link_of`]).
+/// The frame is not handed over: the ingest asks for it on its own, as it
+/// does for any frame it lacks. Refusing the run instead would leave the
+/// archive below a frame it can never prepare. The run was bounded by count
+/// only, so one peer could make each fetch hold 33 frames of any size.
 pub async fn prepare_gap_fetched<F, Fut>(
     validator: &BlsAppFrameValidator,
     frame: AppShardFrame,
@@ -6154,12 +6239,19 @@ where
         return (vec![frame], prepared);
     }
     let mut run = vec![frame];
-    while let Some(parent) = run
-        .last()
+    // The last frame followed, when its body was dropped: its header if
+    // certified, which ends the run, else its link.
+    let mut dropped: Option<AppShardFrame> = None;
+    let mut room = crate::frame_validator::MAX_REPLAY_CHAIN_BYTES as u64;
+    let mut followed = 0;
+    while let Some(parent) = dropped
+        .as_ref()
+        .or(run.last())
         .filter(|frame| !has_certificate(frame))
-        .and_then(|frame| frame.header.clone())
+        .and_then(|frame| frame.header.as_ref())
     {
-        if run.len() > MAX_LINKED_RUN {
+        let number = parent.frame_number + 1;
+        if followed == MAX_LINKED_RUN {
             return (
                 run,
                 Err(QuilError::ExecutionUnavailable(format!(
@@ -6167,33 +6259,53 @@ where
                 ))),
             );
         }
-        let Some(child) = fetch(parent.frame_number + 1).await else {
+        let Some(child) = fetch(number).await else {
             return (
                 run,
                 Err(QuilError::ExecutionUnavailable(format!(
-                    "certified descendant unavailable: frame {} not fetched",
-                    parent.frame_number + 1
+                    "certified descendant unavailable: frame {number} not fetched"
                 ))),
             );
         };
         if !child
             .header
             .as_ref()
-            .is_some_and(|child| crate::frame_validator::app_frame_links_to_child(&parent, child))
+            .is_some_and(|child| crate::frame_validator::app_frame_links_to_child(parent, child))
         {
             return (
                 run,
                 Err(QuilError::InvalidArgument(format!(
-                    "fetched frame {} does not link to frame {}",
-                    parent.frame_number + 1,
-                    parent.frame_number
+                    "fetched frame {number} does not link to the frame below it"
                 ))),
             );
         }
-        run.push(child);
+        followed += 1;
+        if let Some(bytes) = crate::frame_bound::decoded_within(&child, room) {
+            room -= bytes;
+            run.push(child);
+            dropped = None;
+            continue;
+        }
+        let child = AppShardFrame {
+            header: child.header,
+            ..Default::default()
+        };
+        // Its output binds its parent, so it is checked before the rest of its
+        // header goes too.
+        dropped = if has_certificate(&child) {
+            Some(child)
+        } else {
+            if let Err(error) = check_dropped(validator, &child) {
+                return (run, Err(error));
+            }
+            child.header.map(link_of)
+        };
     }
     let prepared = async {
-        let (descendant, linked) = run.split_last().expect("the run holds the fetched frame");
+        let (descendant, linked) = match &dropped {
+            Some(descendant) => (descendant, run.as_slice()),
+            None => run.split_last().expect("the run holds the fetched frame"),
+        };
         if !linked.is_empty() && !validator.validate_certified_without_storage(descendant)? {
             return Err(QuilError::InvalidSignature(
                 "certified descendant of a gap-fetched frame is invalid".into(),
