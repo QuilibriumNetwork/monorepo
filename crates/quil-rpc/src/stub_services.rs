@@ -121,13 +121,10 @@ impl AppShardFrameProvider for ClockStoreAppShardFrameProvider {
         frame_number: u64,
     ) -> Result<Option<global::AppShardFrame>, Status> {
         let clock_store = self.clock_store.clone();
-        // Only a numbered frame of a filter of a shard's length is reported.
-        let report = self
-            .missing
-            .clone()
-            .filter(|_| frame_number != 0 && REPORTED_FILTER_LENGTHS.contains(&filter.len()))
-            .map(|missing| (missing, filter.clone()));
-        let reporting = report.is_some();
+        // Only a numbered frame is counted, and only one of a filter of a
+        // shard's length is reported.
+        let missing = self.missing.as_ref().filter(|_| frame_number != 0);
+        let counted = missing.is_some();
         let read = move || {
             let result = if frame_number == 0 {
                 clock_store.get_latest_shard_clock_frame(&filter)
@@ -135,18 +132,12 @@ impl AppShardFrameProvider for ClockStoreAppShardFrameProvider {
                 clock_store.get_shard_clock_frame(&filter, frame_number, false)
             };
             match result {
-                Ok(frame) => Ok((Some(frame), false)),
-                // A hole only below the latest frame stored for the filter:
-                // frames above it are routine reads of frames not made yet.
-                Err(quil_types::error::QuilError::NotFound(_)) => Ok((
-                    None,
-                    reporting
-                        && clock_store
-                            .get_latest_shard_clock_frame_number(&filter)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|latest| frame_number < latest),
-                )),
+                Ok(frame) => Ok((Some(frame), None, filter)),
+                Err(quil_types::error::QuilError::NotFound(_)) => {
+                    let latest = (counted && REPORTED_FILTER_LENGTHS.contains(&filter.len()))
+                        .then(|| clock_store.get_latest_shard_clock_frame_number(&filter));
+                    Ok((None, latest, filter))
+                }
                 Err(e) => Err(Status::internal(format!(
                     "app-shard frame store read failed: {e}"
                 ))),
@@ -160,11 +151,16 @@ impl AppShardFrameProvider for ClockStoreAppShardFrameProvider {
         } else {
             self.reads.spawn(read).await?
         };
-        let (frame, hole) = task
+        let (frame, latest, filter) = task
             .await
             .map_err(|e| Status::internal(format!("app-shard frame read task failed: {e}")))??;
-        if let Some((missing, filter)) = report.filter(|_| hole) {
-            let _ = missing.try_send((filter, frame_number));
+        if let Some(missing) = missing.filter(|_| frame.is_none()) {
+            quil_engine::missing_frames::answered_without_frame(
+                missing,
+                filter,
+                frame_number,
+                latest,
+            );
         }
         Ok(frame)
     }
@@ -229,7 +225,8 @@ impl AppShardRpcServer {
     /// holds of that filter, so the archive's ingest can recover the body of
     /// one below its cursor: a hole that every node replaying the shard from
     /// archives otherwise stops at for good. A full queue drops the report;
-    /// the peer asks again.
+    /// the peer asks again. Each answer without a frame is counted
+    /// ([`quil_engine::missing_frames`]).
     pub fn reporting_missing_frames(
         clock_store: Arc<dyn ClockStore>,
         missing: tokio::sync::mpsc::Sender<(Vec<u8>, u64)>,

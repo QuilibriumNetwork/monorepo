@@ -54,6 +54,7 @@ pub mod leader_provider;
 pub mod message_collector;
 pub mod message_router;
 pub mod metrics;
+pub mod missing_frames;
 pub mod multi_proof_cache;
 pub mod outage;
 pub mod own_prover_ops;
