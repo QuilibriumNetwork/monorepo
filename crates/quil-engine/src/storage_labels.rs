@@ -104,8 +104,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use quil_crypto::sdr::SdrParams;
-use quil_crypto::storage_hash::{self as hash, Digest};
-use quil_crypto::storage_proof::{LabelSource, Node, NODE_BYTES};
+use quil_crypto::storage_hash::{self as hash, Digest, Kernel};
+use quil_crypto::storage_proof::{
+    LabelSource, Labeller, MerkleCap, Node, Step, Tree, CAP_HEIGHT, NODE_BYTES,
+};
 use quil_forest::storage_health::FsUsage;
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::error::{QuilError, Result};
@@ -636,6 +638,8 @@ pub struct Released {
 #[derive(Clone)]
 pub struct LabelStore {
     params: SdrParams,
+    /// What labels are computed with ([`Self::labelled_by`]).
+    labeller: Option<Labeller>,
     dir: PathBuf,
     space: Arc<dyn Fn(&Path) -> Option<FsUsage> + Send + Sync>,
     disk_floor: fn(u64) -> u64,
@@ -897,6 +901,7 @@ impl LabelStore {
         Self {
             dir,
             params: SdrParams::default(),
+            labeller: None,
             space: Arc::from(space),
             disk_floor,
             pending: Arc::new(Mutex::new(0)),
@@ -1062,6 +1067,24 @@ impl LabelStore {
     }
     pub fn params(&self) -> &SdrParams {
         &self.params
+    }
+
+    /// A view of the store whose labels `labeller` computes: for labelling
+    /// ahead, batched as its reservation knows
+    /// ([`crate::storage_jobs::Reservation::labeller`]).
+    pub(crate) fn labelled_by(&self, labeller: Labeller) -> Self {
+        Self {
+            labeller: Some(labeller),
+            ..self.clone()
+        }
+    }
+
+    /// What its labels are computed with: each alone, as labels due now,
+    /// unless [`Self::labelled_by`] says otherwise.
+    pub(crate) fn labeller(&self) -> Labeller {
+        self.labeller
+            .clone()
+            .unwrap_or_else(|| Labeller::alone(Kernel::detect()))
     }
     fn label_bytes(&self, n: u64) -> u64 {
         n.saturating_mul(((self.params.layers + 1) * NODE_BYTES) as u64)
@@ -2248,6 +2271,24 @@ impl Admitted<'_> {
         self.store.publish_pending(*pending);
     }
 
+    /// `bytes` written are removed again: they are still to write.
+    fn unwrote(&mut self, bytes: u64) {
+        self.remaining += bytes;
+        let mut pending = self.store.pending();
+        *pending = pending.saturating_add(bytes);
+        self.store.publish_pending(*pending);
+    }
+
+    /// Remove every layer written, as wrong: the manifest first and for
+    /// good, so a crash never leaves a wrong layer listed.
+    fn forget_layers(&self, layers_path: &Path) -> std::io::Result<File> {
+        match fs::remove_file(kept_path(&self.dir, self.n)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => File::open(&self.dir)?.sync_all()?,
+        }
+        File::create(layers_path)
+    }
+
     /// [`Self::label_until`], never given up.
     #[cfg(test)]
     pub(crate) fn label(self, params: &SdrParams) -> Result<Labelled> {
@@ -2294,7 +2335,9 @@ impl Admitted<'_> {
     /// says so (`quil_crypto::storage_proof::label_leaf_until`), it keeps its
     /// whole layers for the next attempt at its count, unless it ran out of
     /// room.
-    /// `layers` hears each layer's end with the layers labelled so far.
+    /// `layers` hears each layer's end with the layers labelled so far, 0
+    /// when a wrong label makes the labelling start again: the layers kept
+    /// are then removed at once, a stop after it keeping none of them.
     pub fn label_kept(
         mut self,
         params: &SdrParams,
@@ -2405,8 +2448,89 @@ impl Admitted<'_> {
         // A write that failed stops the labelling: no layer after it is of
         // use.
         let halt = std::cell::Cell::new(false);
-        let labelled = quil_crypto::storage_proof::label_leaf_resume(
-            self.n,
+        let labeller = self.store.labeller();
+        let on_step = &mut |step: Step| {
+            let Step::Layer(index, layer) = step else {
+                on_layers(0);
+                // Out of room, nothing is written any more, but the layers
+                // before are still listed.
+                let writing = writer.take().is_some();
+                if writing || !manifest.layers.is_empty() {
+                    match self.forget_layers(layers_path) {
+                        Ok(file) if writing => {
+                            let chunk = chunk_bytes();
+                            let gate = flush_gate();
+                            writer = Some(ChunkedWriter::new(file, 0, chunk, gate, tally));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            failure = Some(error);
+                            halt.set(true);
+                        }
+                    }
+                    self.unwrote(manifest.layers.len() as u64 * layer_size);
+                    manifest.layers.clear();
+                    whole = 0;
+                }
+                return;
+            };
+            on_layers(index + 1);
+            if writer.is_none() {
+                return;
+            }
+            if let Err(short) = self.room() {
+                // Out of room: the rest is labelled, not written, when
+                // the snapshot needs the labels.
+                shortfall = Some(short);
+                writer = None;
+                refused.set(self.stage == Stage::Ahead);
+                return;
+            }
+            // Synced, then listed: a listed layer is whole on disk. Its
+            // chunks went to disk as they were written; the sync takes
+            // the rest and its size.
+            let written = writer.as_mut().map(|writer| {
+                let digest = write_layer(writer, layer)?;
+                writer.sync(false)?;
+                Ok::<_, std::io::Error>(digest)
+            });
+            match written {
+                Some(Ok(digest)) => {
+                    self.wrote((layer.len() * NODE_BYTES) as u64);
+                    manifest.layers.truncate(index);
+                    manifest.layers.push(digest);
+                    let listed = {
+                        let gate = flush_gate();
+                        let _permit = gate.map(|gate| gate.take(tally));
+                        let started = Instant::now();
+                        let listed = write_manifest(&dir, n, &manifest);
+                        if let Some(gate) = gate {
+                            gate.synced(started.elapsed(), tally);
+                        }
+                        listed
+                    };
+                    match listed {
+                        Ok(()) => whole = index + 1,
+                        Err(error) => {
+                            failure = Some(error);
+                            writer = None;
+                            halt.set(true);
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    failure = Some(error);
+                    writer = None;
+                    halt.set(true);
+                }
+                None => {}
+            }
+        };
+        #[cfg(test)]
+        tests::deliver_wrong_layers(n, on_step);
+        let labelled = quil_crypto::storage_proof::label_leaf_resume_with(
+            &labeller,
+            n,
             &key,
             params,
             kept,
@@ -2427,59 +2551,7 @@ impl Admitted<'_> {
                     None => false,
                 }
             },
-            &mut |index, layer| {
-                on_layers(index + 1);
-                if writer.is_none() {
-                    return;
-                }
-                if let Err(short) = self.room() {
-                    // Out of room: the rest is labelled, not written, when
-                    // the snapshot needs the labels.
-                    shortfall = Some(short);
-                    writer = None;
-                    refused.set(self.stage == Stage::Ahead);
-                    return;
-                }
-                // Synced, then listed: a listed layer is whole on disk. Its
-                // chunks went to disk as they were written; the sync takes
-                // the rest and its size.
-                let written = writer.as_mut().map(|writer| {
-                    let digest = write_layer(writer, layer)?;
-                    writer.sync(false)?;
-                    Ok::<_, std::io::Error>(digest)
-                });
-                match written {
-                    Some(Ok(digest)) => {
-                        self.wrote((layer.len() * NODE_BYTES) as u64);
-                        manifest.layers.truncate(index);
-                        manifest.layers.push(digest);
-                        let listed = {
-                            let gate = flush_gate();
-                            let _permit = gate.map(|gate| gate.take(tally));
-                            let started = Instant::now();
-                            let listed = write_manifest(&dir, n, &manifest);
-                            if let Some(gate) = gate {
-                                gate.synced(started.elapsed(), tally);
-                            }
-                            listed
-                        };
-                        match listed {
-                            Ok(()) => whole = index + 1,
-                            Err(error) => {
-                                failure = Some(error);
-                                writer = None;
-                                halt.set(true);
-                            }
-                        }
-                    }
-                    Some(Err(error)) => {
-                        failure = Some(error);
-                        writer = None;
-                        halt.set(true);
-                    }
-                    None => {}
-                }
-            },
+            on_step,
             &|| refused.get() || halt.get() || stop(),
         );
         drop(reader);
@@ -2504,11 +2576,8 @@ impl Admitted<'_> {
             return Ok(Labelling::Stopped { layers });
         };
         let commitment = |columns: Vec<Digest>| {
-            quil_crypto::storage_proof::MerkleCap::from_digests(
-                &columns,
-                quil_crypto::storage_proof::CAP_HEIGHT,
-            )
-            .commitment(quil_crypto::storage_proof::Tree::Column)
+            MerkleCap::from_digests_with(labeller.kernel(), &columns, CAP_HEIGHT)
+                .commitment(Tree::Column)
         };
         // Past its last layer the leaf is not given up: what is left is
         // written in moments, unless disk or the parallel pool its column
@@ -2539,11 +2608,9 @@ impl Admitted<'_> {
         writer.finish().map_err(|e| io("write", columns_path, e))?;
         self.wrote((columns.len() * NODE_BYTES) as u64);
         let written = finishing.elapsed();
-        let cap = quil_crypto::storage_proof::MerkleCap::from_digests(
-            &columns,
-            quil_crypto::storage_proof::seal_cap_height(self.n),
-        );
-        let comm_c = cap.commitment(quil_crypto::storage_proof::Tree::Column);
+        let height = quil_crypto::storage_proof::seal_cap_height(self.n);
+        let cap = MerkleCap::from_digests_with(labeller.kernel(), &columns, height);
+        let comm_c = cap.commitment(Tree::Column);
         // Each file whole or absent after a crash, and both on disk before
         // `ready` is relied on.
         let cap_path = self.dir.join(format!("{}.cap", self.n));
@@ -3360,6 +3427,26 @@ fn write_layer(writer: &mut impl Write, layer: &[Digest]) -> std::io::Result<[u8
     Ok(hasher.finalize().into())
 }
 
+/// The cap of `digests` when it commits to `expected`. One that does not is
+/// hashed again without the AVX2 kernel before it is said to differ: a CPU
+/// that hashes wrongly is not a damaged file.
+pub(crate) fn committed_cap(
+    digests: &[Digest],
+    height: usize,
+    tree: Tree,
+    expected: &Node,
+) -> Option<MerkleCap> {
+    let commits = |cap: &MerkleCap| cap.commitment(tree) == *expected;
+    let kernel = Kernel::detect();
+    let cap = MerkleCap::from_digests_with(kernel, digests, height);
+    if commits(&cap) || matches!(kernel, Kernel::Generic) {
+        return Some(cap).filter(commits);
+    }
+    let cap = Some(MerkleCap::from_digests(digests, height)).filter(commits)?;
+    Kernel::distrust("a commitment to nodes on disk differs from the generic one");
+    Some(cap)
+}
+
 /// Nodes at which [`Kept::verified_last_layer`] checks the kept layers
 /// against the column digests, spread evenly over the leaf.
 const VERIFIED_NODES: u64 = 256;
@@ -3425,7 +3512,7 @@ impl Kept {
     /// `None` otherwise: the leaf is labelled again rather than registered
     /// from these, which its seal could not open.
     pub fn verified_last_layer(&self) -> Option<Vec<Digest>> {
-        use quil_crypto::storage_proof::{column_digest, MerkleTree, Tree};
+        use quil_crypto::storage_proof::column_digest;
         let n = self.n;
         let columns = self.columns()?;
         let last = self.last_layer().filter(|last| last.len() as u64 == n)?;
@@ -3448,7 +3535,7 @@ impl Kept {
                 return None;
             }
         }
-        (MerkleTree::from_digests(columns).commitment(Tree::Column) == self.comm_c).then_some(last)
+        committed_cap(&columns, CAP_HEIGHT, Tree::Column, &self.comm_c).map(|_| last)
     }
 
     /// [`Self::verified_last_layer`] at every node, not a sample: for a
@@ -3456,7 +3543,7 @@ impl Kept {
     /// to any damaged node a sample missed. Reads each layer once, a chunk
     /// of nodes at a time.
     pub fn wholly_verified_last_layer(&self) -> Option<Vec<Digest>> {
-        use quil_crypto::storage_proof::{column_digest, MerkleTree, Tree};
+        use quil_crypto::storage_proof::column_digest;
         let n = self.n;
         let columns = self.columns()?;
         let last = self.last_layer().filter(|last| last.len() as u64 == n)?;
@@ -3480,7 +3567,7 @@ impl Kept {
                 }
             }
         }
-        (MerkleTree::from_digests(columns).commitment(Tree::Column) == self.comm_c).then_some(last)
+        committed_cap(&columns, CAP_HEIGHT, Tree::Column, &self.comm_c).map(|_| last)
     }
 
     fn read(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -3870,7 +3957,8 @@ fn label_leaf_ahead(
             store.discard(epoch, member, leaf_id, n);
             return Ok(Some(0));
         }
-        let Some(admitted) = store.admit(epoch, member, leaf_id, n, Stage::Ahead) else {
+        let batched = store.labelled_by(memory.labeller());
+        let Some(admitted) = batched.admit(epoch, member, leaf_id, n, Stage::Ahead) else {
             return Ok(None);
         };
         let from = admitted.resumes_from();
@@ -4201,6 +4289,9 @@ mod tests {
     }
 
     thread_local! {
+        /// Layers this thread's next labelling is first given wrong, then
+        /// told to start again ([`deliver_wrong_layers`]).
+        static WRONG_LAYERS: Cell<usize> = const { Cell::new(0) };
         /// Bytes of a chunk for this thread's label writers, instead of
         /// [`FLUSH_CHUNK_BYTES`] ([`chunk_bytes`]).
         pub(super) static TEST_CHUNK_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
@@ -4210,6 +4301,142 @@ mod tests {
         /// Chunks this thread's writers pushed through a flush gate, and
         /// their bytes ([`take_gated_pushes`]).
         pub(super) static GATED_PUSHES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn deliver_wrong_layers(n: u64, on_step: &mut dyn FnMut(Step)) {
+        let layers = WRONG_LAYERS.take();
+        let wrong = vec![hash::from_bytes(&[0; NODE_BYTES]).unwrap(); n as usize];
+        for index in 0..layers {
+            on_step(Step::Layer(index, &wrong));
+        }
+        if layers > 0 {
+            on_step(Step::Restart);
+        }
+    }
+
+    /// A wrong label starts the labelling again: the layers kept before it
+    /// are gone from disk and from the manifest before another is written,
+    /// and the labels kept in the end are the generic ones. Given up right
+    /// after it, the labelling keeps none.
+    #[test]
+    fn layers_kept_before_a_wrong_label_are_removed_and_labelled_again() {
+        let dir = temp_dir("restart");
+        let store = LabelStore::with_space(dir.clone(), ample_space());
+        let params = SdrParams::default();
+        let (member, n) = ([8u8; 32], 3_000u64);
+        let files = |leaf: &[u8]| {
+            let leaf_dir = store.leaf_dir(9, &member, leaf);
+            (
+                leaf_dir.join(format!("{n}.kept")).exists(),
+                fs::metadata(leaf_dir.join(format!("{n}.layers"))).map_or(0, |file| file.len()),
+            )
+        };
+        let leaf = b"again".as_slice();
+        let told = std::cell::RefCell::new(Vec::new());
+        WRONG_LAYERS.set(4);
+        let admitted = store.admit(9, &member, leaf, n, Stage::Ahead).unwrap();
+        let labelled = admitted.label_kept(&params, &|| false, &|layers| {
+            // The files as the next layer's end finds them: those before it.
+            let listed = files(leaf);
+            let pending = *store.pending();
+            told.borrow_mut().push((layers, listed, pending));
+        });
+        assert!(matches!(labelled, Ok(Labelling::Labelled(ref kept)) if kept.kept));
+        let told = told.into_inner();
+        let layer = n * NODE_BYTES as u64;
+        let all = told[0].2;
+        assert_eq!(told[3], (4, (true, 3 * layer), all - 3 * layer));
+        assert_eq!(told[4].0, 0);
+        let (layers, listed, pending) = told[5];
+        assert_eq!(
+            (layers, listed),
+            (1, (false, 0)),
+            "RESTART-KEPT: wrong layers stay on disk past a restart"
+        );
+        assert_eq!(
+            pending, all,
+            "RESTART-ROOM: the room of the layers removed is not reserved again"
+        );
+        let key = quil_crypto::sdr::replica_key(&member, leaf, 9);
+        let mut layers = Vec::new();
+        let (last, columns) =
+            quil_crypto::storage_proof::label_leaf(n, &key, &params, &mut |_, layer| {
+                layers.extend(hash::digests_to_bytes(layer));
+            });
+        let kept = store.find(9, &member, leaf, |count| count == n).unwrap();
+        assert!(
+            fs::read(store.leaf_dir(9, &member, leaf).join(format!("{n}.layers"))).unwrap()
+                == layers
+                && kept.last_layer().unwrap() == last
+                && kept.columns().unwrap() == columns,
+            "RESTART-LABELS: the labels kept are not the generic ones"
+        );
+        assert_eq!(*store.pending(), 0, "its room stays reserved");
+
+        let leaf = b"stopped".as_slice();
+        let restarted = Cell::new(false);
+        WRONG_LAYERS.set(4);
+        let admitted = store.admit(9, &member, leaf, n, Stage::Ahead).unwrap();
+        let stopped = admitted.label_kept(&params, &|| restarted.get(), &|layers| {
+            restarted.set(layers == 0);
+        });
+        assert!(
+            matches!(stopped, Ok(Labelling::Stopped { layers: 0 })),
+            "RESTART-STOPPED: a labelling given up after a wrong label keeps its layers"
+        );
+        assert_eq!(files(leaf), (false, 0));
+        assert_eq!(*store.pending(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Layers listed before the disk ran out of room are removed too when
+    /// a wrong label starts the labelling again, though none is written.
+    #[test]
+    fn layers_listed_before_room_ran_out_are_removed_at_a_wrong_label() {
+        let dir = temp_dir("restart-short");
+        let free = Arc::new(AtomicU64::new(TOTAL));
+        let store = LabelStore::with_space(dir.clone(), space(&free));
+        let (member, leaf, n) = ([8u8; 32], b"short".as_slice(), 3_000u64);
+        let kept = store.leaf_dir(9, &member, leaf).join(format!("{n}.kept"));
+        let listed = std::cell::RefCell::new(Vec::new());
+        WRONG_LAYERS.set(4);
+        let admitted = store.admit(9, &member, leaf, n, Stage::Snapshot).unwrap();
+        let labelled = admitted.label_kept(&SdrParams::default(), &|| false, &|layers| {
+            if layers == 3 {
+                free.store(0, Ordering::SeqCst);
+            }
+            listed.borrow_mut().push((layers, kept.exists()));
+        });
+        assert!(matches!(labelled, Ok(Labelling::Labelled(ref labels)) if !labels.kept));
+        let listed = listed.into_inner();
+        assert_eq!(listed[3..5], [(4, true), (0, true)]);
+        assert_eq!(
+            listed[5],
+            (1, false),
+            "RESTART-SHORT: wrong layers stay listed once the disk is out of room"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A commitment the kernel gets wrong is not taken for a damaged file,
+    /// and one that differs on the generic path too is.
+    #[test]
+    fn committed_cap_takes_only_what_the_digests_commit_to() {
+        let digests: Vec<Digest> = (0..2_000u32)
+            .map(|at| {
+                let mut bytes = [0; NODE_BYTES];
+                bytes[..4].copy_from_slice(&at.to_le_bytes());
+                hash::from_bytes(&bytes).unwrap()
+            })
+            .collect();
+        let cap = MerkleCap::from_digests(&digests, CAP_HEIGHT);
+        let root = cap.commitment(Tree::Replica);
+        let found = committed_cap(&digests, CAP_HEIGHT, Tree::Replica, &root).unwrap();
+        assert_eq!(found.to_bytes(), cap.to_bytes());
+        assert!(
+            committed_cap(&digests[1..], CAP_HEIGHT, Tree::Replica, &root).is_none(),
+            "CAP-WRONG: other digests are taken for the committed ones"
+        );
     }
 
     pub(super) fn gated_push(gated: bool, len: u64) {

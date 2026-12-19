@@ -9,6 +9,8 @@ description = "Crypto adapters wrapping existing Quilibrium crates with quil-typ
 default = []
 # Enable VDF frame prover (requires FLINT native library)
 vdf-prover = ["dep:vdf"]
+# Plant a fault in the AVX2 storage kernel, for tests of what finds it.
+test-utils = []
 
 [dependencies]
 quil-types = { path = "../quil-types" }

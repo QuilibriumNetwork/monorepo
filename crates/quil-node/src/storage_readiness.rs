@@ -1,6 +1,7 @@
 //! Standalone, read-only-to-mainnet qualification of a blank node. The working
 //! directory is new and isolated; no config, production DB or keystore opens.
 use anyhow::{ensure, Context};
+use quil_crypto::storage_hash::Kernel;
 use quil_engine::{
     storage_readiness::{self as verdict, Evidence},
     storage_snapshot::BenchmarkOptions,
@@ -459,6 +460,17 @@ impl Drop for Monitor {
         }
     }
 }
+/// How this process computed its labels: the kernel, why that one, and what
+/// it did with it.
+fn label_compute() -> Value {
+    let compute = quil_crypto::storage_proof::label_compute_metrics();
+    json!({
+        "kernel":format!("{:?}", Kernel::detect()),"kernel_reason":Kernel::reason(),
+        "packing_width":compute.packing_width,"graphs_built":compute.graphs_built,
+        "resident_graphs_built":compute.resident_graphs_built,"graph_cache_hits":compute.graph_cache_hits,
+        "resident_columns_created":compute.resident_columns_created,"scalar_batches":compute.scalar_batches,"packed_batches":compute.packed_batches})
+}
+
 fn collect_progress(directory: &Path) -> anyhow::Result<Value> {
     let mut records = Vec::new();
     if directory.exists() {
@@ -570,10 +582,7 @@ pub async fn run(args: &Arguments) -> anyhow::Result<ExitCode> {
             else if monitor.initial_setup_complete.load(Ordering::Relaxed) && !cfg!(debug_assertions) { "go_for_checkpoint" }
             else { "incomplete" },
         "scope":"measured local work through verified first registration; no GLOBAL inclusion"});
-    let compute = quil_crypto::storage_proof::label_compute_metrics();
-    report["label_compute"] = json!({"packing_width":compute.packing_width,"graphs_built":compute.graphs_built,
-        "resident_graphs_built":compute.resident_graphs_built,"graph_cache_hits":compute.graph_cache_hits,
-        "resident_columns_created":compute.resident_columns_created,"scalar_batches":compute.scalar_batches,"packed_batches":compute.packed_batches});
+    report["label_compute"] = label_compute();
     match collect_progress(&root.join("storage/progress")) {
         Ok(progress) => report["progress"] = progress,
         Err(error) => {
@@ -850,6 +859,18 @@ mod tests;
 #[cfg(test)]
 mod progress_tests {
     use super::*;
+    #[test]
+    fn the_report_names_the_kernel_and_why_it_runs() {
+        let report = label_compute();
+        assert_eq!(
+            report["kernel"],
+            format!("{:?}", Kernel::detect()),
+            "READINESS-KERNEL: the report does not name the kernel"
+        );
+        assert!(report["kernel_reason"]
+            .as_str()
+            .is_some_and(|why| !why.is_empty()));
+    }
     #[test]
     fn final_report_collects_atomic_checkpoints_and_ignores_unfinished_writes() {
         let dir = tempfile::tempdir().unwrap();
