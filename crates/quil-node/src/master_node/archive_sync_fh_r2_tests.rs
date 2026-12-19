@@ -12,8 +12,8 @@ use quil_types::{
 use super::{
     body_availability_holding,
     fh_r1_tests::{frame_carrying, single, Rig, StubFrameProver},
-    live_header_judge, shard_body_availability, shard_body_fetch, vouched_shard_headers,
-    HeaderVouch, VoteVerdicts, VouchedHeaders,
+    live_header_judge, shard_body_availability, shard_body_fetch, vouch_shard_header,
+    vouched_shard_headers, HeaderVouch, VoteVerdicts, VouchedHeaders,
 };
 use quil_engine::leader_provider::{ShardBodyAsk, ShardBodyNeed};
 
@@ -130,6 +130,161 @@ fn fh_liveness_hook_waits_for_an_in_window_anchor_it_lacks_and_recovers() {
     );
     assert_eq!(rig.height(), 1, "and the genuine header alone decided");
     eprintln!("FH LIVENESS: an in-window anchor gap waits and recovers");
+}
+
+/// The hook sequences nothing for a certified header whose relays or report
+/// GLOBAL execution refuses (`edit` makes it so before the committee signs):
+/// its body is held and stays unmaterialized, and the shard then advances
+/// through a valid frame of the same number.
+fn hook_refuses_a_certified_header(case: &str, edit: impl FnOnce(&mut FrameHeader)) {
+    use quil_execution::global_intrinsic::{
+        conversions, intrinsic::GlobalIntrinsic, prover_shard_update,
+    };
+    let anchor = FRAME - 1;
+    let rig = Rig::new();
+    rig.hold(anchor);
+    let malformed = rig.certified_as(1, anchor, vec![0x33; 32], edit);
+    let op = conversions::frame_header_from_proto(&malformed);
+    GlobalIntrinsic::check_anchor_and_output(Some(rig.clock.as_ref()), FRAME, &op)
+        .expect("setup: the output must cover the malformed field");
+    prover_shard_update::verify_frame_header_session(
+        &HypergraphState::new(rig.crdt.clone()),
+        &op,
+        &StubFrameProver,
+        &quil_crypto::FalconKeyConstructor,
+        rig.registry.as_ref(),
+        anchor,
+        FRAME,
+    )
+    .expect("setup: the certificate must verify");
+
+    rig.admit_body(&malformed);
+    let input = frame_carrying(FRAME, vec![malformed.clone()]);
+    let ready = (rig.hook)(&input);
+    assert!(
+        matches!(ready, Ok(true)),
+        "{case}: execution skips the header, so nothing waits for it: {ready:?}"
+    );
+    assert_eq!(
+        rig.height(),
+        0,
+        "{case}: a header execution refuses must materialize nothing"
+    );
+    let verdict = vouch_shard_header(
+        &malformed,
+        FRAME,
+        rig.clock.as_ref(),
+        &HypergraphState::new(rig.crdt.clone()),
+        &StubFrameProver,
+        rig.registry.as_ref(),
+    );
+    assert!(
+        matches!(verdict, HeaderVouch::Refused(_)),
+        "{case}: the verdict must be a refusal: {verdict:?}"
+    );
+
+    let genuine = rig.certified(1, anchor);
+    rig.admit_body(&genuine);
+    let ready = (rig.hook)(&frame_carrying(FRAME + 1, vec![genuine]));
+    assert!(
+        matches!(ready, Ok(true)),
+        "{case}: the valid frame must not wait: {ready:?}"
+    );
+    assert_eq!(
+        rig.height(),
+        1,
+        "{case}: the valid frame must materialize after the refused one"
+    );
+}
+
+/// Settlements relayed by a shard that is no QUIL token shard.
+fn malformed_settlements(header: &mut FrameHeader) {
+    header.settlements = vec![0xff; 3];
+}
+
+/// An accumulator report that does not decode.
+fn malformed_report(header: &mut FrameHeader) {
+    header.accumulator = vec![0xff; 3];
+}
+
+/// A spend relay that does not decode.
+fn malformed_spends(header: &mut FrameHeader) {
+    header.spends = vec![0xff; 3];
+}
+
+#[test]
+fn hook_refuses_a_certified_header_with_a_malformed_settlement_relay() {
+    hook_refuses_a_certified_header("settlement relay", malformed_settlements);
+}
+
+#[test]
+fn hook_refuses_a_certified_header_with_a_malformed_accumulator_report() {
+    hook_refuses_a_certified_header("accumulator report", malformed_report);
+}
+
+#[test]
+fn hook_refuses_a_certified_header_with_a_malformed_spend_relay() {
+    hook_refuses_a_certified_header("spend relay", malformed_spends);
+}
+
+/// The highest frame of the rig's session that GLOBAL execution committed.
+fn executed_tip(rig: &Rig) -> Option<u64> {
+    let state = HypergraphState::new(rig.crdt.clone());
+    let id = rig.session.id().unwrap();
+    let tip = quil_execution::global_intrinsic::handoff::session_tip(&state, &id).unwrap();
+    tip.map(|tip| tip.frame)
+}
+
+/// The same on the whole path: execution skips each such header and the hook
+/// moves the shard no further than execution does, so the frame publishes
+/// with the shard where it was, and the next frame carries a valid header.
+/// The session's tip says what executed: a refused operation rolls back and
+/// its message may still count as processed.
+#[test]
+fn finalization_skips_a_malformed_relay_and_leaves_the_shard_unmoved() {
+    type Edit = fn(&mut FrameHeader);
+    let cases: [(&str, Edit); 3] = [
+        ("settlement relay", malformed_settlements),
+        ("accumulator report", malformed_report),
+        ("spend relay", malformed_spends),
+    ];
+    for (case, edit) in cases {
+        let rig = Rig::new();
+        let pipeline = rig.pipeline();
+        let parent = rig.publish_through(&pipeline, 2);
+        let malformed = rig.certified_as(1, 2, vec![0x33; 32], edit);
+        rig.admit_body(&malformed);
+        let input = rig.next_frame(&parent, vec![single(malformed)]);
+        assert!(pipeline.offer(input.clone()));
+        assert!(
+            matches!(pipeline.step(3), FinalizationStep::Published { .. }),
+            "{case}: GLOBAL frame 3 must publish"
+        );
+        assert_eq!(
+            executed_tip(&rig),
+            None,
+            "{case}: execution must skip the header"
+        );
+        assert_eq!(
+            rig.height(),
+            0,
+            "{case}: the shard moved through a header execution skipped"
+        );
+
+        let genuine = rig.certified(1, 2);
+        rig.admit_body(&genuine);
+        assert!(pipeline.offer(rig.next_frame(&input, vec![single(genuine)])));
+        assert!(
+            matches!(pipeline.step(4), FinalizationStep::Published { .. }),
+            "{case}: GLOBAL frame 4 must publish"
+        );
+        assert_eq!(rig.height(), 1, "{case}: the valid frame must materialize");
+        assert_eq!(
+            executed_tip(&rig),
+            Some(1),
+            "{case}: execution must act on the valid header"
+        );
+    }
 }
 
 /// The same wait on the whole path: finalization retries while the record is

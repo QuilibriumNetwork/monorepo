@@ -587,6 +587,18 @@ impl Rig {
         anchor: u64,
         parent_selector: Vec<u8>,
     ) -> FrameHeader {
+        self.certified_as(frame, anchor, parent_selector, |_| {})
+    }
+
+    /// The same with the fields `edit` sets before the committee certifies it,
+    /// so the output and the certificate cover them.
+    pub(super) fn certified_as(
+        &self,
+        frame: u64,
+        anchor: u64,
+        parent_selector: Vec<u8>,
+        edit: impl FnOnce(&mut FrameHeader),
+    ) -> FrameHeader {
         let beacon = quil_crypto::porep::derive_storage_beacon(anchor, &global_output(anchor));
         let first = frame == self.session.base_frame + 1;
         let view = 5 + frame;
@@ -606,6 +618,7 @@ impl Rig {
             state_roots: vec![vec![0; 32]; 4],
             ..Default::default()
         };
+        edit(&mut header);
         header.output = quil_crypto::porep::deterministic_app_frame_output(
             &header.parent_selector,
             &header.requests_root,
