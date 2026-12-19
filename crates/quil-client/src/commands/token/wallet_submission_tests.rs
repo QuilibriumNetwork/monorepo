@@ -1756,6 +1756,145 @@ async fn a_bundle_payment_scans_past_page_128() {
     serving.await.unwrap();
 }
 
+/// A never-claimed pre-funded settlement of `amount` base units to
+/// `destination`.
+#[cfg(feature = "native-proof")]
+fn prefunded(receipt: [u8; 32], destination: [u8; 32], amount: u128) -> PrefundedSettlement {
+    PrefundedSettlement {
+        receipt,
+        destination,
+        amount,
+        key_id: "q-claimant".into(),
+        created: 1,
+        used: 0,
+    }
+}
+
+/// A/B reproducer: whether a pre-funded settlement was consumed is read from
+/// its destination, and a failed read was taken as "not consumed", so a
+/// payment marked the entry claimed for a bundle that could not be known to
+/// land. A node that cannot read the destination's tree leaves the entry
+/// unclaimed through a payment's take and a listing.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_settlement_whose_consumption_cannot_be_read_stays_unclaimed() {
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    // No hypergraph store: every vertex read fails.
+    let (stop, serving) = serve_node(listener, quil_rpc::node_service::NodeRpcServer::new());
+    let destination = [0x42; 32];
+    record_prefunded(&tc, prefunded([1; 32], destination, 10)).unwrap();
+    let taken = take_prefunded(&tc, destination, 10)
+        .await
+        .unwrap()
+        .expect("an unreadable settlement is still claimed, not paid anew");
+    assert_eq!(taken.receipt, [1; 32]);
+    let journal = read_prefunded_checked(&tc).unwrap();
+    assert_eq!(
+        journal.len(),
+        1,
+        "an unreadable settlement left the journal"
+    );
+    assert_eq!(
+        journal[0].used, 0,
+        "a settlement whose consumption could not be read was marked claimed"
+    );
+    run_prefunded(&tc).await.unwrap();
+    let journal = read_prefunded_checked(&tc).unwrap();
+    assert_eq!(
+        journal.len(),
+        1,
+        "the listing dropped an unreadable settlement"
+    );
+    assert_eq!(
+        journal[0].used, 0,
+        "the listing claimed an unreadable settlement"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// A consumed pre-funded settlement is dropped and an unconsumed one taken
+/// and marked claimed, by a payment's take and by a listing.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_read_settlement_is_taken_or_dropped_as_its_destination_says() {
+    use quil_types::store::HypergraphStore;
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let destination = [0x42; 32];
+    let (consumed, open, listed) = ([1; 32], [2; 32], [3; 32]);
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let shard = quil_hypergraph::addressing::shard_key_for_location(
+        &quil_hypergraph::addressing::Location {
+            app_address: destination,
+            data_address: [0; 32],
+        },
+    );
+    let txn = store.new_transaction(false).unwrap();
+    let record = quil_execution::token_intrinsic::settlement_claim::marker_record().unwrap();
+    for receipt in [consumed, listed] {
+        let marker = quil_execution::token_intrinsic::settlement_claim::consumption_marker(
+            &destination,
+            &receipt,
+        )
+        .unwrap();
+        let vertex = [destination.as_slice(), marker.as_slice()].concat();
+        store
+            .save_vertex_underlying(txn.as_ref(), "vertex", "adds", &shard, &vertex, &record)
+            .unwrap();
+    }
+    let server = quil_rpc::node_service::NodeRpcServer::new().with_hypergraph_store(store);
+    let (stop, serving) = serve_node(listener, server);
+    // The consumed one is the smaller, so the take reads it first.
+    record_prefunded(&tc, prefunded(consumed, destination, 10)).unwrap();
+    record_prefunded(&tc, prefunded(open, destination, 20)).unwrap();
+    let taken = take_prefunded(&tc, destination, 10)
+        .await
+        .unwrap()
+        .expect("the unconsumed settlement is taken");
+    assert_eq!(taken.receipt, open, "a consumed settlement was taken");
+    let journal = read_prefunded_checked(&tc).unwrap();
+    assert_eq!(journal.len(), 1, "the consumed settlement was kept");
+    assert_eq!(journal[0].receipt, open);
+    assert_ne!(
+        journal[0].used, 0,
+        "the taken settlement was left unclaimed"
+    );
+    record_prefunded(&tc, prefunded(listed, destination, 30)).unwrap();
+    run_prefunded(&tc).await.unwrap();
+    let journal = read_prefunded_checked(&tc).unwrap();
+    assert_eq!(journal.len(), 1, "the listing kept a consumed settlement");
+    assert_eq!(journal[0].receipt, open);
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// A/B reproducer: a pre-funded settlement journal that could not be read
+/// was taken as empty, so a listing said there was none and a payment paid
+/// anew. Both now fail, naming the journal.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn an_unreadable_prefund_journal_is_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    // A directory where the journal file goes: reading it fails.
+    std::fs::create_dir(directory.path().join("wallet-prefunded-settlements.txt")).unwrap();
+    let listed = run_prefunded(&tc).await;
+    assert!(
+        listed.is_err(),
+        "a listing read an unreadable journal as holding no settlement"
+    );
+    let taken = take_prefunded(&tc, [0x42; 32], 10).await;
+    assert!(
+        taken.is_err(),
+        "a payment read an unreadable journal as holding no settlement"
+    );
+}
+
 /// A node can answer a page that holds no coin: `recover_page` returns at
 /// once for it, without deriving the keys that open a coin and give its
 /// spend image.
