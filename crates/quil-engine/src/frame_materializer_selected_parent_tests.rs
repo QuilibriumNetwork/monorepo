@@ -3850,3 +3850,103 @@ fn a_stopped_execution_names_the_message_that_met_the_cap() {
         "STOPPED-AT: no cap named the message that met it: {reads} reads, {stops:?}"
     );
 }
+
+/// A GLOBAL bundle of `requests` empty requests, four bytes each: GLOBAL
+/// validation skips them, and each is an item of the block carrying it.
+fn empty_requests(requests: usize) -> Vec<u8> {
+    quil_execution::message_envelope::CanonicalMessageBundle {
+        requests: vec![None; requests],
+        timestamp: 1,
+    }
+    .to_canonical_bytes()
+    .unwrap()
+}
+
+/// What a member makes of the block `state` encodes, as its leader sends
+/// it, before decoding it.
+fn members_check(
+    state: &quil_consensus::models::State<crate::consensus_types::GlobalState>,
+) -> std::result::Result<crate::frame_bound::FrameItems, crate::frame_bound::FrameRefusal> {
+    let frame = crate::cw_global_seams::global_frame_from_state(state);
+    crate::frame_bound::check_global_block(
+        &crate::consensus_wire::encode_global_frame(&frame).unwrap(),
+    )
+}
+
+/// One bundle of more empty requests than a GLOBAL block carries, about
+/// 400 KB, passed the leader's message and byte limits: the private
+/// proposal carrying it was refused by every member before decoding, and
+/// the bundle stayed for every later leader to copy again.
+#[test]
+fn a_private_proposal_carries_only_what_members_admit() {
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let raw = empty_requests(crate::frame_bound::MAX_GLOBAL_FRAME_ITEMS);
+    assert!(rig.collector.add_message(1, raw));
+    let lease = rig
+        .executor
+        .prepare(rig.context(&parent), 1, &rig.blocks, &rig.verifier, true)
+        .unwrap();
+    let checked = members_check(&lease.prove(&[]).unwrap());
+    assert!(
+        checked.is_ok(),
+        "PRIVATE-BLOCK-REFUSED: the leader proposed a block every member refuses: {checked:?}"
+    );
+}
+
+/// A leader over the public mempool, which copies nothing, keeps its block
+/// within what members admit too, and a message no block can carry leaves
+/// the mempool for good: kept, every proposal met it again.
+#[test]
+fn a_leader_drops_a_message_no_block_carries() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    let rig = Rig::new();
+    let raw = empty_requests(crate::frame_bound::MAX_GLOBAL_FRAME_ITEMS);
+    assert!(rig.collector.add_message(1, raw));
+    let state = rig
+        .leader
+        .prove_next_state(1, &[], 0, &rig.genesis.as_ref().to_vec())
+        .unwrap();
+    let checked = members_check(&state);
+    assert!(
+        checked.is_ok(),
+        "LEADER-BLOCK-REFUSED: the leader proposed a block every member refuses: {checked:?}"
+    );
+    assert_eq!(
+        rig.collector.total_pending(),
+        0,
+        "LEADER-KEPT-UNCARRIABLE: a message no block carries stayed in the mempool"
+    );
+}
+
+/// Of two bundles that fit a block each but not together (past the 65,536
+/// requests a follower takes over gossip), a leader over the public
+/// mempool carries the first and keeps the second pending: once a frame
+/// carried the first, the next proposal carries it.
+#[test]
+fn a_leader_defers_what_its_block_has_no_room_for() {
+    let rig = Rig::new();
+    let first = empty_requests(40_000);
+    let second = empty_requests(40_001);
+    assert!(rig.collector.add_message(1, first.clone()));
+    assert!(rig.collector.add_message(1, second.clone()));
+    let carried = propose_on_genesis(&rig);
+    assert_eq!(
+        carried.len(),
+        1,
+        "LEADER-BLOCK-PAST-GOSSIP: a proposal carried both bundles"
+    );
+    assert!(
+        carried[0] == first || carried[0] == second,
+        "the proposal carries a bundle as it was sent, byte for byte"
+    );
+    assert_eq!(rig.collector.total_pending(), 2, "the second stays pending");
+    rig.collector.mark_finalized(&carried);
+    let rest = if carried[0] == first { second } else { first };
+    assert_eq!(
+        propose_on_genesis(&rig),
+        vec![rest],
+        "LEADER-DEFERRED-NEVER-RODE: the deferred bundle never rode"
+    );
+}

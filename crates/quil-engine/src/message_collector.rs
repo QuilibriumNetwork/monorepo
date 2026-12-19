@@ -18,6 +18,8 @@ use quil_types::execution::{SeatPartChange, SeatPartKind};
 #[cfg(test)]
 mod capacity_share_tests;
 mod cert_union;
+#[cfg(test)]
+mod global_block_items_tests;
 mod held_carry;
 #[cfg(test)]
 mod held_carry_tests;
