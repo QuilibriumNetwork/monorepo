@@ -8,50 +8,17 @@ use quil_keys::KeyManager as _;
 
 use quil_lifecycle::{ShutdownReason, Supervisor};
 
-/// This worker process's hypergraph over its own store.
+/// This worker process's hypergraph over its own store. A process whose
+/// application sizes do not load does not start.
 fn open_hypergraph(
     db: &Arc<quil_store::RocksDb>,
     inclusion_prover: Arc<dyn quil_types::crypto::InclusionProver>,
     mainnet_quil_grid: bool,
 ) -> quil_types::error::Result<Arc<quil_hypergraph::HypergraphCrdt>> {
-    use quil_types::store::ClockStore as _;
-    let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
-    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-        hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
-        inclusion_prover,
-    ));
-    // Commit state into the JMT forest. Install the persistent forest on
-    // a migrated OR brand-new/fresh worker store (a fresh worker builds on the
-    // persistent forest from the start rather than the ephemeral in-memory
-    // default). A store with un-migrated legacy state is skipped (must
-    // `--migrate-db`).
-    let store_is_fresh = quil_store::RocksClockStore::new(db.inner())
-        .get_latest_global_clock_frame()
-        .ok()
-        .and_then(|f| f.header.map(|h| h.frame_number))
-        .map(|n| n == 0)
-        .unwrap_or(true);
-    if quil_forest_migrate::install_forest_boot(
-        crdt.as_ref(),
-        hg_store.as_ref(),
-        store_is_fresh,
-        mainnet_quil_grid,
-    ) {
-        tracing::info!("Phase-3 JMT forest installed — committing state to the forest");
-    }
-    crate::master_node::worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
-    if let (true, Some(policy)) = (
-        crdt.forest_is_persistent(),
-        quil_hypergraph::RetentionPolicy::from_env(false),
-    ) {
-        tracing::info!(
-            ?policy,
-            "retained-version pruning enabled on the worker CRDT"
-        );
-        quil_hypergraph::spawn_retention_pruner(&crdt, policy, "worker".into());
-    }
-    crate::clock_retention::apply_snapshot_pin_limit(&crdt, "worker");
-    crate::clock_retention::spawn_staged_cleanup(&db.inner(), "worker".into());
+    use crate::master_node::worker_manager;
+    let crdt = worker_manager::open_worker_hypergraph(db, inclusion_prover, mainnet_quil_grid);
+    worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
+    worker_manager::start_worker_store_upkeep(&crdt, db);
     Ok(crdt)
 }
 

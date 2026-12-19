@@ -389,30 +389,41 @@ pub(crate) fn initialize_worker_size_accounting(
     })
 }
 
-pub(crate) fn build_thread_worker_hypergraph(
+/// Whether a worker store holds any row of hypergraph state, or cannot say. A
+/// materialized cursor is none: a frame that changes no state writes only its
+/// cursor. Nor is a GLOBAL frame, which arrives before the shard's state.
+fn holds_hypergraph_state(db: &quil_forest::CoordinatedDb) -> bool {
+    use quil_store::encoding as keys;
+    [
+        keys::HYPERGRAPH_SHARD,
+        keys::HG_TREE_BLOB_PREFIX,
+        keys::HG_VERTEX_DATA_PREFIX,
+        keys::HG_VERTEX_DATA_V2,
+        keys::HG_TREE_NODE_BY_KEY,
+        keys::HG_TREE_NODE_BY_PATH,
+        keys::HG_ROOT_VERSION,
+        keys::HG_APP_MANIFEST,
+    ]
+    .iter()
+    .any(|prefix| {
+        let mut rows = db.raw_iterator();
+        rows.seek([*prefix]);
+        rows.status().is_err() || rows.key().is_some_and(|key| key.starts_with(&[*prefix]))
+    })
+}
+
+/// A worker's hypergraph over its own store, for a thread worker or a worker
+/// process, before its sizes are loaded. A shard voter reads its materialized
+/// tip through the persistent forest, so every store gets it but one whose
+/// state was never migrated into it.
+pub(crate) fn open_worker_hypergraph(
     db: &Arc<quil_store::RocksDb>,
     inclusion_prover: Arc<dyn quil_types::crypto::InclusionProver>,
     mainnet_quil_grid: bool,
 ) -> Arc<quil_hypergraph::HypergraphCrdt> {
     let raw_db = db.inner();
     let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(raw_db.clone()));
-    let store_has_no_materialized_state = {
-        let has_prefix = |prefix: &[u8]| {
-            let mut it = raw_db.raw_iterator();
-            it.seek(prefix);
-            it.valid() && it.key().map(|k| k.starts_with(prefix)).unwrap_or(false)
-        };
-        let has_hypergraph_state = has_prefix(&[quil_store::encoding::HYPERGRAPH_SHARD]);
-        let has_app_cursor = has_prefix(&[
-            quil_store::encoding::CONSENSUS,
-            quil_store::encoding::CONSENSUS_MATERIALIZED_CURSOR,
-        ]);
-        let has_global_cursor = has_prefix(&[
-            quil_store::encoding::CONSENSUS,
-            quil_store::encoding::CONSENSUS_GLOBAL_MATERIALIZED_CURSOR,
-        ]);
-        !(has_hypergraph_state || has_app_cursor || has_global_cursor)
-    };
+    let holds_state = holds_hypergraph_state(&raw_db);
     let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
         hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
         inclusion_prover,
@@ -420,30 +431,50 @@ pub(crate) fn build_thread_worker_hypergraph(
     if quil_forest_migrate::install_forest_boot(
         crdt.as_ref(),
         hg_store.as_ref(),
-        store_has_no_materialized_state,
+        !holds_state,
         mainnet_quil_grid,
     ) {
         tracing::info!(
-            "Phase-3 JMT forest installed on thread-worker CRDT — state commitments are persistent"
+            "Phase-3 JMT forest installed on the worker CRDT — state commitments are persistent"
+        );
+    } else {
+        tracing::warn!(
+            store = %raw_db.path().display(),
+            "this worker store holds application state without its state forest: the worker \
+             votes for no shard frame until --migrate-db is run on the store"
         );
     }
-    // A failure is logged and the worker runs without private execution: a
-    // builder that failed would hand the worker the master's stores instead.
-    let _ = initialize_worker_size_accounting(&crdt, &db.inner().path().display().to_string());
+    crdt
+}
+
+/// Start the background upkeep of a worker's own store.
+pub(crate) fn start_worker_store_upkeep(
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    db: &Arc<quil_store::RocksDb>,
+) {
+    let label = db.inner().path().display().to_string();
     // A worker store serves no history.
     if let (true, Some(policy)) = (
         crdt.forest_is_persistent(),
         quil_hypergraph::RetentionPolicy::from_env(false),
     ) {
-        quil_hypergraph::spawn_retention_pruner(
-            &crdt,
-            policy,
-            db.inner().path().display().to_string(),
-        );
+        quil_hypergraph::spawn_retention_pruner(crdt, policy, label.clone());
     }
-    let label = db.inner().path().display().to_string();
-    crate::clock_retention::apply_snapshot_pin_limit(&crdt, &label);
+    crate::clock_retention::apply_snapshot_pin_limit(crdt, &label);
     crate::clock_retention::spawn_staged_cleanup(&db.inner(), label);
+}
+
+/// A thread worker's hypergraph over its own store.
+pub(crate) fn build_thread_worker_hypergraph(
+    db: &Arc<quil_store::RocksDb>,
+    inclusion_prover: Arc<dyn quil_types::crypto::InclusionProver>,
+    mainnet_quil_grid: bool,
+) -> Arc<quil_hypergraph::HypergraphCrdt> {
+    let crdt = open_worker_hypergraph(db, inclusion_prover, mainnet_quil_grid);
+    // A failure is logged and the worker runs without private execution: a
+    // builder that failed would hand the worker the master's stores instead.
+    let _ = initialize_worker_size_accounting(&crdt, &db.inner().path().display().to_string());
+    start_worker_store_upkeep(&crdt, db);
     crdt
 }
 
