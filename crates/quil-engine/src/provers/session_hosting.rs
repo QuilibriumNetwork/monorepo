@@ -1016,6 +1016,20 @@ impl SessionHosting {
         self.held_back.keys().copied().collect()
     }
 
+    /// Hold `core_id` back from `since`, as a withhold of `filter`'s seat
+    /// for silence does, for tests that need a held-back worker alone.
+    #[cfg(test)]
+    pub(crate) fn hold_back(&mut self, core_id: u32, filter: &[u8], since: u64) {
+        self.held_back.insert(
+            core_id,
+            HeldBack {
+                filter: filter.to_vec(),
+                since,
+                instance: Instance::default(),
+            },
+        );
+    }
+
     /// Release the workers held back for [`HELD_BACK_EPOCHS`] epochs by
     /// GLOBAL `frame`, and end the withholding of the seats they were held
     /// back for: no renewal is refused for ever, and a seat that renews and
