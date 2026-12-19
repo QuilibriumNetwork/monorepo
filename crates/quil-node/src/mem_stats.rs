@@ -643,9 +643,6 @@ pub struct JemallocStats {
     /// grows with the address space jemalloc tracks, `retained` included.
     /// `None` when its read failed.
     pub metadata: Option<u64>,
-    /// The part of `metadata` on transparent huge pages; `None` when its
-    /// read failed.
-    pub metadata_thp: Option<u64>,
 }
 
 /// jemalloc's index for "every arena" in `arena.<i>.*` and the merged
@@ -665,9 +662,9 @@ pub fn jemalloc_stats() -> Option<JemallocStats> {
 }
 
 /// The figures as `read` returns them, one `size_t` mallctl each. The
-/// core figures are required; `metadata` and `metadata_thp` are absent
-/// when their read fails, so the stats line and the purge check that
-/// needs only the core figures stay.
+/// core figures are required; `metadata` is absent when its read fails,
+/// so the stats line and the purge check that needs only the core
+/// figures stay.
 #[cfg(not(target_env = "msvc"))]
 fn stats_from(read: impl Fn(&[u8]) -> Option<usize>) -> Option<JemallocStats> {
     let page = read(b"arenas.page\0")?;
@@ -684,7 +681,6 @@ fn stats_from(read: impl Fn(&[u8]) -> Option<usize>) -> Option<JemallocStats> {
         dirty: pages("pdirty")?,
         muzzy: pages("pmuzzy")?,
         metadata: bytes(b"stats.metadata\0"),
-        metadata_thp: bytes(b"stats.metadata_thp\0"),
     })
 }
 
@@ -744,7 +740,6 @@ pub fn log_jemalloc_stats(j: &JemallocStats, store_block_cache: Option<u64>) {
         dirty_mb = %fmt_mb(j.dirty),
         muzzy_mb = %fmt_mb(j.muzzy),
         metadata_mb = mb_field(j.metadata),
-        metadata_thp_mb = mb_field(j.metadata_thp),
         store_block_cache_mb = mb_field(store_block_cache),
         "jemalloc stats"
     );
@@ -901,22 +896,17 @@ fn fmt_size(bytes: u64) -> String {
 mod jemalloc_breakdown_tests {
     use super::*;
 
-    /// The stats line carries jemalloc's metadata, its huge-page part
-    /// and the master store's block cache, read from this process.
+    /// The stats line carries jemalloc's metadata, read from this
+    /// process, and the master store's block cache.
     #[test]
     fn the_stats_line_carries_metadata_and_the_block_cache() {
         let j = jemalloc_stats().expect("jemalloc stats");
-        assert!(
-            j.metadata
-                .is_some_and(|m| m > 0 && j.metadata_thp.is_some_and(|thp| thp <= m)),
-            "metadata_unread: {j:?}"
-        );
+        assert!(j.metadata.is_some_and(|m| m > 0), "metadata_unread: {j:?}");
         let capture = crate::util::log_capture::Capture::default();
         {
             let _guard = capture.install();
             let sample = JemallocStats {
                 metadata: Some(300 << 20),
-                metadata_thp: Some(2 << 20),
                 ..JemallocStats::default()
             };
             log_jemalloc_stats(&sample, Some(4096 << 20));
@@ -924,13 +914,11 @@ mod jemalloc_breakdown_tests {
         }
         let lines = capture.lines_with("jemalloc stats");
         assert_eq!(lines.len(), 2, "two_lines: {lines:?}");
-        for field in ["metadata_mb=300.0", "metadata_thp_mb=2.0"] {
-            assert!(
-                lines[0].contains(field),
-                "field_missing {field}: {}",
-                lines[0]
-            );
-        }
+        assert!(
+            lines[0].contains("metadata_mb=300.0"),
+            "field_missing metadata_mb: {}",
+            lines[0]
+        );
         assert!(
             lines[0].contains("store_block_cache_mb=4096.0"),
             "block_cache_missing: {}",
@@ -949,25 +937,20 @@ mod jemalloc_breakdown_tests {
     #[test]
     fn a_missing_metadata_figure_keeps_the_stats_line() {
         const METADATA: &[u8] = b"stats.metadata\0";
-        const THP: &[u8] = b"stats.metadata_thp\0";
-        let cases: [&[&[u8]]; 3] = [&[METADATA], &[THP], &[METADATA, THP]];
-        for missing in cases {
+        for missing in [false, true] {
             let read = |name: &[u8]| match name {
-                _ if missing.contains(&name) => None,
+                METADATA if missing => None,
                 b"arenas.page\0" => Some(4096),
                 _ => Some(1 << 20),
             };
-            let j =
-                stats_from(read).unwrap_or_else(|| panic!("metadata_dropped_line: {missing:?}"));
+            let j = stats_from(read).expect("metadata_dropped_line");
             assert_eq!(j.allocated, 1 << 20, "core_figure_lost: {j:?}");
             assert_eq!(j.dirty, 4096 << 20, "dirty_lost: {j:?}");
-            for (name, figure) in [(METADATA, j.metadata), (THP, j.metadata_thp)] {
-                assert_eq!(
-                    figure.is_none(),
-                    missing.contains(&name),
-                    "figure_misread {name:?}: {j:?}"
-                );
-            }
+            assert_eq!(
+                j.metadata,
+                (!missing).then_some(1 << 20),
+                "figure_misread: {j:?}"
+            );
             let capture = crate::util::log_capture::Capture::default();
             {
                 let _guard = capture.install();
@@ -980,13 +963,12 @@ mod jemalloc_breakdown_tests {
                 "core_missing: {}",
                 lines[0]
             );
-            if j.metadata.is_none() {
-                assert!(
-                    !lines[0].contains("metadata_mb="),
-                    "absent_logged: {}",
-                    lines[0]
-                );
-            }
+            assert_eq!(
+                lines[0].contains("metadata_mb="),
+                !missing,
+                "absent_logged: {}",
+                lines[0]
+            );
         }
     }
 

@@ -367,6 +367,9 @@ mod tests {
 
     /// In this process: allocations of 12 MiB, freed and purged, show
     /// in the oversize arena's retained bytes and in their size class.
+    /// Linux only: jemalloc's `opt.retain` is off by default on macOS,
+    /// which unmaps the freed space instead.
+    #[cfg(target_os = "linux")]
     #[test]
     fn freed_large_allocations_show_in_the_breakdown() {
         const N: usize = 6;
