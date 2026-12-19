@@ -471,7 +471,23 @@ fn a_header_execution_accepted_moves_the_shard_by_the_next_global_frame() {
         Some(3),
         "setup: execution must accept the stale report"
     );
-    assert!(pipeline.offer(rig.next_frame(&carrying, Vec::new())));
+    let next = rig.next_frame(&carrying, Vec::new());
+    // Without the record of frame 4 nothing tells which header it held.
+    rig.db
+        .inner()
+        .delete(quil_store::encoding::clock_global_frame_key(4))
+        .unwrap();
+    let ready = (rig.hook)(&next);
+    assert!(
+        matches!(ready, Ok(false)),
+        "hold: the missing record of the executed frame must be waited for: {ready:?}"
+    );
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame(&carrying, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    assert!(pipeline.offer(next));
     assert!(matches!(
         pipeline.step(5),
         FinalizationStep::Published { .. }
@@ -480,6 +496,62 @@ fn a_header_execution_accepted_moves_the_shard_by_the_next_global_frame() {
         rig.height(),
         3,
         "hold: a header execution accepted must move the shard by the next GLOBAL frame"
+    );
+}
+
+/// A seal's drain headers report before the headers after the seal, so a
+/// report contradicting a drained one is held.
+#[test]
+fn a_drained_report_counts_against_the_later_headers() {
+    use quil_cw_consensus::handoff::{Checkpoint, Seal};
+    use quil_execution::global_intrinsic::{conversions, handoff};
+    use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
+    let rig = Rig::new();
+    let certified = |coins, root| {
+        rig.certified_as(1, FRAME - 1, vec![0x33; 32], |header| {
+            header.accumulator = report(0x11, coins, root);
+        })
+    };
+    let seal = handoff::SealSubmission {
+        submission: handoff::CertificateSubmission {
+            seal: Seal {
+                request: [1; 32],
+                session: rig.session.id().unwrap(),
+                view: 9,
+                checkpoint: Checkpoint {
+                    frame: 1,
+                    view: 5,
+                    digest: [0x33; 32],
+                    state_roots: [[0x40; 32]; 4],
+                    history_root: [0x44; 32],
+                },
+            },
+            certificate: vec![1],
+        },
+        drain: vec![conversions::frame_header_from_proto(&certified(5, 1))
+            .to_canonical_bytes()
+            .unwrap()],
+    };
+    let mut frame = frame_carrying(FRAME, vec![certified(5, 1), certified(5, 2)]);
+    frame.requests.insert(
+        0,
+        MessageBundle {
+            requests: vec![MessageRequest {
+                request: Some(Request::CommitteeHandoff(
+                    seal.to_canonical_bytes().unwrap(),
+                )),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let state = HypergraphState::new(rig.crdt.clone());
+    // The first header is certain to be refused, so only the drain counts.
+    let held = super::held_reports(&frame, FRAME, &state, |position| position == 0);
+    assert_eq!(
+        held.keys().copied().collect::<Vec<_>>(),
+        [1],
+        "drain: a report contradicting a drained one must be held: {held:?}"
     );
 }
 

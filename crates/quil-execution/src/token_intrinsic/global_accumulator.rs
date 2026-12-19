@@ -932,6 +932,63 @@ mod tests {
         assert!(materialize_report(&global, 15, &too_deep, &late_report).is_err());
     }
 
+    /// A report of `coins` under a root made of `root`, in context `context`.
+    fn layer(context: u8, coins: u64, root: u8) -> Vec<u8> {
+        let mut bytes = [0; quil_lattice_ct::confidential::relation::membership::NODE_BYTES];
+        bytes[0] = root;
+        ShardReport {
+            context: [context; 32],
+            subtrees: vec![SubtreeReport {
+                width: coin_blocks::INITIAL_BLOCK_BITS,
+                coins,
+                root: Node::from_bytes(&bytes).unwrap(),
+            }],
+            attestations: Vec::new(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// What an earlier report of the same GLOBAL frame may make execution
+    /// refuse, while nothing of it is committed.
+    #[test]
+    fn a_frames_reports_count_against_the_later_ones() {
+        let state = mem_state();
+        let application = [42u8; 32];
+        let left = filter(&application, &[false]);
+        let right = filter(&application, &[true]);
+        let refusal = |reports: &mut FrameReports, filter: &[u8], report: &[u8], case: &str| {
+            reports
+                .add(filter, report)
+                .expect_err(&format!("{case}: the report must be held"))
+                .to_string()
+        };
+
+        let mut reports = FrameReports::new(&state, 9);
+        reports.add(&left, &layer(1, 5, 1)).unwrap();
+        reports.add(&left, &layer(1, 5, 1)).expect("a heartbeat");
+        reports.add(&right, &layer(1, 5, 2)).expect("another shard");
+        let held = refusal(&mut reports, &right, &layer(2, 6, 2), "frame context");
+        assert!(held.contains("another context"), "{held}");
+
+        let mut reports = FrameReports::new(&state, 9);
+        reports.add(&left, &layer(1, u64::MAX, 1)).unwrap();
+        let held = refusal(&mut reports, &right, &layer(1, 1, 2), "frame coins");
+        assert!(held.contains("overflow"), "{held}");
+
+        let mut reports = FrameReports::new(&state, 9);
+        reports.add(&left, &layer(1, 5, 1)).unwrap();
+        let entries = &mut reports.applications.get_mut(&application).unwrap().entries;
+        for n in 0..MAX_SUBTREES - entries.len() {
+            let shard = (0..13).map(|bit| (n >> bit) & 1 == 1).collect();
+            entries.insert((coin_blocks::MAX_BLOCK_BITS, shard));
+        }
+        assert_eq!(entries.len(), MAX_SUBTREES, "setup: the index is full");
+        reports.add(&left, &layer(1, 6, 1)).expect("no new subtree");
+        let held = refusal(&mut reports, &right, &layer(1, 5, 2), "frame subtrees");
+        assert!(held.contains("too many subtrees"), "{held}");
+    }
+
     /// A split past the initial width: coins staged at width six, the width
     /// raised to seven, more coins staged, and the application then held by a
     /// complete partition whose deepest shards are seven bits. Those shards own
