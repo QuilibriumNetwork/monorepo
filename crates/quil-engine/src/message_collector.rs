@@ -3634,16 +3634,53 @@ struct Copied<'a> {
     block: Option<crate::frame_bound::GlobalBlockBudget>,
 }
 
+/// The most requests a bundle carries and still rides a GLOBAL proposal in
+/// its turn. One with more goes after every other message, in the room they
+/// leave: one bundle may carry every request a block has room for. No sender
+/// in this tree bundles more than two (`quil-client`'s `send_claimed_bundle`:
+/// a fee claim and its operation); eight times that leaves room for others'.
+const LARGE_BUNDLE_REQUESTS: usize = 16;
+
+/// Whether `m` carries more than [`LARGE_BUNDLE_REQUESTS`].
+fn large_bundle(m: &CollectedMessage) -> bool {
+    crate::frame_bound::global_message_requests(&m.data) > LARGE_BUNDLE_REQUESTS
+}
+
+/// The bundles and requests `candidates` add to a GLOBAL block.
+fn block_items<'a>(
+    candidates: impl Iterator<Item = &'a Candidate<'a>>,
+) -> crate::frame_bound::FrameItems {
+    candidates.fold(Default::default(), |items, c| {
+        items.plus(crate::frame_bound::FrameItems {
+            bundles: 1,
+            requests: crate::frame_bound::global_message_requests(&c.2.data),
+            openings: 0,
+        })
+    })
+}
+
 impl<'a> Copied<'a> {
     /// Take all of `candidates` if together they fit under `cap` bytes,
     /// and a GLOBAL proposal's block carries them.
     fn take(&mut self, candidates: Vec<Candidate<'a>>, cap: usize) -> bool {
+        self.take_leaving(candidates, cap, Default::default())
+    }
+
+    /// [`Self::take`], if a GLOBAL proposal's block then still has room for
+    /// `reserve`.
+    fn take_leaving(
+        &mut self,
+        candidates: Vec<Candidate<'a>>,
+        cap: usize,
+        reserve: crate::frame_bound::FrameItems,
+    ) -> bool {
         let bytes: usize = candidates.iter().map(|c| c.2.data.len()).sum();
         let mut block = self.block.clone();
         let carried = block.as_mut().is_none_or(|block| {
-            candidates
-                .iter()
-                .all(|c| block.take(crate::frame_bound::global_message_requests(&c.2.data)))
+            candidates.iter().all(|c| {
+                let requests = crate::frame_bound::global_message_requests(&c.2.data);
+                block.take_leaving(requests, reserve)
+            })
         });
         let fits = carried
             && self.taken.len() + candidates.len() <= self.max_items
@@ -6720,10 +6757,17 @@ impl MessageCollector {
     /// budget: the shards whose proofs arrived late were left out of every
     /// frame, and no message from an older view was reached.
     ///
+    /// Of a GLOBAL block's bundles and requests, shard proofs and storage
+    /// epoch proofs each keep what they need up to a quarter
+    /// ([`GlobalBlockBudget::reserve`]), and a bundle of many requests,
+    /// whatever it carries, goes last ([`LARGE_BUNDLE_REQUESTS`]): one such
+    /// bundle, copied first, left every one of them out of the block.
+    ///
     /// Nothing `consumed` by an executed ancestor is copied, nor a shard proof
     /// `frame` cannot carry ([`anchor_in_lockstep`]).
     ///
     /// [`select_shard_tips`]: crate::leader_provider::select_shard_tips
+    /// [`GlobalBlockBudget::reserve`]: crate::frame_bound::GlobalBlockBudget::reserve
     pub(crate) fn snapshot_for_proposal(
         &self,
         rank: u64,
@@ -6772,6 +6816,9 @@ impl MessageCollector {
         let (mut others, mut bundles, mut capacity, mut seals) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut shards: HashMap<&[u8], Vec<Candidate>> = HashMap::new();
+        // A GLOBAL proposal's bundles of many requests, of any kind but
+        // capacity messages ([`LARGE_BUNDLE_REQUESTS`]).
+        let mut large: Vec<Candidate> = Vec::new();
         let mut applied_skipped = 0usize;
         // A GLOBAL proposal's held storage epoch proofs, for its line.
         let mut held = held_carry::HeldCarry::default();
@@ -6811,6 +6858,7 @@ impl MessageCollector {
                     tally(m, Some(held_carry::Left::Applied));
                     continue;
                 }
+                let many = frame.is_some() && large_bundle(m);
                 if m.class == Class::Capacity && !m.proof {
                     capacity.push((rank, arrival, m));
                 } else if m.held_seal() {
@@ -6820,12 +6868,15 @@ impl MessageCollector {
                         tally(m, Some(held_carry::Left::Closed));
                     } else {
                         tally(m, None);
-                        seals.push((rank, arrival, m));
+                        let to = if many { &mut large } else { &mut seals };
+                        to.push((rank, arrival, m));
                     }
                 } else if !m.proof {
-                    others.push((rank, arrival, m));
+                    let to = if many { &mut large } else { &mut others };
+                    to.push((rank, arrival, m));
                 } else if carried(m) {
                     match &m.shard {
+                        _ if many => large.push((rank, arrival, m)),
                         Some(shard) => shards
                             .entry(shard.address.as_slice())
                             .or_default()
@@ -6981,6 +7032,15 @@ impl MessageCollector {
             max_bytes / 2
         };
         let others_cap = max_bytes - proof_bytes.min(proof_floor);
+        // They and the storage epoch proofs keep a share of a GLOBAL block's
+        // bundles and requests too; those left over go to whatever waits.
+        let reserve = crate::frame_bound::GlobalBlockBudget::reserve;
+        let proof_items = reserve(block_items(
+            bundles
+                .iter()
+                .chain(groups.iter().flat_map(|(_, picks)| picks)),
+        ));
+        let seal_items = reserve(block_items(others.iter().filter(|c| c.2.held_seal())));
         let mut copied = Copied {
             taken: Vec::new(),
             bytes: 0,
@@ -7013,9 +7073,14 @@ impl MessageCollector {
         };
         for (order, candidate) in others.into_iter().enumerate() {
             let len = seal_len(&candidate);
+            let kept = if candidate.2.held_seal() {
+                proof_items
+            } else {
+                proof_items.plus(seal_items)
+            };
             if seal_bytes + len > seal_budget {
                 beyond.push((order, candidate));
-            } else if copied.take(vec![candidate], others_cap) {
+            } else if copied.take_leaving(vec![candidate], others_cap, kept) {
                 seal_bytes += len;
             } else {
                 waiting.push((order, candidate));
@@ -7055,7 +7120,10 @@ impl MessageCollector {
             .map(|(place, c)| ((c.0, c.1), place))
             .collect();
         let (mut capacity_taken, mut capacity_bytes, mut capacity_left) = (0usize, 0usize, 0usize);
-        for candidate in capacity {
+        let (in_turn, many): (Vec<_>, Vec<_>) = capacity
+            .into_iter()
+            .partition(|c| frame.is_none() || !large_bundle(c.2));
+        for candidate in in_turn {
             let len = candidate.2.data.len();
             if capacity_taken >= CAPACITY_MESSAGES_PER_PROPOSAL
                 || capacity_bytes + len > CAPACITY_BYTES_PER_PROPOSAL
@@ -7079,6 +7147,29 @@ impl MessageCollector {
             } else {
                 others_left += 1;
                 pass(&candidate, Skip::SealBudget);
+            }
+        }
+        large.sort_by_key(|c| c.2.deferred);
+        for candidate in large.into_iter().chain(many) {
+            let len = candidate.2.data.len();
+            let in_capacity = place.contains_key(&(candidate.0, candidate.1));
+            let fits = !in_capacity
+                || (capacity_taken < CAPACITY_MESSAGES_PER_PROPOSAL
+                    && capacity_bytes + len <= CAPACITY_BYTES_PER_PROPOSAL
+                    && seal_bytes + len <= seal_budget);
+            if fits && copied.take(vec![candidate], max_bytes) {
+                if in_capacity {
+                    capacity_taken += 1;
+                    capacity_bytes += len;
+                }
+                if in_capacity || candidate.2.seal {
+                    seal_bytes += len;
+                }
+            } else if in_capacity {
+                capacity_left += 1;
+            } else {
+                others_left += 1;
+                pass(&candidate, Skip::ProposalFull);
             }
         }
         if proofs_left + others_left + capacity_left > 0 {
@@ -7134,8 +7225,12 @@ impl MessageCollector {
             }
         }
         // Capacity messages last, as a leader validates them, and in the
-        // order taken: its validation may stop before the last.
-        taken.sort_unstable_by_key(|c| (place.get(&(c.0, c.1)).copied(), c.0, c.1));
+        // order taken: its validation may stop before the last. A GLOBAL
+        // proposal's bundles of many requests go behind them.
+        taken.sort_unstable_by_key(|c| {
+            let many = frame.is_some() && large_bundle(c.2);
+            (many, place.get(&(c.0, c.1)).copied(), c.0, c.1)
+        });
         let taken: Vec<(Vec<u8>, bool)> = taken
             .into_iter()
             .map(|(_, _, m)| (m.data.clone(), m.verified))

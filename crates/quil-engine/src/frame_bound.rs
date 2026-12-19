@@ -194,6 +194,15 @@ impl FrameItems {
     pub fn total(&self) -> usize {
         self.bundles.saturating_add(self.requests)
     }
+
+    /// These and `other` together.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            bundles: self.bundles.saturating_add(other.bundles),
+            requests: self.requests.saturating_add(other.requests),
+            openings: self.openings.saturating_add(other.openings),
+        }
+    }
 }
 
 /// Why a frame or bundle is refused before it is decoded.
@@ -456,14 +465,20 @@ pub struct GlobalBlockBudget {
 impl GlobalBlockBudget {
     /// Takes room for a bundle of `requests`, if the block has it.
     pub fn take(&mut self, requests: usize) -> bool {
+        self.take_leaving(requests, FrameItems::default())
+    }
+
+    /// [`Self::take`], if the block then still has room for `reserve`.
+    pub fn take_leaving(&mut self, requests: usize, reserve: FrameItems) -> bool {
         let next = FrameItems {
             bundles: self.items.bundles.saturating_add(1),
             requests: self.items.requests.saturating_add(requests),
             openings: 0,
         };
-        let fits = next.total() <= MAX_GLOBAL_FRAME_ITEMS
-            && next.bundles <= MAX_GOSSIP_GLOBAL_BUNDLES
-            && next.requests <= MAX_GOSSIP_GLOBAL_REQUESTS;
+        let held = next.plus(reserve);
+        let fits = held.total() <= MAX_GLOBAL_FRAME_ITEMS
+            && held.bundles <= MAX_GOSSIP_GLOBAL_BUNDLES
+            && held.requests <= MAX_GOSSIP_GLOBAL_REQUESTS;
         if fits {
             self.items = next;
         }
@@ -473,6 +488,17 @@ impl GlobalBlockBudget {
     /// Whether a block carries a bundle of `requests` at all, alone.
     pub fn carries(requests: usize) -> bool {
         Self::default().take(requests)
+    }
+
+    /// The room a block keeps for one kind of duty message (shard proofs,
+    /// storage epoch proofs) needing `need`: up to a quarter of its bundles
+    /// and of its requests, so the other messages keep half of each.
+    pub fn reserve(need: FrameItems) -> FrameItems {
+        FrameItems {
+            bundles: need.bundles.min(MAX_GOSSIP_GLOBAL_BUNDLES / 4),
+            requests: need.requests.min(MAX_GOSSIP_GLOBAL_REQUESTS / 4),
+            openings: 0,
+        }
     }
 }
 
@@ -1503,6 +1529,33 @@ mod tests {
                 "{len}"
             );
         }
+    }
+
+    /// A block keeps room for a kind of duty message as it needs, up to a
+    /// quarter: with both kinds' room kept, the other messages still get
+    /// half the requests.
+    #[test]
+    fn a_block_keeps_at_most_a_quarter_for_each_duty() {
+        let items = |n: usize| FrameItems {
+            bundles: n,
+            requests: n,
+            openings: 0,
+        };
+        assert_eq!(GlobalBlockBudget::reserve(items(3)), items(3));
+        let most = GlobalBlockBudget::reserve(items(MAX_GLOBAL_FRAME_ITEMS));
+        assert_eq!(
+            most,
+            items(16_384),
+            "RESERVE-PAST-QUARTER: one duty kept more than a quarter of the block"
+        );
+        let mut block = GlobalBlockBudget::default();
+        let both = most.plus(most);
+        assert!(block.take_leaving(MAX_GOSSIP_GLOBAL_REQUESTS / 2, both));
+        assert!(
+            !block.take_leaving(1, both),
+            "RESERVE-TAKEN: room kept for a duty was taken"
+        );
+        assert!(block.take(1), "what is kept is free once nothing needs it");
     }
 
     /// A committee member's GLOBAL block is bounded by its bundles and
