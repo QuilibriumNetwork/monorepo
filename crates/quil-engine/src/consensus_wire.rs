@@ -887,43 +887,65 @@ fn encode_frame_header(header: &quil_types::proto::global::GlobalFrameHeader) ->
 }
 
 pub fn decode_global_frame(data: &[u8]) -> Result<quil_types::proto::global::GlobalFrame> {
-    let header = decode_global_frame_header(data)?;
-    decode_global_frame_body(data, header)
+    read_global_frame_head(data)?.decode_body()
 }
 
-/// The header of GLOBAL frame `data`, its requests left unread: a caller
-/// that checks the header's certificate first decodes the body only for
-/// a frame that passes ([`decode_global_frame_body`]).
+/// The header of GLOBAL frame `data`, its requests left unread.
 pub fn decode_global_frame_header(
     data: &[u8],
 ) -> Result<quil_types::proto::global::GlobalFrameHeader> {
-    let mut c = 0usize;
-    decode_frame_header(&read_global_frame_header(data, &mut c)?)
+    Ok(read_global_frame_head(data)?.header)
 }
 
-/// The type prefix of GLOBAL frame `data`, checked, and its header's
-/// bytes, undecoded; `c` is left at the request count.
-fn read_global_frame_header(data: &[u8], c: &mut usize) -> Result<Vec<u8>> {
-    let tp = read_u32(data, c)?;
+/// A GLOBAL frame's decoded header and the bytes it was read from, its
+/// requests unread: a caller that checks the header's certificate first
+/// decodes the body ([`GlobalFrameHead::decode_body`]) only for a frame
+/// that passes. The body decodes only against the header its own bytes
+/// carry.
+#[derive(Debug)]
+pub struct GlobalFrameHead<'a> {
+    header: quil_types::proto::global::GlobalFrameHeader,
+    data: &'a [u8],
+    /// Offset of the request count in `data`.
+    body_at: usize,
+}
+
+impl GlobalFrameHead<'_> {
+    pub fn header(&self) -> &quil_types::proto::global::GlobalFrameHeader {
+        &self.header
+    }
+
+    /// The whole frame: its requests decoded, its header this one.
+    pub fn decode_body(self) -> Result<quil_types::proto::global::GlobalFrame> {
+        decode_global_frame_body(self.data, self.body_at, self.header)
+    }
+}
+
+/// Reads GLOBAL frame `data`'s type prefix, checked, and its header.
+pub fn read_global_frame_head(data: &[u8]) -> Result<GlobalFrameHead<'_>> {
+    let mut c = 0usize;
+    let tp = read_u32(data, &mut c)?;
     if tp != GLOBAL_FRAME_TYPE {
         return Err(QuilError::InvalidArgument(format!(
             "GlobalFrame: bad type prefix 0x{:08x}",
             tp
         )));
     }
-    read_bytes(data, c)
+    let header = decode_frame_header(&read_bytes(data, &mut c)?)?;
+    Ok(GlobalFrameHead {
+        header,
+        data,
+        body_at: c,
+    })
 }
 
-/// GLOBAL frame `data` with `header`, the header
-/// [`decode_global_frame_header`] decoded from that `data`: its requests are
-/// decoded here, the header's bytes skipped.
-pub fn decode_global_frame_body(
+/// The requests of GLOBAL frame `data` from offset `c`, the request
+/// count, framed with `header`, the header read from the same `data`.
+fn decode_global_frame_body(
     data: &[u8],
+    mut c: usize,
     header: quil_types::proto::global::GlobalFrameHeader,
 ) -> Result<quil_types::proto::global::GlobalFrame> {
-    let mut c = 0usize;
-    read_global_frame_header(data, &mut c)?;
-
     // Requests: each entry is a length-prefixed MessageBundle in canonical
     // bytes form (see Go: protobufs/global.go GlobalFrame.FromCanonicalBytes).
     let req_count = read_u32(data, &mut c)? as usize;
@@ -2404,19 +2426,21 @@ mod tests {
         unknown_bundle.extend_from_slice(&1i64.to_be_bytes());
         let undecodable = frame_of(Some(&unknown_bundle));
         assert!(decode_global_frame(&undecodable).is_err());
-        let read = decode_global_frame_header(&undecodable);
+        let read = read_global_frame_head(&undecodable);
         assert!(
-            read.as_ref().is_ok_and(|read| read.frame_number == 7),
+            read.as_ref()
+                .is_ok_and(|read| read.header().frame_number == 7),
             "GLOBAL-FRAME-HEADER-READ-BODY: the header of a frame whose body does not \
              decode was read as {read:?}"
         );
-        assert!(decode_global_frame_body(&undecodable, read.unwrap()).is_err());
+        assert!(read.unwrap().decode_body().is_err());
+        assert!(decode_global_frame_header(&undecodable).is_ok());
 
         let empty = frame_of(None);
         let whole = decode_global_frame(&empty).unwrap();
-        let read = decode_global_frame_header(&empty).unwrap();
-        assert_eq!(Some(&read), whole.header.as_ref());
-        assert_eq!(decode_global_frame_body(&empty, read).unwrap(), whole);
+        let read = read_global_frame_head(&empty).unwrap();
+        assert_eq!(Some(read.header()), whole.header.as_ref());
+        assert_eq!(read.decode_body().unwrap(), whole);
 
         let mut wrong_type = empty.clone();
         wrong_type[..4].copy_from_slice(&u32::MAX.to_be_bytes());
