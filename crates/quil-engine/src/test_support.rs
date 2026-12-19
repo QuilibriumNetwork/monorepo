@@ -234,32 +234,68 @@ impl ProverRegistry for TestProverRegistry {
         })
     }
 
-    fn get_prover_count(&self, _filter: &[u8]) -> Result<usize> {
-        Ok(self.provers.lock().unwrap().len())
-    }
-
-    fn get_provers(&self, _filter: &[u8]) -> Result<Vec<ProverInfo>> {
-        Ok(self.provers.lock().unwrap().clone())
-    }
-
-    fn get_provers_by_status(
-        &self,
-        _filter: &[u8],
-        status: ProverStatus,
-    ) -> Result<Vec<ProverInfo>> {
+    fn get_prover_count(&self, filter: &[u8]) -> Result<usize> {
         Ok(self
             .provers
             .lock()
             .unwrap()
             .iter()
-            .filter(|p| p.status == status)
+            .filter(|p| listed_under(p, filter))
+            .count())
+    }
+
+    fn get_provers(&self, filter: &[u8]) -> Result<Vec<ProverInfo>> {
+        Ok(self
+            .provers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| listed_under(p, filter))
             .cloned()
             .collect())
+    }
+
+    /// As the real registry: the provers with an allocation of `status` on
+    /// `filter`, sorted by address. An allocation-free fixture keeps the
+    /// shorthand of [`listed_under`], matched by its own status.
+    fn get_provers_by_status(
+        &self,
+        filter: &[u8],
+        status: ProverStatus,
+    ) -> Result<Vec<ProverInfo>> {
+        let mut out: Vec<ProverInfo> = self
+            .provers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| {
+                if p.allocations.is_empty() {
+                    p.status == status
+                } else {
+                    p.allocations
+                        .iter()
+                        .any(|a| a.status == status && a.confirmation_filter == filter)
+                }
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.address.cmp(&b.address));
+        Ok(out)
     }
 
     fn get_prover_shard_summaries(&self, _frame_number: u64) -> Result<Vec<ProverShardSummary>> {
         Ok(self.summaries.lock().unwrap().clone())
     }
+}
+
+/// Whether `p` is listed under `filter`, as the real registry lists a prover
+/// with an allocation of any status on it. An allocation-free fixture keeps
+/// the shorthand of `get_active_provers`: it is listed under every filter.
+fn listed_under(p: &ProverInfo, filter: &[u8]) -> bool {
+    p.allocations.is_empty()
+        || p.allocations
+            .iter()
+            .any(|a| a.confirmation_filter == filter)
 }
 
 /// Shared `WorkerManager` stub used across worker_allocator and
