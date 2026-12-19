@@ -388,8 +388,9 @@ pub const GLOBAL_REQUEST_PREFIXES: &[[u8; 2]] = &[
     [CLOCK_FRAME, INDEX_EARLIEST | CLOCK_GLOBAL_FRAME_REQUEST],
 ];
 
-/// GLOBAL headers kept apart from the frame records. Execution does not
-/// read them; only header reads do.
+/// GLOBAL headers kept apart from the frame records. Only header reads of a
+/// frame with no record reach them, an execution branch's included; a write
+/// confined to them does not invalidate an execution plan that read none.
 pub const GLOBAL_HEADER_ONLY_PREFIXES: &[[u8; 2]] =
     &[[CLOCK_FRAME, CLOCK_GLOBAL_FRAME_HEADER_ONLY]];
 

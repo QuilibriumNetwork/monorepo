@@ -746,9 +746,11 @@ pub(crate) async fn start(
 /// executes no GLOBAL frame and serves no history, even under an archive
 /// master. The mark raises a boundary the request pruner recorded before it
 /// existed and deletes the bodies still held, so no request pruner runs on
-/// this store (its pass has nothing left below the mark).
+/// this store (its pass has nothing left below the mark). A GLOBAL
+/// materialization cursor, which `--migrate-db` or the worker itself wrote,
+/// does not stop it.
 fn mark_worker_store(clock: &quil_store::RocksClockStore, core_id: u32) {
-    if let Err(error) = clock.keep_global_headers_only() {
+    if let Err(error) = clock.keep_worker_global_headers_only() {
         warn!(
             core_id,
             %error,

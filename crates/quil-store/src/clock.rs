@@ -806,7 +806,8 @@ impl RocksClockStore {
     /// whole-frame reads, the record-gap scan and peers do not, so a
     /// backfill still fetches the frame. A record already stored at its
     /// height stays as it is. The write touches only the header-only
-    /// family, so no execution plan goes stale.
+    /// family, so only an execution plan that read that family, for a frame
+    /// with no record, goes stale.
     fn put_global_header_apart(&self, header: &global::GlobalFrameHeader) -> Result<()> {
         let height = header.frame_number;
         let _writes = self.global_memory.lock_writes("GLOBAL header kept apart");
@@ -851,8 +852,10 @@ impl RocksClockStore {
     /// reader that would hand a frame on refuses it. A boundary the
     /// request pruner recorded (a worker store written before the mark
     /// existed) is raised, and the bodies still held go in the same write.
-    /// Refused for a store with a GLOBAL materialization cursor: one that
-    /// executes GLOBAL frames keeps their bodies.
+    /// For a caller that does not know whose store this is: refused for an
+    /// unmarked store with a GLOBAL materialization cursor, which may be one
+    /// that executes GLOBAL frames and keeps their bodies. A worker's open
+    /// uses [`Self::keep_worker_global_headers_only`].
     pub fn keep_global_headers_only(&self) -> Result<()> {
         let _writes = self.global_memory.lock_writes("GLOBAL headers-only mark");
         if self.global_requests_retained_from() == Some(u64::MAX) {
@@ -863,6 +866,26 @@ impl RocksClockStore {
                 "this store executes GLOBAL frames (materialized to {cursor})"
             )));
         }
+        self.mark_global_headers_only()
+    }
+
+    /// [`Self::keep_global_headers_only`] for a store the caller knows to be
+    /// a standalone worker's, never a master's: the bodies it holds go. Such
+    /// a store executes no GLOBAL frame, yet can hold a GLOBAL
+    /// materialization cursor: `--migrate-db` seeds one, and the worker
+    /// records one at each GLOBAL root it verified. The cursor stays, as
+    /// committee session reads need it.
+    pub fn keep_worker_global_headers_only(&self) -> Result<()> {
+        let _writes = self.global_memory.lock_writes("GLOBAL headers-only mark");
+        if self.global_requests_retained_from() == Some(u64::MAX) {
+            return Ok(());
+        }
+        self.mark_global_headers_only()
+    }
+
+    /// Delete every GLOBAL request body and set the boundary above every
+    /// frame, in one write. The caller holds the GLOBAL write lock.
+    fn mark_global_headers_only(&self) -> Result<()> {
         let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
         batch
             .delete_range(
