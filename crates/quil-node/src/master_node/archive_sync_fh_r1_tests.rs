@@ -45,6 +45,7 @@ use quil_engine::{
 };
 use quil_execution::{
     global_intrinsic::{conversions, handoff, prover_shard_update},
+    hypergraph_intrinsic::HypergraphConfigResolver,
     hypergraph_state::HypergraphState,
     SharedProverRegistry,
 };
@@ -116,7 +117,7 @@ impl FrameProver for StubFrameProver {
 }
 
 /// The output every GLOBAL frame `number` has in these rigs.
-fn global_output(number: u64) -> Vec<u8> {
+pub(super) fn global_output(number: u64) -> Vec<u8> {
     vec![number as u8; 516]
 }
 
@@ -147,7 +148,7 @@ fn falcon_key(signer: &quil_crypto::FalconSigner) -> FalconPrivateKey {
 }
 
 /// A finalization of `digest` at `view` over `parent` by three of `keys`.
-fn sign_finalization(
+pub(super) fn sign_finalization(
     namespace: &[u8],
     epoch: u64,
     keys: &[FalconPrivateKey],
@@ -259,6 +260,7 @@ fn open_source(
     db: &Arc<quil_store::RocksDb>,
     clock: &Arc<quil_store::RocksClockStore>,
     crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    resolver: &Arc<dyn HypergraphConfigResolver>,
 ) -> (
     Arc<quil_execution::ExecutionEngineManager>,
     Arc<SharedProverRegistry>,
@@ -274,7 +276,7 @@ fn open_source(
             crdt.clone(),
             stubs.circuit_compiler,
             clock.clone(),
-            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            resolver.clone(),
             true,
             Some(Arc::new(quil_store::RocksShardsStore::new(db.inner()))),
             Some(db.clone()),
@@ -318,7 +320,9 @@ pub(super) struct Rig {
     pub(super) crdt: Arc<quil_hypergraph::HypergraphCrdt>,
     pub(super) registry: Arc<SharedProverRegistry>,
     signer: Arc<quil_crypto::FalconSigner>,
-    keys: Vec<FalconPrivateKey>,
+    pub(super) keys: Vec<FalconPrivateKey>,
+    resolver: Arc<dyn HypergraphConfigResolver>,
+    pub(super) manager: Arc<quil_execution::ExecutionEngineManager>,
     pub(super) session: Session,
     pub(super) ingest: AppIngestCell,
     pub(super) hook: SequencedIngest,
@@ -332,6 +336,10 @@ pub(super) struct Rig {
     pub(super) genesis: GlobalFrame,
 }
 
+fn no_resolver() -> Arc<dyn HypergraphConfigResolver> {
+    Arc::new(quil_execution::testing::NoopHypergraphConfigResolver)
+}
+
 impl Rig {
     pub(super) fn new() -> Self {
         Self::on(vec![0x68; 32])
@@ -339,16 +347,21 @@ impl Rig {
 
     /// The same with the session on shard `filter`.
     pub(super) fn on(filter: Vec<u8>) -> Self {
-        Self::at(filter, 1)
+        Self::at(filter, 1, no_resolver())
+    }
+
+    /// The same with `resolver` authorizing the shard's writes.
+    pub(super) fn resolving(filter: Vec<u8>, resolver: Arc<dyn HypergraphConfigResolver>) -> Self {
+        Self::at(filter, 1, resolver)
     }
 
     /// The same with no session: GLOBAL records none for the shard, whose
     /// active provers certify its frames in the legacy namespace.
     pub(super) fn legacy() -> Self {
-        Self::at(vec![0x68; 32], 0)
+        Self::at(vec![0x68; 32], 0, no_resolver())
     }
 
-    fn at(filter: Vec<u8>, generation: u64) -> Self {
+    fn at(filter: Vec<u8>, generation: u64, resolver: Arc<dyn HypergraphConfigResolver>) -> Self {
         let members: Vec<_> = (0..4)
             .map(|_| quil_crypto::FalconSigner::generate())
             .collect();
@@ -360,6 +373,7 @@ impl Rig {
             sorted,
             filter,
             generation,
+            resolver,
         )
     }
 
@@ -371,6 +385,7 @@ impl Rig {
             self.session.members.clone(),
             self.session.filter.clone(),
             self.session.generation,
+            self.resolver.clone(),
         )
     }
 
@@ -380,6 +395,7 @@ impl Rig {
         sorted: Vec<Vec<u8>>,
         filter: Vec<u8>,
         generation: u64,
+        resolver: Arc<dyn HypergraphConfigResolver>,
     ) -> Self {
         crate::consensus_settings::initialize(1);
         let session = Session {
@@ -424,7 +440,7 @@ impl Rig {
         let root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
         crdt.record_prover_root(0, root.to_vec());
         let stub_prover: Arc<dyn FrameProver> = Arc::new(StubFrameProver);
-        let (manager, registry, source) = open_source(&db, &clock, &crdt);
+        let (manager, registry, source) = open_source(&db, &clock, &crdt, &resolver);
         let ingest = ArchiveAppShardIngest::new(
             registry.clone(),
             Arc::new(quil_crypto::FalconKeyConstructor),
@@ -459,7 +475,7 @@ impl Rig {
             signer.public_key().to_vec(),
             signer.clone(),
             inclusion,
-            Some(manager),
+            Some(manager.clone()),
             Some(crdt.clone()),
         ));
         let verifier = Arc::new(
@@ -483,6 +499,8 @@ impl Rig {
             registry,
             signer,
             keys,
+            resolver,
+            manager,
             session,
             ingest: cell,
             hook,
@@ -501,7 +519,7 @@ impl Rig {
         &self,
     ) -> (Arc<quil_hypergraph::HypergraphCrdt>, Arc<FrameMaterializer>) {
         let crdt = open_crdt(&self.db);
-        let (_, _, source) = open_source(&self.db, &self.clock, &crdt);
+        let (_, _, source) = open_source(&self.db, &self.clock, &crdt, &self.resolver);
         source.seed_cursor(self.clock.get_global_materialized_cursor().unwrap());
         source.record_current_prover_root();
         (crdt, source)
@@ -706,14 +724,16 @@ impl Rig {
 
     /// The same for a frame that carried `requests`.
     pub(super) fn admit_body_of(&self, header: &FrameHeader, requests: Vec<MessageBundle>) {
-        lock_ingest(self.ingest.get().unwrap()).admit_verified(
-            AppShardFrame {
-                header: Some(header.clone()),
-                requests,
-                storage_attestation: None,
-            },
-            true,
-        );
+        self.admit_frame(AppShardFrame {
+            header: Some(header.clone()),
+            requests,
+            storage_attestation: None,
+        });
+    }
+
+    /// The same for a whole frame.
+    pub(super) fn admit_frame(&self, frame: AppShardFrame) {
+        lock_ingest(self.ingest.get().unwrap()).admit_verified(frame, true);
     }
 
     /// Park the shard's frame `number` for GLOBAL frame `anchor`, as a gossiped
