@@ -104,12 +104,23 @@ const ADDED_AT: [&[&str]; HEALTH_REPORT_CONSENT as usize + 1] = [
 /// What a grant at consent `level` does not get: the groups each later
 /// level added, or `None` from the current level on.
 fn withheld_groups(level: u32) -> Option<String> {
-    let first = usize::try_from(level).map_or(usize::MAX, |level| level.saturating_add(1));
-    let groups: Vec<&str> = ADDED_AT
+    groups_text(&groups_withheld(level, HEALTH_REPORT_CONSENT))
+}
+
+/// The groups a node whose highest consent level is `known` withholds
+/// from a grant at `level`: those each level after `level` added, up to
+/// `known`; a group a later level adds, that node predates.
+pub(crate) fn groups_withheld(level: u32, known: u32) -> Vec<&'static str> {
+    ADDED_AT
         .iter()
-        .skip(first)
-        .flat_map(|groups| groups.iter().copied())
-        .collect();
+        .zip(0u32..)
+        .filter(|(_, first)| level < *first && *first <= known)
+        .flat_map(|(groups, _)| groups.iter().copied())
+        .collect()
+}
+
+/// `groups` as one phrase, `a, b or c`; `None` for none.
+pub(crate) fn groups_text(groups: &[&str]) -> Option<String> {
     let (last, rest) = groups.split_last()?;
     Some(match rest {
         [] => last.to_string(),
@@ -549,6 +560,10 @@ mod tests {
                 "machine",
                 "build_commit",
                 "build_dirty",
+                // The grant's level and the levels the node knows: what
+                // the peer was withheld, no data of this node's.
+                "consent_level",
+                "consent_levels",
             ],
         ),
         (
@@ -744,6 +759,9 @@ mod tests {
             machine: share(level_of("machine")).then(Machine::default),
             build_commit: share(level_of("source commit")).then(|| vec![16]),
             build_dirty: share(level_of("source commit")),
+            // Never withheld: they say what was.
+            consent_level: Some(1),
+            consent_levels: 2,
         };
         for level in 0..=HEALTH_REPORT_CONSENT + 1 {
             let mut report = at(&|_| true);

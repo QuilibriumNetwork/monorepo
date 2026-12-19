@@ -242,6 +242,14 @@ message HealthReport {
   optional bytes build_commit = 16;
   // Tracked files differed from that commit when the node was built.
   bool build_dirty = 17;
+  // The consent level of the grant a peer was served under: a field first
+  // shared at a higher level, up to consent_levels, was withheld from it.
+  // Absent from the node's own request (nothing withheld) and from nodes
+  // that predate it, which withhold by the same table unsaid.
+  optional uint32 consent_level = 18;
+  // The highest consent level this node knows: a field first shared at a
+  // higher one is absent because the node predates it.
+  uint32 consent_levels = 19;
 }
 
 // The machine a node runs on, read once per process: its model and CPU
