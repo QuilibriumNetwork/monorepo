@@ -198,8 +198,9 @@ type Dial<C> = Arc<
 /// Why a peer did not deliver a coin page.
 struct Decline {
     reason: String,
-    /// The transfer failed or ran out of time, rather than the peer refusing:
-    /// a smaller page can get through where this one did not.
+    /// The transfer failed, ran out of time or took more than the page may,
+    /// rather than the peer refusing: a smaller page can get through where
+    /// this one did not.
     transfer: bool,
 }
 
@@ -1360,7 +1361,9 @@ impl PeerCoinReader {
                 })
             }
             Ok(Err(CallError::Call(error))) => {
-                let transfer = connection_failed(&error);
+                // A page past what it may take is refused at its length,
+                // as a cut transfer it can get through smaller.
+                let transfer = connection_failed(&error) || error.is_past_reply_bound();
                 let reason = match &error {
                     ArchiveClientError::Rpc(status) => status_reason(status),
                     other => with_causes(other),
@@ -1573,8 +1576,9 @@ impl PeerCoinReader {
                 tracing::info!(
                     application = %hex::encode(domain), entries,
                     reason = %bounded_reason(&refusal.reasons),
-                    "forwarded coin scan: the path to the serving peer did not carry the page; \
-                     asking for fewer coins a page for the rest of this scan"
+                    "forwarded coin scan: the page did not get through (cut on the path to the \
+                     serving peer, or past what it may take); asking for fewer coins a page for \
+                     the rest of this scan"
                 );
             }
             if Instant::now() + delay > attempts_until {
@@ -3290,6 +3294,37 @@ mod tests {
         assert!(
             reader.served_by.lock().is_empty(),
             "the finished scan left no pin"
+        );
+    }
+
+    /// A page past what the page asked may take (32 KiB a coin) is refused
+    /// at its length, before it is read, and asked again smaller, as a page
+    /// cut on the path is. Coins of 32 KiB and 100 bytes put a page of 64
+    /// just past its bound and a page of 16 within it.
+    #[tokio::test]
+    async fn a_page_past_its_asked_bytes_is_refused_and_asked_again_smaller() {
+        let asked: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
+        let (peer, _) = serve(Peer {
+            pages: 96,
+            rootless_pages: false,
+            memo_bytes: 32 * 1024 + 100,
+            asked: asked.clone(),
+            stall_above: u32::MAX,
+        })
+        .await;
+        let reader = plaintext_reader(&peer, Duration::from_secs(20)).await;
+        let coins = read_scan(&reader, None, None).await.expect("the scan ends");
+        eprintln!("REACH scan-reply-bound");
+        assert_eq!(coins, (0..192).map(|i| i as u8).collect::<Vec<_>>());
+        let asked = asked.lock().clone();
+        assert_eq!(
+            asked[..2],
+            [64, 16],
+            "a page past its bound is asked again smaller: {asked:?}"
+        );
+        assert!(
+            asked[1..].iter().all(|size| *size == 16),
+            "a smaller page stays smaller for the scan: {asked:?}"
         );
     }
 
