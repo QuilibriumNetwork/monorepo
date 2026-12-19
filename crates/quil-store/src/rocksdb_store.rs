@@ -1811,6 +1811,10 @@ impl RocksIterator {
             return;
         }
         self.loaded = true;
+        #[cfg(any(test, feature = "test-utils"))]
+        if crate::testing::injected_range_read().is_err() {
+            return;
+        }
         for (family, lower, upper) in parts(&self.db, &self.lower, &self.upper) {
             let mut read_opts = rocksdb::ReadOptions::default();
             read_opts.set_iterate_lower_bound(lower.to_vec());
@@ -2025,3 +2029,7 @@ mod first_key_tests {
 #[cfg(test)]
 #[path = "chunk_move_space_tests.rs"]
 mod chunk_move_space_tests;
+
+#[cfg(test)]
+#[path = "rocks_iterator_tests.rs"]
+mod rocks_iterator_tests;

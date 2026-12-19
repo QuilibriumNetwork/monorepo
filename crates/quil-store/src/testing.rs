@@ -18,6 +18,27 @@ use quil_types::error::{QuilError, Result};
 use quil_types::proto::global as gpb;
 use quil_types::store::{ClockStore, Iterator as StoreIterator, Transaction};
 
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    static FAIL_RANGE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next read of a [`crate::RocksIterator`] on this thread fail, as
+/// an unreadable table file would; reads after it, and by key, are intact.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn fail_next_range_read() {
+    FAIL_RANGE_READ.set(true);
+}
+
+/// The failure [`fail_next_range_read`] armed, once.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn injected_range_read() -> std::result::Result<(), String> {
+    if FAIL_RANGE_READ.take() {
+        return Err("injected range read failure".into());
+    }
+    Ok(())
+}
+
 /// Trivial in-memory `Transaction`. Mutations apply directly to the
 /// store (no actual two-phase commit) since tests don't need atomicity
 /// across multi-statement writes.
