@@ -15,8 +15,8 @@ pub use node::{BranchNode, LeafNode, VectorCommitmentNode};
 pub use serialize::{deserialize_node_solo, deserialize_tree, serialize_node_solo, serialize_tree};
 pub use tree::{MultiKeyTraversalProof, TraversalSubProof, VectorCommitmentTree};
 pub use vertex_commit::{
-    sized_tombstone_leaf_value, split_vertex_leaf, vertex_commitment, vertex_leaf_value,
-    ShaInclusionProver, VERTEX_LEAF_LEN,
+    bound_vertex_blob, bound_vertex_form, sized_tombstone_leaf_value, split_vertex_leaf,
+    vertex_commitment, vertex_leaf_value, BoundForm, ShaInclusionProver, VERTEX_LEAF_LEN,
 };
 
 /// 64-way branching factor (6 bits per nibble).

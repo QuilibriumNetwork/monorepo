@@ -186,7 +186,12 @@ pub fn prove_sparse(
             value_bytes = value_bytes
                 .checked_add(record.len as usize)
                 .ok_or("binding value bytes overflow")?;
-            if record.len as usize > MAX_VALUE || value_bytes > value_limit {
+            // From the local value epoch a check carries a state value, not
+            // the value, so a proof no longer grows with its samples.
+            if record.len as usize > MAX_VALUE
+                || (value_bytes > value_limit
+                    && !quil_types::consensus::local_value_at(claim.epoch))
+            {
                 return fail("sampled values exceed storage proof budget");
             }
             let value = value_of(record.phase, &record.address)?;
@@ -209,7 +214,7 @@ pub fn prove_sparse(
             proved.records.push(RecordCheck {
                 records: nodes,
                 proof: proof_of(record.phase, &record.address)?,
-                value,
+                value: carried(claim.epoch, &value)?,
                 value_node,
             });
         }
@@ -411,5 +416,53 @@ mod tests {
         assert!(result.unwrap_err().contains("budget"));
         assert_eq!(loaded.get(), 4);
         quil_types::consensus::set_persistent_storage_epoch_for_thread(None);
+    }
+    #[test]
+    fn samples_over_the_frame_budget_prove_without_carrying_values() {
+        use quil_crypto::storage_proof::{data_nodes, MerkleTree};
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
+        quil_types::consensus::set_local_value_epoch_for_thread(Some(1500));
+        let filter = [7; 32];
+        let entry = Entry {
+            phase: 0,
+            address: [8; 32],
+            value: vec![3; 1 << 20],
+        };
+        let mut nodes = data_nodes(&leaf_data(&filter, &[], std::slice::from_ref(&entry)));
+        let n = quil_crypto::persistent_storage::capacity((nodes.len() / 32) as u64).unwrap();
+        nodes.resize(n as usize * 32, 0);
+        let tree = MerkleTree::from_nodes(&nodes).unwrap();
+        let cap = tree.cap(CAP_HEIGHT);
+        let claim = LeafClaim {
+            filter: &filter,
+            prefix: &[],
+            leaf_id: b"budget",
+            member: &[3; 32],
+            epoch: 1500,
+            beacon: b"beacon",
+            bits: Vec::new(),
+            sources: Vec::new(),
+            comm_d: cap.commitment(Tree::Data),
+            n,
+        };
+        let read = |r: Range<u64>| Ok(nodes[r.start as usize * 32..r.end as usize * 32].to_vec());
+        let source = SparseData::new(&cap, &read);
+        let result = prove_sparse(
+            &claim,
+            &source,
+            &|_, _| {
+                Ok(CompactProof {
+                    leaf: None,
+                    siblings: Vec::new(),
+                })
+            },
+            &|_, _| Ok(entry.value.clone()),
+        );
+        quil_types::consensus::set_local_value_epoch_for_thread(None);
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(None);
+        // 16 samples of a 1 MiB record: an honest leaf's proof must not
+        // grow with its sampled values, or its seat can never be sealed.
+        let size = result.expect("an honest leaf proves").to_bytes().len();
+        assert!(size < 64 << 10, "binding of {size} B");
     }
 }

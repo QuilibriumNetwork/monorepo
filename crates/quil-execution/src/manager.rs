@@ -2238,6 +2238,34 @@ impl ExecutionEngineManager {
         res
     }
 
+    /// What this archive's own copies say of the values sealed in a GLOBAL
+    /// `message` ([`GlobalExecutionEngine::local_seal_verdict`]); a match
+    /// for any other address or with no GLOBAL engine here.
+    pub fn local_seal_verdict(
+        &self,
+        frame_number: u64,
+        address: &[u8],
+        message: &[u8],
+        deadline: Option<std::time::Instant>,
+    ) -> crate::global_intrinsic::storage_binding::LocalVerdict {
+        use crate::global_intrinsic::storage_binding::LocalVerdict;
+        if address != crate::domains::GLOBAL {
+            return LocalVerdict::Match;
+        }
+        let Ok(engines) = self.engines.read() else {
+            return LocalVerdict::Missing(
+                crate::global_intrinsic::storage_binding::Misses::UNJUDGED,
+            );
+        };
+        engines
+            .get("global")
+            .and_then(|engine| engine.as_any())
+            .and_then(|engine| engine.downcast_ref::<GlobalExecutionEngine>())
+            .map_or(LocalVerdict::Match, |engine| {
+                engine.local_seal_verdict(frame_number, message, deadline)
+            })
+    }
+
     /// Route a message to the appropriate engine and process it.
     pub fn process_message(
         &self,

@@ -121,8 +121,10 @@ pub const MAX_PROOF_LEN: u32 = 4 << 20;
 /// Seats one proof may cover.
 pub const MAX_SEATS: u32 = 256;
 /// As many leaves as a seat registers.
-const MAX_BINDINGS: u32 = 4096;
+pub const MAX_BINDINGS: u32 = 4096;
 const MAX_BINDING_LEN: u32 = 32 << 20;
+/// From the local value epoch a binding carries no values.
+const MAX_LOCAL_BINDING_LEN: u32 = super::storage_binding::MAX_LOCAL_BINDING_LEN as u32;
 
 const SEALS: u8 = 1;
 const SETTLES: u8 = 2;
@@ -167,6 +169,20 @@ pub struct StorageEpochProof {
 }
 
 impl StorageEpochProof {
+    /// The first GLOBAL frame that refuses the latest-due seal this proof
+    /// makes from the local value epoch, the one an archive's own copies
+    /// judge; 0 when it makes none.
+    pub fn local_seal_due(&self) -> u64 {
+        self.seats
+            .iter()
+            .filter(|seat| seat.seals)
+            .map(SeatProof::seal_epoch)
+            .filter(|&epoch| quil_types::consensus::local_value_at(epoch))
+            .map(|epoch| epoch.saturating_mul(quil_types::consensus::epoch_length_frames()))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn to_canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(48 + self.proof.len());
         put_u32(&mut out, TYPE_STORAGE_EPOCH_PROOF);
@@ -252,7 +268,12 @@ impl StorageEpochProof {
             let mut bindings = Vec::with_capacity(binding_count as usize);
             for _ in 0..binding_count {
                 let len = read_u32(data, &mut c)?;
-                if len > MAX_BINDING_LEN {
+                let cap = if quil_types::consensus::local_value_at(epoch.saturating_add(2)) {
+                    MAX_LOCAL_BINDING_LEN
+                } else {
+                    MAX_BINDING_LEN
+                };
+                if len > cap {
                     return Err(invalid(format!("a binding of {len} bytes")));
                 }
                 bindings.push(
@@ -642,6 +663,44 @@ pub struct Settlement {
 pub struct SealContext<'a> {
     pub changes: &'a [quil_types::store::PendingShardChange],
     pub bits: &'a dyn Fn(&[u8]) -> Option<Vec<bool>>,
+    /// Set only where this node chooses what it proposes or votes for, never
+    /// in execution: its own copies of the sampled values, compared with the
+    /// sealed bytes from the local value epoch.
+    pub local: Option<&'a LocalCheck<'a>>,
+}
+
+/// An archive's own reading of the values a seal's bindings sample, and
+/// what it found over every binding checked.
+pub struct LocalCheck<'a> {
+    pub copies: super::storage_binding::LocalCopies<'a>,
+    pub verdict: std::cell::Cell<super::storage_binding::LocalVerdict>,
+}
+
+impl<'a> LocalCheck<'a> {
+    pub fn new(
+        read: &'a super::storage_binding::LocalRead<'a>,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            copies: super::storage_binding::LocalCopies::new(read, deadline),
+            verdict: std::cell::Cell::new(super::storage_binding::LocalVerdict::Match),
+        }
+    }
+
+    /// This check, resuming from and adding to `judged`
+    /// ([`super::storage_binding::LocalCopies::resuming`]).
+    pub fn resuming(self, judged: &'a super::storage_binding::Judgements) -> Self {
+        Self {
+            copies: self.copies.resuming(judged),
+            ..self
+        }
+    }
+
+    /// Fold in the verdict of one binding of a seal GLOBAL refuses from
+    /// frame `due` ([`super::storage_binding::LocalVerdict::fold`]).
+    fn fold(&self, next: super::storage_binding::LocalVerdict, due: u64) {
+        self.verdict.set(self.verdict.get().fold(next.due_at(due)));
+    }
 }
 
 /// Check `proof` in GLOBAL frame `frame_number` against committed `state`:
@@ -1097,7 +1156,14 @@ fn check_seat(
                 comm_d: registered(&registration)?.comm_d,
                 n: registration.num_blocks,
             };
-            super::storage_binding::verify(&leaf, binding).map_err(invalid)?;
+            match context.local {
+                Some(local) if quil_types::consensus::local_value_at(seal_epoch) => local.fold(
+                    super::storage_binding::check_local(&leaf, binding, &local.copies)
+                        .map_err(invalid)?,
+                    begins,
+                ),
+                _ => super::storage_binding::verify(&leaf, binding).map_err(invalid)?,
+            }
             let leaf_sealed =
                 materialize::mark_registration_sealed(&tree, seal_epoch, frame_number)?
                     .ok_or_else(|| invalid("no registration slot to seal".into()))?;
@@ -1614,6 +1680,7 @@ mod tests {
         let context = SealContext {
             changes: &[],
             bits: &bits,
+            local: None,
         };
         let check_at = |proof: &StorageEpochProof| {
             check(
@@ -1690,6 +1757,7 @@ mod tests {
         let context = SealContext {
             changes: &[],
             bits: &bits,
+            local: None,
         };
         // A part sealing `epoch` or settling it.
         let refusal = |frame: u64, filter: &[u8], seals: bool| {

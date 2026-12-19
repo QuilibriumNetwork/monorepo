@@ -3705,6 +3705,71 @@ impl GlobalIntrinsic {
         proof: &super::storage_epoch_proof::StorageEpochProof,
         state: &HypergraphState,
     ) -> Result<Option<Vec<super::storage_epoch_proof::Settlement>>> {
+        self.check_storage_epoch_proof(frame_number, proof, state, None)
+    }
+
+    /// What this archive's own copies say of the values `proof`'s seals
+    /// sample (`storage_binding::check_local`), `read` giving a record's
+    /// value at a seal's snapshot; values not compared by `deadline` miss
+    /// ([`super::storage_binding::LocalCopies`]). For a leader choosing a proof and a
+    /// voter judging one, never for execution: execution reads only what
+    /// every node holds. A proof that fails its other checks is an error, as in
+    /// [`Self::verify_storage_epoch_proof`]; a proof that seals nothing,
+    /// or seals before the local value epoch, matches. With `judged`, a
+    /// judgement resumes from and adds to the ones kept there.
+    pub fn local_storage_epoch_verdict(
+        &self,
+        frame_number: u64,
+        proof: &super::storage_epoch_proof::StorageEpochProof,
+        state: &HypergraphState,
+        read: &super::storage_binding::LocalRead<'_>,
+        deadline: Option<std::time::Instant>,
+        judged: Option<&super::storage_binding::Judgements>,
+    ) -> Result<super::storage_binding::LocalVerdict> {
+        let local = super::storage_epoch_proof::LocalCheck::new(read, deadline);
+        let local = match judged {
+            Some(judged) => local.resuming(judged),
+            None => local,
+        };
+        self.check_storage_epoch_proof(frame_number, proof, state, Some(&local))?;
+        Ok(local.verdict.get())
+    }
+
+    /// [`Self::local_storage_epoch_verdict`] of a storage epoch proof's
+    /// canonical bytes against this node's committed state, reading each
+    /// sampled value from its own store at the seal's snapshot roots. A
+    /// node without a store, or one that has pruned the snapshot, misses.
+    pub fn local_seal_verdict(
+        &self,
+        frame_number: u64,
+        input: &[u8],
+        deadline: Option<std::time::Instant>,
+        judged: Option<&super::storage_binding::Judgements>,
+    ) -> Result<super::storage_binding::LocalVerdict> {
+        let crdt = self.hypergraph.as_ref().ok_or_else(|| {
+            QuilError::ExecutionUnavailable(
+                "a seal's local check requires authenticated global state".into(),
+            )
+        })?;
+        let state = HypergraphState::new(crdt.clone());
+        let proof = super::storage_epoch_proof::StorageEpochProof::from_canonical_bytes(input)?;
+        let read = |at: &super::storage_binding::SnapshotAt<'_>, phase: u8, address: &[u8; 32]| {
+            let app: [u8; 32] = at.app.try_into().ok()?;
+            let versions = crdt.snapshot_versions(&app, at.bits, at.roots)?;
+            let version = (*versions.get(phase as usize)?)?;
+            crdt.unified_phase_value_at(&app, phase as usize, version, address)
+                .ok()
+        };
+        self.local_storage_epoch_verdict(frame_number, &proof, &state, &read, deadline, judged)
+    }
+
+    fn check_storage_epoch_proof(
+        &self,
+        frame_number: u64,
+        proof: &super::storage_epoch_proof::StorageEpochProof,
+        state: &HypergraphState,
+        local: Option<&super::storage_epoch_proof::LocalCheck>,
+    ) -> Result<Option<Vec<super::storage_epoch_proof::Settlement>>> {
         if super::persistent_storage::capacity_message(proof) {
             self.verify_capacity_certificate(frame_number, proof, state)?;
             return Ok(Some(Vec::new()));
@@ -3725,6 +3790,7 @@ impl GlobalIntrinsic {
         let context = super::storage_epoch_proof::SealContext {
             changes: &changes,
             bits: &bits,
+            local,
         };
         let header = |frame: u64| {
             clock_store

@@ -162,6 +162,13 @@ pub(crate) fn initialize(network: u8) {
             "QUIL_STORAGE_PADDING_BOUND_EPOCH override active (localnet only)"
         );
     }
+    let local_value_epoch = quil_types::consensus::init_local_value_epoch(network);
+    if network != 0 && local_value_epoch != u64::MAX {
+        tracing::warn!(
+            epoch = local_value_epoch,
+            "QUIL_LOCAL_VALUE_EPOCH override active (localnet only)"
+        );
+    }
 
     let kick_epoch = quil_types::consensus::init_kick_signed_slot_epoch(network);
     if network != 0 && kick_epoch != u64::MAX {
