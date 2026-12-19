@@ -6214,6 +6214,9 @@ pub(crate) mod tests {
     use super::*;
     use quil_types::proto::global::FrameHeader;
 
+    pub(crate) mod held;
+    mod run_bytes;
+
     fn fixture() -> (
         ArchiveAppShardIngest,
         Arc<quil_hypergraph::testing::MemStore>,
