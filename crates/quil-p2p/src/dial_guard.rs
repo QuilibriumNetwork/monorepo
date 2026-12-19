@@ -110,9 +110,13 @@ impl DialPolicy {
 
     /// Why `addr` may not be dialed, or `None` if it may.
     pub(crate) fn refusal(&self, addr: &Multiaddr) -> Option<RefusedClass> {
-        // No rule yet: every address is dialed.
-        let _ = (self.network, &self.configured, addr);
-        None
+        if self.network != 0 || crate::node::is_routable(addr) {
+            return None;
+        }
+        if self.configured.contains(&without_peer_id(addr)) {
+            return None;
+        }
+        Some(RefusedClass::of(addr))
     }
 }
 
