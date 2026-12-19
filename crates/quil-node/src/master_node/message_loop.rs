@@ -2766,36 +2766,36 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                         mc_for_recv.pending_totals()
                     };
                     info!(
-                        rss_mb = proc_mem
+                        rss_mb = %proc_mem
                             .map(|m| crate::mem_stats::fmt_mb(m.rss_bytes))
                             .unwrap_or_else(|| "?".to_string()),
-                        vsize_mb = proc_mem
+                        vsize_mb = %proc_mem
                             .map(|m| crate::mem_stats::fmt_mb(m.vsize_bytes))
                             .unwrap_or_else(|| "?".to_string()),
                         // This process's memory outside rss_mb: on macOS its
                         // footprint (resident, compressed and swapped) and the
                         // compressor's share; on Linux its swapped-out pages.
                         // Omitted where the OS does not report them.
-                        footprint_mb = proc_mem
-                            .and_then(|m| m.footprint_bytes)
-                            .map(crate::mem_stats::fmt_mb),
-                        compressed_mb = proc_mem
-                            .and_then(|m| m.compressed_bytes)
-                            .map(crate::mem_stats::fmt_mb),
-                        swap_mb = proc_mem
-                            .and_then(|m| m.swap_bytes)
-                            .map(crate::mem_stats::fmt_mb),
+                        footprint_mb = crate::mem_stats::mb_field(
+                            proc_mem.and_then(|m| m.footprint_bytes)
+                        ),
+                        compressed_mb = crate::mem_stats::mb_field(
+                            proc_mem.and_then(|m| m.compressed_bytes)
+                        ),
+                        swap_mb = crate::mem_stats::mb_field(
+                            proc_mem.and_then(|m| m.swap_bytes)
+                        ),
                         // Whole host (all processes), from /proc/meminfo
                         // or macOS page counts; omitted when unavailable.
-                        host_mem_total_mb = host_mem.map(|h| crate::mem_stats::fmt_mb(h.total_bytes)),
-                        host_mem_available_mb = host_mem.map(|h| crate::mem_stats::fmt_mb(h.available_bytes)),
-                        host_swap_total_mb = host_mem.map(|h| crate::mem_stats::fmt_mb(h.swap_total_bytes)),
-                        host_swap_used_mb = host_mem.map(|h| crate::mem_stats::fmt_mb(h.swap_used_bytes)),
+                        host_mem_total_mb = crate::mem_stats::mb_field(host_mem.map(|h| h.total_bytes)),
+                        host_mem_available_mb = crate::mem_stats::mb_field(host_mem.map(|h| h.available_bytes)),
+                        host_swap_total_mb = crate::mem_stats::mb_field(host_mem.map(|h| h.swap_total_bytes)),
+                        host_swap_used_mb = crate::mem_stats::mb_field(host_mem.map(|h| h.swap_used_bytes)),
                         // macOS only: the page breakdown behind "available"
                         // (free, active, inactive, wired, compressed,
                         // purgeable, speculative), in MB.
                         // Same sample as host_mem_available_mb.
-                        host_vm_mb = host_sample.vm.map(|v| v.render()),
+                        host_vm_mb = host_sample.vm.map(|v| tracing::field::display(v.render())),
                         peer_info_cache = sizes.peer_info_cache,
                         // Its bounds (peer_info_bounds.rs): memory held, and
                         // records evicted, expired and refused since start.
@@ -2844,10 +2844,12 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                         ),
                         // The block cache this process's stores share
                         // (archives keep their own): used and capacity.
-                        rocksdb_shared_cache_mb = quil_store::shared_block_cache_memory()
-                            .map(|(used, _)| crate::mem_stats::fmt_mb(used)),
-                        rocksdb_shared_cache_capacity_mb = quil_store::shared_block_cache_memory()
-                            .map(|(_, capacity)| crate::mem_stats::fmt_mb(capacity)),
+                        rocksdb_shared_cache_mb = crate::mem_stats::mb_field(
+                            quil_store::shared_block_cache_memory().map(|(used, _)| used)
+                        ),
+                        rocksdb_shared_cache_capacity_mb = crate::mem_stats::mb_field(
+                            quil_store::shared_block_cache_memory().map(|(_, capacity)| capacity)
+                        ),
                         // Every RocksDB store open in this process (the
                         // master's and each thread worker's): memtables and
                         // table readers, beside jemalloc's `allocated_mb`.
