@@ -338,6 +338,7 @@ pub fn plan_score_replacements(
         units,
         strategy,
         min_hold_filters,
+        &|_| false,
         None,
         &|_| (),
     )
@@ -346,8 +347,11 @@ pub fn plan_score_replacements(
 /// [`plan_score_replacements`] with the allocator's per-node spread, its
 /// holdings paired in `shed_class` order, lowest class first, then by
 /// score. A holding passed over for scoring too well stands for its class:
-/// no holding of a higher class is paired after it, so a seat of a higher
-/// class never leaves in place of one of a lower class.
+/// no holding of a higher class is paired after it. Nor after one passed
+/// over while `renewing`, except with a halt-risk shard, whose coverage does
+/// not wait for a renewal. A holding under its minimum hold or the halt-risk
+/// shield is no candidate and stands for nothing: the end of a renewal would
+/// not free it.
 #[allow(clippy::too_many_arguments)]
 fn plan_score_replacements_spread<K: Ord>(
     allocated_shards: &[ShardDescriptor],
@@ -357,6 +361,7 @@ fn plan_score_replacements_spread<K: Ord>(
     units: u64,
     strategy: Strategy,
     min_hold_filters: &std::collections::HashSet<Vec<u8>>,
+    renewing: &dyn Fn(&[u8]) -> bool,
     spread: Option<&[u8]>,
     shed_class: &dyn Fn(&[u8]) -> K,
 ) -> Vec<ScoreReplacement> {
@@ -385,11 +390,23 @@ fn plan_score_replacements_spread<K: Ord>(
 
     let mut planned = Vec::new();
     let mut ceiling: Option<K> = None;
-    for (replacement, holding) in replacements.iter().zip(holdings) {
+    let mut renewing_ceiling: Option<K> = None;
+    let mut replacements = replacements.iter().peekable();
+    for holding in holdings {
         let class = class_of(holding);
-        if ceiling.as_ref().is_some_and(|c| class > *c) {
-            break;
+        if renewing(&allocated_shards[holding.idx].filter) {
+            renewing_ceiling.get_or_insert(class);
+            continue;
         }
+        let above = |ceiling: &Option<K>| ceiling.as_ref().is_some_and(|c| class > *c);
+        // Halt-risk shards come first among the replacements, so none is
+        // left once one that waits is reached.
+        let Some(replacement) = replacements.next_if(|r| {
+            !above(&ceiling)
+                && (halt_risk_unstaffed(&unallocated_shards[r.idx]) || !above(&renewing_ceiling))
+        }) else {
+            break;
+        };
         let threshold =
             &replacement.score * BigInt::from(SCORE_LEAVE_THRESHOLD_PERCENT) / BigInt::from(100);
         if holding.score < threshold {
@@ -844,6 +861,7 @@ pub fn plan_leaves_releasing(
         strategy,
         free_workers,
         min_hold_filters,
+        &|_| false,
         releasable,
         None,
         &|_| (),
@@ -855,8 +873,19 @@ pub fn plan_leaves_releasing(
 /// class first, then worst-scoring: the score replacements pair their
 /// candidates so ([`plan_score_replacements`]), and the halt-risk swap sheds
 /// so. A node passes what each seat's storage slot earns, the order its
-/// capacity sheds leave seats in, so no plan leaves a credited seat and
-/// keeps one with no slot.
+/// capacity sheds leave seats in.
+///
+/// No holding leaves while `renewing` (its storage renewal is under way).
+/// What leaves in its place:
+/// - For a score replacement, the next holding of its class; one of a higher
+///   class waits until the renewal ends, so a credited seat does not leave
+///   for a better reward in place of a seat with no slot.
+/// - For a halt-risk shard, by replacement or swap, the next holding of any
+///   class: coverage does not wait.
+///
+/// Holdings that could not leave once the renewal ended hold nothing back:
+/// those in `min_hold_filters`, which only the swap may take, and those the
+/// halt-risk shield keeps.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_leaves_releasing_spread<K: Ord + std::fmt::Debug>(
     allocated_shards: &[ShardDescriptor],
@@ -867,6 +896,7 @@ pub fn plan_leaves_releasing_spread<K: Ord + std::fmt::Debug>(
     strategy: Strategy,
     free_workers: usize,
     min_hold_filters: &std::collections::HashSet<Vec<u8>>,
+    renewing: &dyn Fn(&[u8]) -> bool,
     releasable: &dyn Fn(&[u8]) -> bool,
     spread: Option<&[u8]>,
     shed_class: &dyn Fn(&[u8]) -> K,
@@ -884,6 +914,7 @@ pub fn plan_leaves_releasing_spread<K: Ord + std::fmt::Debug>(
         units,
         strategy,
         min_hold_filters,
+        renewing,
         spread,
         shed_class,
     );
@@ -949,7 +980,10 @@ pub fn plan_leaves_releasing_spread<K: Ord + std::fmt::Debug>(
     let mut swap_candidates: Vec<(Vec<u8>, BigInt)> = shielded_scores
         .iter()
         .filter(|sc| !score_replacement_filters.contains(&allocated_shards[sc.idx].filter))
-        .filter(|sc| releasable(&allocated_shards[sc.idx].filter))
+        .filter(|sc| {
+            let filter = &allocated_shards[sc.idx].filter;
+            !renewing(filter) && releasable(filter)
+        })
         .map(|sc| (allocated_shards[sc.idx].filter.clone(), sc.score.clone()))
         .collect();
     swap_candidates.sort_by(shed_order);
@@ -2482,6 +2516,7 @@ mod tests {
                 Strategy::DataGreedy,
                 2,
                 &std::collections::HashSet::new(),
+                &|_| false,
                 &|_| true,
                 Some(&prover),
                 &|_| (),
@@ -2711,11 +2746,71 @@ mod tests {
             Strategy::DataGreedy,
             0,
             &std::collections::HashSet::new(),
+            &|_| false,
             &|_| true,
             None,
             &|f: &[u8]| matches!(f, [0xA1] | [0xA2]),
         )
         .filters
+    }
+
+    /// The leaves of a node whose seat with no slot, on 0xC1, has its
+    /// storage renewal under way, beside a credited seat on 0xA1 and the
+    /// shard 0xB1 with `active` provers; its shards release neither seat to
+    /// a swap.
+    fn leaves_beside_a_renewing_seat(active: u64, min_hold: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        plan_leaves_releasing_spread(
+            &[
+                make_shard(vec![0xA1], 10_000, 0, 1),
+                make_shard(vec![0xC1], 20_000, 0, 1),
+            ],
+            &[ShardDescriptor {
+                active_count: active,
+                total_active_joining: active,
+                ..make_shard(vec![0xB1], 400_000, 0, 1)
+            }],
+            50_000,
+            &BigInt::from(450_000),
+            DEFAULT_UNITS,
+            Strategy::DataGreedy,
+            0,
+            &min_hold.iter().cloned().collect(),
+            &|f| f == [0xC1],
+            &|_| false,
+            None,
+            &|f: &[u8]| f == [0xA1],
+        )
+        .filters
+    }
+
+    /// A renewing seat with no slot holds a credited one back from a healthy
+    /// shard, not from one at halt risk: its coverage does not wait.
+    #[test]
+    fn a_renewing_seat_does_not_hold_back_a_halt_risk_replacement() {
+        assert!(
+            leaves_beside_a_renewing_seat(10, &[]).is_empty(),
+            "control: a healthy shard's replacement waits"
+        );
+        let leaves = leaves_beside_a_renewing_seat(1, &[]);
+        println!("REACH halt-risk-replacement");
+        assert_eq!(
+            leaves,
+            vec![vec![0xA1]],
+            "HALT-RISK-WAITED: a halt-risk shard waited for a storage renewal"
+        );
+    }
+
+    /// A seat under its minimum hold could not leave once its renewal ended,
+    /// so a replacement does not wait for it.
+    #[test]
+    fn a_renewing_seat_under_its_minimum_hold_holds_nothing_back() {
+        let leaves = leaves_beside_a_renewing_seat(10, &[vec![0xC1]]);
+        println!("REACH min-hold");
+        assert_eq!(
+            leaves,
+            vec![vec![0xA1]],
+            "MIN-HOLD-WAITED: a replacement waited for a seat that may not leave"
+        );
     }
 
     /// A holding that scores too well for its candidate stands for its

@@ -5227,13 +5227,15 @@ impl ProverLifecycle {
             // As the capacity shed does, the replacement plan leaves a seat
             // whose storage renewal is under way (`storage_protected`) alone
             // until the renewal lands or its grace frame passes: its leave
-            // would skip the renewal and throw the encoding away. The next
-            // eligible seat is paired with the replacement instead, or none.
-            // Both the replacements and the halt-risk swap leave seats by
-            // storage slot first, as the capacity sheds do (`ShedOrder`).
+            // would skip the renewal and throw the encoding away. A
+            // replacement is paired with the next eligible seat of its tier
+            // instead, or waits; one for a halt-risk shard takes the next
+            // eligible seat of any tier
+            // (`proposer::plan_leaves_releasing_spread`). Both the
+            // replacements and the halt-risk swap leave seats by storage
+            // slot first, as the capacity sheds do (`ShedOrder`).
             let slot_tier = |f: &[u8]| slot_tiers.get(f).copied().unwrap_or_default();
-            let plan_leaves = |holding: &std::collections::HashSet<Vec<u8>>,
-                               releasable: &dyn Fn(&[u8]) -> bool| {
+            let plan_leaves = |renewing: &dyn Fn(&[u8]) -> bool| {
                 proposer::plan_leaves_releasing_spread(
                     &auto_allocated_descriptors,
                     replacement_descriptors,
@@ -5242,8 +5244,9 @@ impl ProverLifecycle {
                     self.units,
                     self.strategy,
                     slots(all_lent, rejected_join_workers),
-                    holding,
-                    releasable,
+                    &min_hold_filters,
+                    renewing,
+                    &releasable,
                     Some(&self.prover_address),
                     &slot_tier,
                 )
@@ -5251,14 +5254,10 @@ impl ProverLifecycle {
             let leave_plan = if proposal_descriptors.is_empty() {
                 proposer::LeavePlan::default()
             } else if storage_protected.is_empty() {
-                plan_leaves(&min_hold_filters, &releasable)
+                plan_leaves(&|_| false)
             } else {
-                let mut holding = min_hold_filters.clone();
-                holding.extend(storage_protected.keys().cloned());
-                let spares_encoding =
-                    |filter: &[u8]| releasable(filter) && !storage_protected.contains_key(filter);
-                let plan = plan_leaves(&holding, &spares_encoding);
-                let spared: Vec<Vec<u8>> = plan_leaves(&min_hold_filters, &releasable)
+                let plan = plan_leaves(&|filter| storage_protected.contains_key(filter));
+                let spared: Vec<Vec<u8>> = plan_leaves(&|_| false)
                     .filters
                     .into_iter()
                     .filter(|f| storage_protected.contains_key(f))
