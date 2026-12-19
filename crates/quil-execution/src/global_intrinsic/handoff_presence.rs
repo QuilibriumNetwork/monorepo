@@ -33,7 +33,7 @@ use super::{
     head, presence_report_frame, read, session, status, write, Records, Status,
     TYPE_PRESENCE_REPORT,
 };
-use crate::global_intrinsic::frame_header::FrameHeader;
+use crate::global_intrinsic::frame_header::{FrameHeader, FrameHeaderRef};
 use crate::hypergraph_state::HypergraphState;
 
 /// Proposals one report may carry.
@@ -52,6 +52,14 @@ const SIGNATURE_BYTES: usize = quil_crypto::FALCON_SIGNATURE_LEN;
 
 fn invalid(message: &str) -> QuilError {
     QuilError::InvalidArgument(format!("presence report: {message}"))
+}
+
+/// Refuse a proposal header carrying its certificate or storage openings.
+fn require_bare(certificate: &[u8], openings: &[u8]) -> Result<()> {
+    if !certificate.is_empty() || !openings.is_empty() {
+        return Err(invalid("header carries a certificate or storage openings"));
+    }
+    Ok(())
 }
 
 /// One member's notarize vote.
@@ -148,6 +156,14 @@ impl PresenceReport {
     }
 
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::parse(bytes, |header| header.to_header())
+    }
+
+    /// The one parser of the encoding, each proposal's header as `header`
+    /// makes it: the decode copies it; a check, which keeps no field of it
+    /// ([`PresenceOp::check`]), leaves it empty. Whatever `header` returns,
+    /// it refuses the same bytes.
+    fn parse(bytes: &[u8], header: fn(&FrameHeaderRef<'_>) -> Result<FrameHeader>) -> Result<Self> {
         let mut c = Cursor::new(bytes)?;
         c.magic(&TYPE_PRESENCE_REPORT.to_be_bytes())?;
         let version = c.u8()?;
@@ -159,13 +175,17 @@ impl PresenceReport {
         let n = c.count(MAX_PRESENCE_PROPOSALS, 4 + 3 * 8 + 32 + 4)?;
         let mut proposals = Vec::with_capacity(n);
         for _ in 0..n {
-            let encoded = c.bytes(MAX_RECORD_BYTES)?;
-            let header = FrameHeader::from_canonical_bytes(&encoded)?;
+            let encoded = FrameHeaderRef::parse(c.slice(MAX_RECORD_BYTES)?)?;
             // The header decoder tolerates trailing and legacy layouts; a
             // report admits exactly one encoding of each header.
-            if header.to_canonical_bytes()? != encoded {
+            if !encoded.canonical {
                 return Err(invalid("noncanonical frame header"));
             }
+            require_bare(
+                encoded.public_key_signature_bls48581,
+                encoded.storage_attestation,
+            )?;
+            let header = header(&encoded)?;
             let epoch = c.u64()?;
             let view = c.u64()?;
             let parent = c.u64()?;
@@ -248,11 +268,10 @@ impl PresenceReport {
             if proposal.votes.is_empty() {
                 return Err(invalid("proposal carries no votes"));
             }
-            if !proposal.header.public_key_signature_bls48581.is_empty()
-                || !proposal.header.storage_attestation.is_empty()
-            {
-                return Err(invalid("header carries a certificate or storage openings"));
-            }
+            require_bare(
+                &proposal.header.public_key_signature_bls48581,
+                &proposal.header.storage_attestation,
+            )?;
             for vote in &proposal.votes {
                 if vote.signature.len() != SIGNATURE_BYTES {
                     return Err(invalid("vote signature has the wrong length"));
@@ -302,12 +321,23 @@ pub enum PresenceOp {
 
 impl PresenceOp {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::parse(bytes, |header| header.to_header())
+    }
+
+    /// Refuses exactly what [`Self::from_canonical_bytes`] refuses, keeping
+    /// no field of a proposal's header: an empty state root takes 4 bytes
+    /// there and 24 decoded. Returns [`Self::extended`].
+    fn check(bytes: &[u8]) -> Result<bool> {
+        Ok(Self::parse(bytes, |_| Ok(FrameHeader::default()))?.extended())
+    }
+
+    fn parse(bytes: &[u8], header: fn(&FrameHeaderRef<'_>) -> Result<FrameHeader>) -> Result<Self> {
         if bytes.starts_with(&TYPE_PRESENCE_REPORT.to_be_bytes())
             && bytes.get(4) == Some(&super::exclusion::CLAIM_VERSION)
         {
             return super::exclusion::PresenceClaim::from_canonical_bytes(bytes).map(Self::Claim);
         }
-        PresenceReport::from_canonical_bytes(bytes).map(Self::Report)
+        PresenceReport::parse(bytes, header).map(Self::Report)
     }
 
     /// Refuse the operation before its activation frame, as an older build
@@ -372,14 +402,14 @@ pub enum EncodingGate {
 
 /// [`check_encoding`] under `gate`.
 pub fn check_encoding_in(bytes: &[u8], gate: EncodingGate) -> Result<()> {
-    let op = PresenceOp::from_canonical_bytes(bytes)?;
+    let extended = PresenceOp::check(bytes)?;
     let activation = super::presence_exclusion_frame();
     let admitted = match gate {
         EncodingGate::Global(frame) => frame >= activation,
         EncodingGate::Admission => activation != u64::MAX,
         EncodingGate::App => false,
     };
-    if op.extended() && !admitted {
+    if extended && !admitted {
         return Err(invalid(
             "encoding not accepted here: a GLOBAL operation of the presence exclusion frame",
         ));

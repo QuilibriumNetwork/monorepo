@@ -2223,6 +2223,112 @@ fn seal_submission_codec_keeps_plain_seals_byte_identical() {
     assert!(SealSubmission::from_canonical_bytes(&trailing).is_err());
 }
 
+/// The body checks of a seal submission and a presence report, which copy
+/// nothing they need not, refuse exactly what their decodes refuse.
+#[test]
+fn the_checks_and_the_decodes_refuse_the_same_handoff_records() {
+    use super::presence::{
+        check_encoding_in, EncodingGate, NotarizeVote, PresenceOp, PresenceProposal, PresenceReport,
+    };
+    use crate::global_intrinsic::FrameHeader;
+    use quil_cw_consensus::handoff::{Checkpoint, Seal};
+    let sealed = SealSubmission {
+        submission: CertificateSubmission {
+            seal: Seal {
+                request: [1; 32],
+                session: [2; 32],
+                view: 6,
+                checkpoint: Checkpoint {
+                    frame: 9,
+                    view: 5,
+                    digest: [3; 32],
+                    state_roots: [[4; 32]; 4],
+                    history_root: [5; 32],
+                },
+            },
+            certificate: vec![6; 8],
+        },
+        drain: vec![vec![7; 5], Vec::new()],
+    };
+    let proposal = |view: u64, signer: u32| PresenceProposal {
+        header: FrameHeader {
+            address: vec![0x21; 32],
+            state_roots: vec![vec![1; 4]; 2],
+            ..Default::default()
+        },
+        epoch: 3,
+        view,
+        parent: 5,
+        payload: [5; 32],
+        votes: vec![NotarizeVote {
+            signer,
+            signature: vec![7; quil_crypto::FALCON_SIGNATURE_LEN],
+        }],
+    };
+    let report = PresenceReport {
+        session: [2; 32],
+        filter: vec![0x21; 32],
+        proposals: vec![proposal(6, 0), proposal(7, 1)],
+        nullifies: Vec::new(),
+    };
+    let text = |e: QuilError| e.to_string();
+    let seal = |bytes: &[u8]| {
+        (
+            SealSubmission::check_canonical_bytes(bytes).map_err(text),
+            SealSubmission::from_canonical_bytes(bytes)
+                .map(|_| ())
+                .map_err(text),
+        )
+    };
+    // At the last frame every extended encoding is admitted.
+    let presence = |bytes: &[u8]| {
+        (
+            check_encoding_in(bytes, EncodingGate::Global(u64::MAX)).map_err(text),
+            PresenceOp::from_canonical_bytes(bytes)
+                .map(|_| ())
+                .map_err(text),
+        )
+    };
+    type Judged = std::result::Result<(), String>;
+    type Judge<'a> = &'a dyn Fn(&[u8]) -> (Judged, Judged);
+    // Cut before its drain headers, a seal submission is a whole one without.
+    let undrained = sealed.submission.to_canonical_bytes().unwrap().len();
+    for (name, judge, bytes, whole) in [
+        (
+            "seal",
+            &seal as Judge<'_>,
+            sealed.to_canonical_bytes().unwrap(),
+            Some(undrained),
+        ),
+        (
+            "presence",
+            &presence as Judge<'_>,
+            report.to_canonical_bytes().unwrap(),
+            None,
+        ),
+    ] {
+        let same = |bytes: &[u8]| {
+            let (checked, decoded) = judge(bytes);
+            assert_eq!(checked, decoded, "HANDOFF-CHECK-DIFFERS: {name}");
+            checked.is_ok()
+        };
+        assert!(same(&bytes), "a valid {name}");
+        for n in 0..bytes.len() {
+            assert_eq!(
+                same(&bytes[..n]),
+                whole == Some(n),
+                "{name} truncated at {n}"
+            );
+        }
+        assert!(!same(&[bytes.as_slice(), &[0]].concat()));
+        for at in 0..bytes.len() {
+            let mut flipped = bytes.clone();
+            flipped[at] ^= 1;
+            let _ = same(&flipped);
+        }
+    }
+}
+
 /// A seal must name the source's executed tip itself. One below it, or at it
 /// with another digest, would authorize a successor that drops or forks frames
 /// GLOBAL executed, and is refused however often it is resubmitted.

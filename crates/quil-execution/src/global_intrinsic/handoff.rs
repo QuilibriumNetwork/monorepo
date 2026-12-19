@@ -339,6 +339,9 @@ pub struct SealSubmission {
     pub drain: Vec<Vec<u8>>,
 }
 
+/// A [`SealSubmission`]'s seal, certificate and drain headers, borrowed.
+type SealParts<'a> = (Seal, &'a [u8], Vec<&'a [u8]>);
+
 impl SealSubmission {
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>> {
         let mut out = self.submission.to_canonical_bytes()?;
@@ -358,10 +361,27 @@ impl SealSubmission {
     }
 
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self> {
+        let (seal, certificate, drain) = Self::parse(bytes)?;
+        Ok(Self {
+            submission: CertificateSubmission {
+                seal,
+                certificate: certificate.to_vec(),
+            },
+            drain: drain.into_iter().map(<[u8]>::to_vec).collect(),
+        })
+    }
+
+    /// Refuses exactly what [`Self::from_canonical_bytes`] refuses, copying
+    /// neither the certificate nor a drain header.
+    pub fn check_canonical_bytes(bytes: &[u8]) -> Result<()> {
+        Self::parse(bytes).map(|_| ())
+    }
+
+    fn parse(bytes: &[u8]) -> Result<SealParts<'_>> {
         let mut c = Cursor::new(bytes)?;
         c.magic(&TYPE_COMMITTEE_HANDOFF.to_be_bytes())?;
-        let seal = Seal::decode(&c.bytes(MAX_RECORD_BYTES)?)?;
-        let certificate = c.bytes(MAX_RECORD_BYTES)?;
+        let seal = Seal::decode(c.slice(MAX_RECORD_BYTES)?)?;
+        let certificate = c.slice(MAX_RECORD_BYTES)?;
         let mut drain = Vec::new();
         if !c.is_finished() {
             let count = usize::from(c.u8()?);
@@ -369,14 +389,11 @@ impl SealSubmission {
                 return Err(invalid("drain header count out of range"));
             }
             for _ in 0..count {
-                drain.push(c.bytes(MAX_RECORD_BYTES)?);
+                drain.push(c.slice(MAX_RECORD_BYTES)?);
             }
         }
         c.finish()?;
-        Ok(Self {
-            submission: CertificateSubmission { seal, certificate },
-            drain,
-        })
+        Ok((seal, certificate, drain))
     }
 }
 

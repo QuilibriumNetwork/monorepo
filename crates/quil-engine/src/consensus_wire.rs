@@ -916,8 +916,8 @@ impl GlobalFrameHead<'_> {
     /// Refuses exactly the bodies [`Self::decode_body`] refuses, walking
     /// their lengths and type tags without building a request. Only a
     /// request of a type whose decode itself checks its payload (a seal
-    /// submission, presence report or storage epoch proof) is read by that
-    /// type's decoder, one at a time, as the body's decode reads it.
+    /// submission, presence report or storage epoch proof) is parsed, by the
+    /// parser the decode uses, keeping none of its parts.
     pub fn check_body(&self) -> Result<()> {
         check_global_frame_body(self.data, self.body_at, self.header.frame_number)
     }
@@ -1082,7 +1082,9 @@ fn message_request_payload(data: &[u8]) -> Result<&[u8]> {
 /// Refuses a request payload, at least four bytes, its type first, that a
 /// bundle's decode under `gate` refuses: a retired token carrier, or a
 /// type whose decoder checks its payload (seal submission, presence
-/// report, storage epoch proof) and refuses this one.
+/// report, storage epoch proof) and refuses this one. It runs before the
+/// frame's certificate is checked: it keeps no part of the payload, and its
+/// time is linear in the payload's size.
 fn check_request_payload(payload: &[u8], gate: EncodingGate) -> Result<()> {
     use quil_execution::global_intrinsic::{handoff, storage_epoch_proof};
     let tp = u32::from_be_bytes(payload[..4].try_into().unwrap());
@@ -1092,13 +1094,13 @@ fn check_request_payload(payload: &[u8], gate: EncodingGate) -> Result<()> {
     if tp == handoff::TYPE_COMMITTEE_HANDOFF {
         // Known authorization messages must survive byte-for-byte.
         // A malformed one must not become a default/empty request.
-        handoff::SealSubmission::from_canonical_bytes(payload)?;
+        handoff::SealSubmission::check_canonical_bytes(payload)?;
     }
     if tp == handoff::TYPE_PRESENCE_REPORT {
         handoff::presence::check_encoding_in(payload, gate)?;
     }
     if tp == storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF {
-        storage_epoch_proof::StorageEpochProof::from_canonical_bytes(payload)?;
+        storage_epoch_proof::StorageEpochProof::check_canonical_bytes(payload)?;
     }
     Ok(())
 }
@@ -1238,13 +1240,13 @@ fn canonical_request_to_proto(
             .ok()
             .map(|k| Request::Kick(conversions::prover_kick_to_proto(&k))),
         quil_execution::global_intrinsic::handoff::TYPE_COMMITTEE_HANDOFF =>
-            quil_execution::global_intrinsic::handoff::SealSubmission::from_canonical_bytes(inner)
+            quil_execution::global_intrinsic::handoff::SealSubmission::check_canonical_bytes(inner)
                 .ok().map(|_| Request::CommitteeHandoff(inner.to_vec())),
         quil_execution::global_intrinsic::handoff::TYPE_PRESENCE_REPORT =>
             quil_execution::global_intrinsic::handoff::presence::check_encoding_in(inner, gate)
                 .ok().map(|_| Request::PresenceReport(inner.to_vec())),
         quil_execution::global_intrinsic::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF =>
-            quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof::from_canonical_bytes(inner)
+            quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof::check_canonical_bytes(inner)
                 .ok().map(|_| Request::StorageEpochProof(inner.to_vec())),
         prover_ops::TYPE_SHARD_SPLIT => prover_ops::ShardSplit::from_canonical_bytes(inner)
             .ok()
@@ -1411,7 +1413,9 @@ fn proto_message_bundle_to_canonical_gated(
         if let Some(quil_types::proto::global::message_request::Request::CommitteeHandoff(bytes)) =
             &req.request
         {
-            quil_execution::global_intrinsic::handoff::SealSubmission::from_canonical_bytes(bytes)?;
+            quil_execution::global_intrinsic::handoff::SealSubmission::check_canonical_bytes(
+                bytes,
+            )?;
         }
         if let Some(quil_types::proto::global::message_request::Request::PresenceReport(bytes)) =
             &req.request
@@ -1421,7 +1425,7 @@ fn proto_message_bundle_to_canonical_gated(
         if let Some(quil_types::proto::global::message_request::Request::StorageEpochProof(bytes)) =
             &req.request
         {
-            quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof::from_canonical_bytes(bytes)?;
+            quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof::check_canonical_bytes(bytes)?;
         }
         match proto_message_request_to_canonical(req, gate) {
             Some(canon_req) => requests.push(Some(canon_req)),
@@ -1486,7 +1490,7 @@ fn proto_message_request_to_canonical(
             .to_canonical_bytes()
             .ok()?,
         Request::CommitteeHandoff(bytes) => {
-            quil_execution::global_intrinsic::handoff::SealSubmission::from_canonical_bytes(bytes)
+            quil_execution::global_intrinsic::handoff::SealSubmission::check_canonical_bytes(bytes)
                 .ok()?;
             bytes.clone()
         }
@@ -1496,7 +1500,7 @@ fn proto_message_request_to_canonical(
             bytes.clone()
         }
         Request::StorageEpochProof(bytes) => {
-            quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof::from_canonical_bytes(bytes).ok()?;
+            quil_execution::global_intrinsic::storage_epoch_proof::StorageEpochProof::check_canonical_bytes(bytes).ok()?;
             bytes.clone()
         }
         Request::ShardSplit(p) => conversions::shard_split_from_proto(p)
@@ -2235,19 +2239,147 @@ mod tests {
         assert!(req1.request.is_none());
     }
 
+    /// GLOBAL frame `number`, its body one bundle of one request, `inner`.
+    fn frame_of(number: u64, inner: Vec<u8>) -> Vec<u8> {
+        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader as CanonicalGlobalHeader;
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let header = CanonicalGlobalHeader {
+            frame_number: number,
+            ..Default::default()
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let bundle = CanonicalMessageBundle {
+            timestamp: 1,
+            requests: vec![Some(CanonicalMessageRequest::wrap(inner).unwrap())],
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let mut frame = Vec::new();
+        put_u32(&mut frame, GLOBAL_FRAME_TYPE);
+        put_bytes(&mut frame, &header);
+        put_u32(&mut frame, 1);
+        put_bytes(&mut frame, &bundle);
+        frame
+    }
+
+    /// The body check accepts a frame carrying `inner` and holds at its peak
+    /// under a quarter of `inner`'s own size.
+    fn assert_body_check_keeps_nothing(inner: Vec<u8>) {
+        let size = inner.len();
+        let frame = frame_of(7, inner);
+        let head = read_global_frame_head(&frame).unwrap();
+        let (checked, held) = crate::test_alloc::peak_by(|| head.check_body());
+        checked.expect("premise: the body check accepts the request");
+        assert!(
+            held * 4 < size as isize,
+            "BODY-CHECK-KEPT: checking a request of {size} bytes held {held}"
+        );
+    }
+
+    /// The check runs before the frame's certificate, so a peer needs no key
+    /// to have it run: it keeps no frame or binding of a storage epoch
+    /// proof. An empty binding takes 12 bytes there and about 15 times that
+    /// decoded.
+    #[test]
+    fn a_body_check_keeps_no_part_of_a_storage_epoch_proof() {
+        use quil_execution::global_intrinsic::storage_epoch_proof::{
+            CommittedFrame, SeatProof, StorageEpochProof,
+        };
+        let frame = CommittedFrame {
+            frame_number: 9,
+            rho_n: [2; 32],
+            root: [3; 32],
+        };
+        let proof = |frames: usize, bindings: usize| {
+            StorageEpochProof {
+                member: [7; 32],
+                seats: (0..8u8)
+                    .map(|shard| SeatProof {
+                        shard_filter: vec![shard; 35],
+                        epoch: 1262,
+                        seals: bindings > 0,
+                        settles: frames > 0,
+                        frames: vec![frame.clone(); frames],
+                        bindings: vec![Default::default(); bindings],
+                    })
+                    .collect(),
+                proof: vec![9; 100],
+            }
+            .to_canonical_bytes()
+        };
+        assert_body_check_keeps_nothing(proof(0, 512));
+        assert_body_check_keeps_nothing(proof(128, 0));
+    }
+
+    /// Nor the state roots of a presence report's headers: an empty one
+    /// takes 4 bytes there and 24 decoded.
+    #[test]
+    fn a_body_check_keeps_no_state_root_of_a_presence_report() {
+        use quil_execution::global_intrinsic::handoff::presence::{
+            NotarizeVote, PresenceProposal, PresenceReport,
+        };
+        use quil_execution::global_intrinsic::FrameHeader;
+        let report = PresenceReport {
+            session: [2; 32],
+            filter: vec![0x21; 32],
+            proposals: vec![PresenceProposal {
+                header: FrameHeader {
+                    address: vec![0x21; 32],
+                    state_roots: vec![Vec::new(); 16_384],
+                    ..Default::default()
+                },
+                epoch: 3,
+                view: 6,
+                parent: 5,
+                payload: [5; 32],
+                votes: vec![NotarizeVote {
+                    signer: 0,
+                    signature: vec![7; quil_crypto::FALCON_SIGNATURE_LEN],
+                }],
+            }],
+            nullifies: Vec::new(),
+        };
+        assert_body_check_keeps_nothing(report.to_canonical_bytes().unwrap());
+    }
+
+    /// Nor the certificate and drain headers of a seal submission.
+    #[test]
+    fn a_body_check_keeps_no_part_of_a_seal_submission() {
+        use quil_cw_consensus::handoff::{Checkpoint, Seal};
+        use quil_execution::global_intrinsic::handoff::{CertificateSubmission, SealSubmission};
+        let sealed = SealSubmission {
+            submission: CertificateSubmission {
+                seal: Seal {
+                    request: [1; 32],
+                    session: [2; 32],
+                    view: 6,
+                    checkpoint: Checkpoint {
+                        frame: 9,
+                        view: 5,
+                        digest: [3; 32],
+                        state_roots: [[4; 32]; 4],
+                        history_root: [5; 32],
+                    },
+                },
+                certificate: vec![6; 32 << 10],
+            },
+            drain: vec![vec![7; 16 << 10]; 2],
+        };
+        assert_body_check_keeps_nothing(sealed.to_canonical_bytes().unwrap());
+    }
+
     /// Claims and nullify reports are encodings of the presence exclusion
     /// frame: a GLOBAL frame below it that carries one is rejected, as a
     /// build without them rejects it, and one at or past it is accepted;
     /// the frame's number decides, not the decoding node's progress.
     #[test]
     fn presence_encodings_of_the_exclusion_frame_decode_only_from_it() {
-        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader as CanonicalGlobalHeader;
         use quil_execution::global_intrinsic::handoff::{
             self,
             exclusion::PresenceClaim,
             presence::{self, NullifyVote, PresenceReport},
         };
-        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
         let report = PresenceReport {
             session: [2; 32],
             filter: vec![0x21; 32],
@@ -2264,26 +2396,8 @@ mod tests {
             anchor: 5,
             signature: vec![7; quil_crypto::FALCON_SIGNATURE_LEN],
         };
-        let frame_of = |number: u64, inner: Vec<u8>| {
-            let header = CanonicalGlobalHeader {
-                frame_number: number,
-                ..Default::default()
-            }
-            .to_canonical_bytes()
-            .unwrap();
-            let bundle = CanonicalMessageBundle {
-                timestamp: 1,
-                requests: vec![Some(CanonicalMessageRequest::wrap(inner).unwrap())],
-            }
-            .to_canonical_bytes()
-            .unwrap();
-            let mut frame = Vec::new();
-            put_u32(&mut frame, GLOBAL_FRAME_TYPE);
-            put_bytes(&mut frame, &header);
-            put_u32(&mut frame, 1);
-            put_bytes(&mut frame, &bundle);
-            frame
-        };
+        let check_body =
+            |frame: &[u8]| read_global_frame_head(frame).and_then(|head| head.check_body());
         handoff::set_presence_exclusion_frame_for_thread(Some(100));
         for inner in [
             report.to_canonical_bytes().unwrap(),
@@ -2302,6 +2416,14 @@ mod tests {
             assert!(
                 decode_global_frame(&frame_of(99, inner.clone())).is_err(),
                 "the frame's number decides"
+            );
+            assert!(
+                check_body(&frame_of(99, inner.clone())).is_err(),
+                "BODY-CHECK-GATE: accepted below the frame"
+            );
+            assert!(
+                check_body(&frame_of(100, inner.clone())).is_ok(),
+                "BODY-CHECK-GATE: refused at the frame"
             );
             assert!(presence::check_encoding(&inner, Some(99)).is_err());
             assert!(presence::check_encoding(&inner, Some(100)).is_ok());
