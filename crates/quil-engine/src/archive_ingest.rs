@@ -647,7 +647,17 @@ const _: () =
 const NOT_OWED_TTL: Duration = Duration::from_secs(3600);
 const MAX_NOT_OWED: usize = 1024;
 /// Peer reports of frames this archive does not serve, checked per retry pass.
-const MISSING_FRAME_REPORTS_PER_PASS: usize = 64;
+pub(crate) const MISSING_FRAME_REPORTS_PER_PASS: usize = 64;
+
+/// What a report comes to when reading GLOBAL's state failed with `error`:
+/// state this archive does not hold yet is an expected wait, not a fault.
+fn global_unread(error: &quil_types::error::QuilError) -> Outcome {
+    if quil_execution::global_intrinsic::handoff::global_state_not_ready(error) {
+        Outcome::GlobalNotReady
+    } else {
+        Outcome::Unreadable
+    }
+}
 
 /// The body of a frame this archive executed, or found missing below its
 /// cursor, without serving it: the digest of the output it must carry
@@ -2161,6 +2171,8 @@ impl ArchiveAppShardIngest {
     /// asked for and this archive does not serve: when GLOBAL committed it,
     /// it is tracked in the shard's committed range and asked for at once,
     /// at most every [`COMMITTED_TIP_ASK`], ahead of the frames scans find.
+    /// The frame at the tip may be asked for already
+    /// ([`Self::request_committed_tips`]).
     fn demand_committed_frame(
         &mut self,
         address: &[u8],
@@ -2169,16 +2181,19 @@ impl ArchiveAppShardIngest {
         now: Instant,
     ) -> Outcome {
         if cursor == 0 {
-            return Outcome::AboveCursor;
+            return Outcome::NotChecked;
         }
         let tip = match crate::app_handoff::committed_tip(&self.hypergraph, address) {
             Ok(Some(tip)) => tip,
             Ok(None) => return Outcome::AboveCursor,
-            Err(_) => return Outcome::Unreadable,
+            Err(error) => return global_unread(&error),
         };
+        if number > tip {
+            return Outcome::AboveCursor;
+        }
         let through = self.committed_range_end(address, tip);
         if number > through {
-            return Outcome::AboveCursor;
+            return Outcome::AboveCursorAsked;
         }
         self.range_window.reported += 1;
         let range = self
@@ -2646,7 +2661,9 @@ impl ArchiveAppShardIngest {
         };
         match self.materialized_height(address) {
             Ok(height) if number <= height => {}
-            Ok(_) => return Outcome::AboveCursor,
+            // The cursor was not cached until now: the next report of the
+            // shard is checked against GLOBAL.
+            Ok(_) => return Outcome::NotChecked,
             Err(_) => return Outcome::Unreadable,
         }
         let committed = crate::app_handoff::committed_frame_digest_looked_through(
@@ -2660,7 +2677,7 @@ impl ArchiveAppShardIngest {
             Some(digest) => (digest, OwedOrigin::Committed),
             // Records unreadable now: the next report looks again.
             None => match self.opens_session_after(address, number) {
-                Err(_) => return Outcome::Unreadable,
+                Err(error) => return global_unread(&error),
                 Ok(true) => {
                     self.note_not_owed(address, number);
                     return Outcome::NotOwed;
@@ -8304,13 +8321,8 @@ pub(crate) mod tests {
         assert!(ingest.wants_owed_body(&filter, &certified));
     }
 
-    /// While GLOBAL's records cannot be read (a committee-handoff policy is
-    /// installed and this archive holds no GLOBAL cursor yet), whether the
-    /// frame after a reported hole opens a session cannot be told: the hole
-    /// is not owed, nor remembered as not owed, so the next report looks
-    /// again.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_report_whose_session_cannot_be_told_is_looked_into_again() {
+    /// Installs a committee-handoff policy until the value returned is dropped.
+    fn install_handoff_policy() -> impl Drop {
         use quil_types::consensus::{CommitteeHandoffPolicy, LegacyHistory};
         struct RestorePolicy(Option<CommitteeHandoffPolicy>);
         impl Drop for RestorePolicy {
@@ -8318,7 +8330,7 @@ pub(crate) mod tests {
                 quil_types::consensus::set_committee_handoff_policy(self.0);
             }
         }
-        let _restore = RestorePolicy(quil_types::consensus::committee_handoff_policy());
+        let restore = RestorePolicy(quil_types::consensus::committee_handoff_policy());
         quil_types::consensus::set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
             activation_frame: 0,
             chain_id: [1; 32],
@@ -8326,6 +8338,17 @@ pub(crate) mod tests {
             membership_boundary_frame: u64::MAX,
             first_session_boundary_frame: u64::MAX,
         }));
+        restore
+    }
+
+    /// While GLOBAL's records cannot be read (a committee-handoff policy is
+    /// installed and this archive holds no GLOBAL cursor yet), whether the
+    /// frame after a reported hole opens a session cannot be told: the hole
+    /// is not owed, nor remembered as not owed, so the next report looks
+    /// again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_whose_session_cannot_be_told_is_looked_into_again() {
+        let _policy = install_handoff_policy();
         let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
         let frames = chain(&filter, 4);
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
@@ -8535,6 +8558,63 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_report_of_a_committed_frame_above_the_cursor_is_counted() {
         Reported::over_sealed(8, 1).expect(2, "above_cursor_asked", "4", "1");
+    }
+
+    /// The frame at the committed tip, which the scan of committed tips asks
+    /// for, is one GLOBAL committed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_of_the_committed_tip_asked_for_is_counted() {
+        let mut reported = Reported::over_sealed(8, 1);
+        let missing = MissingTip {
+            tip: 8,
+            served: 4,
+            since: Instant::now(),
+            asked: None,
+            asks: 0,
+            warned: None,
+        };
+        let filter = reported.filter.clone();
+        reported.ingest.missing_tips.insert(filter, missing);
+        reported.expect(8, "above_cursor_asked", "4", "1");
+    }
+
+    /// GLOBAL committed frame 2, but it is not looked up under a cursor of 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_above_a_cursor_of_zero_is_not_checked() {
+        Reported::over_sealed(8, 0).expect(2, "not_checked", "4", "0");
+    }
+
+    /// Nor under a cursor not cached since a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_above_a_cursor_not_cached_is_not_checked() {
+        let mut reported = Reported::over_sealed(8, 1);
+        reported.ingest.last_materialized.clear();
+        reported.expect(2, "not_checked", "4", "0");
+    }
+
+    /// An archive without a GLOBAL cursor holds no GLOBAL state yet: no fault.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_before_the_first_global_frame_waits_for_global() {
+        let mut reported = Reported::new();
+        reported.store.capture_snapshots();
+        reported.expect(5, "global_not_ready", "4", "4");
+    }
+
+    /// Nor is it one for a hole below the cursor, whose session is unknown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_whose_session_is_not_known_yet_waits_for_global() {
+        let _policy = install_handoff_policy();
+        let mut reported = Reported::new();
+        reported.store.capture_snapshots();
+        reported.expect(2, "global_not_ready", "4", "4");
+    }
+
+    /// Nor while a GLOBAL state sync goes on after a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_during_a_global_sync_waits_for_global() {
+        let mut reported = Reported::over_sealed(8, 1);
+        crate::test_support::begin_global_sync(&reported.ingest.hypergraph);
+        reported.expect(2, "global_not_ready", "4", "1");
     }
 
     #[tokio::test(flavor = "multi_thread")]

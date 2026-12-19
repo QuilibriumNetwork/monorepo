@@ -9,18 +9,20 @@ use quil_execution::global_intrinsic::prover_ops::MAX_FILTER_LEN;
 use quil_types::error::Result;
 use tokio::sync::mpsc::{error::TrySendError, Sender};
 
+use crate::archive_ingest::MISSING_FRAME_REPORTS_PER_PASS;
 use crate::inclusion_summary::with_missing_frames;
 
 /// Why a read was answered without a frame, or what its report came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
+pub enum Outcome {
     /// Above the latest frame stored of the shard.
     AboveLatest,
     /// No frame of the shard is stored.
     NoneStored,
     /// The filter has no shard's length.
     OtherFilter,
-    /// The ingest's report queue was full, or the ingest gone.
+    /// The ingest's report queue was full, or the ingest gone. One peer asking
+    /// again and again fills it.
     ReportDropped,
     /// Stored by the time it was looked into.
     StoredMeanwhile,
@@ -32,19 +34,25 @@ pub(crate) enum Outcome {
     AboveCursor,
     /// Above the cursor and committed by GLOBAL: asked for.
     AboveCursorAsked,
+    /// Above a cursor that is 0 or was not cached: whether GLOBAL committed
+    /// it was not looked up.
+    NotChecked,
+    /// GLOBAL's state is not available yet: no frame of it is materialized,
+    /// or a state sync a restart interrupted has not ended.
+    GlobalNotReady,
     /// At or below the cursor or the cursor unread, and the frame after it is
     /// not stored.
     NoNextFrame,
     /// As many bodies are owed as the ingest tracks.
     OwedFull,
-    /// The store or GLOBAL's records could not be read.
+    /// The frame, the store or GLOBAL's records could not be read.
     Unreadable,
     /// Its body is owed and asked for from now on.
     Owed,
 }
 
 /// Every [`Outcome`] in its order, by the name the line gives it.
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 15] = [
     "above_latest",
     "none_stored",
     "other_filter",
@@ -54,6 +62,8 @@ const NAMES: [&str; 13] = [
     "not_owed",
     "above_cursor",
     "above_cursor_asked",
+    "not_checked",
+    "global_not_ready",
     "no_next_frame",
     "owed_full",
     "unreadable",
@@ -166,25 +176,31 @@ impl MissingFrames {
                     not_owed = count(Outcome::NotOwed),
                     above_cursor = count(Outcome::AboveCursor),
                     above_cursor_asked = count(Outcome::AboveCursorAsked),
+                    not_checked = count(Outcome::NotChecked),
+                    global_not_ready = count(Outcome::GlobalNotReady),
                     no_next_frame = count(Outcome::NoNextFrame),
                     owed_full = count(Outcome::OwedFull),
                     unreadable = count(Outcome::Unreadable),
                     owed = count(Outcome::Owed),
+                    reports_per_pass = MISSING_FRAME_REPORTS_PER_PASS,
                     examples = %examples,
                     "missing shard frame summary: peers' reads of numbered shard frames this archive answered \
                      without a frame, by what became of each. Its body is asked for: owed, already_owed, \
                      above_cursor_asked (GLOBAL committed it). Not asked for: above_latest or none_stored, by the \
                      frames stored of the shard; other_filter, no shard's filter; stored_meanwhile; above_cursor, \
-                     not committed by GLOBAL; not_owed, the frame after it opens a session; no_next_frame, the \
-                     frame after it is not stored; owed_full, too many bodies owed; report_dropped, the ingest's \
-                     queue was full; unreadable, the store or GLOBAL's records. One example each, as \
-                     outcome:shard:frame:latest stored frame:cursor. A warning when reports were dropped or \
-                     records unreadable: check this archive's load and disk; a peer's next read is looked into \
-                     again"
+                     not committed by GLOBAL; not_checked, above a cursor that was 0 or not read yet, so GLOBAL's \
+                     commit was not looked up; global_not_ready, GLOBAL's state is not available yet (no frame of \
+                     it materialized, or a state sync unfinished since a restart); not_owed, the frame after it \
+                     opens a session; no_next_frame, the frame after it is not stored; owed_full, too many bodies \
+                     owed; report_dropped, peers asked faster than the ingest looks into reports \
+                     (reports_per_pass each retry pass) and its queue was full; unreadable, the frame, the store \
+                     or GLOBAL's records. One example each, as outcome:shard:frame:latest stored frame:cursor. A \
+                     warning when records were unreadable: check this archive's disk; a peer's next read is looked \
+                     into again"
                 )
             };
         }
-        if count(Outcome::ReportDropped) > 0 || count(Outcome::Unreadable) > 0 {
+        if count(Outcome::Unreadable) > 0 {
             summary!(warn);
         } else {
             summary!(info);
@@ -211,18 +227,19 @@ pub(crate) fn complete_examples(
     }
 }
 
-/// A peer's read of frame `frame` of `filter` found none. `latest` is the
-/// latest frame stored of the filter, `None` for a filter of no shard's
-/// length. A frame below it is a hole, reported on `reports` without waiting
-/// for the ingest to look into
+/// A peer's read of frame `frame` of `filter` found none, or failed. `latest`
+/// is the latest frame stored of the filter, `None` for a filter of no shard's
+/// length, or the error of the read that failed. A frame below it is a hole,
+/// reported on `reports` without waiting for the ingest to look into
 /// ([`crate::archive_ingest::ArchiveAppShardIngest::with_missing_frame_reports`]);
-/// frames above it are routine reads of frames not made yet.
+/// frames above it are routine reads of frames not made yet. Returns what was
+/// counted: nothing for a hole reported, which the ingest counts.
 pub fn answered_without_frame(
     reports: &Sender<(Vec<u8>, u64)>,
     filter: Vec<u8>,
     frame: u64,
     latest: Option<Result<Option<u64>>>,
-) {
+) -> Option<Outcome> {
     let (outcome, latest) = match latest {
         None => (Outcome::OtherFilter, None),
         Some(Err(_)) => (Outcome::Unreadable, None),
@@ -231,16 +248,17 @@ pub fn answered_without_frame(
         // Stored between the read of the frame and that of the latest.
         Some(Ok(Some(latest))) if latest == frame => (Outcome::StoredMeanwhile, Some(Some(latest))),
         Some(Ok(latest)) => {
-            match reports.try_send((filter, frame)) {
-                Ok(()) => {}
+            return match reports.try_send((filter, frame)) {
+                Ok(()) => None,
                 Err(TrySendError::Full((filter, _)) | TrySendError::Closed((filter, _))) => {
                     note(Outcome::ReportDropped, &filter, frame, Some(latest));
+                    Some(Outcome::ReportDropped)
                 }
-            }
-            return;
+            };
         }
     };
     note(outcome, &filter, frame, latest);
+    Some(outcome)
 }
 
 #[cfg(test)]
@@ -268,7 +286,7 @@ pub(crate) mod tests {
             );
         }
         let warned = fields.contains(&"WARN");
-        let warns = outcome == "report_dropped" || outcome == "unreadable";
+        let warns = outcome == "unreadable";
         assert_eq!(warned, warns, "the level of {outcome}: {lines:?}");
         assert!(
             lines[0].contains("examples=") && lines[0].ends_with(example),
@@ -316,7 +334,9 @@ pub(crate) mod tests {
     }
 
     /// A hole is reported, and counted only once the ingest looks into it;
-    /// a report the full queue refuses is counted here.
+    /// a report the full queue refuses is counted here. One peer can fill the
+    /// queue of an idle archive, so that is no warning, and the line names how
+    /// many reports a pass takes.
     #[test]
     fn a_dropped_report_is_counted() {
         let logs = CapturedLogs::default();
@@ -327,6 +347,8 @@ pub(crate) mod tests {
             answered_without_frame(&reports, shard.clone(), frame, Some(Ok(Some(9))));
         }
         expect_only(&logs, "report_dropped", 2, ":6:9:unread");
+        let cap = logs.lines_with(" reports_per_pass=64 ").len();
+        assert_eq!(cap, 1, "the line names the report cap");
         assert_eq!(reported.try_recv().ok(), Some((shard, 5)));
         assert!(reported.try_recv().is_err());
     }
