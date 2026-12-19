@@ -2025,3 +2025,7 @@ mod first_key_tests {
 #[cfg(test)]
 #[path = "chunk_move_space_tests.rs"]
 mod chunk_move_space_tests;
+
+#[cfg(test)]
+#[path = "master_blob_tests.rs"]
+mod master_blob_tests;
