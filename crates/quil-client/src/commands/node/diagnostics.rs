@@ -2003,6 +2003,92 @@ CORE  ALLOC  PHASE    REASON             LOCAL  COMMITTEE  GEN  ADVANCE  SEAL   
         );
     }
 
+    /// A report as a node serves it to a peer, by wire tag: the grant's
+    /// consent level and the levels the node knows, when it says them.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct GrantedReport {
+        #[prost(bytes = "vec", tag = "2")]
+        version: Vec<u8>,
+        #[prost(message, repeated, tag = "8")]
+        workers: Vec<OldWorker>,
+        #[prost(uint32, optional, tag = "18")]
+        consent_level: Option<u32>,
+        #[prost(uint32, tag = "19")]
+        consent_levels: u32,
+    }
+
+    /// The BUILD cell of the first worker of `text`.
+    fn first_build_cell(text: &str) -> String {
+        let mut lines = text.lines().skip_while(|line| !line.starts_with("CORE"));
+        let (header, worker) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+        let column = header.find("BUILD").unwrap_or(usize::MAX);
+        worker
+            .get(column..)
+            .and_then(|cells| cells.split_whitespace().next())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// A field the node withheld by its grant's consent level says so; one
+    /// a node does not send unsaid, or first shared at a level it predates,
+    /// is not reported.
+    #[test]
+    fn a_peer_report_says_what_its_grant_withholds() {
+        use prost::Message as _;
+        let served = |consent_level, consent_levels| {
+            let wire = GrantedReport {
+                version: vec![2, 1, 0],
+                workers: vec![OldWorker {
+                    core_id: 5,
+                    allocated: true,
+                }],
+                consent_level,
+                consent_levels,
+            };
+            let report = HealthReport::decode(wire.encode_to_vec().as_slice()).unwrap();
+            render_report("…Ab12cd", &report)
+        };
+        // A grant of the first level, from a node that knows two more.
+        let text = served(Some(0), 2);
+        assert!(
+            text.contains(", commit withheld, "),
+            "WITHHELD-COMMIT: {text}"
+        );
+        assert!(
+            text.contains("\nHealth conditions: withheld from this grant.\n"),
+            "WITHHELD-HEALTH: {text}"
+        );
+        assert_eq!(
+            first_build_cell(&text),
+            "withheld",
+            "WITHHELD-BUILD: {text}"
+        );
+        assert!(
+            text.contains(
+                "\n…Ab12cd shares no health conditions, disk space, machine, source commit or \
+                 worker build with this grant until its operator allows this peer again.\n"
+            ),
+            "WITHHELD-LINE: {text}"
+        );
+        // A node that does not say its grant's level, as nodes before it.
+        let text = served(None, 0);
+        assert!(
+            text.contains(", commit not reported, ")
+                && text.contains("\nHealth conditions: not reported by this node version.\n")
+                && first_build_cell(&text) == "unknown"
+                && !text.contains("withheld")
+                && !text.contains("shares no"),
+            "WITHHELD-OLD: {text}"
+        );
+        // A node that knows only the first two levels predates the worker
+        // build: it withholds nothing a grant of the second gets.
+        let text = served(Some(1), 1);
+        assert!(
+            first_build_cell(&text) == "unknown" && !text.contains("withheld"),
+            "WITHHELD-PREDATES: {text}"
+        );
+    }
+
     #[test]
     fn a_refusal_names_what_the_target_operator_must_configure() {
         let denied = tonic::Status::permission_denied(diag::DENIED);
