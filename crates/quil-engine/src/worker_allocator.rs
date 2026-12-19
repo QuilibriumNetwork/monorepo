@@ -7400,7 +7400,9 @@ mod tests {
     }
 
     /// Below halt risk, a worker binds seats in the order the sheds keep
-    /// them: a credited seat before one with no slot that scores higher.
+    /// them: a credited seat before one with no slot that scores higher. The
+    /// surplus review ranks them the same way, so it defers no replacement
+    /// of the seat just bound.
     #[test]
     fn surplus_binds_a_credited_seat_before_a_higher_scoring_one() {
         let bound = |ranked: bool| {
@@ -7426,17 +7428,26 @@ mod tests {
                 HashMap::new(),
                 slot_ranks,
             );
-            alloc.on_new_frame(frame).unwrap();
-            (bound_filters(&wm), filters)
+            let mut logged = reconcile_logged(&alloc, frame);
+            logged += &reconcile_logged(&alloc, frame + 1);
+            let reviewed = alloc
+                .last_priority_review_frame
+                .load(std::sync::atomic::Ordering::Relaxed);
+            (bound_filters(&wm), filters, reviewed, logged)
         };
-        let (unranked, filters) = bound(false);
+        let (unranked, filters, ..) = bound(false);
         assert_eq!(unranked, vec![filters[1].clone()], "control: by score");
-        let (ranked, filters) = bound(true);
+        let (ranked, filters, reviewed, logged) = bound(true);
         println!("REACH bind-tier");
         assert_eq!(
             ranked,
             vec![filters[0].clone()],
             "BIND-TIER: the credited seat binds before the one with no slot"
+        );
+        println!("REACH review-tier");
+        assert!(
+            reviewed == 0 && !logged.contains("priority replacement deferred"),
+            "REVIEW-TIER: the review would replace the credited seat just bound: {logged}"
         );
     }
 
