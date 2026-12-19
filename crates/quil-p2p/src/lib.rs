@@ -1,6 +1,7 @@
 mod autonat_health;
 mod autonat_servers;
 pub mod blossomsub_behaviour;
+mod dial_guard;
 pub mod direct;
 mod dns_config;
 pub mod ed448_identity;

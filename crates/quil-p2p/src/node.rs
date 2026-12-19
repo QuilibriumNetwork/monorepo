@@ -694,23 +694,37 @@ impl P2PNode {
         // A host can start the node before its resolver config lists a
         // nameserver (boot race): wait a bounded time, then start without
         // DNS resolution rather than exit. See `crate::dns_config`.
-        let (dns_config, dns_opts) = self.dns.config().await;
+        let dns = self.dns.config().await;
+        // On mainnet, a dial to an address a peer supplied goes out only
+        // when every host in it is public; see `crate::dial_guard`.
+        let dial_policy = crate::dial_guard::DialPolicy::new(
+            network,
+            self.bootstrap_peers
+                .iter()
+                .chain(&self.direct_peers)
+                .map(|(_, addr)| addr),
+        );
+        let dial_guard_stats = std::sync::Arc::new(crate::dial_guard::DialGuardStats::default());
+        let transport_stats = dial_guard_stats.clone();
         let mut swarm = SwarmBuilder::with_existing_identity(self.keypair)
             .with_tokio()
-            .with_tcp(
-                libp2p::tcp::Config::default(),
-                // Post-quantum, forward-secret security upgrade: PQNoise
-                // (sntrup761 KEM) replaces classical Noise_XX_25519 on the TCP
-                // path. See `crate::pqnoise_transport`. QUIC (`.with_quic()`
-                // below) is ALSO post-quantum now: the vendored `libp2p-tls`
-                // fork negotiates the sntrup761 TLS key-exchange group, so both
-                // transports are pure-NTRU — no classical fallback.
-                crate::pqnoise_transport::PqNoiseConfig::new,
-                yamux_config_fn,
-            )
-            .map_err(|e| QuilError::P2p(format!("tcp: {}", e)))?
-            .with_quic()
-            .with_dns_config(dns_config, dns_opts)
+            // Post-quantum, forward-secret security upgrade: PQNoise
+            // (sntrup761 KEM) replaces classical Noise_XX_25519 on the TCP
+            // path. See `crate::pqnoise_transport`. QUIC is ALSO
+            // post-quantum now: the vendored `libp2p-tls` fork negotiates
+            // the sntrup761 TLS key-exchange group, so both transports are
+            // pure-NTRU — no classical fallback.
+            .with_other_transport(|key| {
+                crate::dial_guard::transport(
+                    key,
+                    yamux_config_fn(),
+                    dns,
+                    dial_policy,
+                    transport_stats,
+                )
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            })
+            .map_err(|e| QuilError::P2p(format!("transport: {}", e)))?
             .with_behaviour(|key| {
                 let local_peer_id = PeerId::from_public_key(&key.public());
 
@@ -1076,6 +1090,7 @@ impl P2PNode {
                         let now = loop_gossip_traffic.snapshot();
                         crate::gossip_traffic::log_interval(&now.since(&traffic_logged));
                         traffic_logged = now;
+                        dial_guard_stats.log_interval(crate::gossip_traffic::LOG_INTERVAL);
                     }
                     _ = discovery_timer.tick() => {
                         if let Some(line) = quic_closes.on_tick(std::time::Instant::now()) {
@@ -2978,7 +2993,7 @@ pub fn peer_stream_socket_addr(ma: &str, network: u8) -> Option<std::net::Socket
 }
 
 /// Whether `ip` is a globally routable IPv4 address.
-fn ipv4_routable(ip: std::net::Ipv4Addr) -> bool {
+pub(crate) fn ipv4_routable(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     !(ip.is_loopback()
         || ip.is_link_local()
@@ -3008,7 +3023,7 @@ fn ipv4_routable(ip: std::net::Ipv4Addr) -> bool {
 /// (IPv4-compatible, IPv4-translated, NAT64, Teredo) is not routable, nor is
 /// any other address outside 2000::/3 (loopback, unspecified, discard,
 /// unique-local, link-local, site-local, multicast, SRv6).
-fn ipv6_routable(ip: std::net::Ipv6Addr) -> bool {
+pub(crate) fn ipv6_routable(ip: std::net::Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return ipv4_routable(v4);
     }
