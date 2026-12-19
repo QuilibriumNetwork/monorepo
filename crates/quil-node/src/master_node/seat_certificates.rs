@@ -1101,6 +1101,61 @@ fn percent(part: u64, whole: u64) -> u64 {
     part.saturating_mul(100).checked_div(whole).unwrap_or(0)
 }
 
+macro_rules! stalled {
+    () => {
+        "blocked or behind its shard ('this worker is behind its shard', LocalMat in qclient \
+         node prover manage) or silent ('this member's silence')"
+    };
+}
+macro_rules! late {
+    () => {
+        "its votes reaching the assembler after a quorum of other members' (every landed \
+         certificate holds exactly quorum signers), from CPU load or slow peer connections, \
+         which log no local error"
+    };
+}
+macro_rules! unpaid {
+    () => {
+        ". Frames it does not sign earn it nothing"
+    };
+}
+
+/// A low seat signing under a tenth of its shard's frames.
+const LOW_NOT_VOTING: &str = concat!(
+    "this seat signs under a tenth of its shard's frames (rank above voters), so it barely \
+     votes: check its worker for ",
+    stalled!(),
+    unpaid!()
+);
+/// A low seat among the voters, missing most frames.
+const LOW_VOTING: &str = concat!(
+    "this seat votes (rank within voters) but misses most frames: check its worker for ",
+    late!(),
+    ", or for stalling part of the hour, ",
+    stalled!(),
+    unpaid!()
+);
+/// A low seat whose committee's voters are not counted.
+const LOW_UNTALLIED: &str = concat!(
+    "check this seat's worker: ",
+    stalled!(),
+    ", or ",
+    late!(),
+    unpaid!()
+);
+
+/// What the operator of a low seat checks. `rank` counts the members that
+/// signed more, so a low seat ranks near the tail whatever the cause; what
+/// it tells is whether the seat is a voter at all: it signs over a tenth of
+/// the frames exactly when `rank <= voters`.
+fn low_action(voters: Option<Voters>) -> &'static str {
+    match voters {
+        Some(v) if v.rank > v.voters => LOW_NOT_VOTING,
+        Some(_) => LOW_VOTING,
+        None => LOW_UNTALLIED,
+    }
+}
+
 fn log(line: &SeatLog) {
     match line {
         SeatLog::Summary { filter, share } => {
@@ -1142,14 +1197,7 @@ fn log(line: &SeatLog) {
                 hour_frames = hour.frames, hour_signed = hour.signed_frames,
                 hour_share_pct = percent(hour.signed_frames, hour.frames), low_secs, repeat,
                 scope = "this node's seat",
-                action = "check this seat's worker: blocked or behind its shard ('this worker is \
-                          behind its shard', LocalMat in qclient node prover manage), silent \
-                          ('this member's silence'), or voting late from CPU load or slow peer \
-                          connections. A seat voting on time can still lose a race: every landed \
-                          certificate holds exactly quorum signers, so with more voters than \
-                          quorum the votes reaching the assembler last go unsigned, most often \
-                          at the tail of the voters (rank near voters) while peers are faster; \
-                          then no local fault shows. Frames it does not sign earn it nothing",
+                action = low_action(*voters),
                 "this seat signed under half the shard certificates a member voting in time \
                  signs over the last hour");
         }
@@ -1605,6 +1653,39 @@ mod tests {
         frame_a_minute(&mut bare, 0..28, true);
         frame_a_minute(&mut bare, 28..60, false);
         assert_eq!(kinds(&bare.due(T0 + 3_600)), ["summary 28/60"]);
+    }
+
+    #[test]
+    fn a_low_seat_is_told_whether_it_votes_not_where_it_ranks() {
+        let low = |signed: u64| {
+            let mut t = seated(T0);
+            for k in 0..60 {
+                frame_signed_by(&mut t, k, if k < signed { &[0, 1, 2] } else { &[1, 2, 3] });
+            }
+            match t.due(T0 + 3_600).as_slice() {
+                [SeatLog::Low { voters, .. }, SeatLog::Summary { .. }] => *voters,
+                logs => panic!("expected a low share and a summary: {logs:?}"),
+            }
+        };
+        // Every certificate holds a quorum of 3. 20 of 60 is over a tenth:
+        // a voter, last among four.
+        let voting = low(20);
+        assert_eq!(voting, Some(Voters { voters: 4, rank: 4 }));
+        assert_eq!(
+            low_action(voting),
+            LOW_VOTING,
+            "a voter ranked last is told it votes"
+        );
+        // 5 of 60 is under a tenth: three voters, this seat below them.
+        let silent = low(5);
+        assert_eq!(silent, Some(Voters { voters: 3, rank: 4 }));
+        assert_eq!(
+            low_action(silent),
+            LOW_NOT_VOTING,
+            "a non-voter is told it barely votes"
+        );
+        assert_eq!(low_action(None), LOW_UNTALLIED);
+        assert!(LOW_VOTING.contains("CPU load") && !LOW_NOT_VOTING.contains("CPU load"));
     }
 
     fn header(frame: u64, signature: &[u8]) -> Header<'_> {
