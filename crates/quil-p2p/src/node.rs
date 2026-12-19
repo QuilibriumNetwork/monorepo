@@ -2939,11 +2939,42 @@ pub(crate) fn is_routable(addr: &Multiaddr) -> bool {
     has_ip
 }
 
-/// [`is_routable`] for a multiaddr in text form, as peers advertise their
-/// stream addresses; one that does not parse is not routable.
-pub fn is_routable_multiaddr(addr: &str) -> bool {
-    addr.parse::<Multiaddr>()
-        .is_ok_and(|addr| is_routable(&addr))
+/// Whether a peer may be dialed at `ip`, an address it names for itself, on
+/// `network`: on mainnet (0) only a globally routable one, as the mesh keeps
+/// for advertised addresses; another network, where devnets and tests run on
+/// loopback and private ranges, keeps any unicast address.
+pub fn is_dialable_peer_ip(ip: std::net::IpAddr, network: u8) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) if network == 0 => ipv4_routable(v4),
+        IpAddr::V6(v6) if network == 0 => ipv6_routable(v6),
+        IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()),
+        IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast()),
+    }
+}
+
+/// The socket address a peer may be dialed at for a stream multiaddr it
+/// names for itself on `network`: `/ip4/A/tcp/P` or `/ip6/A/tcp/P`, with
+/// at most a trailing `/p2p/ID`, at an address [`is_dialable_peer_ip`]
+/// keeps. A DNS name is refused: it resolves at dial time, past this rule,
+/// so a peer could name one resolving to the dialing node's own host or
+/// network. So is a stacked address, whose first host is not the one a
+/// relay behind it would reach.
+pub fn peer_stream_socket_addr(ma: &str, network: u8) -> Option<std::net::SocketAddr> {
+    let mut parts = ma.strip_prefix('/')?.split('/');
+    let (family, host, transport, port) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let rest: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+    if transport != "tcp" || !matches!(rest.as_slice(), [] | ["p2p", _]) {
+        return None;
+    }
+    let ip: std::net::IpAddr = match family {
+        "ip4" => std::net::IpAddr::V4(host.parse().ok()?),
+        "ip6" => std::net::IpAddr::V6(host.parse().ok()?),
+        _ => return None,
+    };
+    let port: u16 = port.parse().ok()?;
+    is_dialable_peer_ip(ip, network).then(|| std::net::SocketAddr::new(ip, port))
 }
 
 /// Whether `ip` is a globally routable IPv4 address.
@@ -2964,23 +2995,44 @@ fn ipv4_routable(ip: std::net::Ipv4Addr) -> bool {
         || (a == 192 && b == 0 && c == 0)
         // Benchmarking, 198.18.0.0/15.
         || (a == 198 && (b & 0xfe) == 18)
+        // 6to4 relay anycast, 192.88.99.0/24 (deprecated).
+        || (a == 192 && b == 88 && c == 99)
         // Reserved, 240.0.0.0/4.
         || a >= 240)
 }
 
-/// Whether `ip` is a globally routable IPv6 address; an IPv4-mapped address
-/// is judged as the IPv4 address it maps.
+/// Whether `ip` is a globally routable IPv6 address: global unicast
+/// (2000::/3) outside its special-purpose ranges. An IPv4-mapped or 6to4
+/// address is judged as the IPv4 address it embeds; one that reaches an
+/// embedded IPv4 address through a translator or tunnel the node cannot see
+/// (IPv4-compatible, IPv4-translated, NAT64, Teredo) is not routable, nor is
+/// any other address outside 2000::/3 (loopback, unspecified, discard,
+/// unique-local, link-local, site-local, multicast, SRv6).
 fn ipv6_routable(ip: std::net::Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return ipv4_routable(v4);
     }
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // unique-local fc00::/7
-        || (ip.segments()[0] & 0xfe00) == 0xfc00
-        // link-local fe80::/10
-        || (ip.segments()[0] & 0xffc0) == 0xfe80)
+    let s = ip.segments();
+    if (s[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 6to4, 2002::/16.
+    if s[0] == 0x2002 {
+        let [a, b] = s[1].to_be_bytes();
+        let [c, d] = s[2].to_be_bytes();
+        return ipv4_routable(std::net::Ipv4Addr::new(a, b, c, d));
+    }
+    !(
+        // Teredo, 2001::/32.
+        (s[0] == 0x2001 && s[1] == 0)
+        // Benchmarking, 2001:2::/48.
+        || (s[0] == 0x2001 && s[1] == 2 && s[2] == 0)
+        // ORCHID, 2001:10::/28, and ORCHIDv2, 2001:20::/28.
+        || (s[0] == 0x2001 && matches!(s[1] & 0xfff0, 0x10 | 0x20))
+        // Documentation, 2001:db8::/32 and 3fff::/20.
+        || (s[0] == 0x2001 && s[1] == 0xdb8)
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+    )
 }
 
 #[cfg(test)]

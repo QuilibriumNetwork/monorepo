@@ -880,6 +880,7 @@ mod tests {
     fn routable(addr: &Multiaddr) -> bool {
         let documentation = addr.iter().any(|p| match p {
             Protocol::Ip4(ip) => ip.is_documentation(),
+            Protocol::Ip6(ip) => ip.segments()[..2] == [0x2001, 0xdb8],
             _ => false,
         });
         documentation || crate::node::is_routable(addr)

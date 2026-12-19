@@ -11,11 +11,23 @@ pub(crate) fn multiaddr_to_host_port(ma: &str) -> Option<String> {
 /// accepts RFC1918 private addresses (192.168.x.x, 10.x.x.x, etc.) and
 /// loopback. Mainnet keeps only a globally routable address so a
 /// misconfigured archive doesn't poison the pool with unroutable peers.
+/// IP forms only, on every network ([`quil_p2p::node::peer_stream_socket_addr`]).
 pub(crate) fn multiaddr_to_host_port_with_network(ma: &str, network: u8) -> Option<String> {
-    match ma.trim_start_matches('/').split('/').next() {
-        Some("ip4" | "ip6") => archive_multiaddr_to_host_port(ma, network),
-        _ => None,
+    quil_p2p::node::peer_stream_socket_addr(ma, network).map(|socket| socket.to_string())
+}
+
+/// The `host:port` a node dials for a stream multiaddr a peer's PeerInfo
+/// names. On mainnet only an IP address the peer may be dialed at
+/// ([`quil_p2p::node::peer_stream_socket_addr`]): a DNS name would resolve
+/// past that rule, so a signed record naming `localhost` would point the
+/// node at its own host. Another network keeps
+/// [`archive_multiaddr_to_host_port`]'s forms, DNS names included, which
+/// container devnets announce.
+pub(crate) fn peer_multiaddr_to_host_port(ma: &str, network: u8) -> Option<String> {
+    if network != 0 {
+        return archive_multiaddr_to_host_port(ma, network);
     }
+    multiaddr_to_host_port_with_network(ma, network)
 }
 
 /// The `host:port` the peer gRPC server binds for
@@ -61,11 +73,13 @@ pub(crate) fn pubsub_to_stream_endpoint(addr: &str) -> String {
 /// `/dns4/`, `/dns6/`, `/dns/` over `/tcp/PORT`. Bare `host:port` is
 /// rejected so configs round-trip between Go and Rust.
 ///
-/// IP forms keep only a globally routable address on mainnet
-/// (`quil_p2p::node::is_routable_multiaddr`) and, on another network,
-/// any unicast one. DNS forms pass the hostname through verbatim — the
-/// gRPC client resolves at dial time, which mirrors `manet.ToNetAddr`'s
-/// behavior.
+/// IP forms keep only an address a peer may be dialed at
+/// (`quil_p2p::node::is_dialable_peer_ip`): on mainnet a globally
+/// routable one and, on another network, any unicast one. DNS forms pass
+/// the hostname through verbatim — the gRPC client resolves at dial time,
+/// which mirrors `manet.ToNetAddr`'s behavior — so only an
+/// operator-configured endpoint takes this path; an address a peer names
+/// takes [`peer_multiaddr_to_host_port`].
 pub(crate) fn archive_multiaddr_to_host_port(ma: &str, network: u8) -> Option<String> {
     let parts: Vec<&str> = ma.trim_start_matches('/').split('/').collect();
     if parts.len() < 4 {
@@ -75,7 +89,6 @@ pub(crate) fn archive_multiaddr_to_host_port(ma: &str, network: u8) -> Option<St
         return None;
     }
     let port: u16 = parts[3].parse().ok()?;
-    let allow_private = network != 0;
     match parts[0] {
         family @ ("ip4" | "ip6") => {
             let ip: std::net::IpAddr = if family == "ip4" {
@@ -83,16 +96,8 @@ pub(crate) fn archive_multiaddr_to_host_port(ma: &str, network: u8) -> Option<St
             } else {
                 std::net::IpAddr::V6(parts[1].parse().ok()?)
             };
-            let keep = if allow_private {
-                let broadcast = matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
-                !(ip.is_unspecified() || ip.is_multicast() || broadcast)
-            } else {
-                // The rule the mesh applies to the addresses peers
-                // advertise: documentation, shared and reserved ranges
-                // and an IPv4-mapped private address are not dialable.
-                quil_p2p::node::is_routable_multiaddr(&format!("/{family}/{ip}"))
-            };
-            keep.then(|| std::net::SocketAddr::new(ip, port).to_string())
+            quil_p2p::node::is_dialable_peer_ip(ip, network)
+                .then(|| std::net::SocketAddr::new(ip, port).to_string())
         }
         "dns4" | "dns6" | "dns" => {
             let host = parts[1];

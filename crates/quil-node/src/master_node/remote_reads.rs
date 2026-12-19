@@ -1115,7 +1115,7 @@ impl PeerCoinReader {
                     continue;
                 };
                 for endpoint in reach.stream_multiaddrs.iter().filter_map(|ma| {
-                    crate::util::multiaddr::archive_multiaddr_to_host_port(ma, self.network)
+                    crate::util::multiaddr::peer_multiaddr_to_host_port(ma, self.network)
                 }) {
                     by_endpoint
                         .entry(endpoint)

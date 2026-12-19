@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use quil_engine::worker_node::multiaddr_to_socket_addr;
 use quil_types::error::{QuilError, Result};
 use quil_types::proto::global::GlobalFrame;
 use quil_types::store::KeyStore;
@@ -11,12 +10,16 @@ use quil_types::store::KeyStore;
 use crate::archive_client::{ArchiveClient, ArchiveClientError};
 
 /// The socket address a dial to the latest frame's prover uses among the
-/// stream multiaddrs its PeerInfo names: the first that flattens to a
-/// socket address.
-pub(crate) fn dial_address(candidates: &[String], _network: u8) -> Option<String> {
+/// stream multiaddrs its PeerInfo names: the first the prover may be
+/// dialed at on `network` ([`quil_p2p::node::peer_stream_socket_addr`]).
+/// The prover names its addresses itself, so on mainnet a loopback or
+/// private one would point every polling node at services on its own host
+/// or network.
+pub(crate) fn dial_address(candidates: &[String], network: u8) -> Option<String> {
     candidates
         .iter()
-        .find_map(|ma| multiaddr_to_socket_addr(ma))
+        .find_map(|ma| quil_p2p::node::peer_stream_socket_addr(ma, network))
+        .map(|socket| socket.to_string())
 }
 
 /// `peer_info_lookup` returns candidate stream multiaddrs for the
@@ -70,7 +73,7 @@ where
 
     let socket_addr = dial_address(&candidates, network).ok_or_else(|| {
         QuilError::Internal(format!(
-            "dial_latest_frame_prover: no parseable stream multiaddrs (had {})",
+            "dial_latest_frame_prover: no dialable stream multiaddr (had {})",
             candidates.len()
         ))
     })?;
@@ -86,6 +89,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quil_engine::worker_node::multiaddr_to_socket_addr;
     use quil_types::proto;
     use quil_types::store::Transaction;
     use std::time::Duration;

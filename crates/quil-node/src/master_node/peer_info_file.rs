@@ -99,7 +99,7 @@ fn member_endpoints(
         .iter()
         .filter(|reach| reach.filter == filter)
         .flat_map(|reach| reach.stream_multiaddrs.iter())
-        .filter_map(|ma| crate::util::multiaddr::archive_multiaddr_to_host_port(ma, network))
+        .filter_map(|ma| crate::util::multiaddr::peer_multiaddr_to_host_port(ma, network))
         .map(|addr| MemberEndpoint { addr, peer })
         .collect();
     endpoints.sort();
