@@ -870,6 +870,31 @@ fn surplus_shielded(
         .collect()
 }
 
+/// Auto workers this pass's join rejects free that could take another seat:
+/// those bound to a join in `rejected` that was rejected for its own reason
+/// (`own_reason`: its shard split or retired, or it is no candidate or scores
+/// below the threshold), each counted once and only if `takes_seats` (not
+/// held back, stopped or draining, as for a free worker). The join's worker
+/// is released at the boundary as a confirmed departure's is, so the
+/// halt-risk swap counts it, or it sheds a serving seat for a shard that
+/// worker covers. A join rejected for capacity frees no slot for another
+/// shard and is not counted.
+fn freed_by_rejected_joins(
+    workers: &[crate::worker::WorkerInfo],
+    rejected: &[Vec<u8>],
+    own_reason: &std::collections::HashSet<Vec<u8>>,
+    takes_seats: &dyn Fn(u32) -> bool,
+) -> usize {
+    workers
+        .iter()
+        .filter(|w| !w.manually_managed && !w.filter.is_empty())
+        .filter(|w| own_reason.contains(&w.filter) && rejected.contains(&w.filter))
+        .filter(|w| takes_seats(w.core_id))
+        .map(|w| &w.filter)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
 pub use super::renewal_storage::RenewalStorage;
 
 /// The epoch a renewal at `frame_number` registers storage for, and its
@@ -3938,18 +3963,20 @@ impl ProverLifecycle {
             .values()
             .filter(|r| occupied_filters.contains(r))
             .count();
-        let slots = |lent: usize| {
-            free_worker_ids
-                .len()
+        // `freed`: workers about to be freed with their slots, which a seat
+        // owed a worker takes first (`freed_by_rejected_joins`).
+        let slots = |lent: usize, freed: usize| {
+            (free_worker_ids.len() + freed)
                 .saturating_sub(unbound_held_count)
-                .min(worker_capacity.saturating_sub(occupied.saturating_sub(lent)))
+                .min(worker_capacity.saturating_sub(occupied.saturating_sub(lent + freed)))
         };
         // Joins past these are lent (`lend_offers`, in order).
-        let unlent_slots = slots(lent_occupied);
+        let unlent_slots = slots(lent_occupied, 0);
+        let all_lent = lent_occupied + lend_offers.len();
         let assignable_worker_ids: Vec<u32> = free_worker_ids
             .iter()
             .copied()
-            .take(slots(lent_occupied + lend_offers.len()))
+            .take(slots(all_lent, 0))
             .collect();
         lend_offers.truncate(assignable_worker_ids.len().saturating_sub(unlent_slots));
         // (draining seat, replacement) pairs of the joins proposed past
@@ -4684,6 +4711,9 @@ impl ProverLifecycle {
             .collect();
 
         let mut planner_rejects: HashMap<Vec<u8>, PlannerJoinReject> = HashMap::new();
+        // Workers this pass's rejects free that could take a halt-risk shard:
+        // see `freed_by_rejected_joins`.
+        let mut rejected_join_workers = 0;
         if !ready_join_filters.is_empty() {
             // Judge split-away joins by the proposals' shard view. A regular
             // node keeps its genesis grid, so the raw grid still names the
@@ -4845,6 +4875,9 @@ impl ProverLifecycle {
                 available_workers,
                 manual_confirm.len() + manual_reject.len(),
             );
+            // Rejected for their own reason, not for want of a worker.
+            let own_reason: std::collections::HashSet<Vec<u8>> =
+                split_away.iter().chain(&below_score).cloned().collect();
             let mut auto_reject = below_score;
             auto_reject.extend(above_cap);
 
@@ -4870,6 +4903,12 @@ impl ProverLifecycle {
             if combined_confirm.len() > MAX_PROPOSALS_PER_CYCLE {
                 combined_confirm.truncate(MAX_PROPOSALS_PER_CYCLE);
             }
+            rejected_join_workers =
+                freed_by_rejected_joins(&workers, &combined_reject, &own_reason, &|core_id| {
+                    !held_back.contains(&core_id)
+                        && !crate::worker_execution::store_stopped(core_id)
+                        && !draining_cores.contains(&core_id)
+                });
 
             if !combined_reject.is_empty() {
                 actions.push(LifecycleAction::RejectJoins {
@@ -5191,7 +5230,7 @@ impl ProverLifecycle {
                     &world_bytes,
                     self.units,
                     self.strategy,
-                    assignable_worker_ids.len(),
+                    slots(all_lent, rejected_join_workers),
                     holding,
                     releasable,
                     Some(&self.prover_address),
@@ -5657,7 +5696,7 @@ impl ProverLifecycle {
             // stands, confirm the leaves the shard can spare.
             let mut swap_demand = proposer::halt_risk_swap_demand(
                 &available_replacements,
-                assignable_worker_ids.len(),
+                slots(all_lent, rejected_join_workers),
             )
             .saturating_sub(confirmed_departure_workers.len())
             .saturating_sub(auto_confirm.len());
@@ -14343,6 +14382,54 @@ mod proposal_loop_tests {
             swap_sheds_with_a_worker_taking_no_seat(Eighth::Draining),
             1,
             "a worker above the configured count takes no new seat, so a serving seat is shed"
+        );
+    }
+
+    /// A worker bound to `filter`'s join, auto or `manual`.
+    fn bound_to_join(core_id: u32, filter: Vec<u8>, manual: bool) -> WorkerInfo {
+        WorkerInfo {
+            filter,
+            manually_managed: manual,
+            pending_filter_frame: 10,
+            ..idle_worker(core_id)
+        }
+    }
+
+    // A join rejected for capacity frees no worker for another shard: a
+    // worker owed elsewhere takes it. Not counted, though rejected.
+    #[test]
+    fn a_join_rejected_for_capacity_frees_no_worker_for_the_swap() {
+        let own = filter_bytes(0xE1);
+        let capacity = filter_bytes(0xE2);
+        let workers = [
+            bound_to_join(1, own.clone(), false),
+            bound_to_join(2, capacity.clone(), false),
+        ];
+        let rejected = [own.clone(), capacity];
+        let own_reason = std::collections::HashSet::from([own]);
+        assert_eq!(
+            super::freed_by_rejected_joins(&workers, &rejected, &own_reason, &|_| true),
+            1,
+            "only the join rejected for its own reason frees a worker for the swap"
+        );
+    }
+
+    // A manual worker is never assigned by the allocator, so its rejected
+    // join frees no worker for a halt-risk shard, whatever the reason.
+    #[test]
+    fn a_manual_worker_a_rejected_join_frees_is_not_counted_for_the_swap() {
+        let auto = filter_bytes(0xE1);
+        let manual = filter_bytes(0xE3);
+        let workers = [
+            bound_to_join(1, auto.clone(), false),
+            bound_to_join(2, manual.clone(), true),
+        ];
+        let rejected = [auto, manual];
+        let own_reason: std::collections::HashSet<Vec<u8>> = rejected.iter().cloned().collect();
+        assert_eq!(
+            super::freed_by_rejected_joins(&workers, &rejected, &own_reason, &|_| true),
+            1,
+            "only the auto worker's rejected join frees a worker for the swap"
         );
     }
 
