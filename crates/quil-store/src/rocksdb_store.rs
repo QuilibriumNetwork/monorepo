@@ -1543,9 +1543,8 @@ impl store::KvDb for RocksDb {
         Ok(keys)
     }
 
-    /// One seek of a bounded iterator, its key copied alone: the
-    /// [`RocksIterator`] of [`Self::new_iter`] copies every value in its
-    /// bounds first. The blocks it reads stay out of the block cache.
+    /// One seek of a bounded iterator, its key copied alone. The blocks it
+    /// reads stay out of the block cache.
     fn first_key_in(&self, lower: &[u8], upper: &[u8]) -> Result<Option<Vec<u8>>> {
         if lower >= upper {
             return Ok(None);
@@ -1781,161 +1780,278 @@ impl store::Transaction for RocksTransaction {
     }
 }
 
-/// An owned iterator that holds an Arc to the DB and materializes
-/// key/value pairs so it can be Send + 'static.
+/// An owned iterator over `[lower, upper)` of a store, Send + 'static: it
+/// holds the DB. Its first positioning opens a RocksDB iterator on each
+/// part of the range ([`parts`]), each reading the store as it was then;
+/// each step reads one entry, so a caller that stops early or seeks reads
+/// no more of the range than it steps over. A read error ends it with a
+/// warn line, it reads nothing after, and `close` returns the error.
 pub struct RocksIterator {
-    db: quil_forest::CoordinatedDb,
     lower: Vec<u8>,
     upper: Vec<u8>,
-    /// Materialized entries: (key, value) pairs.
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Current position in entries (-1 = before first).
-    pos: i64,
-    loaded: bool,
+    /// The parts' iterators in key order, opened together on first use;
+    /// none once closed or failed. Declared before `db`, and cleared first
+    /// by `Drop`, so they drop before the DB they read.
+    parts: Vec<PartIterator>,
+    /// The first read error: `close` reports it, so a caller that read
+    /// to the iterator's end learns the range was cut short.
+    failure: Option<String>,
+    opened: bool,
+    at: Position,
+    db: quil_forest::CoordinatedDb,
+}
+
+/// The iterator of one part of a [`RocksIterator`]'s range.
+struct PartIterator {
+    lower: Vec<u8>,
+    upper: Vec<u8>,
+    family: &'static str,
+    iter: rocksdb::DBRawIteratorWithThreadMode<'static, rocksdb::DB>,
+}
+
+/// Where a [`RocksIterator`] stands: on an entry of a part, or off either
+/// end, where a step back or on reaches the last or first entry.
+#[derive(Clone, Copy)]
+enum Position {
+    Before,
+    At(usize),
+    After,
 }
 
 impl RocksIterator {
     fn new(db: quil_forest::CoordinatedDb, lower: &[u8], upper: &[u8]) -> Self {
         Self {
-            db,
             lower: lower.to_vec(),
             upper: upper.to_vec(),
-            entries: Vec::new(),
-            pos: -1,
-            loaded: false,
+            parts: Vec::new(),
+            failure: None,
+            opened: false,
+            at: Position::Before,
+            db,
         }
     }
 
-    fn ensure_loaded(&mut self) {
-        if self.loaded {
+    fn open(&mut self) {
+        if self.opened {
             return;
         }
-        self.loaded = true;
-        #[cfg(any(test, feature = "test-utils"))]
-        if crate::testing::injected_range_read().is_err() {
-            return;
-        }
-        for (family, lower, upper) in parts(&self.db, &self.lower, &self.upper) {
-            let mut read_opts = rocksdb::ReadOptions::default();
-            read_opts.set_iterate_lower_bound(lower.to_vec());
-            read_opts.set_iterate_upper_bound(upper.to_vec());
+        self.opened = true;
+        let opened = parts(&self.db, &self.lower, &self.upper)
+            .into_iter()
+            .map(|(family, lower, upper)| {
+                let mut options = rocksdb::ReadOptions::default();
+                options.set_iterate_lower_bound(lower.to_vec());
+                options.set_iterate_upper_bound(upper.to_vec());
+                let iter = raw_iterator(&self.db, family, options);
+                // SAFETY: the iterator reads through the DB, which `db`, a
+                // clone of its Arc, keeps open at a stable address and which
+                // drops after `parts`; its bounds are in its own options.
+                let iter = unsafe {
+                    std::mem::transmute::<
+                        rocksdb::DBRawIteratorWithThreadMode<'_, rocksdb::DB>,
+                        rocksdb::DBRawIteratorWithThreadMode<'static, rocksdb::DB>,
+                    >(iter)
+                };
+                PartIterator {
+                    lower: lower.to_vec(),
+                    upper: upper.to_vec(),
+                    family: family_name(family),
+                    iter,
+                }
+            })
+            .collect();
+        self.parts = opened;
+    }
 
-            let iter = match family {
-                Some(family) => {
-                    self.db
-                        .iterator_cf_opt(family, rocksdb::IteratorMode::Start, read_opts)
-                }
-                None => self
-                    .db
-                    .iterator_opt(rocksdb::IteratorMode::Start, read_opts),
-            };
-            for item in iter {
-                match item {
-                    Ok((k, v)) => {
-                        self.entries.push((k.to_vec(), v.to_vec()));
-                    }
-                    Err(_) => return,
-                }
+    /// Stand on the first entry of part `from` or a later one, `place`
+    /// positioning each part's iterator, `false` where the part has none.
+    fn forward_from(&mut self, from: usize, place: impl Fn(&mut PartIterator) -> bool) -> bool {
+        for index in from..self.parts.len() {
+            let placed = place(&mut self.parts[index]);
+            if !self.healthy(index) {
+                return false;
+            }
+            if placed && self.parts[index].iter.valid() {
+                self.at = Position::At(index);
+                return true;
             }
         }
+        self.at = Position::After;
+        false
     }
 
-    fn valid_pos(&self) -> bool {
-        self.pos >= 0 && (self.pos as usize) < self.entries.len()
+    /// [`Self::forward_from`] backward: the last entry of a part below
+    /// `end`.
+    fn backward_below(&mut self, end: usize, place: impl Fn(&mut PartIterator) -> bool) -> bool {
+        for index in (0..end.min(self.parts.len())).rev() {
+            let placed = place(&mut self.parts[index]);
+            if !self.healthy(index) {
+                return false;
+            }
+            if placed && self.parts[index].iter.valid() {
+                self.at = Position::At(index);
+                return true;
+            }
+        }
+        self.at = Position::Before;
+        false
+    }
+
+    /// Whether part `index` read without error; else the iterator fails.
+    fn healthy(&mut self, index: usize) -> bool {
+        let status = self.parts[index].iter.status().map_err(|e| e.to_string());
+        #[cfg(any(test, feature = "test-utils"))]
+        let status = status.and_then(|()| crate::testing::injected_range_read());
+        let Err(error) = status else {
+            return true;
+        };
+        let bounded = |key: &[u8]| hex::encode(&key[..key.len().min(MAX_LOGGED_KEY_BYTES)]);
+        tracing::warn!(
+            lower = %bounded(&self.lower),
+            upper = %bounded(&self.upper),
+            family = self.parts[index].family,
+            %error,
+            "store range read failed: the iterator ends here and reads nothing more, so its \
+             caller has fewer entries than the range holds; check the store's disk and \
+             RocksDB's LOG in the store directory"
+        );
+        self.failure.get_or_insert(error);
+        self.parts.clear();
+        self.at = Position::Before;
+        false
+    }
+
+    fn part(&self) -> Option<&PartIterator> {
+        match self.at {
+            Position::At(index) => self.parts.get(index),
+            Position::Before | Position::After => None,
+        }
     }
 }
 
+impl Drop for RocksIterator {
+    /// The raw iterators read the DB, so they go before the handle whatever
+    /// the order of the fields.
+    fn drop(&mut self) {
+        self.parts.clear();
+    }
+}
+
+/// The bytes of a range bound a warn line shows.
+const MAX_LOGGED_KEY_BYTES: usize = 48;
+
 impl store::Iterator for RocksIterator {
     fn key(&self) -> &[u8] {
-        if self.valid_pos() {
-            &self.entries[self.pos as usize].0
-        } else {
-            &[]
-        }
+        self.part().and_then(|part| part.iter.key()).unwrap_or(&[])
     }
 
     fn value(&self) -> &[u8] {
-        if self.valid_pos() {
-            &self.entries[self.pos as usize].1
-        } else {
-            &[]
-        }
+        self.part()
+            .and_then(|part| part.iter.value())
+            .unwrap_or(&[])
     }
 
     fn first(&mut self) -> bool {
-        self.ensure_loaded();
-        if self.entries.is_empty() {
-            self.pos = -1;
-            return false;
-        }
-        self.pos = 0;
-        true
+        self.open();
+        self.forward_from(0, |part| {
+            part.iter.seek_to_first();
+            true
+        })
     }
 
     fn next(&mut self) -> bool {
-        self.ensure_loaded();
-        self.pos += 1;
-        self.valid_pos()
+        self.open();
+        match self.at {
+            Position::Before => self.first(),
+            Position::After => false,
+            Position::At(index) => {
+                self.parts[index].iter.next();
+                if !self.healthy(index) {
+                    return false;
+                }
+                if self.parts[index].iter.valid() {
+                    return true;
+                }
+                self.forward_from(index + 1, |part| {
+                    part.iter.seek_to_first();
+                    true
+                })
+            }
+        }
     }
 
     fn prev(&mut self) -> bool {
-        self.ensure_loaded();
-        self.pos -= 1;
-        self.valid_pos()
+        self.open();
+        match self.at {
+            Position::Before => false,
+            Position::After => self.last(),
+            Position::At(index) => {
+                self.parts[index].iter.prev();
+                if !self.healthy(index) {
+                    return false;
+                }
+                if self.parts[index].iter.valid() {
+                    return true;
+                }
+                self.backward_below(index, |part| {
+                    part.iter.seek_to_last();
+                    true
+                })
+            }
+        }
     }
 
     fn valid(&self) -> bool {
-        self.valid_pos()
+        self.part().is_some()
     }
 
     fn close(&mut self) -> Result<()> {
-        self.entries.clear();
-        self.pos = -1;
-        Ok(())
+        self.opened = true;
+        self.parts.clear();
+        self.at = Position::Before;
+        match &self.failure {
+            Some(error) => Err(QuilError::Store(format!(
+                "store range read failed: {error}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn seek_ge(&mut self, target: &[u8]) -> bool {
-        self.ensure_loaded();
-        match self
-            .entries
-            .binary_search_by(|(k, _)| k.as_slice().cmp(target))
-        {
-            Ok(idx) => {
-                self.pos = idx as i64;
-                true
+        self.open();
+        self.forward_from(0, |part| {
+            if target >= part.upper.as_slice() {
+                return false;
             }
-            Err(idx) => {
-                self.pos = idx as i64;
-                self.valid_pos()
-            }
-        }
+            part.iter.seek(target.max(part.lower.as_slice()));
+            true
+        })
     }
 
     fn seek_lt(&mut self, target: &[u8]) -> bool {
-        self.ensure_loaded();
-        match self
-            .entries
-            .binary_search_by(|(k, _)| k.as_slice().cmp(target))
-        {
-            Ok(idx) => {
-                self.pos = idx as i64 - 1;
-                self.valid_pos()
+        self.open();
+        self.backward_below(self.parts.len(), |part| {
+            if target <= part.lower.as_slice() {
+                return false;
             }
-            Err(idx) => {
-                self.pos = idx as i64 - 1;
-                self.valid_pos()
+            if target >= part.upper.as_slice() {
+                part.iter.seek_to_last();
+                return true;
             }
-        }
+            part.iter.seek_for_prev(target);
+            if part.iter.key() == Some(target) {
+                part.iter.prev();
+            }
+            true
+        })
     }
 
     fn last(&mut self) -> bool {
-        self.ensure_loaded();
-        if self.entries.is_empty() {
-            self.pos = -1;
-            return false;
-        }
-        self.pos = self.entries.len() as i64 - 1;
-        true
+        self.open();
+        self.backward_below(self.parts.len(), |part| {
+            part.iter.seek_to_last();
+            true
+        })
     }
 }
 
