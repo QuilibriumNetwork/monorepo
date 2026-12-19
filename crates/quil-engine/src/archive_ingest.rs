@@ -3881,6 +3881,7 @@ impl ArchiveFrameVerifier {
             header.global_frame_number,
             header.fee_multiplier_vote,
         ) || offers.offered(frame)
+            || !self.fee_fence_may_apply(header)
             || !matches!(self.validator.validate_fee_fence_evidence(frame), Ok(true))
         {
             return;
@@ -3896,6 +3897,42 @@ impl ArchiveFrameVerifier {
                  it executed a descendant first"
             );
         }
+    }
+
+    /// Whether GLOBAL, by the committed state this archive holds, may still
+    /// fence the session whose certificate `header` claims, unverified
+    /// (`quil_execution::global_intrinsic::handoff::fee_fence::open_to_fence`).
+    /// Not when that session is no longer its shard's head (fenced or
+    /// ended) or is closing for a split or merge, or the frame is at or below
+    /// its executed tip: offered, such a header cost a certificate
+    /// verification here and one publish per archive, to be refused by
+    /// GLOBAL. A claim past the head this archive holds, on a
+    /// shard with no session here, none readable, or state it cannot read,
+    /// does not tell: the session may be one GLOBAL has not executed here.
+    fn fee_fence_may_apply(&self, header: &quil_types::proto::global::FrameHeader) -> bool {
+        use quil_execution::global_intrinsic::handoff::{self, fee_fence, CommittedView};
+        let Ok(view) = CommittedView::capture(&self.hypergraph) else {
+            return true;
+        };
+        let claimed = header
+            .public_key_signature_bls48581
+            .as_ref()
+            .and_then(|sig| crate::execution_deferral::claimed_generation(&sig.signature));
+        let held = handoff::head(&view, &header.address)
+            .ok()
+            .flatten()
+            .map(|head| head.generation);
+        let (Some(claimed), Some(held)) = (claimed, held) else {
+            return true;
+        };
+        if claimed > held {
+            return true;
+        }
+        claimed == held
+            && match fee_fence::open_to_fence(&view, &header.address, header.frame_number) {
+                Ok(_) => true,
+                Err(error) => !matches!(error, quil_types::error::QuilError::InvalidArgument(_)),
+            }
     }
 
     /// Whether `frame` may be admitted, waits for GLOBAL execution to reach
@@ -9459,5 +9496,63 @@ pub(crate) mod tests {
             "the forgotten one is offered again"
         );
         assert_eq!(*sent.lock().unwrap(), FEE_FENCE_OFFERS_KEPT + 2);
+    }
+
+    /// An archive weighs a fence offer by its committed GLOBAL state only
+    /// where that state tells. A header claiming no generation, on a shard
+    /// with no session here, or claiming a generation past the head held may
+    /// be one GLOBAL has executed past this archive, and is offered; one of
+    /// the head's generation above its executed tip is offered too. One
+    /// claiming an earlier generation than the head's is not: GLOBAL
+    /// refuses it as another session's.
+    #[test]
+    fn a_fence_offer_is_refused_only_where_committed_state_tells() {
+        use quil_cw_consensus::_codec::Encode as _;
+        use quil_cw_consensus::_consensus::{
+            simplex::types::Proposal,
+            types::{Epoch, Round, View},
+        };
+        let filter = vec![0x7a; 32];
+        // The first session sealed at frame 3; its successor, generation
+        // 2, is the head.
+        let verifier = fixture_over(sealed_global(&filter, 3, [0x33; 32]), None).verifier();
+        let header = |address: &[u8], generation: Option<u64>| FrameHeader {
+            address: address.to_vec(),
+            frame_number: 100,
+            public_key_signature_bls48581: generation.map(|generation| {
+                let certificate = Proposal::new(
+                    Round::new(Epoch::new(generation), View::new(5)),
+                    View::new(0),
+                    quil_cw_consensus::_crypto::sha256::Digest([0; 32]),
+                )
+                .encode()
+                .to_vec();
+                quil_types::proto::keys::Bls48581AggregateSignature {
+                    signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate),
+                    ..Default::default()
+                }
+            }),
+            ..Default::default()
+        };
+        assert!(
+            verifier.fee_fence_may_apply(&header(&[0x7b; 32], Some(1))),
+            "UNKNOWN: refused an offer for a shard with no session here"
+        );
+        assert!(
+            verifier.fee_fence_may_apply(&header(&filter, None)),
+            "UNKNOWN: refused an offer claiming no generation"
+        );
+        assert!(
+            verifier.fee_fence_may_apply(&header(&filter, Some(3))),
+            "AHEAD: refused an offer claiming a generation past the head held"
+        );
+        assert!(
+            verifier.fee_fence_may_apply(&header(&filter, Some(2))),
+            "OPEN: refused an offer of the head's session above its executed tip"
+        );
+        assert!(
+            !verifier.fee_fence_may_apply(&header(&filter, Some(1))),
+            "LOWER: offered a fence of a session the head has succeeded"
+        );
     }
 }

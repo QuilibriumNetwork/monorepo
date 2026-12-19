@@ -2141,6 +2141,44 @@ fn own_frame_past(
     certified_generation(header) == Some(session.generation)
 }
 
+/// Whether the frames held past `checkpoint`, a fence, up to `stored` are
+/// `session`'s own ([`own_frame_past`]), judged by the lowest held. A lowest
+/// above the frame after the fence that carries no certificate, one its
+/// quorum finalized through a certified descendant, is judged by the lowest
+/// held frame above it that carries one, when every held frame between
+/// links to the one below it ([`crate::frame_validator::app_frame_links_to_child`]:
+/// the same shard, the next frame number, a later rank, and the parent
+/// selector naming the one below's output); with none, or a gap or another
+/// parent on the way, it is not shown to be the session's. Judged by its missing
+/// certificate alone, the session's own frame was deleted as the fenced
+/// session's; judged by a certified frame it does not link to, a fenced
+/// session's frame was kept as the session's, and its start refused it.
+fn held_past_fence_is_own(
+    session: &Session,
+    checkpoint: &Checkpoint,
+    stored: u64,
+    held: impl Fn(u64) -> Option<quil_types::proto::global::FrameHeader>,
+) -> bool {
+    let mut frames = (checkpoint.frame + 1..=stored).filter_map(held);
+    let Some(lowest) = frames.next() else {
+        return false;
+    };
+    if lowest.frame_number == checkpoint.frame + 1 || certified_generation(&lowest).is_some() {
+        return own_frame_past(session, checkpoint, &lowest);
+    }
+    let mut below = lowest;
+    for header in frames {
+        if !crate::frame_validator::app_frame_links_to_child(&below, &header) {
+            return false;
+        }
+        if certified_generation(&header).is_some() {
+            return own_frame_past(session, checkpoint, &header);
+        }
+        below = header;
+    }
+    false
+}
+
 /// The generation the certificate a frame header carries claims, unverified.
 fn certified_generation(header: &quil_types::proto::global::FrameHeader) -> Option<u64> {
     header
@@ -2160,6 +2198,12 @@ fn certified_generation(header: &quil_types::proto::global::FrameHeader) -> Opti
 /// this session's ([`own_frame_past`]) are the fenced session's, which
 /// GLOBAL discarded: deleted, the head back at the fence frame. A member
 /// that holds no frame at the fence keeps its frames for the shard sync.
+/// Above a gap after the fence, a frame finalized through a certified
+/// descendant carries no certificate to tell whose it is: the lowest held
+/// certified frame above it decides ([`held_past_fence_is_own`]), when every
+/// held frame between links to the one below it
+/// ([`crate::frame_validator::app_frame_links_to_child`]: next number, later
+/// rank, parent selector naming its output).
 fn drop_unapplied_past_fence(
     clock: &dyn ClockStore,
     session: &Session,
@@ -2189,8 +2233,7 @@ fn drop_unapplied_past_fence(
     if held(checkpoint.frame).is_none() {
         return Ok(unapplied(0));
     }
-    let lowest = (checkpoint.frame + 1..=stored).find_map(held);
-    if lowest.is_some_and(|header| own_frame_past(session, checkpoint, &header)) {
+    if held_past_fence_is_own(session, checkpoint, stored, held) {
         return Ok(unapplied(0));
     }
     clock.set_latest_shard_clock_frame_number(&session.filter, checkpoint.frame)?;
