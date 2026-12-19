@@ -338,12 +338,73 @@ pub fn plan_score_replacements(
         units,
         strategy,
         min_hold_filters,
+        &|_| false,
         None,
+        &|_| (),
     )
 }
 
+/// Leaves one plan proposes at most.
+const MAX_PLANNED_LEAVES: usize = 3;
+
+/// A seat that may leave for a better shard, in [`seats_for_admissions`].
+struct Seat<K> {
+    score: BigInt,
+    class: K,
+    renewing: bool,
+}
+
+/// The seat that leaves for each of `shards`: its leave threshold and whether
+/// it is at halt risk, in the order the allocator admits them. `seats` are in
+/// shed order, lowest class first, then by score.
+///
+/// The allocator gives each freed worker to the first shard still waiting, so
+/// the pairing ends at the first shard no seat may leave for: a leave for a
+/// later one would free a worker for this one.
+/// - A halt-risk shard takes the first seat of any class that scores below
+///   its threshold: coverage comes before what a seat's storage slot earns.
+///   No halt-risk shard that score order would staff, all before it staffed
+///   too, is left out: there the i-th shard has a seat only if the i lowest
+///   seats all score below its threshold, and at most i - 1 of them are taken
+///   by its turn.
+/// - Another shard takes the first seat left, if that scores below its
+///   threshold. A seat that stays, because it scores too well or is
+///   `renewing`, stands for its class: none of a higher class leaves in its
+///   place.
+fn seats_for_admissions<K: Ord>(
+    seats: &[Seat<K>],
+    shards: impl Iterator<Item = (BigInt, bool)>,
+) -> Vec<usize> {
+    let mut taken = vec![false; seats.len()];
+    shards
+        .map_while(|(threshold, halt_risk)| {
+            let mut left = (0..seats.len()).filter(|&i| !taken[i]);
+            let seat = if halt_risk {
+                left.find(|&i| !seats[i].renewing && seats[i].score < threshold)?
+            } else {
+                let lowest = left.next()?;
+                let seat = std::iter::once(lowest)
+                    .chain(left)
+                    .find(|&i| !seats[i].renewing)?;
+                if seats[seat].class > seats[lowest].class || seats[seat].score >= threshold {
+                    return None;
+                }
+                seat
+            };
+            taken[seat] = true;
+            Some(seat)
+        })
+        .collect()
+}
+
+/// [`plan_score_replacements`] with the allocator's per-node spread, its
+/// holdings paired in `shed_class` order, lowest class first, then by
+/// score ([`seats_for_admissions`]). The plan is in admission order: its
+/// first n leaves free workers for the n shards the allocator admits first.
+/// A holding under its minimum hold or the halt-risk shield is no candidate
+/// and stands for nothing: the end of a renewal would not free it.
 #[allow(clippy::too_many_arguments)]
-fn plan_score_replacements_spread(
+fn plan_score_replacements_spread<K: Ord>(
     allocated_shards: &[ShardDescriptor],
     unallocated_shards: &[ShardDescriptor],
     difficulty: u64,
@@ -351,7 +412,9 @@ fn plan_score_replacements_spread(
     units: u64,
     strategy: Strategy,
     min_hold_filters: &std::collections::HashSet<Vec<u8>>,
+    renewing: &dyn Fn(&[u8]) -> bool,
     spread: Option<&[u8]>,
+    shed_class: &dyn Fn(&[u8]) -> K,
 ) -> Vec<ScoreReplacement> {
     if allocated_shards.is_empty() || unallocated_shards.is_empty() {
         return Vec::new();
@@ -369,20 +432,35 @@ fn plan_score_replacements_spread(
                 && !min_hold_filters.contains(&shard.filter)
         })
         .collect();
-    holdings.sort_by(|a, b| a.score.cmp(&b.score));
+    let class_of = |score: &Scored| shed_class(&allocated_shards[score.idx].filter);
+    holdings.sort_by(|a, b| {
+        class_of(a)
+            .cmp(&class_of(b))
+            .then_with(|| a.score.cmp(&b.score))
+    });
 
-    replacements
+    let seats: Vec<Seat<K>> = holdings
         .iter()
-        .zip(holdings)
-        .filter_map(|(replacement, holding)| {
-            let threshold = &replacement.score * BigInt::from(SCORE_LEAVE_THRESHOLD_PERCENT)
-                / BigInt::from(100);
-            (holding.score < threshold).then(|| ScoreReplacement {
-                leave_filter: allocated_shards[holding.idx].filter.clone(),
-                join_filter: unallocated_shards[replacement.idx].filter.clone(),
-                leave_score: holding.score.clone(),
-                join_score: replacement.score.clone(),
-            })
+        .map(|holding| Seat {
+            score: holding.score.clone(),
+            class: class_of(holding),
+            renewing: renewing(&allocated_shards[holding.idx].filter),
+        })
+        .collect();
+    let admissions = replacements.iter().map(|replacement| {
+        (
+            &replacement.score * BigInt::from(SCORE_LEAVE_THRESHOLD_PERCENT) / BigInt::from(100),
+            halt_risk_unstaffed(&unallocated_shards[replacement.idx]),
+        )
+    });
+    seats_for_admissions(&seats, admissions)
+        .into_iter()
+        .zip(&replacements)
+        .map(|(seat, replacement)| ScoreReplacement {
+            leave_filter: allocated_shards[holdings[seat].idx].filter.clone(),
+            join_filter: unallocated_shards[replacement.idx].filter.clone(),
+            leave_score: holdings[seat].score.clone(),
+            join_score: replacement.score.clone(),
         })
         .collect()
 }
@@ -825,15 +903,38 @@ pub fn plan_leaves_releasing(
         strategy,
         free_workers,
         min_hold_filters,
+        &|_| false,
         releasable,
         None,
+        &|_| (),
     )
 }
 
 /// [`plan_leaves_releasing`] with the same per-node halt-risk order as
-/// [`plan_and_allocate`].
+/// [`plan_and_allocate`], leaving holdings in `shed_class` order, lowest
+/// class first, then worst-scoring: the score replacements pair their
+/// candidates so ([`plan_score_replacements`]), and the halt-risk swap sheds
+/// so. A node passes what each seat's storage slot earns, the order its
+/// capacity sheds leave seats in.
+///
+/// No holding leaves while `renewing` (its storage renewal is under way).
+/// What leaves in its place:
+/// - For a score replacement, the next holding of its class; one of a higher
+///   class waits until the renewal ends, so a credited seat does not leave
+///   for a better reward in place of a seat with no slot.
+/// - For a halt-risk shard, by replacement or swap, the next holding of any
+///   class: coverage waits neither for a renewal nor for a holding of a
+///   lower class that scores too well to leave.
+///
+/// A score replacement is planned only for the shards the allocator admits
+/// first: none past one no holding scores low enough for. If that one is at
+/// halt risk, the swap sheds for it.
+///
+/// Holdings that could not leave once the renewal ended hold nothing back:
+/// those in `min_hold_filters`, which only the swap may take, and those the
+/// halt-risk shield keeps.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_leaves_releasing_spread(
+pub fn plan_leaves_releasing_spread<K: Ord + std::fmt::Debug>(
     allocated_shards: &[ShardDescriptor],
     unallocated_shards: &[ShardDescriptor],
     difficulty: u64,
@@ -842,15 +943,17 @@ pub fn plan_leaves_releasing_spread(
     strategy: Strategy,
     free_workers: usize,
     min_hold_filters: &std::collections::HashSet<Vec<u8>>,
+    renewing: &dyn Fn(&[u8]) -> bool,
     releasable: &dyn Fn(&[u8]) -> bool,
     spread: Option<&[u8]>,
+    shed_class: &dyn Fn(&[u8]) -> K,
 ) -> LeavePlan {
     if allocated_shards.is_empty() || unallocated_shards.is_empty() {
         return LeavePlan::default();
     }
 
     let basis = pomw_basis(difficulty, world_bytes.try_into().unwrap_or(1), units);
-    let score_replacements = plan_score_replacements_spread(
+    let mut score_replacements = plan_score_replacements_spread(
         allocated_shards,
         unallocated_shards,
         difficulty,
@@ -858,8 +961,14 @@ pub fn plan_leaves_releasing_spread(
         units,
         strategy,
         min_hold_filters,
+        renewing,
         spread,
+        shed_class,
     );
+    // Cut in admission order, before the sort below: a cut in shed order could
+    // drop the leave paired with the shard the allocator admits first and keep
+    // one that scores too well for it.
+    score_replacements.truncate(MAX_PLANNED_LEAVES);
     let score_replacement_filters: std::collections::HashSet<Vec<u8>> = score_replacements
         .iter()
         .map(|replacement| replacement.leave_filter.clone())
@@ -912,16 +1021,26 @@ pub fn plan_leaves_releasing_spread(
 
     // Halt-risk swap picks: when free workers can't cover the waiting
     // halt-risk shards, shed `halt_risk_deficit` of the worst-scoring
-    // healthy (non-shielded) allocations to make room. Sorted worst-first.
+    // healthy (non-shielded) allocations to make room. Sorted by class,
+    // then worst-first.
+    let shed_order = |a: &(Vec<u8>, BigInt), b: &(Vec<u8>, BigInt)| {
+        shed_class(&a.0)
+            .cmp(&shed_class(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    };
     let mut swap_candidates: Vec<(Vec<u8>, BigInt)> = shielded_scores
         .iter()
         .filter(|sc| !score_replacement_filters.contains(&allocated_shards[sc.idx].filter))
-        .filter(|sc| releasable(&allocated_shards[sc.idx].filter))
+        .filter(|sc| {
+            let filter = &allocated_shards[sc.idx].filter;
+            !renewing(filter) && releasable(filter)
+        })
         .map(|sc| (allocated_shards[sc.idx].filter.clone(), sc.score.clone()))
         .collect();
-    swap_candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    swap_candidates.sort_by(shed_order);
 
-    // Union below-threshold + halt-risk swap picks (deduped), worst-first.
+    // Union below-threshold + halt-risk swap picks (deduped), in the same
+    // order.
     let mut combined: Vec<(Vec<u8>, BigInt)> = below_threshold.clone();
     let swap_picks = halt_risk_deficit.min(swap_candidates.len());
     for c in swap_candidates.into_iter().take(swap_picks) {
@@ -929,15 +1048,26 @@ pub fn plan_leaves_releasing_spread(
             combined.push(c);
         }
     }
-    combined.sort_by(|a, b| a.1.cmp(&b.1));
+    combined.sort_by(shed_order);
 
-    let picks: Vec<Vec<u8>> = combined.iter().take(3).map(|(f, _)| f.clone()).collect();
+    let picks: Vec<Vec<u8>> = combined
+        .iter()
+        .take(MAX_PLANNED_LEAVES)
+        .map(|(f, _)| f.clone())
+        .collect();
 
     if !picks.is_empty() {
         let picks_summary: Vec<String> = combined
             .iter()
-            .take(3)
-            .map(|(f, score)| format!("{}:score={}", hex::encode(f), score.to_str_radix(10),))
+            .take(MAX_PLANNED_LEAVES)
+            .map(|(f, score)| {
+                format!(
+                    "{}:score={}:class={:?}",
+                    hex::encode(f),
+                    score.to_str_radix(10),
+                    shed_class(f),
+                )
+            })
             .collect();
         tracing::info!(
             allocated = allocated_shards.len(),
@@ -1136,12 +1266,19 @@ pub fn decide_leaves_against_replacements(
         units,
         strategy,
         0,
+        None,
+        &|_| (),
     )
 }
 
-/// Confirmed departures already supply future capacity for replacement demand.
+/// Confirmed departures already supply future capacity for replacement demand:
+/// the first `reserved_capacity` shards the allocator admits. Pending leaves
+/// are confirmed for the next ones as the plan paired them
+/// ([`plan_leaves_releasing_spread`]): with the allocator's per-node `spread`,
+/// in `shed_class` order, lowest class first, then by score
+/// ([`seats_for_admissions`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decide_leaves_with_reserved_capacity(
+pub(crate) fn decide_leaves_with_reserved_capacity<K: Ord>(
     held: &[ShardDescriptor],
     available: &[ShardDescriptor],
     pending: &[Vec<u8>],
@@ -1150,6 +1287,8 @@ pub(crate) fn decide_leaves_with_reserved_capacity(
     units: u64,
     strategy: Strategy,
     reserved_capacity: usize,
+    spread: Option<&[u8]>,
+    shed_class: &dyn Fn(&[u8]) -> K,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let basis = pomw_basis(difficulty, world_bytes.try_into().unwrap_or(1), units);
     let held_scores: HashMap<&[u8], (&ShardDescriptor, BigInt)> =
@@ -1178,27 +1317,36 @@ pub(crate) fn decide_leaves_with_reserved_capacity(
             Some((*filter, score.clone()))
         })
         .collect();
-    eligible.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-    let mut destinations = score_shards(available, &basis, world_bytes, strategy);
-    destinations.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| available[a.idx].filter.cmp(&available[b.idx].filter))
+    eligible.sort_by(|a, b| {
+        shed_class(a.0)
+            .cmp(&shed_class(b.0))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(b.0))
     });
+    let mut destinations =
+        allocation_ordered_scores(available, &basis, world_bytes, strategy, spread);
     let mut seen_destinations = std::collections::HashSet::new();
     destinations.retain(|s| seen_destinations.insert(available[s.idx].filter.clone()));
-    destinations.truncate(destinations.len().saturating_sub(reserved_capacity));
-    let mut confirmed = std::collections::HashSet::new();
     // One destination supplies one future worker slot, never every holding
-    // below one global-best score. Spend scarce replacements on worst first.
-    for ((filter, score), destination) in eligible.into_iter().zip(destinations) {
-        let threshold =
-            destination.score * BigInt::from(SCORE_DECIDE_THRESHOLD_PERCENT) / BigInt::from(100);
-        if score >= threshold {
-            break;
-        }
-        confirmed.insert(filter.clone());
-    }
+    // below one global-best score.
+    let admissions = destinations.iter().skip(reserved_capacity).map(|d| {
+        (
+            &d.score * BigInt::from(SCORE_DECIDE_THRESHOLD_PERCENT) / BigInt::from(100),
+            halt_risk_unstaffed(&available[d.idx]),
+        )
+    });
+    let seats: Vec<Seat<K>> = eligible
+        .iter()
+        .map(|(filter, score)| Seat {
+            score: score.clone(),
+            class: shed_class(filter),
+            renewing: false,
+        })
+        .collect();
+    let confirmed: std::collections::HashSet<Vec<u8>> = seats_for_admissions(&seats, admissions)
+        .into_iter()
+        .map(|seat| eligible[seat].0.clone())
+        .collect();
     let mut reject = Vec::new();
     let mut confirm = Vec::new();
     let mut ordered: Vec<&Vec<u8>> = pending.into_iter().collect();
@@ -2428,8 +2576,10 @@ mod tests {
                 Strategy::DataGreedy,
                 2,
                 &std::collections::HashSet::new(),
+                &|_| false,
                 &|_| true,
                 Some(&prover),
+                &|_| (),
             )
             .filters;
             assert_eq!(
@@ -2639,6 +2789,597 @@ mod tests {
             &std::collections::HashSet::<Vec<u8>>::new(),
         );
         assert_eq!(filters.len(), 3, "should cap at 3 leave proposals");
+    }
+
+    /// The leaves of a node holding `allocated`, its seats on 0xA1 and 0xA2
+    /// credited and ranked after the others (`shed_class`), sizes as scores.
+    fn leaves_by_class(
+        allocated: &[ShardDescriptor],
+        unallocated: &[ShardDescriptor],
+    ) -> Vec<Vec<u8>> {
+        plan_leaves_releasing_spread(
+            allocated,
+            unallocated,
+            50_000,
+            &BigInt::from(450_000),
+            DEFAULT_UNITS,
+            Strategy::DataGreedy,
+            0,
+            &std::collections::HashSet::new(),
+            &|_| false,
+            &|_| true,
+            None,
+            &|f: &[u8]| matches!(f, [0xA1] | [0xA2]),
+        )
+        .filters
+    }
+
+    /// [`leaves_beside_a_seat_with_no_slot`], that seat's storage renewal
+    /// under way and scoring low enough to leave.
+    fn leaves_beside_a_renewing_seat(active: u64, min_hold: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        leaves_beside_a_seat_with_no_slot(20_000, true, active, min_hold)
+    }
+
+    /// The leaves of a node with a seat with no slot on 0xC1, of `size` and
+    /// perhaps `renewing`, beside a credited seat on 0xA1 and the shard 0xB1
+    /// with `active` provers; its shards release neither seat to a swap.
+    fn leaves_beside_a_seat_with_no_slot(
+        size: u64,
+        renewing: bool,
+        active: u64,
+        min_hold: &[Vec<u8>],
+    ) -> Vec<Vec<u8>> {
+        plan_leaves_releasing_spread(
+            &[
+                make_shard(vec![0xA1], 10_000, 0, 1),
+                make_shard(vec![0xC1], size, 0, 1),
+            ],
+            &[ShardDescriptor {
+                active_count: active,
+                total_active_joining: active,
+                ..make_shard(vec![0xB1], 400_000, 0, 1)
+            }],
+            50_000,
+            &BigInt::from(450_000),
+            DEFAULT_UNITS,
+            Strategy::DataGreedy,
+            0,
+            &min_hold.iter().cloned().collect(),
+            &|f| renewing && f == [0xC1],
+            &|_| false,
+            None,
+            &|f: &[u8]| f == [0xA1],
+        )
+        .filters
+    }
+
+    /// A renewing seat with no slot holds a credited one back from a healthy
+    /// shard, not from one at halt risk: its coverage does not wait.
+    #[test]
+    fn a_renewing_seat_does_not_hold_back_a_halt_risk_replacement() {
+        assert!(
+            leaves_beside_a_renewing_seat(10, &[]).is_empty(),
+            "control: a healthy shard's replacement waits"
+        );
+        let leaves = leaves_beside_a_renewing_seat(1, &[]);
+        println!("REACH halt-risk-replacement");
+        assert_eq!(
+            leaves,
+            vec![vec![0xA1]],
+            "HALT-RISK-WAITED: a halt-risk shard waited for a storage renewal"
+        );
+    }
+
+    /// A seat with no slot that scores too well to leave holds a credited one
+    /// back from a healthy shard, not from one at halt risk.
+    #[test]
+    fn a_seat_that_scores_too_well_does_not_hold_back_a_halt_risk_replacement() {
+        assert!(
+            leaves_beside_a_seat_with_no_slot(200_000, false, 10, &[]).is_empty(),
+            "control: a healthy shard's replacement waits"
+        );
+        let leaves = leaves_beside_a_seat_with_no_slot(200_000, false, 1, &[]);
+        assert_eq!(
+            leaves,
+            vec![vec![0xA1]],
+            "HALT-RISK-CEILING: a halt-risk shard waited for a seat that scores too well"
+        );
+    }
+
+    /// A halt-risk shard no seat scores low enough for keeps a seat from
+    /// leaving for a healthy shard: the freed worker would go to it.
+    #[test]
+    fn a_halt_risk_shard_left_waiting_keeps_a_seat() {
+        let held = [make_shard(vec![0xA1], 30_000, 0, 1)];
+        let healthy = make_shard(vec![0xB1], 400_000, 0, 1);
+        let halt_risk = ShardDescriptor {
+            active_count: 1,
+            total_active_joining: 1,
+            ..make_shard(vec![0xB2], 50_000, 0, 1)
+        };
+        let planned = |beside: &[ShardDescriptor]| {
+            plan_score_replacements(
+                &held,
+                beside,
+                50_000,
+                &BigInt::from(480_000),
+                DEFAULT_UNITS,
+                Strategy::DataGreedy,
+                &std::collections::HashSet::new(),
+            )
+        };
+        let alone = std::slice::from_ref(&healthy);
+        assert_eq!(planned(alone).len(), 1, "control: it leaves");
+        assert!(
+            planned(&[healthy, halt_risk]).is_empty(),
+            "HALT-RISK-KEEPS: a seat left for a shard its worker would not join"
+        );
+    }
+
+    /// A seat with no slot whose leave is pending and scores too well holds a
+    /// credited one's back from a healthy shard, not from one at halt risk.
+    #[test]
+    fn a_pending_leave_that_scores_too_well_does_not_hold_back_a_halt_risk_one() {
+        let held = [
+            make_shard(vec![0xA1], 10_000, 0, 1),
+            make_shard(vec![0xC1], 200_000, 0, 1),
+        ];
+        let confirmed = |active: u64| {
+            decide_leaves_with_reserved_capacity(
+                &held,
+                &[ShardDescriptor {
+                    active_count: active,
+                    total_active_joining: active,
+                    ..make_shard(vec![0xB1], 400_000, 0, 1)
+                }],
+                &[vec![0xA1], vec![0xC1]],
+                50_000,
+                &BigInt::from(610_000),
+                DEFAULT_UNITS,
+                Strategy::DataGreedy,
+                0,
+                None,
+                &|f: &[u8]| f == [0xA1],
+            )
+            .1
+        };
+        assert!(
+            confirmed(10).is_empty(),
+            "control: a leave for a healthy shard waits"
+        );
+        assert_eq!(
+            confirmed(1),
+            vec![vec![0xA1]],
+            "HALT-RISK-CONFIRM: a halt-risk shard waited for a leave that scores too well"
+        );
+    }
+
+    /// One seat of a small case: its score, whether its storage slot is
+    /// credited, whether its renewal is under way.
+    type SmallSeat = (u64, bool, bool);
+
+    /// Every list of one to `max` of `kinds`, in every order.
+    fn lists_up_to<T: Copy>(kinds: &[T], max: usize) -> Vec<Vec<T>> {
+        let mut all = Vec::new();
+        let mut last: Vec<Vec<T>> = vec![Vec::new()];
+        for _ in 0..max {
+            last = last
+                .iter()
+                .flat_map(|list| {
+                    kinds.iter().map(move |kind| {
+                        let mut list = list.clone();
+                        list.push(*kind);
+                        list
+                    })
+                })
+                .collect();
+            all.extend(last.iter().cloned());
+        }
+        all
+    }
+
+    /// Runs `check` on every case of one to three seats and one or two
+    /// shards beside them, at halt risk or not: the seats, their holdings
+    /// and the shards. A shard's threshold is 40,000 or 80,000; a seat scores
+    /// below, between or above them. The number of cases.
+    fn for_each_small_case(
+        renewals: &[bool],
+        check: impl Fn(&[SmallSeat], &[ShardDescriptor], &[ShardDescriptor]),
+    ) -> usize {
+        let mut kinds: Vec<SmallSeat> = Vec::new();
+        for score in [30_000, 60_000, 90_000] {
+            for credited in [false, true] {
+                kinds.extend(renewals.iter().map(|renewing| (score, credited, *renewing)));
+            }
+        }
+        let shard_kinds = [
+            (100_000, false),
+            (100_000, true),
+            (200_000, false),
+            (200_000, true),
+        ];
+        let shard_lists: Vec<Vec<ShardDescriptor>> = lists_up_to(&shard_kinds, 2)
+            .into_iter()
+            .map(|list| {
+                list.into_iter()
+                    .zip(0xB1u8..)
+                    .map(|((size, halt_risk), b)| {
+                        let active = if halt_risk { 1 } else { 10 };
+                        ShardDescriptor {
+                            active_count: active,
+                            total_active_joining: active,
+                            ..make_shard(vec![b], size, 0, 1)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut cases = 0;
+        for seats in lists_up_to(&kinds, 3) {
+            let held: Vec<ShardDescriptor> = seats
+                .iter()
+                .zip(0xA1u8..)
+                .map(|((score, ..), b)| make_shard(vec![b], *score, 0, 1))
+                .collect();
+            for shards in &shard_lists {
+                check(&seats, &held, shards);
+                cases += 1;
+            }
+        }
+        cases
+    }
+
+    /// Whether the seat on `filter`, 0xA1 for the first, is credited.
+    fn small_seat_credited(seats: &[SmallSeat], filter: &[u8]) -> bool {
+        seats[usize::from(filter[0] - 0xA1)].1
+    }
+
+    /// Prover addresses for the small cases; their spreads put 0xB1 before
+    /// 0xB2 for some and after it for others.
+    fn small_case_provers() -> Vec<[u8; 32]> {
+        use sha2::Digest;
+        let provers: Vec<[u8; 32]> = (0u8..6).map(|b| [b; 32]).collect();
+        let firsts: std::collections::HashSet<bool> = provers
+            .iter()
+            .map(|prover| {
+                let rank = |b: u8| sha2::Sha256::digest([&prover[..], &[b]].concat());
+                rank(0xB1) < rank(0xB2)
+            })
+            .collect();
+        assert_eq!(firsts.len(), 2, "exercise both spread orders");
+        provers
+    }
+
+    /// The shards `plan_and_allocate` joins with `workers` free, in order.
+    fn joined_with<'a>(
+        shards: &'a [ShardDescriptor],
+        workers: usize,
+        prover: &[u8],
+    ) -> Vec<&'a ShardDescriptor> {
+        let workers: Vec<u32> = (0..workers as u32).collect();
+        plan_and_allocate(
+            shards,
+            50_000,
+            &BigInt::from(1_000_000),
+            DEFAULT_UNITS,
+            &workers,
+            workers.len(),
+            Strategy::DataGreedy,
+            Some(prover),
+        )
+        .iter()
+        .map(|p| shards.iter().find(|d| d.filter == p.filter).unwrap())
+        .collect()
+    }
+
+    /// The halt-risk shards score order alone (the lowest seat to the first
+    /// shard admitted, and so on) staffs before the first it cannot.
+    fn due_by_score<'a>(
+        mut scores: Vec<u64>,
+        admitted: &[&'a ShardDescriptor],
+    ) -> Vec<&'a ShardDescriptor> {
+        scores.sort_unstable();
+        scores
+            .iter()
+            .zip(admitted)
+            .take_while(|(score, d)| **score * 100 < d.size * 40)
+            .map(|(_, d)| *d)
+            .filter(|d| halt_risk_unstaffed(d))
+            .collect()
+    }
+
+    /// The plan, over every small case and several provers: the shards its
+    /// leaves are for are the ones `plan_and_allocate` joins with the workers
+    /// they free, each halt-risk shard due by score is staffed, and no
+    /// credited seat leaves for another shard while a seat with no slot stays.
+    /// With no free worker, the swap sheds for every halt-risk shard.
+    #[test]
+    fn every_small_plan_staffs_halt_risk_and_keeps_credited_seats() {
+        let world = BigInt::from(1_000_000);
+        let no_hold = std::collections::HashSet::new();
+        for prover in small_case_provers() {
+            let cases = for_each_small_case(&[false, true], |seats, held, shards| {
+                let renewing = |f: &[u8]| seats[usize::from(f[0] - 0xA1)].2;
+                let credited = |f: &[u8]| small_seat_credited(seats, f);
+                let planned = plan_score_replacements_spread(
+                    held,
+                    shards,
+                    50_000,
+                    &world,
+                    DEFAULT_UNITS,
+                    Strategy::DataGreedy,
+                    &no_hold,
+                    &renewing,
+                    Some(&prover),
+                    &credited,
+                );
+                let joined: Vec<&Vec<u8>> = joined_with(shards, planned.len(), &prover)
+                    .iter()
+                    .map(|d| &d.filter)
+                    .collect();
+                let planned_for: Vec<&Vec<u8>> = planned.iter().map(|p| &p.join_filter).collect();
+                assert_eq!(
+                    planned_for, joined,
+                    "SMALL-PLAN-ADMISSION: the freed workers join other shards: {seats:?} \
+                     {shards:?} {planned:?}"
+                );
+                let free_scores = seats.iter().filter(|s| !s.2).map(|s| s.0).collect();
+                for shard in due_by_score(free_scores, &joined_with(shards, 2, &prover)) {
+                    assert!(
+                        planned_for.contains(&&shard.filter),
+                        "SMALL-PLAN-COVERAGE: {:?} waits: {seats:?} {shards:?} {planned:?}",
+                        shard.filter
+                    );
+                }
+                let leaves: std::collections::HashSet<&Vec<u8>> =
+                    planned.iter().map(|p| &p.leave_filter).collect();
+                assert_eq!(leaves.len(), planned.len(), "one seat per shard");
+                assert!(
+                    !leaves.iter().any(|f| renewing(f)),
+                    "a renewing seat left: {seats:?} {planned:?}"
+                );
+                let no_slot_stays = held
+                    .iter()
+                    .any(|d| !credited(&d.filter) && !leaves.contains(&d.filter));
+                for p in &planned {
+                    let shard = shards.iter().find(|d| d.filter == p.join_filter).unwrap();
+                    assert!(
+                        p.leave_score.clone() * 100 < p.join_score.clone() * 40,
+                        "a leave for no better shard: {seats:?} {planned:?}"
+                    );
+                    assert!(
+                        halt_risk_unstaffed(shard) || !credited(&p.leave_filter) || !no_slot_stays,
+                        "SMALL-PLAN-SLOT: a credited seat left: {seats:?} {shards:?} {planned:?}"
+                    );
+                }
+                let leaving = |free_workers: usize| {
+                    plan_leaves_releasing_spread(
+                        held,
+                        shards,
+                        50_000,
+                        &world,
+                        DEFAULT_UNITS,
+                        Strategy::DataGreedy,
+                        free_workers,
+                        &no_hold,
+                        &renewing,
+                        &|_| true,
+                        Some(&prover),
+                        &credited,
+                    )
+                    .filters
+                };
+                let without_swap = leaving(2);
+                assert_eq!(
+                    without_swap
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>(),
+                    leaves,
+                    "the plan proposes its pairs and nothing else"
+                );
+                let halt_risk = shards.iter().filter(|d| halt_risk_unstaffed(d)).count();
+                let free = seats.iter().filter(|s| !s.2).count();
+                assert!(
+                    leaving(0).len() >= halt_risk.min(free),
+                    "SMALL-PLAN-SWAP: a halt-risk shard gets no worker: {seats:?} {shards:?}"
+                );
+            });
+            assert_eq!(cases, (12 + 12 * 12 + 12 * 12 * 12) * (4 + 4 * 4));
+        }
+    }
+
+    /// The confirm boundary, over every small case with all leaves pending
+    /// and several provers: the confirmed leaves fit the shards
+    /// `plan_and_allocate` joins with the workers they free, staff each
+    /// halt-risk shard due by score, and no credited seat leaves for another
+    /// shard while a seat with no slot stays.
+    #[test]
+    fn every_small_confirm_staffs_halt_risk_and_keeps_credited_seats() {
+        for prover in small_case_provers() {
+            let cases = for_each_small_case(&[false], |seats, held, shards| {
+                let pending: Vec<Vec<u8>> = held.iter().map(|d| d.filter.clone()).collect();
+                let (_, confirmed) = decide_leaves_with_reserved_capacity(
+                    held,
+                    shards,
+                    &pending,
+                    50_000,
+                    &BigInt::from(1_000_000),
+                    DEFAULT_UNITS,
+                    Strategy::DataGreedy,
+                    0,
+                    Some(&prover),
+                    &|f: &[u8]| small_seat_credited(seats, f),
+                );
+                let joined = joined_with(shards, confirmed.len(), &prover);
+                assert_eq!(joined.len(), confirmed.len(), "one shard per leave");
+                let no_slot_stays = pending
+                    .iter()
+                    .any(|f| !small_seat_credited(seats, f) && !confirmed.contains(f));
+                // The boundary returns the leaves, not their shards: some way
+                // to give each its own shard must meet the rule.
+                let fits = |f: &Vec<u8>, d: &ShardDescriptor| {
+                    seats[usize::from(f[0] - 0xA1)].0 * 100 < d.size * 40
+                        && (halt_risk_unstaffed(d)
+                            || !small_seat_credited(seats, f)
+                            || !no_slot_stays)
+                };
+                assert!(
+                    confirmed.iter().zip(&joined).all(|(f, d)| fits(f, d))
+                        || confirmed.iter().rev().zip(&joined).all(|(f, d)| fits(f, d)),
+                    "SMALL-CONFIRM-ADMISSION: {seats:?} {shards:?} confirmed {confirmed:?}"
+                );
+                let scores = seats.iter().map(|s| s.0).collect();
+                for shard in due_by_score(scores, &joined_with(shards, 2, &prover)) {
+                    assert!(
+                        joined.iter().any(|d| d.filter == shard.filter),
+                        "SMALL-CONFIRM-COVERAGE: {:?} waits: {seats:?} {shards:?} {confirmed:?}",
+                        shard.filter
+                    );
+                }
+            });
+            assert_eq!(cases, (6 + 6 * 6 + 6 * 6 * 6) * (4 + 4 * 4));
+        }
+    }
+
+    /// Past the cap of three, the leaves kept are those for the shards joined
+    /// first. The first, small and at halt risk, has only the credited seat
+    /// 0xA1 below its threshold; kept in shed order, the seats with no slot
+    /// left, one of them for that shard.
+    #[test]
+    fn the_leave_cap_keeps_the_leaves_for_the_shards_joined_first() {
+        let allocated = [
+            make_shard(vec![0xA1], 10_000, 0, 1),
+            make_shard(vec![0xC1], 30_000, 0, 1),
+            make_shard(vec![0xC2], 31_000, 0, 1),
+            make_shard(vec![0xC3], 32_000, 0, 1),
+        ];
+        let mut unallocated: Vec<ShardDescriptor> = (0xB2..=0xB4u8)
+            .map(|b| make_shard(vec![b], 100_000, 0, 1))
+            .collect();
+        unallocated.push(ShardDescriptor {
+            active_count: 1,
+            total_active_joining: 1,
+            ..make_shard(vec![0xB1], 50_000, 0, 1)
+        });
+        // One free worker, so no swap sheds for the halt-risk shard.
+        let leaves = plan_leaves_releasing_spread(
+            &allocated,
+            &unallocated,
+            50_000,
+            &BigInt::from(500_000),
+            DEFAULT_UNITS,
+            Strategy::DataGreedy,
+            1,
+            &std::collections::HashSet::new(),
+            &|_| false,
+            &|_| true,
+            None,
+            &|f: &[u8]| f == [0xA1],
+        )
+        .filters;
+        assert_eq!(
+            leaves,
+            vec![vec![0xC1], vec![0xC2], vec![0xA1]],
+            "CAP-ADMISSION: the cap dropped the leave for the shard joined first"
+        );
+    }
+
+    /// A worker already departing joins the first shard admitted, so a
+    /// pending leave is decided against the next one.
+    #[test]
+    fn a_confirmed_departure_takes_the_first_shard_admitted() {
+        let held = [make_shard(vec![0xA1], 50_000, 0, 1)];
+        let available = [
+            make_shard(vec![0xB1], 200_000, 0, 1),
+            make_shard(vec![0xB2], 100_000, 0, 1),
+        ];
+        let confirmed = |reserved: usize| {
+            decide_leaves_with_reserved_capacity(
+                &held,
+                &available,
+                &[vec![0xA1]],
+                50_000,
+                &BigInt::from(400_000),
+                DEFAULT_UNITS,
+                Strategy::DataGreedy,
+                reserved,
+                None,
+                &|_| (),
+            )
+            .1
+        };
+        assert_eq!(confirmed(0), vec![vec![0xA1]], "control: it leaves");
+        assert!(
+            confirmed(1).is_empty(),
+            "RESERVED-FIRST: a seat left for a shard another worker joins"
+        );
+    }
+
+    /// A seat under its minimum hold could not leave once its renewal ended,
+    /// so a replacement does not wait for it.
+    #[test]
+    fn a_renewing_seat_under_its_minimum_hold_holds_nothing_back() {
+        let leaves = leaves_beside_a_renewing_seat(10, &[vec![0xC1]]);
+        println!("REACH min-hold");
+        assert_eq!(
+            leaves,
+            vec![vec![0xA1]],
+            "MIN-HOLD-WAITED: a replacement waited for a seat that may not leave"
+        );
+    }
+
+    /// A holding that scores too well for its candidate stands for its
+    /// class: a later, weaker candidate is not paired with a credited seat
+    /// while the seat with no slot stays.
+    #[test]
+    fn a_replacement_passes_over_a_credited_seat_once_a_lower_class_scores_too_well() {
+        let allocated = vec![
+            make_shard(vec![0xA1], 10_000, 0, 1),
+            make_shard(vec![0xC1], 50_000, 0, 1),
+        ];
+        let unallocated = vec![
+            make_shard(vec![0xB1], 100_000, 0, 1),
+            make_shard(vec![0xB2], 90_000, 0, 1),
+        ];
+        let unclassed = plan_leaves(
+            &allocated,
+            &unallocated,
+            50_000,
+            &BigInt::from(450_000),
+            DEFAULT_UNITS,
+            Strategy::DataGreedy,
+            0,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(unclassed, vec![vec![0xA1]], "control: worst first");
+        let leaves = leaves_by_class(&allocated, &unallocated);
+        println!("REACH ceiling");
+        assert!(
+            leaves.is_empty(),
+            "CEILING: a credited seat left while one with no slot stays: {leaves:?}"
+        );
+    }
+
+    /// Past the cap of three, the leaves kept are the lowest class first, as
+    /// the replacements paired them, not the worst-scoring.
+    #[test]
+    fn the_leave_cap_keeps_the_lowest_class_first() {
+        let allocated = vec![
+            make_shard(vec![0xA1], 1_000, 0, 1),
+            make_shard(vec![0xA2], 2_000, 0, 1),
+            make_shard(vec![0xC1], 10_000, 0, 1),
+            make_shard(vec![0xC2], 12_000, 0, 1),
+        ];
+        let unallocated: Vec<ShardDescriptor> = (0xB1..=0xB4u8)
+            .map(|b| make_shard(vec![b], 100_000, 0, 1))
+            .collect();
+        let leaves = leaves_by_class(&allocated, &unallocated);
+        println!("REACH cap-class");
+        assert_eq!(
+            leaves,
+            vec![vec![0xC1], vec![0xC2], vec![0xA1]],
+            "CAP-CLASS: the cap kept a credited seat over one with no slot"
+        );
     }
 
     #[test]

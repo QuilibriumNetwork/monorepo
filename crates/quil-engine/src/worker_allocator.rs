@@ -508,6 +508,9 @@ pub struct AllocationPriorityEntry {
     /// active provers. Keeping a worker on it is worth more than any
     /// reward difference, so it forms a strictly higher tier.
     pub halt_risk: bool,
+    /// What the seat's storage slot earns, higher earning more: the rank
+    /// the lifecycle's capacity sheds leave seats by, lowest first.
+    pub slot_rank: u8,
     /// Expected-reward score under the node's configured strategy.
     pub score: BigInt,
     pub evidence: Option<AllocationPriorityEvidence>,
@@ -583,32 +586,51 @@ struct AllocationPriority {
     entries: HashMap<Vec<u8>, AllocationPriorityEntry>,
 }
 
-/// Sort key for one filter. Tier 2 = halt-risk, tier 1 = scored,
-/// tier 0 = absent from the snapshot (a size-0 shard, or one the
-/// lifecycle had no data for). Ordering is by tier then score, both
-/// descending, with the filter bytes as a deterministic tie-break.
+/// Sort key for one filter, its fields compared in order, higher kept
+/// first. Binding and the surplus review share it, so the review never
+/// prefers a seat that binding passed over. Callers break ties by the filter
+/// bytes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PriorityKey {
+    /// 2 = halt-risk, 1 = scored, 0 = absent from the snapshot (a size-0
+    /// shard, or one the lifecycle had no data for).
+    tier: u8,
+    /// `AllocationPriorityEntry::slot_rank`: a credited seat comes before
+    /// one with no slot that scores higher, as the sheds keep them.
+    slot_rank: u8,
+    score: BigInt,
+}
+
 fn priority_key(
     priority: &HashMap<Vec<u8>, AllocationPriorityEntry>,
     filter: &[u8],
-) -> (u8, BigInt) {
+) -> PriorityKey {
     match priority.get(filter) {
-        Some(e) if e.halt_risk => (2, e.score.clone()),
-        Some(e) => (1, e.score.clone()),
-        None => (0, BigInt::from(0)),
+        Some(e) => PriorityKey {
+            tier: if e.halt_risk { 2 } else { 1 },
+            slot_rank: e.slot_rank,
+            score: e.score.clone(),
+        },
+        None => PriorityKey {
+            tier: 0,
+            slot_rank: 0,
+            score: BigInt::from(0),
+        },
     }
 }
 
 /// Whether a priority gap warrants a diagnostic replacement review.
-/// This never authorizes transferring a serving worker: a tier or score
-/// improvement cannot change the source shard's committee membership.
-fn replacement_priority_gap(challenger: &(u8, BigInt), holder: &(u8, BigInt)) -> bool {
-    if challenger.0 != holder.0 {
-        return challenger.0 > holder.0;
+/// This never authorizes transferring a serving worker: a tier, slot or
+/// score improvement cannot change the source shard's committee membership.
+fn replacement_priority_gap(challenger: &PriorityKey, holder: &PriorityKey) -> bool {
+    let rank = |key: &PriorityKey| (key.tier, key.slot_rank);
+    if rank(challenger) != rank(holder) {
+        return rank(challenger) > rank(holder);
     }
-    if challenger.1 <= holder.1 {
+    if challenger.score <= holder.score {
         return false;
     }
-    &challenger.1 * BigInt::from(100u64) >= &holder.1 * BigInt::from(REBIND_MARGIN_PERCENT)
+    &challenger.score * BigInt::from(100u64) >= &holder.score * BigInt::from(REBIND_MARGIN_PERCENT)
 }
 
 /// Whether the lifecycle's ranking can be acted on this reconcile.
@@ -2478,16 +2500,31 @@ impl WorkerAllocator {
         &self,
         frame_number: u64,
         entries: Vec<(Vec<u8>, bool, BigInt)>,
+        evidence: HashMap<Vec<u8>, AllocationPriorityEvidence>,
+    ) {
+        self.publish_allocation_priority_ranked(frame_number, entries, evidence, HashMap::new());
+    }
+
+    /// As [`Self::publish_allocation_priority_with_evidence`], with each
+    /// seat's storage slot rank (`AllocationPriorityEntry::slot_rank`); a
+    /// filter absent from `slot_ranks` ranks 0.
+    pub fn publish_allocation_priority_ranked(
+        &self,
+        frame_number: u64,
+        entries: Vec<(Vec<u8>, bool, BigInt)>,
         mut evidence: HashMap<Vec<u8>, AllocationPriorityEvidence>,
+        slot_ranks: HashMap<Vec<u8>, u8>,
     ) {
         let entries = entries
             .into_iter()
             .map(|(filter, halt_risk, score)| {
                 let evidence = evidence.remove(&filter);
+                let slot_rank = slot_ranks.get(&filter).copied().unwrap_or(0);
                 (
                     filter,
                     AllocationPriorityEntry {
                         halt_risk,
+                        slot_rank,
                         score,
                         evidence,
                     },
@@ -3347,8 +3384,7 @@ impl WorkerAllocator {
                 if let Some(priority) = priority.as_ref() {
                     let ka = priority_key(priority, &a.confirmation_filter);
                     let kb = priority_key(priority, &b.confirmation_filter);
-                    kb.0.cmp(&ka.0)
-                        .then_with(|| kb.1.cmp(&ka.1))
+                    kb.cmp(&ka)
                         .then_with(|| a.confirmation_filter.cmp(&b.confirmation_filter))
                 } else {
                     std::cmp::Ordering::Equal
@@ -3636,19 +3672,12 @@ impl WorkerAllocator {
         };
 
         // Best unbound first.
-        let mut challengers: Vec<(u8, BigInt, Vec<u8>)> = orphans
+        let mut challengers: Vec<(PriorityKey, Vec<u8>)> = orphans
             .iter()
             .filter(|(f, _)| steady(f))
-            .map(|(f, _)| {
-                let (tier, score) = priority_key(priority, f);
-                (tier, score, f.clone())
-            })
+            .map(|(f, _)| (priority_key(priority, f), f.clone()))
             .collect();
-        challengers.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
+        challengers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         if challengers.is_empty() {
             self.log_rebind_outcome(
                 frame_number,
@@ -3662,7 +3691,7 @@ impl WorkerAllocator {
         }
 
         // Worst bound first.
-        let mut holders: Vec<(u8, BigInt, u32, Vec<u8>)> = self
+        let mut holders: Vec<(PriorityKey, u32, Vec<u8>)> = self
             .worker_manager
             .range_workers()?
             .into_iter()
@@ -3672,16 +3701,9 @@ impl WorkerAllocator {
                     && w.pending_filter_frame == 0
                     && steady(&w.filter)
             })
-            .map(|w| {
-                let (tier, score) = priority_key(priority, &w.filter);
-                (tier, score, w.core_id, w.filter)
-            })
+            .map(|w| (priority_key(priority, &w.filter), w.core_id, w.filter))
             .collect();
-        holders.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.3.cmp(&b.3))
-        });
+        holders.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
         if holders.is_empty() {
             self.log_rebind_outcome(
                 frame_number,
@@ -3693,8 +3715,8 @@ impl WorkerAllocator {
 
         // Captured before the vectors are consumed, so the telemetry can
         // show the gap that was or wasn't cleared.
-        let best_challenger = (challengers[0].0, challengers[0].1.clone());
-        let worst_holder = (holders[0].0, holders[0].1.clone());
+        let best_challenger = challengers[0].0.clone();
+        let worst_holder = holders[0].0.clone();
         let challenger_count = challengers.len();
         let holder_count = holders.len();
 
@@ -3702,26 +3724,26 @@ impl WorkerAllocator {
         // favorable holding was chosen instead of a lower displayed estimate.
         let include_inputs = tracing::enabled!(tracing::Level::INFO)
             && replacement_priority_gap(&best_challenger, &worst_holder);
-        let candidate_inputs: Vec<_> = challengers.iter().filter(|_| include_inputs).map(|(tier, score, filter)|
-            serde_json::json!({"filter": hex::encode(filter), "tier": tier,
-                "score": score.to_string(), "ranking": priority.get(filter).and_then(|p| p.evidence.as_ref())})).collect();
+        let candidate_inputs: Vec<_> = challengers.iter().filter(|_| include_inputs).map(|(key, filter)|
+            serde_json::json!({"filter": hex::encode(filter), "tier": key.tier, "slot_rank": key.slot_rank,
+                "score": key.score.to_string(), "ranking": priority.get(filter).and_then(|p| p.evidence.as_ref())})).collect();
         let holder_inputs: Vec<_> = holders
             .iter()
             .filter(|_| include_inputs)
-            .map(|(tier, score, core_id, filter)| {
+            .map(|(key, core_id, filter)| {
                 serde_json::json!({"filter": hex::encode(filter), "worker": core_id,
-                "tier": tier, "score": score.to_string(),
+                "tier": key.tier, "slot_rank": key.slot_rank, "score": key.score.to_string(),
                 "ranking": priority.get(filter).and_then(|p| p.evidence.as_ref())})
             })
             .collect();
         let mut deferred = 0usize;
-        for ((c_tier, c_score, c_filter), (h_tier, h_score, core_id, h_filter)) in
-            challengers.into_iter().zip(holders.into_iter())
+        for ((candidate, c_filter), (retained, core_id, h_filter)) in
+            challengers.into_iter().zip(holders)
         {
             if deferred == MAX_DEFERRED_REPLACEMENTS_PER_REVIEW {
                 break;
             }
-            if !replacement_priority_gap(&(c_tier, c_score.clone()), &(h_tier, h_score.clone())) {
+            if !replacement_priority_gap(&candidate, &retained) {
                 // Both lists are sorted, so once the best remaining
                 // challenger cannot displace the worst remaining
                 // holder, no later pair can either.
@@ -3742,11 +3764,13 @@ impl WorkerAllocator {
                 destination_epoch = ?alloc_by_filter.get(&c_filter).map(|a| a.epoch),
                 core_id,
                 retained_filter = hex::encode(&h_filter),
-                retained_tier = h_tier,
-                retained_score = %h_score,
+                retained_tier = retained.tier,
+                retained_slot_rank = retained.slot_rank,
+                retained_score = %retained.score,
                 candidate_filter = hex::encode(&c_filter),
-                candidate_tier = c_tier,
-                candidate_score = %c_score,
+                candidate_tier = candidate.tier,
+                candidate_slot_rank = candidate.slot_rank,
+                candidate_score = %candidate.score,
                 frame_number,
                 "priority replacement deferred: the source allocation retains its worker until effective departure"
             );
@@ -3768,11 +3792,13 @@ impl WorkerAllocator {
                 frame_number,
                 RebindOutcome::BelowMargin,
                 &format!(
-                    "best unbound (tier {}, score {}) does not clear                      {REBIND_MARGIN_PERCENT}% of worst bound (tier {}, score                      {}); {challenger_count} candidate(s), {holder_count}                      serving worker(s)",
-                    best_challenger.0,
-                    best_challenger.1,
-                    worst_holder.0,
-                    worst_holder.1,
+                    "best unbound (tier {}, slot rank {}, score {}) does not clear                      {REBIND_MARGIN_PERCENT}% of worst bound (tier {}, slot rank {}, score                      {}); {challenger_count} candidate(s), {holder_count}                      serving worker(s)",
+                    best_challenger.tier,
+                    best_challenger.slot_rank,
+                    best_challenger.score,
+                    worst_holder.tier,
+                    worst_holder.slot_rank,
+                    worst_holder.score,
                 ),
             );
         }
@@ -7371,6 +7397,58 @@ mod tests {
             bound_filters(&wm),
             vec![filters[2].clone()],
             "the only worker must run the highest-scoring allocation"
+        );
+    }
+
+    /// Below halt risk, a worker binds seats in the order the sheds keep
+    /// them: a credited seat before one with no slot that scores higher. The
+    /// surplus review ranks them the same way, so it defers no replacement
+    /// of the seat just bound.
+    #[test]
+    fn surplus_binds_a_credited_seat_before_a_higher_scoring_one() {
+        let bound = |ranked: bool| {
+            let wm = Arc::new(MockWorkerManager::new());
+            wm.allocate_worker(1, &[]).unwrap();
+            let frame = 10_000u64;
+            let filters = vec![vec![0x01; 32], vec![0x02; 32]];
+            let reg = Arc::new(TestProverRegistry::with_prover(prover_with_active(
+                &filters, frame,
+            )));
+            let alloc = WorkerAllocator::new(wm.clone(), reg, vec![0xAAu8; 32]);
+            let slot_ranks = if ranked {
+                HashMap::from([(filters[0].clone(), 2), (filters[1].clone(), 0)])
+            } else {
+                HashMap::new()
+            };
+            alloc.publish_allocation_priority_ranked(
+                frame,
+                vec![
+                    (filters[0].clone(), false, BigInt::from(100)),
+                    (filters[1].clone(), false, BigInt::from(900)),
+                ],
+                HashMap::new(),
+                slot_ranks,
+            );
+            let mut logged = reconcile_logged(&alloc, frame);
+            logged += &reconcile_logged(&alloc, frame + 1);
+            let reviewed = alloc
+                .last_priority_review_frame
+                .load(std::sync::atomic::Ordering::Relaxed);
+            (bound_filters(&wm), filters, reviewed, logged)
+        };
+        let (unranked, filters, ..) = bound(false);
+        assert_eq!(unranked, vec![filters[1].clone()], "control: by score");
+        let (ranked, filters, reviewed, logged) = bound(true);
+        println!("REACH bind-tier");
+        assert_eq!(
+            ranked,
+            vec![filters[0].clone()],
+            "BIND-TIER: the credited seat binds before the one with no slot"
+        );
+        println!("REACH review-tier");
+        assert!(
+            reviewed == 0 && !logged.contains("priority replacement deferred"),
+            "REVIEW-TIER: the review would replace the credited seat just bound: {logged}"
         );
     }
 
