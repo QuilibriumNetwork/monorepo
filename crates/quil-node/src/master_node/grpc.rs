@@ -2659,7 +2659,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     running_compactions = health.running_compactions,
                     write_stopped = health.write_stopped,
                     delayed_write_rate = health.delayed_write_rate,
-                    block_cache_mb = health.block_cache >> 20,
+                    block_cache_mb = health.block_cache.map(|bytes| bytes >> 20),
                     block_cache_capacity_mb = health.block_cache_capacity >> 20,
                     rocksdb_snapshots = health.snapshots.count,
                     oldest_snapshot_age_secs = health.snapshots.oldest_age_secs,

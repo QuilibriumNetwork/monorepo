@@ -61,6 +61,18 @@ pub fn bucket(size: u64) -> usize {
         .unwrap_or(0)
 }
 
+/// The oversize arena's index as jemalloc 5.3 reserves it at start
+/// (`arena_init_huge`): the automatic arena count `opt.narenas`, which
+/// per-CPU arenas raise to their CPU limit before it is copied, capped
+/// at `MALLOCX_ARENA_LIMIT - 1`. With an `opt.oversize_threshold` of 0
+/// (jemalloc's value when the threshold is off or out of range) there
+/// is none, and a manual arena may hold that index.
+pub fn oversize_arena(auto_arenas: usize, oversize_threshold: usize) -> Option<usize> {
+    /// `MALLOCX_ARENA_LIMIT - 1`: jemalloc's cap on automatic arenas.
+    const AUTO_ARENAS_MAX: usize = (1 << 12) - 2;
+    (oversize_threshold != 0).then_some(auto_arenas.min(AUTO_ARENAS_MAX))
+}
+
 /// Whether a line is due: the first one, then one per [`INTERVAL`].
 pub fn due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= INTERVAL)
@@ -127,7 +139,7 @@ pub fn log(b: &RetainedBreakdown, previous: &[LargeClass], since: Option<Duratio
         arenas = b.arenas,
         top_arenas_retained_mb = %fmt_top(&b.top),
         oversize_arena = b.oversize.map(|(arena, _)| arena),
-        oversize_retained_mb = b.oversize.map(|(_, bytes)| fmt_mb(bytes)),
+        oversize_retained_mb = crate::mem_stats::mb_field(b.oversize.map(|(_, bytes)| bytes)),
         retained_extents = %fmt_extents(&b.extents),
         large_allocs = %fmt_large(&b.large, previous),
         since_secs = since.map(|d| d.as_secs()),
@@ -152,7 +164,7 @@ pub fn sample() -> Option<RetainedBreakdown> {
     use crate::mem_stats::ARENAS_ALL;
     tikv_jemalloc_ctl::epoch::advance().ok()?;
     let narenas = read::<u32>("arenas.narenas")? as usize;
-    let auto_arenas = read::<u32>("opt.narenas")? as usize;
+    let oversize = read::<u32>("opt.narenas").zip(read::<usize>("opt.oversize_threshold"));
     let nlextents = read::<u32>("arenas.nlextents")? as usize;
     let lextent = |k: usize| read::<usize>(&format!("arenas.lextent.{k}.size")).map(|s| s as u64);
     let mut b = RetainedBreakdown::default();
@@ -166,8 +178,9 @@ pub fn sample() -> Option<RetainedBreakdown> {
         })
         .collect();
     b.arenas = retained.len();
-    // The oversize arena comes right after the automatic ones.
-    b.oversize = retained.iter().copied().find(|(i, _)| *i == auto_arenas);
+    b.oversize = oversize
+        .and_then(|(auto, threshold)| oversize_arena(auto as usize, threshold))
+        .and_then(|arena| retained.iter().copied().find(|(i, _)| *i == arena));
     retained.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
     retained.truncate(TOP_ARENAS);
     b.top = retained;
@@ -187,18 +200,22 @@ pub fn sample() -> Option<RetainedBreakdown> {
         slot.0 += count as u64;
         slot.1 += bytes as u64;
     }
+    // A class whose read fails is left out; the rest of the line stays.
     for k in 0..nlextents {
-        let size = lextent(k)?;
+        let Some(size) = lextent(k) else { continue };
         if size < LARGE_FLOOR {
             continue;
         }
-        let nmalloc = read::<u64>(&format!("stats.arenas.{ARENAS_ALL}.lextents.{k}.nmalloc"))?;
+        let at = |field: &str| format!("stats.arenas.{ARENAS_ALL}.lextents.{k}.{field}");
+        let (Some(nmalloc), Some(live)) = (
+            read::<u64>(&at("nmalloc")),
+            read::<usize>(&at("curlextents")),
+        ) else {
+            continue;
+        };
         if nmalloc == 0 {
             continue;
         }
-        let live = read::<usize>(&format!(
-            "stats.arenas.{ARENAS_ALL}.lextents.{k}.curlextents"
-        ))?;
         b.large.push(LargeClass {
             size,
             nmalloc,
@@ -261,6 +278,15 @@ mod tests {
             "too_soon_due"
         );
         assert!(due(Some(t0), t0 + INTERVAL), "interval_not_due");
+    }
+
+    /// The oversize arena follows the automatic ones, within jemalloc's
+    /// arena cap, and does not exist with the threshold off.
+    #[test]
+    fn the_oversize_arena_follows_the_automatic_ones() {
+        assert_eq!(oversize_arena(8, 8 << 20), Some(8), "default_index");
+        assert_eq!(oversize_arena(5000, 8 << 20), Some(4094), "cap_ignored");
+        assert_eq!(oversize_arena(8, 0), None, "disabled_arena_named");
     }
 
     /// Extents count under the bucket their size reaches.
@@ -341,6 +367,9 @@ mod tests {
 
     /// In this process: allocations of 12 MiB, freed and purged, show
     /// in the oversize arena's retained bytes and in their size class.
+    /// Linux only: jemalloc's `opt.retain` is off by default on macOS,
+    /// which unmaps the freed space instead.
+    #[cfg(target_os = "linux")]
     #[test]
     fn freed_large_allocations_show_in_the_breakdown() {
         const N: usize = 6;
