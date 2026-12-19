@@ -4829,7 +4829,6 @@ impl StorageEpochCheck {
             shard.to_vec(),
             quil_store::replica_store::ReplicaStore::new(kv),
         );
-        let replicas_for_hold = replicas.clone();
         let crdt = self.hypergraph.clone();
         // This seat's part of the member's epoch proof goes to the node, which
         // proves it with the member's other seats (`storage_epoch_batch`),
@@ -4854,21 +4853,32 @@ impl StorageEpochCheck {
         let has_seal = seal.is_some();
         let settle_inputs_present = settle.is_some();
         let settle_alone = attempt > 1 || closing || resend || due.is_some_and(|due| due.alone);
-        if closing && settle_inputs_present && !resend {
+        // The node's collection waits only for what goes in it: not for a
+        // settlement sent alone.
+        let jobs =
+            crate::storage_epoch_batch::part_jobs(has_seal, settle_inputs_present, settle_alone);
+        // A settlement sent alone that failed on a replica its store does
+        // not hold, unchanged since, would fail again (2026-12-02: one
+        // seat's warned every few frames for hours). The one place whether
+        // a part is held is decided, before it is warned of or noted as
+        // sent: a held part is neither. Its lines say what `held` is.
+        let sent_alone =
+            |part: &crate::storage_epoch_batch::PartJob| !part.seals && !part.announced;
+        let settle_held = jobs.iter().any(sent_alone)
+            && crate::storage_snapshot::settlement_held_for_replica(
+                &replicas, &member, shard, epoch,
+            );
+        if closing && settle_inputs_present && !resend && !settle_held {
             warn!(epoch, attempt, global_frame = global_frame_number, window_end = until,
                 frames_left = until.saturating_sub(global_frame_number), filter = %hex::encode(shard),
                 "storage settlement not recorded near its window's end: sending it alone, apart from its seal. This node's storage \
                  work held it (a seal still being prepared, a restart, or the node waiting for another seat's part), or GLOBAL has \
                  not applied the part sent; GLOBAL withholds the member's storage share (before epoch 1342: kicks it) if none lands by the window's end");
         }
-        // The node's collection waits only for what goes in it: not for a
-        // settlement sent alone.
-        let jobs =
-            crate::storage_epoch_batch::part_jobs(has_seal, settle_inputs_present, settle_alone);
         for part in jobs.iter().filter(|part| part.announced) {
             announce(part.seals, part.settles);
         }
-        if settle_inputs_present {
+        if settle_inputs_present && !settle_held {
             crate::storage_epoch_batch::note_settlement_asked(
                 &member,
                 shard,
@@ -5087,20 +5097,8 @@ impl StorageEpochCheck {
             }
         };
         for part in jobs {
-            // A settlement sent alone that failed on a replica its store
-            // does not hold, unchanged since, would fail again
-            // (2026-12-02: one seat's warned every few frames for hours).
-            // The one place whether a part is held is decided: its lines
-            // say what `held` is.
-            let held = !part.seals && !part.announced;
-            if held
-                && crate::storage_snapshot::settlement_held_for_replica(
-                    &replicas_for_hold,
-                    &member,
-                    shard,
-                    epoch,
-                )
-            {
+            let held = sent_alone(&part);
+            if held && settle_held {
                 continue;
             }
             let job = job.clone();
@@ -26377,6 +26375,116 @@ mod tests {
         assert!(
             !logged.contains("storage snapshot job failed"),
             "MISSING-JOB-WARNED: {logged}"
+        );
+    }
+
+    /// A settlement held for a replica its store does not hold, its attempt
+    /// due again in its window's closing frames, is held there too: no
+    /// line says it is sent alone, and it is not noted as sent, which would
+    /// restart its resend clock (#1491: both came before the hold was
+    /// decided). Its window ends in one line, naming the missing replica.
+    #[tokio::test]
+    async fn a_held_settlement_near_its_window_end_is_neither_warned_of_nor_noted_sent() {
+        use crate::storage_epoch_batch::{settlement_outcomes, SeatMessage, SettlementOutcome};
+        let warnings = capture_warnings();
+        let epoch = 5;
+        let (engine, published, (from, until)) = engine_owing_a_settlement(epoch, true, false);
+        let replicas = quil_store::replica_store::ReplicaStore::new(engine.kv_db.clone().unwrap());
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        let withdrawn = || {
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|bytes| SeatMessage::from_bytes(bytes).ok())
+                .filter(|message| matches!(message, SeatMessage::Withdraw(_, key) if key.settles))
+                .count()
+        };
+        let alone_at = from + 1 + crate::storage_snapshot::seal_retry_frames();
+        settle_at(&engine, &[alone_at]);
+        assert_eq!(
+            withdrawn(),
+            1,
+            "the first attempt fails on the evicted replicas"
+        );
+        let closing = until - crate::storage_epoch_batch::settle_closing_frames();
+        assert!(
+            closing >= alone_at + crate::storage_snapshot::seal_retry_frames(),
+            "an attempt is due again at the closing frames"
+        );
+        settle_at(&engine, &[closing]);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(
+            withdrawn(),
+            1,
+            "held at the closing frames: not prepared again"
+        );
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        assert!(
+            !logged.contains("sending it alone"),
+            "HELD-WARNED-ALONE: a held settlement was said to be sent alone: {logged}"
+        );
+        assert_eq!(
+            crate::storage_epoch_batch::settlement_sent_alone_at(&[1; 32], &engine.filter, epoch),
+            Some(alone_at),
+            "HELD-NOTED-SENT: a held settlement was noted as sent"
+        );
+        let ended = settlement_outcomes(&[1; 32], &engine.filter, until, |_| Some(true));
+        assert_eq!(ended, vec![(epoch, SettlementOutcome::Unsettled, 0)]);
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        let closed: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("window's end"))
+            .collect();
+        assert_eq!(
+            closed.len(),
+            1,
+            "HELD-END-LINES: one line closes a held settlement's window: {logged}"
+        );
+        assert!(
+            closed[0].contains("missing from this worker's replica store"),
+            "HELD-END-CAUSE: a held settlement's window end names another cause: {logged}"
+        );
+    }
+
+    /// A settlement whose part failed on replicas its worker's store does
+    /// not hold counts no part handed to the node's batch, and its window's
+    /// end names the missing replica, not a memory wait or the delivery to
+    /// GLOBAL.
+    #[tokio::test]
+    async fn a_settlement_missing_its_replicas_ends_its_window_naming_them() {
+        use crate::storage_epoch_batch::{settlement_outcomes, SettlementOutcome};
+        let warnings = capture_warnings();
+        let epoch = 5;
+        let (engine, _published, (from, until)) = engine_owing_a_settlement(epoch, true, false);
+        let replicas = quil_store::replica_store::ReplicaStore::new(engine.kv_db.clone().unwrap());
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        settle_at(
+            &engine,
+            &[from + 1 + crate::storage_snapshot::seal_retry_frames()],
+        );
+        let ended = settlement_outcomes(&[1; 32], &engine.filter, until, |_| Some(true));
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(ended, vec![(epoch, SettlementOutcome::Unsettled, 0)]);
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        assert!(
+            logged.contains("storage settlement cannot be prepared"),
+            "premise: the part failed on a missing replica: {logged}"
+        );
+        let closed: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("not seen recorded by its window's end"))
+            .collect();
+        assert_eq!(closed.len(), 1, "{logged}");
+        assert!(
+            closed[0].contains("handed=0"),
+            "UNPREPARED-COUNTED: a part never prepared counts as handed: {logged}"
+        );
+        assert!(
+            closed[0].contains("missing from this worker's replica store")
+                && !closed[0].contains("memory")
+                && !closed[0].contains("not delivered"),
+            "CAUSE-UNNAMED: the window's end names another cause: {logged}"
         );
     }
 

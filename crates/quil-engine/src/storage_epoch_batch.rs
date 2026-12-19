@@ -966,8 +966,9 @@ pub fn settlement_view_ready(
 
 /// What a worker asked and handed of a seat's settlement: the GLOBAL
 /// frame of its first ask, those of the first and last parts it handed to
-/// the node's proof batch ([`note_settlement_handed`]), how many, and the
-/// last ask alone.
+/// the node's proof batch ([`note_settlement_handed`]), how many, the last
+/// ask alone, and whether a part failed on a missing replica
+/// ([`note_settlement_missing_replica`]).
 #[derive(Debug, Clone, Copy)]
 struct SettlementSends {
     asked: u64,
@@ -975,6 +976,7 @@ struct SettlementSends {
     last: Option<u64>,
     handed: u32,
     alone_at: Option<u64>,
+    missing_replica: bool,
 }
 
 fn settlement_sends() -> &'static Mutex<HashMap<SettlementKey, SettlementSends>> {
@@ -1006,6 +1008,7 @@ pub fn note_settlement_asked(
             last: None,
             handed: 0,
             alone_at: None,
+            missing_replica: false,
         });
     if alone {
         sent.alone_at = Some(sent.alone_at.map_or(frame, |at| at.max(frame)));
@@ -1029,10 +1032,24 @@ pub fn note_settlement_handed(member: &[u8; 32], filter: &[u8], epoch: u64, fram
             last: None,
             handed: 0,
             alone_at: None,
+            missing_replica: false,
         });
     sent.first.get_or_insert(frame);
     sent.last = Some(sent.last.map_or(frame, |last| last.max(frame)));
     sent.handed = sent.handed.saturating_add(1);
+}
+
+/// Note that a part of `member`'s settlement of `epoch` on `filter` asked
+/// for ([`note_settlement_asked`]) failed on a replica missing from this
+/// worker's store, which `crate::storage_snapshot::note_settlement_outcome`
+/// warned: its window's end names that cause ([`settlement_outcomes`]).
+pub fn note_settlement_missing_replica(member: &[u8; 32], filter: &[u8], epoch: u64) {
+    let Ok(mut sends) = settlement_sends().lock() else {
+        return;
+    };
+    if let Some(sent) = sends.get_mut(&(*member, filter.to_vec(), epoch)) {
+        sent.missing_replica = true;
+    }
 }
 
 /// The GLOBAL frame this worker last sent `member`'s settlement of `epoch`
@@ -1276,6 +1293,13 @@ pub fn settlement_outcomes(
                 info!(epoch, filter = %hex::encode(filter), asked_frame = sent.asked, first_handed_frame = sent.first,
                     last_handed_frame = sent.last, handed = sent.handed, resent, global_frame = frame, window_end = until,
                     "storage settlement recorded: its slot shows GLOBAL settled it");
+            }
+            SettlementOutcome::Unsettled if sent.handed == 0 && sent.missing_replica => {
+                warn!(epoch, filter = %hex::encode(filter), asked_frame = sent.asked, handed = sent.handed,
+                    global_frame = frame, window_end = until,
+                    "storage settlement not seen recorded by its window's end: none of its parts was prepared, and one failed \
+                     on a replica missing from this worker's replica store; GLOBAL withholds the member's storage share for \
+                     the unproven roots. Its `storage settlement cannot be prepared` line gives the reason to report");
             }
             SettlementOutcome::Unsettled => {
                 warn!(epoch, filter = %hex::encode(filter), asked_frame = sent.asked, first_handed_frame = sent.first,
