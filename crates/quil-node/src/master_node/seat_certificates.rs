@@ -24,10 +24,11 @@
 //! holds the frame's reward under), beside what committed GLOBAL state says
 //! the seat holds, expects and has chained, read when the epoch ended and
 //! when its settlement closed. Completeness is credited over entitled: a
-//! sealed seat is entitled to what GLOBAL held for it (`held`) and credited
-//! up to `release_at_most`; an unsealed seat is paid at once for each frame
-//! it signed, and the hourly credit line totals what the prover's balance
-//! gained. Logging state only; nothing here feeds consensus.
+//! seat that earns is entitled to what GLOBAL held for it (`held`) and
+//! credited up to `release_at_most`; any other seat is paid its share at
+//! once for each frame it signed, or only fees, as the line's `kind` says,
+//! and the hourly credit line totals what the prover's balance gained.
+//! Logging state only; nothing here feeds consensus.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
@@ -315,7 +316,8 @@ pub(crate) struct SlotRead {
     pub epoch: u64,
     /// An epoch proof sealed the registration.
     pub sealed: bool,
-    /// The seat earns held rewards rather than being paid at once.
+    /// GLOBAL holds the seat's issuance share for the epoch: the
+    /// registration is sealed and earns in it (`Seat::earns_in`).
     pub earns: bool,
     /// Roots GLOBAL chained, which the epoch proof must list.
     pub frames: u64,
@@ -332,11 +334,11 @@ pub(crate) struct SlotRead {
 
 impl SlotRead {
     /// `slot` as one of `seat`'s slots.
-    pub(crate) fn of(_seat: &storage_seat::Seat, slot: &SeatSlot) -> Self {
+    pub(crate) fn of(seat: &storage_seat::Seat, slot: &SeatSlot) -> Self {
         Self {
             epoch: slot.epoch,
             sealed: slot.is_sealed(),
-            earns: slot.is_sealed(),
+            earns: slot.is_sealed() && seat.earns_in(slot.epoch),
             frames: slot.frames,
             expected: slot.expected,
             held: slot.pending_amount(),
@@ -348,16 +350,22 @@ impl SlotRead {
 
 /// How GLOBAL pays a seat's issuance share of a frame anchored in `epoch`
 /// (`prover_shard_update::materialize_prover_shard_update_with_fees`):
-/// `held` in a seat that `earns` until its settlement; `at_once` with the
-/// frame before the hash-proof epochs, and to an unsealed seat from the
-/// unsealed issuance epoch; else `fees_only`. Fees are paid at once to
+/// `held` in a seat that `earns` ([`SlotRead::earns`]) until its
+/// settlement; `at_once` with the frame before the hash-proof epochs, and
+/// to any other seat from the unsealed issuance epoch until the sealed
+/// storage epoch; else `fees_only`, as for a seat unsealed from the sealed
+/// storage epoch or sealed too late to earn. Fees are paid at once to
 /// every kind. GLOBAL gates the unsealed payment on its executing frame's
-/// epoch, which trails the anchor's by under a lockstep window.
+/// epoch too, which trails the anchor's by under a lockstep window.
 fn kind(epoch: u64, earns: bool) -> &'static str {
-    use quil_types::consensus::{hash_storage_proofs_at, unsealed_issuance_epoch};
+    use quil_types::consensus::{
+        hash_storage_proofs_at, sealed_storage_required, unsealed_issuance_epoch,
+    };
     if earns {
         "held"
-    } else if !hash_storage_proofs_at(epoch) || epoch >= unsealed_issuance_epoch() {
+    } else if !hash_storage_proofs_at(epoch)
+        || (epoch >= unsealed_issuance_epoch() && !sealed_storage_required(epoch))
+    {
         "at_once"
     } else {
         "fees_only"
