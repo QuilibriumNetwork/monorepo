@@ -1657,4 +1657,64 @@ mod tests {
         let sampled = (0..VERIFY_ONE_IN).filter(|_| rows.sample()).count();
         assert_eq!(sampled, 1);
     }
+
+    /// A snapshot answered below the rows' sequence, in an interval only
+    /// old-version deletes extended, reads what the answer did: a difference
+    /// there is a wrong row, not a race.
+    #[test]
+    fn a_mismatch_below_a_delete_only_interval_disables_the_rows() {
+        let (_dir, db, rows) = rows();
+        rows.fill(ticket(&rows, 0, &A), 0, &A, Some(b"a"));
+        let before = db.watched_sequence().unwrap();
+        let window = rows.begin_write(true);
+        let ((), mut captured) = capture_watched_write(|| db.delete(key(1, &C)).unwrap());
+        let WatchedCapture::Batch(batch) = &mut captured else {
+            panic!("no watched batch");
+        };
+        batch.older_versions_only = true;
+        window.finish(&captured, |_, _| None);
+        assert!(db.watched_sequence().unwrap() > before);
+        let answered = match rows.lookup_at(Some(before), 0, &A) {
+            Lookup::Hit(Some(value), answered) if value == b"a" => answered,
+            _ => panic!("the delete-only interval does not answer"),
+        };
+        rows.mismatch(answered, 0, &A);
+        assert_eq!(
+            (rows.stats().mismatches, rows.stats().raced),
+            (1, 0),
+            "MISMATCH-IN-INTERVAL: a wrong row counted as a race"
+        );
+        assert!(matches!(rows.lookup(0, &A), Lookup::Miss(None)));
+    }
+
+    /// A commit of this CRDT landing between a sampled answer and its store
+    /// read explains the difference: it drops no row, so the next frame
+    /// reads none from the store.
+    #[test]
+    fn a_race_with_an_own_commit_keeps_the_rows() {
+        let (_dir, db, rows) = rows();
+        rows.fill(ticket(&rows, 0, &A), 0, &A, Some(b"a"));
+        rows.fill(ticket(&rows, 0, &B), 0, &B, Some(b"b"));
+        let answered = match rows.lookup(0, &A) {
+            Lookup::Hit(_, answered) => answered,
+            Lookup::Miss(_) => panic!("unanswered"),
+        };
+        let window = rows.begin_commit();
+        let ((), captured) = capture_watched_write(|| db.put(key(0, &A), b"new").unwrap());
+        window.finish(&captured, |_, _| Some(b"new".to_vec()));
+        let cleared = rows.stats().cleared;
+        rows.mismatch(answered, 0, &A);
+        assert_eq!(
+            (rows.stats().raced, rows.stats().mismatches),
+            (1, 0),
+            "RACE-KEEPS-ROWS: the race was not counted as one"
+        );
+        assert_eq!(
+            rows.stats().cleared,
+            cleared,
+            "RACE-KEEPS-ROWS: a race dropped the rows"
+        );
+        assert_eq!(answer(&rows, 0, &A), Some(Some(b"new".to_vec())));
+        assert_eq!(answer(&rows, 0, &B), Some(Some(b"b".to_vec())));
+    }
 }
