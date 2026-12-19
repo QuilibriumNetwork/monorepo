@@ -518,7 +518,9 @@ impl RocksClockStore {
     }
 
     /// The canonical global frame's header alone: from the frame cache when
-    /// it holds the frame, else the header key, never its request bundles.
+    /// it holds the frame, else the header key, else a header kept apart
+    /// (one whose frame's body this store never received), never its
+    /// request bundles.
     pub fn get_global_frame_header(&self, frame_number: u64) -> Result<global::GlobalFrameHeader> {
         let cached = {
             let cache = self.global_memory.read_cache();
@@ -527,13 +529,17 @@ impl RocksClockStore {
         if let Some(header) = cached.and_then(|frame| frame.header.clone()) {
             return Ok(header);
         }
-        let header_bytes = self
-            .db
-            .get(encoding::clock_global_frame_key(frame_number))
-            .map_err(|e| QuilError::Store(e.to_string()))?
-            .ok_or_else(|| {
-                QuilError::NotFound(format!("global frame {} not found", frame_number))
-            })?;
+        let read = |key: Vec<u8>| {
+            self.db
+                .get(key)
+                .map_err(|e| QuilError::Store(e.to_string()))
+        };
+        let header_bytes = match read(encoding::clock_global_frame_key(frame_number))? {
+            Some(bytes) => bytes,
+            None => read(encoding::clock_global_frame_header_only_key(frame_number))?.ok_or_else(
+                || QuilError::NotFound(format!("global frame {} not found", frame_number)),
+            )?,
+        };
         global::GlobalFrameHeader::decode(header_bytes.as_slice())
             .map_err(|e| QuilError::Serialization(e.to_string()))
     }
@@ -591,6 +597,9 @@ impl RocksClockStore {
     ) -> Result<()> {
         let header = Self::storable_header(frame)?;
         let frame_number = header.frame_number;
+        if self.lacks_kept_body(frame) {
+            return self.put_global_header_apart(header);
+        }
         let header_bytes = header.encode_to_vec();
         let Some(t) = txn else {
             return self.put_standalone_global_frame(frame, frame_number, &header_bytes);
@@ -615,8 +624,12 @@ impl RocksClockStore {
         // If the caller provided a RocksClockTxn, stage into it so the
         // whole frame + any sibling writes (QC, certified state, etc.)
         // commit atomically as one batch.
+        let apart = self.header_apart_key(frame_number)?;
         if let Some(rt) = t.as_any().downcast_ref::<RocksClockTxn>() {
             let mut batch = rt.batch.lock().unwrap();
+            if let Some(apart) = &apart {
+                batch.delete(apart);
+            }
             batch.put(&header_key, &header_bytes);
             for (i, request) in frame.requests.iter().enumerate() {
                 let req_key = encoding::clock_global_frame_request_key(frame_number, i as u16);
@@ -637,6 +650,9 @@ impl RocksClockStore {
         // Non-Rocks txn (test stub). Fall through to the `set`
         // interface — this preserves the old behavior for test
         // impls while still being self-atomic on real DBs.
+        if let Some(apart) = &apart {
+            t.delete(apart)?;
+        }
         t.set(&header_key, &header_bytes)?;
         for (i, request) in frame.requests.iter().enumerate() {
             let req_key = encoding::clock_global_frame_request_key(frame_number, i as u16);
@@ -660,7 +676,11 @@ impl RocksClockStore {
     /// damaged table block can hold rows of its neighbours too, the height is
     /// kept for [`Self::unrepaired_global_frame`].
     pub fn fill_global_frame(&self, frame: &global::GlobalFrame) -> Result<()> {
-        let height = Self::storable_header(frame)?.frame_number;
+        let header = Self::storable_header(frame)?;
+        if self.lacks_kept_body(frame) {
+            return self.put_global_header_apart(header);
+        }
+        let height = header.frame_number;
         match self.read_global_frame(height) {
             Ok(_) => return self.put_global_frame(frame, None),
             // Request rows can outlive their header.
@@ -726,6 +746,7 @@ impl RocksClockStore {
             encoding::clock_global_frame_key(height),
             header.encode_to_vec(),
         );
+        batch.delete(encoding::clock_global_frame_header_only_key(height));
         // An index that does not read stays as it is.
         let latest = encoding::clock_global_latest_index();
         if let Ok(stored) = self.db.get(&latest) {
@@ -759,6 +780,131 @@ impl RocksClockStore {
             ));
         }
         Ok(header)
+    }
+
+    /// Whether `frame` lacks a body this store keeps: it carries no request
+    /// bundle while its header commits to some (a `requests_root` with a
+    /// byte that is not zero; the root of no request is all zero), at a
+    /// height where the store keeps bodies: from the request-retention
+    /// boundary up, or at every height without one. Only a writer that
+    /// never received the bundles stores such a frame. A body only partly
+    /// present is the frame validators' to refuse: the store cannot
+    /// recompute the root.
+    fn lacks_kept_body(&self, frame: &global::GlobalFrame) -> bool {
+        let Some(header) = frame.header.as_ref() else {
+            return false;
+        };
+        frame.requests.is_empty()
+            && header.requests_root.iter().any(|&byte| byte != 0)
+            && self
+                .global_requests_retained_from()
+                .is_none_or(|from| header.frame_number >= from)
+    }
+
+    /// Keep `header`, of a frame whose body this store keeps but never
+    /// received, apart from the frame records: header reads find it, while
+    /// whole-frame reads, the record-gap scan and peers do not, so a
+    /// backfill still fetches the frame. A record already stored at its
+    /// height stays as it is. The write touches only the header-only
+    /// family, so only an execution plan that read that family, for a frame
+    /// with no record, goes stale.
+    fn put_global_header_apart(&self, header: &global::GlobalFrameHeader) -> Result<()> {
+        let height = header.frame_number;
+        let _writes = self.global_memory.lock_writes("GLOBAL header kept apart");
+        let stored = self
+            .db
+            .get(encoding::clock_global_frame_key(height))
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        if stored.is_some() {
+            return Ok(());
+        }
+        let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_HEADER_ONLY_PREFIXES);
+        batch
+            .put(
+                encoding::clock_global_frame_header_only_key(height),
+                header.encode_to_vec(),
+            )
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        self.db
+            .write_disjoint(batch, &rocksdb::WriteOptions::default())
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        tracing::debug!(
+            frame = height,
+            "kept a GLOBAL header apart: its frame's body is not held"
+        );
+        Ok(())
+    }
+
+    /// The key of the header kept apart at `height`, if one is.
+    fn header_apart_key(&self, height: u64) -> Result<Option<Vec<u8>>> {
+        let key = encoding::clock_global_frame_header_only_key(height);
+        let held = self
+            .db
+            .get(&key)
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        Ok(held.map(|_| key))
+    }
+
+    /// Record that this store keeps no GLOBAL request body at any height,
+    /// as a standalone worker's store does, which holds the GLOBAL headers
+    /// its worker reads: its request-retention boundary is set above every
+    /// frame, so a header stored there is the frame's record and every
+    /// reader that would hand a frame on refuses it. A boundary the
+    /// request pruner recorded (a worker store written before the mark
+    /// existed) is raised, and the bodies still held go in the same write.
+    /// For a caller that does not know whose store this is: refused for an
+    /// unmarked store with a GLOBAL materialization cursor, which may be one
+    /// that executes GLOBAL frames and keeps their bodies. A worker's open
+    /// uses [`Self::keep_worker_global_headers_only`].
+    pub fn keep_global_headers_only(&self) -> Result<()> {
+        let _writes = self.global_memory.lock_writes("GLOBAL headers-only mark");
+        if self.global_requests_retained_from() == Some(u64::MAX) {
+            return Ok(());
+        }
+        if let Some(cursor) = self.get_global_materialized_cursor() {
+            return Err(QuilError::InvalidArgument(format!(
+                "this store executes GLOBAL frames (materialized to {cursor})"
+            )));
+        }
+        self.mark_global_headers_only()
+    }
+
+    /// [`Self::keep_global_headers_only`] for a store the caller knows to be
+    /// a standalone worker's, never a master's: the bodies it holds go. Such
+    /// a store executes no GLOBAL frame, yet can hold a GLOBAL
+    /// materialization cursor: `--migrate-db` seeds one, and the worker
+    /// records one at each GLOBAL root it verified. The cursor stays, as
+    /// committee session reads need it.
+    pub fn keep_worker_global_headers_only(&self) -> Result<()> {
+        let _writes = self.global_memory.lock_writes("GLOBAL headers-only mark");
+        if self.global_requests_retained_from() == Some(u64::MAX) {
+            return Ok(());
+        }
+        self.mark_global_headers_only()
+    }
+
+    /// Delete every GLOBAL request body and set the boundary above every
+    /// frame, in one write. The caller holds the GLOBAL write lock.
+    fn mark_global_headers_only(&self) -> Result<()> {
+        let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
+        batch
+            .delete_range(
+                encoding::clock_global_frame_request_key(0, 0),
+                encoding::clock_global_frame_request_key(u64::MAX, 0),
+            )
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        batch
+            .put(
+                encoding::clock_global_requests_retained_index(),
+                u64::MAX.to_be_bytes(),
+            )
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        self.db
+            .write_disjoint(batch, &rocksdb::WriteOptions::default())
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        // Cached frames may hold the bodies just deleted.
+        self.global_memory.write_cache().invalidate();
+        Ok(())
     }
 
     #[track_caller]
@@ -836,6 +982,11 @@ impl RocksClockStore {
         if snapshot.get_pinned(&header_key)?.as_deref() != Some(header) {
             batch.put(header_key, header);
         }
+        // The whole frame replaces a header kept apart.
+        let apart = encoding::clock_global_frame_header_only_key(height);
+        if snapshot.get_pinned(&apart)?.is_some() {
+            batch.delete(apart);
+        }
         let mut rows = snapshot.raw_iterator_opt(Self::request_read_options(height));
         rows.seek_to_first();
         let mut retained = false;
@@ -893,6 +1044,10 @@ impl RocksClockStore {
         let req_start = encoding::clock_global_frame_request_key(min_frame, 0);
         let req_end = encoding::clock_global_frame_request_key(max_frame + 1, 0);
         batch.delete_range(&req_start, &req_end);
+        batch.delete_range(
+            encoding::clock_global_frame_header_only_key(min_frame),
+            encoding::clock_global_frame_header_only_key(max_frame + 1),
+        );
 
         self.db
             .write(batch)
@@ -2625,6 +2780,17 @@ impl store::ClockStore for RocksClockStore {
         t: &dyn store::Transaction,
     ) -> Result<()> {
         self.put_global_frame_via_txn(f, t)
+    }
+    fn put_global_clock_frame_header(
+        &self,
+        header: &proto::global::GlobalFrameHeader,
+    ) -> Result<()> {
+        self.keep_global_headers_only()?;
+        let frame = proto::global::GlobalFrame {
+            header: Some(header.clone()),
+            requests: Vec::new(),
+        };
+        self.put_global_frame(&frame, None)
     }
     fn put_global_clock_frame_candidate(
         &self,

@@ -316,8 +316,14 @@ impl ClockStore for OverlayClockStore {
         self.read()?.global(number)
     }
     fn get_global_clock_frame_header(&self, number: u64) -> Result<g::GlobalFrameHeader> {
+        let r = self.read()?;
+        // As the primary store reads it: the frame's record, else a header
+        // kept apart because its body was never received.
         let header: g::GlobalFrameHeader =
-            self.read()?.message(&e::clock_global_frame_key(number))?;
+            match optional(r.message(&e::clock_global_frame_key(number)))? {
+                Some(header) => header,
+                None => r.message(&e::clock_global_frame_header_only_key(number))?,
+            };
         if header.frame_number != number {
             return Err(malformed("clock frame number mismatch"));
         }

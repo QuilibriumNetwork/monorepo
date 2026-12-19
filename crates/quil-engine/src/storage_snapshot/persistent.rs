@@ -2594,9 +2594,7 @@ pub(crate) fn poll_sector_certificates(
         if frame <= beacon_frame {
             return Ok(CertStage::Beacon);
         }
-        let Some(header) = anchors.get_global_clock_frame(beacon_frame)?.header else {
-            return Ok(CertStage::Beacon);
-        };
+        let header = anchors.get_global_clock_frame_header(beacon_frame)?;
         let beacon = quil_crypto::porep::derive_storage_beacon(beacon_frame, &header.output);
         let proving = OpenOptions::new()
             .create(true)
