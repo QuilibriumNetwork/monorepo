@@ -26354,6 +26354,59 @@ mod tests {
         );
     }
 
+    /// A settlement held for a replica its store does not hold, its attempt
+    /// due again in its window's closing frames, is held there too: no
+    /// line says it is sent alone, and it is not noted as sent, so the
+    /// window's end does not count it as a send that was not recorded
+    /// (#1491 read: both came before the hold was decided).
+    #[tokio::test]
+    async fn a_held_settlement_near_its_window_end_is_neither_warned_of_nor_noted_sent() {
+        use crate::storage_epoch_batch::SeatMessage;
+        let warnings = capture_warnings();
+        let epoch = 5;
+        let (engine, published, (from, until)) = engine_owing_a_settlement(epoch, true, false);
+        let replicas = quil_store::replica_store::ReplicaStore::new(engine.kv_db.clone().unwrap());
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        let withdrawn = || {
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|bytes| SeatMessage::from_bytes(bytes).ok())
+                .filter(|message| matches!(message, SeatMessage::Withdraw(_, key) if key.settles))
+                .count()
+        };
+        let alone_at = from + 1 + crate::storage_snapshot::seal_retry_frames();
+        settle_at(&engine, &[alone_at]);
+        assert_eq!(
+            withdrawn(),
+            1,
+            "the first attempt fails on the evicted replicas"
+        );
+        let closing = until - crate::storage_epoch_batch::settle_closing_frames();
+        assert!(
+            closing >= alone_at + crate::storage_snapshot::seal_retry_frames(),
+            "an attempt is due again at the closing frames"
+        );
+        settle_at(&engine, &[closing]);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(
+            withdrawn(),
+            1,
+            "held at the closing frames: not prepared again"
+        );
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        assert!(
+            !logged.contains("sending it alone"),
+            "HELD-WARNED-ALONE: a held settlement was said to be sent alone: {logged}"
+        );
+        assert_eq!(
+            crate::storage_epoch_batch::settlement_sent_alone_at(&[1; 32], &engine.filter, epoch),
+            Some(alone_at),
+            "HELD-NOTED-SENT: a held settlement was noted as sent"
+        );
+    }
+
     /// A settlement announced to its node's collection (its first attempt,
     /// beside its seal) that fails on replicas its worker's store does not
     /// hold warns once that its next attempt goes alone and is held, never
