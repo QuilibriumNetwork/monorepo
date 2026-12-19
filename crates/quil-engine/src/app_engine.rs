@@ -26354,12 +26354,12 @@ mod tests {
 
     /// A settlement held for a replica its store does not hold, its attempt
     /// due again in its window's closing frames, is held there too: no
-    /// line says it is sent alone, and it is not noted as sent, so the
-    /// window's end does not count it as a send that was not recorded
-    /// (#1491: both came before the hold was decided).
+    /// line says it is sent alone, and it is not noted as sent, which would
+    /// restart its resend clock (#1491: both came before the hold was
+    /// decided). Its window ends in one line, naming the missing replica.
     #[tokio::test]
     async fn a_held_settlement_near_its_window_end_is_neither_warned_of_nor_noted_sent() {
-        use crate::storage_epoch_batch::SeatMessage;
+        use crate::storage_epoch_batch::{settlement_outcomes, SeatMessage, SettlementOutcome};
         let warnings = capture_warnings();
         let epoch = 5;
         let (engine, published, (from, until)) = engine_owing_a_settlement(epoch, true, false);
@@ -26402,6 +26402,63 @@ mod tests {
             crate::storage_epoch_batch::settlement_sent_alone_at(&[1; 32], &engine.filter, epoch),
             Some(alone_at),
             "HELD-NOTED-SENT: a held settlement was noted as sent"
+        );
+        let ended = settlement_outcomes(&[1; 32], &engine.filter, until, |_| Some(true));
+        assert_eq!(ended, vec![(epoch, SettlementOutcome::Unsettled, 0)]);
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        let closed: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("window's end"))
+            .collect();
+        assert_eq!(
+            closed.len(),
+            1,
+            "HELD-END-LINES: one line closes a held settlement's window: {logged}"
+        );
+        assert!(
+            closed[0].contains("missing from this worker's replica store"),
+            "HELD-END-CAUSE: a held settlement's window end names another cause: {logged}"
+        );
+    }
+
+    /// A settlement whose part failed on replicas its worker's store does
+    /// not hold counts no part handed to the node's batch, and its window's
+    /// end names the missing replica, not a memory wait or the delivery to
+    /// GLOBAL.
+    #[tokio::test]
+    async fn a_settlement_missing_its_replicas_ends_its_window_naming_them() {
+        use crate::storage_epoch_batch::{settlement_outcomes, SettlementOutcome};
+        let warnings = capture_warnings();
+        let epoch = 5;
+        let (engine, _published, (from, until)) = engine_owing_a_settlement(epoch, true, false);
+        let replicas = quil_store::replica_store::ReplicaStore::new(engine.kv_db.clone().unwrap());
+        assert!(replicas.evict_below_epoch_once(epoch + 1, "test").unwrap());
+        settle_at(
+            &engine,
+            &[from + 1 + crate::storage_snapshot::seal_retry_frames()],
+        );
+        let ended = settlement_outcomes(&[1; 32], &engine.filter, until, |_| Some(true));
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(ended, vec![(epoch, SettlementOutcome::Unsettled, 0)]);
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        assert!(
+            logged.contains("storage settlement cannot be prepared"),
+            "premise: the part failed on a missing replica: {logged}"
+        );
+        let closed: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("not seen recorded by its window's end"))
+            .collect();
+        assert_eq!(closed.len(), 1, "{logged}");
+        assert!(
+            closed[0].contains("handed=0"),
+            "UNPREPARED-COUNTED: a part never prepared counts as handed: {logged}"
+        );
+        assert!(
+            closed[0].contains("missing from this worker's replica store")
+                && !closed[0].contains("memory")
+                && !closed[0].contains("not delivered"),
+            "CAUSE-UNNAMED: the window's end names another cause: {logged}"
         );
     }
 
