@@ -27,7 +27,7 @@
 //! * root history: the application's published roots.
 use super::{
     coin_blocks, roots,
-    shard_accumulator::{self, ShardReport},
+    shard_accumulator::{self, ShardReport, SubtreeReport},
 };
 use crate::global_schema::GLOBAL_INTRINSIC_ADDRESS;
 use crate::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
@@ -445,6 +445,179 @@ pub fn verify_report(
     Ok(Some((report, application, shard)))
 }
 
+fn refuse_early_attestations(frame: u64, report: &ShardReport) -> Result<()> {
+    let early = frame < super::global_commit::orphan_replacement_frame();
+    if early && !report.attestations.is_empty() {
+        return Err(invalid(
+            "block attestations before the orphan re-placement frame",
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_other_context(recorded: &[u8; 32], report: &ShardReport) -> Result<()> {
+    if *recorded != report.context {
+        return Err(invalid(
+            "report context differs from the application's recorded context",
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_equivocation(recorded: &Subtree, reported: &SubtreeReport) -> Result<()> {
+    if recorded.coins == reported.coins && recorded.root != reported.root {
+        return Err(invalid("equivocating report: same coins, different root"));
+    }
+    Ok(())
+}
+
+/// Refuse a report [`materialize_report`] refuses at GLOBAL frame `frame`
+/// whatever that frame executes before it: one attesting a block too early,
+/// or under another context than the recorded one, which never changes.
+/// `state` is committed state before `frame`. Reads one record, the index.
+pub fn refuse_report(
+    state: &HypergraphState,
+    frame: u64,
+    filter: &[u8],
+    report: &[u8],
+) -> Result<()> {
+    let Some((report, application, _)) = verify_report(filter, report)? else {
+        return Ok(());
+    };
+    refuse_early_attestations(frame, &report)?;
+    match read_index(state, &application)? {
+        Some((context, _)) => refuse_other_context(&context, &report),
+        None => Ok(()),
+    }
+}
+
+/// The reports a GLOBAL frame carries, read in its order before it executes:
+/// which of them [`materialize_report`] is certain to take. Execution may
+/// still refuse any header of the frame, so a report is judged against
+/// committed state and against every earlier report of the frame, whether or
+/// not execution takes that one.
+pub struct FrameReports<'a> {
+    state: &'a HypergraphState,
+    frame: u64,
+    /// The frame's attestations applied in order; never committed.
+    attested: HypergraphState,
+    applications: std::collections::BTreeMap<[u8; 32], ApplicationReports>,
+}
+
+/// What an application's records may hold once the reports read so far have
+/// executed.
+struct ApplicationReports {
+    /// The recorded context, or `None` while nothing is recorded.
+    recorded: Option<[u8; 32]>,
+    /// The contexts reported while nothing is recorded.
+    contexts: std::collections::BTreeSet<[u8; 32]>,
+    entries: std::collections::BTreeSet<(u8, Vec<bool>)>,
+    /// The recorded total and every reported count: at least any total.
+    coins: u128,
+    /// Every root reported for a subtree at one count.
+    roots: std::collections::BTreeMap<(u8, Vec<bool>, u64), Vec<Node>>,
+    /// An attestation failed part way, so `attested` is no guide any more.
+    attestations_unknown: bool,
+}
+
+impl ApplicationReports {
+    fn read(state: &HypergraphState, application: &[u8; 32]) -> Result<Self> {
+        let (recorded, index) = read_index(state, application)?.unzip();
+        let coins = match (&recorded, read_root_history(state, application)?) {
+            (Some(context), Some(history)) => roots::decode_current(&history, context)?.coins,
+            _ => 0,
+        };
+        Ok(Self {
+            recorded,
+            contexts: Default::default(),
+            entries: index.into_iter().flatten().collect(),
+            coins: u128::from(coins),
+            roots: Default::default(),
+            attestations_unknown: false,
+        })
+    }
+}
+
+impl<'a> FrameReports<'a> {
+    /// `state` is committed state before GLOBAL frame `frame`.
+    pub fn new(state: &'a HypergraphState, frame: u64) -> Self {
+        Self {
+            state,
+            frame,
+            attested: HypergraphState::new(state.crdt().clone()),
+            applications: Default::default(),
+        }
+    }
+
+    /// Read the frame's next report. `Err` when execution may refuse it. The
+    /// first report of an application reads its index and root history; each
+    /// reads one record per subtree it names, and those of the blocks it
+    /// attests.
+    pub fn add(&mut self, filter: &[u8], report: &[u8]) -> Result<()> {
+        let Some((report, application, shard)) = verify_report(filter, report)? else {
+            return Ok(());
+        };
+        refuse_early_attestations(self.frame, &report)?;
+        let reports = match self.applications.entry(application) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(ApplicationReports::read(self.state, &application)?)
+            }
+        };
+        if let Some(recorded) = &reports.recorded {
+            refuse_other_context(recorded, &report)?;
+        }
+        // From here the report counts against the later ones, taken or not.
+        let mut verdict = Ok(());
+        if reports.recorded.is_none() {
+            reports.contexts.insert(report.context);
+            if reports.contexts.len() > 1 {
+                verdict = Err(invalid("the frame reports another context"));
+            }
+        }
+        for subtree in &report.subtrees {
+            let recorded = read_subtree(self.state, &application, subtree.width, &shard)?;
+            if let Some(recorded) = &recorded {
+                verdict = verdict.and(refuse_equivocation(recorded, subtree));
+            }
+            let roots = reports
+                .roots
+                .entry((subtree.width, shard.clone(), subtree.coins))
+                .or_default();
+            if roots.iter().any(|root| *root != subtree.root) {
+                verdict = verdict.and(Err(invalid("the frame reports another root")));
+            }
+            if !roots.contains(&subtree.root) {
+                roots.push(subtree.root.clone());
+            }
+            reports.entries.insert((subtree.width, shard.clone()));
+            reports.coins = reports.coins.saturating_add(u128::from(subtree.coins));
+        }
+        if reports.entries.len() > MAX_SUBTREES {
+            verdict = verdict.and(Err(invalid("the frame may report too many subtrees")));
+        }
+        if reports.coins > u128::from(u64::MAX) {
+            verdict = verdict.and(Err(invalid("the frame may overflow the coin count")));
+        }
+        for attestation in &report.attestations {
+            if reports.attestations_unknown {
+                return verdict.and(Err(invalid("an earlier attestation of the frame failed")));
+            }
+            let applied = super::global_commit::apply_orphan_attestation(
+                &self.attested,
+                self.frame,
+                &application,
+                attestation.block,
+                attestation.coins,
+                attestation.escrows,
+            );
+            reports.attestations_unknown = applied.is_err();
+            verdict = verdict.and(applied.map(|_| ()));
+        }
+        verdict
+    }
+}
+
 /// Record one certified header's accumulator report. Returns whether the
 /// application's canonical root changed.
 pub fn materialize_report(
@@ -456,32 +629,20 @@ pub fn materialize_report(
     let Some((report, application, shard)) = verify_report(filter, report)? else {
         return Ok(false);
     };
-    if !report.attestations.is_empty() {
-        if frame < super::global_commit::orphan_replacement_frame() {
-            return Err(invalid(
-                "block attestations before the orphan re-placement frame",
-            ));
-        }
-        for attestation in &report.attestations {
-            super::global_commit::apply_orphan_attestation(
-                state,
-                frame,
-                &application,
-                attestation.block,
-                attestation.coins,
-                attestation.escrows,
-            )?;
-        }
+    refuse_early_attestations(frame, &report)?;
+    for attestation in &report.attestations {
+        super::global_commit::apply_orphan_attestation(
+            state,
+            frame,
+            &application,
+            attestation.block,
+            attestation.coins,
+            attestation.escrows,
+        )?;
     }
-    let (context, mut index) = match read_index(state, &application)? {
-        Some((context, _)) if context != report.context => {
-            return Err(invalid(
-                "report context differs from the application's recorded context",
-            ));
-        }
-        Some((context, index)) => (context, index),
-        None => (report.context, Vec::new()),
-    };
+    let (context, mut index) =
+        read_index(state, &application)?.unwrap_or((report.context, Vec::new()));
+    refuse_other_context(&context, &report)?;
 
     let subtree_kind = kind(SUBTREE_KIND)?;
     // Widths below the placement width receive no further coins: their blocks
@@ -506,9 +667,7 @@ pub fn materialize_report(
         match read_subtree(state, &application, subtree.width, &shard)? {
             Some(existing) if existing.coins > subtree.coins => continue,
             Some(existing) if existing.coins == subtree.coins => {
-                if existing.root != subtree.root {
-                    return Err(invalid("equivocating report: same coins, different root"));
-                }
+                refuse_equivocation(&existing, subtree)?;
                 // A heartbeat: the subtree is recorded, but after a topology
                 // change it may have been dropped from the index; re-admit it.
                 if index

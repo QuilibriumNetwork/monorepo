@@ -3195,6 +3195,34 @@ impl GlobalIntrinsic {
         self.audit_storage_attestation_timed(frame_number, op, bitmask, state, va_disc, &mut timing)
     }
 
+    /// The storage attestation `op` carries for GLOBAL execution to audit,
+    /// refusing bytes that do not decode. `None` when there is nothing to
+    /// read: no anchor, no bytes, or a hash-proof epoch, whose frames commit
+    /// a root the member's epoch proof covers (`storage_seat`, decided
+    /// 2026-10-21). The archives' sequenced ingest applies it too. The frame
+    /// output does not bind the bytes, so a refusal is of this copy only.
+    pub fn decode_storage_attestation(
+        op: &super::frame_header::FrameHeader,
+    ) -> Result<Option<quil_types::proto::global::StorageAttestation>> {
+        if op.global_frame_number == 0
+            || op.storage_attestation.is_empty()
+            || quil_types::consensus::hash_storage_proofs_at(
+                quil_types::consensus::epoch_for_frame(op.global_frame_number),
+            )
+        {
+            return Ok(None);
+        }
+        <quil_types::proto::global::StorageAttestation as prost::Message>::decode(
+            op.storage_attestation.as_slice(),
+        )
+        .map(Some)
+        .map_err(|e| {
+            QuilError::InvalidArgument(format!(
+                "invoke_frame_header: storage attestation decode failed: {e}"
+            ))
+        })
+    }
+
     /// The PoRep storage audit of `op`, marking in `timing` where its registry
     /// lookups end; the caller marks the end of the possession checks.
     fn audit_storage_attestation_timed(
@@ -3238,25 +3266,11 @@ impl GlobalIntrinsic {
             )));
         }
 
-        // Anchor is in lockstep. If there's no attestation payload, there are no
-        // openings to audit — nothing more to do. A hash-proof epoch carries
-        // none to audit either: its frames commit a root the member's epoch
-        // proof covers (`storage_seat`, decided 2026-10-21).
-        if op.storage_attestation.is_empty()
-            || quil_types::consensus::hash_storage_proofs_at(
-                quil_types::consensus::epoch_for_frame(op.global_frame_number),
-            )
-        {
+        // Anchor is in lockstep. Without an attestation there are no
+        // openings to audit — nothing more to do.
+        let Some(att) = Self::decode_storage_attestation(op)? else {
             return Ok(());
-        }
-        let att = <quil_types::proto::global::StorageAttestation as prost::Message>::decode(
-            op.storage_attestation.as_slice(),
-        )
-        .map_err(|e| {
-            QuilError::InvalidArgument(format!(
-                "invoke_frame_header: storage attestation decode failed: {e}"
-            ))
-        })?;
+        };
         let openings: Vec<quil_crypto::porep::StorageOpening> = att
             .openings
             .iter()
