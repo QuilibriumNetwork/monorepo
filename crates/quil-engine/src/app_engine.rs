@@ -36547,6 +36547,10 @@ mod storage_attestation_pause_tests {
 }
 
 #[cfg(test)]
+#[path = "app_engine_stall_ageing_tests.rs"]
+mod stall_ageing_tests;
+
+#[cfg(test)]
 #[path = "app_engine_proof_backlog_tests.rs"]
 mod proof_backlog_tests;
 
