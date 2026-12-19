@@ -1019,9 +1019,13 @@ struct RoutingSeen {
     arrived: std::time::Instant,
     /// Whether this shard has logged holding it for its designated shard.
     logged: bool,
+    /// The materialized frame when a proposal first carried it through a
+    /// stall ([`stall_carry_allowed`]).
+    carried_from: Option<u64>,
 }
 
-/// How long an arrival stays stamped once no collection holds it.
+/// How long an arrival stays stamped once no collection holds it; a carried
+/// one stays longer ([`stamp_kept`]).
 const ROUTING_CLOCK_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Arrival stamps a new arrival finds a shard keeping at most: as many
@@ -1034,8 +1038,7 @@ const ROUTING_CLOCK_CAP: usize = 65_536;
 /// How long each collected bundle has waited since it reached this shard, and
 /// whether this is the first collection to hold it. A bundle without a stamped
 /// arrival starts waiting now; a bundle without confidential operations does
-/// not wait. Stamps that no collection holds expire after
-/// [`ROUTING_CLOCK_TTL`].
+/// not wait. Stamps that no collection holds expire as [`stamp_kept`] says.
 fn routing_waits(
     clock: &RoutingClock,
     hashes: &[[u8; 32]],
@@ -1046,9 +1049,7 @@ fn routing_waits(
     // per turn, not by a scan of the list for every stamp.
     let held: std::collections::HashSet<&[u8; 32]> = hashes.iter().collect();
     let mut seen = clock.lock().unwrap_or_else(|e| e.into_inner());
-    seen.retain(|hash, entry| {
-        held.contains(hash) || now.saturating_duration_since(entry.arrived) < ROUTING_CLOCK_TTL
-    });
+    seen.retain(|hash, entry| held.contains(hash) || stamp_kept(entry, now));
     hashes
         .iter()
         .zip(operations)
@@ -1059,6 +1060,7 @@ fn routing_waits(
             let entry = seen.entry(*hash).or_insert(RoutingSeen {
                 arrived: now,
                 logged: false,
+                carried_from: None,
             });
             let first = !std::mem::replace(&mut entry.logged, true);
             (now.saturating_duration_since(entry.arrived), first)
@@ -1089,28 +1091,40 @@ fn stamp_arrival(clock: &RoutingClock, canonical: &[u8], now: std::time::Instant
         RoutingSeen {
             arrived: now,
             logged: false,
+            carried_from: None,
         },
     );
     true
 }
 
-/// Drop the stamps older than [`ROUTING_CLOCK_TTL`] and, while the clock
-/// still holds [`ROUTING_CLOCK_CAP`] or more, the oldest arrivals down to
-/// three quarters of the cap. Run on the engine's cleanup timer as well as
-/// when a stamp would exceed the cap: a collection prunes only on a
-/// leader's turn, and a shard whose members seldom lead kept every stamp.
+/// Whether a stamp stays: younger than [`ROUTING_CLOCK_TTL`], or one a
+/// proposal carried through a stall ([`stall_carry_allowed`]) until a TTL
+/// past [`STALL_CARRY_MAX`]. Dropped earlier, a carried bundle was stamped
+/// again on its next turn and its bounds restarted, so an hour-long stall
+/// carried it for good; kept, its ended carry lets it age out.
+fn stamp_kept(entry: &RoutingSeen, now: std::time::Instant) -> bool {
+    let age = now.saturating_duration_since(entry.arrived);
+    age < ROUTING_CLOCK_TTL
+        || (entry.carried_from.is_some() && age < STALL_CARRY_MAX + ROUTING_CLOCK_TTL)
+}
+
+/// Drop the stamps [`stamp_kept`] does not keep and, while the clock still
+/// holds [`ROUTING_CLOCK_CAP`] or more, the oldest arrivals down to three
+/// quarters of the cap, carried ones last. Run on the engine's cleanup timer
+/// as well as when a stamp would exceed the cap: a collection prunes only on
+/// a leader's turn, and a shard whose members seldom lead kept every stamp.
 /// A bundle a collection still holds after its stamp went waits from that
 /// collection.
 fn prune_routing_clock(seen: &mut HashMap<[u8; 32], RoutingSeen>, now: std::time::Instant) {
-    seen.retain(|_, entry| now.saturating_duration_since(entry.arrived) < ROUTING_CLOCK_TTL);
+    seen.retain(|_, entry| stamp_kept(entry, now));
     if seen.len() < ROUTING_CLOCK_CAP {
         return;
     }
-    let mut arrivals: Vec<([u8; 32], std::time::Instant)> = seen
+    let mut arrivals: Vec<([u8; 32], (bool, std::time::Instant))> = seen
         .iter()
-        .map(|(hash, entry)| (*hash, entry.arrived))
+        .map(|(hash, entry)| (*hash, (entry.carried_from.is_some(), entry.arrived)))
         .collect();
-    arrivals.sort_unstable_by_key(|(_, arrived)| *arrived);
+    arrivals.sort_unstable_by_key(|(_, order)| *order);
     let excess = seen.len() - ROUTING_CLOCK_CAP * 3 / 4;
     for (hash, _) in arrivals.into_iter().take(excess) {
         seen.remove(&hash);
@@ -1962,14 +1976,14 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 "retiring shard drains: proposing an empty frame"
             );
         }
-        let raw_messages = if draining
+        let (raw_messages, aged_out) = if draining
             || self
                 .session_closing
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
-            self.message_collector.collect_for_rank(rank)
+            self.message_collector.collect_and_age(rank)
         };
         let mut request_bundles: Vec<quil_types::proto::global::MessageBundle> =
             Vec::with_capacity(raw_messages.len());
@@ -2369,6 +2383,53 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         );
                     }
                 }
+                // A bundle verified to execute may be carried by this proposal
+                // and still not finalize: the mempool ages by rank, so a stall
+                // whose turns collect would drop it from the only shard that
+                // can propose it. Filed at this rank with the held ones (one
+                // call, below), it waits with them, within
+                // [`stall_carry_allowed`]'s bounds and the rank's caps. What
+                // failed verification is not carried and ages out as before.
+                let materialized = self
+                    .shard_mat_frame
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let now = std::time::Instant::now();
+                let verified: Vec<(usize, [u8; 32])> = selection
+                    .iter()
+                    .zip(&origins)
+                    .zip(&canonical_requests)
+                    .filter(|((choice, _), canon)| {
+                        **choice == Budgeted::Carry
+                            && manager.verified_to_execute(application, canon)
+                    })
+                    .map(|((_, origin), canon)| (*origin, routing_key(canon)))
+                    .collect();
+                let carried: Vec<usize> = verified
+                    .iter()
+                    .filter(|(_, hash)| {
+                        stall_carry_allowed(&self.routing_seen, hash, materialized, now)
+                    })
+                    .map(|(origin, _)| *origin)
+                    .collect();
+                let ended = verified.len() - carried.len();
+                let oldest = oldest_arrival(&self.routing_seen, &verified, now);
+                if (ended > 0 || oldest >= STALL_CARRY_NOTE)
+                    && budget_note_due(&[&self.filter[..], b"stall"].concat(), now)
+                {
+                    warn!(
+                        filter = %hex::encode(&self.filter),
+                        frame = frame_number,
+                        rank,
+                        carried = carried.len(),
+                        ended,
+                        oldest_secs = oldest.as_secs(),
+                        scope = "this shard",
+                        action = "check the shard's committee: what is carried executes with its next frame",
+                        "verified submissions carried past ranks that finalized no frame; ended ones \
+                         had their bound and age out"
+                    );
+                }
+                held_back.extend(&carried);
                 let held: Vec<usize> = selection
                     .iter()
                     .zip(&origins)
@@ -2474,11 +2535,23 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // (`MessageCollector::carry_forward`).
         if !held_back.is_empty() {
             held_back.sort_unstable();
+            held_back.dedup();
             let held: Vec<Vec<u8>> = held_back
                 .iter()
                 .map(|index| raw_messages[*index].clone())
                 .collect();
             self.mempool.carry_forward(rank, &held);
+        }
+        // After the carries above, so what they filed again is not reported. A
+        // private parent's collector is a copy: nothing leaves the mempool here.
+        if !self.private_parent {
+            note_aged_out(
+                &self.filter,
+                rank,
+                &aged_out,
+                &self.mempool,
+                self.execution_engine.as_ref(),
+            );
         }
         // The leader executes these after finalization like every member;
         // start verifying their proofs now.
@@ -17594,6 +17667,151 @@ impl ProofHolds {
     }
 }
 
+/// What left a shard's mempool by age since its last line.
+#[derive(Default)]
+struct AgedOut {
+    messages: u64,
+    bytes: u64,
+    confidential: u64,
+    verified: u64,
+    bundles: Vec<String>,
+    logged: Option<std::time::Instant>,
+}
+
+/// Aged messages read closely per turn: a flood's can take long to classify.
+const AGED_OUT_SAMPLE: usize = 64;
+/// Bundles a line names.
+const AGED_OUT_NAMED: usize = 8;
+const AGED_OUT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Count what this collection pruned and nothing filed again; at most one line
+/// per [`AGED_OUT_LOG_EVERY`] per shard while it keeps leaving. A warning when
+/// a verified bundle left, which nothing else reports and the wallet is not
+/// told of; forged submissions ageing out are routine.
+fn note_aged_out(
+    filter: &[u8],
+    rank: u64,
+    aged: &[Vec<u8>],
+    mempool: &MessageCollector,
+    manager: Option<&Arc<quil_execution::ExecutionEngineManager>>,
+) {
+    static AGED: std::sync::LazyLock<std::sync::Mutex<HashMap<Vec<u8>, AgedOut>>> =
+        std::sync::LazyLock::new(Default::default);
+    use sha3::{Digest, Sha3_256};
+    let left: Vec<&Vec<u8>> = aged.iter().filter(|data| !mempool.holds(data)).collect();
+    if left.is_empty() {
+        return;
+    }
+    let application = &filter[..filter.len().min(32)];
+    let mut all = AGED.lock().unwrap_or_else(|e| e.into_inner());
+    let out = all.entry(filter.to_vec()).or_default();
+    out.messages += left.len() as u64;
+    out.bytes += left.iter().map(|data| data.len() as u64).sum::<u64>();
+    for data in left.iter().take(AGED_OUT_SAMPLE) {
+        if quil_execution::ExecutionEngineManager::confidential_operation_count(application, data)
+            == 0
+        {
+            continue;
+        }
+        out.confidential += 1;
+        let verified =
+            manager.is_some_and(|manager| manager.verified_to_execute(application, data));
+        out.verified += u64::from(verified);
+        if verified && out.bundles.len() < AGED_OUT_NAMED {
+            let hash: [u8; 32] = Sha3_256::digest(data).into();
+            out.bundles.push(hex::encode(&hash[..4]));
+        }
+    }
+    let now = std::time::Instant::now();
+    if out
+        .logged
+        .is_some_and(|at| now.saturating_duration_since(at) < AGED_OUT_LOG_EVERY)
+    {
+        return;
+    }
+    let logged = std::mem::replace(
+        out,
+        AgedOut {
+            logged: Some(now),
+            ..Default::default()
+        },
+    );
+    let bundles = logged.bundles.join(",");
+    if logged.verified > 0 {
+        warn!(
+            filter = %hex::encode(filter),
+            rank,
+            messages = logged.messages,
+            bytes = logged.bytes,
+            confidential = logged.confidential,
+            verified = logged.verified,
+            bundles = %bundles,
+            sampled_per_turn = AGED_OUT_SAMPLE,
+            scope = "this shard",
+            action = "check the shard's frames and the wallet: a named bundle needs resubmitting unless this proposal's frame finalizes",
+            "submissions left this shard's mempool by age, verified ones among them"
+        );
+    } else {
+        info!(
+            filter = %hex::encode(filter),
+            rank,
+            messages = logged.messages,
+            bytes = logged.bytes,
+            confidential = logged.confidential,
+            verified = 0u64,
+            sampled_per_turn = AGED_OUT_SAMPLE,
+            scope = "this shard",
+            action = "none: nothing verified among those read",
+            "submissions left this shard's mempool by age"
+        );
+    }
+}
+
+/// How many frames materialized since a proposal first carried a verified
+/// bundle end the carry: frames ran, so one that left it out or skipped it
+/// had its chance, and it ages out as any other message does.
+const STALL_CARRY_FRAMES: u64 = 10;
+/// How long after its arrival a verified bundle is carried at most. With no
+/// frame at all, so nothing else ends it, this frees a full buffer. Above the
+/// longest shard stall seen (3.6 h on mainnet, 2026-10-31).
+const STALL_CARRY_MAX: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// Carried this long, a bundle is reported.
+const STALL_CARRY_NOTE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether a proposal carries bundle `hash`, verified to execute, forward to
+/// its rank. The rank buffers' caps still bound it.
+fn stall_carry_allowed(
+    clock: &RoutingClock,
+    hash: &[u8; 32],
+    materialized: u64,
+    now: std::time::Instant,
+) -> bool {
+    let mut seen = clock.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = seen.entry(*hash).or_insert(RoutingSeen {
+        arrived: now,
+        logged: false,
+        carried_from: None,
+    });
+    let from = *entry.carried_from.get_or_insert(materialized);
+    materialized.saturating_sub(from) < STALL_CARRY_FRAMES
+        && now.saturating_duration_since(entry.arrived) < STALL_CARRY_MAX
+}
+
+/// How long the longest waiting of `bundles` has been here.
+fn oldest_arrival(
+    clock: &RoutingClock,
+    bundles: &[(usize, [u8; 32])],
+    now: std::time::Instant,
+) -> std::time::Duration {
+    let seen = clock.lock().unwrap_or_else(|e| e.into_inner());
+    bundles
+        .iter()
+        .filter_map(|(_, hash)| seen.get(hash))
+        .map(|entry| now.saturating_duration_since(entry.arrived))
+        .max()
+        .unwrap_or_default()
+}
+
 fn budget_note_due(filter: &[u8], now: std::time::Instant) -> bool {
     static NOTES: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::time::Instant>>,
@@ -28456,6 +28674,53 @@ mod tests {
         assert!(seen.contains_key(&routing_key(&30_001u32.to_be_bytes())));
     }
 
+    /// A stamp a proposal carried through a stall outlives the expiry until
+    /// a TTL past the carry's time bound, so its bounds do not restart; over
+    /// the cap, uncarried stamps go first, however recent.
+    #[test]
+    fn a_carried_stamp_outlives_the_expiry_and_goes_last() {
+        let clock: RoutingClock = Default::default();
+        let t0 = std::time::Instant::now();
+        let carried = routing_key(b"carried");
+        assert!(stamp_arrival(&clock, b"carried", t0));
+        assert!(stall_carry_allowed(&clock, &carried, 0, t0));
+        assert!(stamp_arrival(&clock, b"plain", t0));
+        prune_routing_clock(&mut clock.lock().unwrap(), t0 + STALL_CARRY_MAX);
+        {
+            let seen = clock.lock().unwrap();
+            assert!(
+                seen.contains_key(&carried),
+                "the cleanup prune dropped a carried stamp"
+            );
+            assert!(!seen.contains_key(&routing_key(b"plain")));
+        }
+        assert!(
+            !stall_carry_allowed(&clock, &carried, 0, t0 + STALL_CARRY_MAX),
+            "the carry's time bound restarted"
+        );
+        prune_routing_clock(
+            &mut clock.lock().unwrap(),
+            t0 + STALL_CARRY_MAX + ROUTING_CLOCK_TTL,
+        );
+        assert!(
+            clock.lock().unwrap().is_empty(),
+            "a carried stamp stays for good"
+        );
+        // Over the cap: the carried stamp is the oldest, and stays.
+        assert!(stamp_arrival(&clock, b"carried", t0));
+        assert!(stall_carry_allowed(&clock, &carried, 0, t0));
+        let later = t0 + std::time::Duration::from_secs(1);
+        for n in 0..ROUTING_CLOCK_CAP as u32 {
+            stamp_arrival(&clock, &n.to_be_bytes(), later);
+        }
+        let seen = clock.lock().unwrap();
+        assert!(seen.len() <= ROUTING_CLOCK_CAP * 3 / 4 + 1);
+        assert!(
+            seen.contains_key(&carried),
+            "the cap dropped a carried stamp first"
+        );
+    }
+
     /// The cleanup timer expires routing stamps without a collection: a
     /// shard whose members seldom lead would otherwise keep each one until
     /// the cap.
@@ -28656,6 +28921,7 @@ mod tests {
                     RoutingSeen {
                         arrived: t0,
                         logged: false,
+                        carried_from: None,
                     },
                 );
             }

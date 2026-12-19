@@ -1830,6 +1830,23 @@ impl TokenPolicy {
         )) == Some(false)
     }
 
+    /// Whether one confidential operation passed verification here: its
+    /// verdict is an accepted one, or it carries no worker proof and dispatch
+    /// does not refuse it before native work.
+    pub(crate) fn verdict_accepted(&self, address: &[u8], bytes: &[u8], tp: u32) -> bool {
+        let Some((application, limits)) = self.worker_request_shape(address, tp) else {
+            return self.preflight(address, bytes, tp).is_ok();
+        };
+        self.preflight(address, bytes, tp).is_ok()
+            && cached_verdict(&verdict_key(
+                &self.network,
+                &application,
+                bytes,
+                limits,
+                self.native_budget,
+            )) == Some(true)
+    }
+
     /// Verify one confidential operation ahead of materialization so the
     /// verdict is cached. The outcome only reports what happened: busy
     /// workers, invalid proofs and unknown types are all re-handled by

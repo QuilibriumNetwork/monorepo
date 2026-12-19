@@ -6515,6 +6515,12 @@ impl MessageCollector {
     /// rate every finalized frame came out empty (messages were consumed
     /// by earlier proposals that never finalized).
     pub fn collect_for_rank(&self, rank: u64) -> Vec<Vec<u8>> {
+        self.collect_and_age(rank).0
+    }
+
+    /// [`Self::collect_for_rank`], and what this collection pruned: the first
+    /// list holds those too, for one last proposal.
+    pub(crate) fn collect_and_age(&self, rank: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         self.note_rank(rank);
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
         let mut messages: Vec<Vec<u8>> = Vec::new();
@@ -6553,12 +6559,13 @@ impl MessageCollector {
         // path besides `mark_finalized`. No per-frame count cap — global
         // frames carry every pending request (direct transport, no gossip
         // size ceiling).
+        let mut aged = Vec::new();
         if rank > RETENTION_WINDOW {
             let cutoff = rank - RETENTION_WINDOW;
             let mut buffers = self.buffers.write().unwrap();
             let mut gone: Vec<u64> = buffers.keys().copied().filter(|r| *r < cutoff).collect();
             gone.sort_unstable();
-            let mut aged: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
+            let mut pruned: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
             let mut kept: Option<RankBuffer> = None;
             for m in gone
                 .iter()
@@ -6571,7 +6578,7 @@ impl MessageCollector {
                     kept.get_or_insert_with(RankBuffer::new).add(m);
                     continue;
                 }
-                match aged.entry(m.hash) {
+                match pruned.entry(m.hash) {
                     std::collections::hash_map::Entry::Occupied(mut held) => {
                         held.get_mut().deferred |= m.deferred;
                     }
@@ -6586,10 +6593,21 @@ impl MessageCollector {
                     into.add(m);
                 }
             }
-            *self.aged.lock().unwrap() = aged;
+            aged.extend(pruned.values().map(|m| m.data.clone()));
+            *self.aged.lock().unwrap() = pruned;
         }
 
-        messages
+        (messages, aged)
+    }
+
+    /// Whether any rank holds this message.
+    pub(crate) fn holds(&self, data: &[u8]) -> bool {
+        let key = message_key(data);
+        self.buffers
+            .read()
+            .unwrap()
+            .values()
+            .any(|buffer| buffer.contains(&key))
     }
 
     /// Leave `raw` out of this node's GLOBAL proposals while it is held
@@ -8967,6 +8985,18 @@ mod tests {
         mc.remove(&fillers);
         assert_eq!(mc.readmit(data.clone()), SubmitOutcome::Accepted);
         assert_eq!(mc.collect_for_rank(0), vec![data]);
+    }
+
+    #[test]
+    fn a_collection_reports_exactly_what_it_pruned() {
+        let mc = MessageCollector::new();
+        mc.add_message(5, b"old".to_vec());
+        mc.add_message(40, b"kept".to_vec());
+        let (collected, aged) = mc.collect_and_age(45);
+        assert_eq!(collected.len(), 2, "one last proposal reads the old one");
+        assert_eq!(aged, vec![b"old".to_vec()]);
+        assert!(!mc.holds(b"old") && mc.holds(b"kept"));
+        assert!(mc.collect_and_age(46).1.is_empty(), "reported once");
     }
 
     #[test]

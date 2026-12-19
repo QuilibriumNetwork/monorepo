@@ -931,6 +931,50 @@ impl ExecutionEngineManager {
         }
     }
 
+    /// Whether a canonical bundle holds confidential operations and each has
+    /// passed verification on this node: an accepted verdict, or no worker
+    /// proof to verify and no refusal before native work. False without a
+    /// token policy.
+    pub fn verified_to_execute(&self, address: &[u8], bundle_bytes: &[u8]) -> bool {
+        #[cfg(feature = "native-proof")]
+        {
+            let Some(Ok(application)) = address.get(..32).map(<[u8; 32]>::try_from) else {
+                return false;
+            };
+            if !self
+                .select_engine(&application)
+                .is_ok_and(|name| name == "token")
+            {
+                return false;
+            }
+            let policy = match self.engines.read() {
+                Ok(engines) => engines
+                    .get("token")
+                    .and_then(|e| e.as_any())
+                    .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
+                    .and_then(TokenExecutionEngine::token_verifier)
+                    .map(|(policy, _)| policy),
+                Err(_) => None,
+            };
+            let Some(policy) = policy else {
+                return false;
+            };
+            let operations = TokenExecutionEngine::confidential_operations(&[(
+                application.to_vec(),
+                bundle_bytes.to_vec(),
+            )]);
+            return !operations.is_empty()
+                && operations
+                    .iter()
+                    .all(|(address, bytes, tp)| policy.verdict_accepted(address, bytes, *tp));
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (address, bundle_bytes);
+            false
+        }
+    }
+
     /// The per-frame proof-verification budget in worker-seconds; `None`
     /// (unbounded) without a worker.
     pub fn token_verification_budget(&self) -> Option<f64> {
