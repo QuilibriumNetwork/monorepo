@@ -2375,8 +2375,9 @@ struct SupplyResponse {
     /// Audited migration baseline (the transparent set at migration time).
     #[serde(skip_serializing_if = "Option::is_none")]
     migration_baseline: Option<SupplyBaseline>,
-    /// Present only when `?scan=1`: a live sum over the PUBLIC supply — the
-    /// transparent coin set plus the earned/mined reward balances.
+    /// Present only when `?scan=1`: a live sum of the legacy transparent coin
+    /// set, shielded or not, plus the unclaimed reward balances (see
+    /// `SUPPLY_NOTE`).
     #[serde(skip_serializing_if = "Option::is_none")]
     live_public: Option<SupplyLive>,
     /// QUIL token operations since 2.1, from stored GLOBAL frames; `null`
@@ -2473,8 +2474,11 @@ struct SupplyLive {
     /// (public plaintext, under the GLOBAL intrinsic domain).
     reward_provers: u64,
     reward_subunits: String,
-    /// transparent coins + reward balances — the full PUBLIC supply. Only
-    /// shielded (lattice) coins are value-hidden and excluded.
+    /// transparent coins + reward balances. Not a supply total: a shield
+    /// leaves its legacy source coin in place, so shielded legacy value stays
+    /// counted, and its fee is counted again in the reward balances it
+    /// credits. Claimed rewards and the outputs of shields are shielded coins,
+    /// whose values are hidden and not counted.
     total_public_subunits: String,
     total_public_quil: String,
     value_hidden_coins: u64,
@@ -2514,6 +2518,19 @@ fn migration_supply_baseline(crdt: Arc<quil_hypergraph::HypergraphCrdt>) -> Opti
     })
 }
 
+/// What `/token/supply` serves, read from `classify` in `supply_index`.
+const SUPPLY_NOTE: &str =
+    "migration_baseline is the audited transparent total at migration. ?scan=1 sums, \
+     as live_public: transparent_subunits, every legacy transparent QUIL coin, shielded \
+     or not (a shield leaves its source coin in place; GLOBAL only marks it consumed, \
+     counted in token_ops.shielded_legacy_coins); and reward_subunits, the unclaimed \
+     per-prover reward balances: issuance plus fee shares, including shield fees, \
+     so a shielded legacy coin's fee is counted twice. Reward claims move balances \
+     into shielded coins, so claimed rewards drop out (token_ops.claimed_subunits). \
+     Shielded coins are value-hidden and not counted. total_public_subunits is their \
+     sum: neither total, circulating nor emitted supply. (?scan=1 uses the supply \
+     index when ready, otherwise scans; server result cached ~180s.)";
+
 fn token_supply_body(
     migration_baseline: Option<SupplyBaseline>,
     counts: Option<crate::supply_index::SupplyCounts>,
@@ -2525,11 +2542,7 @@ fn token_supply_body(
         migration_baseline,
         live_public: counts.map(Into::into),
         token_ops,
-        note: "migration_baseline is the audited transparent total at migration. ?scan=1 sums \
-               the full PUBLIC supply: transparent coins (QUIL_TOKEN) + earned/mined \
-               reward balances (public plaintext, GLOBAL intrinsic domain). Only SHIELDED \
-               lattice coins are value-hidden and excluded — everything else is derivable. \
-               (?scan=1 uses the supply index when ready, otherwise scans; server result cached ~180s.)",
+        note: SUPPLY_NOTE,
     })
 }
 
@@ -2570,9 +2583,9 @@ pub async fn handle_token_supply(
         None
     };
 
-    // Optional (expensive) live PUBLIC-supply scan: transparent coins (QUIL_TOKEN
-    // domain) + earned reward balances (GLOBAL intrinsic domain). Only shielded
-    // (lattice) coins are value-hidden and left uncounted.
+    // Optional (expensive) live scan: legacy transparent coins (QUIL_TOKEN
+    // domain), shielded or not, + unclaimed reward balances (GLOBAL intrinsic
+    // domain). Shielded (lattice) coins are value-hidden and left uncounted.
     let body = if want_scan && indexed.is_none() {
         let crdt = state.crdt.clone();
         let cache_state = state.clone();

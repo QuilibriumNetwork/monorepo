@@ -2074,6 +2074,95 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// What `live_public` counts once a legacy coin is shielded: the source
+    /// coin stays counted, the shield fee's reward share is counted again,
+    /// and a claimed reward drops out. The note must say so.
+    #[tokio::test]
+    async fn live_supply_counts_shielded_legacy_coins_and_drops_claimed_rewards() {
+        use quil_execution::token_intrinsic::{global_commit, spent_check};
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let raw = db.inner();
+        let store: Arc<dyn HypergraphStore> =
+            Arc::new(quil_store::RocksHypergraphStore::new(raw.clone()));
+        let crdt = Arc::new(HypergraphCrdt::new(
+            store,
+            Arc::new(quil_tries::ShaInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            raw.clone(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        // A legacy coin of 7000, shielded at a fee of 25: the global commit
+        // records its source as consumed and credits the fee to a prover.
+        add_coin(&crdt, 1, 7_000);
+        let marker = spent_check::key_image_spent_address(&[1; 32]).unwrap();
+        crdt.add_vertex(
+            &Location {
+                app_address: GLOBAL,
+                data_address: global_commit::consumed_address(&QUIL, &marker).unwrap(),
+            },
+            &global_commit::encode_consumed_record(&[9; 32]).unwrap(),
+        )
+        .unwrap();
+        add_hidden_coin(&crdt, 2);
+        add_reward(&crdt, 3, 25);
+        // A second prover's balance, then claimed in full.
+        add_reward(&crdt, 4, 500);
+        crdt.commit(1).unwrap();
+        add_reward(&crdt, 4, 0);
+        crdt.commit(2).unwrap();
+        let hstate = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
+        assert!(
+            global_commit::is_consumed(&hstate, &QUIL, &marker).unwrap(),
+            "fixture: the legacy source must read as shielded"
+        );
+
+        let state = crate::ExplorerState::new(
+            Arc::new(quil_store::RocksClockStore::new(raw.clone())),
+            crdt.clone(),
+            Arc::new(quil_execution::prover_registry::SharedProverRegistry::new()),
+            Arc::new(quil_store::RocksKeyStore::new(raw.clone())),
+            Arc::new(quil_store::RocksShardsStore::new(raw.clone())),
+            None,
+            None,
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(crate::RecentMessageRing::new(16)),
+            Arc::new(AtomicU64::new(2)),
+        );
+        let response = crate::handlers::handle_token_supply(
+            Method::GET,
+            State(state),
+            Query(HashMap::from([("scan".to_string(), "1".to_string())])),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        let live = &body["live_public"];
+        assert_eq!(live["transparent_coins"], 1, "shielded source dropped");
+        assert_eq!(live["transparent_subunits"], "7000");
+        assert_eq!(live["reward_provers"], 1, "claimed balance still counted");
+        assert_eq!(live["reward_subunits"], "25");
+        assert_eq!(live["value_hidden_coins"], 1);
+        assert_eq!(live["total_public_subunits"], "7025");
+        let note = body["note"].as_str().unwrap();
+        assert!(
+            !note.contains("full PUBLIC supply"),
+            "note calls the sum the full public supply: {note}"
+        );
+        for counted in [
+            "shielded or not",
+            "fee is counted twice",
+            "claimed rewards drop out",
+            "token_ops.shielded_legacy_coins",
+            "token_ops.claimed_subunits",
+        ] {
+            assert!(note.contains(counted), "note omits {counted:?}: {note}");
+        }
+    }
+
     #[tokio::test]
     async fn indexed_supply_matches_full_scan_after_coin_removal() {
         let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
