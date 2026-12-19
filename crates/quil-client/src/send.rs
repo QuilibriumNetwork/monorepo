@@ -243,7 +243,7 @@ pub async fn send_paid_request(
         ],
         timestamp,
     };
-    let (claim, global_execution) = crate::commands::token::pay_for_bundle(
+    let (claim, global_execution, pending) = crate::commands::token::pay_for_bundle(
         global,
         execution_domain,
         &rest,
@@ -275,7 +275,11 @@ pub async fn send_paid_request(
             == quil_execution::token_intrinsic::settlement_claim::bundle_context(&rest)?,
         "paid bundle does not match the settlement's binding"
     );
-    send_to_venue(client, key_manager, submit_domain, global_execution, bundle).await
+    send_to_venue(client, key_manager, submit_domain, global_execution, bundle).await?;
+    if let Some(pending) = pending {
+        pending.accepted();
+    }
+    Ok(())
 }
 
 /// Publish a bundle to the venue that executes it: the global prover topic

@@ -5957,17 +5957,17 @@ fn prefund_journal(tc: &TokenCtx) -> std::path::PathBuf {
     tc.config_dir.join("wallet-prefunded-settlements.txt")
 }
 
-/// The journal's entries, none when it cannot be read (listing only).
-#[cfg(feature = "native-proof")]
-fn read_prefunded(tc: &TokenCtx) -> Vec<PrefundedSettlement> {
-    read_prefunded_checked(tc).unwrap_or_default()
-}
-
-/// The journal's entries; a missing journal holds none. Rewrites read
-/// through this, so a journal that cannot be read is never replaced by
-/// one without its other entries.
+/// The journal's entries; a missing journal holds none. One that cannot be
+/// read is an error, never an empty journal: a listing would say there is
+/// none, a payment would pay anew, and a rewrite would drop the other
+/// entries.
 #[cfg(feature = "native-proof")]
 fn read_prefunded_checked(tc: &TokenCtx) -> anyhow::Result<Vec<PrefundedSettlement>> {
+    read_prefunded_at(&prefund_journal(tc))
+}
+
+#[cfg(feature = "native-proof")]
+fn read_prefunded_at(journal: &std::path::Path) -> anyhow::Result<Vec<PrefundedSettlement>> {
     let parse = |line: &str| -> Option<PrefundedSettlement> {
         let field: Vec<&str> = line.split_whitespace().collect();
         if field.len() != 6 {
@@ -5982,7 +5982,7 @@ fn read_prefunded_checked(tc: &TokenCtx) -> anyhow::Result<Vec<PrefundedSettleme
             used: field[5].parse().ok()?,
         })
     };
-    let text = match std::fs::read_to_string(prefund_journal(tc)) {
+    let text = match std::fs::read_to_string(journal) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(anyhow::anyhow!("pre-funded settlement journal: {e}")),
@@ -5992,6 +5992,14 @@ fn read_prefunded_checked(tc: &TokenCtx) -> anyhow::Result<Vec<PrefundedSettleme
 
 #[cfg(feature = "native-proof")]
 fn write_prefunded(tc: &TokenCtx, entries: &[PrefundedSettlement]) -> anyhow::Result<()> {
+    write_prefunded_at(&prefund_journal(tc), entries)
+}
+
+#[cfg(feature = "native-proof")]
+fn write_prefunded_at(
+    journal: &std::path::Path,
+    entries: &[PrefundedSettlement],
+) -> anyhow::Result<()> {
     let body: String = entries
         .iter()
         .map(|e| {
@@ -6006,7 +6014,7 @@ fn write_prefunded(tc: &TokenCtx, entries: &[PrefundedSettlement]) -> anyhow::Re
             )
         })
         .collect();
-    quil_config::atomic_write(&prefund_journal(tc), body.as_bytes(), 0o644)
+    quil_config::atomic_write(journal, body.as_bytes(), 0o644)
         .map_err(|e| anyhow::anyhow!("pre-funded settlement journal: {e}"))
 }
 
@@ -6030,45 +6038,115 @@ fn forget_prefunded(tc: &TokenCtx, receipt: &[u8; 32]) -> anyhow::Result<()> {
     write_prefunded(tc, &entries)
 }
 
-/// Whether `destination` has already consumed `receipt`, read from the
-/// destination application's own tree. An unreadable answer is reported as not
-/// consumed: the settlement is spent either way, and a doomed submission is
-/// rejected without cost.
-///
-/// The marker's only field sits at key `[0xff; 32]`, which is not a hypergraph
-/// field index, so it is never decoded into `entries`; the vertex's `present`
-/// flag is what says the marker is there.
+/// What the destination application's tree says of a settlement.
 #[cfg(feature = "native-proof")]
-async fn settlement_consumed(tc: &TokenCtx, destination: &[u8; 32], receipt: &[u8; 32]) -> bool {
-    let marker = match quil_execution::token_intrinsic::settlement_claim::consumption_marker(
-        destination,
-        receipt,
-    ) {
-        Ok(marker) => marker,
-        Err(_) => return false,
+#[derive(Debug, PartialEq, Eq)]
+enum Consumption {
+    Consumed,
+    NotConsumed,
+    /// The read failed or the node did not say; why.
+    Unknown(String),
+}
+
+/// Whether `destination` has already consumed `receipt`, read from the
+/// destination application's own tree.
+#[cfg(feature = "native-proof")]
+async fn settlement_consumption(
+    tc: &TokenCtx,
+    destination: &[u8; 32],
+    receipt: &[u8; 32],
+) -> Consumption {
+    let read = async {
+        let marker = quil_execution::token_intrinsic::settlement_claim::consumption_marker(
+            destination,
+            receipt,
+        )
+        .map_err(|e| format!("consumption marker: {e}"))?;
+        let mut client = tc.connect().await.map_err(|e| format!("{e:#}"))?;
+        client
+            .get_vertex_data(quil_types::proto::node::GetVertexDataRequest {
+                address: [destination.as_slice(), marker.as_slice()].concat(),
+                ..Default::default()
+            })
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|status| status.message().to_string())
     };
-    let address = [destination.as_slice(), marker.as_slice()].concat();
-    let Ok(mut client) = tc.connect().await else {
-        return false;
-    };
-    match client
-        .get_vertex_data(quil_types::proto::node::GetVertexDataRequest {
-            address,
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(response) => {
-            let response = response.into_inner();
-            response.present.unwrap_or(false) || !response.entries.is_empty()
+    consumption_of(read.await)
+}
+
+/// [`settlement_consumption`] from the node's answer. The marker's only field
+/// sits at key `[0xff; 32]`, which is not a hypergraph field index, so it is
+/// never decoded into `entries`; the vertex's `present` flag is what says the
+/// marker is there, and a node that leaves it unset has not said.
+#[cfg(feature = "native-proof")]
+fn consumption_of(
+    read: Result<quil_types::proto::node::GetVertexDataResponse, String>,
+) -> Consumption {
+    match read {
+        Ok(response) if response.present == Some(true) || !response.entries.is_empty() => {
+            Consumption::Consumed
         }
-        Err(_) => false,
+        Ok(response) if response.present == Some(false) => Consumption::NotConsumed,
+        Ok(_) => Consumption::Unknown("the node did not say whether the marker is present".into()),
+        Err(reason) => Consumption::Unknown(reason),
+    }
+}
+
+/// Mark the journal's entry for `receipt` claimed at `now`; whether it is
+/// still there.
+#[cfg(feature = "native-proof")]
+fn mark_prefunded_used(
+    journal: &std::path::Path,
+    receipt: &[u8; 32],
+    now: u64,
+) -> anyhow::Result<bool> {
+    let mut entries = read_prefunded_at(journal)?;
+    let Some(entry) = entries.iter_mut().find(|e| &e.receipt == receipt) else {
+        return Ok(false);
+    };
+    entry.used = now;
+    write_prefunded_at(journal, &entries)?;
+    Ok(true)
+}
+
+/// A pre-funded settlement claimed while whether it was consumed was unknown:
+/// its entry is marked claimed only once a node accepts the bundle claiming
+/// it ([`Self::accepted`]), so a bundle never sent leaves it unclaimed.
+#[cfg(feature = "native-proof")]
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct PendingPrefund {
+    journal: std::path::PathBuf,
+    receipt: [u8; 32],
+}
+
+#[cfg(feature = "native-proof")]
+impl PendingPrefund {
+    /// The bundle claiming it was accepted: mark its entry claimed.
+    pub(crate) fn accepted(self) {
+        if let Err(e) =
+            mark_prefunded_used(&self.journal, &self.receipt, RecipientWallet::unix_now())
+        {
+            eprintln!(
+                "warning: the bundle claiming pre-funded settlement {} was accepted, but its \
+                 journal entry was not marked claimed ({e:#}); a later bundle may claim it \
+                 again and be refused. Check that {} is writable.",
+                hex::encode(self.receipt),
+                self.journal.display()
+            );
+        }
     }
 }
 
 /// Take the smallest never-claimed pre-funded settlement of `destination` that
 /// covers `required` and is not already consumed, marking it claimed. `None`
 /// when there is none to reuse.
+///
+/// One whose consumption cannot be read is taken but left unclaimed (`used`
+/// stays zero): paying anew instead would pay twice, and marking it before
+/// a node accepts the bundle would strand it if the bundle never went out.
+/// The caller marks it with [`PendingPrefund::accepted`].
 #[cfg(feature = "native-proof")]
 async fn take_prefunded(
     tc: &TokenCtx,
@@ -6076,26 +6154,31 @@ async fn take_prefunded(
     required: u128,
 ) -> anyhow::Result<Option<PrefundedSettlement>> {
     let now = RecipientWallet::unix_now();
-    let mut entries = read_prefunded(tc);
+    let mut entries = read_prefunded_checked(tc)?;
     entries.sort_by_key(|e| (e.amount, e.receipt));
-    let usable: Vec<[u8; 32]> = entries
-        .iter()
+    let usable: Vec<PrefundedSettlement> = entries
+        .into_iter()
         .filter(|e| e.destination == destination && e.amount >= required && e.used == 0)
-        .map(|e| e.receipt)
         .collect();
-    for receipt in usable {
-        if settlement_consumed(tc, &destination, &receipt).await {
-            forget_prefunded(tc, &receipt)?;
-            continue;
+    for entry in usable {
+        match settlement_consumption(tc, &destination, &entry.receipt).await {
+            Consumption::Consumed => forget_prefunded(tc, &entry.receipt)?,
+            Consumption::NotConsumed => {
+                if mark_prefunded_used(&prefund_journal(tc), &entry.receipt, now)? {
+                    return Ok(Some(PrefundedSettlement { used: now, ..entry }));
+                }
+            }
+            Consumption::Unknown(reason) => {
+                println!(
+                    "Whether {} already consumed pre-funded settlement {} is unknown ({reason}); \
+                     claiming it anyway, since a new payment would pay twice. It is marked \
+                     claimed once the node accepts the bundle.",
+                    hex::encode(destination),
+                    hex::encode(entry.receipt)
+                );
+                return Ok(Some(entry));
+            }
         }
-        let mut entries = read_prefunded(tc);
-        let Some(entry) = entries.iter_mut().find(|e| e.receipt == receipt) else {
-            continue;
-        };
-        entry.used = now;
-        let taken = entry.clone();
-        write_prefunded(tc, &entries)?;
-        return Ok(Some(taken));
     }
     Ok(None)
 }
@@ -6152,40 +6235,51 @@ pub(super) async fn run_prefund(
 /// applications whose state it holds: a regular node serves the shards it
 /// covers, so read through an archive (`--read-rpc`, plaintext and so also
 /// `--insecure-read-rpc`) to see an application executed in the global venue.
-/// A settlement this node cannot speak for is listed as it stands, never
+/// A settlement this node cannot speak for is listed as unknown, never
 /// dropped.
 #[cfg(feature = "native-proof")]
 pub(super) async fn run_prefunded(tc: &TokenCtx) -> anyhow::Result<()> {
-    let entries = read_prefunded(tc);
+    let entries = read_prefunded_checked(tc)?;
     if entries.is_empty() {
         println!("No pre-funded settlements.");
         return Ok(());
     }
     let mut remaining = Vec::with_capacity(entries.len());
     for entry in entries {
-        if settlement_consumed(tc, &entry.destination, &entry.receipt).await {
-            println!(
-                "{} consumed by {}",
-                hex::encode(entry.receipt),
-                hex::encode(entry.destination)
-            );
-            continue;
+        let consumption = settlement_consumption(tc, &entry.destination, &entry.receipt).await;
+        println!("{}", prefunded_line(&entry, &consumption));
+        if consumption != Consumption::Consumed {
+            remaining.push(entry);
         }
-        let state = if entry.used == 0 {
-            "unclaimed"
-        } else {
-            "claimed by a bundle; claim it by hand if that bundle never landed"
-        };
-        println!(
-            "{} {} base units for {} (claimant key {}) — {state}",
-            hex::encode(entry.receipt),
-            entry.amount,
-            hex::encode(entry.destination),
-            entry.key_id
-        );
-        remaining.push(entry);
     }
     write_prefunded(tc, &remaining)
+}
+
+/// [`run_prefunded`]'s line for `entry`.
+#[cfg(feature = "native-proof")]
+fn prefunded_line(entry: &PrefundedSettlement, consumption: &Consumption) -> String {
+    let destination = hex::encode(entry.destination);
+    if *consumption == Consumption::Consumed {
+        return format!("{} consumed by {destination}", hex::encode(entry.receipt));
+    }
+    let claimed = if entry.used == 0 {
+        "unclaimed"
+    } else {
+        "claimed by a bundle; claim it by hand if that bundle never landed"
+    };
+    let state = match consumption {
+        Consumption::Unknown(reason) => format!(
+            "{claimed}, but whether {destination} consumed it is unknown ({reason}): read through \
+             a node serving that application, or an archive (--read-rpc), and list again"
+        ),
+        _ => claimed.to_string(),
+    };
+    format!(
+        "{} {} base units for {destination} (claimant key {}) — {state}",
+        hex::encode(entry.receipt),
+        entry.amount,
+        entry.key_id
+    )
 }
 
 /// Page cap and owned-coin limit of a bundle payment's coin scan: those of
@@ -6354,17 +6448,23 @@ async fn quote_bundle(
 
 /// The claim of the smallest unused pre-funded settlement of `destination`
 /// covering `quote`, for the bundle it quotes; `None` when there is none.
-/// Waits up to `wait` for the settlement's GLOBAL record to be certified.
+/// Also the entry to mark claimed once a node accepts that bundle, when
+/// [`take_prefunded`] left it unclaimed. Waits up to `wait` for the
+/// settlement's GLOBAL record to be certified.
 #[cfg(feature = "native-proof")]
 async fn claim_prefunded(
     tc: &TokenCtx,
     destination: [u8; 32],
     quote: &BundleQuote,
     wait: std::time::Duration,
-) -> anyhow::Result<Option<Vec<u8>>> {
+) -> anyhow::Result<Option<(Vec<u8>, Option<PendingPrefund>)>> {
     let Some(prefunded) = take_prefunded(tc, destination, quote.amount).await? else {
         return Ok(None);
     };
+    let pending = (prefunded.used == 0).then(|| PendingPrefund {
+        journal: prefund_journal(tc),
+        receipt: prefunded.receipt,
+    });
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
     let signer = tc
@@ -6402,7 +6502,7 @@ async fn claim_prefunded(
         wait,
     )
     .await
-    .map(Some)
+    .map(|claim| Some((claim, pending)))
 }
 
 /// Pay, from this wallet's QUIL, for a bundle of operations on another
@@ -6412,7 +6512,9 @@ async fn claim_prefunded(
 /// settlement covers [`quote_bundle`]'s amount and goes to the destination
 /// venue's provers. `payment`, when given, also pays `value` QUIL to the
 /// payee in the same transaction (a paid mint's price). Waits up to `wait` for
-/// the settlement's GLOBAL record to be certified.
+/// the settlement's GLOBAL record to be certified. Also whether the bundle
+/// executes in the global venue, and the pre-funded settlement to mark
+/// claimed once a node accepts the bundle ([`PendingPrefund::accepted`]).
 #[cfg(feature = "native-proof")]
 pub(super) async fn pay_for_bundle(
     tc: &TokenCtx,
@@ -6420,15 +6522,15 @@ pub(super) async fn pay_for_bundle(
     rest: &quil_execution::message_envelope::CanonicalMessageBundle,
     payment: Option<(RecipientAddress, u128)>,
     wait: std::time::Duration,
-) -> anyhow::Result<(Vec<u8>, bool)> {
+) -> anyhow::Result<(Vec<u8>, bool, Option<PendingPrefund>)> {
     let quote = quote_bundle(tc, destination, rest).await?;
     let claimed_payment = paid_bundle::claimed_payment(&payment)?;
     // A pre-funded settlement of this destination pays for the bundle without
     // a new transaction. One that also carries a payment coin is not reused:
     // the payment is part of the settlement, chosen when it was paid.
     if payment.is_none() {
-        if let Some(claim) = claim_prefunded(tc, destination, &quote, wait).await? {
-            return Ok((claim, quote.global_execution));
+        if let Some((claim, pending)) = claim_prefunded(tc, destination, &quote, wait).await? {
+            return Ok((claim, quote.global_execution, pending));
         }
     }
     let receipt = run_pay(
@@ -6454,7 +6556,7 @@ pub(super) async fn pay_for_bundle(
         wait,
     )
     .await?;
-    Ok((claim, quote.global_execution))
+    Ok((claim, quote.global_execution, None))
 }
 
 /// SHA3-256 of a bundle's canonical bytes: what a shard routes it by, and what

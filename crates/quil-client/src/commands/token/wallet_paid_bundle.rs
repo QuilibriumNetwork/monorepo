@@ -298,7 +298,9 @@ where
     // a new transaction. One that also carries a payment coin is not reused:
     // the payment is part of the settlement, chosen when it was paid.
     if payment.is_none() {
-        if let Some(claim) = claim_prefunded(tc, wallet.application, &quote, wait).await? {
+        if let Some((claim, pending)) =
+            claim_prefunded(tc, wallet.application, &quote, wait).await?
+        {
             let submitted = send_claimed_bundle(
                 tc,
                 domain,
@@ -309,6 +311,9 @@ where
                 submitted,
             )
             .await?;
+            if let Some(pending) = pending {
+                pending.accepted();
+            }
             wallet.note_submitted(&unpaid.operation);
             return Ok(submitted);
         }

@@ -1895,6 +1895,96 @@ async fn an_unreadable_prefund_journal_is_an_error() {
     );
 }
 
+/// The listing says a settlement whose consumption is unknown is unknown,
+/// why, and what to check; a read one lists as before.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_prefunded_listing_says_when_consumption_is_unknown() {
+    let entry = prefunded([1; 32], [0x42; 32], 10);
+    let line = prefunded_line(&entry, &Consumption::Unknown("store offline".into()));
+    assert!(
+        line.contains("unclaimed, but whether")
+            && line.contains("is unknown (store offline)")
+            && line.contains("--read-rpc"),
+        "an unknown consumption was not listed as unknown: {line}"
+    );
+    assert_eq!(
+        prefunded_line(&entry, &Consumption::NotConsumed),
+        format!(
+            "{} 10 base units for {} (claimant key q-claimant) — unclaimed",
+            hex::encode([1; 32]),
+            hex::encode([0x42; 32])
+        )
+    );
+    assert_eq!(
+        prefunded_line(&entry, &Consumption::Consumed),
+        format!(
+            "{} consumed by {}",
+            hex::encode([1; 32]),
+            hex::encode([0x42; 32])
+        )
+    );
+}
+
+/// A node that leaves `present` unset has not said whether the marker is
+/// there: the marker's field never decodes into `entries`, so its absence
+/// there says nothing.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_vertex_read_without_presence_is_unknown() {
+    use quil_types::proto::node::GetVertexDataResponse;
+    let answer = |present| GetVertexDataResponse {
+        present,
+        ..Default::default()
+    };
+    assert_eq!(
+        consumption_of(Ok(answer(Some(true)))),
+        Consumption::Consumed
+    );
+    assert_eq!(
+        consumption_of(Ok(answer(Some(false)))),
+        Consumption::NotConsumed
+    );
+    assert!(
+        matches!(consumption_of(Ok(answer(None))), Consumption::Unknown(_)),
+        "a read without presence was taken as an answer"
+    );
+    assert_eq!(
+        consumption_of(Err("unavailable".into())),
+        Consumption::Unknown("unavailable".into())
+    );
+}
+
+/// A pre-funded settlement left unclaimed while its consumption was unknown
+/// is marked claimed once a node accepts the bundle claiming it.
+#[cfg(feature = "native-proof")]
+#[test]
+fn an_accepted_bundle_marks_its_prefund_claimed() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("wallet-prefunded-settlements.txt");
+    write_prefunded_at(
+        &journal,
+        &[
+            prefunded([1; 32], [0x42; 32], 10),
+            prefunded([2; 32], [0x42; 32], 20),
+        ],
+    )
+    .unwrap();
+    PendingPrefund {
+        journal: journal.clone(),
+        receipt: [1; 32],
+    }
+    .accepted();
+    let entries = read_prefunded_at(&journal).unwrap();
+    let used = |receipt| entries.iter().find(|e| e.receipt == receipt).unwrap().used;
+    assert_ne!(
+        used([1; 32]),
+        0,
+        "an accepted bundle left its prefund unclaimed"
+    );
+    assert_eq!(used([2; 32]), 0, "another prefund was marked claimed");
+}
+
 /// A node can answer a page that holds no coin: `recover_page` returns at
 /// once for it, without deriving the keys that open a coin and give its
 /// spend image.
