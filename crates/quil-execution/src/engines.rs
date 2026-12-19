@@ -5548,3 +5548,7 @@ mod update_replay_tests;
 #[cfg(all(test, feature = "confidential-tokens"))]
 #[path = "creation_floor_engine_tests.rs"]
 mod creation_floor_engine_tests;
+
+#[cfg(all(test, feature = "confidential-tokens"))]
+#[path = "settlement_marker_engine_tests.rs"]
+mod settlement_marker_engine_tests;

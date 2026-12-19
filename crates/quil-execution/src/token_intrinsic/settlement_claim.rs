@@ -401,6 +401,90 @@ pub fn app_creation_floor_at(global_frame: u64) -> bool {
     from != u64::MAX && global_frame >= from
 }
 
+/// The first GLOBAL frame from which a claim looks its consumption marker up
+/// among the written vertices, not only the visible ones. Consensus-affecting
+/// for every shard that admits claims: each replica must run a build with it
+/// before the frame, or it can disagree about a claim. Mainnet: not yet set.
+/// `QUIL_MARKER_READ_FRAME` elsewhere, never by default.
+pub const MAINNET_MARKER_READ_FRAME: Option<u64> = None;
+
+/// The setting naming the frame on a test network.
+pub const MARKER_READ_FRAME_SETTING: &str = "QUIL_MARKER_READ_FRAME";
+
+static MARKER_READ_FRAME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+#[cfg(any(test, feature = "testing-stubs"))]
+thread_local! {
+    static MARKER_READ_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn marker_read_frame_for(network: u8, setting: Option<&str>) -> u64 {
+    if network == crate::pricing::MAINNET_NETWORK {
+        return MAINNET_MARKER_READ_FRAME.unwrap_or(u64::MAX);
+    }
+    setting
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Fix this process's marker read frame from its network, and return it.
+/// Called at startup before any frame is processed; the first call decides.
+pub fn init_marker_read_frame(network: u8) -> u64 {
+    *MARKER_READ_FRAME.get_or_init(|| {
+        marker_read_frame_for(
+            network,
+            std::env::var(MARKER_READ_FRAME_SETTING).ok().as_deref(),
+        )
+    })
+}
+
+/// The frame fixed by [`init_marker_read_frame`]; the mainnet frame in a
+/// process that never called it. `u64::MAX`: never.
+pub fn marker_read_frame() -> u64 {
+    #[cfg(any(test, feature = "testing-stubs"))]
+    if let Some(frame) = MARKER_READ_OVERRIDE.with(|cell| cell.get()) {
+        return frame;
+    }
+    MARKER_READ_FRAME
+        .get()
+        .copied()
+        .unwrap_or_else(|| marker_read_frame_for(crate::pricing::MAINNET_NETWORK, None))
+}
+
+/// Set the marker read frame for the calling thread only (tests). `None`
+/// restores the process setting.
+#[cfg(any(test, feature = "testing-stubs"))]
+pub fn set_marker_read_frame_for_thread(frame: Option<u64>) {
+    MARKER_READ_OVERRIDE.with(|cell| cell.set(frame));
+}
+
+/// Whether a claim judged at GLOBAL frame `global_frame` looks its marker up
+/// among the written vertices.
+fn marker_read_at(global_frame: u64) -> bool {
+    let from = marker_read_frame();
+    from != u64::MAX && global_frame >= from
+}
+
+/// The payment rule `bundle` escapes in a frame judged at GLOBAL frame
+/// `judged`, although GLOBAL frame `latest` has reached the rule: the marker
+/// read of a claim ([`marker_read_frame`]), or the floor an application's
+/// creation pays ([`app_creation_floor_frame`]). A shard frame's leader picks
+/// the anchor it is judged by, so voters refuse a proposal carrying such a
+/// bundle and leaders hold it back, both by this answer. `None` without
+/// decoding the bundle unless a rule starts after `judged` and by `latest`.
+pub fn escaped_payment_rule(judged: u64, latest: u64, bundle: &[u8]) -> Option<&'static str> {
+    let marker = !marker_read_at(judged) && marker_read_at(latest);
+    let floor = !app_creation_floor_at(judged) && app_creation_floor_at(latest);
+    if !marker && !floor {
+        return None;
+    }
+    let bundle = CanonicalMessageBundle::from_canonical_bytes(bundle).ok()?;
+    if marker && has_claim(&bundle) {
+        return Some("settlement marker read");
+    }
+    (floor && application_creations(&bundle) > 0).then_some("application creation floor")
+}
+
 /// The applications `bundle` creates: its token, hypergraph and compute
 /// deploys. Updates change an existing application and create none.
 pub fn application_creations(bundle: &CanonicalMessageBundle) -> u64 {
@@ -625,11 +709,14 @@ pub fn admit_bundle(
         quil_types::consensus::vertex_value_binding_active(bound),
     )?;
 
+    // Any vertex written at the marker's address counts, a marker or not.
     let disc = vertex_adds_discriminator()?;
-    if state
-        .get(&claim.application, &marker, &disc)?
-        .is_some_and(|blob| !blob.is_empty())
-    {
+    let written = if marker_read_at(bound) {
+        state.get_written_vertex(&claim.application, &marker)?
+    } else {
+        state.get(&claim.application, &marker, &disc)?
+    };
+    if written.is_some_and(|blob| !blob.is_empty()) {
         return Err(invalid("settlement already consumed"));
     }
     state.set(
@@ -904,6 +991,18 @@ mod tests {
             cost,
             marker_record().unwrap().len() as u64 + config.len() as u64
         );
+    }
+
+    #[test]
+    fn the_marker_read_frame_is_unset_unless_a_test_network_names_it() {
+        let mainnet = crate::pricing::MAINNET_NETWORK;
+        assert_eq!(
+            marker_read_frame_for(mainnet, Some("5")),
+            MAINNET_MARKER_READ_FRAME.unwrap_or(u64::MAX)
+        );
+        assert_eq!(marker_read_frame_for(mainnet + 1, Some("5")), 5);
+        assert_eq!(marker_read_frame_for(mainnet + 1, Some("x")), u64::MAX);
+        assert_eq!(marker_read_frame_for(mainnet + 1, None), u64::MAX);
     }
 
     #[test]

@@ -54,7 +54,7 @@ fn proposed(rig: &Rig, rank: u64) -> Vec<usize> {
 
 /// Make GLOBAL frame `frame` the latest, and so the leader's anchor, where
 /// the leader holds a seat: past genesis only a seated member proposes.
-fn anchor_at(rig: &Rig, frame: u64) {
+pub(super) fn anchor_at(rig: &Rig, frame: u64) {
     rig.registry.set_prover(ProverInfo {
         public_key: vec![],
         address: rig.leader.local_prover_address.clone(),
@@ -88,7 +88,7 @@ fn anchor_at(rig: &Rig, frame: u64) {
 }
 
 /// Store GLOBAL frame `frame`, the latest.
-fn global_frame(rig: &Rig, frame: u64) {
+pub(super) fn global_frame(rig: &Rig, frame: u64) {
     let store = &rig.leader.global_anchor_store;
     let txn = store.new_transaction(false).unwrap();
     store

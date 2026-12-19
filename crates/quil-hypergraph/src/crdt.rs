@@ -7686,6 +7686,16 @@ impl HypergraphCrdt {
             .filter(|b| !b.is_empty()))
     }
 
+    /// The bytes last written at `location`, also where a removal record
+    /// hides the vertex from [`Self::get_vertex_data_checked`]. A removal of
+    /// an address never written leaves nothing to read here either.
+    pub fn get_written_vertex_checked(&self, location: &Location) -> Result<Option<Vec<u8>>> {
+        let shard = shard_key_for_location(location);
+        Ok(self
+            .read_blob_checked(&shard, 0, &location.to_id())?
+            .filter(|b| !b.is_empty()))
+    }
+
     /// Read a bounded group in one application shard. Pin the durable view
     /// and its pending adds/removes together, then release the commit lock
     /// before doing any database seeks.
