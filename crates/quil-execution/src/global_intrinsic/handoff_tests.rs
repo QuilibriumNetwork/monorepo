@@ -2327,6 +2327,49 @@ fn the_checks_and_the_decodes_refuse_the_same_handoff_records() {
             let _ = same(&flipped);
         }
     }
+
+    // A report whose first header carries what a report must not. The
+    // encoder refuses to write one, so the header is replaced in the bytes.
+    let valid = report.to_canonical_bytes().unwrap();
+    let field = |header: &FrameHeader| {
+        let mut out = Vec::new();
+        quil_cw_consensus::handoff::put_bytes(&mut out, &header.to_canonical_bytes().unwrap())
+            .unwrap();
+        out
+    };
+    let bare = &report.proposals[0].header;
+    let plain = field(bare);
+    let at = valid
+        .windows(plain.len())
+        .position(|window| window == plain)
+        .expect("the report holds its first header");
+    for (what, header) in [
+        (
+            "a certificate",
+            FrameHeader {
+                public_key_signature_bls48581: vec![8; 12],
+                ..bare.clone()
+            },
+        ),
+        (
+            "storage openings",
+            FrameHeader {
+                storage_attestation: vec![9; 12],
+                ..bare.clone()
+            },
+        ),
+    ] {
+        let loaded = [&valid[..at], &field(&header), &valid[at + plain.len()..]].concat();
+        let (checked, decoded) = presence(&loaded);
+        assert_eq!(
+            checked, decoded,
+            "HANDOFF-CHECK-DIFFERS: a presence report carrying {what}"
+        );
+        assert!(
+            checked.is_err_and(|e| e.contains("carries a certificate or storage openings")),
+            "{what}"
+        );
+    }
 }
 
 /// A seal must name the source's executed tip itself. One below it, or at it
