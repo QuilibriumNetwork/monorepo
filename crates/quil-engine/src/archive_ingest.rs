@@ -9423,4 +9423,41 @@ pub(crate) mod tests {
             vec![100]
         );
     }
+
+    /// Fence offers remember the last [`FEE_FENCE_OFFERS_KEPT`] headers:
+    /// one more forgets the oldest, which is offered again, and keeps the
+    /// rest.
+    #[test]
+    fn fee_fence_offers_forget_only_the_oldest_past_their_bound() {
+        let sent = Arc::new(std::sync::Mutex::new(0usize));
+        let sink = sent.clone();
+        let offers = FeeFenceOffers::new(Arc::new(move |_| *sink.lock().unwrap() += 1));
+        let frame = |number: u64| AppShardFrame {
+            header: Some(FrameHeader {
+                address: vec![0x77; 32],
+                frame_number: number,
+                output: vec![number as u8; 516],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kept = FEE_FENCE_OFFERS_KEPT as u64;
+        for number in 1..=kept + 1 {
+            assert!(offers.offer_once(&frame(number)), "first offer of {number}");
+        }
+        assert!(!offers.offered(&frame(1)), "EVICT: the oldest is forgotten");
+        assert!(
+            (2..=kept + 1).all(|number| offers.offered(&frame(number))),
+            "EVICT: the rest are kept"
+        );
+        assert!(
+            !offers.offer_once(&frame(2)),
+            "a kept one is not offered again"
+        );
+        assert!(
+            offers.offer_once(&frame(1)),
+            "the forgotten one is offered again"
+        );
+        assert_eq!(*sent.lock().unwrap(), FEE_FENCE_OFFERS_KEPT + 2);
+    }
 }

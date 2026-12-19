@@ -5292,6 +5292,191 @@ pub(crate) mod successor_tests {
         assert_eq!(head(), 4, "the session's own frame past the fence went");
     }
 
+    /// A header signature whose certificate claims `generation`, unsigned:
+    /// what reads a frame's generation unverified takes it.
+    fn claiming(generation: u64) -> Option<quil_types::proto::keys::Bls48581AggregateSignature> {
+        use quil_cw_consensus::_codec::Encode as _;
+        use quil_cw_consensus::_consensus::{
+            simplex::types::Proposal,
+            types::{Epoch, Round, View},
+        };
+        let certificate = Proposal::new(
+            Round::new(Epoch::new(generation), View::new(5)),
+            View::new(0),
+            quil_cw_consensus::_crypto::sha256::Digest([0; 32]),
+        )
+        .encode()
+        .to_vec();
+        Some(quil_types::proto::keys::Bls48581AggregateSignature {
+            signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate),
+            ..Default::default()
+        })
+    }
+
+    // A member at a fence that holds its session's own frames past it, but
+    // not the first (a gap after the fence), keeps them: a certified one by
+    // its certificate's generation, and one its quorum finalized only
+    // through a certified descendant, with no certificate of its own, by
+    // that descendant's. Judged by its missing certificate alone, the
+    // session's own implied frame was deleted as the fenced session's. The
+    // fenced session's frames above such a gap go, implied or certified.
+    #[test]
+    fn own_frames_above_a_gap_past_a_fence_stay_implied_or_certified() {
+        use quil_types::store::ClockStore as _;
+        let past = past_fence();
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+        let at_fence = crdt();
+        at_fence
+            .commit_with_frame_cursor_and_records(3, &cursor_key, &outflow_records(&past.filter, 3))
+            .unwrap();
+        past.clock
+            .delete_shard_clock_frame_range(&past.filter, 4, 5)
+            .unwrap();
+        let store = |number: u64, generation: Option<u64>| {
+            store_header(
+                &past.clock,
+                quil_types::proto::global::FrameHeader {
+                    address: past.filter.clone(),
+                    frame_number: number,
+                    rank: number + 2,
+                    output: vec![0x60 | number as u8; 32],
+                    parent_selector: quil_crypto::poseidon::hash_bytes_to_32(
+                        &[0x60 | (number - 1) as u8; 32],
+                    )
+                    .unwrap()
+                    .to_vec(),
+                    public_key_signature_bls48581: generation.and_then(claiming),
+                    ..Default::default()
+                },
+            )
+        };
+        let head = || {
+            past.clock
+                .get_latest_shard_clock_frame(&past.filter)
+                .unwrap()
+                .header
+                .unwrap()
+                .frame_number
+        };
+        let (own, fenced) = (past.successor.generation, past.successor.generation - 1);
+
+        store(5, Some(own));
+        assert!(
+            nothing_past_the_fence(
+                &fence_rewind(&past.global, &at_fence, &past.clock, &past.successor).unwrap(),
+                &past.successor
+            ),
+            "the rewind dropped the session's own certified frame past a gap"
+        );
+        assert_eq!(
+            head(),
+            5,
+            "the session's own certified frame past a gap went"
+        );
+
+        past.clock
+            .delete_shard_clock_frame_range(&past.filter, 5, 6)
+            .unwrap();
+        store(6, None);
+        store(7, Some(own));
+        assert!(
+            nothing_past_the_fence(
+                &fence_rewind(&past.global, &at_fence, &past.clock, &past.successor).unwrap(),
+                &past.successor
+            ),
+            "IMPLIED_OWN: the rewind judged the session's own implied frame past a gap the fenced session's and dropped it"
+        );
+        assert_eq!(head(), 7, "the session's own frames past a gap went");
+        assert!(past
+            .clock
+            .get_shard_clock_frame(&past.filter, 6, false)
+            .is_ok());
+
+        store(7, Some(fenced));
+        fence_rewind(&past.global, &at_fence, &past.clock, &past.successor).unwrap();
+        assert_eq!(head(), 3, "the fenced session's frames past a gap stayed");
+        for number in [6, 7] {
+            assert!(
+                past.clock
+                    .get_shard_clock_frame(&past.filter, number, false)
+                    .is_err(),
+                "frame {number} of the fenced session is deleted"
+            );
+        }
+    }
+
+    // Above a gap after a fence, an implied frame is the session's own only
+    // through the certified frame it links up to, frame by frame. One the
+    // lowest own certified frame does not extend, or extends only through a
+    // frame not held, is not shown to be the session's: the frames past the
+    // fence go, as when the fenced session's are lowest, and the shard sync
+    // brings back the session's own. Kept, a fenced session's frame would
+    // stay this member's head, which its start refuses at every retry.
+    #[test]
+    fn an_implied_frame_past_a_fence_an_own_frame_does_not_extend_goes() {
+        use quil_types::store::ClockStore as _;
+        let past = past_fence();
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+        let at_fence = crdt();
+        at_fence
+            .commit_with_frame_cursor_and_records(3, &cursor_key, &outflow_records(&past.filter, 3))
+            .unwrap();
+        let own = past.successor.generation;
+        let store = |number: u64, parent: u8, generation: Option<u64>| {
+            store_header(
+                &past.clock,
+                quil_types::proto::global::FrameHeader {
+                    address: past.filter.clone(),
+                    frame_number: number,
+                    rank: number + 2,
+                    output: vec![0x60 | number as u8; 32],
+                    parent_selector: quil_crypto::poseidon::hash_bytes_to_32(&[parent; 32])
+                        .unwrap()
+                        .to_vec(),
+                    public_key_signature_bls48581: generation.and_then(claiming),
+                    ..Default::default()
+                },
+            )
+        };
+        let head = || {
+            past.clock
+                .get_latest_shard_clock_frame(&past.filter)
+                .unwrap()
+                .header
+                .unwrap()
+                .frame_number
+        };
+        let held = |number: u64| {
+            past.clock
+                .get_shard_clock_frame(&past.filter, number, false)
+                .is_ok()
+        };
+
+        // Frame 7 extends a frame 6 other than the one held.
+        past.clock
+            .delete_shard_clock_frame_range(&past.filter, 4, 9)
+            .unwrap();
+        store(6, 0x55, None);
+        store(7, 0x99, Some(own));
+        fence_rewind(&past.global, &at_fence, &past.clock, &past.successor).unwrap();
+        assert!(
+            head() == 3 && !held(6),
+            "UNLINKED: an implied frame past a fence that the session's own frame does not \
+             extend stayed as the session's"
+        );
+
+        // Frame 8 names frame 6's output as its parent, but is not the frame
+        // after it: frame 7 is not held.
+        store(6, 0x55, None);
+        store(8, 0x66, Some(own));
+        fence_rewind(&past.global, &at_fence, &past.clock, &past.successor).unwrap();
+        assert!(
+            head() == 3 && !held(6),
+            "NUMBER: an implied frame past a fence below a gap the session's own frame \
+             names as its parent across the gap stayed as the session's"
+        );
+    }
+
     // A member still holding the fenced predecessor's frames once the
     // successor has produced past the fence was never rewound: the rewind
     // waited for GLOBAL to have executed nothing past the fence. A member
