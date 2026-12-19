@@ -2142,7 +2142,8 @@ struct SettlementGap {
     /// began: no later attempt finds the replica until it moves.
     generation: u64,
     since: std::time::Instant,
-    /// Attempts since the first: failed again, or held.
+    /// Checks since the first: each failed attempt, and each frame a
+    /// resend is held.
     repeats: u64,
 }
 

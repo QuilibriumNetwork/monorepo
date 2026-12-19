@@ -26356,7 +26356,7 @@ mod tests {
     /// due again in its window's closing frames, is held there too: no
     /// line says it is sent alone, and it is not noted as sent, so the
     /// window's end does not count it as a send that was not recorded
-    /// (#1491 read: both came before the hold was decided).
+    /// (#1491: both came before the hold was decided).
     #[tokio::test]
     async fn a_held_settlement_near_its_window_end_is_neither_warned_of_nor_noted_sent() {
         use crate::storage_epoch_batch::SeatMessage;
