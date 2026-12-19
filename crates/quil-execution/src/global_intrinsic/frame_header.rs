@@ -1,7 +1,7 @@
 //! GlobalFrameHeader (0x0309) and FrameHeader (0x030A) canonical bytes.
 
 use crate::canonical_cursor::{
-    put_i64, put_lp, put_u32, put_u64, read_array, read_i64, read_lp, read_u32, read_u64,
+    put_i64, put_lp, put_u32, put_u64, read_array, read_i64, read_lp, read_u32, read_u64, slice_lp,
     write_array,
 };
 use quil_types::error::Result;
@@ -283,6 +283,74 @@ impl FrameHeader {
     }
 
     pub fn from_canonical_bytes(data: &[u8]) -> Result<Self> {
+        FrameHeaderRef::parse(data)?.to_header()
+    }
+}
+
+/// A shard frame header's fields, borrowed from its bytes: what
+/// [`FrameHeader::from_canonical_bytes`] copies, and all a check needs.
+pub(crate) struct FrameHeaderRef<'a> {
+    address: &'a [u8],
+    frame_number: u64,
+    rank: u64,
+    timestamp: i64,
+    difficulty: u32,
+    output: &'a [u8],
+    parent_selector: &'a [u8],
+    requests_root: &'a [u8],
+    /// The encoded array, its entries' lengths checked.
+    state_roots: &'a [u8],
+    prover: &'a [u8],
+    fee_multiplier_vote: i64,
+    pub(crate) public_key_signature_bls48581: &'a [u8],
+    storage_attestation_root: &'a [u8],
+    global_frame_number: u64,
+    pub(crate) storage_attestation: &'a [u8],
+    /// Empty for a zero total.
+    fee_total: &'a [u8],
+    settlements: &'a [u8],
+    accumulator: &'a [u8],
+    spends: &'a [u8],
+    /// Whether the bytes are the ones [`FrameHeader::to_canonical_bytes`]
+    /// writes for this header. The parser also takes the layout without the
+    /// storage-attestation fields, an empty openings trailer and bytes after
+    /// the last field; the encoder writes none of them.
+    pub(crate) canonical: bool,
+}
+
+impl<'a> FrameHeaderRef<'a> {
+    pub(crate) fn to_header(&self) -> Result<FrameHeader> {
+        Ok(FrameHeader {
+            address: self.address.to_vec(),
+            frame_number: self.frame_number,
+            rank: self.rank,
+            timestamp: self.timestamp,
+            difficulty: self.difficulty,
+            output: self.output.to_vec(),
+            parent_selector: self.parent_selector.to_vec(),
+            requests_root: self.requests_root.to_vec(),
+            state_roots: read_array(self.state_roots, &mut 0)?,
+            prover: self.prover.to_vec(),
+            fee_multiplier_vote: self.fee_multiplier_vote,
+            public_key_signature_bls48581: self.public_key_signature_bls48581.to_vec(),
+            storage_attestation_root: self.storage_attestation_root.to_vec(),
+            global_frame_number: self.global_frame_number,
+            storage_attestation: self.storage_attestation.to_vec(),
+            fee_total: self.fee_total.to_vec(),
+            settlements: self.settlements.to_vec(),
+            accumulator: self.accumulator.to_vec(),
+            spends: self.spends.to_vec(),
+        })
+    }
+
+    pub(crate) fn parse(data: &'a [u8]) -> Result<Self> {
+        let array = |c: &mut usize| -> Result<&'a [u8]> {
+            let start = *c;
+            for _ in 0..read_u32(data, c)? {
+                slice_lp(data, c)?;
+            }
+            Ok(&data[start..*c])
+        };
         let mut c = 0;
         let tp = read_u32(data, &mut c)?;
         if tp != TYPE_FRAME_HEADER {
@@ -292,30 +360,31 @@ impl FrameHeader {
             )));
         }
         let mut h = Self {
-            address: read_lp(data, &mut c)?,
+            address: slice_lp(data, &mut c)?,
             frame_number: read_u64(data, &mut c)?,
             rank: read_u64(data, &mut c)?,
             timestamp: read_i64(data, &mut c)?,
             difficulty: read_u32(data, &mut c)?,
-            output: read_lp(data, &mut c)?,
-            parent_selector: read_lp(data, &mut c)?,
-            requests_root: read_lp(data, &mut c)?,
-            state_roots: read_array(data, &mut c)?,
-            prover: read_lp(data, &mut c)?,
+            output: slice_lp(data, &mut c)?,
+            parent_selector: slice_lp(data, &mut c)?,
+            requests_root: slice_lp(data, &mut c)?,
+            state_roots: array(&mut c)?,
+            prover: slice_lp(data, &mut c)?,
             fee_multiplier_vote: read_i64(data, &mut c)?,
-            public_key_signature_bls48581: read_opt_sig(data, &mut c)?,
-            storage_attestation_root: Vec::new(),
+            public_key_signature_bls48581: slice_lp(data, &mut c)?,
+            storage_attestation_root: &[],
             global_frame_number: 0,
-            storage_attestation: Vec::new(),
-            fee_total: Vec::new(),
-            settlements: Vec::new(),
-            accumulator: Vec::new(),
-            spends: Vec::new(),
+            storage_attestation: &[],
+            fee_total: &[],
+            settlements: &[],
+            accumulator: &[],
+            spends: &[],
+            canonical: false,
         };
         // The storage-attestation fields are appended; tolerate their absence so
         // pre-attestation canonical bytes still decode (the bytes are then empty).
         if c < data.len() {
-            h.storage_attestation_root = read_lp(data, &mut c)?;
+            h.storage_attestation_root = slice_lp(data, &mut c)?;
             h.global_frame_number = read_u64(data, &mut c)?;
             if data.get(c) == Some(&RELAY_BLOCK_TAG) {
                 c += 1;
@@ -327,12 +396,12 @@ impl FrameHeader {
                     )
                 })?;
                 if total.iter().any(|b| *b != 0) {
-                    h.fee_total = total.to_vec();
+                    h.fee_total = total;
                 }
                 c += 16;
-                h.settlements = read_lp(data, &mut c)?;
-                h.accumulator = read_lp(data, &mut c)?;
-                h.spends = read_lp(data, &mut c)?;
+                h.settlements = slice_lp(data, &mut c)?;
+                h.accumulator = slice_lp(data, &mut c)?;
+                h.spends = slice_lp(data, &mut c)?;
                 // Written only when one of them is set: one encoding per header.
                 if h.fee_total.is_empty()
                     && h.settlements.is_empty()
@@ -347,7 +416,10 @@ impl FrameHeader {
             // The full openings blob is itself a tolerant trailing field —
             // present only when the committee attested (post-activation).
             if c < data.len() {
-                h.storage_attestation = read_lp(data, &mut c)?;
+                h.storage_attestation = slice_lp(data, &mut c)?;
+                h.canonical = c == data.len() && !h.storage_attestation.is_empty();
+            } else {
+                h.canonical = true;
             }
         }
         Ok(h)
@@ -568,6 +640,77 @@ mod tests {
             put_lp(&mut empty_block, &[]);
         }
         assert!(FrameHeader::from_canonical_bytes(&empty_block).is_err());
+    }
+
+    /// `canonical` says whether re-encoding the decoded header gives back its
+    /// bytes, which is how a presence report's proposals were judged before
+    /// the parser told it: every build must admit the same reports.
+    #[test]
+    fn a_parsed_header_is_canonical_when_it_encodes_to_its_bytes() {
+        let plain = FrameHeader {
+            address: vec![1; 3],
+            frame_number: 7,
+            output: vec![2; 2],
+            state_roots: vec![vec![3; 2], Vec::new()],
+            prover: vec![4; 2],
+            storage_attestation_root: vec![5; 2],
+            global_frame_number: 900,
+            ..Default::default()
+        };
+        let attested = FrameHeader {
+            public_key_signature_bls48581: vec![6; 2],
+            storage_attestation: vec![7; 2],
+            ..plain.clone()
+        };
+        let relayed = FrameHeader {
+            fee_total: fee_total_to_bytes(5),
+            ..attested.clone()
+        };
+        let no_fee = FrameHeader {
+            spends: vec![8; 2],
+            ..plain.clone()
+        };
+        let (mut canonical, mut other) = (0, 0);
+        let mut judge = |bytes: &[u8]| {
+            let Ok(parsed) = FrameHeaderRef::parse(bytes) else {
+                return;
+            };
+            let encoded = parsed.to_header().unwrap().to_canonical_bytes().unwrap();
+            assert_eq!(
+                parsed.canonical,
+                encoded == bytes,
+                "HEADER-CANONICAL: the parser misjudges {}",
+                hex::encode(bytes)
+            );
+            if parsed.canonical {
+                canonical += 1;
+            } else {
+                other += 1;
+            }
+        };
+        for header in [plain, attested, relayed, no_fee] {
+            let bytes = header.to_canonical_bytes().unwrap();
+            for n in 0..=bytes.len() {
+                judge(&bytes[..n]);
+            }
+            for tail in [
+                &[0][..],
+                &[0; 4],
+                &[0; 5],
+                &[0, 0, 0, 1, 9],
+                &[0, 0, 0, 1, 9, 9],
+            ] {
+                judge(&[bytes.as_slice(), tail].concat());
+            }
+            for at in 0..bytes.len() {
+                for flip in [0x01, 0x02, 0xff] {
+                    let mut flipped = bytes.clone();
+                    flipped[at] ^= flip;
+                    judge(&flipped);
+                }
+            }
+        }
+        assert!(canonical > 4 && other > 4, "premise: {canonical}, {other}");
     }
 
     #[test]

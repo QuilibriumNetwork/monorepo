@@ -419,11 +419,15 @@ impl<'a> Cursor<'a> {
         Ok(n)
     }
     pub fn bytes(&mut self, max: usize) -> Result<Vec<u8>> {
+        Ok(self.slice(max)?.to_vec())
+    }
+    /// [`Self::bytes`], borrowed from the record.
+    pub fn slice(&mut self, max: usize) -> Result<&'a [u8]> {
         let n = self.u32()? as usize;
         if n > max {
             return Err(invalid("field exceeds size limit"));
         }
-        Ok(self.take(n)?.to_vec())
+        self.take(n)
     }
     pub fn magic(&mut self, expected: &[u8]) -> Result<()> {
         if self.take(expected.len())? != expected {

@@ -3376,98 +3376,24 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             }
                             GLOBAL_FRAME => {
                                 probe::step(ProbeSection::LoopGlobalFrame);
-                                // Try canonical bytes first (the wire format),
-                                // fall back to proto decode (archive poller uses proto).
-                                let frame_result: std::result::Result<quil_types::proto::global::GlobalFrame, _> =
-                                    quil_engine::consensus_wire::decode_global_frame(&received.data)
-                                        .or_else(|canonical_err| {
-                                            debug!(error = %canonical_err, "canonical decode failed, trying proto");
-                                            prost::Message::decode(received.data.as_slice())
-                                                .map_err(|e| quil_types::error::QuilError::InvalidArgument(
-                                                    format!("failed to decode Protobuf message: {} (canonical: {})", e, canonical_err)
-                                                ))
-                                        });
-                                match frame_result {
-                                    Ok(frame) => {
-                                        let frame_num = frame.header.as_ref()
-                                            .map(|h| h.frame_number).unwrap_or(0);
-
-                                        // Validate prover is a genesis prover
-                                        if let Some(h) = frame.header.as_ref() {
-                                            if !genesis_prover_addrs_for_recv.contains(&h.prover) {
-                                                debug!(
-                                                    frame = frame_num,
-                                                    prover = hex::encode(&h.prover),
-                                                    from = bs58::encode(&received.from).into_string(),
-                                                    "INVALID PROVER — not a genesis prover, possible attacker"
-                                                );
-                                                continue;
-                                            }
-                                        }
-
-                                        // Frame-number sanity (cheap, pre-cert). Gossip is
-                                        // head-only, so a legit frame sits at ~the network head;
-                                        // one implausibly far beyond our head can only be a forged
-                                        // number aimed at poisoning the head atomic / gossip-head
-                                        // target. Shed it before the (Falcon) cert verify below. The
-                                        // margin is deliberately huge (~1M frames ≈ months) so a
-                                        // genuinely behind node still follows the real head; a node
-                                        // that far behind uses the state-jump path, not gossip.
-                                        {
-                                            const MAX_HEAD_LEAD: u64 = 1_000_000;
-                                            let head_now = lhf_for_recv
-                                                .load(std::sync::atomic::Ordering::Relaxed);
-                                            if frame_num > head_now.saturating_add(MAX_HEAD_LEAD) {
-                                                debug!(
-                                                    frame = frame_num,
-                                                    head = head_now,
-                                                    from = bs58::encode(&received.from).into_string(),
-                                                    "gossip global frame implausibly far ahead — dropping",
-                                                );
-                                                continue;
-                                            }
-                                        }
-
-                                        // A header whose certificate and VDF already verified
-                                        // (an earlier copy, possibly with another body) skips
-                                        // both checks; its body is still bound to the requests
-                                        // root below. Keyed by the decoded header, so encoding
-                                        // variants of one header share an entry.
-                                        let header_digest: Option<[u8; 32]> =
-                                            frame.header.as_ref().map(|h| {
-                                                <sha2::Sha256 as sha2::Digest>::digest(
-                                                    prost::Message::encode_to_vec(h),
-                                                )
-                                                .into()
-                                            });
-                                        let header_verified = header_digest.is_some_and(|digest| {
-                                            global_frame_gate_for_recv.header_verified(&digest)
-                                        });
-
-                                        // UNTRUSTED SOURCE GATE. This frame came off the open
-                                        // GLOBAL_FRAME gossip mesh (any peer can publish), not the
-                                        // mTLS-authenticated archive poller. The VDF proof below is
-                                        // PUBLICLY COMPUTABLE — it authenticates nothing — and the
-                                        // genesis-prover check above is a public-address allowlist.
-                                        // So require a committee FINALIZATION cert (CWCT) that
-                                        // verifies against the fixed global committee: this proves
-                                        // the committee actually finalized the frame. Fails closed
-                                        // (no committee / no cert / bad cert ⇒ drop) and runs BEFORE
-                                        // the expensive VDF verify so forged frames are cheap to shed.
-                                        // Legit gossip + archive frames both carry this cert.
-                                        match frame.header.as_ref() {
-                                            Some(h) if header_verified
-                                                || frame_validator_for_recv
-                                                    .verify_global_finalization_cert(h) => {}
-                                            _ => {
-                                                debug!(
-                                                    frame = frame_num,
-                                                    from = bs58::encode(&received.from).into_string(),
-                                                    "gossip global frame missing/invalid committee finalization cert — dropping",
-                                                );
-                                                continue;
-                                            }
-                                        }
+                                // The topic's validator admits only the canonical
+                                // wire format; the frame's body is decoded only
+                                // once its header authenticates.
+                                let authenticated = authenticate_gossip_global_frame(
+                                    &received.data,
+                                    &genesis_prover_addrs_for_recv,
+                                    lhf_for_recv.load(std::sync::atomic::Ordering::Relaxed),
+                                    |digest| global_frame_gate_for_recv.header_verified(digest),
+                                    |h| frame_validator_for_recv.verify_global_finalization_cert(h),
+                                );
+                                match authenticated {
+                                    Ok(GossipGlobalFrame {
+                                        frame,
+                                        header_digest,
+                                        header_verified,
+                                    }) => {
+                                        let frame_num =
+                                            frame.header.as_ref().map_or(0, |h| h.frame_number);
 
                                         // Verify VDF proof before storing.
                                         // Wrap in catch_unwind — the classgroup can panic
@@ -3504,8 +3430,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                 continue;
                                             }
                                         }
-                                        if let Some(digest) = header_digest.filter(|_| !header_verified) {
-                                            global_frame_gate_for_recv.mark_header_verified(digest, frame_num);
+                                        if !header_verified {
+                                            global_frame_gate_for_recv
+                                                .mark_header_verified(header_digest, frame_num);
                                         }
 
                                         // BIND THE BODY TO THE AUTHENTICATED HEADER. The cert + VDF
@@ -3842,19 +3769,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                             }
                                         }
                                     }
-                                    Err(e) => {
-                                        let prefix = if received.data.len() >= 8 {
-                                            hex::encode(&received.data[..8])
-                                        } else {
-                                            hex::encode(&received.data)
-                                        };
-                                        debug!(
-                                            error = %e,
-                                            bytes = received.data.len(),
-                                            prefix = %prefix,
-                                            "GLOBAL_FRAME decode failed"
-                                        );
-                                    }
+                                    Err(dropped) => log_gossip_frame_drop(&dropped, &received),
                                 }
                             }
                             GLOBAL_CONSENSUS => {
@@ -4198,6 +4113,126 @@ fn gossip_block_held<'a>(
     move |frame| verifier.holds_global_block(clock, frame)
 }
 
+/// Why a gossiped GLOBAL frame was dropped before its body was used.
+#[derive(Debug)]
+enum GossipFrameDrop {
+    /// Its type prefix or header does not decode.
+    Header(quil_types::error::QuilError),
+    /// Its prover is not a genesis prover.
+    Prover { frame: u64, prover: Vec<u8> },
+    /// Its number is implausibly far beyond our head.
+    FarAhead { frame: u64, head: u64 },
+    /// Its header's committee finalization certificate is missing or does
+    /// not verify.
+    Cert { frame: u64 },
+    /// Its header authenticated; its body does not decode.
+    Body {
+        frame: u64,
+        error: quil_types::error::QuilError,
+    },
+}
+
+/// A gossiped GLOBAL frame whose header authenticated, its body decoded.
+struct GossipGlobalFrame {
+    frame: quil_types::proto::global::GlobalFrame,
+    /// Key of the header in the gate's verified-header set.
+    header_digest: [u8; 32],
+    /// The header's certificate and VDF verified for an earlier copy.
+    header_verified: bool,
+}
+
+/// How far beyond our head a gossiped frame may be. Gossip is head-only,
+/// so a legit frame sits at about the network head; one implausibly far
+/// beyond it can only be a forged number aimed at poisoning the head
+/// atomic or gossip-head target. The margin is huge (~1M frames, months)
+/// so a genuinely behind node still follows the real head; a node that
+/// far behind uses the state-jump path, not gossip.
+const MAX_GOSSIP_HEAD_LEAD: u64 = 1_000_000;
+
+/// Authenticates gossiped GLOBAL frame `data` before its body is decoded.
+/// The open GLOBAL_FRAME mesh lets any peer publish, so the header alone
+/// is decoded and checked: a genesis prover (a public allowlist), a
+/// number at most [`MAX_GOSSIP_HEAD_LEAD`] past `head`, then the
+/// committee finalization certificate (`cert_verifies`), skipped for a
+/// header `header_verified` already holds (an earlier copy, possibly with
+/// another body; keyed by the decoded header, so encoding variants of
+/// one header share an entry). The body is decoded only for a header
+/// that passes, so a forged frame costs a header decode and a
+/// certificate check, never a body decode. The VDF, which authenticates
+/// nothing, and the body's binding to the header's requests root are the
+/// caller's.
+fn authenticate_gossip_global_frame(
+    data: &[u8],
+    genesis_provers: &std::collections::HashSet<Vec<u8>>,
+    head: u64,
+    header_verified: impl FnOnce(&[u8; 32]) -> bool,
+    cert_verifies: impl FnOnce(&quil_types::proto::global::GlobalFrameHeader) -> bool,
+) -> std::result::Result<GossipGlobalFrame, GossipFrameDrop> {
+    let head_read = quil_engine::consensus_wire::read_global_frame_head(data)
+        .map_err(GossipFrameDrop::Header)?;
+    let h = head_read.header();
+    let frame = h.frame_number;
+    if !genesis_provers.contains(&h.prover) {
+        return Err(GossipFrameDrop::Prover {
+            frame,
+            prover: h.prover.clone(),
+        });
+    }
+    if frame > head.saturating_add(MAX_GOSSIP_HEAD_LEAD) {
+        return Err(GossipFrameDrop::FarAhead { frame, head });
+    }
+    let header_digest: [u8; 32] =
+        <sha2::Sha256 as sha2::Digest>::digest(prost::Message::encode_to_vec(h)).into();
+    let header_verified = header_verified(&header_digest);
+    if !header_verified && !cert_verifies(h) {
+        return Err(GossipFrameDrop::Cert { frame });
+    }
+    let frame = head_read
+        .decode_body()
+        .map_err(|error| GossipFrameDrop::Body { frame, error })?;
+    Ok(GossipGlobalFrame {
+        frame,
+        header_digest,
+        header_verified,
+    })
+}
+
+/// Logs why gossiped GLOBAL frame `received` was dropped.
+fn log_gossip_frame_drop(dropped: &GossipFrameDrop, received: &quil_p2p::node::ReceivedMessage) {
+    let from = bs58::encode(&received.from).into_string();
+    match dropped {
+        GossipFrameDrop::Header(e) => {
+            let prefix = hex::encode(&received.data[..received.data.len().min(8)]);
+            debug!(
+                error = %e,
+                bytes = received.data.len(),
+                prefix = %prefix,
+                "GLOBAL_FRAME header decode failed"
+            );
+        }
+        GossipFrameDrop::Prover { frame, prover } => debug!(
+            frame,
+            prover = hex::encode(prover),
+            from,
+            "INVALID PROVER — not a genesis prover, possible attacker"
+        ),
+        GossipFrameDrop::FarAhead { frame, head } => debug!(
+            frame,
+            head, from, "gossip global frame implausibly far ahead — dropping",
+        ),
+        GossipFrameDrop::Cert { frame } => debug!(
+            frame,
+            from, "gossip global frame missing/invalid committee finalization cert — dropping",
+        ),
+        GossipFrameDrop::Body { frame, error } => debug!(
+            frame,
+            error = %error,
+            from,
+            "gossip global frame body decode failed — dropping",
+        ),
+    }
+}
+
 /// Store a gossiped GLOBAL frame: the finalization pipeline keeps it as a
 /// certified candidate (`offer` true), else `put` writes it canonically
 /// unless the canonical record already holds its block (`held` true; a
@@ -4236,6 +4271,107 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// Canonical bytes of a GLOBAL frame at `number` by `prover`, carrying
+    /// one bundle of an unknown type when `undecodable_body`.
+    fn gossip_frame_bytes(number: u64, prover: &[u8], undecodable_body: bool) -> Vec<u8> {
+        let mut frame = global_frame(number);
+        frame.header.as_mut().unwrap().prover = prover.to_vec();
+        let mut data = quil_engine::consensus_wire::encode_global_frame(&frame).unwrap();
+        if undecodable_body {
+            // Request count 1, then a bundle of an unknown type, no
+            // requests and a timestamp.
+            let count_at = data.len() - 4;
+            data[count_at..].copy_from_slice(&1u32.to_be_bytes());
+            let mut bundle = Vec::new();
+            bundle.extend_from_slice(&u32::MAX.to_be_bytes());
+            bundle.extend_from_slice(&0u32.to_be_bytes());
+            bundle.extend_from_slice(&1i64.to_be_bytes());
+            data.extend_from_slice(&(bundle.len() as u32).to_be_bytes());
+            data.extend_from_slice(&bundle);
+        }
+        data
+    }
+
+    /// A gossiped GLOBAL frame's body is decoded only once its header
+    /// authenticates: a frame whose body does not decode and whose
+    /// certificate fails is dropped for the certificate; with a passing
+    /// certificate, or a header verified for an earlier copy, it is
+    /// dropped for its body. A prover outside the genesis set or a number
+    /// far past the head drops it before the certificate is checked.
+    #[test]
+    fn a_gossiped_frame_is_dropped_for_its_cert_before_its_body_is_decoded() {
+        let prover = vec![7u8; 32];
+        let provers: std::collections::HashSet<Vec<u8>> = [prover.clone()].into();
+        let undecodable = gossip_frame_bytes(9, &prover, true);
+        let certs = std::cell::Cell::new(0);
+        let authenticate = |data: &[u8], head: u64, verified: bool, cert: bool| {
+            authenticate_gossip_global_frame(
+                data,
+                &provers,
+                head,
+                |_| verified,
+                |h| {
+                    assert_eq!(h.frame_number, 9);
+                    certs.set(certs.get() + 1);
+                    cert
+                },
+            )
+        };
+
+        let dropped = authenticate(&undecodable, 9, false, false).err();
+        assert!(
+            matches!(dropped, Some(GossipFrameDrop::Cert { frame: 9 })),
+            "GOSSIP-FRAME-CERT-FIRST: a frame with a failing certificate and an \
+             undecodable body was dropped as {dropped:?}"
+        );
+        assert_eq!(certs.get(), 1);
+        for (verified, cert) in [(false, true), (true, false)] {
+            let dropped = authenticate(&undecodable, 9, verified, cert).err();
+            assert!(
+                matches!(dropped, Some(GossipFrameDrop::Body { frame: 9, .. })),
+                "verified {verified}, cert {cert}: dropped as {dropped:?}"
+            );
+        }
+        assert_eq!(
+            certs.get(),
+            2,
+            "a verified header's certificate is not rechecked"
+        );
+
+        let decodable = gossip_frame_bytes(9, &prover, false);
+        let passed = authenticate(&decodable, 9, false, true).ok().unwrap();
+        assert_eq!(passed.frame, {
+            let mut frame = global_frame(9);
+            frame.header.as_mut().unwrap().prover = prover.clone();
+            frame
+        });
+        assert!(!passed.header_verified);
+        let header = passed.frame.header.as_ref().unwrap();
+        let digest: [u8; 32] =
+            <sha2::Sha256 as sha2::Digest>::digest(prost::Message::encode_to_vec(header)).into();
+        assert_eq!(passed.header_digest, digest);
+
+        let stranger = gossip_frame_bytes(9, &[8u8; 32], true);
+        assert!(matches!(
+            authenticate(&stranger, 9, false, true).err(),
+            Some(GossipFrameDrop::Prover { frame: 9, .. })
+        ));
+        let far = MAX_GOSSIP_HEAD_LEAD + 10;
+        assert!(matches!(
+            authenticate(&gossip_frame_bytes(far, &prover, true), 9, false, true).err(),
+            Some(GossipFrameDrop::FarAhead { frame, head: 9 }) if frame == far
+        ));
+        assert!(matches!(
+            authenticate(&undecodable[..10], 9, false, true).err(),
+            Some(GossipFrameDrop::Header(_))
+        ));
+        assert_eq!(
+            certs.get(),
+            3,
+            "only a header that passes the cheap checks reaches the cert"
+        );
     }
 
     /// A store that refuses writes fails every gossiped GLOBAL frame's

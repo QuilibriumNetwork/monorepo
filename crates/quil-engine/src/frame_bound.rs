@@ -1,9 +1,9 @@
 //! Bounds on what a received application shard frame carries (request
 //! bundles, their requests and storage openings) and takes to decode, on
-//! the requests of a message bundle submitted to a shard, on the bundles
-//! and requests of a GLOBAL frame received over gossip and on those of a
-//! GLOBAL block a committee member sends, counted from the encoding
-//! before it is decoded.
+//! the requests of a message bundle submitted to a shard, on the bundles,
+//! requests and header roots of a GLOBAL frame received over gossip and on
+//! the bundles and requests of a GLOBAL block a committee member sends,
+//! counted from the encoding before it is decoded.
 //!
 //! [`check_frame`] walks a frame's protobuf encoding without allocating
 //! and refuses one carrying more than [`MAX_APP_FRAME_ITEMS`] bundles and
@@ -211,13 +211,21 @@ pub enum FrameRefusal {
     /// proposes ([`MAX_COLLECTED_ITEMS`]), well-formed as far as
     /// [`check_bundle`] reads it.
     Unproposable { requests: usize },
+    /// A gossiped GLOBAL frame whose header declares more bucket
+    /// commitments than [`MAX_GOSSIP_GLOBAL_COMMITMENTS`], its auxiliary
+    /// roots then uncounted (zero), or more of those than
+    /// [`MAX_GOSSIP_GLOBAL_AUX_ROOTS`].
+    HeaderRoots {
+        commitments: usize,
+        aux_roots: usize,
+    },
 }
 
 impl FrameRefusal {
     /// What the walk counted before it refused.
     fn counted(&self) -> FrameItems {
         match self {
-            Self::Malformed => FrameItems::default(),
+            Self::Malformed | Self::HeaderRoots { .. } => FrameItems::default(),
             Self::TooMany(items) | Self::TooLarge { items, .. } => *items,
             Self::Unproposable { requests } => FrameItems {
                 bundles: 1,
@@ -248,6 +256,15 @@ impl std::fmt::Display for FrameRefusal {
                 f,
                 "a bundle of {requests} requests, past the {} a leader proposes",
                 MAX_COLLECTED_ITEMS - 1
+            ),
+            Self::HeaderRoots {
+                commitments,
+                aux_roots,
+            } => write!(
+                f,
+                "a header of {commitments} commitments and {aux_roots} auxiliary roots, past \
+                 the {MAX_GOSSIP_GLOBAL_COMMITMENTS} and {MAX_GOSSIP_GLOBAL_AUX_ROOTS} a \
+                 gossiped GLOBAL frame carries"
             ),
         }
     }
@@ -382,13 +399,30 @@ pub const MAX_GOSSIP_GLOBAL_BUNDLES: usize = 65_536;
 /// `MessageRequest` (`consensus_wire`).
 pub const MAX_GOSSIP_GLOBAL_REQUESTS: usize = 65_536;
 
-/// Counts the bundles and requests of the canonical GLOBAL frame `data`,
-/// without allocating, and refuses one past [`MAX_GOSSIP_GLOBAL_BUNDLES`]
-/// or [`MAX_GOSSIP_GLOBAL_REQUESTS`], or one whose header or bundles end
-/// past its data. Each bundle's declared request count is what its
-/// decoder builds at most; the requests themselves, the type, header and
-/// timestamps are left to the decoder (`consensus_wire::decode_global_frame`).
+/// Bucket commitments the header of a GLOBAL frame followed over gossip may
+/// carry, 16 times the 256 every release writes: one for each first address
+/// byte (`HypergraphCrdt::global_commitments`, and the genesis header). The
+/// frame's size does not bound them: an empty one is four bytes of the
+/// encoding and a 24-byte `Vec` decoded, and the header is decoded before
+/// its certificate can be checked.
+pub const MAX_GOSSIP_GLOBAL_COMMITMENTS: usize = 4_096;
+
+/// Auxiliary prover-tree roots that header may carry. A release writes 3,
+/// one for each phase past the first
+/// (`GlobalLeaderProvider::compute_prover_aux_roots`), and members refuse a
+/// block with another count; releases before the field wrote none.
+pub const MAX_GOSSIP_GLOBAL_AUX_ROOTS: usize = 64;
+
+/// Counts the header roots, bundles and requests of the canonical GLOBAL
+/// frame `data`, without allocating, and refuses one past
+/// [`MAX_GOSSIP_GLOBAL_COMMITMENTS`], [`MAX_GOSSIP_GLOBAL_AUX_ROOTS`],
+/// [`MAX_GOSSIP_GLOBAL_BUNDLES`] or [`MAX_GOSSIP_GLOBAL_REQUESTS`], or one
+/// whose header, its roots or bundles end past their data. Each bundle's
+/// declared request count is what its decoder builds at most; the requests
+/// themselves, the types, the header's other fields and the timestamps are
+/// left to the decoder (`consensus_wire::decode_global_frame`).
 pub fn check_global_frame(data: &[u8]) -> Result<FrameItems, FrameRefusal> {
+    check_global_header(data)?;
     count_global_frame(data, |items| {
         items.bundles > MAX_GOSSIP_GLOBAL_BUNDLES || items.requests > MAX_GOSSIP_GLOBAL_REQUESTS
     })
@@ -437,6 +471,48 @@ pub fn admit_global_block(
     checked
 }
 
+/// Refuses the canonical GLOBAL frame `data` when its header declares more
+/// roots than a gossiped frame may, or ends before they do. It walks at
+/// most [`MAX_GOSSIP_GLOBAL_COMMITMENTS`] entries.
+fn check_global_header(data: &[u8]) -> Result<(), FrameRefusal> {
+    let mut at = 4;
+    let len = read_u32(data, &mut at).ok_or(FrameRefusal::Malformed)? as usize;
+    let header = &data[at..skip(data, at, len)?];
+    // Type, frame number, rank, timestamp and difficulty.
+    let mut at = 4 + 8 + 8 + 8 + 4;
+    let count = |at: &mut usize| {
+        read_u32(header, at)
+            .map(|count| count as usize)
+            .ok_or(FrameRefusal::Malformed)
+    };
+    let skip_fields = |at: &mut usize, fields: usize| -> Result<(), FrameRefusal> {
+        for _ in 0..fields {
+            let len = count(at)?;
+            *at = skip(header, *at, len)?;
+        }
+        Ok(())
+    };
+    // The output and the parent selector.
+    skip_fields(&mut at, 2)?;
+    let commitments = count(&mut at)?;
+    if commitments > MAX_GOSSIP_GLOBAL_COMMITMENTS {
+        return Err(FrameRefusal::HeaderRoots {
+            commitments,
+            aux_roots: 0,
+        });
+    }
+    // The commitments, the prover tree commitment and the requests root.
+    skip_fields(&mut at, commitments + 2)?;
+    let aux_roots = count(&mut at)?;
+    if aux_roots > MAX_GOSSIP_GLOBAL_AUX_ROOTS {
+        return Err(FrameRefusal::HeaderRoots {
+            commitments,
+            aux_roots,
+        });
+    }
+    Ok(())
+}
+
 /// Walks the canonical GLOBAL frame `data` as [`check_global_frame`]
 /// describes, counting its bundles and then each bundle's requests, and
 /// refuses it as soon as `past` holds for the count so far.
@@ -474,7 +550,15 @@ fn count_global_frame(
 /// its decoder's refusal.
 pub fn admit_global_frame(source: &'static str, data: &[u8]) -> Result<FrameItems, FrameRefusal> {
     let checked = check_global_frame(data);
-    if let Err(FrameRefusal::TooMany(counted)) = checked {
+    if let Err(refusal @ (FrameRefusal::TooMany(_) | FrameRefusal::HeaderRoots { .. })) = checked {
+        let counted = refusal.counted();
+        let (commitments, aux_roots) = match refusal {
+            FrameRefusal::HeaderRoots {
+                commitments,
+                aux_roots,
+            } => (commitments, aux_roots),
+            _ => (0, 0),
+        };
         #[cfg(test)]
         REFUSED_HERE.with(|count| count.set(count.get() + 1));
         if let Some(refused) = GLOBAL_FRAMES_REFUSED.due(Instant::now()) {
@@ -483,8 +567,12 @@ pub fn admit_global_frame(source: &'static str, data: &[u8]) -> Result<FrameItem
                 bytes = data.len(),
                 bundles = counted.bundles,
                 requests = counted.requests,
+                commitments,
+                aux_roots,
                 bundles_limit = MAX_GOSSIP_GLOBAL_BUNDLES,
                 requests_limit = MAX_GOSSIP_GLOBAL_REQUESTS,
+                commitments_limit = MAX_GOSSIP_GLOBAL_COMMITMENTS,
+                aux_roots_limit = MAX_GOSSIP_GLOBAL_AUX_ROOTS,
                 refused_since_last_line = refused,
                 check = "none for a genuine frame: the archive poller fetches it; \
                          else the frame's publisher",
@@ -1148,8 +1236,15 @@ mod tests {
 
     /// A canonical GLOBAL frame carrying `bundles`, with a default header.
     fn global_frame(bundles: &[Vec<u8>]) -> Vec<u8> {
-        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader;
-        let header = GlobalFrameHeader::default().to_canonical_bytes().unwrap();
+        global_frame_under(Default::default(), bundles)
+    }
+
+    /// A canonical GLOBAL frame of `header` carrying `bundles`.
+    fn global_frame_under(
+        header: quil_execution::global_intrinsic::frame_header::GlobalFrameHeader,
+        bundles: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let header = header.to_canonical_bytes().unwrap();
         let mut frame = crate::consensus_wire::GLOBAL_FRAME_TYPE
             .to_be_bytes()
             .to_vec();
@@ -1249,6 +1344,86 @@ mod tests {
             before + 2,
             "a malformed frame is not logged"
         );
+    }
+
+    /// A gossiped GLOBAL frame whose header declares more roots of either
+    /// kind than its limit is refused and logged; one at both limits is
+    /// admitted and decodes, and one cut inside the header is malformed. A
+    /// committee member's block is not held to either limit.
+    #[test]
+    fn global_frames_past_the_header_roots_are_refused_unread() {
+        use quil_execution::global_intrinsic::frame_header::GlobalFrameHeader;
+        let frame = |commitments: usize, aux_roots: usize| {
+            global_frame_under(
+                GlobalFrameHeader {
+                    output: vec![1; 516],
+                    parent_selector: vec![2; 32],
+                    global_commitments: vec![vec![3; 8]; commitments],
+                    prover_tree_commitment: vec![4; 32],
+                    requests_root: vec![5; 32],
+                    prover_tree_aux_roots: vec![vec![6; 8]; aux_roots],
+                    ..Default::default()
+                },
+                &[],
+            )
+        };
+        let (most, most_aux) = (MAX_GOSSIP_GLOBAL_COMMITMENTS, MAX_GOSSIP_GLOBAL_AUX_ROOTS);
+        let before = refused_here();
+        let at = frame(most, most_aux);
+        assert!(
+            admit_global_frame("test", &at).is_ok(),
+            "HEADER-AT-BOUND: a header at both limits was refused"
+        );
+        let header = crate::consensus_wire::decode_global_frame(&at)
+            .unwrap()
+            .header
+            .unwrap();
+        assert_eq!(
+            (
+                header.global_commitments.len(),
+                header.prover_tree_aux_roots.len()
+            ),
+            (most, most_aux)
+        );
+        for (commitments, aux_roots, counted_aux) in
+            [(most + 1, most_aux, 0), (most, most_aux + 1, most_aux + 1)]
+        {
+            let over = frame(commitments, aux_roots);
+            assert_eq!(
+                admit_global_frame("test", &over),
+                Err(FrameRefusal::HeaderRoots {
+                    commitments,
+                    aux_roots: counted_aux,
+                }),
+                "HEADER-ROOTS: {commitments} commitments and {aux_roots} auxiliary roots"
+            );
+            assert!(
+                admit_global_block("test", &over, String::new).is_ok(),
+                "HEADER-ROOTS-BLOCK: a committee member's block was refused"
+            );
+        }
+        assert_eq!(refused_here(), before + 2);
+
+        // A header ending anywhere up to its auxiliary root count, its
+        // length prefix agreeing.
+        let small = frame(2, 0);
+        let header_len = u32::from_be_bytes(small[4..8].try_into().unwrap()) as usize;
+        // The prover and the signature, both empty, follow the count.
+        for len in 0..header_len - 8 {
+            let mut cut = small[..4].to_vec();
+            cut.extend_from_slice(&(len as u32).to_be_bytes());
+            cut.extend_from_slice(&small[8..8 + len]);
+            cut.extend_from_slice(&0u32.to_be_bytes());
+            assert_eq!(
+                check_global_frame(&cut),
+                Err(FrameRefusal::Malformed),
+                "{len}"
+            );
+            assert!(
+                crate::consensus_wire::decode_global_frame(&cut).is_err(),
+                "{len}"
+            );
+        }
     }
 
     /// A committee member's GLOBAL block is bounded by its bundles and

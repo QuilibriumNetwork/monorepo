@@ -215,7 +215,7 @@ pub fn proto_message_request_to_canonical_inner_bytes(
 
     match inner {
         Inner::CommitteeHandoff(bytes) => {
-            crate::global_intrinsic::handoff::SealSubmission::from_canonical_bytes(bytes)?;
+            crate::global_intrinsic::handoff::SealSubmission::check_canonical_bytes(bytes)?;
             Ok(bytes.clone())
         }
         Inner::PresenceReport(bytes) => {
@@ -224,7 +224,7 @@ pub fn proto_message_request_to_canonical_inner_bytes(
             Ok(bytes.clone())
         }
         Inner::StorageEpochProof(bytes) => {
-            crate::global_intrinsic::storage_epoch_proof::StorageEpochProof::from_canonical_bytes(
+            crate::global_intrinsic::storage_epoch_proof::StorageEpochProof::check_canonical_bytes(
                 bytes,
             )?;
             Ok(bytes.clone())

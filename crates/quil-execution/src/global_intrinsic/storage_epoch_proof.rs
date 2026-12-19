@@ -45,7 +45,9 @@
 
 use quil_types::error::{QuilError, Result};
 
-use crate::canonical_cursor::{put_u32, put_u64, read_bytes, read_u32, read_u64};
+use std::collections::HashSet;
+
+use crate::canonical_cursor::{put_u32, put_u64, read_u32, read_u64, slice_bytes};
 
 /// One opened replica node and its path, as a seat's witness carries it.
 pub use quil_storage_stark::seal::Opened;
@@ -159,6 +161,14 @@ impl SeatProof {
     }
 }
 
+/// What [`StorageEpochProof::parse`] hands over, in the message's order: a
+/// seat without its frames and bindings, then each of those.
+enum Part {
+    Seat(SeatProof),
+    Frame(CommittedFrame),
+    Binding(super::storage_binding::LeafBinding),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StorageEpochProof {
     /// The member's 32-byte prover address.
@@ -213,8 +223,36 @@ impl StorageEpochProof {
     }
 
     pub fn from_canonical_bytes(data: &[u8]) -> Result<Self> {
+        let mut seats: Vec<SeatProof> = Vec::new();
+        let (member, proof) = Self::parse(data, |part| match part {
+            Part::Seat(seat) => seats.push(seat),
+            Part::Frame(frame) => seats.last_mut().expect("its seat").frames.push(frame),
+            Part::Binding(binding) => seats.last_mut().expect("its seat").bindings.push(binding),
+        })?;
+        Ok(Self {
+            member,
+            seats,
+            proof: proof.to_vec(),
+        })
+    }
+
+    /// Refuses exactly what [`Self::from_canonical_bytes`] refuses, dropping
+    /// each frame and binding once parsed. It runs on bytes no signature
+    /// covers yet: an empty binding takes 12 of them and about 15 times that
+    /// decoded. Its time is linear in `data`.
+    pub fn check_canonical_bytes(data: &[u8]) -> Result<()> {
+        Self::parse(data, drop).map(|_| ())
+    }
+
+    /// The one parser of the encoding: hands `each` every part and returns
+    /// the member and the proof. It holds one part at a time and the seats'
+    /// filters, borrowed.
+    fn parse(data: &[u8], mut each: impl FnMut(Part)) -> Result<([u8; 32], &[u8])> {
         let invalid =
             |what: String| QuilError::InvalidArgument(format!("StorageEpochProof: {what}"));
+        let array = |c: &mut usize| -> Result<[u8; 32]> {
+            Ok(slice_bytes(data, c, 32)?.try_into().expect("32 bytes"))
+        };
         let mut c = 0usize;
         let tp = read_u32(data, &mut c)?;
         if tp != TYPE_STORAGE_EPOCH_PROOF {
@@ -223,49 +261,52 @@ impl StorageEpochProof {
         if read_u32(data, &mut c)? != 32 {
             return Err(invalid("member must be 32 bytes".into()));
         }
-        let member: [u8; 32] = read_bytes(data, &mut c, 32)?.try_into().expect("32 bytes");
+        let member = array(&mut c)?;
         let seat_count = read_u32(data, &mut c)?;
         if seat_count == 0 || seat_count > MAX_SEATS {
             return Err(invalid(format!("{seat_count} seats")));
         }
-        let mut seats: Vec<SeatProof> = Vec::with_capacity(seat_count as usize);
+        let mut shards = HashSet::new();
         for _ in 0..seat_count {
             let filter_len = read_u32(data, &mut c)?;
             if filter_len > MAX_SHARD_FILTER_LEN {
                 return Err(invalid(format!("shard filter of {filter_len} bytes")));
             }
-            let shard_filter = read_bytes(data, &mut c, filter_len as usize)?;
-            if seats.iter().any(|seat| seat.shard_filter == shard_filter) {
+            let shard_filter = slice_bytes(data, &mut c, filter_len as usize)?;
+            if !shards.insert(shard_filter) {
                 return Err(invalid(format!(
                     "shard {} listed twice",
-                    hex::encode(&shard_filter)
+                    hex::encode(shard_filter)
                 )));
             }
             let epoch = read_u64(data, &mut c)?;
-            let parts = read_bytes(data, &mut c, 1)?[0];
+            let parts = slice_bytes(data, &mut c, 1)?[0];
             if parts == 0 || parts & !(SEALS | SETTLES) != 0 {
                 return Err(invalid(format!("parts 0x{parts:02x}")));
             }
+            each(Part::Seat(SeatProof {
+                shard_filter: shard_filter.to_vec(),
+                epoch,
+                seals: parts & SEALS != 0,
+                settles: parts & SETTLES != 0,
+                frames: Vec::new(),
+                bindings: Vec::new(),
+            }));
             let frame_count = read_u32(data, &mut c)?;
             if frame_count > MAX_FRAMES || (parts & SETTLES == 0 && frame_count != 0) {
                 return Err(invalid(format!("{frame_count} frames")));
             }
-            let mut frames = Vec::with_capacity(frame_count as usize);
             for _ in 0..frame_count {
-                let frame_number = read_u64(data, &mut c)?;
-                let rho_n: [u8; 32] = read_bytes(data, &mut c, 32)?.try_into().expect("32 bytes");
-                let root: [u8; 32] = read_bytes(data, &mut c, 32)?.try_into().expect("32 bytes");
-                frames.push(CommittedFrame {
-                    frame_number,
-                    rho_n,
-                    root,
-                });
+                each(Part::Frame(CommittedFrame {
+                    frame_number: read_u64(data, &mut c)?,
+                    rho_n: array(&mut c)?,
+                    root: array(&mut c)?,
+                }));
             }
             let binding_count = read_u32(data, &mut c)?;
             if binding_count > MAX_BINDINGS || (parts & SEALS == 0 && binding_count != 0) {
                 return Err(invalid(format!("{binding_count} bindings")));
             }
-            let mut bindings = Vec::with_capacity(binding_count as usize);
             for _ in 0..binding_count {
                 let len = read_u32(data, &mut c)?;
                 let cap = if quil_types::consensus::local_value_at(epoch.saturating_add(2)) {
@@ -276,36 +317,23 @@ impl StorageEpochProof {
                 if len > cap {
                     return Err(invalid(format!("a binding of {len} bytes")));
                 }
-                bindings.push(
-                    super::storage_binding::LeafBinding::from_bytes(
-                        &read_bytes(data, &mut c, len as usize)?,
-                        epoch.saturating_add(2),
-                    )
-                    .ok_or_else(|| invalid("a malformed binding".into()))?,
-                );
+                let binding = super::storage_binding::LeafBinding::from_bytes(
+                    slice_bytes(data, &mut c, len as usize)?,
+                    epoch.saturating_add(2),
+                )
+                .ok_or_else(|| invalid("a malformed binding".into()))?;
+                each(Part::Binding(binding));
             }
-            seats.push(SeatProof {
-                shard_filter,
-                epoch,
-                seals: parts & SEALS != 0,
-                settles: parts & SETTLES != 0,
-                frames,
-                bindings,
-            });
         }
         let proof_len = read_u32(data, &mut c)?;
         if proof_len > MAX_PROOF_LEN {
             return Err(invalid(format!("proof of {proof_len} bytes")));
         }
-        let proof = read_bytes(data, &mut c, proof_len as usize)?;
+        let proof = slice_bytes(data, &mut c, proof_len as usize)?;
         if c != data.len() {
             return Err(invalid(format!("{} trailing bytes", data.len() - c)));
         }
-        Ok(Self {
-            member,
-            seats,
-            proof,
-        })
+        Ok((member, proof))
     }
 }
 
@@ -1388,6 +1416,94 @@ mod tests {
                 Some(bytes)
             };
             assert!(frame_openings_from(&member, 7, &held, &cap_refs, &rho, &mut wrong).is_none());
+        }
+    }
+
+    /// The check, which keeps nothing, and the decode, which collects, judge
+    /// every encoding alike, for the same reason.
+    #[test]
+    fn the_check_and_the_decode_refuse_the_same_proofs() {
+        let seat = |shard: u8| SeatProof {
+            shard_filter: vec![shard; 35],
+            epoch: 1262,
+            seals: true,
+            settles: true,
+            frames: vec![
+                CommittedFrame {
+                    frame_number: 9,
+                    rho_n: [2; 32],
+                    root: [3; 32],
+                };
+                2
+            ],
+            bindings: vec![
+                super::super::storage_binding::LeafBinding {
+                    header: vec![super::super::storage_binding::Opening {
+                        node: [4; 32],
+                        path: vec![[5; 32]; 2],
+                    }],
+                    ..Default::default()
+                },
+                Default::default(),
+            ],
+        };
+        let encode = |seats: Vec<SeatProof>| {
+            StorageEpochProof {
+                member: [7; 32],
+                seats,
+                proof: vec![9; 10],
+            }
+            .to_canonical_bytes()
+        };
+        // Whether both accept `bytes`.
+        let judge = |bytes: &[u8]| {
+            let checked =
+                StorageEpochProof::check_canonical_bytes(bytes).map_err(|e| e.to_string());
+            let decoded = StorageEpochProof::from_canonical_bytes(bytes)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            assert_eq!(
+                checked, decoded,
+                "CHECK-DECODE-DIFFER: the check and the decode judge a proof differently"
+            );
+            checked
+        };
+        let refused = |bytes: &[u8], why: &str| {
+            let reason = judge(bytes).expect_err(why);
+            assert!(reason.contains(why), "{reason}, not {why}");
+        };
+        let valid = encode(vec![seat(1), seat(2)]);
+        judge(&valid).expect("a valid proof");
+        for n in 0..valid.len() {
+            assert!(judge(&valid[..n]).is_err(), "truncated at {n}");
+        }
+        refused(&[valid.as_slice(), &[0]].concat(), "trailing bytes");
+        refused(&encode(vec![seat(1), seat(2), seat(1)]), "listed twice");
+        // Each count and length one past its cap, at its place in the bytes.
+        let seat_count = 4 + 4 + 32;
+        let filter_len = seat_count + 4;
+        let frame_count = filter_len + 4 + 35 + 8 + 1;
+        let binding_count = frame_count + 4 + 2 * 72;
+        let binding_len = binding_count + 4;
+        let proof_len = valid.len() - 10 - 4;
+        for (at, over, why) in [
+            (seat_count, MAX_SEATS + 1, "257 seats"),
+            (filter_len, MAX_SHARD_FILTER_LEN + 1, "filter of 65 bytes"),
+            (frame_count, MAX_FRAMES + 1, "65537 frames"),
+            (binding_count, MAX_BINDINGS + 1, "4097 bindings"),
+            (binding_len, MAX_BINDING_LEN + 1, "a binding of"),
+            (proof_len, MAX_PROOF_LEN + 1, "proof of"),
+        ] {
+            let mut bytes = valid.clone();
+            bytes[at..at + 4].copy_from_slice(&over.to_be_bytes());
+            refused(&bytes, why);
+        }
+        for at in 0..valid.len() {
+            for flip in [0x01, 0x02, 0x80] {
+                let mut bytes = valid.clone();
+                bytes[at] ^= flip;
+                let _ = judge(&bytes);
+            }
         }
     }
 

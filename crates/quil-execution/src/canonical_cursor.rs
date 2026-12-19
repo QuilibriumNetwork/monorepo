@@ -50,16 +50,27 @@ pub fn read_u64(buf: &[u8], cursor: &mut usize) -> Result<u64> {
     Ok(u64::from_be_bytes(b))
 }
 
-/// Read exactly `len` bytes from `buf` at `*cursor`, advancing the cursor.
-pub fn read_bytes(buf: &[u8], cursor: &mut usize, len: usize) -> Result<Vec<u8>> {
+/// Borrow exactly `len` bytes from `buf` at `*cursor`, advancing the cursor.
+pub fn slice_bytes<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8]> {
     if *cursor + len > buf.len() {
         return Err(QuilError::InvalidArgument(
             "canonical: EOF reading bytes".into(),
         ));
     }
-    let out = buf[*cursor..*cursor + len].to_vec();
+    let out = &buf[*cursor..*cursor + len];
     *cursor += len;
     Ok(out)
+}
+
+/// [`slice_bytes`], copied.
+pub fn read_bytes(buf: &[u8], cursor: &mut usize, len: usize) -> Result<Vec<u8>> {
+    Ok(slice_bytes(buf, cursor, len)?.to_vec())
+}
+
+/// Borrow a length-prefixed byte slice (u32 BE length + data).
+pub fn slice_lp<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8]> {
+    let len = read_u32(buf, cursor)? as usize;
+    slice_bytes(buf, cursor, len)
 }
 
 /// Read a length-prefixed byte slice (u32 BE length + data).
