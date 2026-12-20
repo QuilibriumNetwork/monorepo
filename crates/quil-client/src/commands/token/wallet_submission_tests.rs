@@ -708,13 +708,27 @@ fn open_escrow(
     authority: &[u8; 897],
     amount: u128,
 ) -> ([u8; 32], Vec<u8>) {
+    recipient_escrow(store, wallet, authority, amount, Some(false))
+}
+
+/// An escrow naming `authority` as its recipient whose memo opens for
+/// `wallet`, its GLOBAL record in `store` per `consumed` (none: its
+/// creation never committed): its address and blob.
+#[cfg(feature = "native-proof")]
+fn recipient_escrow(
+    store: &quil_hypergraph::testing::MemStore,
+    wallet: &RecipientWallet,
+    authority: &[u8; 897],
+    amount: u128,
+    consumed: Option<bool>,
+) -> ([u8; 32], Vec<u8>) {
     use quil_lattice_ct::confidential::{
         memo::create_escrow_recovery, pending_claim::EscrowPolicy,
     };
     let recovery =
         create_escrow_recovery(&wallet.context, wallet.address(), wallet.address(), amount)
             .unwrap();
-    committed_escrow(
+    recorded_escrow(
         store,
         wallet,
         quil_execution::token_intrinsic::escrow::StoredEscrow {
@@ -731,6 +745,7 @@ fn open_escrow(
             },
             refund_recovery: recovery.refund,
         },
+        consumed,
     )
 }
 
@@ -813,9 +828,24 @@ fn committed_escrow(
     wallet: &RecipientWallet,
     escrow: quil_execution::token_intrinsic::escrow::StoredEscrow,
 ) -> ([u8; 32], Vec<u8>) {
+    recorded_escrow(store, wallet, escrow, Some(false))
+}
+
+/// `escrow`'s address and blob, its GLOBAL record in `store` per
+/// `consumed` (none: its creation never committed).
+#[cfg(feature = "native-proof")]
+fn recorded_escrow(
+    store: &quil_hypergraph::testing::MemStore,
+    wallet: &RecipientWallet,
+    escrow: quil_execution::token_intrinsic::escrow::StoredEscrow,
+    consumed: Option<bool>,
+) -> ([u8; 32], Vec<u8>) {
     use quil_execution::token_intrinsic::global_commit;
     use quil_types::store::*;
     let (address, blob) = escrow.encode(&wallet.context).unwrap();
+    let Some(consumed) = consumed else {
+        return (address, blob);
+    };
     let global = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
     let global_shard = ShardKey {
         l1: quil_hypergraph::addressing::get_bloom_filter_indices(&global, 256, 3),
@@ -832,7 +862,7 @@ fn committed_escrow(
             "adds",
             &global_shard,
             &record,
-            &global_commit::encode_escrow_record(&[5; 32], 100, false).unwrap(),
+            &global_commit::encode_escrow_record(&[5; 32], 100, consumed).unwrap(),
         )
         .unwrap();
     // Its delivery record at its block's next seq, as the same commit
@@ -2939,13 +2969,15 @@ async fn a_coin_scan_trimmed_mid_scan_keeps_one_coin_per_image() {
     serving.await.unwrap();
 }
 
-/// What a [`Paced`] node holds a scan's first spent check for: a second
-/// check in flight, or a read of the scan's second page.
+/// What a [`Paced`] node holds a scan's first record read for: a second
+/// read in flight, or a read of the scan's second page; or that it refuses
+/// that read at once, as a node does when it cannot read its store.
 #[cfg(feature = "native-proof")]
 #[derive(Clone, Copy)]
 enum Awaits {
     SecondCheck,
     SecondPage,
+    Refused,
 }
 
 /// How long a [`Paced`] node holds the first spent check at most: it
@@ -2957,7 +2989,11 @@ const PACED_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(feature = "native-proof")]
 struct Gauge {
     awaits: Awaits,
-    /// Spent checks started, in flight, most in flight at once, and ended.
+    /// Reads of the listing check still to come before the first record
+    /// read: an escrow scan makes them, one at a time, before the others.
+    listing: std::sync::atomic::AtomicUsize,
+    /// Record reads (spent checks, escrow states) started, in flight, most
+    /// in flight at once, and ended.
     checks: std::sync::atomic::AtomicUsize,
     in_flight: std::sync::atomic::AtomicUsize,
     most: std::sync::atomic::AtomicUsize,
@@ -2974,9 +3010,10 @@ struct Gauge {
 
 #[cfg(feature = "native-proof")]
 impl Gauge {
-    fn new(awaits: Awaits) -> Self {
+    fn new(awaits: Awaits, listing: usize) -> Self {
         Self {
             awaits,
+            listing: listing.into(),
             checks: Default::default(),
             in_flight: Default::default(),
             most: Default::default(),
@@ -2994,6 +3031,7 @@ impl Gauge {
         let reached = || match self.awaits {
             Awaits::SecondCheck => self.in_flight.load(SeqCst) >= 2,
             Awaits::SecondPage => self.pages.load(SeqCst) >= 2,
+            Awaits::Refused => true,
         };
         let held = tokio::time::timeout(PACED_HOLD, async {
             loop {
@@ -3031,7 +3069,12 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for Paced<S> {
 #[cfg(feature = "native-proof")]
 impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for Paced<S>
 where
-    S: tonic::codegen::Service<tonic::codegen::http::Request<B>> + Clone + Send + 'static,
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
+        > + Clone
+        + Send
+        + 'static,
     S::Future: Send + 'static,
     S::Response: Send + 'static,
     S::Error: Send + 'static,
@@ -3056,7 +3099,7 @@ where
         let gauge = self.gauge.clone();
         let path = request.uri().path().to_owned();
         Box::pin(async move {
-            if path.ends_with("/ListCoins") {
+            if path.ends_with("/ListCoins") || path.ends_with("/ListEscrows") {
                 if gauge.pages.fetch_add(1, SeqCst) > 0 && gauge.ended.load(SeqCst) == 0 {
                     gauge.read_ahead.store(true, SeqCst);
                 }
@@ -3064,8 +3107,14 @@ where
                 return inner.call(request).await;
             }
             // The GLOBAL reports a scan reads before its first page are no
-            // spent checks.
-            if !path.ends_with("/GetVertexData") || gauge.pages.load(SeqCst) == 0 {
+            // spent checks, nor are the reads of an escrow listing's check.
+            if !path.ends_with("/GetVertexData")
+                || gauge.pages.load(SeqCst) == 0
+                || gauge
+                    .listing
+                    .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                    .is_ok()
+            {
                 return inner.call(request).await;
             }
             let check = gauge.checks.fetch_add(1, SeqCst);
@@ -3073,6 +3122,11 @@ where
             gauge.most.fetch_max(now, SeqCst);
             gauge.progress.notify_waiters();
             if check == 0 {
+                if let Awaits::Refused = gauge.awaits {
+                    gauge.in_flight.fetch_sub(1, SeqCst);
+                    gauge.ended.fetch_add(1, SeqCst);
+                    return Ok(tonic::Status::internal("store read failed").into_http());
+                }
                 gauge.hold().await;
             }
             let lag = 2 * (check % 4) as u64;
@@ -3086,12 +3140,14 @@ where
 }
 
 /// `listed` and `store` served over loopback through a [`Paced`] node
-/// awaiting `awaits`: a client, the node's gauge, and its shutdown.
+/// awaiting `awaits`, past the first `listing` reads of the listing check:
+/// a client, the node's gauge, and its shutdown.
 #[cfg(feature = "native-proof")]
 async fn serve_paced(
     listed: Listed,
     store: Arc<quil_hypergraph::testing::MemStore>,
     awaits: Awaits,
+    listing: usize,
 ) -> (
     quil_types::proto::node::node_service_client::NodeServiceClient<tonic::transport::Channel>,
     Arc<Gauge>,
@@ -3101,7 +3157,7 @@ async fn serve_paced(
     let server = quil_rpc::node_service::NodeRpcServer::new()
         .with_hypergraph_store(store)
         .with_coin_witness_provider(Arc::new(listed));
-    let gauge = Arc::new(Gauge::new(awaits));
+    let gauge = Arc::new(Gauge::new(awaits, listing));
     let service = Paced {
         inner: quil_types::proto::node::node_service_server::NodeServiceServer::new(server),
         gauge: gauge.clone(),
@@ -3228,7 +3284,7 @@ fn two_pages_owned() -> (
 async fn a_scan_checks_its_coins_together_and_keeps_the_same_coins() {
     use std::sync::atomic::Ordering::SeqCst;
     let (wallet, listed, store, expected) = two_pages_owned();
-    let (client, gauge, stop, serving) = serve_paced(listed, store, Awaits::SecondCheck).await;
+    let (client, gauge, stop, serving) = serve_paced(listed, store, Awaits::SecondCheck, 0).await;
     let kept = wallet.scan_unspent(&client, 4, 1_000).await.unwrap();
     let most = gauge.most.load(SeqCst);
     assert!(most > 1, "spent checks: one at a time");
@@ -3257,7 +3313,7 @@ async fn a_scan_checks_its_coins_together_and_keeps_the_same_coins() {
 async fn a_scan_reads_its_next_page_while_it_checks_this_one() {
     use std::sync::atomic::Ordering::SeqCst;
     let (wallet, listed, store, expected) = two_pages_owned();
-    let (client, gauge, stop, serving) = serve_paced(listed, store, Awaits::SecondPage).await;
+    let (client, gauge, stop, serving) = serve_paced(listed, store, Awaits::SecondPage, 0).await;
     let kept = wallet.scan_unspent(&client, 4, 1_000).await.unwrap();
     assert!(
         gauge.read_ahead.load(SeqCst),
@@ -3274,6 +3330,153 @@ async fn a_scan_reads_its_next_page_while_it_checks_this_one() {
     );
     stop.send(()).unwrap();
     serving.await.unwrap();
+}
+
+/// A scan stopped by a spent check that failed reports the checks that
+/// ended, not every coin of the page: those still in flight are dropped.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_stopped_scan_counts_only_the_spent_checks_that_ended() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (wallet, listed, store, _) = two_pages_owned();
+    let (client, gauge, stop, serving) = serve_paced(listed, store, Awaits::Refused, 0).await;
+    let mut report = ScanReport::default();
+    let stopped = wallet
+        .scan_unspent_or_rootless(&client, 4, 1_000, &mut report)
+        .await;
+    assert!(stopped.is_err(), "the refused check stops the scan");
+    // The refused check is among the first SCAN_RECORD_READS asked; until
+    // the scan reaches it in coin order, each check before it that ends
+    // lets one more start. The first page holds at least 60 of its coins.
+    let started = gauge.checks.load(SeqCst);
+    assert!(started < 2 * SCAN_RECORD_READS, "{started} checks started");
+    assert!(
+        (1..=started).contains(&report.spent_checks),
+        "stopped scan's spent checks: {} counted, {started} started",
+        report.spent_checks
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// An escrow scan for a wallet's key through a [`Paced`] node holding the
+/// first state read until a second is in flight: of `mismatched` escrows
+/// whose memo does not match, then one escrow whose memo opens per entry
+/// of `consumed`, its GLOBAL record per that entry (none: never
+/// committed). The addresses the scan kept, its count of mismatched
+/// escrows, the gauge, and the unconsumed escrows' addresses in order.
+#[cfg(feature = "native-proof")]
+async fn paced_escrow_scan(
+    mismatched: usize,
+    consumed: &[Option<bool>],
+) -> (Vec<[u8; 32]>, usize, Arc<Gauge>, Vec<[u8; 32]>) {
+    let keys = sntrup761::Sntrup761KeyPair::generate();
+    let wallet = Arc::new(
+        RecipientWallet::from_keys(
+            &[31; 32],
+            &quil_execution::domains::QUIL_TOKEN,
+            &keys.public,
+            Zeroizing::new(keys.secret),
+        )
+        .unwrap(),
+    );
+    let authority = [22; 897];
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let mut escrows: Vec<_> = (0..mismatched as u128)
+        .map(|i| mismatched_escrow(&store, &wallet, &authority, 50 + i))
+        .collect();
+    let mut open = Vec::new();
+    for (i, consumed) in consumed.iter().enumerate() {
+        let escrow = recipient_escrow(&store, &wallet, &authority, 100 + i as u128, *consumed);
+        if *consumed == Some(false) {
+            open.push(escrow.0);
+        }
+        escrows.push(escrow);
+    }
+    escrows.sort();
+    open.sort();
+    // The store holds no delivery records, so the listing check reads the
+    // placement width, each escrow's block's sequence once, and each
+    // escrow's record.
+    let blocks: std::collections::HashSet<u64> = escrows
+        .iter()
+        .map(|(address, _)| {
+            use quil_execution::token_intrinsic::coin_blocks;
+            coin_blocks::block_for_address(coin_blocks::INITIAL_BLOCK_BITS, address).unwrap()
+        })
+        .collect();
+    let listing = 1 + blocks.len() + escrows.len();
+    let listed = Listed {
+        network: wallet.network,
+        root: Vec::new(),
+        coins: Vec::new(),
+        escrows,
+        tail: 0,
+    };
+    let (client, gauge, stop, serving) =
+        serve_paced(listed, store, Awaits::SecondCheck, listing).await;
+    let (kept, skipped) = wallet
+        .scan_escrows(&client, authority.to_vec(), 4, 1_000)
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    let kept = kept.iter().map(|escrow| escrow.0).collect();
+    (kept, skipped.mismatched, gauge, open)
+}
+
+/// An escrow scan read the state of each escrow whose memo opens for the
+/// wallet one at a time. The reads now overlap, at most
+/// [`SCAN_RECORD_READS`] at once, and the scan keeps the same escrows in
+/// the same order: the unconsumed ones, not those consumed or never
+/// committed.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn an_escrow_scan_reads_its_escrows_together_and_keeps_the_same() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let consumed: Vec<_> = (0..20)
+        .map(|i| match i % 4 {
+            0 => None,
+            1 => Some(true),
+            _ => Some(false),
+        })
+        .collect();
+    let (kept, mismatched, gauge, open) = paced_escrow_scan(0, &consumed).await;
+    let most = gauge.most.load(SeqCst);
+    assert!(most > 1, "escrow reads: one at a time");
+    assert!(
+        most <= SCAN_RECORD_READS,
+        "escrow reads: {most} in flight, past the bound"
+    );
+    assert!(
+        !gauge.held_out.load(SeqCst),
+        "escrow reads: a second began only once the first was let go"
+    );
+    assert_eq!(gauge.checks.load(SeqCst), 20);
+    assert_eq!(open.len(), 10);
+    assert_eq!(kept, open, "kept escrows differ from reads one at a time");
+    assert_eq!(mismatched, 0);
+}
+
+/// An escrow scan read the state of each escrow whose memo does not match
+/// one at a time. Those reads now overlap too, and the scan counts the
+/// same escrows.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn an_escrow_scan_reads_its_mismatched_escrows_together() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (kept, mismatched, gauge, _) = paced_escrow_scan(3, &[]).await;
+    assert!(
+        gauge.most.load(SeqCst) > 1,
+        "mismatched reads: one at a time"
+    );
+    assert!(
+        !gauge.held_out.load(SeqCst),
+        "mismatched reads: a second began only once the first was let go"
+    );
+    assert_eq!(gauge.checks.load(SeqCst), 3);
+    assert!(kept.is_empty());
+    assert_eq!(mismatched, 3);
 }
 
 /// A submitted operation's decision is read from the node's GLOBAL state at
