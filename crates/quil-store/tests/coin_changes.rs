@@ -2128,6 +2128,84 @@ fn a_coin_too_large_to_record_resets_the_feed_and_says_so() {
     );
 }
 
+/// One write's feed reset, as the store's warning lines of that write.
+fn reset_lines(db: &CoordinatedDb, write: impl FnOnce()) -> Vec<(String, String)> {
+    let start = cursor(db, 1);
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), write);
+    let lines = warnings.0.lock().unwrap().clone();
+    assert!(
+        coin_changes::read_page(db, &[1; 32], &start, 8, 100_000)
+            .unwrap()
+            .reset,
+        "the write left the feed's cursor valid: {lines:?}"
+    );
+    lines
+}
+
+fn says_reason(lines: &[(String, String)], reason: &str) -> bool {
+    lines.len() == 1
+        && lines[0].0.starts_with("quil_store::coin_changes")
+        && lines[0].1.contains(&format!("reason=\"{reason}\""))
+        && lines[0].1.contains("rescans once")
+}
+
+/// A range delete over stored rows outside any installation, as a shard
+/// clear makes, resets the feed and says so; inside one it says nothing.
+#[test]
+fn a_range_delete_of_rows_outside_an_installation_resets_the_feed_and_says_so() {
+    let delete_rows = |db: &CoordinatedDb| {
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.delete_range(row(1, 0, 0), row(1, 9, 0));
+        db.write(batch).unwrap();
+    };
+    let db = memory_store();
+    let lines = reset_lines(&db, || delete_rows(&db));
+    assert!(
+        says_reason(&lines, "row-range-delete"),
+        "COIN-RANGE-LINE: one line for a range delete of rows: {lines:?}"
+    );
+    let db = memory_store();
+    coin_changes::begin_install(&db, b"wipe").unwrap();
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || delete_rows(&db));
+    let lines = warnings.0.lock().unwrap().clone();
+    assert!(
+        lines.is_empty(),
+        "COIN-RANGE-ASKED: a range delete inside an installation: {lines:?}"
+    );
+}
+
+/// A write marking an installation it cannot track resets the feed and
+/// says so with its own reason.
+#[test]
+fn an_untracked_installation_mark_resets_the_feed_and_says_so() {
+    let db = memory_store();
+    let lines = reset_lines(&db, || {
+        db.put(b"quil/local/coin-changes/v1/install-overflow", b"1")
+            .unwrap()
+    });
+    assert!(
+        says_reason(&lines, "untracked-install"),
+        "COIN-UNTRACKED-LINE: one line for an untracked installation: {lines:?}"
+    );
+}
+
+/// A malformed installation request resets the feed and says so with its
+/// own reason.
+#[test]
+fn a_malformed_installation_request_resets_the_feed_and_says_so() {
+    let db = memory_store();
+    let lines = reset_lines(&db, || {
+        db.put(b"quil/local/coin-changes/v1/install-requests/wipe", [2])
+            .unwrap()
+    });
+    assert!(
+        says_reason(&lines, "install-overrun"),
+        "COIN-OVERRUN-LINE: one line for a malformed installation request: {lines:?}"
+    );
+}
+
 #[test]
 fn private_shard_clear_uses_only_the_eight_canonical_range_entries() {
     let db = memory_store();
