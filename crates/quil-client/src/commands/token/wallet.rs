@@ -6235,6 +6235,10 @@ pub(super) async fn run_prefund(
 /// `--insecure-read-rpc`) to see an application executed in the global venue.
 /// A settlement this node cannot speak for is listed as unknown, never
 /// dropped.
+///
+/// Each consumed entry is dropped on its own, from a fresh read of the
+/// journal: another qclient may record or mark an entry during the node
+/// reads, and writing back the list read before them would lose it.
 #[cfg(feature = "native-proof")]
 pub(super) async fn run_prefunded(tc: &TokenCtx) -> anyhow::Result<()> {
     let entries = read_prefunded_checked(tc)?;
@@ -6242,15 +6246,14 @@ pub(super) async fn run_prefunded(tc: &TokenCtx) -> anyhow::Result<()> {
         println!("No pre-funded settlements.");
         return Ok(());
     }
-    let mut remaining = Vec::with_capacity(entries.len());
     for entry in entries {
         let consumption = settlement_consumption(tc, &entry.destination, &entry.receipt).await;
         println!("{}", prefunded_line(&entry, &consumption));
-        if consumption != Consumption::Consumed {
-            remaining.push(entry);
+        if consumption == Consumption::Consumed {
+            forget_prefunded(tc, &entry.receipt)?;
         }
     }
-    write_prefunded(&prefund_journal(tc), &remaining)
+    Ok(())
 }
 
 /// [`run_prefunded`]'s line for `entry`.
