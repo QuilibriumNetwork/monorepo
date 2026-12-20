@@ -509,6 +509,19 @@ const BOUNDARY_PASS_BACKOFF: std::time::Duration = std::time::Duration::from_mil
 pub const BOUNDARY_PASS_HOLD_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// The longest wait between in-place retries of a held boundary pass.
 pub const BOUNDARY_PASS_HOLD_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Wait before a finalized frame's message, refused a busy proof worker,
+/// is tried again in place ([`FrameMaterializer::wait_for_proof_worker`]),
+/// doubled after each refusal, up to [`PROOF_WORKER_BUSY_MAX_WAIT`].
+pub const PROOF_WORKER_BUSY_FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// The longest wait between in-place tries of a message refused a busy
+/// proof worker.
+pub const PROOF_WORKER_BUSY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// What an operator checks while a finalized frame waits for the proof
+/// worker.
+const PROOF_WORKER_BUSY_RUNBOOK: &str = "none while it recovers: the frame waits in place for a \
+    proof worker slot. If it persists, check the node's worker processes (local slot: this \
+    process's verifications; node-wide slot: other node processes) and the host's memory and \
+    CPU";
 /// What an operator does about a boundary pass held by a local fault.
 /// Never to remove a damaged marker: the pass would run again on a state it
 /// may already have changed, and evict more than the network did (evictions
@@ -1456,11 +1469,13 @@ impl FrameMaterializer {
                         None
                     }
                 }
-                None => match self.execution_manager.validate_message(
-                    frame_number,
-                    &route_addr,
-                    &bundle_bytes,
-                ) {
+                None => match self.wait_for_proof_worker(frame_number, || {
+                    self.execution_manager.validate_message(
+                        frame_number,
+                        &route_addr,
+                        &bundle_bytes,
+                    )
+                }) {
                     Ok(()) => None,
                     Err(e) => {
                         if e.is_execution_unavailable() {
@@ -1503,19 +1518,21 @@ impl FrameMaterializer {
             let process_started = std::time::Instant::now();
             let admitted = trial.map_or(Ok(()), |trial| trial.check());
             let result = admitted.and_then(|()| {
-                self.execution_manager.process_message_with_context(
-                    quil_types::execution::FrameExecutionContext {
-                        frame_number,
-                        finalized_global_frame: frame_number.checked_sub(1),
-                        // The global venue is not a sub-shard of any application.
-                        shard: quil_types::execution::ShardPath::WHOLE,
-                        venue: Some(quil_types::execution::Venue::Global),
-                        pomw_basis,
-                    },
-                    &fee_multiplier,
-                    &route_addr,
-                    &bundle_bytes,
-                )
+                self.wait_for_proof_worker(frame_number, || {
+                    self.execution_manager.process_message_with_context(
+                        quil_types::execution::FrameExecutionContext {
+                            frame_number,
+                            finalized_global_frame: frame_number.checked_sub(1),
+                            // The global venue is not a sub-shard of any application.
+                            shard: quil_types::execution::ShardPath::WHOLE,
+                            venue: Some(quil_types::execution::Venue::Global),
+                            pomw_basis,
+                        },
+                        &fee_multiplier,
+                        &route_addr,
+                        &bundle_bytes,
+                    )
+                })
             });
             record_execution(
                 &bundle_bytes,
@@ -3046,6 +3063,68 @@ impl FrameMaterializer {
                     "epoch boundary pass still held; GLOBAL execution retries it in place");
                 HeldBoundary::Retry(wait)
             }
+        }
+    }
+
+    /// Run `attempt`, one message's validation or execution of finalized
+    /// frame `frame`, again in place while the proof worker refuses it busy:
+    /// the refusal is transient, and the engines keep none of a refused
+    /// message's writes, so the frame's staged execution goes on rather
+    /// than stop the node. Each refusal is warned with the admission that
+    /// refused and what held it, the wait growing from
+    /// [`PROOF_WORKER_BUSY_FIRST_WAIT`] to [`PROOF_WORKER_BUSY_MAX_WAIT`].
+    /// Tentative execution returns the refusal: its caller retries the
+    /// whole attempt and then runs the frame in place.
+    fn wait_for_proof_worker<T>(
+        &self,
+        frame: u64,
+        mut attempt: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        use quil_lattice_ct::confidential::relation::backend::worker_client::last_refusal;
+        let started = std::time::Instant::now();
+        let mut refusals = 0u32;
+        loop {
+            let error = match attempt() {
+                Err(error)
+                    if !self.tentative_execution
+                        && quil_execution::token_intrinsic::is_proof_worker_busy(&error) =>
+                {
+                    error
+                }
+                result => {
+                    if refusals > 0 {
+                        info!(
+                            frame,
+                            refusals,
+                            waited_ms = started.elapsed().as_millis() as u64,
+                            ok = result.is_ok(),
+                            "proof worker admitted the finalized frame's message after busy \
+                             refusals; GLOBAL execution goes on"
+                        );
+                    }
+                    return result;
+                }
+            };
+            refusals += 1;
+            let wait = PROOF_WORKER_BUSY_FIRST_WAIT
+                .saturating_mul(1u32 << (refusals - 1).min(6))
+                .min(PROOF_WORKER_BUSY_MAX_WAIT);
+            // The process's latest refusal: this message's, unless another
+            // verification was refused since.
+            let latest_refusal =
+                last_refusal().map_or_else(|| "unknown".to_string(), |refusal| refusal.to_string());
+            warn!(
+                frame,
+                refusals,
+                wait_ms = wait.as_millis() as u64,
+                waited_ms = started.elapsed().as_millis() as u64,
+                %error,
+                latest_refusal = %latest_refusal,
+                scope = "this node",
+                action = PROOF_WORKER_BUSY_RUNBOOK,
+                "proof worker busy for a finalized frame's message; retrying in place"
+            );
+            std::thread::sleep(wait);
         }
     }
 
