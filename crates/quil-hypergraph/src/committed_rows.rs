@@ -1721,4 +1721,33 @@ mod tests {
         assert_eq!(answer(&rows, 0, &A), Some(Some(b"new".to_vec())));
         assert_eq!(answer(&rows, 0, &B), Some(Some(b"b".to_vec())));
     }
+
+    /// A wrong row that a later commit of this CRDT did not write, then
+    /// sampled across that commit, counts as a race but must not keep
+    /// answering: its next read misses and refills from the store.
+    #[test]
+    fn a_race_drops_the_sampled_row_a_commit_kept() {
+        let (_dir, db, rows) = rows();
+        db.put(key(0, &A), b"stored").unwrap();
+        rows.fill(ticket(&rows, 0, &A), 0, &A, Some(b"wrong"));
+        rows.fill(ticket(&rows, 0, &B), 0, &B, Some(b"b"));
+        let answered = match rows.lookup(0, &A) {
+            Lookup::Hit(Some(value), answered) if value == b"wrong" => answered,
+            _ => panic!("the wrong row does not answer"),
+        };
+        let window = rows.begin_commit();
+        let ((), captured) = capture_watched_write(|| db.put(key(0, &C), b"c").unwrap());
+        window.finish(&captured, |_, _| Some(b"c".to_vec()));
+        rows.mismatch(answered, 0, &A);
+        assert_eq!(rows.stats().raced, 1);
+        assert_eq!(
+            answer(&rows, 0, &A),
+            None,
+            "RACE-DROPS-ROW: the wrong row kept answering"
+        );
+        let refill = ticket(&rows, 0, &A);
+        rows.fill(refill, 0, &A, db.get(key(0, &A)).unwrap().as_deref());
+        assert_eq!(answer(&rows, 0, &A), Some(Some(b"stored".to_vec())));
+        assert_eq!(answer(&rows, 0, &B), Some(Some(b"b".to_vec())));
+    }
 }
