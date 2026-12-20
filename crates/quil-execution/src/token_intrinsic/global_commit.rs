@@ -1977,6 +1977,61 @@ fn escrow_fields(
     ])
 }
 
+/// The blob of a fields record, as [`records::write_record`] stores it.
+#[cfg(any(test, feature = "testing-stubs"))]
+fn encode_fields_for_tests(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<u8>> {
+    let mut tree = quil_tries::VectorCommitmentTree::new();
+    for (key, value) in fields {
+        tree.insert(&key, &value, &[], &num_bigint::BigInt::from(value.len()))?;
+    }
+    quil_tries::serialize_go_tree(tree.root.as_ref()).map_err(|_| invalid("cannot encode record"))
+}
+
+/// The blob of a delivery record (an escrow delivery record with `escrow`)
+/// for `address`, as the commit stores it, for tests that publish GLOBAL
+/// records into a store; with `moved`, the record a re-placement leaves.
+#[cfg(any(test, feature = "testing-stubs"))]
+pub fn encode_delivery_record_for_tests(
+    escrow: bool,
+    moved: bool,
+    address: &[u8; 32],
+    source_frame: u64,
+) -> Result<Vec<u8>> {
+    let kind = match (escrow, moved) {
+        (false, false) => KIND_DELIVERY,
+        (true, false) => KIND_ESCROW_DELIVERY,
+        (false, true) => KIND_DELIVERY_MOVED,
+        (true, true) => KIND_ESCROW_DELIVERY_MOVED,
+    };
+    encode_fields_for_tests(vec![
+        kind_field(kind)?,
+        (vec![0], address.to_vec()),
+        (vec![4], source_frame.to_be_bytes().to_vec()),
+        (vec![8], [7; 32].to_vec()),
+        (
+            vec![12],
+            quil_types::execution::ShardPath::default()
+                .to_bytes()
+                .to_vec(),
+        ),
+    ])
+}
+
+/// The blob of a block's (with `escrow`, its escrows') sequence record
+/// naming `next`, for tests that publish GLOBAL records into a store.
+#[cfg(any(test, feature = "testing-stubs"))]
+pub fn encode_sequence_record_for_tests(escrow: bool, next: u64) -> Result<Vec<u8>> {
+    let kind = if escrow {
+        KIND_ESCROW_SEQUENCE
+    } else {
+        KIND_SEQUENCE
+    };
+    encode_fields_for_tests(vec![
+        kind_field(kind)?,
+        (vec![0], next.to_be_bytes().to_vec()),
+    ])
+}
+
 /// The blob of an escrow record, exactly as the commit stores it.
 pub fn encode_escrow_record(
     binding: &[u8; 32],

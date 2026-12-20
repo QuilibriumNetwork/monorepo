@@ -835,6 +835,39 @@ fn committed_escrow(
             &global_commit::encode_escrow_record(&[5; 32], 100, false).unwrap(),
         )
         .unwrap();
+    // Its delivery record at its block's next seq, as the same commit
+    // writes it.
+    let block = quil_execution::token_intrinsic::coin_blocks::block_for_address(
+        quil_execution::token_intrinsic::coin_blocks::INITIAL_BLOCK_BITS,
+        &address,
+    )
+    .unwrap();
+    let at = |record: [u8; 32]| [global.as_slice(), record.as_slice()].concat();
+    let delivery = |seq: u64| {
+        at(global_commit::escrow_delivery_address(&wallet.application, block, seq).unwrap())
+    };
+    let seq = (0..)
+        .find(|seq| {
+            store
+                .load_vertex_underlying_raw("vertex", "adds", &global_shard, &delivery(*seq))
+                .unwrap()
+                .is_none()
+        })
+        .unwrap();
+    for (key, record) in [
+        (
+            delivery(seq),
+            global_commit::encode_delivery_record_for_tests(true, false, &address, 1).unwrap(),
+        ),
+        (
+            at(global_commit::escrow_sequence_address(&wallet.application, block).unwrap()),
+            global_commit::encode_sequence_record_for_tests(true, seq + 1).unwrap(),
+        ),
+    ] {
+        store
+            .save_vertex_underlying(txn.as_ref(), "vertex", "adds", &global_shard, &key, &record)
+            .unwrap();
+    }
     (address, blob)
 }
 
@@ -4548,11 +4581,23 @@ impl ReportedCoins {
         .unwrap();
         assert!(!page.has_more);
         assert_eq!(page.coins.len(), staged + late.len());
-        let coins = page
+        let coins: Vec<_> = page
             .coins
             .into_iter()
             .map(|(address, coin)| (address, coin.output, coin.position, coin.frame_number))
             .collect();
+        // GLOBAL's delivery record of every coin and each block's sequence,
+        // as the commits that placed them leave them.
+        let mut sequences = std::collections::BTreeMap::<u64, u64>::new();
+        for (address, _, position, frame) in &coins {
+            let (block, seq) = coin_blocks::locate(*position);
+            record_delivery(&store, &application, false, block, seq, address, *frame);
+            let next = sequences.entry(block).or_default();
+            *next = (*next).max(seq + 1);
+        }
+        for (block, next) in sequences {
+            record_sequence(&store, &application, false, block, next);
+        }
         (
             Self {
                 _directory: directory,
@@ -7705,8 +7750,53 @@ async fn submit_checked(
         .unwrap();
 }
 
+/// GLOBAL holds the delivery record (escrow delivery record with
+/// `escrow`) of `(block, seq)` naming `address` from `frame`, in `store`.
+fn record_delivery(
+    store: &Arc<quil_store::RocksHypergraphStore>,
+    application: &[u8; 32],
+    escrow: bool,
+    block: u64,
+    seq: u64,
+    address: &[u8; 32],
+    frame: u64,
+) {
+    use quil_execution::token_intrinsic::global_commit;
+    let at = if escrow {
+        global_commit::escrow_delivery_address(application, block, seq)
+    } else {
+        global_commit::delivery_address(application, block, seq)
+    };
+    record_global(
+        store,
+        at.unwrap(),
+        &global_commit::encode_delivery_record_for_tests(escrow, false, address, frame).unwrap(),
+    );
+}
+
+/// GLOBAL holds `block`'s sequence record (its escrows' with `escrow`)
+/// naming `next`, in `store`.
+fn record_sequence(
+    store: &Arc<quil_store::RocksHypergraphStore>,
+    application: &[u8; 32],
+    escrow: bool,
+    block: u64,
+    next: u64,
+) {
+    use quil_execution::token_intrinsic::global_commit;
+    let at = if escrow {
+        global_commit::escrow_sequence_address(application, block)
+    } else {
+        global_commit::block_sequence_address(application, block)
+    };
+    record_global(
+        store,
+        at.unwrap(),
+        &global_commit::encode_sequence_record_for_tests(escrow, next).unwrap(),
+    );
+}
+
 /// GLOBAL holds `record` at its address `data` in `store`.
-#[cfg(feature = "native-proof")]
 fn record_global(store: &Arc<quil_store::RocksHypergraphStore>, data: [u8; 32], record: &[u8]) {
     use quil_types::store::*;
     let global = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
@@ -8430,4 +8520,391 @@ async fn wallet_page_checks_stale_accumulator() {
     );
     stop.send(()).unwrap();
     serving.await.unwrap();
+}
+
+/// A coin listed at `coin`'s place (its position and frame) that GLOBAL
+/// never delivered: `change` draws outputs until one's coin lands in the
+/// same block, as a serving peer would grind one.
+fn listed_in_place_of(
+    wallet: &RecipientWallet,
+    coin: &([u8; 32], Output, u64, u64),
+    change: impl Fn() -> Output,
+) -> ([u8; 32], Output, u64, u64) {
+    use quil_execution::token_intrinsic::{coin_blocks, state};
+    let (block, _) = coin_blocks::locate(coin.2);
+    let width = coin_blocks::creation_width(block);
+    for _ in 0..4096 {
+        let output = change();
+        let identity = state::coin_identity(&wallet.context, coin.3, &output)
+            .unwrap()
+            .0;
+        if coin_blocks::block_for_address(width, &identity).unwrap() == block {
+            let address = state::create_coin(&wallet.context, coin.3, &output, coin.2)
+                .unwrap()
+                .0;
+            return (address, output, coin.2, coin.3);
+        }
+    }
+    panic!("no output landed in the wanted block");
+}
+
+/// A fixture whose first block holds, after the wallet's first early coin,
+/// two late coins (the first the block's middle coin, the second its top),
+/// and a provider listing it with the middle coin replaced by `instead`
+/// (left out when `None`). Returns the fixture and the provider.
+fn middle_coin_listing(
+    wallet: &RecipientWallet,
+    instead: impl FnOnce(&([u8; 32], Output, u64, u64)) -> Option<([u8; 32], Output, u64, u64)>,
+) -> (ReportedCoins, Arc<RecordingCoins>) {
+    let (fixture, _, late) = ReportedCoins::new(wallet, 3, &[0, 0], true);
+    let middle = fixture
+        .coins
+        .iter()
+        .find(|coin| coin.0 == late[0])
+        .unwrap()
+        .clone();
+    let mut provider = RecordingCoins::new(wallet, &fixture);
+    provider.coins.retain(|coin| coin.0 != middle.0);
+    provider.coins.extend(instead(&middle));
+    provider.coins.sort_by_key(|(address, ..)| *address);
+    (fixture, Arc::new(provider))
+}
+
+/// The lines a scan printed about its `kind` listing ("coin", "escrow")
+/// against GLOBAL's delivery records.
+fn listing_lines(lines: &[String], kind: &str) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| {
+            line.contains(&format!("the {kind} listing omits"))
+                || line.contains(&format!("listed {kind}(s) newer than"))
+                || line.contains(&format!("GLOBAL's {kind} delivery records"))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Omission (A/B): a peer that leaves one delivered coin out of a block,
+/// above everything GLOBAL's report of the block covers, while listing the
+/// block's next coin, is caught by the hole below the listed coin.
+#[tokio::test]
+async fn omit_hole_above_report() {
+    let wallet = witness_wallet();
+    let (fixture, provider) = middle_coin_listing(&wallet, |_| None);
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    result.unwrap().expect("the application has a root");
+    let found = listing_lines(&lines, "coin");
+    assert!(
+        found.iter().any(|line| line.contains(
+            "the coin listing omits at least 1 coin(s) and lists 0 coin(s) GLOBAL does not hold"
+        )),
+        "OMIT-HOLE: a listing that left a delivered coin out of its block passed: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Omission (A/B): a peer that lists another coin, ground into the same
+/// block, in place of a delivered one: one coin missing and one listed
+/// that GLOBAL does not hold.
+#[tokio::test]
+async fn omit_substituted_coin() {
+    let wallet = witness_wallet();
+    let stranger = witness_wallet();
+    let (fixture, provider) = middle_coin_listing(&wallet, |middle| {
+        Some(listed_in_place_of(&wallet, middle, || {
+            quil_lattice_ct::confidential::memo::create_output(
+                &wallet.context,
+                stranger.address(),
+                5,
+            )
+            .unwrap()
+            .output
+        }))
+    });
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    result.unwrap().expect("the application has a root");
+    let found = listing_lines(&lines, "coin");
+    assert!(
+        found.iter().any(|line| line.contains(
+            "the coin listing omits at least 1 coin(s) and lists 1 coin(s) GLOBAL does not hold"
+        )),
+        "OMIT-SUBSTITUTED: a coin listed in place of a delivered one passed: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Omission (A/B): a peer that lists a delivered coin with another memo
+/// (another content address, ground into the same block): GLOBAL holds
+/// the original there, so one coin is missing and one contradicts.
+#[tokio::test]
+async fn omit_memo_swap() {
+    let wallet = witness_wallet();
+    let stranger = witness_wallet();
+    let (fixture, provider) = middle_coin_listing(&wallet, |middle| {
+        Some(listed_in_place_of(&wallet, middle, || Output {
+            memo: quil_lattice_ct::confidential::memo::create_output(
+                &wallet.context,
+                stranger.address(),
+                5,
+            )
+            .unwrap()
+            .output
+            .memo,
+            ..middle.1.clone()
+        }))
+    });
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    result.unwrap().expect("the application has a root");
+    let found = listing_lines(&lines, "coin");
+    assert!(
+        found.iter().any(|line| line.contains(
+            "the coin listing omits at least 1 coin(s) and lists 1 coin(s) GLOBAL does not hold"
+        )),
+        "OMIT-MEMO-SWAP: a coin listed with a swapped memo passed: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// A delivery record the own node cannot read (here one of another kind)
+/// leaves its block's holes unknown and said so: never a hole, and never
+/// taken as none.
+#[tokio::test]
+async fn omit_delivery_read_error_unknown() {
+    use quil_execution::token_intrinsic::{coin_blocks, global_commit};
+    let wallet = witness_wallet();
+    let (fixture, _, late) = ReportedCoins::new(&wallet, 3, &[0, 0], true);
+    let middle = fixture.coins.iter().find(|coin| coin.0 == late[0]).unwrap();
+    let (block, seq) = coin_blocks::locate(middle.2);
+    record_global(
+        &fixture.store,
+        global_commit::delivery_address(&wallet.application, block, seq).unwrap(),
+        &global_commit::encode_sequence_record_for_tests(false, 1).unwrap(),
+    );
+    let provider = Arc::new(RecordingCoins::new(&wallet, &fixture));
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    result.unwrap().expect("the application has a root");
+    let found = listing_lines(&lines, "coin");
+    assert!(
+        found.iter().all(|line| !line.starts_with("warning:")),
+        "OMIT-READ-ERROR-HOLE: an unreadable delivery record counted as a hole: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|line| line.contains("could not be read for 1 block(s)")),
+        "OMIT-READ-ERROR-UNSAID: an unreadable delivery record went unsaid: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// A listed coin above the own node's sequence of its block, with no
+/// delivery record there: the own node is behind, so the coin is
+/// unchecked, not a contradiction.
+#[tokio::test]
+async fn omit_own_node_behind_unchecked() {
+    let wallet = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 4, &[], true);
+    let provider = listing_with(&wallet, &fixture, vec![listed_only(&wallet, 9, 5)]);
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    result.unwrap().expect("the application has a root");
+    let found = listing_lines(&lines, "coin");
+    assert!(
+        found.iter().all(|line| !line.starts_with("warning:")),
+        "OMIT-BEHIND-WARNED: a coin newer than the own node contradicted GLOBAL: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|line| line.starts_with("unchecked: 1 listed coin(s) newer than")),
+        "OMIT-BEHIND-UNSAID: a coin newer than the own node went unsaid: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// An honest listing whose block holds a burned delivery below a coin
+/// listed after it: GLOBAL delivered the burned coin, so it fills its
+/// place, and the scan says nothing of the listing.
+#[tokio::test]
+async fn omit_honest_with_burned_delivery() {
+    let wallet = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::build(&wallet, None, true, 3, &[0], true, false);
+    let provider = Arc::new(RecordingCoins::new(&wallet, &fixture));
+    let (client, stop, serving) = witness_client(&fixture, provider).await;
+    let (result, _, lines) = scan_with_lines(&wallet, &client, 64).await;
+    result.unwrap().expect("the application has a root");
+    let found = listing_lines(&lines, "coin");
+    assert!(
+        found.is_empty(),
+        "OMIT-BURNED: an honest listing with a burned delivery was flagged: {found:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// An escrow whose recipient memo opens for `wallet`, naming `authority`
+/// as its recipient, not committed anywhere.
+#[cfg(feature = "native-proof")]
+fn fresh_escrow(
+    wallet: &RecipientWallet,
+    authority: &[u8; 897],
+    amount: u128,
+) -> quil_execution::token_intrinsic::escrow::StoredEscrow {
+    use quil_lattice_ct::confidential::{
+        memo::create_escrow_recovery, pending_claim::EscrowPolicy,
+    };
+    let recovery =
+        create_escrow_recovery(&wallet.context, wallet.address(), wallet.address(), amount)
+            .unwrap();
+    quil_execution::token_intrinsic::escrow::StoredEscrow {
+        frame_number: 1,
+        output: Output {
+            commitment: recovery.commitment,
+            owner: recovery.recipient.owner,
+            memo: recovery.recipient.ciphertext,
+        },
+        policy: EscrowPolicy {
+            recipient: *authority,
+            refund: [23; 897],
+            refund_after_global_frame: 100,
+        },
+        refund_recovery: recovery.refund,
+    }
+}
+
+/// Three escrows GLOBAL committed into one block in this order, the middle
+/// one naming `authority`, the others another key; each `(address, blob)`.
+#[cfg(feature = "native-proof")]
+fn escrow_block(
+    store: &quil_hypergraph::testing::MemStore,
+    wallet: &RecipientWallet,
+    authority: &[u8; 897],
+) -> Vec<([u8; 32], Vec<u8>)> {
+    use quil_execution::token_intrinsic::coin_blocks;
+    let block = |escrow: &quil_execution::token_intrinsic::escrow::StoredEscrow| {
+        let (address, _) = escrow.encode(&wallet.context).unwrap();
+        coin_blocks::block_for_address(coin_blocks::INITIAL_BLOCK_BITS, &address).unwrap()
+    };
+    let first = fresh_escrow(wallet, &[24; 897], 3);
+    let wanted = block(&first);
+    let mut escrows = vec![first];
+    for key in [authority, &[24; 897]] {
+        let escrow = (0..4096)
+            .map(|_| fresh_escrow(wallet, key, 4))
+            .find(|escrow| block(escrow) == wanted)
+            .expect("an escrow in the wanted block");
+        escrows.push(escrow);
+    }
+    escrows
+        .into_iter()
+        .map(|escrow| committed_escrow(store, wallet, escrow))
+        .collect()
+}
+
+/// An escrow scan of `escrows` for `authority`, served over `store`: the
+/// escrows kept and the lines printed.
+#[cfg(feature = "native-proof")]
+async fn escrow_scan_lines(
+    wallet: &Arc<RecipientWallet>,
+    store: Arc<quil_hypergraph::testing::MemStore>,
+    mut escrows: Vec<([u8; 32], Vec<u8>)>,
+    authority: &[u8; 897],
+) -> (anyhow::Result<Vec<RecoveredEscrow>>, Vec<String>) {
+    escrows.sort();
+    let listed = Listed {
+        network: wallet.network,
+        root: Vec::new(),
+        coins: Vec::new(),
+        escrows,
+        tail: 0,
+    };
+    let server = quil_rpc::node_service::NodeRpcServer::new()
+        .with_hypergraph_store(store)
+        .with_coin_witness_provider(Arc::new(listed));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, serving) = serve_node(listener, server);
+    let client = quil_types::proto::node::node_service_client::NodeServiceClient::new(
+        tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    let (notes, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let result = crate::commands::token::output::capture(
+        notes,
+        wallet
+            .clone()
+            .scan_escrows(&client, authority.to_vec(), 4, 8),
+    )
+    .await
+    .map(|(kept, _)| kept);
+    let printed = std::iter::from_fn(|| lines.try_recv().ok()).collect();
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    (result, printed)
+}
+
+/// Omission (A/B): a peer that leaves a committed escrow out of its block
+/// while listing the block's next one is caught by the hole.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn omit_escrow_hole() {
+    let wallet = witness_wallet();
+    let authority = [22; 897];
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let mut escrows = escrow_block(&store, &wallet, &authority);
+    escrows.remove(1);
+    let (result, lines) = escrow_scan_lines(&wallet, store, escrows, &authority).await;
+    assert!(result.unwrap().is_empty());
+    let found = listing_lines(&lines, "escrow");
+    assert!(
+        found.iter().any(|line| line.contains(
+            "the escrow listing omits at least 1 escrow(s) and lists 0 escrow(s) GLOBAL does \
+             not hold"
+        )),
+        "OMIT-ESCROW-HOLE: a listing that left a committed escrow out passed: {lines:?}"
+    );
+}
+
+/// Omission (A/B): a peer that lists an escrow GLOBAL never committed in
+/// place of a committed one: the hole is caught, and the invented escrow,
+/// which the own node holds no record of either, is unchecked.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn omit_escrow_invented() {
+    let wallet = witness_wallet();
+    let authority = [22; 897];
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let mut escrows = escrow_block(&store, &wallet, &authority);
+    escrows[1] = fresh_escrow(&wallet, &authority, 4)
+        .encode(&wallet.context)
+        .unwrap();
+    let (result, lines) = escrow_scan_lines(&wallet, store, escrows, &authority).await;
+    assert!(result.unwrap().is_empty());
+    let found = listing_lines(&lines, "escrow");
+    assert!(
+        found.iter().any(|line| line.contains(
+            "the escrow listing omits at least 1 escrow(s) and lists 0 escrow(s) GLOBAL does \
+             not hold"
+        )),
+        "OMIT-ESCROW-INVENTED-HOLE: an escrow listed in place of a committed one passed: \
+         {lines:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|line| line.starts_with("unchecked: 1 listed escrow(s) newer than")),
+        "OMIT-ESCROW-INVENTED-UNSAID: an escrow GLOBAL never committed went unsaid: {lines:?}"
+    );
 }
