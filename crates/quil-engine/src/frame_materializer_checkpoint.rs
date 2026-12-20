@@ -281,7 +281,7 @@ impl FrameMaterializer {
             .frame_execution
             .lock()
             .map_err(|_| unavailable("materializer frame lock poisoned"))?;
-        let _named = super::name_frame_lock(
+        let _named = self.name_frame_lock(
             "unfinished-execution recovery",
             self.last_materialized_frame(),
         );

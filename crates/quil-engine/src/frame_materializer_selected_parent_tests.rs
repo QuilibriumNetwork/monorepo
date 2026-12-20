@@ -1443,7 +1443,7 @@ fn a_vote_declined_behind_own_execution_names_the_holder_and_its_age() {
     drop(lease);
 
     let frame_lock = rig.source.frame_execution.lock().unwrap();
-    let named = crate::frame_materializer::name_frame_lock("execution in place", 7);
+    let named = rig.source.name_frame_lock("execution in place", 7);
     assert!(seam
         .verify_or_defer(context, id(&child), Some(encoded))
         .is_err());
@@ -1466,6 +1466,36 @@ fn a_vote_declined_behind_own_execution_names_the_holder_and_its_age() {
         ),
         "the decline names the frame lock's holder, frame and age: {}",
         declined[1]
+    );
+}
+
+/// A lease executes its unpublished ancestry in a private branch while the
+/// canonical frame lock stays free, so only the lease is named. The
+/// branch's materializer named itself the frame lock's holder, "execution
+/// in place", and a decline then named a frame lock nothing held.
+#[test]
+fn a_lease_executing_its_ancestry_names_the_lease_and_no_frame_lock() {
+    use crate::frame_materializer::tests::frame_lock_sites;
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let (lease, seen) = frame_lock_sites(|| {
+        rig.executor
+            .prepare(rig.context(&parent), 1, &rig.blocks, &rig.verifier, false)
+    });
+    drop(lease.unwrap());
+    let executed: Vec<_> = seen
+        .iter()
+        .filter(|site| site.at == "tentative execution in place")
+        .collect();
+    assert_eq!(executed.len(), 1, "the lease executes its parent: {seen:?}");
+    assert!(
+        !executed[0].named
+            && executed[0]
+                .held
+                .contains("lease held by verification at GLOBAL frame 1 for "),
+        "the ancestry's execution names only the lease: {:?}",
+        executed[0]
     );
 }
 

@@ -881,7 +881,16 @@ impl FrameMaterializer {
             .as_ref()
             .ok_or_else(|| QuilError::InvalidArgument("frame has no header".into()))?;
         let frame_number = header.frame_number;
-        let _named = name_frame_lock("execution in place", frame_number);
+        let _named = self.name_frame_lock("execution in place", frame_number);
+        #[cfg(test)]
+        tests::observe_frame_lock(
+            if self.tentative_execution {
+                "tentative execution in place"
+            } else {
+                "execution in place"
+            },
+            _named.is_some(),
+        );
         quil_types::consensus::note_frame_time_head(frame_number);
 
         // 1. Idempotency check
@@ -3629,7 +3638,7 @@ impl FrameMaterializer {
         let _execution = self.frame_execution.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("materializer frame lock poisoned".into())
         })?;
-        let _named = name_frame_lock("frozen-era skip", frame_number);
+        let _named = self.name_frame_lock("frozen-era skip", frame_number);
         self.ensure_no_pending_execution()?;
         if !self.skips_frozen_era(frame_number) {
             return Err(QuilError::InvalidArgument(format!(
@@ -3705,22 +3714,27 @@ impl FrameMaterializer {
             .frame_execution
             .lock()
             .expect("materializer frame lock poisoned");
-        let _named = name_frame_lock("cursor seed", m);
+        let _named = self.name_frame_lock("cursor seed", m);
         self.last_materialized_frame.fetch_max(m, Ordering::SeqCst);
         if let Some(cf) = &self.current_frame {
             cf.materialize(m);
         }
     }
-}
 
-/// Name `holder` as holding the materializer's frame lock at GLOBAL frame
-/// `frame` until the returned guard drops, for the lines that wait behind
-/// it. Taken after the lock, so it drops before the lock does.
-pub(crate) fn name_frame_lock(
-    holder: &'static str,
-    frame: u64,
-) -> quil_types::global_execution::Holding {
-    quil_types::global_execution::hold(quil_types::global_execution::Hold::FrameLock, holder, frame)
+    /// Name `holder` as holding this materializer's frame lock at GLOBAL
+    /// frame `frame` until the returned guard drops, for the lines that wait
+    /// behind it. Taken after the lock, so it drops before the lock does.
+    pub(crate) fn name_frame_lock(
+        &self,
+        holder: &'static str,
+        frame: u64,
+    ) -> Option<quil_types::global_execution::Holding> {
+        Some(quil_types::global_execution::hold(
+            quil_types::global_execution::Hold::FrameLock,
+            holder,
+            frame,
+        ))
+    }
 }
 
 /// Extract the target shard domain (the 32-byte app address = the
@@ -4281,6 +4295,41 @@ mod tests {
     /// Run the fault a test injected before a boundary stage try's commit.
     pub(super) fn before_boundary_stage_commit() -> Result<()> {
         STAGE_COMMIT_FAULT.with(|fault| fault.borrow_mut().as_mut().map_or(Ok(()), |fault| fault()))
+    }
+
+    /// At a frame-lock site on this thread: where, whether it named itself,
+    /// and what GLOBAL execution read as held there.
+    #[derive(Debug)]
+    pub(crate) struct FrameLockSeen {
+        pub at: &'static str,
+        pub named: bool,
+        pub held: String,
+    }
+
+    thread_local! {
+        static FRAME_LOCK_SEEN: std::cell::RefCell<Option<Vec<FrameLockSeen>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Record each frame-lock site `act` passes on this thread.
+    pub(crate) fn frame_lock_sites<T>(act: impl FnOnce() -> T) -> (T, Vec<FrameLockSeen>) {
+        FRAME_LOCK_SEEN.with(|seen| *seen.borrow_mut() = Some(Vec::new()));
+        let result = act();
+        let seen = FRAME_LOCK_SEEN.with(|seen| seen.borrow_mut().take().unwrap_or_default());
+        (result, seen)
+    }
+
+    /// Note a frame-lock site, when [`frame_lock_sites`] records this thread.
+    pub(crate) fn observe_frame_lock(at: &'static str, named: bool) {
+        FRAME_LOCK_SEEN.with(|seen| {
+            if let Some(seen) = seen.borrow_mut().as_mut() {
+                seen.push(FrameLockSeen {
+                    at,
+                    named,
+                    held: quil_types::global_execution::describe(),
+                });
+            }
+        });
     }
 
     /// Each root is checked, and each length a commit holds passes.

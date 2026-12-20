@@ -383,6 +383,45 @@ fn intervening_write_abandons_publication_and_a_fresh_attempt_can_succeed() {
     );
 }
 
+/// Atomic publication holds the canonical frame lock through its branch's
+/// execution, so the lines that wait behind it name it throughout. The
+/// branch's materializer named itself "execution in place" in the one
+/// holder slot and cleared it at its end: a decline then read the lock as
+/// released before its holder was read while publication still held it.
+#[test]
+fn atomic_publication_stays_the_named_frame_lock_holder_through_its_branch() {
+    use crate::frame_materializer::tests::{frame_lock_sites, FrameLockSeen};
+    fn site<'a>(seen: &'a [FrameLockSeen], at: &str) -> &'a FrameLockSeen {
+        let found: Vec<_> = seen.iter().filter(|site| site.at == at).collect();
+        assert_eq!(found.len(), 1, "one {at}: {seen:?}");
+        found[0]
+    }
+    let fixture = Fixture::new(None);
+    let root = fixture
+        .source
+        .hypergraph
+        .current_forest_phase_root(&[0xff; 32], 0)
+        .unwrap();
+    let input = frame(1, root);
+    let (published, seen) = frame_lock_sites(|| {
+        fixture
+            .source
+            .materialize_atomically(&input, limits(), |_| Ok(true))
+    });
+    assert!(published.unwrap().is_some());
+    let publication = "frame lock held by atomic publication at GLOBAL frame 1 for ";
+    let branch = site(&seen, "tentative execution in place");
+    assert!(
+        !branch.named && branch.held.contains(publication),
+        "the branch's execution names nothing; publication stays named: {branch:?}"
+    );
+    let after = site(&seen, "after the branch's execution");
+    assert!(
+        after.named && after.held.contains(publication),
+        "publication is still named after its branch's execution: {after:?}"
+    );
+}
+
 // Execution timing classes each execution by what it is for. A finalized
 // frame's publication runs in a private branch, as a proposal's parent
 // execution does, yet its effects are kept: it counts as committed, so its

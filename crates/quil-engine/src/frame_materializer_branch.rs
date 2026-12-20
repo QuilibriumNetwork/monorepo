@@ -355,7 +355,7 @@ impl FrameMaterializer {
             .frame_execution
             .try_lock()
             .map_err(|error| quil_execution::lock_unavailable("materializer frame lock", error))?;
-        let _named = super::name_frame_lock("branch capture", self.last_materialized_frame());
+        let _named = self.name_frame_lock("branch capture", self.last_materialized_frame());
         self.capture_execution_branch_with(limits, role, |registry| {
             self.execution_manager
                 .capture_execution_branch_seeded(limits.execution, registry)
