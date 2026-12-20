@@ -511,25 +511,7 @@ fn a_store_read_error_stops_the_release_until_the_retry() {
     let tip = handoff::session_tip(&HypergraphState::new(rig.crdt.clone()), &id)
         .unwrap()
         .unwrap();
-    // The same session and tip in a store whose reads can be made to fail.
-    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
-    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-        store.clone(),
-        Arc::new(quil_tries::ShaInclusionProver),
-    ));
-    let state = HypergraphState::new(crdt.clone());
-    handoff::initialize(&state, 0, &rig.session).unwrap();
-    handoff::record_session_tip(&state, 4, &id, &tip).unwrap();
-    state.commit().unwrap();
-    crdt.commit(4).unwrap();
-    let hook = super::sequenced_ingest_hook(
-        rig.ingest.clone(),
-        crdt,
-        Arc::new(StubFrameProver),
-        rig.registry.clone(),
-        rig.clock.clone(),
-        rig.wanted.clone(),
-    );
+    let (store, hook) = on_failing_store(rig, 4, Some(&tip));
     let next = archive.next(&[]);
     store.fail_vertex_reads(Some("adds"));
     for _ in 0..2 {
@@ -554,5 +536,165 @@ fn a_store_read_error_stops_the_release_until_the_retry() {
         rig.height(),
         3,
         "store: and the held header moves the shard"
+    );
+}
+
+/// The hook of `rig`, over a copy of its session, and of the session's tip
+/// `tip`, committed at GLOBAL frame `frame` in a store whose reads can be
+/// made to fail.
+fn on_failing_store(
+    rig: &Rig,
+    frame: u64,
+    tip: Option<&quil_cw_consensus::handoff::Checkpoint>,
+) -> (
+    Arc<quil_hypergraph::testing::MemStore>,
+    quil_engine::global_finalization::SequencedIngest,
+) {
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        store.clone(),
+        Arc::new(quil_tries::ShaInclusionProver),
+    ));
+    let state = HypergraphState::new(crdt.clone());
+    handoff::initialize(&state, 0, &rig.session).unwrap();
+    if let Some(tip) = tip {
+        handoff::record_session_tip(&state, frame, &rig.session.id().unwrap(), tip).unwrap();
+    }
+    state.commit().unwrap();
+    crdt.commit(frame).unwrap();
+    let hook = super::sequenced_ingest_hook(
+        rig.ingest.clone(),
+        crdt,
+        Arc::new(StubFrameProver),
+        rig.registry.clone(),
+        rig.clock.clone(),
+        rig.wanted.clone(),
+    );
+    (store, hook)
+}
+
+/// A seal of the rig's session whose drain carries `drained`.
+fn sealing(rig: &Rig, drained: &FrameHeader) -> MessageBundle {
+    use quil_cw_consensus::handoff::{Checkpoint, Seal};
+    use quil_execution::global_intrinsic::conversions;
+    use quil_types::proto::global::{message_request::Request, MessageRequest};
+    let seal = handoff::SealSubmission {
+        submission: handoff::CertificateSubmission {
+            seal: Seal {
+                request: [1; 32],
+                session: rig.session.id().unwrap(),
+                view: 9,
+                checkpoint: Checkpoint {
+                    frame: 1,
+                    view: 5,
+                    digest: [0x33; 32],
+                    state_roots: [[0x40; 32]; 4],
+                    history_root: [0x44; 32],
+                },
+            },
+            certificate: vec![1],
+        },
+        drain: vec![conversions::frame_header_from_proto(drained)
+            .to_canonical_bytes()
+            .unwrap()],
+    };
+    MessageBundle {
+        requests: vec![MessageRequest {
+            request: Some(Request::CommitteeHandoff(
+                seal.to_canonical_bytes().unwrap(),
+            )),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// A store read that fails while a frame's reports are read says nothing of
+/// the report it was for, and a later report of the same application, after
+/// a shard header's or a seal's drained one, is judged against that one: the
+/// pass stops, and the retry holds the later report execution refuses.
+#[test]
+fn a_store_read_error_reading_a_report_stops_the_pass() {
+    use quil_execution::token_intrinsic::global_accumulator;
+    let _strict = StrictVouch::from(0);
+    for drained in [false, true] {
+        let case = if drained { "drain" } else { "shard" };
+        let archive = Archive::of(Rig::new());
+        let rig = &archive.rig;
+        let next = if drained {
+            let first = rig.certified_as(1, 2, vec![0x33; 32], |header| {
+                header.accumulator = report(0x11, 5, 1);
+            });
+            let other = reporting(rig, 1, &[0x33; 32], report(0x11, 5, 2));
+            rig.next_frame(&archive.parent, vec![sealing(rig, &first), single(other)])
+        } else {
+            let first = reporting(rig, 1, &[0x33; 32], report(0x11, 5, 1));
+            let other = reporting(rig, 2, &named(&first), report(0x11, 5, 2));
+            archive.next(&[first, other])
+        };
+        let (store, hook) = on_failing_store(rig, 2, None);
+        // Only a frame's reports read the root history; the first of them
+        // reads it first.
+        let (_, application, _) =
+            global_accumulator::verify_report(&rig.session.filter, &report(0x11, 5, 1))
+                .unwrap()
+                .unwrap();
+        let history = global_accumulator::root_history_address(&application).unwrap();
+        let mut failed = false;
+        store.fail_vertex_reads_where(Some(Box::new(move |key: &[u8]| {
+            let fail = !failed && key.ends_with(&history);
+            failed |= fail;
+            fail
+        })));
+        let ready = hook(&next);
+        assert!(
+            matches!(&ready, Err(error) if error.is_execution_unavailable()),
+            "{case}: a report read that fails must stop the pass: {ready:?}"
+        );
+        assert_eq!(rig.height(), 0, "{case}: nothing moves meanwhile");
+        let ready = hook(&next);
+        assert!(
+            matches!(ready, Ok(true)),
+            "{case}: the retry goes on: {ready:?}"
+        );
+        assert_eq!(
+            rig.height(),
+            u64::from(!drained),
+            "{case}: the retry must hold the report contradicting the earlier one"
+        );
+    }
+}
+
+/// A tip record that does not decode is this store's corruption, and this
+/// archive's execution refuses the session's headers on it: the release
+/// skips the held header, and the frame goes on rather than failing on every
+/// retry until the store is repaired.
+#[test]
+fn an_undecodable_tip_does_not_stop_the_release() {
+    let _strict = StrictVouch::from(0);
+    let archive = holding_an_accepted_header();
+    let rig = &archive.rig;
+    let id = rig.session.id().unwrap();
+    let state = HypergraphState::new(rig.crdt.clone());
+    handoff::write_session_tip_bytes(&state, 4, &id, &[0xff; 3]).unwrap();
+    state.commit().unwrap();
+    state.abort();
+    rig.crdt
+        .commit_with_global_cursor(4, &quil_store::encoding::global_materialized_cursor_key())
+        .unwrap();
+    let tip = handoff::session_tip(&HypergraphState::new(rig.crdt.clone()), &id);
+    assert!(
+        tip.is_err_and(|error| !error.is_execution_unavailable()),
+        "setup: the tip must not decode"
+    );
+    let ready = (rig.hook)(&archive.next(&[]));
+    assert!(
+        matches!(ready, Ok(true)),
+        "tip: an undecodable tip must not stop the release: {ready:?}"
+    );
+    assert_eq!(
+        rig.height(),
+        2,
+        "tip: the held header must stay unmaterialized"
     );
 }

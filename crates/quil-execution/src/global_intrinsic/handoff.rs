@@ -2041,6 +2041,18 @@ pub fn session_tip(state: &impl Records, id: &[u8; 32]) -> Result<Option<Checkpo
         .transpose()
 }
 
+/// Write `bytes` as the [`session_tip`] record of `id`, whether or not they
+/// decode: a store's corrupt record (tests).
+#[cfg(any(test, feature = "testing-stubs"))]
+pub fn write_session_tip_bytes(
+    state: &HypergraphState,
+    frame: u64,
+    id: &[u8; 32],
+    bytes: &[u8],
+) -> Result<()> {
+    write(state, frame, b"tip", id, bytes)
+}
+
 /// Advance [`session_tip`] to `tip` if it is higher. `frame` is the GLOBAL
 /// frame executing it, which an advance records as [`session_tip_frame`].
 pub fn record_session_tip(
