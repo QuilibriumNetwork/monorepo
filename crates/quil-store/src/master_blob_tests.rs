@@ -135,7 +135,8 @@ fn a_build_without_blob_files_reads_a_masters_store() {
         assert!(reads_back(&db), "OLD-BUILD-UNREAD before compaction");
         db.put(body_key(VALUES), noise(7, BODY_BYTES)).unwrap();
         db.flush().unwrap();
-        db.compact_range(None::<&[u8]>, None::<&[u8]>);
+        db.compact_range(None::<&[u8]>, None::<&[u8]>)
+            .expect("OLD-BUILD-COMPACT: the store compacts");
         assert!(reads_back(&db), "OLD-BUILD-UNREAD after compaction");
     }
     let store = RocksDb::open_counted(dir.path(), StoreClass::Master).unwrap();
