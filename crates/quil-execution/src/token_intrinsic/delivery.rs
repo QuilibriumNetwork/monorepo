@@ -33,14 +33,11 @@ use quil_types::{
     store::ClockStore,
 };
 
-pub use super::constants::TYPE_COIN_DELIVERY;
+pub use super::constants::{MAX_DELIVERIES_PER_FRAME, TYPE_COIN_DELIVERY};
 
 pub const DELIVERY_VERSION: &[u8; 8] = b"QCT3DL\0\x01";
 /// The same envelope delivering a committed escrow record instead of a coin.
 pub const ESCROW_DELIVERY_VERSION: &[u8; 8] = b"QCT3DE\0\x01";
-/// Deliveries one frame includes: bounds frame size (each carries a ~15 KB
-/// output or ~20 KB escrow, and a proof).
-pub const MAX_DELIVERIES_PER_FRAME: usize = 64;
 /// Envelope, network, application, cited frame, root, block, seq, source
 /// frame, tx id.
 const HEADER_BYTES: usize = 4 + 8 + 32 + 32 + 8 + 32 + 8 + 8 + 8 + 32 + 9;

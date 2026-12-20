@@ -26,7 +26,7 @@ use quil_lattice_ct::confidential::{
     pending_create::PendingCreate,
     relation::membership::IDENTITY_BYTES,
     settlement::Settlement,
-    shield::{is_batch, AnyShield},
+    shield::AnyShield,
     transfer::{parameter_context, Output, Transfer, TransferStatement},
     MAX_PRIVATE_COINS,
 };
@@ -56,28 +56,6 @@ pub fn is_relayed(tp: u32) -> bool {
             | TYPE_LATTICE_MINT_CLAIM
             | TYPE_LATTICE_SETTLEMENT
     )
-}
-
-/// What a batch shield counts in [`proof_units`].
-pub const BATCH_SHIELD_PROOF_UNITS: usize = 8;
-
-/// What one operation of type `tp` with encoding `bytes` counts toward the
-/// proofs a proposal may carry (quil-engine `frame_bound`): nothing without
-/// a proof a worker verifies, [`BATCH_SHIELD_PROOF_UNITS`] for a batch
-/// shield, one for any other. Read from the type and version tags alone, so
-/// every member counts the same: a version this build does not know counts
-/// one, a type it does not know nothing.
-pub fn proof_units(tp: u32, bytes: &[u8]) -> usize {
-    match tp {
-        TYPE_LATTICE_SHIELD if is_batch(bytes) => BATCH_SHIELD_PROOF_UNITS,
-        TYPE_LATTICE_TRANSACTION
-        | TYPE_LATTICE_MINT
-        | TYPE_LATTICE_PENDING
-        | TYPE_LATTICE_PENDING_CLAIM
-        | TYPE_LATTICE_SHIELD
-        | TYPE_LATTICE_SETTLEMENT => 1,
-        _ => 0,
-    }
 }
 
 fn output_addresses(context: &[u8; 32], frame: u64, outputs: &[Output]) -> Result<Vec<[u8; 32]>> {
@@ -662,6 +640,7 @@ pub(crate) mod owner_fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token_intrinsic::cost::{proof_units, BATCH_SHIELD_PROOF_UNITS};
     use quil_lattice_ct::confidential::{
         relation::membership::{Node, IDENTITY_BYTES, NODE_BYTES},
         transfer::MEMO_BYTES,
