@@ -120,8 +120,8 @@ pub fn compact_range_checked<S: AsRef<[u8]>, E: AsRef<[u8]>>(
 
 /// Read, with checksums and past the block cache, every record of `family`
 /// of `db` in the key span of the table files a compaction of
-/// `[start, end]` would rewrite ([`compaction_span`]). Err: the read's
-/// cause, a damaged block's included.
+/// `[start, end]` would rewrite ([`compaction_span`]), those under a range
+/// tombstone included. Err: the read's cause, a damaged block's included.
 fn read_compaction_span(
     db: &DB,
     family: Option<&rocksdb::ColumnFamily>,
@@ -146,6 +146,9 @@ fn read_compaction_span(
     options.set_verify_checksums(true);
     options.fill_cache(false);
     options.set_total_order_seek(true);
+    // A read honouring range tombstones seeks past the blocks they cover,
+    // which the compaction still reads and drops: read those too.
+    options.set_ignore_range_deletions(true);
     options.set_readahead_size(SPAN_READAHEAD);
     if let Some(mut bound) = upper {
         // The span is inclusive: the read stops just past its last key.

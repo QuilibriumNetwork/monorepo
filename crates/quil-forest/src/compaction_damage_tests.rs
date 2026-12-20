@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::storage_health::{store_damaged, StoreRole};
-use crate::table_damage::{key, overlapped_store as store};
+use crate::table_damage::{key, overlapped_store as store, tombstoned_store, TOMBSTONED};
 
 #[derive(Clone, Default)]
 struct Lines(Arc<Mutex<Vec<u8>>>);
@@ -67,6 +67,29 @@ fn a_compaction_over_a_damaged_block_is_skipped_and_reports_it() {
         again == "Err(CompactionWithheld)" && lines.is_empty(),
         "no compaction starts once damage is known: {again} {lines}"
     );
+}
+
+/// A damaged block under a range tombstone: a read honouring the tombstone
+/// seeks past the block once it reaches the tombstone, the compaction
+/// still reads it. The read before the compaction meets it too, so the
+/// compaction is skipped with RocksDB's cause and the store still writes.
+#[test]
+fn a_compaction_over_a_damaged_block_under_a_range_tombstone_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = tombstoned_store(dir.path());
+    let role = StoreRole::Worker(7_103);
+    assert!(db.register_store(role));
+    let (compacted, lines) =
+        logged(|| format!("{:?}", db.compact_range::<&[u8], &[u8]>(None, None)));
+    assert!(
+        db.put(key(TOMBSTONED.start), b"after").is_ok(),
+        "the store still writes after the compaction: {compacted} {lines}"
+    );
+    assert!(
+        compacted.starts_with("Err(CompactionSkipped(") && compacted.contains("Corruption"),
+        "the compaction is skipped with RocksDB's cause: {compacted}"
+    );
+    assert!(store_damaged(role), "the store counts as damaged: {lines}");
 }
 
 /// A compaction that reads the damaged block, the read before it left
