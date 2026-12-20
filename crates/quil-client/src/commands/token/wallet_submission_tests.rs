@@ -1962,7 +1962,7 @@ fn a_vertex_read_without_presence_is_unknown() {
 fn an_accepted_bundle_marks_its_prefund_claimed() {
     let directory = tempfile::tempdir().unwrap();
     let journal = directory.path().join("wallet-prefunded-settlements.txt");
-    write_prefunded_at(
+    write_prefunded(
         &journal,
         &[
             prefunded([1; 32], [0x42; 32], 10),
@@ -1983,6 +1983,141 @@ fn an_accepted_bundle_marks_its_prefund_claimed() {
         "an accepted bundle left its prefund unclaimed"
     );
     assert_eq!(used([2; 32]), 0, "another prefund was marked claimed");
+}
+
+/// A journal under `directory` holding one never-claimed pre-funded
+/// settlement, and the mark a bundle reusing it carries.
+#[cfg(feature = "native-proof")]
+fn pending_prefund(directory: &std::path::Path) -> PendingPrefund {
+    let journal = directory.join("wallet-prefunded-settlements.txt");
+    write_prefunded(&journal, &[prefunded([1; 32], [0x42; 32], 10)]).unwrap();
+    PendingPrefund {
+        journal,
+        receipt: [1; 32],
+    }
+}
+
+/// Whether [`pending_prefund`]'s entry is marked claimed.
+#[cfg(feature = "native-proof")]
+fn prefund_claimed(directory: &std::path::Path) -> bool {
+    read_prefunded_at(&directory.join("wallet-prefunded-settlements.txt")).unwrap()[0].used != 0
+}
+
+/// The bytes of a token operation, standing in for a settlement claim.
+#[cfg(feature = "native-proof")]
+fn claim_bytes() -> Vec<u8> {
+    match token_operation_request().request {
+        Some(quil_types::proto::global::message_request::Request::TokenOperation(operation)) => {
+            operation.canonical_bytes
+        }
+        _ => unreachable!("token_operation_request holds a token operation"),
+    }
+}
+
+/// A bundle reusing a pre-funded settlement (a token write, a mint) marks it
+/// claimed once a node accepts the bundle, and leaves it unclaimed when the
+/// node refuses: a refused bundle never spent it.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_claimed_bundle_marks_its_prefund_once_a_node_accepts_it() {
+    crate::retry::NO_WAIT.store(true, std::sync::atomic::Ordering::SeqCst);
+    for accepted in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, multiaddr) = bind_loopback().await;
+        let tc = paid_mint_ctx(directory.path(), multiaddr);
+        let (server, _) = recording_node(if accepted {
+            Ok(())
+        } else {
+            Err("test rejection".into())
+        });
+        let (stop, serving) = serve_node(listener, server);
+        let sent = paid_bundle::send_claimed_bundle(
+            &tc,
+            vec![2; 32],
+            token_operation_request(),
+            (claim_bytes(), Some(pending_prefund(directory.path()))),
+            crate::send::now_millis(),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(sent.is_ok(), accepted, "the node's answer was lost");
+        if accepted {
+            assert!(
+                prefund_claimed(directory.path()),
+                "a bundle a node accepted left its prefund unclaimed"
+            );
+        } else {
+            assert!(
+                !prefund_claimed(directory.path()),
+                "a bundle a node refused marked its prefund claimed"
+            );
+        }
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+    }
+}
+
+/// A paid request (`send_paid_request`: a vertex write, a code execution)
+/// reusing a pre-funded settlement marks it claimed once a node accepts the
+/// bundle, and leaves it unclaimed when the node refuses.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_paid_request_marks_its_prefund_once_a_node_accepts_it() {
+    use quil_execution::message_envelope::{
+        proto_message_request_to_canonical_inner_bytes, CanonicalMessageBundle,
+        CanonicalMessageRequest,
+    };
+    crate::retry::NO_WAIT.store(true, std::sync::atomic::Ordering::SeqCst);
+    for accepted in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (key_manager, _) = peer_key_manager(directory.path());
+        let (server, _) = recording_node(if accepted {
+            Ok(())
+        } else {
+            Err("test rejection".into())
+        });
+        let (multiaddr, _, stop, serving) =
+            flaky_node(server, tonic::Status::unavailable("unused"), 0).await;
+        let mut client = client_at(&multiaddr).await;
+        let request = token_operation_request();
+        let inner = proto_message_request_to_canonical_inner_bytes(&request).unwrap();
+        let rest = CanonicalMessageBundle {
+            requests: vec![None, Some(CanonicalMessageRequest::wrap(inner).unwrap())],
+            timestamp: crate::send::now_millis(),
+        };
+        let sent = crate::send::send_claimed_request(
+            &mut client,
+            &key_manager,
+            vec![2; 32],
+            request,
+            &rest,
+            (
+                claim_bytes(),
+                false,
+                Some(pending_prefund(directory.path())),
+            ),
+        )
+        .await;
+        assert_eq!(
+            sent.is_ok(),
+            accepted,
+            "the node's answer was lost: {sent:?}"
+        );
+        if accepted {
+            assert!(
+                prefund_claimed(directory.path()),
+                "a paid request a node accepted left its prefund unclaimed"
+            );
+        } else {
+            assert!(
+                !prefund_claimed(directory.path()),
+                "a paid request a node refused marked its prefund claimed"
+            );
+        }
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+    }
 }
 
 /// A node can answer a page that holds no coin: `recover_page` returns at

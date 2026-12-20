@@ -223,7 +223,6 @@ pub async fn send_paid_request(
         proto_message_request_to_canonical_inner_bytes, CanonicalMessageBundle,
         CanonicalMessageRequest,
     };
-    use quil_types::proto::global::message_request::Request;
     // Before paying: the settlement cannot be recovered once it funds a
     // bundle the application's engine skips.
     check_request_route(
@@ -243,13 +242,36 @@ pub async fn send_paid_request(
         ],
         timestamp,
     };
-    let (claim, global_execution, pending) = crate::commands::token::pay_for_bundle(
+    let paid = crate::commands::token::pay_for_bundle(
         global,
         execution_domain,
         &rest,
         PAID_SUBMISSION_WAIT,
     )
     .await?;
+    send_claimed_request(client, key_manager, submit_domain, request, &rest, paid).await
+}
+
+/// Send `request` behind the settlement claim `paid` holds, as the bundle
+/// `rest` binds, to its venue; `paid` is what
+/// [`crate::commands::token::pay_for_bundle`] returned. A reused pre-funded
+/// settlement in it is marked claimed only once a node accepts the bundle.
+#[cfg(feature = "native-proof")]
+pub(crate) async fn send_claimed_request(
+    client: &mut NodeServiceClient<Channel>,
+    key_manager: &FileKeyManager,
+    submit_domain: Vec<u8>,
+    request: MessageRequest,
+    rest: &quil_execution::message_envelope::CanonicalMessageBundle,
+    paid: (
+        Vec<u8>,
+        bool,
+        Option<crate::commands::token::PendingPrefund>,
+    ),
+) -> anyhow::Result<()> {
+    use quil_execution::message_envelope::CanonicalMessageBundle;
+    use quil_types::proto::global::message_request::Request;
+    let (claim, global_execution, pending) = paid;
     let bundle = MessageBundle {
         requests: vec![
             MessageRequest {
@@ -262,7 +284,7 @@ pub async fn send_paid_request(
             },
             request,
         ],
-        timestamp,
+        timestamp: rest.timestamp,
     };
     // The node sees exactly the bundle the settlement is bound to.
     let canonical = CanonicalMessageBundle::from_canonical_bytes(
@@ -272,7 +294,7 @@ pub async fn send_paid_request(
     .map_err(|e| anyhow::anyhow!("decode paid bundle: {e}"))?;
     anyhow::ensure!(
         quil_execution::token_intrinsic::settlement_claim::bundle_context(&canonical)?
-            == quil_execution::token_intrinsic::settlement_claim::bundle_context(&rest)?,
+            == quil_execution::token_intrinsic::settlement_claim::bundle_context(rest)?,
         "paid bundle does not match the settlement's binding"
     );
     send_to_venue(client, key_manager, submit_domain, global_execution, bundle).await?;

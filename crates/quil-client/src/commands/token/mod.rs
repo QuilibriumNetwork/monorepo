@@ -28,6 +28,8 @@ pub(crate) mod shield_pacing;
 mod wallet;
 #[cfg(feature = "native-proof")]
 pub(crate) use wallet::inclusion::Follow;
+#[cfg(feature = "native-proof")]
+pub(crate) use wallet::PendingPrefund;
 #[cfg(feature = "confidential-tokens")]
 pub(crate) use wallet::{
     check_recipient, confidential_balance, list_escrows, saved_mints, ScanStopped,

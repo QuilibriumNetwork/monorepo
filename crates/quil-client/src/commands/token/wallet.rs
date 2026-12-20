@@ -5990,13 +5990,11 @@ fn read_prefunded_at(journal: &std::path::Path) -> anyhow::Result<Vec<PrefundedS
     Ok(text.lines().filter_map(parse).collect())
 }
 
+/// Replace the journal at `journal` with `entries`, through
+/// [`quil_config::atomic_write`]: every writer of the journal comes here, so
+/// a crash mid-write never leaves a torn journal that reads as fewer entries.
 #[cfg(feature = "native-proof")]
-fn write_prefunded(tc: &TokenCtx, entries: &[PrefundedSettlement]) -> anyhow::Result<()> {
-    write_prefunded_at(&prefund_journal(tc), entries)
-}
-
-#[cfg(feature = "native-proof")]
-fn write_prefunded_at(
+fn write_prefunded(
     journal: &std::path::Path,
     entries: &[PrefundedSettlement],
 ) -> anyhow::Result<()> {
@@ -6026,7 +6024,7 @@ fn record_prefunded(tc: &TokenCtx, entry: PrefundedSettlement) -> anyhow::Result
         .filter(|e| e.receipt != entry.receipt)
         .collect();
     entries.push(entry);
-    write_prefunded(tc, &entries)
+    write_prefunded(&prefund_journal(tc), &entries)
 }
 
 #[cfg(feature = "native-proof")]
@@ -6035,7 +6033,7 @@ fn forget_prefunded(tc: &TokenCtx, receipt: &[u8; 32]) -> anyhow::Result<()> {
         .into_iter()
         .filter(|e| &e.receipt != receipt)
         .collect();
-    write_prefunded(tc, &entries)
+    write_prefunded(&prefund_journal(tc), &entries)
 }
 
 /// What the destination application's tree says of a settlement.
@@ -6106,7 +6104,7 @@ fn mark_prefunded_used(
         return Ok(false);
     };
     entry.used = now;
-    write_prefunded_at(journal, &entries)?;
+    write_prefunded(journal, &entries)?;
     Ok(true)
 }
 
@@ -6252,7 +6250,7 @@ pub(super) async fn run_prefunded(tc: &TokenCtx) -> anyhow::Result<()> {
             remaining.push(entry);
         }
     }
-    write_prefunded(tc, &remaining)
+    write_prefunded(&prefund_journal(tc), &remaining)
 }
 
 /// [`run_prefunded`]'s line for `entry`.

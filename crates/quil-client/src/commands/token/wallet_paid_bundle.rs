@@ -298,9 +298,7 @@ where
     // a new transaction. One that also carries a payment coin is not reused:
     // the payment is part of the settlement, chosen when it was paid.
     if payment.is_none() {
-        if let Some((claim, pending)) =
-            claim_prefunded(tc, wallet.application, &quote, wait).await?
-        {
+        if let Some(claim) = claim_prefunded(tc, wallet.application, &quote, wait).await? {
             let submitted = send_claimed_bundle(
                 tc,
                 domain,
@@ -311,9 +309,6 @@ where
                 submitted,
             )
             .await?;
-            if let Some(pending) = pending {
-                pending.accepted();
-            }
             wallet.note_submitted(&unpaid.operation);
             return Ok(submitted);
         }
@@ -364,7 +359,7 @@ where
         tc,
         domain,
         request,
-        claim,
+        (claim, None),
         unpaid.timestamp,
         quote.global_execution,
         submitted,
@@ -375,16 +370,19 @@ where
 }
 
 /// Submit `claim` and then `request`, the operation, as the bundle stamped
-/// `timestamp` that the claim's settlement binds.
-async fn send_claimed_bundle(
+/// `timestamp` that the claim's settlement binds. `claim` carries the reused
+/// pre-funded settlement to mark claimed once a node accepts the bundle, if
+/// any ([`claim_prefunded`]).
+pub(super) async fn send_claimed_bundle(
     tc: &TokenCtx,
     domain: Vec<u8>,
     request: quil_types::proto::global::MessageRequest,
-    claim: Vec<u8>,
+    claim: (Vec<u8>, Option<PendingPrefund>),
     timestamp: i64,
     global_execution: bool,
     mut submitted: Option<Submitted>,
 ) -> anyhow::Result<Option<Submitted>> {
+    let (claim, pending) = claim;
     let bundle = quil_types::proto::global::MessageBundle {
         requests: vec![
             quil_types::proto::global::MessageRequest {
@@ -415,6 +413,9 @@ async fn send_claimed_bundle(
         bundle,
     )
     .await?;
+    if let Some(pending) = pending {
+        pending.accepted();
+    }
     println!("Submitted with its QUIL settlement claim.");
     Ok(submitted)
 }
@@ -487,7 +488,7 @@ pub(super) async fn resume(
         tc,
         domain,
         request,
-        claim,
+        (claim, None),
         paid.timestamp,
         paid.global_execution,
         submitted,
