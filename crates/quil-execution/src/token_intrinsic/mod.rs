@@ -114,6 +114,51 @@ pub fn is_proof_worker_busy(error: &quil_types::error::QuilError) -> bool {
     matches!(error, quil_types::error::QuilError::ExecutionUnavailable(message) if message == PROOF_WORKER_BUSY)
 }
 
+/// The error of a verification whose proof-worker child overran its deadline
+/// and was killed: local unavailability like [`PROOF_WORKER_BUSY`], never a
+/// verdict, and nothing is cached. The next verification of the operation
+/// gets the whole `proofWorker.wallTimeoutSecs`.
+pub const PROOF_WORKER_TIMEOUT: &str = "token proof worker: Process(Timeout)";
+
+/// Whether `error` is [`PROOF_WORKER_TIMEOUT`].
+pub fn is_proof_worker_timeout(error: &quil_types::error::QuilError) -> bool {
+    matches!(error, quil_types::error::QuilError::ExecutionUnavailable(message) if message == PROOF_WORKER_TIMEOUT)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the index, among the token requests this thread runs next,
+    /// of the one the proof worker refuses busy ([`refused_by_test_hook`]).
+    static REFUSE_TOKEN_REQUEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test only: make the `index`th token request this thread runs next (0 the
+/// first) read as refused by a busy proof worker, before any of its writes;
+/// `None` disarms it.
+#[cfg(test)]
+pub(crate) fn refuse_token_request_for_test(index: Option<usize>) {
+    REFUSE_TOKEN_REQUEST.with(|refuse| refuse.set(index));
+}
+
+/// Test only: the busy refusal [`refuse_token_request_for_test`] armed for
+/// this token request, counting it off.
+#[cfg(test)]
+pub(crate) fn refused_by_test_hook() -> Option<quil_types::error::QuilError> {
+    REFUSE_TOKEN_REQUEST.with(|refuse| match refuse.get()? {
+        0 => {
+            refuse.set(None);
+            Some(quil_types::error::QuilError::ExecutionUnavailable(
+                PROOF_WORKER_BUSY.into(),
+            ))
+        }
+        left => {
+            refuse.set(Some(left - 1));
+            None
+        }
+    })
+}
+
 /// The error of a materialization put off while its frame's confidential
 /// proofs verify on a background thread: the frame is fine, the engine keeps
 /// running, and the materialization is retried once the verdicts are cached.

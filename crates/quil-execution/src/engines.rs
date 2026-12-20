@@ -1213,6 +1213,10 @@ impl ShardExecutionEngine for TokenExecutionEngine {
                 }
                 None => return Ok(()), // other stateless operations skip materialization
             };
+            #[cfg(test)]
+            if let Some(refused) = crate::token_intrinsic::refused_by_test_hook() {
+                return Err(refused);
+            }
             #[cfg(feature = "native-proof")]
             if let Some(policy) = &self.token_policy {
                 // An explicit anchor is authoritative: app-shard
@@ -5540,6 +5544,10 @@ mod token_settlement_parity_tests;
 #[cfg(test)]
 #[path = "token_deploy_replay_tests.rs"]
 mod token_deploy_replay_tests;
+
+#[cfg(test)]
+#[path = "token_bundle_refusal_tests.rs"]
+mod token_bundle_refusal_tests;
 
 #[cfg(test)]
 #[path = "update_replay_tests.rs"]
