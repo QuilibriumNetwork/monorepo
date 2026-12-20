@@ -36,6 +36,10 @@ pub struct Outcome {
     /// keeps them until it is released; a later pass compacts again.
     pub compacted_ranges: usize,
     pub reclaimable_bytes: u64,
+    /// Why a compaction after the deletion failed, which the store's
+    /// compaction has told: the records stay removed, and the space they
+    /// took is freed by a later pass's compaction.
+    pub compaction_failed: Option<String>,
     /// The caller's condition to go on failed before the deletion: nothing
     /// was removed.
     pub stopped: bool,
@@ -543,7 +547,13 @@ pub(crate) fn evict(
             return Ok(outcome);
         }
     }
-    reclaim(&db, &planned.gaps, &mut outcome)?;
+    match reclaim(&db, &planned.gaps, &mut outcome) {
+        // After a committed deletion, a failed compaction keeps its counts.
+        Err(error) if outcome.ranges > 0 => {
+            outcome.compaction_failed.get_or_insert(error.to_string());
+        }
+        reclaimed => reclaimed?,
+    }
     Ok(outcome)
 }
 
@@ -845,6 +855,7 @@ where
             sync_markers = o.sync_markers,
             compacted_ranges = o.compacted_ranges,
             reclaimable_bytes = o.reclaimable_bytes,
+            compaction_failed = o.compaction_failed.as_deref(),
             secs = started.elapsed().as_secs(),
             "worker payload outside served scopes evicted"
         ),
@@ -1068,13 +1079,17 @@ fn delete(
             .into());
         }
     }
-    compact_deleted(db, &planned.ranges)?;
+    // The deletion has committed: a failed compaction keeps its counts.
+    let compaction_failed = compact_deleted(db, &planned.ranges)
+        .err()
+        .map(|error| error.to_string());
     Ok(Outcome {
         removed_records: planned.records,
         removed_bytes: planned.bytes,
         ranges: planned.ranges.len(),
         invalidated_markers: invalidated,
         sync_markers,
+        compaction_failed,
         ..Outcome::default()
     })
 }
@@ -2189,6 +2204,44 @@ mod tests {
         assert!(
             compacted.is_err() && quil_forest::storage_health::store_damaged(role),
             "the compaction reports the damaged block: {compacted:?}"
+        );
+    }
+
+    /// A pass whose deletion committed, then whose compaction failed, here
+    /// withheld over a store that met a damaged block meanwhile, reports
+    /// what it removed with the compaction's cause.
+    #[test]
+    fn a_failed_compaction_after_a_deletion_keeps_its_counts() {
+        let (db, _, crdt) = open();
+        let inner = db.inner();
+        let key = |address: u8| {
+            let mut id = APP.to_vec();
+            id.extend([address; 32]);
+            quil_store::encoding::hypergraph_vertex_data_v2_key("vertex", "adds", &shard(), &id, 0)
+        };
+        inner.put(key(1), b"kept").unwrap();
+        inner.put(key(129), b"left").unwrap();
+        let outcome = evict_outside_while(&crdt, &lower_half(), &|| {
+            let mut watch = quil_forest::storage_health::DamageWatch::once("test pass");
+            assert!(watch.failed(
+                Some(&inner),
+                "Corruption: block checksum mismatch",
+                std::time::Instant::now()
+            ));
+            true
+        })
+        .expect("a pass whose deletion committed reports it");
+        assert_eq!(outcome.removed_records, 1);
+        assert!(
+            outcome
+                .compaction_failed
+                .as_deref()
+                .is_some_and(|cause| cause.contains("withheld")),
+            "the compaction's cause: {outcome:?}"
+        );
+        assert!(
+            inner.get(key(129)).unwrap().is_none(),
+            "the record is removed"
         );
     }
 }
