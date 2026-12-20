@@ -46,6 +46,7 @@ fn vouched(rig: &Rig, frame: &GlobalFrame) -> VouchedHeaders {
         &StubFrameProver,
         rig.registry.as_ref(),
     )
+    .unwrap()
 }
 
 /// A copy with a rewritten field, in either order, never takes the genuine
@@ -569,7 +570,7 @@ fn a_drained_report_counts_against_the_later_headers() {
     );
     let state = HypergraphState::new(rig.crdt.clone());
     // The first header is certain to be refused, so only the drain counts.
-    let held = super::held_reports(&frame, FRAME, &state, |position| position == 0);
+    let held = super::held_reports(&frame, FRAME, &state, |position| position == 0).unwrap();
     assert_eq!(
         held.keys().copied().collect::<Vec<_>>(),
         [1],

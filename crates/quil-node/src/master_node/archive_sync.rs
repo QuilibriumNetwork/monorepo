@@ -2652,7 +2652,7 @@ fn sequenced_ingest_hook(
             &state,
             frame_prover.as_ref(),
             prover_registry.as_ref(),
-        );
+        )?;
         // The previous frame's held headers have been executed or refused.
         // One below the strict vouch frame held none.
         let previous = frame_number.saturating_sub(1);
@@ -2923,13 +2923,16 @@ fn shard_headers(
 /// reason. `refused` tells the headers execution is certain to refuse, whose
 /// reports it never reads. A seal's drain headers report too, in the frame's
 /// order. Reads committed state before the frame: what execution starts from.
+/// An error is this node's, its state unavailable or unreadable: a report it
+/// cannot read says nothing of the later ones judged against it, so the pass
+/// ends until a retry.
 #[cfg_attr(not(feature = "confidential-tokens"), allow(unused_variables))]
 fn held_reports(
     frame: &quil_types::proto::global::GlobalFrame,
     frame_number: u64,
     state: &quil_execution::hypergraph_state::HypergraphState,
     refused: impl Fn(usize) -> bool,
-) -> std::collections::BTreeMap<usize, String> {
+) -> quil_types::error::Result<std::collections::BTreeMap<usize, String>> {
     #[allow(unused_mut)] // without the feature nothing reports
     let mut held = std::collections::BTreeMap::new();
     #[cfg(feature = "confidential-tokens")]
@@ -2943,8 +2946,12 @@ fn held_reports(
             match request.request.as_ref() {
                 Some(Request::Shard(header)) => {
                     if !refused(position) {
-                        if let Err(error) = reports.add(&header.address, &header.accumulator) {
-                            held.insert(position, error.to_string());
+                        match reports.add(&header.address, &header.accumulator) {
+                            Ok(()) => {}
+                            Err(error) if error.is_execution_unavailable() => return Err(error),
+                            Err(error) => {
+                                held.insert(position, error.to_string());
+                            }
                         }
                     }
                     position += 1;
@@ -2959,14 +2966,17 @@ fn held_reports(
                     {
                         // Nothing of a drained header is held here: it only
                         // counts against the later reports.
-                        let _ = reports.add(&header.address, &header.accumulator);
+                        match reports.add(&header.address, &header.accumulator) {
+                            Err(error) if error.is_execution_unavailable() => return Err(error),
+                            Ok(()) | Err(_) => {}
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
-    held
+    Ok(held)
 }
 
 /// The authorized session whose certificate `op` carries, read as history:
@@ -3031,8 +3041,20 @@ fn accepted_shard_headers(
         let Some(session) = certifying_session(state, &op)? else {
             continue;
         };
-        let Some(tip) = handoff::session_tip(state, &session.id()?)? else {
-            continue;
+        let id = session.id()?;
+        let tip = match handoff::session_tip(state, &id) {
+            Ok(Some(tip)) => tip,
+            Ok(None) => continue,
+            Err(error) if error.is_execution_unavailable() => return Err(error),
+            // A tip record is written whole, so one that does not decode is
+            // this store's corruption. This node's execution refuses every
+            // header of the session on it, so none moves its shard here
+            // either; failing instead would stop every GLOBAL frame until
+            // the store is repaired.
+            Err(error) => {
+                warn_undecodable_tip(&id, header, number, &error);
+                continue;
+            }
         };
         // A session finalizes one frame of each number, so a tip above this
         // one's is built on it.
@@ -3055,13 +3077,41 @@ fn accepted_shard_headers(
     Ok((accepted, unheld_anchors))
 }
 
+/// The warning of [`accepted_shard_headers`] for session `id`'s tip record
+/// that does not decode, once per session until restart: the record stays
+/// corrupt until the store is repaired, and each GLOBAL frame reads it again.
+fn warn_undecodable_tip(
+    id: &[u8; 32],
+    header: &quil_types::proto::global::FrameHeader,
+    global_frame: u64,
+    error: &quil_types::error::QuilError,
+) {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(*id);
+    if first {
+        tracing::warn!(
+            session = %hex::encode(id),
+            shard = %hex::encode(&header.address),
+            shard_frame = header.frame_number,
+            global_frame,
+            error = %error,
+            "archive ingest: this node's hypergraph store holds a session tip record that does not decode, so the shard does not move through the session's held headers, as this node's GLOBAL execution refuses them; check the store's disk for errors and resync the store if it persists (logged once per session until restart)"
+        );
+    }
+}
+
 /// The headers `frame` vouches for: each passes [`vouch_shard_header`]. The
 /// certificate signs only the view and the digest of the output, so a
 /// header's other fields, the frame number the hook waits for among them,
 /// count only once they reproduce that output: a rewritten copy of a genuine
 /// header, whose certificate still verifies, requires nothing. From the
 /// strict vouch frame ([`strict_vouch_at`]) one whose report only execution
-/// can judge is held ([`held_reports`]).
+/// can judge is held ([`held_reports`]); an error reading the reports ends
+/// the pass until a retry.
 fn vouched_shard_headers(
     frame: &quil_types::proto::global::GlobalFrame,
     frame_number: u64,
@@ -3069,7 +3119,7 @@ fn vouched_shard_headers(
     state: &quil_execution::hypergraph_state::HypergraphState,
     frame_prover: &dyn quil_types::crypto::FrameProver,
     prover_registry: &quil_execution::SharedProverRegistry,
-) -> VouchedHeaders {
+) -> quil_types::error::Result<VouchedHeaders> {
     use rayon::prelude::*;
     let mut vouched = VouchedHeaders {
         shards: Default::default(),
@@ -3098,7 +3148,7 @@ fn vouched_shard_headers(
     let mut held = if strict {
         held_reports(frame, frame_number, state, |position| {
             matches!(verdicts[position], HeaderVouch::Refused(_))
-        })
+        })?
     } else {
         Default::default()
     };
@@ -3134,7 +3184,7 @@ fn vouched_shard_headers(
             HeaderVouch::Unavailable(_) | HeaderVouch::Refused(_) => {}
         }
     }
-    vouched
+    Ok(vouched)
 }
 
 /// What GLOBAL execution of frame `frame_number` makes of one shard header
