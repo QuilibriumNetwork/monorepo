@@ -1989,8 +1989,8 @@ struct Message(String);
 
 impl tracing::field::Visit for Message {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
+        if matches!(field.name(), "message" | "reason") {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
         }
     }
 }
@@ -2091,6 +2091,38 @@ fn a_write_just_under_the_coin_event_limit_resets_no_cursor() {
     assert!(page.has_more);
     let lines = warnings.0.lock().unwrap().clone();
     assert!(lines.is_empty(), "COIN-UNDER-LIMIT-LINE: {lines:?}");
+}
+
+/// A coin too large to record resets every cursor, and says so in one line
+/// with its own reason.
+#[test]
+fn a_coin_too_large_to_record_resets_the_feed_and_says_so() {
+    let db = memory_store();
+    let start = cursor(&db, 1);
+    // A type marker and an owner, as a Coin has, then padding past 64 KiB.
+    let mut oversized = vertex_row(&[(vec![4], vec![1; 3648]), (vec![0xff; 32], vec![3; 32])]);
+    oversized.resize((64 << 10) + 1, 0);
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        db.put(row(1, 1, 1), oversized).unwrap();
+    });
+    assert!(
+        coin_changes::read_page(&db, &[1; 32], &start, 8, 100_000)
+            .unwrap()
+            .reset
+    );
+    let lines = warnings.0.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        1,
+        "COIN-OVERSIZE-LINE: one line for a coin too large to record: {lines:?}"
+    );
+    assert!(
+        lines[0].0.starts_with("quil_store::coin_changes")
+            && lines[0].1.contains("reason=\"oversize-record\"")
+            && lines[0].1.contains("rescans once"),
+        "{lines:?}"
+    );
 }
 
 #[test]
