@@ -1892,6 +1892,8 @@ struct State {
     looks: VecDeque<(Instant, u64)>,
     /// The latest look at the memory beside reservations held.
     last_look: Option<Look>,
+    /// Looks taken ([`Admission::share`]): which `last_look` is new.
+    looks_taken: u64,
     /// Reservations held for work ahead that gives its memory back when
     /// asked ([`Reservation::yield_requested`]), by ticket.
     yielding: HashMap<u64, Yielding>,
@@ -2039,6 +2041,76 @@ struct Look {
     idle_available: u64,
     window_low: u64,
     share: u64,
+    /// The reservations held then, this process's and the others'.
+    held: u64,
+}
+
+/// A seal job's reservation waiting to start, noted for the seal's line
+/// from its first refusal until it is granted or leaves, panics included
+/// ([`crate::seal_report::MemoryWait`]).
+struct SealWait<'a> {
+    seal: &'a SealName,
+    bytes: u64,
+    noted: Instant,
+    /// [`State::looks_taken`] when last noted: later looks are new.
+    seen: u64,
+    /// The [`binding_limit`] it has waited under since it was last noted.
+    limit: &'static str,
+}
+
+impl<'a> SealWait<'a> {
+    /// The wait of `bytes`, queued when `entered` looks had been taken,
+    /// begins: the looks that refused it count.
+    fn begin(
+        seal: &'a SealName,
+        bytes: u64,
+        entered: u64,
+        state: &State,
+        limit: &'static str,
+    ) -> Self {
+        let mut wait = Self {
+            seal,
+            bytes,
+            noted: Instant::now(),
+            seen: entered,
+            limit,
+        };
+        wait.note(crate::seal_report::WaitNote::Began);
+        wait.look(state);
+        wait
+    }
+
+    /// It waited on: the time since its last note, and the latest look
+    /// taken since, whoever took it, by whether it found the reservations
+    /// held plus this one over the jobs' share. Looks it shares with
+    /// earlier notes do not count again.
+    fn look(&mut self, state: &State) {
+        let fresh = state.looks_taken != self.seen;
+        self.seen = state.looks_taken;
+        let over = state
+            .last_look
+            .filter(|_| fresh)
+            .map(|look| u128::from(look.held) + u128::from(self.bytes) > u128::from(look.share));
+        self.note(crate::seal_report::WaitNote::Looked(over));
+    }
+
+    fn note(&mut self, note: crate::seal_report::WaitNote) {
+        let now = Instant::now();
+        crate::seal_report::note_memory_wait(
+            &self.seal.filter,
+            self.seal.epoch,
+            note,
+            self.limit,
+            now.saturating_duration_since(self.noted),
+        );
+        self.noted = now;
+    }
+}
+
+impl Drop for SealWait<'_> {
+    fn drop(&mut self) {
+        self.note(crate::seal_report::WaitNote::Ended);
+    }
 }
 
 /// Log the proof verifier's wait `lines`, naming the oldest frame they hold
@@ -2075,6 +2147,9 @@ fn due_overdue(state: &State) -> bool {
         .any(|&ticket| state.waiting.iter().any(|w| w.ticket == ticket))
 }
 
+/// The [`binding_limit`] of a job waiting with every slot held.
+pub(crate) const JOB_SLOTS: &str = "job_slots";
+
 /// What keeps a waiting job from starting: every slot held (`job_slots`),
 /// the reservations held plus its own over the jobs' share or the share
 /// unreadable (`memory`), else it would fit and a job ahead of it in order
@@ -2087,7 +2162,7 @@ fn binding_limit(
     share: Option<u64>,
 ) -> &'static str {
     if holders >= slots {
-        "job_slots"
+        JOB_SLOTS
     } else if share.is_none_or(|share| u128::from(reserved) + u128::from(bytes) > u128::from(share))
     {
         "memory"
@@ -2487,6 +2562,7 @@ impl Admission {
             },
         );
         state.stale = true;
+        let entered = state.looks_taken;
         let started = Instant::now();
         let mut waited = false;
         let job = job_name();
@@ -2495,7 +2571,7 @@ impl Admission {
             .as_ref()
             .and_then(|job| job.seal.as_ref())
             .filter(|_| !urgency.verification());
-        let mut noted = started;
+        let mut seal_wait = None;
         let mut logged = started;
         while !self.take_grant(&mut state, ticket) {
             if urgency.verification() {
@@ -2516,15 +2592,8 @@ impl Admission {
             }
             if !waited {
                 waited = true;
-                if let Some(seal) = seal {
-                    crate::seal_report::note_memory_wait(
-                        &seal.filter,
-                        seal.epoch,
-                        true,
-                        Duration::ZERO,
-                        None,
-                    );
-                }
+                let limit = self.limit(&state, bytes);
+                seal_wait = seal.map(|seal| SealWait::begin(seal, bytes, entered, &state, limit));
                 let (labelling, cap) = (
                     self.ahead_holding(&state, parallel),
                     self.beside_due_cap(&state)
@@ -2545,13 +2614,6 @@ impl Admission {
                          one of them ends: an expected wait"
                     );
                 } else {
-                    let limit = binding_limit(
-                        state.holders,
-                        self.slots,
-                        state.reserved.saturating_add(state.others.bytes),
-                        bytes,
-                        look.map(|look| look.share),
-                    );
                     info!(
                         lane = job.as_ref().map(|job| job.lane.as_str()),
                         label = job.as_ref().map(|job| job.label),
@@ -2586,6 +2648,10 @@ impl Admission {
                     );
                 }
             }
+            // Read after the pass that refused it: what it waits under now.
+            if let Some(wait) = &mut seal_wait {
+                wait.limit = self.limit(&state, bytes);
+            }
             state = self
                 .changed
                 .wait_timeout(
@@ -2617,16 +2683,8 @@ impl Admission {
             // The verifier's wait ends on time, not only at its next
             // reservation.
             self.verifier_wait_lapsed(&mut state, Instant::now());
-            if let Some(seal) = seal {
-                let now = Instant::now();
-                crate::seal_report::note_memory_wait(
-                    &seal.filter,
-                    seal.epoch,
-                    false,
-                    now.saturating_duration_since(noted),
-                    state.last_look.map(|look| look.available < bytes),
-                );
-                noted = now;
+            if let Some(wait) = &mut seal_wait {
+                wait.look(&state);
             }
             if gone {
                 self.leave(state, ticket, urgency, bytes, started);
@@ -2635,13 +2693,7 @@ impl Admission {
             if urgency == Urgency::Due && logged.elapsed() >= self.due_wait_repeat {
                 logged = Instant::now();
                 let look = state.last_look;
-                let limit = binding_limit(
-                    state.holders,
-                    self.slots,
-                    state.reserved.saturating_add(state.others.bytes),
-                    bytes,
-                    look.map(|look| look.share),
-                );
+                let limit = self.limit(&state, bytes);
                 info!(
                     lane = job.as_ref().map(|job| job.lane.as_str()),
                     label = job.as_ref().map(|job| job.label),
@@ -2663,6 +2715,8 @@ impl Admission {
                 );
             }
         }
+        // Granted: the seal's wait ends.
+        drop(seal_wait);
         let jobs = state.holders;
         let look = state.last_look;
         if urgency.verification() {
@@ -2701,6 +2755,17 @@ impl Admission {
             labelling: false,
             verification: urgency.verification(),
         })
+    }
+
+    /// The [`binding_limit`] of a reservation of `bytes` waiting now.
+    fn limit(&self, state: &State, bytes: u64) -> &'static str {
+        binding_limit(
+            state.holders,
+            self.slots,
+            state.reserved.saturating_add(state.others.bytes),
+            bytes,
+            state.last_look.map(|look| look.share),
+        )
     }
 
     /// Whether `ticket`'s reservation was granted, after a pass over the
@@ -3804,7 +3869,9 @@ impl Admission {
             idle_available: idle,
             window_low,
             share,
+            held: state.reserved.saturating_add(state.others.bytes),
         });
+        state.looks_taken = state.looks_taken.wrapping_add(1);
         Some(share)
     }
 }
@@ -5419,53 +5486,69 @@ mod tests {
         drop(second.release);
     }
 
+    /// The seal `filter` waits for `bytes` behind a job holding `holding`,
+    /// on a leaf thread ([`for_each_parallel`]) or its own, until the
+    /// holder lets go: what the seal's line was noted.
+    fn seal_waits_behind(
+        admission: &'static Admission,
+        logs: &crate::outage::test_logs::CapturedLogs,
+        holding: u64,
+        filter: [u8; 2],
+        bytes: u64,
+        leaf: bool,
+    ) -> crate::seal_report::MemoryWait {
+        let holder = hold(admission, holding);
+        assert!(granted(&holder), "the job holds its memory");
+        let waiter = {
+            let logs = logs.clone();
+            std::thread::spawn(move || {
+                let _logging = logs.install();
+                let _seal = name_seal(&filter, 9);
+                if leaf {
+                    for_each_parallel(&[()], |_| {
+                        drop(admission.reserve(bytes));
+                        Ok(())
+                    })
+                    .unwrap();
+                } else {
+                    drop(admission.reserve(bytes));
+                }
+            })
+        };
+        // Queued, it has begun its wait: both happen under one lock.
+        until_waiting(admission, 1);
+        drop(holder.release);
+        waiter.join().unwrap();
+        let wait = crate::seal_report::memory_wait(&filter, 9);
+        assert_eq!(
+            wait.map(|wait| (wait.waits, wait.open)),
+            Some((1, 0)),
+            "seal_wait_not_noted: leaf {leaf}"
+        );
+        wait.unwrap()
+    }
+
     /// A seal's job waiting for memory, on its own thread or a leaf's
     /// ([`for_each_parallel`]), notes the wait for the seal's line
-    /// ([`crate::seal_report::Reason::MemoryWait`]), each look by whether
-    /// the host had the request available; its wait line names the seal.
+    /// ([`crate::seal_report::Reason::MemoryWait`]) and its end; its wait
+    /// line names the seal. Held by its only slot, its admission takes no
+    /// look while it waits: the look that granted the holder counts for
+    /// neither share, and the whole wait is the slots'.
     #[test]
     fn a_seal_jobs_memory_wait_is_noted_for_its_line() {
         let logs = crate::outage::test_logs::CapturedLogs::default();
         let (admission, _memory) = admission(1, 8 * GIB);
-        for (filter, bytes, short, leaf) in [
-            ([0x51u8, 0x01], GIB, false, true),
-            ([0x51, 0x02], 16 * GIB, true, true),
-            ([0x51, 0x03], GIB, false, false),
-        ] {
-            let holder = hold(admission, GIB);
-            assert!(granted(&holder), "the job holds the slot");
-            let waiter = {
-                let logs = logs.clone();
-                std::thread::spawn(move || {
-                    let _logging = logs.install();
-                    let _seal = name_seal(&filter, 9);
-                    if leaf {
-                        for_each_parallel(&[()], |_| {
-                            drop(admission.reserve(bytes));
-                            Ok(())
-                        })
-                        .unwrap();
-                    } else {
-                        drop(admission.reserve(bytes));
-                    }
-                })
-            };
-            until_waiting(admission, 1);
-            drop(holder.release);
-            waiter.join().unwrap();
-            let wait = crate::seal_report::memory_wait(&filter, 9);
+        for (filter, leaf) in [([0x51u8, 0x01], true), ([0x51, 0x03], false)] {
+            let wait = seal_waits_behind(admission, &logs, GIB, filter, GIB, leaf);
             assert_eq!(
-                wait.map(|wait| wait.waits),
-                Some(1),
-                "seal_wait_not_noted: leaf {leaf}"
+                (wait.within_share_looks, wait.over_share_looks),
+                (0, 0),
+                "stale_look_counted: {wait:?}"
             );
-            let wait = wait.unwrap();
-            let shares = if short {
-                (wait.covered_looks, wait.short_looks > 0)
-            } else {
-                (0, wait.short_looks > 0 || wait.covered_looks == 0)
-            };
-            assert_eq!(shares, (0, short), "look_share_wrong: {wait:?}");
+            assert!(
+                wait.slots_bound && wait.slot_waited == wait.waited,
+                "slot_wait_not_noted: {wait:?}"
+            );
         }
         let lines = logs.lines_with("storage job waits to start");
         assert!(
@@ -5480,6 +5563,28 @@ mod tests {
             "only a waiting seal is noted"
         );
         println!("seal-wait reached: {lines:?}");
+    }
+
+    /// A seal's request the host has available but the jobs' share does
+    /// not, beside the job holding memory, counts its looks over the
+    /// share, none within it.
+    #[test]
+    fn a_seal_wait_the_share_holds_counts_no_look_within_it() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        // 8 GiB available, a share of 6: 4 held plus 4 asked exceed it.
+        let (admission, _memory) = admission(2, 8 * GIB);
+        for (filter, leaf) in [([0x52u8, 0x01], true), ([0x52, 0x02], false)] {
+            let wait = seal_waits_behind(admission, &logs, 4 * GIB, filter, 4 * GIB, leaf);
+            assert!(
+                wait.within_share_looks == 0 && wait.over_share_looks > 0,
+                "share_block_counted_within: {wait:?}"
+            );
+            assert!(
+                !wait.slots_bound && wait.slot_waited.is_zero(),
+                "memory_wait_noted_as_slots: {wait:?}"
+            );
+        }
+        println!("seal-share reached");
     }
 
     /// Before persistent storage holds, a host of many slots and ample
