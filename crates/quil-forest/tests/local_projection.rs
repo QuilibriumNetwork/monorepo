@@ -93,6 +93,64 @@ fn projection_error_keeps_the_canonical_write_and_the_write_barrier_usable() {
     assert!(db.lock_writes().is_ok());
 }
 
+/// Messages and `reason` fields of warnings, one string each.
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::field::Visit for Warnings {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if matches!(field.name(), "message" | "reason") {
+            let mut lines = self.0.lock().unwrap();
+            if let Some(line) = lines.last_mut() {
+                line.push_str(&format!(" {value:?}"));
+            }
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.lock().unwrap().push(String::new());
+        event.record(&mut self.clone());
+    }
+}
+
+/// A write that commits without its projection says why, once a minute.
+#[test]
+fn a_failed_projection_is_logged_with_its_reason_once_a_minute() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = CoordinatedDb::new(rocksdb::DB::open_default(directory.path()).unwrap());
+    db.register_local_projection(Arc::new(Projector::Error))
+        .unwrap();
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        db.put(b"canonical", b"state").unwrap();
+        db.put(b"canonical", b"again").unwrap();
+    });
+    assert!(db.get(b"local-test/invalid").unwrap().is_some());
+    let lines = warnings.0.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        1,
+        "PROJECTION-FAILURE-LINE: one line for two failed projections: {lines:?}"
+    );
+    assert!(
+        lines[0].contains("projection error after staging output")
+            && lines[0].contains("rescan once"),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn successful_projection_and_canonical_write_are_visible_together() {
     let directory = tempfile::tempdir().unwrap();
