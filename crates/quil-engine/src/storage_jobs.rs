@@ -395,7 +395,7 @@ pub fn wait_over(lane: &[u8], label: &'static str, epoch: u64) {
     let key = (lane.to_vec(), label);
     let wait = jobs().waits().ended(&key, Some(epoch), Instant::now());
     if let Some(WaitLine::End { tries, seconds }) = wait {
-        log_wait_end(label, &hex::encode(lane), tries, seconds);
+        log_wait_end(label, &hex::encode(lane), Some(epoch), tries, seconds);
     }
 }
 
@@ -407,10 +407,11 @@ pub fn leave_wait(lane: &[u8], label: &'static str, epoch: u64) {
 }
 
 /// Log that the job `label` of the lane `shown` waits no more ([`Waits`]).
-fn log_wait_end(label: &'static str, shown: &str, tries: u64, seconds: u64) {
+fn log_wait_end(label: &'static str, shown: &str, epoch: Option<u64>, tries: u64, seconds: u64) {
     info!(
         label,
         lane = %shown,
+        epoch,
         tries,
         waited_seconds = seconds,
         "storage job waits no more (tries: its waits in a row); its outcome follows"
@@ -429,6 +430,42 @@ struct JobName {
     lane: String,
     label: &'static str,
     epoch: Option<u64>,
+    /// The seal it prepares ([`name_seal`]).
+    seal: Option<SealName>,
+}
+
+/// A seat's seal a job prepares: its filter, shown too, and the epoch its
+/// registration is for, as the seal's line keys it ([`crate::seal_report`]).
+#[derive(Clone)]
+struct SealName {
+    filter: Vec<u8>,
+    shown: String,
+    epoch: u64,
+}
+
+/// This thread's job prepares the seal of `filter`'s registration of
+/// `epoch` until the guard drops: its reservations' waits for memory name
+/// the seal and are noted for its line ([`crate::seal_report`]), on the
+/// job's leaf threads too ([`for_each_parallel`]).
+pub fn name_seal(filter: &[u8], epoch: u64) -> impl Drop {
+    let seal = SealName {
+        filter: filter.to_vec(),
+        shown: hex::encode(filter),
+        epoch,
+    };
+    let name = match job_name() {
+        Some(name) => JobName {
+            seal: Some(seal),
+            ..name
+        },
+        None => JobName {
+            lane: seal.shown.clone(),
+            label: "seal",
+            epoch: None,
+            seal: Some(seal),
+        },
+    };
+    name_job(Some(name))
 }
 
 thread_local! {
@@ -567,7 +604,7 @@ impl Jobs {
             _ => self.waits().ended(&key, epoch, Instant::now()),
         };
         if let Some(WaitLine::End { tries, seconds }) = wait {
-            log_wait_end(label, shown, tries, seconds);
+            log_wait_end(label, shown, epoch, tries, seconds);
         }
         match result {
             Ok(()) => info!(
@@ -597,6 +634,7 @@ impl Jobs {
                 Some(WaitLine::Start) => info!(
                     label,
                     lane = %shown,
+                    epoch,
                     %why,
                     scope = "local",
                     "storage job waits for what this node cannot hurry (GLOBAL certifying a \
@@ -607,6 +645,7 @@ impl Jobs {
                 Some(WaitLine::Still { tries, seconds }) => info!(
                     label,
                     lane = %shown,
+                    epoch,
                     %why,
                     tries,
                     waited_seconds = seconds,
@@ -674,6 +713,7 @@ impl Jobs {
                 lane: shown.clone(),
                 label,
                 epoch,
+                seal: None,
             }));
             let started = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
@@ -1395,11 +1435,15 @@ pub fn for_each_parallel<T: Sync, R: Send>(
     let persistent = quil_types::consensus::persistent_storage_epoch_thread_override();
     let profile = quil_types::consensus::storage_seal_profile_thread_override();
     let minimum = quil_types::consensus::min_sector_nodes_thread_override();
+    // The job, for its leaves' waits for memory ([`JobName`]).
+    let job = job_name();
     std::thread::scope(|scope| {
         for slot in 0..job_slots().min(items.len()) {
+            let job = job.clone();
             std::thread::Builder::new()
                 .name(format!("stor-leaf-{slot}"))
                 .spawn_scoped(scope, || {
+                    let _named = name_job(job);
                     quil_types::consensus::set_stable_replica_key_epoch_for_thread(stable_key);
                     quil_types::consensus::set_persistent_storage_epoch_for_thread(persistent);
                     quil_types::consensus::set_storage_seal_profile_for_thread(profile);
@@ -2446,6 +2490,12 @@ impl Admission {
         let started = Instant::now();
         let mut waited = false;
         let job = job_name();
+        // A seal's job notes its waits for memory for the seal's line.
+        let seal = job
+            .as_ref()
+            .and_then(|job| job.seal.as_ref())
+            .filter(|_| !urgency.verification());
+        let mut noted = started;
         let mut logged = started;
         while !self.take_grant(&mut state, ticket) {
             if urgency.verification() {
@@ -2466,6 +2516,15 @@ impl Admission {
             }
             if !waited {
                 waited = true;
+                if let Some(seal) = seal {
+                    crate::seal_report::note_memory_wait(
+                        &seal.filter,
+                        seal.epoch,
+                        true,
+                        Duration::ZERO,
+                        None,
+                    );
+                }
                 let (labelling, cap) = (
                     self.ahead_holding(&state, parallel),
                     self.beside_due_cap(&state)
@@ -2497,6 +2556,8 @@ impl Admission {
                         lane = job.as_ref().map(|job| job.lane.as_str()),
                         label = job.as_ref().map(|job| job.label),
                         epoch = job.as_ref().and_then(|job| job.epoch),
+                        seal_epoch = seal.map(|seal| seal.epoch),
+                        filter = seal.map(|seal| seal.shown.as_str()),
                         bytes,
                         limit,
                         reserved = state.reserved,
@@ -2556,6 +2617,17 @@ impl Admission {
             // The verifier's wait ends on time, not only at its next
             // reservation.
             self.verifier_wait_lapsed(&mut state, Instant::now());
+            if let Some(seal) = seal {
+                let now = Instant::now();
+                crate::seal_report::note_memory_wait(
+                    &seal.filter,
+                    seal.epoch,
+                    false,
+                    now.saturating_duration_since(noted),
+                    state.last_look.map(|look| look.available < bytes),
+                );
+                noted = now;
+            }
             if gone {
                 self.leave(state, ticket, urgency, bytes, started);
                 return None;
@@ -2574,6 +2646,8 @@ impl Admission {
                     lane = job.as_ref().map(|job| job.lane.as_str()),
                     label = job.as_ref().map(|job| job.label),
                     epoch = job.as_ref().and_then(|job| job.epoch),
+                    seal_epoch = seal.map(|seal| seal.epoch),
+                    filter = seal.map(|seal| seal.shown.as_str()),
                     bytes,
                     limit,
                     waited_seconds = started.elapsed().as_secs(),
@@ -2603,6 +2677,8 @@ impl Admission {
                 lane = job.as_ref().map(|job| job.lane.as_str()),
                 label = job.as_ref().map(|job| job.label),
                 epoch = job.as_ref().and_then(|job| job.epoch),
+                seal_epoch = seal.map(|seal| seal.epoch),
+                filter = seal.map(|seal| seal.shown.as_str()),
                 bytes,
                 jobs,
                 due = urgency != Urgency::Ahead,
@@ -5341,6 +5417,69 @@ mod tests {
         drop(first.release);
         waiter.join().unwrap();
         drop(second.release);
+    }
+
+    /// A seal's job waiting for memory, on its own thread or a leaf's
+    /// ([`for_each_parallel`]), notes the wait for the seal's line
+    /// ([`crate::seal_report::Reason::MemoryWait`]), each look by whether
+    /// the host had the request available; its wait line names the seal.
+    #[test]
+    fn a_seal_jobs_memory_wait_is_noted_for_its_line() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let (admission, _memory) = admission(1, 8 * GIB);
+        for (filter, bytes, short, leaf) in [
+            ([0x51u8, 0x01], GIB, false, true),
+            ([0x51, 0x02], 16 * GIB, true, true),
+            ([0x51, 0x03], GIB, false, false),
+        ] {
+            let holder = hold(admission, GIB);
+            assert!(granted(&holder), "the job holds the slot");
+            let waiter = {
+                let logs = logs.clone();
+                std::thread::spawn(move || {
+                    let _logging = logs.install();
+                    let _seal = name_seal(&filter, 9);
+                    if leaf {
+                        for_each_parallel(&[()], |_| {
+                            drop(admission.reserve(bytes));
+                            Ok(())
+                        })
+                        .unwrap();
+                    } else {
+                        drop(admission.reserve(bytes));
+                    }
+                })
+            };
+            until_waiting(admission, 1);
+            drop(holder.release);
+            waiter.join().unwrap();
+            let wait = crate::seal_report::memory_wait(&filter, 9);
+            assert_eq!(
+                wait.map(|wait| wait.waits),
+                Some(1),
+                "seal_wait_not_noted: leaf {leaf}"
+            );
+            let wait = wait.unwrap();
+            let shares = if short {
+                (wait.covered_looks, wait.short_looks > 0)
+            } else {
+                (0, wait.short_looks > 0 || wait.covered_looks == 0)
+            };
+            assert_eq!(shares, (0, short), "look_share_wrong: {wait:?}");
+        }
+        let lines = logs.lines_with("storage job waits to start");
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("seal_epoch=9")
+                    && (line.contains("filter=\"5103\"") || line.contains("filter=5103"))
+            }),
+            "wait_line_names_no_seal: {lines:?}"
+        );
+        assert!(
+            crate::seal_report::memory_wait(&[0x51, 0x04], 9).is_none(),
+            "only a waiting seal is noted"
+        );
+        println!("seal-wait reached: {lines:?}");
     }
 
     /// Before persistent storage holds, a host of many slots and ample
