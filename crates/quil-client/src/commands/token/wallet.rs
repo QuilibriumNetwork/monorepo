@@ -357,6 +357,25 @@ where
 /// [`SCAN_PAGE_ENTRIES`].
 const SCAN_RECORD_READS: usize = 16;
 
+/// `read` of each of `items`, the results in the items' order, with at
+/// most `reads` in flight.
+async fn read_each<T, R, F, Fut>(
+    items: impl IntoIterator<Item = T>,
+    reads: usize,
+    read: F,
+) -> anyhow::Result<Vec<R>>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<R>>,
+{
+    use futures::{StreamExt, TryStreamExt};
+    futures::stream::iter(items)
+        .map(read)
+        .buffered(reads)
+        .try_collect()
+        .await
+}
+
 /// Page cap of a witness rebuild's scan until a balance scan sets one: none,
 /// as `--max-pages` sets none by default.
 const DEFAULT_SCAN_PAGES: usize = super::SCAN_PAGES_UNCAPPED;
@@ -3042,11 +3061,12 @@ impl RecipientWallet {
         // kept coin by its index there.
         let mut unspent: Vec<(OwnedCoin, u64)> = Vec::new();
         let mut by_image = std::collections::HashMap::<[u8; IDENTITY_BYTES], usize>::new();
-        while !scan.finished() {
-            let records = self
-                .scan_next_records(client, &mut scan)
+        let mut next = Some(
+            self.scan_next_records(client, &mut scan)
                 .await
-                .map_err(|error| report.stopped(error, scan.elapsed()))?;
+                .map_err(|error| report.stopped(error, scan.elapsed()))?,
+        );
+        while let Some(records) = next.take() {
             report.pages += 1;
             report.coins += records.len();
             report.opened += records.len();
@@ -3071,18 +3091,37 @@ impl RecipientWallet {
                 (page, None)
             };
             let wallet = self.clone();
-            let (owned, mismatched) =
-                tokio::task::spawn_blocking(move || wallet.recover_page(page)).await??;
+            let checked = async {
+                let (owned, mismatched) =
+                    tokio::task::spawn_blocking(move || wallet.recover_page(page)).await??;
+                // Owned keys, not borrows: a stream of futures over
+                // borrowed items is not provably Send to a spawning caller.
+                let images: Vec<_> = owned.iter().map(|coin| coin.image).collect();
+                let this: &Self = &self;
+                let hints = read_each(images, SCAN_RECORD_READS, |image| async move {
+                    this.is_unspent_hint(client, &image).await
+                })
+                .await;
+                anyhow::Ok((owned, mismatched, hints))
+            };
+            // The node's cursor orders the pages, so only their reads stay
+            // serial: the next page is read while this one is opened and its
+            // coins checked.
+            let read_ahead = async {
+                if scan.finished() {
+                    return None;
+                }
+                Some(self.scan_next_records(client, &mut scan).await)
+            };
+            let (checked, read_ahead) = tokio::join!(checked, read_ahead);
+            let (owned, mismatched, hints) = checked?;
             for address in mismatched {
                 report.skip_mismatched(address);
             }
+            report.spent_checks += owned.len();
+            let hints = hints.map_err(|error| report.stopped(error, scan.elapsed()))?;
             let mut ours = std::collections::HashSet::new();
-            for coin in owned {
-                report.spent_checks += 1;
-                let unspent_hint = self
-                    .is_unspent_hint(client, &coin.image)
-                    .await
-                    .map_err(|error| report.stopped(error, scan.elapsed()))?;
+            for (coin, unspent_hint) in owned.into_iter().zip(hints) {
                 if !unspent_hint {
                     continue;
                 }
@@ -3115,6 +3154,9 @@ impl RecipientWallet {
                 let leaves = hash_kept(collector.key.clone(), batch).await?;
                 collector.scan.kept.extend(leaves);
             }
+            next = read_ahead
+                .transpose()
+                .map_err(|error| report.stopped(error, scan.elapsed()))?;
         }
         keep_largest_coins(&mut unspent, &mut by_image, max_owned, report);
         for warning in report.warnings() {
@@ -3311,13 +3353,21 @@ impl RecipientWallet {
             if let Some(line) = scan.progress("escrows") {
                 super::output::err_line(line);
             }
-            for address in mismatched {
-                if self.escrow_unconsumed(client, &address).await? {
-                    skipped.mismatched += 1;
-                }
-            }
-            for escrow in recovered {
-                if self.escrow_unconsumed(client, &escrow.0).await? {
+            // Owned keys, not borrows: a stream of futures over borrowed
+            // items is not provably Send to a spawning caller.
+            let this: &Self = &self;
+            let open = read_each(mismatched, SCAN_RECORD_READS, |address| async move {
+                this.escrow_unconsumed(client, &address).await
+            })
+            .await?;
+            skipped.mismatched += open.iter().filter(|open| **open).count();
+            let addresses: Vec<_> = recovered.iter().map(|escrow| escrow.0).collect();
+            let open = read_each(addresses, SCAN_RECORD_READS, |address| async move {
+                this.escrow_unconsumed(client, &address).await
+            })
+            .await?;
+            for (escrow, open) in recovered.into_iter().zip(open) {
+                if open {
                     owned.push(escrow);
                     // Bounded memory: trim once twice the limit is held.
                     if owned.len() >= max_owned.saturating_mul(2) {
