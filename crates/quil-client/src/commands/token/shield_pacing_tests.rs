@@ -6,11 +6,18 @@ use quil_types::proto::diagnostics::{
 
 const START: u64 = 1_000_000;
 const NEVER: (u64, u64) = (u64::MAX - 1, u64::MAX);
+/// Fake seconds a run may wait in all: a run still waiting past them would
+/// wait for ever.
+const CLOCK_GUARD: u64 = 100_000;
+/// Seconds of unreadable judgement after which a run gives up.
+const GIVE_UP: u64 = 1_800;
 
 /// A fake clock and fake reads: sleeping and proving only advance time.
 struct Fake {
     now: u64,
     node: Box<dyn Fn(u64) -> GlobalRead>,
+    /// Whether the node's GLOBAL judgement fails to read at a time.
+    unreadable: Box<dyn Fn(u64) -> bool>,
     /// Seconds after submission at which a batch reads included, or never.
     inclusion: Box<dyn Fn(usize) -> Option<u64>>,
     /// The time from which a batch's shard has no active prover, or never.
@@ -30,6 +37,7 @@ impl Fake {
         Self {
             now: START,
             node: Box::new(node),
+            unreadable: Box::new(|_| false),
             inclusion: Box::new(inclusion),
             gone: Box::new(|_| None),
             shard_reads: Vec::new(),
@@ -62,8 +70,15 @@ impl ShieldIo for Fake {
     }
     async fn sleep(&mut self, secs: u64) {
         self.now += secs;
+        assert!(
+            self.now - START <= CLOCK_GUARD,
+            "the run still waits after {CLOCK_GUARD} s of fake time"
+        );
     }
     async fn global(&mut self) -> anyhow::Result<GlobalRead> {
+        if (self.unreadable)(self.now) {
+            anyhow::bail!("connection refused");
+        }
         Ok((self.node)(self.now))
     }
     fn coins(&self, _index: usize) -> usize {
@@ -608,6 +623,78 @@ fn shield_pacing_pauses_when_the_nodes_judgement_cannot_be_read() {
         ))
     );
     assert_eq!(health.head(), Some(10));
+}
+
+/// A node whose judgement never reads ends the run before its submission
+/// after the give-up time, not by polling for ever: the error names the
+/// read error, what to check, that nothing was spent and that a rerun is
+/// safe.
+#[tokio::test]
+async fn shield_pacing_gives_up_on_an_unreadable_node_before_submitting() {
+    let mut io = Fake::healthy(|_| Some(30));
+    io.unreadable = Box::new(|_| true);
+    let error = run(&mut io, 2, pacing(0)).await.unwrap_err().to_string();
+    assert!(io.submits.is_empty(), "{:?}", io.submits);
+    assert_eq!(io.proves.len(), 1, "the next batch must not be proved");
+    for part in [
+        "batch 1/2: this node's GLOBAL judgement could not be read for",
+        "(connection refused)",
+        "check that the node is running and answers this qclient's RPC",
+        "nothing was spent",
+        "a rerun is safe",
+    ] {
+        assert!(error.contains(part), "{part:?} missing: {error}");
+    }
+    let waited = io.now - START;
+    assert!(
+        (GIVE_UP..GIVE_UP + 2 * POLL_SECS).contains(&waited),
+        "{waited}"
+    );
+}
+
+/// A node that stops answering while a submitted batch waits for inclusion
+/// ends the run after the give-up time: the error says the batch may still
+/// land, the check before a rerun and when its coins rejoin new runs.
+#[tokio::test]
+async fn shield_pacing_gives_up_on_an_unreadable_node_while_waiting_for_inclusion() {
+    let mut io = Fake::healthy(|_| None);
+    // Submitted at START + 150; the node stops answering from START + 200.
+    let silent = START + 200;
+    io.unreadable = Box::new(move |t| t >= silent);
+    let error = run(&mut io, 2, pacing(0)).await.unwrap_err().to_string();
+    assert_eq!(io.submits.len(), 1, "{:?}", io.submits);
+    assert_eq!(io.proves.len(), 1, "the next batch must not be proved");
+    let until = utc(1_700_000_000 + io.submits[0].1 + SUBMITTED_EXCLUSION_SECS);
+    for part in [
+        "batch 1/2: submitted, but this node's GLOBAL judgement could not be read for",
+        "(connection refused)",
+        "may still land",
+        "Check `qclient token legacy` before rerunning",
+        &format!("a new run leaves its coins out until {until}"),
+    ] {
+        assert!(error.contains(part), "{part:?} missing: {error}");
+    }
+    let waited = io.now - silent;
+    assert!(
+        (GIVE_UP..GIVE_UP + 2 * POLL_SECS).contains(&waited),
+        "{waited}"
+    );
+}
+
+/// Reads that fail for less than the give-up time and then answer resume
+/// the run; an answer starts the count again, so a second outage as long
+/// does not end it either.
+#[tokio::test]
+async fn shield_pacing_resumes_when_an_unreadable_node_answers_again() {
+    let mut io = Fake::healthy(|_| Some(30));
+    let second = START + 1_730..START + 3_430;
+    let back = second.end;
+    io.unreadable = Box::new(move |t| t < START + 1_700 || second.contains(&t));
+    run(&mut io, 1, pacing(0))
+        .await
+        .expect("a node answering again within the give-up time resumes the run");
+    assert_eq!(io.submits.len(), 1);
+    assert!(io.submits[0].1 >= back + RECOVERY_SECS, "{:?}", io.submits);
 }
 
 #[test]

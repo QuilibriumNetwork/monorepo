@@ -29,6 +29,11 @@ pub(crate) use super::legacy::SUBMITTED_EXCLUSION_SECS;
 /// The node's GLOBAL judgement unreadable this long pauses the run: nothing
 /// says GLOBAL is healthy.
 pub(crate) const UNREAD_SECS: u64 = 60;
+/// The node's GLOBAL judgement unreadable this long ends the run, before
+/// its next submission or while a batch waits for inclusion: a node that
+/// stays unreachable would otherwise hold it paused for good. A read that
+/// succeeds starts the count again.
+pub(crate) const UNREAD_GIVE_UP_SECS: u64 = 1_800;
 /// The node must report GLOBAL healthy this long before a paused run resumes.
 pub(crate) const RECOVERY_SECS: u64 = 600;
 /// Spacing of head reads and inclusion reads while waiting.
@@ -88,8 +93,9 @@ struct Degraded {
 pub(crate) struct Health {
     head: Option<u64>,
     degraded: Option<Degraded>,
-    /// Since when the node's judgement could not be read.
-    unread_since: Option<u64>,
+    /// Since when the node's judgement could not be read, and why it could
+    /// not at the latest read.
+    unread: Option<(u64, String)>,
 }
 
 impl Health {
@@ -101,11 +107,12 @@ impl Health {
         let state = match read {
             Ok(read) => {
                 self.head = Some(read.head);
-                self.unread_since = None;
+                self.unread = None;
                 Some(read.degraded)
             }
             Err(why) => {
-                let since = *self.unread_since.get_or_insert(now);
+                let since = self.unread.as_ref().map_or(now, |(since, _)| *since);
+                self.unread = Some((since, why.clone()));
                 let secs = now - since;
                 (secs >= UNREAD_SECS).then(|| {
                     Some(format!(
@@ -167,6 +174,26 @@ impl Health {
     /// The latest head read.
     pub(crate) fn head(&self) -> Option<u64> {
         self.head
+    }
+
+    /// How long the node's judgement has been unreadable at `now`, and the
+    /// latest read's error; `None` while the latest read succeeded.
+    pub(crate) fn unread_for(&self, now: u64) -> Option<(u64, &str)> {
+        self.unread
+            .as_ref()
+            .map(|(since, why)| (now.saturating_sub(*since), why.as_str()))
+    }
+
+    /// The clause a run ends with once the node's judgement has been
+    /// unreadable for [`UNREAD_GIVE_UP_SECS`] at `now`.
+    fn given_up(&self, now: u64) -> Option<String> {
+        let (secs, why) = self.unread_for(now)?;
+        (secs >= UNREAD_GIVE_UP_SECS).then(|| {
+            format!(
+                "this node's GLOBAL judgement could not be read for {secs} s ({why}); check \
+                 that the node is running and answers this qclient's RPC"
+            )
+        })
     }
 }
 
@@ -539,10 +566,29 @@ fn left_error(left: &[Left], total: usize, unix: u64) -> String {
     )
 }
 
+/// Whether new runs still leave out the coins of a batch submitted at
+/// `sent_unix`, at `unix`.
+fn exclusion(sent_unix: u64, unix: u64) -> String {
+    let excluded_until = sent_unix + SUBMITTED_EXCLUSION_SECS;
+    if unix < excluded_until {
+        format!(
+            "a new run leaves its coins out until {}",
+            utc(excluded_until)
+        )
+    } else {
+        format!(
+            "a new run no longer leaves its coins out (it did until {})",
+            utc(excluded_until)
+        )
+    }
+}
+
 /// Run `total` batches under `pacing`. Returns the batches submitted. A
 /// batch whose shard has no active prover is left, before its proof or
 /// while it waits for inclusion, and the run goes on with the next; a run
-/// that left any ends with an error naming them.
+/// that left any ends with an error naming them. The node's GLOBAL
+/// judgement unreadable for [`UNREAD_GIVE_UP_SECS`] ends the run with an
+/// error.
 pub(crate) async fn run<I: ShieldIo>(
     io: &mut I,
     total: usize,
@@ -586,6 +632,23 @@ pub(crate) async fn run<I: ShieldIo>(
                 return stopped(io, submitted, total);
             }
             sample(io, &mut health, index, total).await;
+            if let Some(why) = health.given_up(io.now()) {
+                let before = if submitted == 0 {
+                    "nothing was submitted, so nothing was spent".to_owned()
+                } else {
+                    format!("{submitted} of {total} batches were submitted before it")
+                };
+                let left = if left.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", left_error(&left, total, io.unix()))
+                };
+                anyhow::bail!(
+                    "batch {}/{total}: {why}. Stopped before submitting it: {before}; a rerun \
+                     is safe once the node answers.{left}",
+                    index + 1,
+                );
+            }
             if health.degraded().is_some() {
                 io.sleep(POLL_SECS).await;
                 continue;
@@ -672,19 +735,17 @@ pub(crate) async fn run<I: ShieldIo>(
                     break;
                 }
             }
+            if let Some(why) = health.given_up(now) {
+                anyhow::bail!(
+                    "batch {}/{total}: submitted, but {why}. Stopped waiting for its \
+                     inclusion; it may still land. Check `qclient token legacy` before \
+                     rerunning; {}.",
+                    index + 1,
+                    exclusion(sent_unix, io.unix()),
+                );
+            }
             if active >= pacing.inclusion_timeout {
-                let excluded_until = sent_unix + SUBMITTED_EXCLUSION_SECS;
-                let exclusion = if io.unix() < excluded_until {
-                    format!(
-                        "a new run leaves its coins out until {}",
-                        utc(excluded_until)
-                    )
-                } else {
-                    format!(
-                        "a new run no longer leaves its coins out (it did until {})",
-                        utc(excluded_until)
-                    )
-                };
+                let exclusion = exclusion(sent_unix, io.unix());
                 let shard = io.shard(index);
                 let why = if matches!(io.shard_live(index).await, Ok(false)) {
                     format!(
