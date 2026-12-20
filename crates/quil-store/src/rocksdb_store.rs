@@ -516,7 +516,7 @@ fn compact_moved(db: &rocksdb::DB, start: &[u8], end: &[u8]) -> Result<()> {
         Some(end),
         &rocksdb::CompactOptions::default(),
     )
-    .map_err(moving_failed)
+    .map_err(|error| moving_failed(error.to_string()))
 }
 
 fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {

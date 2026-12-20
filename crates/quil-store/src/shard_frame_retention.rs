@@ -1732,11 +1732,12 @@ mod tests {
         assert_eq!(pass.pruned[0].filter, last);
     }
 
-    /// A compaction that reads a damaged block, here another shard's in the
-    /// same table file, stops every later write of the store: why a pass
-    /// starts none over a store known to be damaged.
+    /// A compaction whose files hold a damaged block, here another shard's
+    /// in the same table file, would stop every later write of the store:
+    /// the read before it meets the block, so it fails naming it without
+    /// starting and the store still writes.
     #[test]
-    fn a_compaction_beside_a_damaged_block_stops_the_stores_writes() {
+    fn a_compaction_beside_a_damaged_block_is_skipped_and_the_store_writes() {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path());
         let (healthy, damaged) = (vec![0x11; 35], vec![0x22; 35]);
@@ -1763,11 +1764,14 @@ mod tests {
             .compact_pruned_shard_frames(&healthy, pass.pruned[0].below)
             .unwrap_err()
             .to_string();
-        assert!(compacted.contains("Corruption"), "{compacted}");
+        assert!(
+            compacted.contains("skipped") && compacted.contains("Corruption"),
+            "{compacted}"
+        );
 
-        let error = s.db.put(b"probe", b"2").unwrap_err().to_string();
-        assert!(error.contains("Corruption"), "{error}");
-        assert!(s.db.write_failed());
+        s.db.put(b"probe", b"2")
+            .expect("the store still writes after the skipped compaction");
+        assert!(!s.db.write_failed());
     }
 
     /// The keys read of damaged shards count against the call's bound, so a

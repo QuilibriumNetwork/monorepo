@@ -150,19 +150,37 @@ pub(crate) fn init(
 /// It only speeds that scan: a failed compaction leaves every record as it
 /// was, and a read meeting a damaged block fails naming it, never returning
 /// a wrong record. So a failure, which the next start meets again where a
-/// block is damaged, warns once and the node starts without it.
+/// block is damaged, warns once and the node starts without it. Where the
+/// compacted files hold a damaged block, the compaction reads them first
+/// and does not start, so the store still writes.
 fn compact_pending_changes_at_boot(store: &quil_store::RocksShardsStore) {
     let Err(error) = store.compact_pending_changes() else {
         return;
     };
+    let error = quil_forest::storage_health::redact_paths(&error.to_string());
+    let shard_filter = "every shard's (the whole pending shard change key range)";
+    if quil_forest::storage_health::store_damaged(quil_forest::StoreRole::Master) {
+        warn!(
+            scope = "this node",
+            store = "master",
+            shard_filter,
+            %error,
+            action = "the store block damaged line before this one names the damaged file and the \
+                      next step; until then a read of that block fails naming it",
+            "boot compaction of the pending shard changes skipped: the master store holds a damaged \
+             block, which the compaction would have read and then stopped every write; the node \
+             starts with the store writing"
+        );
+        return;
+    }
     warn!(
         scope = "this node",
         store = "master",
-        shard_filter = "every shard's (the whole pending shard change key range)",
-        error = %quil_forest::storage_health::redact_paths(&error.to_string()),
-        action = "check the store's health and this node's disk space: where the store met a damaged \
-                  block, the line before this one names the next step; otherwise the next start \
-                  compacts again",
+        shard_filter,
+        %error,
+        action = "check the store's health and this node's disk space; where RocksDB stopped the \
+                  store, its next write fails naming the cause; otherwise the next start compacts \
+                  again",
         "boot compaction of the pending shard changes failed: the node starts without it, and each \
          frame's scan of them stays slow until a compaction succeeds"
     );
@@ -287,8 +305,9 @@ mod tests {
     }
 
     /// The boot compaction of the pending shard changes meets a damaged
-    /// block, which every later start meets again: the node warns once,
-    /// naming the error, the range and what to check, and starts without it.
+    /// block, which every later start meets again: the node skips it, warns
+    /// once, naming the error, the range and where to look, and starts with
+    /// a master store that still writes.
     #[test]
     fn a_failed_boot_compaction_warns_once_and_the_node_starts() {
         let dir = tempfile::tempdir().unwrap();
@@ -302,23 +321,34 @@ mod tests {
             .finish();
         let started = tracing::subscriber::with_default(subscriber, || super::init(&config, false));
         let lines = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        if let Err(error) = &started {
-            panic!("the node starts without the boot compaction: {error:#}");
-        }
+        let handles = match started {
+            Ok(handles) => handles,
+            Err(error) => panic!("the node starts without the boot compaction: {error:#}"),
+        };
+        handles
+            .db_arc
+            .inner()
+            .put(pending_key(1), b"after the boot")
+            .expect("the master store still writes after the boot");
         assert!(
             quil_forest::storage_health::store_damaged(quil_forest::StoreRole::Master),
             "the damaged block is told: {lines}"
         );
         let warned: Vec<_> = lines
             .lines()
-            .filter(|line| line.contains("boot compaction of the pending shard changes failed"))
+            .filter(|line| line.contains("boot compaction of the pending shard changes skipped"))
             .collect();
         assert!(
             warned.len() == 1
-                && ["Corruption", "shard_filter", "check the store's health"]
-                    .iter()
-                    .all(|part| warned[0].contains(part)),
-            "the boot warns once, naming the error, the range and the check: {lines}"
+                && [
+                    "Corruption",
+                    "shard_filter",
+                    "damaged block",
+                    "store block damaged line"
+                ]
+                .iter()
+                .all(|part| warned[0].contains(part)),
+            "the boot warns once, naming the error, the range and where to look: {lines}"
         );
     }
 }
