@@ -115,14 +115,7 @@ pub(crate) fn init(
     // is built later for the gRPC server's `GetAppShards` handler;
     // both share the same underlying RocksDB column family.
     let shards_store_concrete = quil_store::RocksShardsStore::new(db_arc.inner());
-    // One-time boot compaction of the pending-shard-change keyspace: drop the
-    // deletion tombstones accumulated over the chain's life (create+delete of a
-    // pending change on every split/merge/leave at E+2, plus reset/fork churn).
-    // `all_pending_shard_changes` range-scans this prefix EVERY frame on the
-    // materialize hot path, and the uncompacted tombstones make it cost seconds
-    // even with 0 live entries. Cheap (2-byte prefix). A damaged block it
-    // reads stops the store's writes, so the node does not start on it.
-    shards_store_concrete.compact_pending_changes()?;
+    compact_pending_changes_at_boot(&shards_store_concrete);
     let shards_store: Arc<dyn quil_types::store::ShardsStore> = Arc::new(shards_store_concrete);
     let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db_arc.inner()));
 
@@ -145,6 +138,34 @@ pub(crate) fn init(
         shards_store,
         hg_store,
     })
+}
+
+/// One-time boot compaction of the pending-shard-change keyspace: drop the
+/// deletion tombstones accumulated over the chain's life (create+delete of a
+/// pending change on every split/merge/leave at E+2, plus reset/fork churn).
+/// `all_pending_shard_changes` range-scans this prefix EVERY frame on the
+/// materialize hot path, and the uncompacted tombstones make it cost seconds
+/// even with 0 live entries. Cheap (2-byte prefix).
+///
+/// It only speeds that scan: a failed compaction leaves every record as it
+/// was, and a read meeting a damaged block fails naming it, never returning
+/// a wrong record. So a failure, which the next start meets again where a
+/// block is damaged, warns once and the node starts without it.
+fn compact_pending_changes_at_boot(store: &quil_store::RocksShardsStore) {
+    let Err(error) = store.compact_pending_changes() else {
+        return;
+    };
+    warn!(
+        scope = "this node",
+        store = "master",
+        shard_filter = "every shard's (the whole pending shard change key range)",
+        error = %quil_forest::storage_health::redact_paths(&error.to_string()),
+        action = "check the store's health and this node's disk space: where the store met a damaged \
+                  block, the line before this one names the next step; otherwise the next start \
+                  compacts again",
+        "boot compaction of the pending shard changes failed: the node starts without it, and each \
+         frame's scan of them stays slow until a compaction succeeds"
+    );
 }
 
 #[cfg(test)]
@@ -182,5 +203,122 @@ mod tests {
             };
             rest = after;
         }
+    }
+
+    use quil_forest::table_damage::{damage_table_file, table_files};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    const PENDING: u32 = 2_000;
+
+    /// The `n`th pending shard change key ([`super::compact_pending_changes_at_boot`]'s range).
+    fn pending_key(n: u32) -> Vec<u8> {
+        let mut key = vec![0x0a, 0x01];
+        key.extend_from_slice(&n.to_be_bytes());
+        key
+    }
+
+    /// 100 bytes that do not compress, so the first data block starts the
+    /// table file.
+    fn value(n: u32) -> Vec<u8> {
+        let mut state = u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..100)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// A master store at `dir` whose pending shard changes sit in a table
+    /// file of their own with a damaged first block, and in a second file
+    /// overlapping it, so the boot compaction reads that block.
+    fn damaged_pending_changes(dir: &Path) {
+        let open = || {
+            quil_store::RocksDb::open_counted_with_coin_changes(
+                dir,
+                quil_store::write_stats::StoreClass::Master,
+                false,
+            )
+            .unwrap()
+        };
+        let store = open();
+        // What the open wrote goes to a file left sound.
+        store.inner().flush().unwrap();
+        let sound = table_files(dir);
+        for n in 0..PENDING {
+            store.inner().put(pending_key(n), value(n)).unwrap();
+        }
+        store.inner().flush().unwrap();
+        drop(store);
+        let damaged: Vec<_> = table_files(dir)
+            .into_iter()
+            .filter(|file| !sound.contains(file))
+            .collect();
+        assert_eq!(damaged.len(), 1, "one file holds the pending changes");
+        damage_table_file(&damaged[0]);
+        let store = open();
+        for n in (0..PENDING).step_by(7) {
+            store.inner().put(pending_key(n), b"new").unwrap();
+        }
+        store.inner().flush().unwrap();
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// The boot compaction of the pending shard changes meets a damaged
+    /// block, which every later start meets again: the node warns once,
+    /// naming the error, the range and what to check, and starts without it.
+    #[test]
+    fn a_failed_boot_compaction_warns_once_and_the_node_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        damaged_pending_changes(dir.path());
+        let mut config = quil_config::Config::default();
+        config.db.path = dir.path().to_str().unwrap().to_owned();
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let started = tracing::subscriber::with_default(subscriber, || super::init(&config, false));
+        let lines = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        if let Err(error) = &started {
+            panic!("the node starts without the boot compaction: {error:#}");
+        }
+        assert!(
+            quil_forest::storage_health::store_damaged(quil_forest::StoreRole::Master),
+            "the damaged block is told: {lines}"
+        );
+        let warned: Vec<_> = lines
+            .lines()
+            .filter(|line| line.contains("boot compaction of the pending shard changes failed"))
+            .collect();
+        assert!(
+            warned.len() == 1
+                && ["Corruption", "shard_filter", "check the store's health"]
+                    .iter()
+                    .all(|part| warned[0].contains(part)),
+            "the boot warns once, naming the error, the range and the check: {lines}"
+        );
     }
 }
