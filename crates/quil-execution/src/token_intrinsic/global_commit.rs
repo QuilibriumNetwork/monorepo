@@ -899,10 +899,10 @@ pub fn orphan_replacement_frame() -> u64 {
 // ---- batch shields -----------------------------------------------------------
 
 /// Batch shields (shield encoding version 3, up to
-/// `MAX_SHIELD_SOURCES` legacy coins), their larger spend entries, and the
-/// check that every shield source lies in the executing shard's range, from
-/// this GLOBAL frame: the first-session boundary (owner, 2026-10-06; see
-/// `BATCH_SHIELD.md`). Consensus-affecting for application shards and GLOBAL,
+/// `MAX_SHIELD_SOURCES` legacy coins) and their larger spend entries, from
+/// this GLOBAL frame (a shield source's shard range is checked at every
+/// anchor: `shield::check_sources`): the first-session boundary (owner,
+/// 2026-10-06; see `BATCH_SHIELD.md`). Consensus-affecting for application shards and GLOBAL,
 /// which switch together. Fixed on mainnet; `QUIL_BATCH_SHIELD_FRAME`
 /// elsewhere, never by default.
 pub const MAINNET_BATCH_SHIELD_FRAME: u64 = 864_000;
