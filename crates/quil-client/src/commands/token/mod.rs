@@ -28,6 +28,8 @@ pub(crate) mod shield_pacing;
 mod wallet;
 #[cfg(feature = "native-proof")]
 pub(crate) use wallet::inclusion::Follow;
+#[cfg(feature = "native-proof")]
+pub(crate) use wallet::PendingPrefund;
 #[cfg(feature = "confidential-tokens")]
 pub(crate) use wallet::{
     check_recipient, confidential_balance, list_escrows, saved_mints, ScanStopped,
@@ -1160,14 +1162,16 @@ async fn operation_fee(
 /// claim replaces it. The settlement covers the destination venue's quoted
 /// charge for the bundle's state growth (plus the claim's marker) with the
 /// automatic headroom, and is bound to `rest` by `bundle_context`. Waits up to
-/// `wait` for the settlement's GLOBAL record to be certified.
+/// `wait` for the settlement's GLOBAL record to be certified. Also whether
+/// the bundle executes in the global venue, and a reused pre-funded
+/// settlement to mark claimed once a node accepts the bundle.
 #[cfg(feature = "native-proof")]
 pub(crate) async fn pay_for_bundle(
     global: GlobalArgs,
     destination: [u8; 32],
     rest: &quil_execution::message_envelope::CanonicalMessageBundle,
     wait: std::time::Duration,
-) -> anyhow::Result<(Vec<u8>, bool)> {
+) -> anyhow::Result<(Vec<u8>, bool, Option<wallet::PendingPrefund>)> {
     let common = TokenCommonArgs {
         public_rpc: false,
         config: Vec::new(),
