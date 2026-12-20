@@ -1232,6 +1232,95 @@ pub(crate) struct SkippedEscrows {
     pub(crate) mismatched: usize,
 }
 
+/// GLOBAL record reads a listing check keeps in flight at once: the node
+/// serves each inline, so the check never adds more than this to its load.
+const LISTING_CHECK_READS: usize = 4;
+
+/// How a scan's listing compares with GLOBAL's delivery records, which
+/// bind each committed `(block, seq)` to one coin's (escrow's) address. A
+/// block's deliveries land in seq order and stay listed once spent, so an
+/// honest listing holds every seq of a block below its highest listed one.
+#[derive(Debug, Default)]
+pub(crate) struct ListingTally {
+    /// Per block, of the listed entries GLOBAL holds there: how many, and
+    /// the highest seq.
+    held: std::collections::HashMap<u64, (u64, u64)>,
+    /// Blocks a record read failed in: what the listing omits there is
+    /// unknown, never taken as none.
+    unknown: std::collections::BTreeSet<u64>,
+    /// The first failed read, for the line naming them.
+    error: Option<String>,
+    /// Listed entries GLOBAL holds no record of at their place.
+    contradicts: u64,
+    /// Listed entries newer than the own node's records: unchecked.
+    behind: u64,
+}
+
+impl ListingTally {
+    fn held(&mut self, block: u64, seq: u64) {
+        let (count, highest) = self.held.entry(block).or_insert((0, 0));
+        *count += 1;
+        *highest = (*highest).max(seq);
+    }
+
+    fn failed(&mut self, block: u64, error: &str) {
+        self.unknown.insert(block);
+        self.error.get_or_insert_with(|| error.to_owned());
+    }
+
+    /// Entries GLOBAL delivered below a listed one that the listing left
+    /// out, over the blocks whose reads all succeeded.
+    fn omitted(&self) -> u64 {
+        self.held
+            .iter()
+            .filter(|(block, _)| !self.unknown.contains(block))
+            .map(|(_, (count, highest))| (highest + 1).saturating_sub(*count))
+            .sum()
+    }
+
+    /// The scan's lines for `kind` entries ("coin", "escrow"): a warning
+    /// when the listing omits or contradicts, a note for what went
+    /// unchecked.
+    fn lines(&self, kind: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        let omitted = self.omitted();
+        if omitted > 0 || self.contradicts > 0 {
+            lines.push(format!(
+                "warning: the {kind} listing omits at least {omitted} {kind}(s) and lists {} \
+                 {kind}(s) GLOBAL does not hold: the serving node is behind, incomplete or \
+                 withholding them; retry, or use a node that covers this application",
+                self.contradicts
+            ));
+        }
+        if self.behind > 0 {
+            lines.push(format!(
+                "unchecked: {} listed {kind}(s) newer than this node's GLOBAL records: this \
+                 node is behind, or the serving node invented them",
+                self.behind
+            ));
+        }
+        if !self.unknown.is_empty() {
+            lines.push(format!(
+                "unchecked: GLOBAL's {kind} delivery records could not be read for {} block(s), \
+                 so what the listing omits there is unknown: {}",
+                self.unknown.len(),
+                self.error.as_deref().unwrap_or("read failed")
+            ));
+        }
+        lines
+    }
+}
+
+/// An escrow listing's check state: the placement width and each block's
+/// escrows by address, read once per scan.
+#[derive(Debug, Default)]
+struct EscrowListingCheck {
+    width: Option<Result<u8, String>>,
+    blocks:
+        std::collections::HashMap<u64, Result<std::collections::HashMap<[u8; 32], u64>, String>>,
+    tally: ListingTally,
+}
+
 /// Coins a scan left out of the balance, by kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SkippedCoins {
@@ -1683,6 +1772,218 @@ impl RecipientWallet {
         .await?
         .into_inner();
         Self::decode_global_record(response)
+    }
+
+    /// The delivery record of `(block, seq)` (its escrow delivery record
+    /// with `escrow`): `None` when absent, `Some(None)` when it names a
+    /// re-placed output, which is delivered from its new block.
+    async fn delivery_record(
+        &self,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        escrow: bool,
+        block: u64,
+        seq: u64,
+    ) -> anyhow::Result<Option<Option<quil_execution::token_intrinsic::global_commit::Delivery>>>
+    {
+        use quil_execution::token_intrinsic::global_commit;
+        let address = if escrow {
+            global_commit::escrow_delivery_address(&self.application, block, seq)?
+        } else {
+            global_commit::delivery_address(&self.application, block, seq)?
+        };
+        let (present, blob) = self.global_record(client, &address).await?;
+        if !present || blob.is_empty() {
+            return Ok(None);
+        }
+        global_commit::parse_delivery_record(&blob, escrow)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("delivery record of block {block} seq {seq}: {e}"))
+    }
+
+    /// The next delivery sequence of `block` (of its escrows with
+    /// `escrow`) on the own node: 0 when it holds no record.
+    async fn sequence_record(
+        &self,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        escrow: bool,
+        block: u64,
+    ) -> anyhow::Result<u64> {
+        use quil_execution::token_intrinsic::global_commit;
+        let address = if escrow {
+            global_commit::escrow_sequence_address(&self.application, block)?
+        } else {
+            global_commit::block_sequence_address(&self.application, block)?
+        };
+        let (present, blob) = self.global_record(client, &address).await?;
+        if !present || blob.is_empty() {
+            return Ok(0);
+        }
+        global_commit::parse_sequence_record(&blob, escrow)
+            .map_err(|e| anyhow::anyhow!("sequence record of block {block}: {e}"))
+    }
+
+    /// Step 1 of a page's listing check: each listed coin
+    /// `(address, position, frame)` against GLOBAL's delivery record of
+    /// its place. A coin the record names counts toward its block's holes;
+    /// one it does not, or a re-placed one, contradicts GLOBAL; one with no
+    /// record contradicts it below the own node's sequence of the block and
+    /// is unchecked at or above it (the own node is behind). A failed read
+    /// makes its block's holes unknown. `sequences` caches each block's
+    /// sequence read.
+    async fn check_listed_coins(
+        &self,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        coins: Vec<([u8; 32], u64, u64)>,
+        sequences: &mut std::collections::HashMap<u64, Result<u64, String>>,
+        tally: &mut ListingTally,
+    ) {
+        use futures::StreamExt;
+        use quil_execution::token_intrinsic::coin_blocks;
+        use std::collections::hash_map::Entry;
+        let reads: Vec<_> = futures::stream::iter(coins.into_iter().map(
+            |(address, position, frame)| async move {
+                let (block, seq) = coin_blocks::locate(position);
+                let record = self.delivery_record(client, false, block, seq).await;
+                (address, frame, block, seq, record)
+            },
+        ))
+        .buffered(LISTING_CHECK_READS)
+        .collect()
+        .await;
+        for (address, frame, block, seq, record) in reads {
+            match record {
+                Err(error) => tally.failed(block, &format!("{error:#}")),
+                Ok(Some(Some(delivery)))
+                    if delivery.address == address && delivery.source_frame == frame =>
+                {
+                    tally.held(block, seq)
+                }
+                Ok(Some(_)) => tally.contradicts += 1,
+                Ok(None) => {
+                    if let Entry::Vacant(entry) = sequences.entry(block) {
+                        let next = self
+                            .sequence_record(client, false, block)
+                            .await
+                            .map_err(|error| format!("{error:#}"));
+                        entry.insert(next);
+                    }
+                    match &sequences[&block] {
+                        Err(error) => tally.failed(block, error),
+                        Ok(next) if seq >= *next => tally.behind += 1,
+                        Ok(_) => tally.contradicts += 1,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The escrows GLOBAL committed into `block`, by address, with their
+    /// seqs.
+    async fn committed_escrows(
+        &self,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        block: u64,
+    ) -> anyhow::Result<std::collections::HashMap<[u8; 32], u64>> {
+        use futures::StreamExt;
+        let next = self.sequence_record(client, true, block).await?;
+        let reads: Vec<_> =
+            futures::stream::iter((0..next).map(|seq| async move {
+                (seq, self.delivery_record(client, true, block, seq).await)
+            }))
+            .buffered(LISTING_CHECK_READS)
+            .collect()
+            .await;
+        let mut escrows = std::collections::HashMap::new();
+        for (seq, record) in reads {
+            if let Some(Some(delivery)) = record? {
+                escrows.insert(delivery.address, seq);
+            }
+        }
+        Ok(escrows)
+    }
+
+    /// Step 1 of a page's escrow listing check. A listed escrow carries no
+    /// place, so each is looked up in the blocks its address falls in at
+    /// every width up to the placement width. One GLOBAL holds counts
+    /// toward its block's holes. One it does not: a contradiction when the
+    /// own node holds the escrow's record (its record and delivery commit
+    /// together), else unchecked, as invented or committed past the own
+    /// node. A failed read makes the blocks it was looked up in unknown.
+    async fn check_listed_escrows(
+        &self,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        addresses: &[[u8; 32]],
+        check: &mut EscrowListingCheck,
+    ) -> anyhow::Result<()> {
+        use quil_execution::token_intrinsic::{coin_blocks, global_commit};
+        use std::collections::hash_map::Entry;
+        if check.width.is_none() {
+            let address = global_commit::placement_width_address(&self.application)?;
+            let width = match self.global_record(client, &address).await {
+                Ok((false, _)) => Ok(coin_blocks::INITIAL_BLOCK_BITS),
+                Ok((true, blob)) => global_commit::parse_placement_width_record(&blob)
+                    .map_err(|e| format!("placement width record: {e}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            check.width = Some(width);
+        }
+        for address in addresses {
+            let first = coin_blocks::block_for_address(coin_blocks::INITIAL_BLOCK_BITS, address)?;
+            let width = match check.width.clone().expect("read above") {
+                Ok(width) => width,
+                Err(error) => {
+                    check.tally.failed(first, &error);
+                    continue;
+                }
+            };
+            let mut found = None;
+            let mut failed = false;
+            for bits in coin_blocks::INITIAL_BLOCK_BITS..=width {
+                let block = coin_blocks::block_for_address(bits, address)?;
+                if let Entry::Vacant(entry) = check.blocks.entry(block) {
+                    let escrows = self
+                        .committed_escrows(client, block)
+                        .await
+                        .map_err(|error| format!("{error:#}"));
+                    entry.insert(escrows);
+                }
+                match &check.blocks[&block] {
+                    Ok(escrows) => {
+                        if let Some(seq) = escrows.get(address) {
+                            found = Some((block, *seq));
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        check.tally.failed(block, error);
+                        failed = true;
+                    }
+                }
+            }
+            match (found, failed) {
+                (Some((block, seq)), _) => check.tally.held(block, seq),
+                (None, true) => {}
+                (None, false) => {
+                    let record = global_commit::escrow_address(&self.application, address)?;
+                    match self.global_record(client, &record).await {
+                        Ok((true, blob)) if !blob.is_empty() => check.tally.contradicts += 1,
+                        Ok(_) => check.tally.behind += 1,
+                        Err(error) => check.tally.failed(first, &format!("{error:#}")),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn decode_global_record(
@@ -3445,12 +3746,25 @@ impl RecipientWallet {
         // kept coin by its index there.
         let mut unspent: Vec<(OwnedCoin, u64)> = Vec::new();
         let mut by_image = std::collections::HashMap::<[u8; IDENTITY_BYTES], usize>::new();
+        // Every listed coin, not only ours, against GLOBAL's delivery
+        // records: a listing that leaves coins out of a block shows as a
+        // hole below a coin it lists.
+        let mut tally = ListingTally::default();
+        let mut sequences = std::collections::HashMap::new();
         let mut next = Some(
             self.scan_next_records(client, &mut scan)
                 .await
                 .map_err(|error| report.stopped(error, scan.elapsed()))?,
         );
         while let Some(records) = next.take() {
+            let listed: Vec<_> = if checking {
+                records
+                    .iter()
+                    .map(|coin| (coin.address, coin.position, coin.frame))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             report.pages += 1;
             report.coins += records.len();
             report.opened += records.len();
@@ -3488,6 +3802,14 @@ impl RecipientWallet {
                 .await;
                 anyhow::Ok((owned, mismatched, hints))
             };
+            // This page's listing, checked against GLOBAL's delivery records
+            // beside the rest.
+            let listing = async {
+                if !listed.is_empty() {
+                    self.check_listed_coins(client, listed, &mut sequences, &mut tally)
+                        .await;
+                }
+            };
             // The node's cursor orders the pages, so only their reads stay
             // serial: the next page is read while this one is opened and its
             // coins checked.
@@ -3497,7 +3819,7 @@ impl RecipientWallet {
                 }
                 Some(self.scan_next_records(client, &mut scan).await)
             };
-            let (checked, read_ahead) = tokio::join!(checked, read_ahead);
+            let (checked, read_ahead, ()) = tokio::join!(checked, read_ahead, listing);
             let (owned, mismatched, hints) = checked?;
             for address in mismatched {
                 report.skip_mismatched(address);
@@ -3567,6 +3889,9 @@ impl RecipientWallet {
         self.check_listing_root(client, &scan).await?;
         for warning in report.warnings() {
             super::output::err_line(warning);
+        }
+        for line in tally.lines("coin") {
+            super::output::err_line(line);
         }
         if let Some(mut collector) = collector.filter(|collector| collector.keep && !scan.rootless)
         {
@@ -3680,6 +4005,9 @@ impl RecipientWallet {
         // The GLOBAL head the ranking compares refund frames with, read when
         // the limit first trims.
         let mut head = None;
+        // Every listed escrow, not only this wallet's, against GLOBAL's
+        // escrow delivery records.
+        let mut check = EscrowListingCheck::default();
         while !scan.finished() {
             anyhow::ensure!(
                 scan.remaining_pages > 0,
@@ -3712,9 +4040,10 @@ impl RecipientWallet {
             .into_inner();
             let wallet = self.clone();
             let authority = authority.clone();
-            let (next_scan, recovered, mismatched) =
+            let (next_scan, listed, recovered, mismatched) =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                     let page = wallet.decode_escrow_page(&mut scan, response)?;
+                    let listed: Vec<[u8; 32]> = page.iter().map(|(address, _)| *address).collect();
                     let mut recovered = Vec::new();
                     let mut mismatched = Vec::new();
                     for (address, escrow) in page {
@@ -3750,10 +4079,12 @@ impl RecipientWallet {
                             }
                         }
                     }
-                    Ok((scan, recovered, mismatched))
+                    Ok((scan, listed, recovered, mismatched))
                 })
                 .await??;
             scan = next_scan;
+            self.check_listed_escrows(client, &listed, &mut check)
+                .await?;
             if let Some(line) = scan.progress("escrows") {
                 super::output::err_line(line);
             }
@@ -3806,6 +4137,9 @@ impl RecipientWallet {
                  it but does not match the escrow; this wallet can neither accept nor refund them",
                 skipped.mismatched
             ));
+        }
+        for line in check.tally.lines("escrow") {
+            super::output::err_line(line);
         }
         Ok((owned, skipped))
     }

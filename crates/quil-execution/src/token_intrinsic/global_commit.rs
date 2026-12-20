@@ -731,6 +731,88 @@ pub fn parse_escrow_record(blob: &[u8]) -> Result<([u8; 32], u64, bool)> {
     ))
 }
 
+/// The fields of a record blob as a client reads it over RPC, checked to
+/// be of kind `tag`; `Ok(None)` when it is of kind `other` instead.
+fn parse_fields(
+    blob: &[u8],
+    tag: &str,
+    other: Option<&str>,
+    keys: &[u8],
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let tree = quil_tries::VectorCommitmentTree {
+        root: quil_tries::deserialize_go_tree(blob).map_err(|_| invalid("malformed record"))?,
+    };
+    let kind = tree.get(&[0xff; 32]);
+    if let Some(other) = other {
+        if kind == Some(records::kind(other)?.as_slice()) {
+            return Ok(None);
+        }
+    }
+    if kind != Some(records::kind(tag)?.as_slice()) {
+        return Err(invalid("record of another kind"));
+    }
+    keys.iter()
+        .map(|key| {
+            tree.get(&[*key])
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| invalid("record missing a field"))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+/// Parse a delivery record blob (an escrow delivery record with `escrow`)
+/// as a client reads it over RPC, as [`delivery`] and [`escrow_delivery`]
+/// read it: `Ok(None)` for a re-placed output's record, which no longer
+/// names a delivery.
+pub fn parse_delivery_record(blob: &[u8], escrow: bool) -> Result<Option<Delivery>> {
+    let (kind, moved) = if escrow {
+        (KIND_ESCROW_DELIVERY, KIND_ESCROW_DELIVERY_MOVED)
+    } else {
+        (KIND_DELIVERY, KIND_DELIVERY_MOVED)
+    };
+    let Some(fields) = parse_fields(blob, kind, Some(moved), &[0, 4, 8, 12])? else {
+        return Ok(None);
+    };
+    Ok(Some(Delivery {
+        address: fixed(&fields[0])?,
+        source_frame: u64::from_be_bytes(fixed(&fields[1])?),
+        tx_id: fixed(&fields[2])?,
+        source_shard: quil_types::execution::ShardPath::from_bytes(&fields[3])
+            .ok_or_else(|| invalid("malformed executing shard"))?,
+    }))
+}
+
+/// Parse a block's sequence record blob (its escrows' with `escrow`) as a
+/// client reads it over RPC: the block's next delivery sequence.
+pub fn parse_sequence_record(blob: &[u8], escrow: bool) -> Result<u64> {
+    let kind = if escrow {
+        KIND_ESCROW_SEQUENCE
+    } else {
+        KIND_SEQUENCE
+    };
+    let fields =
+        parse_fields(blob, kind, None, &[0])?.ok_or_else(|| invalid("record of another kind"))?;
+    Ok(u64::from_be_bytes(fixed(&fields[0])?))
+}
+
+/// Parse the placement width record blob as a client reads it over RPC,
+/// with [`placement_width`]'s range check.
+pub fn parse_placement_width_record(blob: &[u8]) -> Result<u8> {
+    let fields = parse_fields(blob, KIND_PLACEMENT_WIDTH, None, &[0])?
+        .ok_or_else(|| invalid("record of another kind"))?;
+    match fields[0].as_slice() {
+        [width]
+            if (coin_blocks::INITIAL_BLOCK_BITS..=coin_blocks::MAX_BLOCK_BITS).contains(width) =>
+        {
+            Ok(*width)
+        }
+        _ => Err(invalid(
+            "placement width record outside the accumulator's range",
+        )),
+    }
+}
+
 /// An escrow's GLOBAL record: `(binding, refund frame, consumed)`.
 pub fn escrow(
     state: &HypergraphState,
