@@ -1231,6 +1231,18 @@ pub fn global_sync_in_progress(error: &QuilError) -> bool {
     matches!(error, QuilError::ExecutionUnavailable(m) if m.contains(GLOBAL_SYNC_IN_PROGRESS))
 }
 
+/// Why [`CommittedView::capture`] refuses before this node materialized or
+/// synchronized its first GLOBAL frame.
+const GLOBAL_CURSOR_MISSING: &str = "global handoff snapshot has no materialized cursor";
+
+/// Whether `error` is [`CommittedView::capture`]'s wait for GLOBAL state this
+/// node does not hold yet: its first frame, or the last chunk of a state sync
+/// ([`global_sync_in_progress`]). Neither is a read failure.
+pub fn global_state_not_ready(error: &QuilError) -> bool {
+    global_sync_in_progress(error)
+        || matches!(error, QuilError::ExecutionUnavailable(m) if m.contains(GLOBAL_CURSOR_MISSING))
+}
+
 /// A short-lived view of one durably materialized/synchronized global state.
 /// The cursor and all authorization records come from the SAME DB snapshot.
 /// Capturing this view does not validate an external sync's certificate or
@@ -1257,11 +1269,7 @@ impl CommittedView {
             crdt.capture_whole_snapshot(&GLOBAL_INTRINSIC_ADDRESS)?;
         let bytes = snapshot
             .read_record(&quil_store::encoding::global_materialized_cursor_key())?
-            .ok_or_else(|| {
-                QuilError::ExecutionUnavailable(
-                    "global handoff snapshot has no materialized cursor".into(),
-                )
-            })?;
+            .ok_or_else(|| QuilError::ExecutionUnavailable(GLOBAL_CURSOR_MISSING.into()))?;
         let frame = u64::from_be_bytes(
             bytes
                 .as_slice()

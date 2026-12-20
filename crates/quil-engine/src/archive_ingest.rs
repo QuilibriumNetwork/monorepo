@@ -37,6 +37,7 @@ use quil_types::proto::global::AppShardFrame;
 use crate::app_engine::{compute_requests_root, materialize_app_shard_requests};
 use crate::frame_validator::BlsAppFrameValidator;
 use crate::leader_provider::ShardBodyNeed;
+use crate::missing_frames::{self, Outcome};
 
 /// Warn with the `attempts` a [`crate::bounded_warn::due`] line counts, or
 /// log an occurrence it left out at debug.
@@ -646,7 +647,17 @@ const _: () =
 const NOT_OWED_TTL: Duration = Duration::from_secs(3600);
 const MAX_NOT_OWED: usize = 1024;
 /// Peer reports of frames this archive does not serve, checked per retry pass.
-const MISSING_FRAME_REPORTS_PER_PASS: usize = 64;
+pub(crate) const MISSING_FRAME_REPORTS_PER_PASS: usize = 64;
+
+/// What a report comes to when reading GLOBAL's state failed with `error`:
+/// state this archive does not hold yet is an expected wait, not a fault.
+fn global_unread(error: &quil_types::error::QuilError) -> Outcome {
+    if quil_execution::global_intrinsic::handoff::global_state_not_ready(error) {
+        Outcome::GlobalNotReady
+    } else {
+        Outcome::Unreadable
+    }
+}
 
 /// The body of a frame this archive executed, or found missing below its
 /// cursor, without serving it: the digest of the output it must carry
@@ -2160,16 +2171,29 @@ impl ArchiveAppShardIngest {
     /// asked for and this archive does not serve: when GLOBAL committed it,
     /// it is tracked in the shard's committed range and asked for at once,
     /// at most every [`COMMITTED_TIP_ASK`], ahead of the frames scans find.
-    fn demand_committed_frame(&mut self, address: &[u8], number: u64, cursor: u64, now: Instant) {
+    /// The frame at the tip may be asked for already
+    /// ([`Self::request_committed_tips`]).
+    fn demand_committed_frame(
+        &mut self,
+        address: &[u8],
+        number: u64,
+        cursor: u64,
+        now: Instant,
+    ) -> Outcome {
         if cursor == 0 {
-            return;
+            return Outcome::NotChecked;
         }
-        let Ok(Some(tip)) = crate::app_handoff::committed_tip(&self.hypergraph, address) else {
-            return;
+        let tip = match crate::app_handoff::committed_tip(&self.hypergraph, address) {
+            Ok(Some(tip)) => tip,
+            Ok(None) => return Outcome::AboveCursor,
+            Err(error) => return global_unread(&error),
         };
+        if number > tip {
+            return Outcome::AboveCursor;
+        }
         let through = self.committed_range_end(address, tip);
         if number > through {
-            return;
+            return Outcome::AboveCursorAsked;
         }
         self.range_window.reported += 1;
         let range = self
@@ -2202,6 +2226,7 @@ impl ArchiveAppShardIngest {
         {
             self.ask_committed_frame(address, number, now);
         }
+        Outcome::AboveCursorAsked
     }
 
     /// Warn, at most hourly per shard, about the lowest frame of a committed
@@ -2563,81 +2588,113 @@ impl ArchiveAppShardIngest {
     /// owed is not looked into again for [`NOT_OWED_TTL`]. A frame above the
     /// cursor that GLOBAL committed is asked for at once instead
     /// ([`Self::demand_committed_frame`]). At most
-    /// [`MISSING_FRAME_REPORTS_PER_PASS`] reports a pass; the rest wait.
+    /// [`MISSING_FRAME_REPORTS_PER_PASS`] reports a pass; the rest wait. What
+    /// each came to is counted ([`crate::missing_frames`]).
     fn take_missing_frame_reports(&mut self) {
+        let Some(receiver) = self.missing_frame_reports.as_mut() else {
+            return;
+        };
         let mut reports = Vec::new();
-        if let Some(receiver) = self.missing_frame_reports.as_mut() {
-            while reports.len() < MISSING_FRAME_REPORTS_PER_PASS {
-                let Ok(report) = receiver.try_recv() else {
-                    break;
-                };
-                reports.push(report);
-            }
+        while reports.len() < MISSING_FRAME_REPORTS_PER_PASS {
+            let Ok(report) = receiver.try_recv() else {
+                break;
+            };
+            reports.push(report);
         }
         for (address, number) in reports {
-            if number == 0
-                || self.owes_body(&address, number)
-                || self.not_owed(&address, number)
-                || self
-                    .clock_store
-                    .get_shard_clock_frame(&address, number, false)
-                    .is_ok()
-            {
+            // Frame 0 asks for the latest, which is never reported.
+            if number == 0 {
                 continue;
             }
-            // Above the cursor: a frame GLOBAL committed there, which every
-            // node replaying the shard stops at, is asked for at once. Only a
-            // shard whose cursor is cached gets that far.
-            if let Some(&cursor) = self.last_materialized.get(&address) {
-                if number > cursor {
-                    self.demand_committed_frame(&address, number, cursor, Instant::now());
-                    continue;
+            let outcome = self.take_missing_frame_report(&address, number);
+            missing_frames::note(outcome, &address, number, None);
+        }
+        // The cursor is read without caching it: a peer names the shard.
+        missing_frames::complete_examples(
+            |address| {
+                self.clock_store
+                    .get_latest_shard_clock_frame_number(address)
+                    .ok()
+            },
+            |address| {
+                if let Some(&cursor) = self.last_materialized.get(address) {
+                    return Some(cursor);
                 }
-            }
-            // Read before the cursor, which is cached per address: only a
-            // shard this archive stores frames of gets that far.
-            let Some(child) = self
-                .clock_store
-                .get_shard_clock_frame(&address, number + 1, false)
-                .ok()
-                .and_then(|child| child.header)
-            else {
-                continue;
-            };
-            if !self
-                .materialized_height(&address)
-                .is_ok_and(|height| number <= height)
-            {
-                continue;
-            }
-            let committed = crate::app_handoff::committed_frame_digest_looked_through(
-                &self.hypergraph,
-                &address,
-                number,
-            )
-            .ok()
-            .flatten();
-            let (selector, origin) = match committed {
-                Some(digest) => (digest, OwedOrigin::Committed),
-                // Records unreadable now: the next report looks again.
-                None => match self.opens_session_after(&address, number) {
-                    Err(_) => continue,
-                    Ok(true) => {
-                        self.note_not_owed(&address, number);
-                        continue;
-                    }
-                    Ok(false) => match <[u8; 32]>::try_from(child.parent_selector.as_slice()) {
-                        Ok(selector) => (selector, OwedOrigin::Successor),
-                        Err(_) => continue,
-                    },
-                },
-            };
-            if self.owe_body(&address, number, selector, origin) {
-                info!(filter = %hex::encode(&address), frame = number,
-                    "archive does not serve a shard frame below its cursor that a peer asked for; asking the \
-                     shard's members and archives for its body");
+                let key = quil_store::encoding::consensus_materialized_cursor_key(address);
+                self.hypergraph.read_frame_cursor(&key).ok()
+            },
+        );
+    }
+
+    /// Look into one report of [`Self::take_missing_frame_reports`].
+    fn take_missing_frame_report(&mut self, address: &[u8], number: u64) -> Outcome {
+        if self.owes_body(address, number) {
+            return Outcome::AlreadyOwed;
+        }
+        if self.not_owed(address, number) {
+            return Outcome::NotOwed;
+        }
+        if self
+            .clock_store
+            .get_shard_clock_frame(address, number, false)
+            .is_ok()
+        {
+            return Outcome::StoredMeanwhile;
+        }
+        // Above the cursor: a frame GLOBAL committed there, which every node
+        // replaying the shard stops at, is asked for at once. Only a shard
+        // whose cursor is cached gets that far.
+        if let Some(&cursor) = self.last_materialized.get(address) {
+            if number > cursor {
+                return self.demand_committed_frame(address, number, cursor, Instant::now());
             }
         }
+        // Read before the cursor, which is cached per address: only a shard
+        // this archive stores frames of gets that far.
+        let next = self
+            .clock_store
+            .get_shard_clock_frame(address, number + 1, false);
+        let child = match next.map(|child| child.header) {
+            Ok(Some(child)) => child,
+            Err(quil_types::error::QuilError::NotFound(_)) => return Outcome::NoNextFrame,
+            Ok(None) | Err(_) => return Outcome::Unreadable,
+        };
+        match self.materialized_height(address) {
+            Ok(height) if number <= height => {}
+            // The cursor was not cached until now: the next report of the
+            // shard is checked against GLOBAL.
+            Ok(_) => return Outcome::NotChecked,
+            Err(_) => return Outcome::Unreadable,
+        }
+        let committed = crate::app_handoff::committed_frame_digest_looked_through(
+            &self.hypergraph,
+            address,
+            number,
+        )
+        .ok()
+        .flatten();
+        let (selector, origin) = match committed {
+            Some(digest) => (digest, OwedOrigin::Committed),
+            // Records unreadable now: the next report looks again.
+            None => match self.opens_session_after(address, number) {
+                Err(error) => return global_unread(&error),
+                Ok(true) => {
+                    self.note_not_owed(address, number);
+                    return Outcome::NotOwed;
+                }
+                Ok(false) => match <[u8; 32]>::try_from(child.parent_selector.as_slice()) {
+                    Ok(selector) => (selector, OwedOrigin::Successor),
+                    Err(_) => return Outcome::Unreadable,
+                },
+            },
+        };
+        if !self.owe_body(address, number, selector, origin) {
+            return Outcome::OwedFull;
+        }
+        info!(filter = %hex::encode(address), frame = number,
+            "archive does not serve a shard frame below its cursor that a peer asked for; asking the \
+             shard's members and archives for its body");
+        Outcome::Owed
     }
 
     /// Ask for each owed body on the prefetch queue, at most every
@@ -8264,13 +8321,8 @@ pub(crate) mod tests {
         assert!(ingest.wants_owed_body(&filter, &certified));
     }
 
-    /// While GLOBAL's records cannot be read (a committee-handoff policy is
-    /// installed and this archive holds no GLOBAL cursor yet), whether the
-    /// frame after a reported hole opens a session cannot be told: the hole
-    /// is not owed, nor remembered as not owed, so the next report looks
-    /// again.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_report_whose_session_cannot_be_told_is_looked_into_again() {
+    /// Installs a committee-handoff policy until the value returned is dropped.
+    fn install_handoff_policy() -> impl Drop {
         use quil_types::consensus::{CommitteeHandoffPolicy, LegacyHistory};
         struct RestorePolicy(Option<CommitteeHandoffPolicy>);
         impl Drop for RestorePolicy {
@@ -8278,7 +8330,7 @@ pub(crate) mod tests {
                 quil_types::consensus::set_committee_handoff_policy(self.0);
             }
         }
-        let _restore = RestorePolicy(quil_types::consensus::committee_handoff_policy());
+        let restore = RestorePolicy(quil_types::consensus::committee_handoff_policy());
         quil_types::consensus::set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
             activation_frame: 0,
             chain_id: [1; 32],
@@ -8286,6 +8338,17 @@ pub(crate) mod tests {
             membership_boundary_frame: u64::MAX,
             first_session_boundary_frame: u64::MAX,
         }));
+        restore
+    }
+
+    /// While GLOBAL's records cannot be read (a committee-handoff policy is
+    /// installed and this archive holds no GLOBAL cursor yet), whether the
+    /// frame after a reported hole opens a session cannot be told: the hole
+    /// is not owed, nor remembered as not owed, so the next report looks
+    /// again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_whose_session_cannot_be_told_is_looked_into_again() {
+        let _policy = install_handoff_policy();
         let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
         let frames = chain(&filter, 4);
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
@@ -8357,6 +8420,201 @@ pub(crate) mod tests {
             ingest.owed_bodies.is_empty(),
             "final through the seal, it owes nothing more"
         );
+    }
+
+    /// An archive of [`chain`]'s frames 1, 3 and 4 with its cursor at 4, where
+    /// peers' reports go, and the logs of this thread.
+    struct Reported {
+        ingest: ArchiveAppShardIngest,
+        report: tokio::sync::mpsc::Sender<(Vec<u8>, u64)>,
+        filter: Vec<u8>,
+        clock: Arc<quil_store::testing::InMemoryClockStore>,
+        store: Arc<quil_hypergraph::testing::MemStore>,
+        logs: crate::outage::test_logs::CapturedLogs,
+        _installed: tracing::subscriber::DefaultGuard,
+    }
+
+    impl Reported {
+        fn new() -> Self {
+            let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+            let frames = chain(&filter, 4);
+            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+            let (ingest, store) = fixture_with_clock(Some(clock.clone()));
+            let (report, reports) = tokio::sync::mpsc::channel(8);
+            let mut ingest = ingest.with_missing_frame_reports(reports).sequenced();
+            for index in [0, 2, 3] {
+                ingest.admit(&filter, frames[index].clone(), true);
+            }
+            ingest.last_materialized.insert(filter.clone(), 4);
+            let logs = crate::outage::test_logs::CapturedLogs::default();
+            let _installed = logs.install();
+            Self {
+                ingest,
+                report,
+                filter,
+                clock,
+                store,
+                logs,
+                _installed,
+            }
+        }
+
+        /// The same archive with its cursor at `cursor`, over a GLOBAL state
+        /// that can be read and committed the shard through frame `tip`.
+        fn over_sealed(tip: u64, cursor: u64) -> Self {
+            let mut reported = Self::new();
+            let filter = reported.filter.clone();
+            let frames = chain(&filter, tip);
+            let output = &frames.last().unwrap().header.as_ref().unwrap().output;
+            let sealed = quil_crypto::poseidon::hash_bytes_to_32(output).unwrap();
+            let global = sealed_global(&filter, tip, sealed);
+            let (report, reports) = tokio::sync::mpsc::channel(8);
+            reported.report = report;
+            reported.ingest = fixture_over(global, Some(reported.clock.clone()))
+                .with_missing_frame_reports(reports)
+                .sequenced()
+                .rebuilding_at_once_from(&filter, cursor);
+            reported
+        }
+
+        /// A report of `number` is counted as `outcome` alone, with the shard's
+        /// latest stored frame `latest` and its cursor `cursor`.
+        fn expect(&mut self, number: u64, outcome: &str, latest: &str, cursor: &str) {
+            self.report.try_send((self.filter.clone(), number)).unwrap();
+            self.ingest.take_missing_frame_reports();
+            let shard = hex::encode(&self.filter);
+            let example = format!("{outcome}:{shard}:{number}:{latest}:{cursor}");
+            crate::missing_frames::tests::expect_only(&self.logs, outcome, 1, &example);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_owed_is_counted() {
+        Reported::new().expect(2, "owed", "4", "4");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_of_a_body_owed_already_is_counted() {
+        let mut reported = Reported::new();
+        let filter = reported.filter.clone();
+        assert!(reported
+            .ingest
+            .owe_body(&filter, 2, [7; 32], OwedOrigin::Successor));
+        reported.expect(2, "already_owed", "4", "4");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_found_not_owed_is_counted() {
+        let mut reported = Reported::new();
+        let filter = reported.filter.clone();
+        reported.ingest.note_not_owed(&filter, 2);
+        reported.expect(2, "not_owed", "4", "4");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_of_a_frame_stored_meanwhile_is_counted() {
+        Reported::new().expect(3, "stored_meanwhile", "4", "4");
+    }
+
+    /// Frame 5 is above the cursor and past what GLOBAL committed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_above_the_cursor_is_counted() {
+        Reported::over_sealed(4, 4).expect(5, "above_cursor", "4", "4");
+    }
+
+    /// A cursor that is not cached is read for the example, and not cached:
+    /// peers name the shards reported.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_without_a_stored_next_frame_is_counted() {
+        let mut reported = Reported::new();
+        reported.ingest.last_materialized.clear();
+        reported.expect(5, "no_next_frame", "4", "0");
+        assert!(
+            reported.ingest.last_materialized.is_empty(),
+            "a peer's report caches no cursor"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_past_the_owed_bound_is_counted() {
+        let mut reported = Reported::new();
+        for number in 0..MAX_OWED_BODIES as u64 {
+            assert!(reported
+                .ingest
+                .owe_body(&[9; 32], number, [7; 32], OwedOrigin::Successor));
+        }
+        reported.expect(2, "owed_full", "4", "4");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_with_unreadable_records_is_counted() {
+        let mut reported = Reported::new();
+        reported.ingest.last_materialized.clear();
+        reported.store.fail_commit_setup(true, false);
+        reported.expect(2, "unreadable", "4", "unread");
+    }
+
+    /// Frame 2, which GLOBAL drained above the cursor, is asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_of_a_committed_frame_above_the_cursor_is_counted() {
+        Reported::over_sealed(8, 1).expect(2, "above_cursor_asked", "4", "1");
+    }
+
+    /// The frame at the committed tip, which the scan of committed tips asks
+    /// for, is one GLOBAL committed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_of_the_committed_tip_asked_for_is_counted() {
+        let mut reported = Reported::over_sealed(8, 1);
+        let missing = MissingTip {
+            tip: 8,
+            served: 4,
+            since: Instant::now(),
+            asked: None,
+            asks: 0,
+            warned: None,
+        };
+        let filter = reported.filter.clone();
+        reported.ingest.missing_tips.insert(filter, missing);
+        reported.expect(8, "above_cursor_asked", "4", "1");
+    }
+
+    /// GLOBAL committed frame 2, but it is not looked up under a cursor of 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_above_a_cursor_of_zero_is_not_checked() {
+        Reported::over_sealed(8, 0).expect(2, "not_checked", "4", "0");
+    }
+
+    /// Nor under a cursor not cached since a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_above_a_cursor_not_cached_is_not_checked() {
+        let mut reported = Reported::over_sealed(8, 1);
+        reported.ingest.last_materialized.clear();
+        reported.expect(2, "not_checked", "4", "0");
+    }
+
+    /// An archive without a GLOBAL cursor holds no GLOBAL state yet: no fault.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_before_the_first_global_frame_waits_for_global() {
+        let mut reported = Reported::new();
+        reported.store.capture_snapshots();
+        reported.expect(5, "global_not_ready", "4", "4");
+    }
+
+    /// Nor is it one for a hole below the cursor, whose session is unknown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_whose_session_is_not_known_yet_waits_for_global() {
+        let _policy = install_handoff_policy();
+        let mut reported = Reported::new();
+        reported.store.capture_snapshots();
+        reported.expect(2, "global_not_ready", "4", "4");
+    }
+
+    /// Nor while a GLOBAL state sync goes on after a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_during_a_global_sync_waits_for_global() {
+        let mut reported = Reported::over_sealed(8, 1);
+        crate::test_support::begin_global_sync(&reported.ingest.hypergraph);
+        reported.expect(2, "global_not_ready", "4", "1");
     }
 
     #[tokio::test(flavor = "multi_thread")]

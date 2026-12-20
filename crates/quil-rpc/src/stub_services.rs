@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
+use quil_engine::missing_frames::{answered_without_frame, Outcome};
 use quil_types::consensus::ProverRegistry;
 use quil_types::proto::global::{
     self, app_shard_service_server::AppShardService,
@@ -113,21 +114,25 @@ struct ClockStoreAppShardFrameProvider {
     missing: Option<tokio::sync::mpsc::Sender<(Vec<u8>, u64)>>,
 }
 
-#[tonic::async_trait]
-impl AppShardFrameProvider for ClockStoreAppShardFrameProvider {
-    async fn get_app_shard_frame(
+impl ClockStoreAppShardFrameProvider {
+    /// The answer to a peer's read once it ran, and what it was counted as:
+    /// nothing for a frame found, a hole reported or a read not counted.
+    async fn read_app_shard_frame(
         &self,
         filter: Vec<u8>,
         frame_number: u64,
-    ) -> Result<Option<global::AppShardFrame>, Status> {
+    ) -> Result<
+        (
+            Result<Option<global::AppShardFrame>, Status>,
+            Option<Outcome>,
+        ),
+        Status,
+    > {
         let clock_store = self.clock_store.clone();
-        // Only a numbered frame of a filter of a shard's length is reported.
-        let report = self
-            .missing
-            .clone()
-            .filter(|_| frame_number != 0 && REPORTED_FILTER_LENGTHS.contains(&filter.len()))
-            .map(|missing| (missing, filter.clone()));
-        let reporting = report.is_some();
+        // Only a numbered frame is counted, and only one of a filter of a
+        // shard's length is reported.
+        let missing = self.missing.as_ref().filter(|_| frame_number != 0);
+        let counted = missing.is_some();
         let read = move || {
             let result = if frame_number == 0 {
                 clock_store.get_latest_shard_clock_frame(&filter)
@@ -135,21 +140,17 @@ impl AppShardFrameProvider for ClockStoreAppShardFrameProvider {
                 clock_store.get_shard_clock_frame(&filter, frame_number, false)
             };
             match result {
-                Ok(frame) => Ok((Some(frame), false)),
-                // A hole only below the latest frame stored for the filter:
-                // frames above it are routine reads of frames not made yet.
-                Err(quil_types::error::QuilError::NotFound(_)) => Ok((
-                    None,
-                    reporting
-                        && clock_store
-                            .get_latest_shard_clock_frame_number(&filter)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|latest| frame_number < latest),
-                )),
-                Err(e) => Err(Status::internal(format!(
-                    "app-shard frame store read failed: {e}"
-                ))),
+                Ok(frame) => (Ok(Some(frame)), None, filter),
+                Err(quil_types::error::QuilError::NotFound(_)) => {
+                    let latest = (counted && REPORTED_FILTER_LENGTHS.contains(&filter.len()))
+                        .then(|| clock_store.get_latest_shard_clock_frame_number(&filter));
+                    (Ok(None), latest, filter)
+                }
+                Err(e) => {
+                    let status =
+                        Status::internal(format!("app-shard frame store read failed: {e}"));
+                    (Err(status), Some(Err(e)), filter)
+                }
             }
         };
         // A numbered frame takes a frame read slot. The latest takes a head
@@ -160,13 +161,24 @@ impl AppShardFrameProvider for ClockStoreAppShardFrameProvider {
         } else {
             self.reads.spawn(read).await?
         };
-        let (frame, hole) = task
+        let (answer, latest, filter) = task
             .await
-            .map_err(|e| Status::internal(format!("app-shard frame read task failed: {e}")))??;
-        if let Some((missing, filter)) = report.filter(|_| hole) {
-            let _ = missing.try_send((filter, frame_number));
-        }
-        Ok(frame)
+            .map_err(|e| Status::internal(format!("app-shard frame read task failed: {e}")))?;
+        let outcome = missing
+            .filter(|_| !matches!(answer, Ok(Some(_))))
+            .and_then(|missing| answered_without_frame(missing, filter, frame_number, latest));
+        Ok((answer, outcome))
+    }
+}
+
+#[tonic::async_trait]
+impl AppShardFrameProvider for ClockStoreAppShardFrameProvider {
+    async fn get_app_shard_frame(
+        &self,
+        filter: Vec<u8>,
+        frame_number: u64,
+    ) -> Result<Option<global::AppShardFrame>, Status> {
+        self.read_app_shard_frame(filter, frame_number).await?.0
     }
 
     async fn get_shard_outgoing_history(
@@ -229,7 +241,8 @@ impl AppShardRpcServer {
     /// holds of that filter, so the archive's ingest can recover the body of
     /// one below its cursor: a hole that every node replaying the shard from
     /// archives otherwise stops at for good. A full queue drops the report;
-    /// the peer asks again.
+    /// the peer asks again. Each answer without a frame is counted
+    /// ([`quil_engine::missing_frames`]).
     pub fn reporting_missing_frames(
         clock_store: Arc<dyn ClockStore>,
         missing: tokio::sync::mpsc::Sender<(Vec<u8>, u64)>,
@@ -844,19 +857,21 @@ mod frame_read_tests {
         );
     }
 
-    /// An archive reports each numbered frame a peer asks for and its store
-    /// lacks below the latest it holds, so its ingest can recover the body; a
-    /// stored frame, the latest frame, a frame above it and a filter of no
-    /// shard's length are not reported.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_numbered_frame_the_store_lacks_is_reported() {
-        static READS: FrameReadBound = FrameReadBound::new(1, 1, std::time::Duration::from_secs(5));
+    /// An archive whose store holds frame 3 alone of `filter`, where it
+    /// reports holes, and the store.
+    fn archive_of_frame_three(
+        filter: &[u8],
+        reads: &'static FrameReadBound,
+    ) -> (
+        ClockStoreAppShardFrameProvider,
+        tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>,
+        quil_store::RocksDb,
+    ) {
         let db = quil_store::RocksDb::open_in_memory().unwrap();
         let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
-        let filter = vec![0x21; 32];
         let frame = global::AppShardFrame {
             header: Some(global::FrameHeader {
-                address: filter.clone(),
+                address: filter.to_vec(),
                 frame_number: 3,
                 ..Default::default()
             }),
@@ -870,61 +885,76 @@ mod frame_read_tests {
         txn.commit().unwrap();
         let txn = clock.new_transaction(false).unwrap();
         clock
-            .commit_shard_clock_frame(&filter, 3, &selector, txn.as_ref(), false)
+            .commit_shard_clock_frame(filter, 3, &selector, txn.as_ref(), false)
             .unwrap();
         txn.commit().unwrap();
-        let (missing, mut reports) = tokio::sync::mpsc::channel(8);
+        let (missing, reports) = tokio::sync::mpsc::channel(8);
         let provider = ClockStoreAppShardFrameProvider {
             clock_store: clock,
-            reads: &READS,
+            reads,
             missing: Some(missing),
         };
+        (provider, reports, db)
+    }
 
-        assert_eq!(
-            provider
-                .get_app_shard_frame(filter.clone(), 3)
+    /// An archive reports each numbered frame a peer asks for and its store
+    /// lacks below the latest it holds, so its ingest can recover the body; a
+    /// stored frame, the latest frame, a frame above it, a shard without
+    /// frames and a filter of no shard's length are not reported. Each read
+    /// answered without a frame and not reported is counted by its reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_numbered_frame_the_store_lacks_is_reported() {
+        static READS: FrameReadBound = FrameReadBound::new(1, 1, std::time::Duration::from_secs(5));
+        let filter = vec![0x21; 32];
+        let (provider, mut reports, _db) = archive_of_frame_three(&filter, &READS);
+        let (other, short) = (vec![0x22; 32], vec![0x21; 31]);
+        for (read, asked, number, found, counted) in [
+            ("stored", &filter, 3, true, None),
+            ("latest", &filter, 0, true, None),
+            ("above", &filter, 4, false, Some(Outcome::AboveLatest)),
+            ("no frames", &other, 2, false, Some(Outcome::NoneStored)),
+            ("no shard", &short, 2, false, Some(Outcome::OtherFilter)),
+        ] {
+            let (answer, outcome) = provider
+                .read_app_shard_frame(asked.clone(), number)
                 .await
-                .unwrap(),
-            Some(frame.clone())
-        );
-        assert_eq!(
-            provider
-                .get_app_shard_frame(filter.clone(), 0)
-                .await
-                .unwrap(),
-            Some(frame)
-        );
-        assert!(
-            reports.try_recv().is_err(),
-            "a stored frame is not reported"
-        );
-        assert_eq!(
-            provider
-                .get_app_shard_frame(filter.clone(), 4)
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(
-            reports.try_recv().is_err(),
-            "a frame above the latest is not made yet"
-        );
-        assert_eq!(
-            provider
-                .get_app_shard_frame(vec![0x21; 31], 2)
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(reports.try_recv().is_err(), "no shard's filter");
-        assert_eq!(
-            provider
-                .get_app_shard_frame(filter.clone(), 2)
-                .await
-                .unwrap(),
-            None
-        );
+                .unwrap();
+            let stored = answer.unwrap().map(|f| f.header.unwrap().frame_number);
+            assert_eq!(stored, found.then_some(3), "the answer to {read}");
+            assert_eq!(outcome, counted, "the outcome counted for {read}");
+            assert!(reports.try_recv().is_err(), "{read} is not reported");
+        }
+        let (answer, outcome) = provider
+            .read_app_shard_frame(filter.clone(), 2)
+            .await
+            .unwrap();
+        assert_eq!(answer.unwrap(), None);
+        assert_eq!(outcome, None, "the ingest counts a hole");
         assert_eq!(reports.try_recv().ok(), Some((filter, 2)));
+    }
+
+    /// A numbered frame the store holds and cannot read is answered with its
+    /// error, and counted as unreadable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_read_of_a_frame_is_counted_as_unreadable() {
+        static READS: FrameReadBound = FrameReadBound::new(1, 1, std::time::Duration::from_secs(5));
+        let filter = vec![0x21; 32];
+        let (provider, mut reports, db) = archive_of_frame_three(&filter, &READS);
+        let key = quil_store::encoding::clock_shard_frame_key(&filter, 3);
+        db.inner().put(key, [0xff; 4]).unwrap();
+        for (number, counted) in [(3, Some(Outcome::Unreadable)), (0, None)] {
+            let (answer, outcome) = provider
+                .read_app_shard_frame(filter.clone(), number)
+                .await
+                .unwrap();
+            let status = answer.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert!(status
+                .message()
+                .starts_with("app-shard frame store read failed: "));
+            assert_eq!(outcome, counted, "a failed read of frame {number}");
+        }
+        assert!(reports.try_recv().is_err(), "a failed read is no hole");
     }
 
     /// A peer's outgoing history read (up to 256 frames) runs on the blocking

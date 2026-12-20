@@ -30558,58 +30558,6 @@ mod tests {
             "{error}");
     }
 
-    /// Starts an archive state sync of `global`'s GLOBAL tree and installs
-    /// only its first chunk on a node that then kept no committed view from
-    /// before it, as after a restart: until the last one is in, the committed
-    /// view is withheld
-    /// ([`quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS`]).
-    fn begin_global_sync(global: &Arc<quil_hypergraph::HypergraphCrdt>) {
-        use quil_execution::global_intrinsic::handoff::{global_sync_in_progress, CommittedView};
-        // GLOBAL's address.
-        let address = [0xff; 32];
-        let archive = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            Arc::new(quil_hypergraph::testing::MemStore::new()),
-            Arc::new(quil_hypergraph::testing::StubProver),
-        ));
-        for byte in 1..=3u8 {
-            let location = quil_hypergraph::Location {
-                app_address: address,
-                data_address: [byte; 32],
-            };
-            archive.add_vertex(&location, &[byte; 48]).unwrap();
-        }
-        archive.commit(1).unwrap();
-        let (version, root) = archive.serve_forest_head(&address, 0).unwrap();
-        let reader = quil_hypergraph::testing::CrdtTreeReader {
-            source: archive,
-            shard_id: address.to_vec(),
-            phase: 0,
-        };
-        let mut plan = global
-            .prepare_phase_sync(
-                &reader,
-                version,
-                &address,
-                0,
-                &[],
-                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
-            )
-            .unwrap();
-        let (key, leaf) = &plan.remaining()[0];
-        let first = vec![if leaf.is_some() {
-            vec![key[0]; 48]
-        } else {
-            Vec::new()
-        }];
-        global.apply_sync_chunk(&mut plan, &first).unwrap();
-        assert!(!plan.remaining().is_empty());
-        global.forget_whole_views_for_test();
-        let error = CommittedView::capture(global)
-            .err()
-            .expect("no committed view between a sync's chunks");
-        assert!(global_sync_in_progress(&error), "{error}");
-    }
-
     /// While this node's master installs a GLOBAL state sync, the shard
     /// sync's anchor check cannot read the digest GLOBAL committed: it
     /// answers the sync's wait, which recovery waits out and asks again
@@ -30637,7 +30585,7 @@ mod tests {
             "{error}"
         );
 
-        begin_global_sync(&global);
+        crate::test_support::begin_global_sync(&global);
         let error = engine
             .validate_archive_sync_anchor(&sealed, Some(&predecessor), None)
             .await
@@ -30693,7 +30641,7 @@ mod tests {
             .unwrap_err();
         assert!(!global_sync_in_progress(&refused), "{refused}");
 
-        begin_global_sync(&global);
+        crate::test_support::begin_global_sync(&global);
         let error = engine
             .validate_archive_sync_anchor(&anchor, Some(&predecessor), None)
             .await
@@ -30742,7 +30690,7 @@ mod tests {
         let logs = CapturedLogs::default();
         let _guard = logs.install();
         assert_eq!(observed_phase(&engine), ("serving".into(), String::new()));
-        begin_global_sync(&global);
+        crate::test_support::begin_global_sync(&global);
         assert_eq!(
             observed_phase(&engine),
             ("waiting".into(), "awaiting GLOBAL state sync".into()),
