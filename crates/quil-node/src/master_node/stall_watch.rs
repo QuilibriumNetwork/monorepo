@@ -20,6 +20,7 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use quil_types::global_execution;
 use quil_types::thread_probe::{now_ms, Mark, Section, Snapshot, ThreadProbe};
 use tracing::{info, warn};
 
@@ -109,6 +110,10 @@ pub(crate) enum StallReport {
         place: Place,
         /// What the marked section works on, empty when unnamed.
         detail: String,
+        /// What holds this node's GLOBAL execution lease or frame lock,
+        /// which a task can wait behind, empty when nothing does
+        /// ([`quil_types::global_execution::describe`]).
+        global_execution: String,
         at_ms: u64,
         repeat: bool,
     },
@@ -228,6 +233,7 @@ impl StallWatch {
                             ),
                             place,
                             detail,
+                            global_execution: global_execution::describe(),
                             at_ms: now_ms,
                             repeat: true,
                         });
@@ -251,6 +257,7 @@ impl StallWatch {
                     blocked: Duration::from_millis(now_ms.saturating_sub(snapshot.last_beat_ms)),
                     place,
                     detail,
+                    global_execution: global_execution::describe(),
                     at_ms: now_ms,
                     repeat: false,
                 });
@@ -302,6 +309,7 @@ fn headline(report: &StallReport) -> String {
             blocked,
             place,
             detail,
+            global_execution,
             repeat,
             ..
         } => {
@@ -319,6 +327,10 @@ fn headline(report: &StallReport) -> String {
             if !detail.is_empty() {
                 line.push_str(", on ");
                 line.push_str(detail);
+            }
+            if !global_execution.is_empty() {
+                line.push_str("; GLOBAL execution ");
+                line.push_str(global_execution);
             }
             line
         }
@@ -354,15 +366,21 @@ fn log(report: &StallReport) {
             blocked,
             place,
             detail,
+            global_execution,
             at_ms,
             ..
         } => {
             let action = action(impact, pid);
+            let global_execution = if global_execution.is_empty() {
+                "not held"
+            } else {
+                global_execution.as_str()
+            };
             warn!(task = task.label(), blocked_secs = blocked.as_secs(),
                 step = label(place.step), step_secs = secs(place.step, *at_ms),
                 section = label(place.section), section_secs = secs(place.section, *at_ms),
                 within = label(place.outer), within_secs = secs(place.outer, *at_ms),
-                detail = %detail, pid, scope = "this node's master process", action = %action,
+                detail = %detail, global_execution, pid, scope = "this node's master process", action = %action,
                 "{}", headline(report));
         }
         StallReport::Unblocked {
@@ -649,5 +667,61 @@ mod tests {
             "master task unblocked after 125s: GLOBAL frame materializer"
         );
         assert_eq!(probe.detail(), "");
+    }
+
+    /// A task blocked while this node's GLOBAL execution is held names the
+    /// holder, its frame and age, so a wait behind it reads as one
+    /// (2026-12-19: an archive's message loop blocked 182 s while one
+    /// frame executed in place, and its line named neither).
+    #[test]
+    fn a_blocked_task_names_what_holds_global_execution() {
+        let probe = ThreadProbe::new();
+        let t0 = now_ms();
+        probe.beat_at(t0);
+        let mut watch = StallWatch::new(REPEAT);
+        watch.add(
+            Section::MessageLoop,
+            MESSAGE_LOOP_IMPACT,
+            MESSAGE_LOOP_STALL_AFTER,
+            &probe,
+        );
+        let held = global_execution::hold(
+            global_execution::Hold::FrameLock,
+            "execution in place",
+            1_257_120,
+        );
+        {
+            let _installed = install(probe.clone());
+            step(Section::LoopPeerInfo);
+        }
+        let reports = watch.poll(t0 + 60_000);
+        let [StallReport::Blocked {
+            global_execution, ..
+        }] = reports.as_slice()
+        else {
+            panic!("{reports:?}");
+        };
+        assert!(
+            global_execution
+                .starts_with("frame lock held by execution in place at GLOBAL frame 1257120 for "),
+            "the warn names the frame lock's holder, frame and age: {global_execution:?}"
+        );
+        let line = headline(&reports[0]);
+        assert!(
+            line.starts_with(
+                "master task blocked: message loop / inbound peer info has not returned for 60s; \
+                 GLOBAL execution frame lock held by execution in place at GLOBAL frame 1257120 for "
+            ),
+            "the headline names it too: {line}"
+        );
+        drop(held);
+        let reports = watch.poll(t0 + 120_000);
+        let [StallReport::Blocked {
+            global_execution, ..
+        }] = reports.as_slice()
+        else {
+            panic!("{reports:?}");
+        };
+        assert_eq!(global_execution, "", "a released hold is not named");
     }
 }

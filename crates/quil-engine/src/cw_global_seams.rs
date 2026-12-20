@@ -337,7 +337,16 @@ impl GlobalSeamProposer {
         );
         match why {
             Deferral::OwnExecution => {
-                wait.cause = "this node's own GLOBAL execution (lease or frame lock)".into();
+                // Read at each deferral, the latest no older than VOTE_DEFER.
+                let holder = quil_types::global_execution::describe();
+                wait.cause = format!(
+                    "this node's own GLOBAL execution: {}",
+                    if holder.is_empty() {
+                        "lease or frame lock, released before its holder was read"
+                    } else {
+                        &holder
+                    }
+                );
                 wait.check = "this node's execution outlasted the patience; check its slow execution and publication lines";
             }
             Deferral::Publication => {

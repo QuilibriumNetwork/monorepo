@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod decode_cost;
 pub mod error;
 pub mod execution;
+pub mod global_execution;
 pub mod lifecycle;
 pub mod lock_holders;
 pub mod lock_patience;

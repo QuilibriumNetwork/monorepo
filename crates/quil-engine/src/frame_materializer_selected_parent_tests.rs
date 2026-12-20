@@ -1413,6 +1413,62 @@ fn a_busy_voter_defers_and_then_votes_on_the_same_proposal() {
     assert!(!rig.executor.busy(), "a vote releases the lease");
 }
 
+/// A vote declined behind this node's own GLOBAL execution names what held
+/// it, at which frame and for how long: the lease's proposal, verification
+/// or publication, or the frame lock's holder. Archives declined 55 votes
+/// with "lease or frame lock" and nothing to check it against (2026-12-19).
+#[test]
+fn a_vote_declined_behind_own_execution_names_the_holder_and_its_age() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let expected = Fixture::new(Some(rig.signer.public_key()));
+    expected.source.materialize(&parent).unwrap();
+    let context = rig.context(&parent);
+    let child = state_frame(&expected.source, 2, context.view, context.parent);
+    let encoded = crate::consensus_wire::encode_global_frame(&child).unwrap();
+    let seam = rig.seam(&parent);
+
+    let lease = rig
+        .executor
+        .prepare(context, 1, &rig.blocks, &rig.verifier, false)
+        .unwrap();
+    assert!(seam
+        .verify_or_defer(context, id(&child), Some(encoded.clone()))
+        .is_err());
+    seam.verify_patience_ran_out(context, quil_cw_consensus::adapters::VERIFY_PATIENCE);
+    drop(lease);
+
+    let frame_lock = rig.source.frame_execution.lock().unwrap();
+    let named = crate::frame_materializer::name_frame_lock("execution in place", 7);
+    assert!(seam
+        .verify_or_defer(context, id(&child), Some(encoded))
+        .is_err());
+    seam.verify_patience_ran_out(context, quil_cw_consensus::adapters::VERIFY_PATIENCE);
+    drop((named, frame_lock));
+
+    let declined = logs.lines_with("GLOBAL vote declined");
+    assert_eq!(declined.len(), 2, "{declined:?}");
+    assert!(
+        declined[0].contains("WARN")
+            && declined[0].contains(
+                "this node's own GLOBAL execution: lease held by verification at GLOBAL frame 1 for "
+            ),
+        "the decline names the lease's holder, frame and age: {}",
+        declined[0]
+    );
+    assert!(
+        declined[1].contains(
+            "this node's own GLOBAL execution: frame lock held by execution in place at GLOBAL frame 7 for "
+        ),
+        "the decline names the frame lock's holder, frame and age: {}",
+        declined[1]
+    );
+}
+
 /// A reader of the engines (a gossip validation or an RPC cost query) can
 /// overlap a vote's capture with no lease or frame lock held, so `busy()`
 /// reads false. The voter defers instead of refusing, then votes on the same

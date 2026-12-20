@@ -881,6 +881,7 @@ impl FrameMaterializer {
             .as_ref()
             .ok_or_else(|| QuilError::InvalidArgument("frame has no header".into()))?;
         let frame_number = header.frame_number;
+        let _named = name_frame_lock("execution in place", frame_number);
         quil_types::consensus::note_frame_time_head(frame_number);
 
         // 1. Idempotency check
@@ -3628,6 +3629,7 @@ impl FrameMaterializer {
         let _execution = self.frame_execution.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("materializer frame lock poisoned".into())
         })?;
+        let _named = name_frame_lock("frozen-era skip", frame_number);
         self.ensure_no_pending_execution()?;
         if !self.skips_frozen_era(frame_number) {
             return Err(QuilError::InvalidArgument(format!(
@@ -3703,11 +3705,22 @@ impl FrameMaterializer {
             .frame_execution
             .lock()
             .expect("materializer frame lock poisoned");
+        let _named = name_frame_lock("cursor seed", m);
         self.last_materialized_frame.fetch_max(m, Ordering::SeqCst);
         if let Some(cf) = &self.current_frame {
             cf.materialize(m);
         }
     }
+}
+
+/// Name `holder` as holding the materializer's frame lock at GLOBAL frame
+/// `frame` until the returned guard drops, for the lines that wait behind
+/// it. Taken after the lock, so it drops before the lock does.
+pub(crate) fn name_frame_lock(
+    holder: &'static str,
+    frame: u64,
+) -> quil_types::global_execution::Holding {
+    quil_types::global_execution::hold(quil_types::global_execution::Hold::FrameLock, holder, frame)
 }
 
 /// Extract the target shard domain (the 32-byte app address = the

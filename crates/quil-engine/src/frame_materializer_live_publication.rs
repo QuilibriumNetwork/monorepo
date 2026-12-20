@@ -177,6 +177,13 @@ impl FrameMaterializer {
         let frame_guard = patience
             .lock(&self.frame_execution)
             .ok_or_else(|| unavailable("canonical materializer is busy or poisoned"))?;
+        let named = name_frame_lock(
+            "atomic publication",
+            frame
+                .header
+                .as_ref()
+                .map_or(0, |header| header.frame_number),
+        );
         let capture_started = std::time::Instant::now();
         let captured = self.capture_execution_branch_with(
             limits,
@@ -293,6 +300,7 @@ impl FrameMaterializer {
         drop(status);
         drop(coverage);
         drop(publication);
+        drop(named);
         drop(frame_guard);
         Ok(Some(result))
     }
