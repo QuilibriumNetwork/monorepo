@@ -170,6 +170,9 @@ pub fn process_global_frame_with_rewards(
                 1,
                 crate::provers::proposer::DEFAULT_UNITS,
                 &alloc_maps,
+                quil_types::consensus::ShardRewardDivisor::at_epoch(
+                    quil_types::consensus::epoch_for_frame(frame_number),
+                ),
             ) {
                 Ok(rewards) => {
                     let total: BigInt = rewards.iter().sum();

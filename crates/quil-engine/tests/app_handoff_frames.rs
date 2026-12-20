@@ -229,6 +229,7 @@ impl RewardIssuance for ZeroRewards {
         _: u64,
         _: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        _: quil_types::consensus::ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
         Ok(vec![BigInt::from(0); provers.len()])
     }
@@ -244,6 +245,7 @@ impl RewardIssuance for DifficultyProbe {
         _: u64,
         _: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        _: quil_types::consensus::ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
         self.0.lock().unwrap().push(difficulty);
         Ok(vec![BigInt::from(0); provers.len()])
@@ -259,6 +261,7 @@ impl RewardIssuance for FixedRewards {
         _: u64,
         _: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        _: quil_types::consensus::ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
         Ok(vec![BigInt::from(8_000_000); provers.len()])
     }

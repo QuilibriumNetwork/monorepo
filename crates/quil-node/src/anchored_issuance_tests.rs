@@ -34,7 +34,7 @@ use quil_execution::{
     hypergraph_state::HypergraphState,
 };
 use quil_types::{
-    consensus::{ProverAllocation, ProverInfo, ProverStatus, RewardIssuance},
+    consensus::{ProverAllocation, ProverInfo, ProverStatus, RewardIssuance, ShardRewardDivisor},
     crypto::Signer as _,
     error::Result,
     proto::{global::FrameHeader, keys::Bls48581AggregateSignature},
@@ -46,18 +46,19 @@ const ANCHOR_DIFFICULTY: u32 = 160_000;
 /// issuance is priced with no square root.
 const LEADER_DIFFICULTY: u32 = 1;
 
-/// Pays nothing, recording the difficulty each calculation was priced at.
+/// Pays nothing, recording the difficulty and divisor of each calculation.
 #[derive(Default)]
-struct DifficultyProbe(std::sync::Mutex<Vec<u64>>);
-impl RewardIssuance for DifficultyProbe {
+struct IssuanceProbe(std::sync::Mutex<Vec<(u64, ShardRewardDivisor)>>);
+impl RewardIssuance for IssuanceProbe {
     fn calculate(
         &self,
         difficulty: u64,
         _: u64,
         _: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        divisor: ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
-        self.0.lock().unwrap().push(difficulty);
+        self.0.lock().unwrap().push((difficulty, divisor));
         Ok(vec![BigInt::from(0); provers.len()])
     }
 }
@@ -229,15 +230,32 @@ fn priced_difficulties(frames: &[u64]) -> Vec<u64> {
     execute_headers(&executions).0
 }
 
-/// Executes the session's certified header `shard_frame`, anchored to a
-/// GLOBAL frame of [`ANCHOR_DIFFICULTY`], in GLOBAL frame `frame`, for each
+/// Executes the session's certified header `shard_frame`, anchored to
+/// GLOBAL frame 2 of [`ANCHOR_DIFFICULTY`], in GLOBAL frame `frame`, for each
 /// `(frame, shard_frame)` in order. Returns the difficulty of every issuance
 /// calculation, in order, and what was logged at warn and above.
 fn execute_headers(executions: &[(u64, u64)]) -> (Vec<u64>, String) {
-    // A localnet process, as the node starts one, with the anchored issuance
-    // rules from epoch 0.
+    let executions: Vec<_> = executions
+        .iter()
+        .map(|&(frame, shard_frame)| (frame, shard_frame, 2))
+        .collect();
+    let (issued, log) = execute_anchored(&executions);
+    (issued.into_iter().map(|(d, _)| d).collect(), log)
+}
+
+/// A localnet process's consensus settings, as the node starts one, with the
+/// anchored issuance rules from epoch 0.
+fn localnet() {
     std::env::set_var("QUIL_ANCHORED_ISSUANCE_EPOCH", "0");
     crate::consensus_settings::initialize(1);
+}
+
+/// [`execute_headers`] for `(frame, shard_frame, anchor)`: each anchor is a
+/// GLOBAL frame of [`ANCHOR_DIFFICULTY`] at or past frame 2, which authorizes
+/// the session. Returns the difficulty and divisor of every issuance
+/// calculation, in order, and what was logged at warn and above.
+fn execute_anchored(executions: &[(u64, u64, u64)]) -> (Vec<(u64, ShardRewardDivisor)>, String) {
+    localnet();
 
     let keys = keys();
     let session = session(&keys);
@@ -275,31 +293,37 @@ fn execute_headers(executions: &[(u64, u64)]) -> (Vec<u64>, String) {
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
     let prover = Arc::new(quil_crypto::WesolowskiFrameProver::new(2048));
 
-    // GLOBAL frame 2 authorizes the session; the header anchors to it.
+    // GLOBAL frame 2 authorizes the session; the headers anchor to it or to
+    // later frames.
     handoff::initialize(&state, 2, &session).unwrap();
     commit(&state, 2);
     let anchor_output = vec![0x46; 32];
     {
         use quil_types::store::ClockStore as _;
         let txn = clock.new_transaction(false).unwrap();
-        clock
-            .put_global_clock_frame(
-                &quil_types::proto::global::GlobalFrame {
-                    header: Some(quil_types::proto::global::GlobalFrameHeader {
-                        frame_number: 2,
-                        output: anchor_output.clone(),
-                        difficulty: ANCHOR_DIFFICULTY,
-                        ..Default::default()
-                    }),
-                    requests: Vec::new(),
-                },
-                txn.as_ref(),
-            )
-            .unwrap();
+        let mut anchors: Vec<u64> = executions.iter().map(|e| e.2).collect();
+        anchors.sort_unstable();
+        anchors.dedup();
+        for anchor in anchors {
+            clock
+                .put_global_clock_frame(
+                    &quil_types::proto::global::GlobalFrame {
+                        header: Some(quil_types::proto::global::GlobalFrameHeader {
+                            frame_number: anchor,
+                            output: anchor_output.clone(),
+                            difficulty: ANCHOR_DIFFICULTY,
+                            ..Default::default()
+                        }),
+                        requests: Vec::new(),
+                    },
+                    txn.as_ref(),
+                )
+                .unwrap();
+        }
         txn.commit().unwrap();
     }
 
-    let probe = Arc::new(DifficultyProbe::default());
+    let probe = Arc::new(IssuanceProbe::default());
     let intrinsic = GlobalIntrinsic::new_with_stores(
         Arc::new(quil_execution::testing::NoopKeyManager),
         Some(prover),
@@ -314,16 +338,16 @@ fn execute_headers(executions: &[(u64, u64)]) -> (Vec<u64>, String) {
     )
     .with_frame_header_deps(registry, probe.clone());
     let log = warnings(|| {
-        for &(frame, shard_frame) in executions {
-            let wire = anchored_header(&session, &keys, shard_frame, 2, &anchor_output)
+        for &(frame, shard_frame, anchor) in executions {
+            let wire = anchored_header(&session, &keys, shard_frame, anchor, &anchor_output)
                 .to_canonical_bytes()
                 .unwrap();
             intrinsic.invoke_step(frame, &wire, &state).unwrap();
             commit(&state, frame);
         }
     });
-    let difficulties = probe.0.lock().unwrap().clone();
-    (difficulties, log)
+    let issued = probe.0.lock().unwrap().clone();
+    (issued, log)
 }
 
 /// Everything logged at warn and above while `run` runs on this thread.
@@ -410,4 +434,27 @@ fn a_header_within_the_relay_window_does_not_warn() {
     let (credited, log) = execute_headers(&[(3, 1), (4, 9)]);
     assert_eq!(credited.len(), 2, "both headers executed: {log}");
     assert!(!log.contains("spend relay coverage"), "{log}");
+}
+
+/// GLOBAL divides a header's reward by the rule of the epoch its anchor lies
+/// in, not that of the frame executing it: a header anchored at the last
+/// frame before the share divisor epoch, executed two frames into it, keeps
+/// the data-object divisor; the next, anchored at the epoch's first frame,
+/// takes byte chunks.
+#[test]
+fn an_anchored_header_takes_the_divisor_of_its_anchor_epoch() {
+    localnet();
+    let first = quil_types::consensus::epoch_length_frames();
+    quil_types::consensus::set_share_divisor_epoch_for_thread(Some(1));
+    let (issued, log) = execute_anchored(&[(first + 2, 1, first - 1), (first + 3, 2, first)]);
+    quil_types::consensus::set_share_divisor_epoch_for_thread(None);
+    let divisors: Vec<_> = issued.iter().map(|(_, divisor)| *divisor).collect();
+    assert_eq!(
+        divisors,
+        vec![
+            ShardRewardDivisor::DataObjects,
+            ShardRewardDivisor::ByteChunks
+        ],
+        "{log}"
+    );
 }

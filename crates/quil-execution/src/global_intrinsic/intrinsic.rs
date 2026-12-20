@@ -4350,7 +4350,11 @@ impl GlobalIntrinsic {
                      anchor's (a defect or tampering in that shard's leader)",
                 );
             }
-            super::prover_shard_update::HeaderIssuance { difficulty, credit }
+            super::prover_shard_update::HeaderIssuance {
+                difficulty,
+                credit,
+                divisor: super::prover_shard_update::header_reward_divisor(op),
+            }
         } else {
             super::prover_shard_update::HeaderIssuance::claimed(op)
         };
@@ -9877,6 +9881,7 @@ mod tests {
                 _: u64,
                 _: u64,
                 _: &[std::collections::HashMap<String, quil_types::consensus::ProverAllocation>],
+                _: quil_types::consensus::ShardRewardDivisor,
             ) -> Result<Vec<num_bigint::BigInt>> {
                 Ok(Vec::new())
             }

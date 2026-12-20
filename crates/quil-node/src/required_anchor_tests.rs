@@ -52,6 +52,7 @@ impl RewardIssuance for CreditProbe {
         _: u64,
         _: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        _: quil_types::consensus::ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
         *self.0.lock().unwrap() += 1;
         Ok(vec![BigInt::from(0); provers.len()])

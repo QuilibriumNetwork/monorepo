@@ -65,6 +65,7 @@ impl RewardIssuance for NoIssuance {
         _: u64,
         _: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        _: quil_types::consensus::ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
         Ok(vec![BigInt::from(0); provers.len()])
     }

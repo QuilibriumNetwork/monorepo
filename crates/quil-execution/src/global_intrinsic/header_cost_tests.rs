@@ -34,6 +34,7 @@ impl RewardIssuance for PomwIssuance {
         world_state_bytes: u64,
         units: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        divisor: quil_types::consensus::ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
         let basis = crate::pricing::pomw_basis(difficulty, world_state_bytes, units);
         let world = BigInt::from(world_state_bytes);
@@ -49,6 +50,7 @@ impl RewardIssuance for PomwIssuance {
                             &world,
                             a.ring,
                             a.shards,
+                            divisor,
                         )
                     })
                     .sum::<BigInt>()

@@ -207,6 +207,13 @@ pub(crate) fn initialize(network: u8) {
             "QUIL_ANCHORED_ISSUANCE_EPOCH override active (localnet only)"
         );
     }
+    let share_divisor_epoch = quil_types::consensus::init_share_divisor_epoch(network);
+    if network != 0 && share_divisor_epoch != u64::MAX {
+        tracing::warn!(
+            epoch = share_divisor_epoch,
+            "QUIL_SHARE_DIVISOR_EPOCH override active (localnet only)"
+        );
+    }
     let late_credit_epoch = quil_types::consensus::init_late_header_credit_epoch(network);
     if network != 0 && late_credit_epoch != u64::MAX {
         tracing::warn!(
