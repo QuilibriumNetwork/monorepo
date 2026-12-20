@@ -863,6 +863,104 @@ fn an_unavailable_execution_other_than_busy_still_fails_the_frame() {
     );
 }
 
+/// Frame 1 holding a paid token deploy, whose token engine fails its first
+/// executions with `process`, and the deploys that engine handed on.
+fn refused_deploy(
+    name: &[u8],
+    process: Vec<quil_types::error::QuilError>,
+) -> (
+    Fixture,
+    quil_types::proto::global::GlobalFrame,
+    Arc<AtomicUsize>,
+) {
+    let config = quil_execution::token_intrinsic::config::TokenConfiguration {
+        behavior: quil_execution::token_intrinsic::constants::DIVISIBLE as u32,
+        name: name.to_vec(),
+        owner_public_key: vec![1; 32],
+        ..Default::default()
+    };
+    let deploy = quil_execution::token_intrinsic::TokenDeploy {
+        config: config.to_canonical_bytes().unwrap(),
+        rdf_schema: Vec::new(),
+    };
+    let paid = PaidDeploy::new(&deploy);
+    let (fixture, genesis) = Fixture::paying(None, &paid);
+    let executed = fixture
+        .source
+        .execution_manager
+        .refuse_for_test("token", Vec::new(), process);
+    let root = fixture
+        .source
+        .capture_execution_branch(limits())
+        .unwrap()
+        .prover_root()
+        .unwrap();
+    let mut input = frame(1, root);
+    input.requests[0] = paid.bundle(&fixture.source.hypergraph, genesis);
+    (fixture, input, executed)
+}
+
+fn busy() -> quil_types::error::QuilError {
+    quil_types::error::QuilError::ExecutionUnavailable(
+        quil_execution::token_intrinsic::PROOF_WORKER_BUSY.into(),
+    )
+}
+
+/// A busy wait that ends in an unavailable execution other than busy says
+/// the frame stops, not that GLOBAL execution goes on.
+#[test]
+fn a_busy_wait_ending_in_a_fatal_error_logs_that_the_frame_stops() {
+    let (fixture, input, _) = refused_deploy(
+        b"materializer busy then timeout token",
+        vec![
+            busy(),
+            quil_types::error::QuilError::ExecutionUnavailable(
+                "token proof worker: Timeout".into(),
+            ),
+        ],
+    );
+    let mut result = None;
+    let log = crate::frame_materializer::tests::logged(|| {
+        result = Some(fixture.source.materialize(&input));
+    });
+    println!("REACH busy then fatal");
+    assert!(
+        matches!(result, Some(Err(ref error)) if error.to_string().contains("Timeout")),
+        "the timeout fails the frame"
+    );
+    let ends: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("refusals=1 ") && !line.contains("retrying in place"))
+        .collect();
+    assert!(
+        ends.len() == 1 && ends[0].contains("the frame stops"),
+        "busy_end_misnamed: the busy wait's end line does not say the frame stops: {ends:?}"
+    );
+}
+
+/// A busy wait stops when the node shuts down: the frame fails with the
+/// busy refusal at once, its deploy not executed, for the next start.
+#[test]
+fn a_busy_wait_stops_at_shutdown() {
+    let (mut fixture, input, executed) = refused_deploy(
+        b"materializer busy at shutdown token",
+        vec![busy(), busy(), busy()],
+    );
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    fixture.source.shutdown = shutdown.clone();
+    shutdown.cancel();
+    let result = fixture.source.materialize(&input);
+    println!("REACH busy at shutdown");
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(quil_execution::token_intrinsic::is_proof_worker_busy),
+        "busy_wait_ignored_shutdown: a busy wait went on through shutdown: {:?}",
+        result.map(|result| result.processed)
+    );
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn capture_rejects_busy_opaque_foreign_and_inconsistent_sources() {
     let mut fixture = Fixture::new(None);

@@ -320,6 +320,10 @@ pub struct FrameMaterializer {
     /// Only the owning branch constructor enables this checked, nonpublishing
     /// path. The owner closes captured storage on every failed frame attempt.
     tentative_execution: bool,
+    /// Cancelled when the node shuts down: a finalized frame's message
+    /// refused by a busy proof worker then stops waiting
+    /// ([`Self::wait_for_proof_worker`]).
+    shutdown: tokio_util::sync::CancellationToken,
     /// What its executions are for, as execution timing logs them. In
     /// place unless the branch constructor's caller names another role.
     execution_role: crate::execution_summary::ExecutionRole,
@@ -516,6 +520,25 @@ pub const PROOF_WORKER_BUSY_FIRST_WAIT: std::time::Duration = std::time::Duratio
 /// The longest wait between in-place tries of a message refused a busy
 /// proof worker.
 pub const PROOF_WORKER_BUSY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// After its first warning, a busy wait warns again at most this often,
+/// with the refusals so far.
+pub const PROOF_WORKER_BUSY_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// A busy wait this long logs one `error!`: the proof worker's default wall
+/// timeout (`proofWorker.wallTimeoutSecs`, 1800 s), by which every
+/// verification that held a slot when the wait began has ended or been
+/// killed. Refusals past it mean slots taken again and again (other node
+/// processes' work, or too few slots for this one's), not one slow proof.
+pub const PROOF_WORKER_BUSY_ESCALATE_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+/// How often a busy wait's sleep checks for the node's shutdown.
+const PROOF_WORKER_BUSY_SHUTDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// What an operator checks once a finalized frame has waited
+/// [`PROOF_WORKER_BUSY_ESCALATE_AFTER`] for the proof worker.
+const PROOF_WORKER_BUSY_STUCK_RUNBOOK: &str = "GLOBAL execution of this frame waits on the proof \
+    worker. latest_refusal names the admission and its holder: for a local slot, this process's \
+    own verifications (raise proofWorker.maxConcurrent or find the slow proof); for a node-wide \
+    slot, the node's other processes (check their verification load); for memory, the host's \
+    free memory";
 /// What an operator checks while a finalized frame waits for the proof
 /// worker.
 const PROOF_WORKER_BUSY_RUNBOOK: &str = "none while it recovers: the frame waits in place for a \
@@ -652,6 +675,7 @@ impl FrameMaterializer {
         Self {
             frame_execution: std::sync::Mutex::new(()),
             tentative_execution: false,
+            shutdown: tokio_util::sync::CancellationToken::new(),
             execution_role: crate::execution_summary::ExecutionRole::InPlace,
             bundle_marks: Default::default(),
             global_maintenance: None,
@@ -728,6 +752,14 @@ impl FrameMaterializer {
     /// shard-info provider, lifecycle, peer-info publisher).
     pub fn with_current_frame(mut self, current_frame: Arc<CurrentFrame>) -> Self {
         self.current_frame = Some(current_frame);
+        self
+    }
+
+    /// The node's shutdown: once cancelled, a finalized frame's message
+    /// refused by a busy proof worker stops waiting and its frame fails, for
+    /// the next start to execute.
+    pub fn with_shutdown(mut self, shutdown: tokio_util::sync::CancellationToken) -> Self {
+        self.shutdown = shutdown;
         self
     }
 
@@ -3070,62 +3102,18 @@ impl FrameMaterializer {
     /// frame `frame`, again in place while the proof worker refuses it busy:
     /// the refusal is transient, and the engines keep none of a refused
     /// message's writes, so the frame's staged execution goes on rather
-    /// than stop the node. Each refusal is warned with the admission that
-    /// refused and what held it, the wait growing from
-    /// [`PROOF_WORKER_BUSY_FIRST_WAIT`] to [`PROOF_WORKER_BUSY_MAX_WAIT`].
-    /// Tentative execution returns the refusal: its caller retries the
-    /// whole attempt and then runs the frame in place.
+    /// than stop the node ([`wait_out_busy_proof_worker`]). Tentative
+    /// execution returns the refusal: its caller retries the whole attempt
+    /// and then runs the frame in place.
     fn wait_for_proof_worker<T>(
         &self,
         frame: u64,
         mut attempt: impl FnMut() -> Result<T>,
     ) -> Result<T> {
-        use quil_lattice_ct::confidential::relation::backend::worker_client::last_refusal;
-        let started = std::time::Instant::now();
-        let mut refusals = 0u32;
-        loop {
-            let error = match attempt() {
-                Err(error)
-                    if !self.tentative_execution
-                        && quil_execution::token_intrinsic::is_proof_worker_busy(&error) =>
-                {
-                    error
-                }
-                result => {
-                    if refusals > 0 {
-                        info!(
-                            frame,
-                            refusals,
-                            waited_ms = started.elapsed().as_millis() as u64,
-                            ok = result.is_ok(),
-                            "proof worker admitted the finalized frame's message after busy \
-                             refusals; GLOBAL execution goes on"
-                        );
-                    }
-                    return result;
-                }
-            };
-            refusals += 1;
-            let wait = PROOF_WORKER_BUSY_FIRST_WAIT
-                .saturating_mul(1u32 << (refusals - 1).min(6))
-                .min(PROOF_WORKER_BUSY_MAX_WAIT);
-            // The process's latest refusal: this message's, unless another
-            // verification was refused since.
-            let latest_refusal =
-                last_refusal().map_or_else(|| "unknown".to_string(), |refusal| refusal.to_string());
-            warn!(
-                frame,
-                refusals,
-                wait_ms = wait.as_millis() as u64,
-                waited_ms = started.elapsed().as_millis() as u64,
-                %error,
-                latest_refusal = %latest_refusal,
-                scope = "this node",
-                action = PROOF_WORKER_BUSY_RUNBOOK,
-                "proof worker busy for a finalized frame's message; retrying in place"
-            );
-            std::thread::sleep(wait);
+        if self.tentative_execution {
+            return attempt();
         }
+        wait_out_busy_proof_worker(frame, &self.shutdown, &SystemBusyClock, attempt)
     }
 
     /// The frame held at its epoch boundary pass in this process, if any
@@ -3861,9 +3849,338 @@ fn alt_shard_roots_storable(update: &quil_types::proto::global::AltShardUpdate) 
     .all(|root| is_storable_alt_shard_root(root))
 }
 
+/// Time for [`wait_out_busy_proof_worker`]: the system's in a node, a
+/// simulated one in tests.
+trait BusyWaitClock {
+    fn now(&self) -> std::time::Instant;
+    /// Sleep `wait`, or less once `shutdown` is cancelled.
+    fn sleep(&self, wait: std::time::Duration, shutdown: &tokio_util::sync::CancellationToken);
+}
+
+struct SystemBusyClock;
+
+impl BusyWaitClock for SystemBusyClock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    fn sleep(&self, wait: std::time::Duration, shutdown: &tokio_util::sync::CancellationToken) {
+        sleep_unless_shut_down(wait, shutdown);
+    }
+}
+
+/// Sleep `wait`, ending within [`PROOF_WORKER_BUSY_SHUTDOWN_POLL`] of
+/// `shutdown`'s cancellation.
+fn sleep_unless_shut_down(
+    wait: std::time::Duration,
+    shutdown: &tokio_util::sync::CancellationToken,
+) {
+    let until = std::time::Instant::now() + wait;
+    while !shutdown.is_cancelled() {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(PROOF_WORKER_BUSY_SHUTDOWN_POLL));
+    }
+}
+
+/// Run `attempt`, one message's validation or execution of finalized frame
+/// `frame`, again while the proof worker refuses it busy, the wait between
+/// tries growing from [`PROOF_WORKER_BUSY_FIRST_WAIT`] to
+/// [`PROOF_WORKER_BUSY_MAX_WAIT`]. It warns at the first refusal, with the
+/// admission that refused and what held it, then at most every
+/// [`PROOF_WORKER_BUSY_WARN_EVERY`] with the refusals so far; logs one
+/// `error!` once it has waited [`PROOF_WORKER_BUSY_ESCALATE_AFTER`]; and ends
+/// with a line naming the outcome. Once `shutdown` is cancelled it stops
+/// waiting and returns the refusal.
+fn wait_out_busy_proof_worker<T>(
+    frame: u64,
+    shutdown: &tokio_util::sync::CancellationToken,
+    clock: &impl BusyWaitClock,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    use quil_lattice_ct::confidential::relation::backend::worker_client::last_refusal;
+    let started = clock.now();
+    let mut refusals = 0u32;
+    let mut warned: Option<std::time::Instant> = None;
+    let mut escalated = false;
+    loop {
+        let error = match attempt() {
+            Err(error) if quil_execution::token_intrinsic::is_proof_worker_busy(&error) => error,
+            result => {
+                if refusals > 0 {
+                    log_busy_wait_end(
+                        frame,
+                        refusals,
+                        clock.now().saturating_duration_since(started),
+                        &result,
+                    );
+                }
+                return result;
+            }
+        };
+        refusals += 1;
+        let now = clock.now();
+        let waited = now.saturating_duration_since(started);
+        let waited_ms = waited.as_millis() as u64;
+        if shutdown.is_cancelled() {
+            warn!(
+                frame,
+                refusals,
+                waited_ms,
+                %error,
+                scope = "this node",
+                action = "none: the next start executes the frame",
+                "proof worker busy for a finalized frame's message while the node shuts down; \
+                 stopped waiting, the frame is not executed in this process"
+            );
+            return Err(error);
+        }
+        let wait = PROOF_WORKER_BUSY_FIRST_WAIT
+            .saturating_mul(1u32 << (refusals - 1).min(6))
+            .min(PROOF_WORKER_BUSY_MAX_WAIT);
+        // The process's latest refusal: this message's, unless another
+        // verification was refused since.
+        let latest_refusal =
+            || last_refusal().map_or_else(|| "unknown".to_string(), |refusal| refusal.to_string());
+        let since_warned = warned.map(|at| now.saturating_duration_since(at));
+        if !escalated && waited >= PROOF_WORKER_BUSY_ESCALATE_AFTER {
+            escalated = true;
+            warned = Some(now);
+            error!(
+                frame,
+                refusals,
+                waited_s = waited.as_secs(),
+                threshold_s = PROOF_WORKER_BUSY_ESCALATE_AFTER.as_secs(),
+                %error,
+                latest_refusal = %latest_refusal(),
+                scope = "this node",
+                action = PROOF_WORKER_BUSY_STUCK_RUNBOOK,
+                "proof worker has refused a finalized frame's message busy past the stuck \
+                 threshold; GLOBAL execution still waits in place"
+            );
+        } else if since_warned.is_none_or(|since| since >= PROOF_WORKER_BUSY_WARN_EVERY) {
+            warned = Some(now);
+            warn!(
+                frame,
+                refusals,
+                wait_ms = wait.as_millis() as u64,
+                waited_ms,
+                %error,
+                latest_refusal = %latest_refusal(),
+                scope = "this node",
+                action = PROOF_WORKER_BUSY_RUNBOOK,
+                "proof worker busy for a finalized frame's message; retrying in place"
+            );
+        }
+        clock.sleep(wait, shutdown);
+    }
+}
+
+/// The line that ends a busy wait of `refusals` refusals over `waited`,
+/// naming what `result` does to the frame.
+fn log_busy_wait_end<T>(
+    frame: u64,
+    refusals: u32,
+    waited: std::time::Duration,
+    result: &Result<T>,
+) {
+    let waited_ms = waited.as_millis() as u64;
+    match result {
+        Ok(_) => info!(
+            frame,
+            refusals,
+            waited_ms,
+            "proof worker admitted the finalized frame's message after busy refusals; GLOBAL \
+             execution goes on"
+        ),
+        Err(error) if error.is_execution_unavailable() => warn!(
+            frame,
+            refusals,
+            waited_ms,
+            %error,
+            scope = "this node",
+            action = "see the frame's failure line",
+            "proof worker no longer busy for the finalized frame's message, but its execution \
+             is unavailable; the frame stops"
+        ),
+        Err(error) => info!(
+            frame,
+            refusals,
+            waited_ms,
+            %error,
+            "proof worker no longer busy for the finalized frame's message, which then failed; \
+             the frame skips it"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `act` logs on this thread, at info and above.
+    pub(crate) fn logged(act: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, act);
+        let text = lines.0.lock().unwrap().clone();
+        String::from_utf8(text).unwrap()
+    }
+
+    /// Simulated time: a sleep only moves the clock on.
+    struct SimulatedClock {
+        start: std::time::Instant,
+        elapsed: std::cell::Cell<std::time::Duration>,
+    }
+
+    impl SimulatedClock {
+        fn new() -> Self {
+            Self {
+                start: std::time::Instant::now(),
+                elapsed: Default::default(),
+            }
+        }
+    }
+
+    impl BusyWaitClock for SimulatedClock {
+        fn now(&self) -> std::time::Instant {
+            self.start + self.elapsed.get()
+        }
+
+        fn sleep(&self, wait: std::time::Duration, _: &tokio_util::sync::CancellationToken) {
+            self.elapsed.set(self.elapsed.get() + wait);
+        }
+    }
+
+    fn busy() -> QuilError {
+        QuilError::ExecutionUnavailable(quil_execution::token_intrinsic::PROOF_WORKER_BUSY.into())
+    }
+
+    /// Wait out `refusals` busy refusals on simulated time, then succeed:
+    /// what that logs, and the simulated time it took.
+    fn busy_wait(refusals: usize) -> (String, std::time::Duration) {
+        let clock = SimulatedClock::new();
+        let mut left = refusals;
+        let log = logged(|| {
+            wait_out_busy_proof_worker(
+                7,
+                &tokio_util::sync::CancellationToken::new(),
+                &clock,
+                || match left {
+                    0 => Ok(()),
+                    _ => {
+                        left -= 1;
+                        Err(busy())
+                    }
+                },
+            )
+            .unwrap();
+        });
+        assert_eq!(left, 0);
+        (log, clock.elapsed.get())
+    }
+
+    fn lines_with<'a>(log: &'a str, level: &str, text: &str) -> Vec<&'a str> {
+        log.lines()
+            .filter(|line| line.contains(level) && line.contains(text))
+            .collect()
+    }
+
+    /// A long busy wait warns at its first refusal, then at most once a
+    /// minute with the refusals so far, not once per refusal; one line
+    /// ends it.
+    #[test]
+    fn a_busy_wait_warns_first_then_at_most_once_a_minute() {
+        let (log, waited) = busy_wait(300);
+        assert!(waited < PROOF_WORKER_BUSY_ESCALATE_AFTER, "{waited:?}");
+        let warns = lines_with(&log, "WARN", "retrying in place");
+        let bound = 1 + waited.as_secs() / PROOF_WORKER_BUSY_WARN_EVERY.as_secs();
+        assert!(
+            (2..=bound as usize).contains(&warns.len()),
+            "busy_warn_unbounded: {} warns for 300 refusals over {waited:?}, at most {bound}",
+            warns.len()
+        );
+        assert!(warns[0].contains("refusals=1 "), "{}", warns[0]);
+        assert!(!warns[1].contains("refusals=2 "), "{}", warns[1]);
+        assert_eq!(
+            lines_with(&log, "INFO", "GLOBAL execution goes on").len(),
+            1,
+            "{log}"
+        );
+        assert!(lines_with(&log, "ERROR", "").is_empty(), "{log}");
+    }
+
+    /// A busy wait past [`PROOF_WORKER_BUSY_ESCALATE_AFTER`] logs one
+    /// error naming the refusing admission and what to check, however long
+    /// it then lasts.
+    #[test]
+    fn a_long_busy_wait_logs_one_error_past_the_stuck_threshold() {
+        let (log, waited) = busy_wait(1000);
+        assert!(waited > 2 * PROOF_WORKER_BUSY_ESCALATE_AFTER, "{waited:?}");
+        let errors = lines_with(&log, "ERROR", "stuck threshold");
+        assert_eq!(
+            errors.len(),
+            1,
+            "busy_not_escalated: {} errors over {waited:?}",
+            errors.len()
+        );
+        let waited_s: u64 = errors[0]
+            .split("waited_s=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|value| value.parse().ok())
+            .expect("waited_s");
+        let threshold = PROOF_WORKER_BUSY_ESCALATE_AFTER.as_secs();
+        assert!(
+            (threshold..threshold + 10).contains(&waited_s),
+            "{}",
+            errors[0]
+        );
+        assert!(errors[0].contains("latest_refusal="), "{}", errors[0]);
+        assert!(
+            errors[0].contains("proofWorker.maxConcurrent"),
+            "{}",
+            errors[0]
+        );
+        let bound = 1 + waited.as_secs() / PROOF_WORKER_BUSY_WARN_EVERY.as_secs();
+        assert!(
+            lines_with(&log, "WARN", "retrying in place").len() <= bound as usize,
+            "{log}"
+        );
+    }
+
+    /// A busy wait's sleep ends at the node's shutdown, not at its wait.
+    #[test]
+    fn a_busy_wait_sleep_ends_at_shutdown() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let started = std::time::Instant::now();
+        sleep_unless_shut_down(std::time::Duration::from_secs(3), &shutdown);
+        println!("REACH busy wait sleep");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "busy_sleep_ignored_shutdown: slept {:?}",
+            started.elapsed()
+        );
+    }
 
     /// Only a materializer over the durable CRDT sets up or reports the kept
     /// prover-shard rows: a branch's, made per proposal, vote and attempt,
