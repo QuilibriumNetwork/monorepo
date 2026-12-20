@@ -724,6 +724,243 @@ fn global_execution_carries_the_frame_pomw_basis() {
     }
 }
 
+/// A finalized frame's deploy, its validation and execution each refused
+/// a busy proof worker twice, waits in place: the frame is applied, the
+/// deploy executed once, to the state an unrefused node reaches.
+#[test]
+fn a_busy_proof_worker_delays_a_finalized_frame_without_failing_it() {
+    let config = quil_execution::token_intrinsic::config::TokenConfiguration {
+        behavior: quil_execution::token_intrinsic::constants::DIVISIBLE as u32,
+        name: b"materializer busy token".to_vec(),
+        owner_public_key: vec![1; 32],
+        ..Default::default()
+    };
+    let app = quil_execution::token_intrinsic::materialize::token_deploy_domain(&config).unwrap();
+    let deploy = quil_execution::token_intrinsic::TokenDeploy {
+        config: config.to_canonical_bytes().unwrap(),
+        rdf_schema: Vec::new(),
+    };
+    let paid = PaidDeploy::new(&deploy);
+    let (fixture, genesis) = Fixture::paying(None, &paid);
+    let (expected, _) = Fixture::paying(None, &paid);
+    let busy = || {
+        quil_types::error::QuilError::ExecutionUnavailable(
+            quil_execution::token_intrinsic::PROOF_WORKER_BUSY.into(),
+        )
+    };
+    let executed = fixture.source.execution_manager.refuse_for_test(
+        "token",
+        vec![busy(), busy()],
+        vec![busy(), busy()],
+    );
+    let root = fixture
+        .source
+        .capture_execution_branch(limits())
+        .unwrap()
+        .prover_root()
+        .unwrap();
+    let mut input = frame(1, root);
+    input.requests[0] = paid.bundle(&fixture.source.hypergraph, genesis);
+    let result = fixture.source.materialize(&input);
+    println!("REACH busy proof worker");
+    let result = result.unwrap_or_else(|error| {
+        panic!("busy_stopped_the_frame: a busy proof worker failed frame 1: {error}")
+    });
+    assert_eq!(
+        (result.processed, result.skipped),
+        (1, 0),
+        "busy_skipped_the_deploy"
+    );
+    assert_eq!(
+        executed.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the deploy executed once"
+    );
+    assert_eq!(fixture.source.last_materialized_frame(), 1);
+    expected.source.materialize(&input).unwrap();
+    let metadata = quil_hypergraph::addressing::Location {
+        app_address: app,
+        data_address: [0xff; 32],
+    };
+    assert!(fixture
+        .source
+        .hypergraph
+        .get_vertex_data_checked(&metadata)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        fixture
+            .source
+            .hypergraph
+            .get_vertex_data_checked(&metadata)
+            .unwrap(),
+        expected
+            .source
+            .hypergraph
+            .get_vertex_data_checked(&metadata)
+            .unwrap()
+    );
+    assert_eq!(
+        fixture
+            .source
+            .hypergraph
+            .current_forest_phase_root(&app, 0)
+            .unwrap(),
+        expected
+            .source
+            .hypergraph
+            .current_forest_phase_root(&app, 0)
+            .unwrap()
+    );
+    assert_eq!(
+        fixture.source.hypergraph.total_size(),
+        expected.source.hypergraph.total_size()
+    );
+}
+
+/// Execution unavailable for another reason than a busy proof worker still
+/// fails the finalized frame, at once: only that refusal waits in place.
+#[test]
+fn an_unavailable_execution_other_than_busy_still_fails_the_frame() {
+    let config = quil_execution::token_intrinsic::config::TokenConfiguration {
+        behavior: quil_execution::token_intrinsic::constants::DIVISIBLE as u32,
+        name: b"materializer timeout token".to_vec(),
+        owner_public_key: vec![1; 32],
+        ..Default::default()
+    };
+    let deploy = quil_execution::token_intrinsic::TokenDeploy {
+        config: config.to_canonical_bytes().unwrap(),
+        rdf_schema: Vec::new(),
+    };
+    let paid = PaidDeploy::new(&deploy);
+    let (fixture, genesis) = Fixture::paying(None, &paid);
+    let executed = fixture.source.execution_manager.refuse_for_test(
+        "token",
+        Vec::new(),
+        vec![quil_types::error::QuilError::ExecutionUnavailable(
+            "token proof worker: Timeout".into(),
+        )],
+    );
+    let root = fixture
+        .source
+        .capture_execution_branch(limits())
+        .unwrap()
+        .prover_root()
+        .unwrap();
+    let mut input = frame(1, root);
+    input.requests[0] = paid.bundle(&fixture.source.hypergraph, genesis);
+    let result = fixture.source.materialize(&input);
+    println!("REACH unavailable execution");
+    assert!(
+        matches!(&result, Err(error) if error.to_string().contains("Timeout")),
+        "unavailable_retried: an unavailable execution did not fail the frame: {:?}",
+        result.map(|result| result.processed)
+    );
+    assert_eq!(
+        executed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the refused deploy was not executed"
+    );
+}
+
+/// Frame 1 holding a paid token deploy, whose token engine fails its first
+/// executions with `process`, and the deploys that engine handed on.
+fn refused_deploy(
+    name: &[u8],
+    process: Vec<quil_types::error::QuilError>,
+) -> (
+    Fixture,
+    quil_types::proto::global::GlobalFrame,
+    Arc<AtomicUsize>,
+) {
+    let config = quil_execution::token_intrinsic::config::TokenConfiguration {
+        behavior: quil_execution::token_intrinsic::constants::DIVISIBLE as u32,
+        name: name.to_vec(),
+        owner_public_key: vec![1; 32],
+        ..Default::default()
+    };
+    let deploy = quil_execution::token_intrinsic::TokenDeploy {
+        config: config.to_canonical_bytes().unwrap(),
+        rdf_schema: Vec::new(),
+    };
+    let paid = PaidDeploy::new(&deploy);
+    let (fixture, genesis) = Fixture::paying(None, &paid);
+    let executed = fixture
+        .source
+        .execution_manager
+        .refuse_for_test("token", Vec::new(), process);
+    let root = fixture
+        .source
+        .capture_execution_branch(limits())
+        .unwrap()
+        .prover_root()
+        .unwrap();
+    let mut input = frame(1, root);
+    input.requests[0] = paid.bundle(&fixture.source.hypergraph, genesis);
+    (fixture, input, executed)
+}
+
+fn busy() -> quil_types::error::QuilError {
+    quil_types::error::QuilError::ExecutionUnavailable(
+        quil_execution::token_intrinsic::PROOF_WORKER_BUSY.into(),
+    )
+}
+
+/// A busy wait that ends in an unavailable execution other than busy says
+/// the frame stops, not that GLOBAL execution goes on.
+#[test]
+fn a_busy_wait_ending_in_a_fatal_error_logs_that_the_frame_stops() {
+    let (fixture, input, _) = refused_deploy(
+        b"materializer busy then timeout token",
+        vec![
+            busy(),
+            quil_types::error::QuilError::ExecutionUnavailable(
+                "token proof worker: Timeout".into(),
+            ),
+        ],
+    );
+    let mut result = None;
+    let log = crate::frame_materializer::tests::logged(|| {
+        result = Some(fixture.source.materialize(&input));
+    });
+    println!("REACH busy then fatal");
+    assert!(
+        matches!(result, Some(Err(ref error)) if error.to_string().contains("Timeout")),
+        "the timeout fails the frame"
+    );
+    let ends: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("refusals=1 ") && !line.contains("retrying in place"))
+        .collect();
+    assert!(
+        ends.len() == 1 && ends[0].contains("the frame stops"),
+        "busy_end_misnamed: the busy wait's end line does not say the frame stops: {ends:?}"
+    );
+}
+
+/// A busy wait stops when the node shuts down: the frame fails with the
+/// busy refusal at once, its deploy not executed, for the next start.
+#[test]
+fn a_busy_wait_stops_at_shutdown() {
+    let (mut fixture, input, executed) = refused_deploy(
+        b"materializer busy at shutdown token",
+        vec![busy(), busy(), busy()],
+    );
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    fixture.source.shutdown = shutdown.clone();
+    shutdown.cancel();
+    let result = fixture.source.materialize(&input);
+    println!("REACH busy at shutdown");
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(quil_execution::token_intrinsic::is_proof_worker_busy),
+        "busy_wait_ignored_shutdown: a busy wait went on through shutdown: {:?}",
+        result.map(|result| result.processed)
+    );
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn capture_rejects_busy_opaque_foreign_and_inconsistent_sources() {
     let mut fixture = Fixture::new(None);

@@ -324,6 +324,8 @@ pub(crate) fn init(
                 archive_mode,
             )
             .with_eviction_registry(prover_registry.clone())
+            // A frame waiting for a busy proof worker stops at shutdown.
+            .with_shutdown(sup.token())
             .with_global_maintenance(quil_engine::frame_maintenance::GlobalMaintenance::new(
                 network,
                 config.engine.genesis_seed.clone(),

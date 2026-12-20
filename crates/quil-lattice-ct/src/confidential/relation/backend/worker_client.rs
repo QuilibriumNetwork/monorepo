@@ -21,6 +21,78 @@ pub enum ClientError {
     Process(WorkerError),
 }
 
+/// Which admission refused a verification busy ([`last_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// This process's slots ([`WorkerVerifier::with_concurrency`]).
+    LocalSlot,
+    /// The node-wide slots every node process shares
+    /// ([`WorkerVerifier::with_shared_admission`]).
+    SharedSlot,
+    /// The caller's memory admission ([`WorkerVerifier::with_memory_admission`]).
+    Memory,
+}
+
+/// A busy refusal: which admission refused and what held the slots then,
+/// telling slots held elsewhere apart from too few for this process's work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub admission: Admission,
+    /// Local slots this process's verifications held, the refused caller's
+    /// own included once it held one.
+    pub held_here: usize,
+    /// This process's slots; the node-wide admission has as many.
+    pub slots: usize,
+    /// Callers of this process waiting for a local slot.
+    pub waiting: usize,
+    /// How long the refused caller waited.
+    pub waited: Duration,
+    /// A background caller, which leaves the first node-wide slot free.
+    pub background: bool,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            held_here,
+            slots,
+            waiting,
+            ..
+        } = *self;
+        let waited_ms = self.waited.as_millis();
+        match self.admission {
+            Admission::LocalSlot => write!(
+                f,
+                "local slot: {held_here} of {slots} held by this process, {waiting} waiting, \
+                 refused after {waited_ms} ms"
+            ),
+            Admission::SharedSlot => write!(
+                f,
+                "node-wide slot: none of {slots} free to this caller, {held_here} held by this \
+                 process (the refused caller's included), the rest by other node processes, \
+                 refused after {waited_ms} ms{}",
+                if self.background {
+                    " (background: the first node-wide slot stays free)"
+                } else {
+                    ""
+                }
+            ),
+            Admission::Memory => write!(
+                f,
+                "memory admission: {held_here} of {slots} local slots held, \
+                 refused after {waited_ms} ms"
+            ),
+        }
+    }
+}
+
+static LAST_REFUSAL: Mutex<Option<Refusal>> = Mutex::new(None);
+
+/// The latest busy refusal in this process, of any caller.
+pub fn last_refusal() -> Option<Refusal> {
+    LAST_REFUSAL.lock().ok().and_then(|last| *last)
+}
+
 /// Slot time this process's verifications held, summed over slots, in
 /// microseconds, and the longest one since it was last taken
 /// ([`slot_busy_total`], [`take_longest_slot_hold`]).
@@ -511,20 +583,29 @@ impl WorkerVerifier {
         // holding no slot, local or node-wide, then takes them within a
         // fresh admission wait, so inline verifications meanwhile reach their
         // own memory admission rather than a slot it holds.
+        let started = Instant::now();
+        let refused = |admission| move |error| self.refused(error, admission, started);
         let memory_first = self.frame == FrameCheck::Queued;
         let mut memory = None;
         if memory_first {
-            memory = self.admit_memory(Instant::now() + self.admission_wait)?;
+            memory = self
+                .admit_memory(Instant::now() + self.admission_wait)
+                .map_err(refused(Admission::Memory))?;
         }
         let deadline = Instant::now() + self.admission_wait;
-        let _permit = self.acquire_local(deadline)?;
+        let _permit = self
+            .acquire_local(deadline)
+            .map_err(refused(Admission::LocalSlot))?;
         let _shared = self
             .shared_admission
             .as_deref()
             .map(|shared| acquire_shared_until(shared, deadline, self.background))
-            .transpose()?;
+            .transpose()
+            .map_err(refused(Admission::SharedSlot))?;
         if !memory_first {
-            memory = self.admit_memory(deadline)?;
+            memory = self
+                .admit_memory(deadline)
+                .map_err(refused(Admission::Memory))?;
         }
         let _memory = memory;
         let _held = SlotHeld(Instant::now());
@@ -545,6 +626,32 @@ impl WorkerVerifier {
             .as_ref()
             .map(|admit| admit(deadline, self.frame).ok_or(ClientError::Busy))
             .transpose()
+    }
+
+    /// Record a busy `error` as the latest refusal ([`last_refusal`]), with
+    /// `admission` and this process's slot use now; other errors pass.
+    fn refused(&self, error: ClientError, admission: Admission, started: Instant) -> ClientError {
+        if !matches!(error, ClientError::Busy) {
+            return error;
+        }
+        let (held_here, waiting) = self
+            .slots
+            .state
+            .lock()
+            .map(|state| (state.used, state.waiting.len()))
+            .unwrap_or_default();
+        let refusal = Refusal {
+            admission,
+            held_here,
+            slots: self.slots.max,
+            waiting,
+            waited: started.elapsed(),
+            background: self.background,
+        };
+        if let Ok(mut last) = LAST_REFUSAL.lock() {
+            *last = Some(refusal);
+        }
+        error
     }
 }
 
@@ -656,6 +763,53 @@ mod tests {
             assert_eq!(clone.slots.state.lock().unwrap().used, 0);
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A busy verification records which admission refused it and this
+    /// process's slot use: the local slot while one is held, then memory.
+    #[test]
+    fn a_busy_refusal_names_the_admission_that_refused() {
+        let client =
+            WorkerVerifier::new(std::env::current_exe().unwrap(), 1, Duration::from_secs(1))
+                .unwrap()
+                .with_memory_admission(Arc::new(|_, _| None));
+        let request = WorkerRequest {
+            network: [0; 32],
+            application: [0; 32],
+            limits: CompileLimits {
+                max_inputs: 1,
+                max_outputs: 1,
+                max_depth: 1,
+            },
+            submission_bytes: 0,
+            transaction: &[],
+        };
+        let held = client.acquire_local(Instant::now()).unwrap();
+        assert!(matches!(client.verify(&request), Err(ClientError::Busy)));
+        let refusal = last_refusal().expect("a refusal is recorded");
+        assert_eq!(
+            (
+                refusal.admission,
+                refusal.held_here,
+                refusal.slots,
+                refusal.waiting
+            ),
+            (Admission::LocalSlot, 1, 1, 0),
+            "refusal_misnamed: {refusal}"
+        );
+        assert!(
+            refusal.to_string().starts_with("local slot: 1 of 1"),
+            "{refusal}"
+        );
+        drop(held);
+        assert!(matches!(client.verify(&request), Err(ClientError::Busy)));
+        let refusal = last_refusal().expect("a refusal is recorded");
+        assert_eq!(
+            (refusal.admission, refusal.held_here),
+            (Admission::Memory, 1),
+            "refusal_misnamed: {refusal}"
+        );
+        assert_eq!(client.slots.state.lock().unwrap().used, 0);
     }
 
     #[test]
