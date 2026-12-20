@@ -596,3 +596,84 @@ impl quil_types::execution::ShardExecutionEngine for ContextRecorder {
         self.inner.get_capabilities()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Refusing engine
+// ---------------------------------------------------------------------------
+
+/// An engine that fails its first validations and executions with queued
+/// errors, then hands every message to the engine it wraps, counting the
+/// executions it handed on.
+pub struct Refuser {
+    pub inner: Box<dyn quil_types::execution::ShardExecutionEngine>,
+    pub validate: std::sync::Mutex<std::collections::VecDeque<QuilError>>,
+    pub process: std::sync::Mutex<std::collections::VecDeque<QuilError>>,
+    pub processed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl quil_types::execution::ShardExecutionEngine for Refuser {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.inner.as_any()
+    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        self.inner.as_any_mut()
+    }
+    fn get_name(&self) -> &str {
+        self.inner.get_name()
+    }
+    fn validate_message(&self, frame: u64, address: &[u8], message: &[u8]) -> Result<()> {
+        if let Some(error) = self.validate.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        self.inner.validate_message(frame, address, message)
+    }
+    fn process_message(
+        &self,
+        frame: u64,
+        fee: &BigInt,
+        address: &[u8],
+        message: &[u8],
+    ) -> Result<quil_types::execution::ProcessMessageResult> {
+        if let Some(error) = self.process.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        self.processed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.process_message(frame, fee, address, message)
+    }
+    fn process_message_with_context(
+        &self,
+        context: quil_types::execution::FrameExecutionContext,
+        fee: &BigInt,
+        address: &[u8],
+        message: &[u8],
+    ) -> Result<quil_types::execution::ProcessMessageResult> {
+        if let Some(error) = self.process.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        self.processed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .process_message_with_context(context, fee, address, message)
+    }
+    fn prove(
+        &self,
+        address: &[u8],
+        frame: u64,
+        message: &[u8],
+    ) -> Result<proto::global::MessageRequest> {
+        self.inner.prove(address, frame, message)
+    }
+    fn lock(&self, frame: u64, address: &[u8], message: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.inner.lock(frame, address, message)
+    }
+    fn unlock(&self) -> Result<()> {
+        self.inner.unlock()
+    }
+    fn get_cost(&self, message: &[u8]) -> Result<BigInt> {
+        self.inner.get_cost(message)
+    }
+    fn get_capabilities(&self) -> Vec<proto::node::Capability> {
+        self.inner.get_capabilities()
+    }
+}

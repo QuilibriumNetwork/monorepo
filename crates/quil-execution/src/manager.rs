@@ -1862,6 +1862,31 @@ impl ExecutionEngineManager {
         seen
     }
 
+    /// Wraps the engine `name` so its first validations fail with
+    /// `validate` and its first executions with `process`, in order; it
+    /// then hands messages on, counting the executions it handed on.
+    #[cfg(any(test, feature = "testing-stubs"))]
+    pub fn refuse_for_test(
+        &self,
+        name: &str,
+        validate: Vec<QuilError>,
+        process: Vec<QuilError>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let processed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut engines = self.engines.write().unwrap();
+        let inner = engines.remove(name).expect("a registered engine");
+        engines.insert(
+            name.into(),
+            Box::new(crate::testing::Refuser {
+                inner,
+                validate: std::sync::Mutex::new(validate.into()),
+                process: std::sync::Mutex::new(process.into()),
+                processed: processed.clone(),
+            }),
+        );
+        processed
+    }
+
     /// Shard metadata bound to this manager's execution state.
     pub fn shards_store(&self) -> Option<Arc<dyn quil_types::store::ShardsStore>> {
         self.shards_store.clone()
