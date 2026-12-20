@@ -2085,6 +2085,13 @@ fn a_prefunded_listing_says_when_consumption_is_unknown() {
             && line.contains("--read-rpc"),
         "an unknown consumption was not listed as unknown: {line}"
     );
+    let line = prefunded_line(&entry, &Consumption::Written("visible reads".into()));
+    assert!(
+        line.contains("unclaimed; a vertex is written")
+            && line.contains("(visible reads)")
+            && line.contains("token settlement-claim"),
+        "a written marker was not listed as kept: {line}"
+    );
     assert_eq!(
         prefunded_line(&entry, &Consumption::NotConsumed),
         format!(

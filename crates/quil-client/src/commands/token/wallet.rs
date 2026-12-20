@@ -6044,12 +6044,67 @@ enum Consumption {
     NotConsumed,
     /// The read failed or the node did not say; why.
     Unknown(String),
+    /// A vertex is written at the marker's address, but nodes may still
+    /// judge a claim by the visible read, which a removed vertex escapes, and
+    /// the read does not say whether it was removed; why they may.
+    Written(String),
 }
 
 /// Whether `destination` has already consumed `receipt`, read from the
-/// destination application's own tree.
+/// destination application's own tree, by the rule the network's nodes judge
+/// a claim by now ([`marker_read_now`]).
 #[cfg(feature = "native-proof")]
 async fn settlement_consumption(
+    tc: &TokenCtx,
+    destination: &[u8; 32],
+    receipt: &[u8; 32],
+) -> Consumption {
+    match settlement_marker(tc, destination, receipt).await {
+        Consumption::Consumed => match marker_read_now(tc).await {
+            Ok(true) => Consumption::Consumed,
+            Ok(false) => {
+                Consumption::Written("this network's nodes still read only visible markers".into())
+            }
+            Err(reason) => Consumption::Written(format!(
+                "whether this network's nodes read removed markers is unknown ({reason})"
+            )),
+        },
+        read => read,
+    }
+}
+
+/// Whether a claim the network's nodes judge now looks its consumption
+/// marker up among the written vertices, a removed one included: from
+/// [`settlement_claim::marker_read_frame`] on. Mainnet sets no such frame
+/// yet, so it asks the node nothing; a test network that names one
+/// (`QUIL_MARKER_READ_FRAME`, as its nodes do) costs one `GetNodeInfo`.
+///
+/// [`settlement_claim::marker_read_frame`]: quil_execution::token_intrinsic::settlement_claim::marker_read_frame
+#[cfg(feature = "native-proof")]
+async fn marker_read_now(tc: &TokenCtx) -> Result<bool, String> {
+    use quil_execution::token_intrinsic::settlement_claim;
+    settlement_claim::init_marker_read_frame(tc.node_config.p2p.network);
+    match settlement_claim::marker_read_frame() {
+        u64::MAX => Ok(false),
+        0 => Ok(true),
+        from => {
+            let mut client = tc.connect().await.map_err(|e| format!("{e:#}"))?;
+            let head = client
+                .get_node_info(quil_types::proto::node::GetNodeInfoRequest::default())
+                .await
+                .map_err(|status| status.message().to_string())?
+                .into_inner()
+                .last_global_head_frame;
+            Ok(head >= from)
+        }
+    }
+}
+
+/// Whether a vertex is written at `receipt`'s consumption marker in
+/// `destination`, read from that application's own tree: the node's raw read
+/// finds one even if it was removed.
+#[cfg(feature = "native-proof")]
+async fn settlement_marker(
     tc: &TokenCtx,
     destination: &[u8; 32],
     receipt: &[u8; 32],
@@ -6166,6 +6221,13 @@ async fn take_prefunded(
                     return Ok(Some(PrefundedSettlement { used: now, ..entry }));
                 }
             }
+            Consumption::Written(reason) => println!(
+                "Pre-funded settlement {} not reused: a vertex is written at its consumption \
+                 marker in {}, and a node accepts its claim only if that vertex was removed \
+                 ({reason}).",
+                hex::encode(entry.receipt),
+                hex::encode(destination)
+            ),
             Consumption::Unknown(reason) => {
                 println!(
                     "Whether {} already consumed pre-funded settlement {} is unknown ({reason}); \
@@ -6272,6 +6334,11 @@ fn prefunded_line(entry: &PrefundedSettlement, consumption: &Consumption) -> Str
         Consumption::Unknown(reason) => format!(
             "{claimed}, but whether {destination} consumed it is unknown ({reason}): read through \
              a node serving that application, or an archive (--read-rpc), and list again"
+        ),
+        Consumption::Written(reason) => format!(
+            "{claimed}; a vertex is written at its consumption marker, so payments do not \
+             reuse it, but it is kept: a node accepts its claim if that vertex was removed \
+             ({reason}). Claim it by hand with `token settlement-claim` to try"
         ),
         _ => claimed.to_string(),
     };
