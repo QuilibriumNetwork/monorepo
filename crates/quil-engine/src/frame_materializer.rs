@@ -3724,16 +3724,21 @@ impl FrameMaterializer {
     /// Name `holder` as holding this materializer's frame lock at GLOBAL
     /// frame `frame` until the returned guard drops, for the lines that wait
     /// behind it. Taken after the lock, so it drops before the lock does.
+    /// None for a tentative branch's materializer: its lock is its own, not
+    /// the canonical one those lines wait behind, and it runs inside atomic
+    /// publication or a lease, which are named already.
     pub(crate) fn name_frame_lock(
         &self,
         holder: &'static str,
         frame: u64,
     ) -> Option<quil_types::global_execution::Holding> {
-        Some(quil_types::global_execution::hold(
-            quil_types::global_execution::Hold::FrameLock,
-            holder,
-            frame,
-        ))
+        (!self.tentative_execution).then(|| {
+            quil_types::global_execution::hold(
+                quil_types::global_execution::Hold::FrameLock,
+                holder,
+                frame,
+            )
+        })
     }
 }
 
