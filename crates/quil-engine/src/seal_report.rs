@@ -5,8 +5,9 @@
 //! did not seal (2026-11-16).
 //!
 //! The seal's job notes what refused it or that it sent the seal part
-//! ([`note_refusal`], [`note_published`]), the label store what disk it
-//! lacked ([`note_disk_short`]); the engines note the GLOBAL frames that
+//! ([`note_refusal`], [`note_published`]) and how long it waited for
+//! memory ([`note_memory_wait`]), the label store what disk it lacked
+//! ([`note_disk_short`]); the engines note the GLOBAL frames that
 //! show this process is live ([`note_live`], [`note_head`]) and the
 //! seat's engine concludes the epoch once ([`due`], [`conclude`]): at
 //! once for a sealed registration, else [`CONCLUDE_HOLD`] after this
@@ -36,6 +37,9 @@ pub enum Reason {
     SealedLate,
     Undelivered,
     Restarted,
+    /// The seal's job waited for memory and neither sent nor was refused
+    /// a seal ([`Notes::note_memory_wait`]).
+    MemoryWait,
     Other,
 }
 
@@ -73,6 +77,7 @@ impl Reason {
             Reason::SealedLate => "sealed after the epoch began",
             Reason::Undelivered => "undelivered",
             Reason::Restarted => "node restarted since the send",
+            Reason::MemoryWait => "waited for memory",
             Reason::Other => "other",
         }
     }
@@ -119,6 +124,14 @@ impl Reason {
                 "the previous run's 'storage epoch proof part prepared' lines and the master's \
                  'storage epoch proof undelivered' errors: this run began after the seal's send \
                  window opened, so it cannot tell whether the seal was sent"
+            }
+            Reason::MemoryWait => {
+                "the 'storage job waits to start' lines naming this seal_epoch and filter: the \
+                 seal's job waited memory_wait_secs for memory (summed over its reservations, \
+                 side by side ones each) and sent no seal in its window; \
+                 memory_covered_looks counts looks at which this host had the request available \
+                 while the jobs' reservations, slots or order held it, memory_short_looks those \
+                 at which it had less available than the request"
             }
             Reason::Other => "the 'storage seal part not prepared' warnings for the error",
         }
@@ -203,6 +216,8 @@ pub struct SealLine {
     /// refused them room for an epoch whose registration is missing.
     pub needed_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
+    /// The seal job's waits for memory this epoch ([`MemoryWait`]).
+    pub memory: Option<MemoryWait>,
     pub sealed_at: Option<u64>,
     /// This member holds the seat: unsealed, it forgoes the epoch's
     /// storage reward.
@@ -260,6 +275,17 @@ impl fmt::Display for SealLine {
                 None => write!(f, " free_bytes=unknown")?,
             }
         }
+        if let Some(memory) = &self.memory {
+            write!(
+                f,
+                " memory_waits={} memory_wait_secs={} memory_covered_looks={} \
+                 memory_short_looks={}",
+                memory.waits,
+                memory.waited.as_secs(),
+                memory.covered_looks,
+                memory.short_looks
+            )?;
+        }
         if self.refusals > 0 {
             write!(f, " refusals={}", self.refusals)?;
         }
@@ -268,6 +294,20 @@ impl fmt::Display for SealLine {
         }
         write!(f, " check=\"{}\"", self.check())
     }
+}
+
+/// A seal job's waits for memory in one epoch, by its reservations
+/// (`storage_jobs::Admission`), each look at the host's memory while one
+/// waits counted by whether what was available covered the request: then
+/// the jobs' reservations, slots or order held it, else the host had less
+/// available than asked. A wait with no look yet counts in neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryWait {
+    pub waits: u32,
+    /// Summed over its reservations, side by side ones each.
+    pub waited: Duration,
+    pub covered_looks: u64,
+    pub short_looks: u64,
 }
 
 /// What this process saw refuse or send seals, by seat and epoch, which
@@ -279,6 +319,7 @@ pub struct Notes {
     refusals: BTreeMap<(Vec<u8>, u64), (u32, Reason, String)>,
     disk: BTreeMap<u64, (u64, Option<u64>)>,
     published: BTreeSet<(Vec<u8>, u64)>,
+    memory: BTreeMap<(Vec<u8>, u64), MemoryWait>,
     concluded: BTreeSet<(Vec<u8>, u64)>,
     /// By epoch, this process's first check of a frame past the epoch's
     /// first, on any path ([`Self::due`]).
@@ -322,6 +363,30 @@ impl Notes {
 
     pub fn note_published(&mut self, filter: &[u8], epoch: u64) {
         self.published.insert((filter.to_vec(), epoch));
+    }
+
+    /// The seal job for `filter`'s registration of `epoch` waited
+    /// `waited` more for memory, as one more wait if `start`; `short_of_memory`
+    /// whether the look taken meanwhile found less available than the
+    /// request, `None` with no look ([`MemoryWait`]).
+    pub fn note_memory_wait(
+        &mut self,
+        filter: &[u8],
+        epoch: u64,
+        start: bool,
+        waited: Duration,
+        short_of_memory: Option<bool>,
+    ) {
+        let wait = self.memory.entry((filter.to_vec(), epoch)).or_default();
+        if start {
+            wait.waits = wait.waits.saturating_add(1);
+        }
+        wait.waited = wait.waited.saturating_add(waited);
+        match short_of_memory {
+            Some(true) => wait.short_looks = wait.short_looks.saturating_add(1),
+            Some(false) => wait.covered_looks = wait.covered_looks.saturating_add(1),
+            None => {}
+        }
     }
 
     /// A GLOBAL frame received as GLOBAL produced it. The first bounds
@@ -405,6 +470,8 @@ impl Notes {
         self.refusals.retain(|(_, e), _| *e >= floor);
         let published = self.published.remove(&(filter.to_vec(), epoch));
         self.published.retain(|(_, e)| *e >= floor);
+        let memory = self.memory.remove(&(filter.to_vec(), epoch));
+        self.memory.retain(|(_, e), _| *e >= floor);
         let registered = slot.filter(|slot| slot.has_leaves);
         // Begun after the first frame a seal could be sent in, this process
         // may have missed a send by the one before it.
@@ -425,6 +492,9 @@ impl Notes {
             (Some(_), None, None) if restarted => (Outcome::Unknown, Some(Reason::Restarted)),
             (None, _, None) if disk.is_some() => (Outcome::NotAttempted, Some(Reason::DiskShort)),
             (None, _, None) => (Outcome::NotAttempted, Some(Reason::NotRegistered)),
+            (Some(_), None, None) if memory.is_some() => {
+                (Outcome::NotAttempted, Some(Reason::MemoryWait))
+            }
             (Some(_), None, None) => (Outcome::NotAttempted, Some(Reason::Other)),
         };
         let disk = disk.filter(|_| reason == Some(Reason::DiskShort));
@@ -437,6 +507,7 @@ impl Notes {
             error: refused.map(|(_, _, error)| error),
             needed_bytes: disk.map(|(needed, _)| needed),
             free_bytes: disk.and_then(|(_, free)| free),
+            memory,
             sealed_at,
             held: held || registered.is_some(),
             watching_from: self.watching_from,
@@ -450,6 +521,7 @@ fn notes() -> std::sync::MutexGuard<'static, Notes> {
         refusals: BTreeMap::new(),
         disk: BTreeMap::new(),
         published: BTreeSet::new(),
+        memory: BTreeMap::new(),
         concluded: BTreeSet::new(),
         past_end: BTreeMap::new(),
         first_head: None,
@@ -472,6 +544,25 @@ pub fn note_disk_short(epoch: u64, needed: u64, free: Option<u64>) {
 /// The seal part for `filter`'s registration of `epoch` went to the master.
 pub fn note_published(filter: &[u8], epoch: u64) {
     notes().note_published(filter, epoch);
+}
+
+/// The seal job for `filter`'s registration of `epoch` waited for memory
+/// ([`Notes::note_memory_wait`]).
+pub fn note_memory_wait(
+    filter: &[u8],
+    epoch: u64,
+    start: bool,
+    waited: Duration,
+    short_of_memory: Option<bool>,
+) {
+    notes().note_memory_wait(filter, epoch, start, waited, short_of_memory);
+}
+
+/// The memory waits noted for `filter`'s seal of `epoch`, not yet
+/// concluded.
+#[cfg(test)]
+pub(crate) fn memory_wait(filter: &[u8], epoch: u64) -> Option<MemoryWait> {
+    notes().memory.get(&(filter.to_vec(), epoch)).copied()
 }
 
 /// An engine received GLOBAL `frame` as GLOBAL produced it
@@ -810,6 +901,57 @@ mod tests {
             (Outcome::Refused, Some(Reason::Other), 1)
         );
         assert!(line.check().contains(REFUSAL_WARNING));
+        println!("seal-report reached: {line}");
+    }
+
+    /// A seal whose job waited for memory and neither sent nor was refused
+    /// a seal names the wait and both shares of its looks, not an untried
+    /// seal; a refused one keeps its refusal and still shows the wait.
+    #[test]
+    fn a_seal_that_waited_for_memory_names_the_wait() {
+        let mut notes = watching(550);
+        notes.note_memory_wait(&[0xab], 7, true, Duration::ZERO, None);
+        notes.note_memory_wait(&[0xab], 7, false, Duration::from_millis(2_500), Some(false));
+        notes.note_memory_wait(&[0xab], 7, false, Duration::from_millis(2_500), Some(true));
+        notes.note_memory_wait(&[0xab], 7, true, Duration::ZERO, None);
+        notes.note_memory_wait(&[0xab], 7, false, Duration::from_secs(5), Some(true));
+        let line = notes.ended(&[0xab], Some(UNSEALED), true).unwrap();
+        assert_eq!(
+            (line.outcome, line.reason),
+            (Outcome::NotAttempted, Some(Reason::MemoryWait)),
+            "memory_wait_not_named: {line}"
+        );
+        assert!(line.warns());
+        assert_eq!(
+            line.to_string(),
+            format!(
+                "epoch=7 filter=ab outcome=not attempted held=true watching_from=550 \
+                 held_secs=600 reason=\"waited for memory\" memory_waits=2 \
+                 memory_wait_secs=10 memory_covered_looks=1 memory_short_looks=2 check=\"{}\"",
+                Reason::MemoryWait.check()
+            )
+        );
+        assert!(
+            !line.check().contains("no seal attempt"),
+            "{}",
+            line.check()
+        );
+        // Another epoch's wait is not this one's.
+        notes.note_memory_wait(&[0xcd], 8, true, Duration::ZERO, None);
+        let line = notes.ended(&[0xcd], Some(UNSEALED), true).unwrap();
+        assert_eq!(
+            (line.reason, line.memory),
+            (Some(Reason::Other), None),
+            "{line}"
+        );
+        notes.note_memory_wait(&[0xef], 7, true, Duration::from_secs(3), Some(true));
+        notes.note_refusal(&[0xef], 7, &window_closed(5));
+        let line = notes.ended(&[0xef], Some(UNSEALED), true).unwrap();
+        assert_eq!(
+            (line.outcome, line.reason, line.memory.map(|m| m.waits)),
+            (Outcome::Refused, Some(Reason::WindowClosed), Some(1)),
+            "{line}"
+        );
         println!("seal-report reached: {line}");
     }
 

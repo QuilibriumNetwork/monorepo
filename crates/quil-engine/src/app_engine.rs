@@ -4968,6 +4968,10 @@ impl StorageEpochCheck {
                     retract();
                     return Ok(());
                 }
+                // Its waits for memory are the seal's line's
+                // (`seal_report::Reason::MemoryWait`).
+                let _seal = (seals && seal.is_some())
+                    .then(|| crate::storage_jobs::name_seal(&filter, epoch + 2));
                 let started = std::time::Instant::now();
                 let (mut seat, reused) = unwound(|| {
                     crate::storage_epoch_batch::prepare_reusing(
