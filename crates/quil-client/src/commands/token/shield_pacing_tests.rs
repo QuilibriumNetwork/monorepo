@@ -681,20 +681,86 @@ async fn shield_pacing_gives_up_on_an_unreadable_node_while_waiting_for_inclusio
     );
 }
 
-/// Reads that fail for less than the give-up time and then answer resume
-/// the run; an answer starts the count again, so a second outage as long
-/// does not end it either.
+/// Reads that fail for less than the give-up time and then answer for the
+/// recovery time resume the run; the resume clears the count, so a second
+/// outage in a later pause, which with the first would pass the give-up
+/// time, does not end it either.
 #[tokio::test]
 async fn shield_pacing_resumes_when_an_unreadable_node_answers_again() {
     let mut io = Fake::healthy(|_| Some(30));
-    let second = START + 1_730..START + 3_430;
+    // Batch 1 goes out after the first outage (1,695 s unread) and its
+    // recovery, at about START + 2,310; the second outage (1,545 s unread)
+    // starts as it is included, before batch 2's proof.
+    let second = START + 2_330..START + 3_900;
     let back = second.end;
     io.unreadable = Box::new(move |t| t < START + 1_700 || second.contains(&t));
-    run(&mut io, 1, pacing(0))
+    run(&mut io, 2, pacing(0))
         .await
-        .expect("a node answering again within the give-up time resumes the run");
-    assert_eq!(io.submits.len(), 1);
-    assert!(io.submits[0].1 >= back + RECOVERY_SECS, "{:?}", io.submits);
+        .expect("a held recovery clears the unreadable count");
+    assert_eq!(io.submits.len(), 2, "{:?}", io.submits);
+    assert!(
+        io.submits[0].1 >= START + 1_700 + RECOVERY_SECS,
+        "{:?}",
+        io.submits
+    );
+    assert!(io.submits[1].1 >= back + RECOVERY_SECS, "{:?}", io.submits);
+}
+
+/// Whether a read at `t` fails on a node that answers one read in every
+/// 29 min from `from` on: each answer comes before the give-up time, and
+/// the failures after it break each recovery.
+fn flapping(from: u64) -> impl Fn(u64) -> bool {
+    move |t| t >= from && !(1_700..1_715).contains(&((t - from) % 1_740))
+}
+
+/// A node that answers one read now and then, never for the recovery time,
+/// ends the run before its submission once its judgement has been
+/// unreadable for the give-up time over the pause: an answer does not
+/// start the count again.
+#[tokio::test]
+async fn shield_pacing_gives_up_on_a_flapping_node_before_submitting() {
+    let mut io = Fake::healthy(|_| Some(30));
+    io.unreadable = Box::new(flapping(START));
+    let error = run(&mut io, 2, pacing(0)).await.unwrap_err().to_string();
+    assert!(io.submits.is_empty(), "{:?}", io.submits);
+    for part in [
+        "batch 1/2: this node's GLOBAL judgement could not be read for",
+        "in all over a",
+        "(connection refused)",
+        "nothing was spent",
+    ] {
+        assert!(error.contains(part), "{part:?} missing: {error}");
+    }
+    // One answer at about START + 1,710, before the give-up time.
+    let waited = io.now - START;
+    assert!(
+        (GIVE_UP..GIVE_UP + 4 * POLL_SECS).contains(&waited),
+        "{waited}"
+    );
+}
+
+/// The same flapping node while a submitted batch waits for inclusion ends
+/// the wait after the give-up time over the pause.
+#[tokio::test]
+async fn shield_pacing_gives_up_on_a_flapping_node_while_waiting_for_inclusion() {
+    let mut io = Fake::healthy(|_| None);
+    // Submitted at START + 150; the node flaps from START + 200.
+    let silent = START + 200;
+    io.unreadable = Box::new(flapping(silent));
+    let error = run(&mut io, 2, pacing(0)).await.unwrap_err().to_string();
+    assert_eq!(io.submits.len(), 1, "{:?}", io.submits);
+    for part in [
+        "batch 1/2: submitted, but this node's GLOBAL judgement could not be read for",
+        "in all over a",
+        "may still land",
+    ] {
+        assert!(error.contains(part), "{part:?} missing: {error}");
+    }
+    let waited = io.now - silent;
+    assert!(
+        (GIVE_UP..GIVE_UP + 4 * POLL_SECS).contains(&waited),
+        "{waited}"
+    );
 }
 
 #[test]
