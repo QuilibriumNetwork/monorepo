@@ -701,17 +701,19 @@ mod tests {
         else {
             panic!("{reports:?}");
         };
+        // Matched by its frame: the registry is process-wide, and a test
+        // running beside this one in the same process may hold too.
+        let ours = "frame lock held by execution in place at GLOBAL frame 1257120 for ";
         assert!(
-            global_execution
-                .starts_with("frame lock held by execution in place at GLOBAL frame 1257120 for "),
+            global_execution.contains(ours),
             "the warn names the frame lock's holder, frame and age: {global_execution:?}"
         );
         let line = headline(&reports[0]);
         assert!(
             line.starts_with(
                 "master task blocked: message loop / inbound peer info has not returned for 60s; \
-                 GLOBAL execution frame lock held by execution in place at GLOBAL frame 1257120 for "
-            ),
+                 GLOBAL execution "
+            ) && line.contains(ours),
             "the headline names it too: {line}"
         );
         drop(held);
@@ -722,6 +724,9 @@ mod tests {
         else {
             panic!("{reports:?}");
         };
-        assert_eq!(global_execution, "", "a released hold is not named");
+        assert!(
+            !global_execution.contains("GLOBAL frame 1257120 "),
+            "a released hold is not named: {global_execution:?}"
+        );
     }
 }
