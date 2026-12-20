@@ -906,7 +906,9 @@ impl CoordinatedDb {
             db: ManuallyDrop::new(db),
             writes: Mutex::new(WriteLedger {
                 projection: None,
-                projection_failures: crate::LogBound::default(),
+                projection_failures: crate::LogBound::new(
+                    "state writes committed without their local feed records",
+                ),
                 general: WriteStamp::at(general),
                 disjoint: BTreeMap::new(),
                 // Nothing written before the watch is known to be unwatched.

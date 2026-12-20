@@ -2044,7 +2044,10 @@ fn a_write_past_the_coin_event_limit_rotates_the_feed_and_says_so() {
         1,
         "COIN-LIMIT-LINE: one line for writes past the event limit: {lines:?}"
     );
-    assert!(lines[0].contains("rescans once"), "{lines:?}");
+    assert!(
+        lines[0].contains("rescans once") && lines[0].contains("reason=\"event-limit\""),
+        "{lines:?}"
+    );
     for address in 0..=ROWS_UNDER_THE_EVENT_LIMIT {
         assert!(db.get(row(1, address as u8, 2)).unwrap().is_some());
     }

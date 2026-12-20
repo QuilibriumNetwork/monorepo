@@ -31,10 +31,11 @@ const EVENTS_END: &[u8] = b"quil/local/coin-changes/v1/events0";
 const MAX_LOG_BYTES: usize = 64 << 20;
 const MAX_RECORD_BYTES: usize = 64 << 10;
 const MAX_EXAMINED: usize = 1024;
-/// Events of one write, one row each. A frame commits in one write, and a
-/// write past this resets every cursor of the store, whatever application it
-/// reads: above the 1024 coins of over 11 KB that the 64 operations an
-/// application shard relays in a frame create at 16 outputs each.
+/// Events of one write, one row each. Nothing keeps a write under it: the
+/// 1024 coins of about 11 KB that 64 operations at 16 outputs create fit, but
+/// about 1,500 such coins do not, as in a GLOBAL write holding several busy
+/// shards' frames. A write past it records no event and resets every
+/// cursor of the store once, whatever application it reads, with one line.
 const MAX_BATCH_EVENT_BYTES: usize = 16 << 20;
 /// The oldest events one write may drop. An event is larger than the
 /// smallest row recorded, so this many make room for any write.
@@ -618,10 +619,29 @@ pub fn read_page(
     })
 }
 
-#[derive(Default)]
 struct CoinProjection {
-    /// Bounds the lines of writes past [`MAX_BATCH_EVENT_BYTES`].
-    work_limits: LogBound,
+    /// Bounds the lines of writes that reset every cursor unasked.
+    unasked_resets: LogBound,
+}
+
+impl Default for CoinProjection {
+    fn default() -> Self {
+        Self {
+            unasked_resets: LogBound::new("coin feed resets of every wallet"),
+        }
+    }
+}
+
+/// Why a write reset every cursor of the coin feed though nothing asked it to.
+#[derive(Clone, Copy)]
+enum UnaskedReset {
+    /// Its coin rows' events passed [`MAX_BATCH_EVENT_BYTES`].
+    EventLimit { rows: usize, event_bytes: usize },
+    /// It held a possible coin larger than [`MAX_RECORD_BYTES`].
+    OversizeRecord { record_bytes: usize },
+    /// Its installation requests were malformed or past
+    /// [`MAX_INSTALL_SCOPES`].
+    InstallOverrun,
 }
 
 struct Candidate<'a> {
@@ -644,7 +664,7 @@ impl LocalBatchProjection for CoinProjection {
         let mut candidates = BTreeMap::<Vec<u8>, Candidate<'_>>::new();
         let mut reset = false;
         let mut overflow = false;
-        let mut work_limit = None;
+        let mut unasked = None::<UnaskedReset>;
         let mut bytes = 0usize;
         let mut order = 0u32;
         let mut install_requests = BTreeMap::<Vec<u8>, bool>::new();
@@ -705,6 +725,7 @@ impl LocalBatchProjection for CoinProjection {
                             overflow = true;
                             install_overrun = true;
                             unknown_installation = true;
+                            unasked.get_or_insert(UnaskedReset::InstallOverrun);
                         } else if install_requests.len() >= MAX_INSTALL_SCOPES as usize
                             && !install_requests.contains_key(scope)
                         {
@@ -712,6 +733,7 @@ impl LocalBatchProjection for CoinProjection {
                             overflow = true;
                             install_overrun = true;
                             pending_left = true;
+                            unasked.get_or_insert(UnaskedReset::InstallOverrun);
                         } else {
                             install_requests.insert(scope.to_vec(), value == [1]);
                         }
@@ -732,6 +754,9 @@ impl LocalBatchProjection for CoinProjection {
                         if value.len() > MAX_RECORD_BYTES {
                             if is_possible_coin(value) {
                                 overflow = true;
+                                unasked.get_or_insert(UnaskedReset::OversizeRecord {
+                                    record_bytes: value.len(),
+                                });
                             }
                             return;
                         }
@@ -740,7 +765,10 @@ impl LocalBatchProjection for CoinProjection {
                         }
                         bytes = bytes.saturating_add(event_bytes(value.len()));
                         if bytes > MAX_BATCH_EVENT_BYTES {
-                            work_limit = Some((candidates.len() + 1, bytes));
+                            unasked.get_or_insert(UnaskedReset::EventLimit {
+                                rows: candidates.len() + 1,
+                                event_bytes: bytes,
+                            });
                             overflow = true;
                             candidates.clear();
                             return;
@@ -779,22 +807,6 @@ impl LocalBatchProjection for CoinProjection {
             // and invalidate the journal so recovery can replay it.
             return Err("unlistable coin journal input".into());
         }
-        // Past the limit the write takes the overflow rotation below: every
-        // cursor resets once, and the new epoch is readable at once.
-        if let Some((rows, event_bytes)) = work_limit {
-            if let Some(held_back) = self.work_limits.admit() {
-                tracing::warn!(
-                    rows,
-                    event_bytes,
-                    limit_bytes = MAX_BATCH_EVENT_BYTES,
-                    write_bytes = batch.len(),
-                    held_back,
-                    "One state write held more coin rows than the coin feed records \
-                     per write; every wallet's feed resets and rescans once, missing \
-                     no coin. Nothing to do"
-                );
-            }
-        }
         if candidates.is_empty()
             && install_requests.is_empty()
             && !reset
@@ -830,6 +842,7 @@ impl LocalBatchProjection for CoinProjection {
                     // Keep the request while all tracked scope slots are occupied.
                     install_overrun = true;
                     pending_left = true;
+                    unasked.get_or_insert(UnaskedReset::InstallOverrun);
                     continue;
                 } else {
                     reset = true;
@@ -853,6 +866,36 @@ impl LocalBatchProjection for CoinProjection {
                 output.delete(target)?;
             }
             output.delete([INSTALL_REQUESTS, &scope].concat())?;
+        }
+        // Such a write takes the overflow rotation below: every cursor resets
+        // once, and the new epoch is readable once no installation is untracked.
+        if let Some(cause) = unasked {
+            if let Some(held_back) = self.unasked_resets.admit() {
+                let (reason, rows, event_bytes, record_bytes) = match cause {
+                    UnaskedReset::EventLimit { rows, event_bytes } => {
+                        ("event-limit", rows, event_bytes, 0)
+                    }
+                    UnaskedReset::OversizeRecord { record_bytes } => {
+                        ("oversize-record", 0, 0, record_bytes)
+                    }
+                    UnaskedReset::InstallOverrun => ("install-overrun", 0, 0, 0),
+                };
+                tracing::warn!(
+                    reason,
+                    rows,
+                    event_bytes,
+                    limit_bytes = MAX_BATCH_EVENT_BYTES,
+                    record_bytes,
+                    record_limit_bytes = MAX_RECORD_BYTES,
+                    write_bytes = batch.len(),
+                    held_back,
+                    "One state write reset every wallet's coin feed: more coin rows \
+                     than it records per write (event-limit), a coin too large to \
+                     record (oversize-record), or installation requests it cannot \
+                     track (install-overrun). Each feed rescans once, missing no \
+                     coin. Nothing to do unless this repeats every minute"
+                );
+            }
         }
         if installing != previous_installing || (installing == 0 && had_installed_count) {
             if installing == 0 {

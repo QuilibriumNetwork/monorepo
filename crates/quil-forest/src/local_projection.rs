@@ -4,8 +4,8 @@
 //! execution candidate. Its output cannot write outside its own namespace.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use rocksdb::{WriteBatch, DB};
 
@@ -163,30 +163,92 @@ impl LocalProjectionBatch {
 }
 
 /// Lets out at most one line a minute of a condition that can recur at every
-/// write, counting the lines it held back.
-#[derive(Default)]
-pub struct LogBound {
-    /// Milliseconds after [`LogBound::now`]'s first call, plus one, of the
-    /// last line; zero before the first.
+/// write, counting the lines it held back. Lines still held when their minute
+/// closes go out as one summary line within the next minute, or when the
+/// bound is dropped, so no repeat goes uncounted.
+pub struct LogBound(Arc<Bound>);
+
+struct Bound {
+    /// The condition, as the summary line names it.
+    what: &'static str,
+    /// Milliseconds after [`now`]'s first call, plus one, of the last line;
+    /// zero before the first.
     last: AtomicU64,
     held: AtomicU64,
 }
 
-impl LogBound {
-    const EVERY_MS: u64 = 60_000;
+const EVERY_MS: u64 = 60_000;
 
-    fn now() -> u64 {
-        static START: OnceLock<Instant> = OnceLock::new();
-        let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
-        u64::try_from(elapsed).unwrap_or(u64::MAX - 1) + 1
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX - 1) + 1
+}
+
+/// Every live bound, swept once a minute by one thread for held lines.
+fn bounds() -> &'static Mutex<Vec<Weak<Bound>>> {
+    static BOUNDS: OnceLock<Mutex<Vec<Weak<Bound>>>> = OnceLock::new();
+    BOUNDS.get_or_init(|| {
+        let sweeper = std::thread::Builder::new()
+            .name("log-bound-summary".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(EVERY_MS));
+                close_all(now());
+            });
+        if let Err(error) = sweeper {
+            tracing::warn!(
+                %error,
+                "Bounded warnings cannot summarize their held repeats each minute; \
+                 a repeat is counted at the next line or at shutdown instead"
+            );
+        }
+        Mutex::new(Vec::new())
+    })
+}
+
+/// Summarizes every bound whose minute closed with lines held; returns the
+/// repeats it reported.
+fn close_all(now: u64) -> u64 {
+    let live: Vec<Arc<Bound>> = {
+        let mut bounds = bounds().lock().unwrap_or_else(|e| e.into_inner());
+        bounds.retain(|bound| bound.strong_count() > 0);
+        bounds.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut reported = 0;
+    for bound in live {
+        if let Some(held) = bound.close_at(now) {
+            bound.summarize(held);
+            reported += held;
+        }
+    }
+    reported
+}
+
+impl LogBound {
+    pub fn new(what: &'static str) -> Self {
+        let bound = Arc::new(Bound {
+            what,
+            last: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+        });
+        bounds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&bound));
+        Self(bound)
     }
 
     /// The number of lines held back since the last one, when this one may
     /// go out; `None` when it is held back.
     pub fn admit(&self) -> Option<u64> {
-        let now = Self::now();
+        self.0.admit_at(now())
+    }
+}
+
+impl Bound {
+    fn admit_at(&self, now: u64) -> Option<u64> {
         let last = self.last.load(Ordering::Relaxed);
-        if (last != 0 && now.saturating_sub(last) < Self::EVERY_MS)
+        if (last != 0 && now.saturating_sub(last) < EVERY_MS)
             || self
                 .last
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -197,9 +259,76 @@ impl LogBound {
         }
         Some(self.held.swap(0, Ordering::Relaxed))
     }
+
+    /// The lines held since the last one once its minute has closed, taking
+    /// the place of that minute's line; `None` while the minute is open or
+    /// nothing is held.
+    fn close_at(&self, now: u64) -> Option<u64> {
+        let last = self.last.load(Ordering::Relaxed);
+        if self.held.load(Ordering::Relaxed) == 0
+            || (last != 0 && now.saturating_sub(last) < EVERY_MS)
+            || self
+                .last
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        Some(self.held.swap(0, Ordering::Relaxed)).filter(|held| *held > 0)
+    }
+
+    fn summarize(&self, held: u64) {
+        tracing::warn!(
+            condition = self.what,
+            held_back = held,
+            "A bounded warning repeated after its last line; its repeats are \
+             counted here, one line a minute. See that warning for what to check"
+        );
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        let held = *self.held.get_mut();
+        if held > 0 {
+            self.summarize(held);
+        }
+    }
 }
 
 /// On any projector failure this marker joins the original state write.
 pub fn local_projection_invalid_key(namespace: &[u8]) -> Vec<u8> {
     [namespace, b"invalid"].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Repeats held after a minute's line, with none after them, are counted
+    /// once that minute closes, and the count stands for its minute's line.
+    #[test]
+    fn held_repeats_with_no_later_line_are_counted_when_their_minute_closes() {
+        let bound = LogBound::new("test condition");
+        let at = now();
+        assert_eq!(bound.0.admit_at(at), Some(0));
+        for _ in 0..5 {
+            assert_eq!(bound.0.admit_at(at + 1), None);
+        }
+        assert_eq!(
+            bound.0.close_at(at + EVERY_MS - 1),
+            None,
+            "minute still open"
+        );
+        assert_eq!(
+            close_all(at + EVERY_MS),
+            5,
+            "HELD-SUMMARY: five held repeats with no later line went uncounted"
+        );
+        assert_eq!(bound.0.held.load(Ordering::Relaxed), 0);
+        assert_eq!(bound.0.close_at(at + 3 * EVERY_MS), None, "nothing held");
+        // The summary was the minute's line: a repeat within it is held.
+        assert_eq!(bound.0.admit_at(at + EVERY_MS + 1), None);
+        assert_eq!(bound.0.admit_at(at + 2 * EVERY_MS), Some(1));
+    }
 }
