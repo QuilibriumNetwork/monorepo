@@ -189,13 +189,7 @@ fn now() -> u64 {
 fn bounds() -> &'static Mutex<Vec<Weak<Bound>>> {
     static BOUNDS: OnceLock<Mutex<Vec<Weak<Bound>>>> = OnceLock::new();
     BOUNDS.get_or_init(|| {
-        let sweeper = std::thread::Builder::new()
-            .name("log-bound-summary".into())
-            .spawn(|| loop {
-                std::thread::sleep(Duration::from_millis(EVERY_MS));
-                close_all(now());
-            });
-        if let Err(error) = sweeper {
+        if let Err(error) = spawn_sweeper(Duration::from_millis(EVERY_MS), now) {
             tracing::warn!(
                 %error,
                 "Bounded warnings cannot summarize their held repeats each minute; \
@@ -204,6 +198,20 @@ fn bounds() -> &'static Mutex<Vec<Weak<Bound>>> {
         }
         Mutex::new(Vec::new())
     })
+}
+
+/// Starts the thread that, every `period`, summarizes each bound whose
+/// minute has closed by `clock`.
+fn spawn_sweeper(
+    period: Duration,
+    clock: fn() -> u64,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("log-bound-summary".into())
+        .spawn(move || loop {
+            std::thread::sleep(period);
+            close_all(clock());
+        })
 }
 
 /// Summarizes every bound whose minute closed with lines held; returns the
@@ -231,10 +239,12 @@ impl LogBound {
             last: AtomicU64::new(0),
             held: AtomicU64::new(0),
         });
-        bounds()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::downgrade(&bound));
+        let mut bounds = bounds().lock().unwrap_or_else(|e| e.into_inner());
+        // Pruned here too, so the list stays as long as the live bounds even
+        // when the sweeper thread could not start.
+        bounds.retain(|bound| bound.strong_count() > 0);
+        bounds.push(Arc::downgrade(&bound));
+        drop(bounds);
         Self(bound)
     }
 
@@ -330,5 +340,97 @@ mod tests {
         // The summary was the minute's line: a repeat within it is held.
         assert_eq!(bound.0.admit_at(at + EVERY_MS + 1), None);
         assert_eq!(bound.0.admit_at(at + 2 * EVERY_MS), Some(1));
+    }
+
+    /// Without the sweeper the registry holds only the live bounds.
+    #[test]
+    fn the_registry_keeps_only_live_bounds_without_the_sweeper() {
+        let kept = LogBound::new("kept condition");
+        for _ in 0..1000 {
+            drop(LogBound::new("dropped condition"));
+        }
+        let held = bounds().lock().unwrap().len();
+        // Other tests of this binary may hold a few bounds of their own.
+        assert!(
+            held <= 16,
+            "LOG-BOUND-PRUNE: {held} registry entries after 1000 dropped bounds"
+        );
+        drop(kept);
+    }
+
+    /// Repeats still held when their bound is dropped go out as one summary.
+    #[test]
+    fn a_dropped_bound_counts_its_held_repeats() {
+        let lines = Lines::default();
+        tracing::subscriber::with_default(lines.clone(), || {
+            let bound = LogBound::new("dropped with repeats");
+            let at = now();
+            assert_eq!(bound.0.admit_at(at), Some(0));
+            for _ in 0..3 {
+                assert_eq!(bound.0.admit_at(at + 1), None);
+            }
+            drop(bound);
+        });
+        let lines = lines.0.lock().unwrap().clone();
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("condition=\"dropped with repeats\"")
+                && lines[0].contains("held_back=3"),
+            "LOG-BOUND-DROP: three held repeats went uncounted at drop: {lines:?}"
+        );
+    }
+
+    /// The sweeper thread summarizes a bound whose minute closed with
+    /// repeats held, though no later line comes.
+    #[test]
+    fn the_sweeper_thread_counts_repeats_held_past_their_minute() {
+        let bound = LogBound::new("swept condition");
+        assert_eq!(bound.0.admit_at(1), Some(0));
+        for _ in 0..4 {
+            assert_eq!(bound.0.admit_at(2), None);
+        }
+        // A clock long past that minute, so the next sweep closes it.
+        spawn_sweeper(Duration::from_millis(1), || 1 + 10 * EVERY_MS).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while bound.0.held.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            bound.0.held.load(Ordering::Relaxed),
+            0,
+            "LOG-BOUND-SWEEP: the sweeper left four held repeats uncounted"
+        );
+        assert_eq!(bound.0.last.load(Ordering::Relaxed), 1 + 10 * EVERY_MS);
+    }
+
+    /// Warning lines, each as its fields' `name=value` pairs.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<String>>>);
+
+    #[derive(Default)]
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.is_event() && *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
     }
 }

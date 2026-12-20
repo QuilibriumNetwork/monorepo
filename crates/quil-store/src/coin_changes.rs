@@ -33,9 +33,9 @@ const MAX_RECORD_BYTES: usize = 64 << 10;
 const MAX_EXAMINED: usize = 1024;
 /// Events of one write, one row each. Nothing keeps a write under it: the
 /// 1024 coins of about 11 KB that 64 operations at 16 outputs create fit, but
-/// about 1,500 such coins do not, as in a GLOBAL write holding several busy
-/// shards' frames. A write past it records no event and resets every
-/// cursor of the store once, whatever application it reads, with one line.
+/// about 1,500 such coins do not. A write past it records no event and
+/// resets every cursor of the store once, whatever application it reads. A
+/// warning says so, at most once a minute, counting the writes it held back.
 const MAX_BATCH_EVENT_BYTES: usize = 16 << 20;
 /// The oldest events one write may drop. An event is larger than the
 /// smallest row recorded, so this many make room for any write.
@@ -633,6 +633,11 @@ impl Default for CoinProjection {
 }
 
 /// Why a write reset every cursor of the coin feed though nothing asked it to.
+///
+/// A reset is asked for, and logs nothing here, when its write carries a
+/// reset request or an installation's begin or finish, when it replays a
+/// failed projection (whose failure logged its own line), when it ends a
+/// recovered overflow, or when a range delete falls inside an installation.
 #[derive(Clone, Copy)]
 enum UnaskedReset {
     /// Its coin rows' events passed [`MAX_BATCH_EVENT_BYTES`].
@@ -642,6 +647,10 @@ enum UnaskedReset {
     /// Its installation requests were malformed or past
     /// [`MAX_INSTALL_SCOPES`].
     InstallOverrun,
+    /// It marked an installation it cannot track ([`INSTALL_OVERFLOW`] `1`).
+    UntrackedInstall,
+    /// It deleted a range of stored rows outside any installation.
+    RowRangeDelete,
 }
 
 struct Candidate<'a> {
@@ -663,6 +672,8 @@ impl LocalBatchProjection for CoinProjection {
     ) -> std::result::Result<(), String> {
         let mut candidates = BTreeMap::<Vec<u8>, Candidate<'_>>::new();
         let mut reset = false;
+        let mut reset_requested = false;
+        let mut rows_range_deleted = false;
         let mut overflow = false;
         let mut unasked = None::<UnaskedReset>;
         let mut bytes = 0usize;
@@ -712,6 +723,7 @@ impl LocalBatchProjection for CoinProjection {
                 BatchMutation::Put(key, value) => {
                     if key == RESET_REQUEST {
                         reset = true;
+                        reset_requested = true;
                     }
                     if key == INSTALL_OVERFLOW && value == b"1" {
                         // A private branch may have dropped untrackable hints.
@@ -719,6 +731,7 @@ impl LocalBatchProjection for CoinProjection {
                         unknown_installation = true;
                         install_overrun = true;
                         overflow = true;
+                        unasked.get_or_insert(UnaskedReset::UntrackedInstall);
                     }
                     if let Some(scope) = key.strip_prefix(INSTALL_REQUESTS) {
                         if scope.is_empty() || scope.len() > 256 || !matches!(value, [0] | [1]) {
@@ -791,6 +804,7 @@ impl LocalBatchProjection for CoinProjection {
                 BatchMutation::DeleteRange(lower, upper) => {
                     if range_touches_rows(lower, upper) {
                         reset = true;
+                        rows_range_deleted = true;
                         candidates.retain(|key, candidate| {
                             let keep = key.as_slice() < lower || key.as_slice() >= upper;
                             if !keep {
@@ -833,6 +847,7 @@ impl LocalBatchProjection for CoinProjection {
             ),
         };
         let previous_installing = installing;
+        let installation_requested = !install_requests.is_empty();
         for (scope, active) in install_requests {
             let marker = [INSTALL_SCOPES, &scope].concat();
             let existed = view.get(&marker).map_err(|e| e.to_string())?.is_some();
@@ -867,6 +882,17 @@ impl LocalBatchProjection for CoinProjection {
             }
             output.delete([INSTALL_REQUESTS, &scope].concat())?;
         }
+        // A range delete inside an installation, or beside a reset request,
+        // was asked for; any other, such as a shard clear, says so here.
+        if rows_range_deleted
+            && !reset_requested
+            && !invalid
+            && !installation_requested
+            && previous_installing == 0
+            && installing == 0
+        {
+            unasked.get_or_insert(UnaskedReset::RowRangeDelete);
+        }
         // Such a write takes the overflow rotation below: every cursor resets
         // once, and the new epoch is readable once no installation is untracked.
         if let Some(cause) = unasked {
@@ -879,6 +905,8 @@ impl LocalBatchProjection for CoinProjection {
                         ("oversize-record", 0, 0, record_bytes)
                     }
                     UnaskedReset::InstallOverrun => ("install-overrun", 0, 0, 0),
+                    UnaskedReset::UntrackedInstall => ("untracked-install", 0, 0, 0),
+                    UnaskedReset::RowRangeDelete => ("row-range-delete", 0, 0, 0),
                 };
                 tracing::warn!(
                     reason,
@@ -891,9 +919,12 @@ impl LocalBatchProjection for CoinProjection {
                     held_back,
                     "One state write reset every wallet's coin feed: more coin rows \
                      than it records per write (event-limit), a coin too large to \
-                     record (oversize-record), or installation requests it cannot \
-                     track (install-overrun). Each feed rescans once, missing no \
-                     coin. Nothing to do unless this repeats every minute"
+                     record (oversize-record), installation requests it cannot \
+                     track (install-overrun), an installation marked untrackable \
+                     (untracked-install), or a range delete of stored rows outside \
+                     any installation, such as a shard clear (row-range-delete). \
+                     Each feed rescans once, missing no coin. Nothing to do \
+                     unless this repeats every minute"
                 );
             }
         }
