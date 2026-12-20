@@ -1815,17 +1815,14 @@ async fn a_settlement_whose_consumption_cannot_be_read_stays_unclaimed() {
     serving.await.unwrap();
 }
 
-/// A consumed pre-funded settlement is dropped and an unconsumed one taken
-/// and marked claimed, by a payment's take and by a listing.
+/// A store holding a vertex at the consumption marker of each of `receipts`
+/// in `destination`, as the node's raw read finds it (removed or not).
 #[cfg(feature = "native-proof")]
-#[tokio::test]
-async fn a_read_settlement_is_taken_or_dropped_as_its_destination_says() {
+fn marker_store(
+    destination: [u8; 32],
+    receipts: &[[u8; 32]],
+) -> Arc<quil_hypergraph::testing::MemStore> {
     use quil_types::store::HypergraphStore;
-    let directory = tempfile::tempdir().unwrap();
-    let (listener, multiaddr) = bind_loopback().await;
-    let tc = paid_mint_ctx(directory.path(), multiaddr);
-    let destination = [0x42; 32];
-    let (consumed, open, listed) = ([1; 32], [2; 32], [3; 32]);
     let store = Arc::new(quil_hypergraph::testing::MemStore::new());
     let shard = quil_hypergraph::addressing::shard_key_for_location(
         &quil_hypergraph::addressing::Location {
@@ -1835,10 +1832,10 @@ async fn a_read_settlement_is_taken_or_dropped_as_its_destination_says() {
     );
     let txn = store.new_transaction(false).unwrap();
     let record = quil_execution::token_intrinsic::settlement_claim::marker_record().unwrap();
-    for receipt in [consumed, listed] {
+    for receipt in receipts {
         let marker = quil_execution::token_intrinsic::settlement_claim::consumption_marker(
             &destination,
-            &receipt,
+            receipt,
         )
         .unwrap();
         let vertex = [destination.as_slice(), marker.as_slice()].concat();
@@ -1846,6 +1843,22 @@ async fn a_read_settlement_is_taken_or_dropped_as_its_destination_says() {
             .save_vertex_underlying(txn.as_ref(), "vertex", "adds", &shard, &vertex, &record)
             .unwrap();
     }
+    store
+}
+
+/// A consumed pre-funded settlement is dropped and an unconsumed one taken
+/// and marked claimed, by a payment's take and by a listing, where nodes
+/// look a claim's marker up among the written vertices.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_read_settlement_is_taken_or_dropped_as_its_destination_says() {
+    quil_execution::token_intrinsic::settlement_claim::set_marker_read_frame_for_thread(Some(0));
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let destination = [0x42; 32];
+    let (consumed, open, listed) = ([1; 32], [2; 32], [3; 32]);
+    let store = marker_store(destination, &[consumed, listed]);
     let server = quil_rpc::node_service::NodeRpcServer::new().with_hypergraph_store(store);
     let (stop, serving) = serve_node(listener, server);
     // The consumed one is the smaller, so the take reads it first.
@@ -1870,6 +1883,170 @@ async fn a_read_settlement_is_taken_or_dropped_as_its_destination_says() {
     assert_eq!(journal[0].receipt, open);
     stop.send(()).unwrap();
     serving.await.unwrap();
+}
+
+/// A/B reproducer: until the marker read activates, a node judges a claim by
+/// the visible read, which a removed vertex at the marker's address escapes,
+/// while the wallet's read finds any vertex written there. The wallet dropped
+/// such a settlement as consumed although a node would still accept its
+/// claim. It is now kept, and not reused, by a payment's take and a listing.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_written_marker_keeps_its_settlement_while_nodes_read_visible_markers() {
+    // Mainnet's rule while `MAINNET_MARKER_READ_FRAME` is unset.
+    quil_execution::token_intrinsic::settlement_claim::set_marker_read_frame_for_thread(Some(
+        u64::MAX,
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let (destination, written) = ([0x42; 32], [1; 32]);
+    let server = quil_rpc::node_service::NodeRpcServer::new()
+        .with_hypergraph_store(marker_store(destination, &[written]));
+    let (stop, serving) = serve_node(listener, server);
+    record_prefunded(&tc, prefunded(written, destination, 10)).unwrap();
+    let taken = take_prefunded(&tc, destination, 10).await.unwrap();
+    let journal = read_prefunded_checked(&tc).unwrap();
+    assert_eq!(
+        journal.len(),
+        1,
+        "a payment dropped a settlement a node would still accept"
+    );
+    assert!(
+        taken.is_none(),
+        "a settlement whose marker is written was reused"
+    );
+    assert_eq!(journal[0].used, 0, "the take marked it claimed");
+    run_prefunded(&tc).await.unwrap();
+    assert_eq!(
+        read_prefunded_checked(&tc).unwrap().len(),
+        1,
+        "a listing dropped a settlement a node would still accept"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// A/B reproducer: a listing wrote back the journal it had read before its
+/// node reads, so an entry another qclient recorded or marked meanwhile was
+/// lost. Each entry is now written on its own, from a fresh read.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_listing_keeps_what_another_writer_records_meanwhile() {
+    use quil_types::store::HypergraphStore;
+    quil_execution::token_intrinsic::settlement_claim::set_marker_read_frame_for_thread(Some(0));
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let destination = [0x42; 32];
+    let (consumed, marked, recorded) = ([1; 32], [2; 32], [3; 32]);
+    record_prefunded(&tc, prefunded(consumed, destination, 10)).unwrap();
+    record_prefunded(&tc, prefunded(marked, destination, 20)).unwrap();
+    let journal = prefund_journal(&tc);
+    let store = marker_store(destination, &[consumed]);
+    let interleaved = std::sync::Once::new();
+    // Another qclient, during the listing's first read: a bundle it sent
+    // marks one entry claimed, and it records a new one.
+    #[allow(clippy::result_large_err)] // the resolver type returns tonic's Status by value
+    let resolver: quil_rpc::node_service::AppHypergraphStores = Arc::new(move |_| {
+        interleaved.call_once(|| {
+            assert!(mark_prefunded_used(&journal, &marked, 7).unwrap());
+            let mut entries = read_prefunded_at(&journal).unwrap();
+            entries.push(prefunded(recorded, destination, 30));
+            write_prefunded(&journal, &entries).unwrap();
+        });
+        Ok(vec![store.clone() as Arc<dyn HypergraphStore>])
+    });
+    let server = quil_rpc::node_service::NodeRpcServer::new().with_app_hypergraph_stores(resolver);
+    let (stop, serving) = serve_node(listener, server);
+    run_prefunded(&tc).await.unwrap();
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    let entries = read_prefunded_checked(&tc).unwrap();
+    let find = |receipt| entries.iter().find(|e| e.receipt == receipt);
+    assert!(
+        find(recorded).is_some(),
+        "a listing lost an entry recorded during its reads"
+    );
+    assert_eq!(
+        find(marked).map(|e| e.used),
+        Some(7),
+        "a listing lost a claim marked during its reads"
+    );
+    assert!(
+        find(consumed).is_none(),
+        "the listing kept a consumed settlement"
+    );
+}
+
+/// A pre-funded settlement a payment's take left unclaimed (its consumption
+/// unknown) comes out of `claim_prefunded` with the mark the send sites set
+/// once a node accepts the bundle; one the take marked claimed, without.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_prefund_claim_carries_its_mark_only_when_left_unclaimed() {
+    use quil_execution::token_intrinsic::settlement_claim::SettlementClaim;
+    for readable in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, multiaddr) = bind_loopback().await;
+        let tc = paid_mint_ctx(directory.path(), multiaddr);
+        tc.key_manager.create_falcon_key("q-claimant").unwrap();
+        let signer = tc.key_manager.get_signer_by_id("q-claimant").unwrap();
+        let (destination, receipt) = ([0x42; 32], [5; 32]);
+        let record = SettlementClaim {
+            network: quote_network(),
+            application: destination,
+            cited_global_frame: 0,
+            global_root: [0; 32],
+            receipt,
+            settlement: 10,
+            context: [0; 32],
+            payment_address: [0; 32],
+            payment: 0,
+            claimant_key_type: signer.key_type() as u32,
+            claimant_public_key: signer.public_key().to_vec(),
+            claimant_signature: Vec::new(),
+            forest_proof: Vec::new(),
+        }
+        .entry()
+        .unwrap();
+        let mut server = quil_rpc::node_service::NodeRpcServer::new()
+            .with_coin_witness_provider(Arc::new(CertifiedSettlement(settlement_witness(&record))));
+        if readable {
+            // No marker: the take reads it unconsumed and marks it claimed.
+            server =
+                server.with_hypergraph_store(Arc::new(quil_hypergraph::testing::MemStore::new()));
+        }
+        let (stop, serving) = serve_node(listener, server);
+        record_prefunded(&tc, prefunded(receipt, destination, 10)).unwrap();
+        let quote = BundleQuote {
+            amount: 10,
+            context: [7; 32],
+            global_execution: false,
+        };
+        let claimed = claim_prefunded(&tc, destination, &quote, std::time::Duration::ZERO).await;
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+        let (_, pending) = claimed
+            .unwrap()
+            .expect("the pre-funded settlement pays for the bundle");
+        if readable {
+            assert!(
+                pending.is_none(),
+                "a claim the take marked claimed carried a mark"
+            );
+            assert!(prefund_claimed(directory.path()));
+        } else {
+            let pending = pending.expect("a claim left unclaimed carried no mark");
+            assert_eq!(pending.receipt, receipt);
+            assert!(!prefund_claimed(directory.path()));
+            pending.accepted();
+            assert!(
+                prefund_claimed(directory.path()),
+                "the claim's mark did not mark its entry"
+            );
+        }
+    }
 }
 
 /// A/B reproducer: a pre-funded settlement journal that could not be read
