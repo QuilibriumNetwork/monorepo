@@ -350,6 +350,13 @@ where
     }
 }
 
+/// Most record reads a scan keeps in flight: the spent check of each coin
+/// a page holds for this wallet, or the state of each escrow naming it.
+/// One at a time, a wallet owning 33,500 coins waited 33,500 round trips;
+/// each read is one store lookup on the node, and a page holds at most
+/// [`SCAN_PAGE_ENTRIES`].
+const SCAN_RECORD_READS: usize = 16;
+
 /// Page cap of a witness rebuild's scan until a balance scan sets one: none,
 /// as `--max-pages` sets none by default.
 const DEFAULT_SCAN_PAGES: usize = super::SCAN_PAGES_UNCAPPED;

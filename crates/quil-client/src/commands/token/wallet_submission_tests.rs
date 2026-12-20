@@ -2145,6 +2145,341 @@ async fn a_coin_scan_trimmed_mid_scan_keeps_one_coin_per_image() {
     serving.await.unwrap();
 }
 
+/// What a [`Paced`] node holds a scan's first spent check for: a second
+/// check in flight, or a read of the scan's second page.
+#[cfg(feature = "native-proof")]
+#[derive(Clone, Copy)]
+enum Awaits {
+    SecondCheck,
+    SecondPage,
+}
+
+/// How long a [`Paced`] node holds the first spent check at most: it
+/// bounds a failing run, and a passing one never waits it out.
+#[cfg(feature = "native-proof")]
+const PACED_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a [`Paced`] node saw of a scan's reads.
+#[cfg(feature = "native-proof")]
+struct Gauge {
+    awaits: Awaits,
+    /// Spent checks started, in flight, most in flight at once, and ended.
+    checks: std::sync::atomic::AtomicUsize,
+    in_flight: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+    ended: std::sync::atomic::AtomicUsize,
+    /// Page reads started, and whether one past the first started before
+    /// any spent check ended.
+    pages: std::sync::atomic::AtomicUsize,
+    read_ahead: std::sync::atomic::AtomicBool,
+    /// Whether the first check was held all of [`PACED_HOLD`]: what it
+    /// awaited never happened while it was held.
+    held_out: std::sync::atomic::AtomicBool,
+    progress: tokio::sync::Notify,
+}
+
+#[cfg(feature = "native-proof")]
+impl Gauge {
+    fn new(awaits: Awaits) -> Self {
+        Self {
+            awaits,
+            checks: Default::default(),
+            in_flight: Default::default(),
+            most: Default::default(),
+            ended: Default::default(),
+            pages: Default::default(),
+            read_ahead: Default::default(),
+            held_out: Default::default(),
+            progress: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Until what the first check awaits happens, or [`PACED_HOLD`].
+    async fn hold(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let reached = || match self.awaits {
+            Awaits::SecondCheck => self.in_flight.load(SeqCst) >= 2,
+            Awaits::SecondPage => self.pages.load(SeqCst) >= 2,
+        };
+        let held = tokio::time::timeout(PACED_HOLD, async {
+            loop {
+                let progress = self.progress.notified();
+                tokio::pin!(progress);
+                progress.as_mut().enable();
+                if reached() {
+                    return;
+                }
+                progress.await;
+            }
+        })
+        .await;
+        if held.is_err() {
+            self.held_out.store(true, SeqCst);
+        }
+    }
+}
+
+/// A node service that counts a scan's page reads and spent checks
+/// ([`Gauge`]), holds the first check ([`Awaits`]), and ends the checks
+/// out of their order, as a node's reads can.
+#[cfg(feature = "native-proof")]
+#[derive(Clone)]
+struct Paced<S> {
+    inner: S,
+    gauge: Arc<Gauge>,
+}
+
+#[cfg(feature = "native-proof")]
+impl<S: tonic::server::NamedService> tonic::server::NamedService for Paced<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+#[cfg(feature = "native-proof")]
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for Paced<S>
+where
+    S: tonic::codegen::Service<tonic::codegen::http::Request<B>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+    S::Error: Send + 'static,
+    B: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = tonic::codegen::BoxFuture<S::Response, S::Error>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        use std::sync::atomic::Ordering::SeqCst;
+        // The service polled ready is the one to call; its clone stays.
+        let ready = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, ready);
+        let gauge = self.gauge.clone();
+        let path = request.uri().path().to_owned();
+        Box::pin(async move {
+            if path.ends_with("/ListCoins") {
+                if gauge.pages.fetch_add(1, SeqCst) > 0 && gauge.ended.load(SeqCst) == 0 {
+                    gauge.read_ahead.store(true, SeqCst);
+                }
+                gauge.progress.notify_waiters();
+                return inner.call(request).await;
+            }
+            if !path.ends_with("/GetVertexData") {
+                return inner.call(request).await;
+            }
+            let check = gauge.checks.fetch_add(1, SeqCst);
+            let now = gauge.in_flight.fetch_add(1, SeqCst) + 1;
+            gauge.most.fetch_max(now, SeqCst);
+            gauge.progress.notify_waiters();
+            if check == 0 {
+                gauge.hold().await;
+            }
+            let lag = 2 * (check % 4) as u64;
+            tokio::time::sleep(std::time::Duration::from_millis(lag)).await;
+            let response = inner.call(request).await;
+            gauge.in_flight.fetch_sub(1, SeqCst);
+            gauge.ended.fetch_add(1, SeqCst);
+            response
+        })
+    }
+}
+
+/// `listed` and `store` served over loopback through a [`Paced`] node
+/// awaiting `awaits`: a client, the node's gauge, and its shutdown.
+#[cfg(feature = "native-proof")]
+async fn serve_paced(
+    listed: Listed,
+    store: Arc<quil_hypergraph::testing::MemStore>,
+    awaits: Awaits,
+) -> (
+    quil_types::proto::node::node_service_client::NodeServiceClient<tonic::transport::Channel>,
+    Arc<Gauge>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let server = quil_rpc::node_service::NodeRpcServer::new()
+        .with_hypergraph_store(store)
+        .with_coin_witness_provider(Arc::new(listed));
+    let gauge = Arc::new(Gauge::new(awaits));
+    let service = Paced {
+        inner: quil_types::proto::node::node_service_server::NodeServiceServer::new(server),
+        gauge: gauge.clone(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let result = listener.accept().await.map(|(socket, _)| socket);
+        Some((result, listener))
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(async {
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let client = quil_types::proto::node::node_service_client::NodeServiceClient::new(
+        tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    (client, gauge, stop, serving)
+}
+
+/// Two pages of coins: 66 of a wallet's own, every fourth of them spent,
+/// two more sharing one spend image (9, then 20), and four of another
+/// wallet's; the store holding the spent coins' records; and the coins a
+/// scan keeps, in the order it keeps them: address order, the 20 in the
+/// place of the first of the two.
+#[cfg(feature = "native-proof")]
+fn two_pages_owned() -> (
+    Arc<RecipientWallet>,
+    Listed,
+    Arc<quil_hypergraph::testing::MemStore>,
+    Vec<[u8; 32]>,
+) {
+    use quil_lattice_ct::confidential::memo::{create_output, create_output_with_nonce};
+    use quil_types::store::HypergraphStore;
+    let wallet = scan_wallet();
+    let other = scan_wallet();
+    let outputs: Vec<(u64, Output)> = (0..66)
+        .map(|i| create_output(&wallet.context, wallet.address(), 100 + i))
+        .chain([9, 20].map(|amount| {
+            create_output_with_nonce(&wallet.context, wallet.address(), amount, &[5; 32])
+        }))
+        .chain((0..4).map(|i| create_output(&wallet.context, other.address(), 7 + i)))
+        .map(|created| (1, created.unwrap().output))
+        .collect();
+    let listed = listed(&wallet, outputs, Vec::new());
+    assert!(listed.coins.len() > SCAN_PAGE_ENTRIES);
+    let (owned, _) = wallet
+        .recover_page(
+            listed
+                .coins
+                .iter()
+                .map(|(address, _, _, output)| (*address, output.clone()))
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(owned.len(), 68);
+    let spent: Vec<&OwnedCoin> = owned
+        .iter()
+        .filter(|coin| *coin.amount >= 100)
+        .step_by(4)
+        .collect();
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let global = quil_execution::global_schema::GLOBAL_INTRINSIC_ADDRESS;
+    for coin in &spent {
+        let marker = quil_execution::token_intrinsic::spent::marker_address(
+            &wallet.network,
+            &wallet.application,
+            &coin.image,
+        )
+        .unwrap();
+        let record = quil_execution::token_intrinsic::global_commit::consumed_address(
+            &wallet.application,
+            &marker,
+        )
+        .unwrap();
+        let shard = quil_hypergraph::addressing::shard_key_for_location(
+            &quil_hypergraph::addressing::Location {
+                app_address: global,
+                data_address: record,
+            },
+        );
+        let vertex = [global.as_slice(), record.as_slice()].concat();
+        let txn = store.new_transaction(false).unwrap();
+        store
+            .save_vertex_underlying(txn.as_ref(), "vertex", "adds", &shard, &vertex, &[])
+            .unwrap();
+    }
+    let first_twin = owned
+        .iter()
+        .find(|coin| *coin.amount < 100)
+        .unwrap()
+        .address;
+    let twenty = owned
+        .iter()
+        .find(|coin| *coin.amount == 20)
+        .unwrap()
+        .address;
+    let expected = owned
+        .iter()
+        .filter_map(|coin| match *coin.amount {
+            9 | 20 => (coin.address == first_twin).then_some(twenty),
+            _ => (!spent.iter().any(|gone| gone.address == coin.address)).then_some(coin.address),
+        })
+        .collect();
+    (wallet, listed, store, expected)
+}
+
+/// A/B reproducer: a balance scan read each owned coin's spent record one
+/// at a time, a round trip each, so a wallet of 33,500 coins waited
+/// 33,500 of them. The checks now overlap, at most [`SCAN_RECORD_READS`]
+/// at once, and the scan keeps the same coins in the same order.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_scan_checks_its_coins_together_and_keeps_the_same_coins() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (wallet, listed, store, expected) = two_pages_owned();
+    let (client, gauge, stop, serving) = serve_paced(listed, store, Awaits::SecondCheck).await;
+    let kept = wallet.scan_unspent(&client, 4, 1_000).await.unwrap();
+    let most = gauge.most.load(SeqCst);
+    assert!(most > 1, "spent checks: one at a time");
+    assert!(
+        most <= SCAN_RECORD_READS,
+        "spent checks: {most} in flight, past the bound"
+    );
+    assert!(
+        !gauge.held_out.load(SeqCst),
+        "spent checks: a second began only once the first was let go"
+    );
+    assert_eq!(
+        kept.iter().map(|coin| coin.address).collect::<Vec<_>>(),
+        expected,
+        "kept coins differ from a scan checking one at a time"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// A/B reproducer: a scan asked for its next page only once every coin of
+/// the page before was opened and checked. It now reads the next page
+/// meanwhile, and keeps the same coins in the same order.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_scan_reads_its_next_page_while_it_checks_this_one() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (wallet, listed, store, expected) = two_pages_owned();
+    let (client, gauge, stop, serving) = serve_paced(listed, store, Awaits::SecondPage).await;
+    let kept = wallet.scan_unspent(&client, 4, 1_000).await.unwrap();
+    assert!(
+        gauge.read_ahead.load(SeqCst),
+        "page reads: the next page waited for this page's checks"
+    );
+    assert!(
+        !gauge.held_out.load(SeqCst),
+        "page reads: the next page was asked for only once a check was let go"
+    );
+    assert_eq!(gauge.pages.load(SeqCst), 2);
+    assert_eq!(
+        kept.iter().map(|coin| coin.address).collect::<Vec<_>>(),
+        expected
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// A submitted operation's decision is read from the node's GLOBAL state at
 /// the commit's record for it: committed or rejected with its frame, and
 /// absent while undecided.
