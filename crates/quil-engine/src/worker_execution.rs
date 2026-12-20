@@ -1475,10 +1475,14 @@ const REPLAY_MISMATCHES: [&str; 6] = [
 
 /// Whether `error` names a materialization waiting for this node's proof
 /// verification: its proofs verify in the background, or the proof worker
-/// refused them busy.
+/// refused them busy or their check timed out.
 pub(crate) fn waits_for_proof_verification(error: &str) -> bool {
-    use quil_execution::token_intrinsic::{PROOF_VERIFICATION_PENDING, PROOF_WORKER_BUSY};
-    error.contains(PROOF_VERIFICATION_PENDING) || error.contains(PROOF_WORKER_BUSY)
+    use quil_execution::token_intrinsic::{
+        PROOF_VERIFICATION_PENDING, PROOF_WORKER_BUSY, PROOF_WORKER_TIMEOUT,
+    };
+    error.contains(PROOF_VERIFICATION_PENDING)
+        || error.contains(PROOF_WORKER_BUSY)
+        || error.contains(PROOF_WORKER_TIMEOUT)
 }
 
 /// Whether a failure of `class` is an expected wait of this node, which
@@ -2483,6 +2487,11 @@ mod tests {
             (
                 "execution unavailable: archive replay of frame 9 waits for this node's proof \
                     verification (token proof worker: Busy)",
+                PROOF_VERIFICATION,
+            ),
+            (
+                "execution unavailable: archive replay of frame 9 waits for this node's proof \
+                    verification (token proof worker: Process(Timeout))",
                 PROOF_VERIFICATION,
             ),
             (

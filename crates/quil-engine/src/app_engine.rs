@@ -7728,7 +7728,7 @@ impl AppConsensusEngine {
     fn proof_wait_queue(&self, wait: &ProofWait) -> crate::admission_verify::ProofQueueWait {
         crate::admission_verify::proof_queue_wait(
             self.proof_wait_queued_ahead(wait.frame),
-            wait.busy,
+            wait.busy(),
         )
     }
 
@@ -15042,22 +15042,26 @@ impl AppConsensusEngine {
                 // Its proofs verify in the background: the frame is kept and
                 // retried on the retry timer; the wait is logged where it starts.
                 Err(e) if quil_execution::token_intrinsic::is_proof_verification_pending(&e) => {
-                    self.proof_wait = Some(ProofWait::at(next, false, waiting));
+                    self.proof_wait = Some(ProofWait::at(next, None, waiting));
                     break;
                 }
                 // Logged by the hold itself; the import fast-forwards past
                 // the frame or a later attempt materializes it.
                 Err(e) if awaits_data_import(&e) => break,
-                Err(e) if quil_execution::token_intrinsic::is_proof_worker_busy(&e) => {
-                    self.proof_wait = Some(ProofWait::at(next, true, waiting));
-                    // Local contention for the proof worker: the frame is
-                    // fine and a shard sync would not relieve it. Keep the
-                    // frame and retry without counting toward the drop;
-                    // shards sharing a node's single slot hit this while
-                    // verifying different submissions.
+                Err(e) if crate::frame_materializer::TransientRefusal::of(&e).is_some() => {
+                    let refused = crate::frame_materializer::TransientRefusal::of(&e);
+                    self.proof_wait = Some(ProofWait::at(next, refused, waiting));
+                    // The proof worker refused the frame busy (local
+                    // contention: shards sharing a node's single slot hit
+                    // this while verifying different submissions) or its
+                    // check timed out (this node's load; the next check
+                    // gets the whole wall timeout). The frame is fine and a
+                    // shard sync would not relieve either: keep the frame
+                    // and retry without counting toward the drop.
                     info!(
                         core_id = self.core_id,
                         frame = next,
+                        refusal = refused.map(|refused| refused.label()),
                         "materialize of received shard frame waits for the proof worker"
                     );
                     break;
@@ -22680,39 +22684,48 @@ fn proof_wait_overruns(waited: Duration) -> bool {
 
 /// The frame after the cursor whose materialization stopped to wait for this
 /// node's proof verification: its proofs verify in the background
-/// (`PROOF_VERIFICATION_PENDING`) or the proof worker refused it busy
-/// (`PROOF_WORKER_BUSY`). Kept by
-/// [`AppConsensusEngine::try_materialize_follower_frames`] only while each
-/// attempt stops so again.
+/// (`PROOF_VERIFICATION_PENDING`), or the proof worker refused it busy
+/// (`PROOF_WORKER_BUSY`) or its check timed out (`PROOF_WORKER_TIMEOUT`).
+/// Kept by [`AppConsensusEngine::try_materialize_follower_frames`] only
+/// while each attempt stops so again.
 #[derive(Clone, Copy, Debug)]
 struct ProofWait {
     frame: u64,
     /// When the frame first stopped so.
     since: std::time::Instant,
-    /// The proof worker refused it busy.
-    busy: bool,
+    /// The proof worker's refusal; `None` while its proofs verify in the
+    /// background.
+    refused: Option<crate::frame_materializer::TransientRefusal>,
     /// When an archive recovery last logged the wait.
     logged: Option<std::time::Instant>,
 }
 
 impl ProofWait {
     /// `frame` stops to wait now; `previous`, its wait so far, keeps its start.
-    fn at(frame: u64, busy: bool, previous: Option<ProofWait>) -> Self {
+    fn at(
+        frame: u64,
+        refused: Option<crate::frame_materializer::TransientRefusal>,
+        previous: Option<ProofWait>,
+    ) -> Self {
         let previous = previous.filter(|wait| wait.frame == frame);
         Self {
             frame,
             since: previous.map_or_else(std::time::Instant::now, |wait| wait.since),
-            busy,
+            refused,
             logged: previous.and_then(|wait| wait.logged),
         }
     }
 
     fn cause(&self) -> &'static str {
-        if self.busy {
-            quil_execution::token_intrinsic::PROOF_WORKER_BUSY
-        } else {
-            quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING
-        }
+        self.refused.map_or(
+            quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING,
+            crate::frame_materializer::TransientRefusal::error_text,
+        )
+    }
+
+    /// The proof worker refused it busy.
+    fn busy(&self) -> bool {
+        self.refused == Some(crate::frame_materializer::TransientRefusal::Busy)
     }
 
     /// The replay's error, which names the cause
@@ -22729,39 +22742,33 @@ impl ProofWait {
 #[cfg(test)]
 thread_local! {
     /// Frames whose materialization a test on this thread holds as a proof
-    /// verification would: `(filter, frame, busy)`.
-    static HELD_FOR_PROOFS: std::cell::RefCell<Vec<(Vec<u8>, u64, bool)>> =
+    /// verification would: `(filter, frame, error)`, `error` the text of the
+    /// `ExecutionUnavailable` the hold returns.
+    static HELD_FOR_PROOFS: std::cell::RefCell<Vec<(Vec<u8>, u64, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Hold (`Some(busy)`) or release (`None`) the materialization of `frame`
-/// of `filter`.
+/// Hold (`Some(error)`: `PROOF_VERIFICATION_PENDING`, `PROOF_WORKER_BUSY` or
+/// `PROOF_WORKER_TIMEOUT`) or release (`None`) the materialization of
+/// `frame` of `filter`.
 #[cfg(test)]
-fn hold_for_proofs(filter: &[u8], frame: u64, held: Option<bool>) {
+fn hold_for_proofs(filter: &[u8], frame: u64, held: Option<&'static str>) {
     HELD_FOR_PROOFS.with_borrow_mut(|frames| {
         frames.retain(|(f, n, _)| !(f == filter && *n == frame));
-        if let Some(busy) = held {
-            frames.push((filter.to_vec(), frame, busy));
+        if let Some(error) = held {
+            frames.push((filter.to_vec(), frame, error));
         }
     });
 }
 
 #[cfg(test)]
 fn held_for_proofs(filter: &[u8], frame: u64) -> Option<QuilError> {
-    let busy = HELD_FOR_PROOFS.with_borrow(|frames| {
+    HELD_FOR_PROOFS.with_borrow(|frames| {
         frames
             .iter()
             .find(|(f, n, _)| f == filter && *n == frame)
-            .map(|(_, _, busy)| *busy)
-    })?;
-    Some(QuilError::ExecutionUnavailable(
-        if busy {
-            quil_execution::token_intrinsic::PROOF_WORKER_BUSY
-        } else {
-            quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING
-        }
-        .to_string(),
-    ))
+            .map(|(_, _, error)| QuilError::ExecutionUnavailable(error.to_string()))
+    })
 }
 
 /// Failed replays of one archive frame onto this worker's trees, and how
@@ -23274,6 +23281,9 @@ fn reanchor_wait(
 #[cfg(test)]
 mod fence_reanchor_tests {
     use super::*;
+    use quil_execution::token_intrinsic::{
+        PROOF_VERIFICATION_PENDING, PROOF_WORKER_BUSY, PROOF_WORKER_TIMEOUT,
+    };
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -23865,7 +23875,7 @@ mod fence_reanchor_tests {
         let (mut engine, _events, crdt) = shard_engine();
         let frame = first_frame(&engine, &crdt).await;
         let filter = engine.filter.clone();
-        hold_for_proofs(&filter, 1, Some(false));
+        hold_for_proofs(&filter, 1, Some(PROOF_VERIFICATION_PENDING));
         for _ in 0..12 {
             let error = engine
                 .replay_archive_frame_with(frame.clone(), None, |_| Ok(true))
@@ -23882,7 +23892,7 @@ mod fence_reanchor_tests {
         assert_eq!(engine.last_materialized_frame, 0);
         assert!(engine.received_full_frames.contains_key(&1), "kept");
         let wait = engine.proof_wait.expect("the wait is noted");
-        assert_eq!((wait.frame, wait.busy), (1, false));
+        assert_eq!((wait.frame, wait.refused), (1, None));
         assert!(wait.logged.is_some(), "the replay logged the wait");
         assert_eq!(engine.replay_mismatch.failures, 0, "no mismatch counted");
         assert!(engine.replay_mismatch.since.is_none());
@@ -23890,10 +23900,10 @@ mod fence_reanchor_tests {
             !matches!(engine.fence_reanchor.marker, Some(Some(_))),
             "no re-anchor recorded"
         );
-        hold_for_proofs(&filter, 1, Some(true));
+        hold_for_proofs(&filter, 1, Some(PROOF_WORKER_BUSY));
         assert_eq!(engine.retry_proof_wait().await, Some(1));
         let busy = engine.proof_wait.unwrap();
-        assert!(busy.busy);
+        assert!(busy.busy());
         assert_eq!(busy.since, wait.since, "the wait keeps its start");
         hold_for_proofs(&filter, 1, None);
         assert_eq!(engine.retry_proof_wait().await, None, "the verdicts are in");
@@ -23909,7 +23919,7 @@ mod fence_reanchor_tests {
 
         let (mut engine, _events, crdt) = shard_engine();
         let frame = first_frame(&engine, &crdt).await;
-        hold_for_proofs(&engine.filter.clone(), 1, Some(false));
+        hold_for_proofs(&engine.filter.clone(), 1, Some(PROOF_VERIFICATION_PENDING));
         assert!(engine
             .replay_archive_frame_with(frame, None, |_| Ok(true))
             .await
@@ -23923,6 +23933,52 @@ mod fence_reanchor_tests {
         );
         assert!(engine.proof_wait.is_none());
         hold_for_proofs(&engine.filter.clone(), 1, None);
+    }
+
+    /// A frame whose proof check timed out on this node waits as one the
+    /// proof worker refused busy: the timeout is this node's, caches no
+    /// verdict, and the next check gets the whole wall timeout. The frame is
+    /// kept and retried in place, its recovery defers, and however often it
+    /// times out it never counts toward the drop that discards it for a
+    /// shard sync; it materializes once a check finishes.
+    #[tokio::test]
+    async fn a_frame_whose_proof_check_timed_out_is_kept_and_retried() {
+        let (mut engine, mut events, crdt) = shard_engine();
+        let frame = first_frame(&engine, &crdt).await;
+        let filter = engine.filter.clone();
+        hold_for_proofs(&filter, 1, Some(PROOF_WORKER_TIMEOUT));
+        let error = engine
+            .replay_archive_frame_with(frame, None, |_| Ok(true))
+            .await
+            .unwrap_err()
+            .to_string();
+        for _ in 0..=MAX_MATERIALIZE_RETRIES {
+            engine.try_materialize_follower_frames().await;
+        }
+        let mut syncs = 0;
+        while let Ok(event) = events.try_recv() {
+            syncs += usize::from(matches!(
+                event,
+                AppEngineEvent::AncestorSyncRequested { .. }
+            ));
+        }
+        assert!(
+            engine.received_full_frames.contains_key(&1)
+                && !engine.materialize_failures.contains_key(&1)
+                && syncs == 0,
+            "TIMEOUT-DROPS-FRAME: a frame whose proof check timed out was counted toward the \
+             drop ({syncs} shard syncs requested)"
+        );
+        assert_eq!(
+            crate::worker_execution::failure_class(&error),
+            crate::worker_execution::PROOF_VERIFICATION,
+            "TIMEOUT-FAILS-RECOVERY: a replayed frame whose proof check timed out failed its \
+             recovery: {error}"
+        );
+        assert!(error.contains(PROOF_WORKER_TIMEOUT), "{error}");
+        hold_for_proofs(&filter, 1, None);
+        assert_eq!(engine.retry_proof_wait().await, None, "the check finished");
+        assert_eq!(engine.last_materialized_frame, 1, "materialized in place");
     }
 
     /// A persistent mismatch records a re-anchor at the frame GLOBAL
@@ -24959,12 +25015,12 @@ mod tests {
         let registry = Arc::new(crate::test_support::TestProverRegistry::new());
         let (mut engine, _handle, _events) = test_engine(registry);
         let since = std::time::Instant::now();
-        let warn_at = |engine: &mut AppConsensusEngine, busy| {
+        let warn_at = |engine: &mut AppConsensusEngine, busy: bool| {
             warnings.lock().unwrap().clear();
             engine.proof_wait = Some(ProofWait {
                 frame: 1,
                 since,
-                busy,
+                refused: busy.then_some(crate::frame_materializer::TransientRefusal::Busy),
                 logged: None,
             });
             engine.log_proof_wait(since + PROOF_WAIT_REPEAT + Duration::from_secs(60));
@@ -25099,7 +25155,7 @@ mod tests {
             engine.proof_wait = Some(ProofWait {
                 frame: 1,
                 since,
-                busy: false,
+                refused: None,
                 logged: None,
             });
             engine.log_proof_wait_starved(since, starved);
@@ -25143,7 +25199,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
         engine.log_proof_wait(since + PROOF_WAIT_REPEAT + Duration::from_secs(60));
@@ -25204,7 +25260,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
         let named = engine.behind_on_proof_wait(0, now);
@@ -25216,7 +25272,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: true,
+            refused: Some(crate::frame_materializer::TransientRefusal::Busy),
             logged: None,
         });
         let busy = engine.behind_on_proof_wait(0, now);
@@ -25330,7 +25386,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
         engine.log_proof_wait(since + PROOF_WAIT_REPEAT + Duration::from_secs(60));
@@ -25387,7 +25443,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
         engine.log_proof_wait_starved(since + PROOF_WAIT_REPEAT + Duration::from_secs(60), 5);
@@ -25433,7 +25489,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since: start,
-            busy: true,
+            refused: Some(crate::frame_materializer::TransientRefusal::Busy),
             logged: None,
         });
         engine.log_behind(true, 1, 5, start);

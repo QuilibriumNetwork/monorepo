@@ -107,6 +107,54 @@ fn a_verification_past_its_deadline_gets_the_whole_one_next_and_teaches_the_clas
     assert!(!timed_out_before(&key));
 }
 
+/// The errors a frame's execution sees when the real worker client refuses a
+/// verification busy or kills it at its deadline read as the refusals the
+/// materializers wait out (`is_proof_worker_busy`, `is_proof_worker_timeout`),
+/// not as any other unavailability, which fails the frame.
+#[test]
+fn a_busy_or_timed_out_worker_reads_as_its_refusal_through_verify_in_worker() {
+    let policy = TokenPolicy::for_network(1);
+    let directory = tempfile::tempdir().unwrap();
+    let verify = |worker: &WorkerVerifier, fill: u8| {
+        let mut operation = TYPE_LATTICE_SHIELD.to_be_bytes().to_vec();
+        operation.resize(4_096, fill);
+        verify_in_worker(
+            worker,
+            &policy.network,
+            &domains::QUIL_TOKEN,
+            &operation,
+            policy.limits,
+            policy.native_budget,
+        )
+        .expect_err("harness: the worker gives no verdict")
+    };
+
+    // The configured wall timeout bounds the deadline: the child is killed.
+    let stuck = slow_worker(directory.path(), 30, Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let timeout = verify(&stuck, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "harness: the child outlived its deadline: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        super::super::is_proof_worker_timeout(&timeout)
+            && !super::super::is_proof_worker_busy(&timeout),
+        "TIMEOUT-MISREAD: a verification killed at its deadline reads as {timeout:?}"
+    );
+
+    // Every admission refused: the memory admission admits nothing.
+    let other = tempfile::tempdir().unwrap();
+    let refused = slow_worker(other.path(), 30, Duration::from_secs(30))
+        .with_memory_admission(std::sync::Arc::new(|_, _| None));
+    let busy = verify(&refused, 2);
+    assert!(
+        super::super::is_proof_worker_busy(&busy) && !super::super::is_proof_worker_timeout(&busy),
+        "BUSY-MISREAD: a verification refused admission reads as {busy:?}"
+    );
+}
+
 #[test]
 fn the_timed_out_operations_remembered_stay_bounded() {
     for n in 0..(TIMED_OUT_ENTRIES + 8) as u32 {
