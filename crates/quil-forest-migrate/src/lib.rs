@@ -126,7 +126,7 @@ pub fn forest_root_of_vertex_blobs(
     let leaves = flatten_phase_leaves(vertex_blobs)?;
     let mem = quil_forest::MemTreeStore::default();
     Ok(quil_forest::commit(&mem, 0, leaves)
-        .map_err(|e| anyhow::anyhow!("forest verify commit: {e}"))?
+        .map_err(|e| walk::forest_commit_error("forest verify commit", e))?
         .0)
 }
 

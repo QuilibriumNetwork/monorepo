@@ -676,7 +676,9 @@ fn sync_step_error(e: anyhow::Error, at: SyncStep<'_>) -> QuilError {
             at.step
         );
     }
-    QuilError::Internal(format!("{}: {e}", at.step))
+    // `{e:#}`: a staged phase commits through the JMT, whose "failed to
+    // insert key" context would otherwise hide the cause.
+    QuilError::Internal(format!("{}: {e:#}", at.step))
 }
 
 /// What [`HypergraphCrdt::checkpoint_synced_view`] found.
@@ -5528,7 +5530,7 @@ impl HypergraphCrdt {
                     &bits,
                     target.map(|_| roots[phase_idx]),
                 )
-                .map_err(|e| QuilError::Internal(format!("rewind phase {phase_idx}: {e}")))?;
+                .map_err(|e| QuilError::Internal(format!("rewind phase {phase_idx}: {e:#}")))?;
             if target.is_none() && !empty(&phase.root()) {
                 return Err(QuilError::Internal(format!(
                     "rewind phase {phase_idx} did not empty the shard"
@@ -10348,6 +10350,31 @@ mod forest_commit_error_tests {
         let text = forest_commit_error("forest commit", stopped).to_string();
         assert!(
             text.contains("forest commit: failed to insert key 0 for version 4"),
+            "{text}"
+        );
+        assert!(text.contains("overlay read operation limit"), "{text}");
+    }
+
+    /// A sync step the JMT stops names its cause too.
+    #[test]
+    fn a_sync_step_error_carries_its_cause() {
+        let stopped = anyhow::anyhow!("overlay read operation limit: 5 reads allowed")
+            .context("failed to insert key 0 for version 4");
+        let step = SyncStep {
+            step: "stage synced phase",
+            shard: &[0x74; 32],
+            phase: 0,
+            bit_path_bits: 0,
+            base_version: None,
+            staged_version: 4,
+            chunk: 0,
+            chunk_leaves: 1,
+            planned_leaves: 1,
+            rebases: 0,
+        };
+        let text = sync_step_error(stopped, step).to_string();
+        assert!(
+            text.contains("stage synced phase: failed to insert key 0 for version 4"),
             "{text}"
         );
         assert!(text.contains("overlay read operation limit"), "{text}");
