@@ -80,8 +80,8 @@ pub struct CommittedRowStats {
     /// nonempty rows.
     pub emptied_in_commit: u64,
     /// Sampled answers a store read contradicted once a watched write had
-    /// landed since the answer, which the read may have seen: no row was
-    /// dropped for it.
+    /// landed since the answer, which the read may have seen: only the
+    /// sampled row was dropped for it.
     pub raced: u64,
     /// Commits whose watched writes the rows could not account for (more
     /// than one batch, a range deletion, another database, a key no row
@@ -423,9 +423,10 @@ impl CommittedRows {
     /// answer's sequence (a snapshot's may lie below, in an interval only
     /// old-version deletes extended), the store read saw what the answer
     /// did: the rows were wrong, and never answer again. Otherwise a watched
-    /// write landed since, which the read may have seen: no verdict, and the
-    /// rows stay, as [`Self::current`] or the commit that wrote it already
-    /// keeps them only where they hold.
+    /// write landed since, which the read may have seen: no verdict. Only
+    /// the sampled row is dropped, which a commit that did not write it may
+    /// have kept; the others stay, as [`Self::current`] or the commit that
+    /// wrote it already keeps them only where they hold.
     pub(crate) fn mismatch(&self, answered: Ticket, phase: usize, address: &[u8; 32]) {
         // Exact under the write barrier: every landed write has counted.
         let watched = self
@@ -437,6 +438,12 @@ impl CommittedRows {
         state.stats.verified += 1;
         if watched != Some(state.valid_at) || !state.covers(answered.valid_at) {
             state.stats.raced += 1;
+            // The row may also be wrong: a later commit that did not write
+            // it kept it. Drop it alone, so its next read refills it.
+            state.remove(&RowKey {
+                phase: phase as u8,
+                address: *address,
+            });
             return;
         }
         state.stats.mismatches += 1;
@@ -1692,8 +1699,8 @@ mod tests {
     }
 
     /// A commit of this CRDT landing between a sampled answer and its store
-    /// read explains the difference: it drops no row, so the next frame
-    /// reads none from the store.
+    /// read explains the difference: it drops only the sampled row, so the
+    /// next frame reads no other row from the store.
     #[test]
     fn a_race_with_an_own_commit_keeps_the_rows() {
         let (_dir, db, rows) = rows();
@@ -1718,7 +1725,7 @@ mod tests {
             cleared,
             "RACE-KEEPS-ROWS: a race dropped the rows"
         );
-        assert_eq!(answer(&rows, 0, &A), Some(Some(b"new".to_vec())));
+        assert_eq!(answer(&rows, 0, &A), None);
         assert_eq!(answer(&rows, 0, &B), Some(Some(b"b".to_vec())));
     }
 
