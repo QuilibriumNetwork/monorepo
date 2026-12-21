@@ -205,6 +205,30 @@ async fn application_route(
     route_from_metadata(&response.raw_data)
 }
 
+/// The bundle a settlement pays for to carry `request`, stamped now: its
+/// first slot is left for the settlement's claim.
+#[cfg(feature = "native-proof")]
+pub(crate) fn paid_rest(
+    request: &MessageRequest,
+) -> anyhow::Result<quil_execution::message_envelope::CanonicalMessageBundle> {
+    use quil_execution::message_envelope::{
+        proto_message_request_to_canonical_inner_bytes, CanonicalMessageBundle,
+        CanonicalMessageRequest,
+    };
+    let inner = proto_message_request_to_canonical_inner_bytes(request)
+        .map_err(|e| anyhow::anyhow!("canonical request: {e}"))?;
+    Ok(CanonicalMessageBundle {
+        requests: vec![
+            None,
+            Some(
+                CanonicalMessageRequest::wrap(inner)
+                    .map_err(|e| anyhow::anyhow!("wrap request: {e}"))?,
+            ),
+        ],
+        timestamp: now_millis(),
+    })
+}
+
 /// Submit `request` executed under `execution_domain` in a bundle that opens
 /// with a settlement claim paying its QUIL fee: build the bundle, pay a QUIL
 /// settlement from this node's wallet bound to it, wait for certification, then
@@ -219,29 +243,13 @@ pub async fn send_paid_request(
     execution_domain: [u8; 32],
     request: MessageRequest,
 ) -> anyhow::Result<()> {
-    use quil_execution::message_envelope::{
-        proto_message_request_to_canonical_inner_bytes, CanonicalMessageBundle,
-        CanonicalMessageRequest,
-    };
     // Before paying: the settlement cannot be recovered once it funds a
     // bundle the application's engine skips.
     check_request_route(
         &request,
         &application_route(client, &execution_domain).await?,
     )?;
-    let timestamp = now_millis();
-    let inner = proto_message_request_to_canonical_inner_bytes(&request)
-        .map_err(|e| anyhow::anyhow!("canonical request: {e}"))?;
-    let rest = CanonicalMessageBundle {
-        requests: vec![
-            None,
-            Some(
-                CanonicalMessageRequest::wrap(inner)
-                    .map_err(|e| anyhow::anyhow!("wrap request: {e}"))?,
-            ),
-        ],
-        timestamp,
-    };
+    let rest = paid_rest(&request)?;
     let paid = crate::commands::token::pay_for_bundle(
         global,
         execution_domain,

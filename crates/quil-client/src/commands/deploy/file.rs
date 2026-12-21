@@ -63,12 +63,15 @@ async fn deploy_single_vertex(
     raw_data: &[u8],
 ) -> anyhow::Result<[u8; 32]> {
     let data_address = Sha3_256::digest(raw_data);
+    let address = [domain, data_address.as_slice()].concat();
+    let before = crate::outcome::vertex_before_write(client, &address).await?;
     let op = build_vertex_add(&dc.key_manager, domain, &data_address, raw_data, read_pk)?;
     let request = MessageRequest {
         request: Some(Request::VertexAdd(op)),
         timestamp: 0,
     };
     dc.send_paid(client, domain, request).await?;
+    crate::outcome::confirm_vertex_write(client, &address, before).await?;
     Ok(data_address.into())
 }
 

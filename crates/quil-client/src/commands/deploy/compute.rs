@@ -69,14 +69,25 @@ async fn deploy_new_compute_intrinsic(
         rdf_schema,
     };
 
+    let domain = deploy
+        .config
+        .as_ref()
+        .map(quil_execution::compute_intrinsic::conversions::compute_config_from_proto)
+        .ok_or_else(|| anyhow::anyhow!("compute configuration missing"))
+        .and_then(|config| {
+            quil_execution::compute_intrinsic::materialize::compute_deploy_domain(&config)
+                .map_err(|e| anyhow::anyhow!("deploy domain: {e}"))
+        })?;
     let mut client = dc.connect().await?;
     let request = MessageRequest {
         request: Some(Request::ComputeDeploy(deploy)),
         timestamp: 0,
     };
-    dc.send_deploy(&mut client, request).await?;
+    dc.deploy_and_confirm(&mut client, request, "compute intrinsic", &domain)
+        .await?;
 
     println!("Compute intrinsic deployed successfully");
+    println!("Domain: {}", hex::encode(domain));
     Ok(())
 }
 
@@ -103,7 +114,7 @@ async fn deploy_code_to_existing_domain(
     };
     dc.send_paid(&mut client, &domain, request).await?;
 
-    println!("Code deployed successfully");
+    println!("Code deployment sent ({})", crate::outcome::UNCONFIRMED);
     println!("  Domain: {}", hex::encode(&domain));
     Ok(())
 }

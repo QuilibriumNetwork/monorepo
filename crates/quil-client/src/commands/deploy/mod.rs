@@ -269,6 +269,21 @@ impl DeployCtx {
         .await
     }
 
+    /// Submit the deploy `request` of the `kind` application its
+    /// configuration derives at `domain`, and return once the network holds
+    /// it ([`crate::outcome::confirm_deploy`]).
+    pub async fn deploy_and_confirm(
+        &self,
+        client: &mut NodeServiceClient<Channel>,
+        request: MessageRequest,
+        kind: &str,
+        domain: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        let reader = client.clone();
+        let send = self.send_deploy(client, request);
+        crate::outcome::confirm_deploy(&reader, kind, domain, send).await
+    }
+
     /// Submit a write to an existing application, paid in QUIL.
     pub async fn send_paid(
         &self,

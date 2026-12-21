@@ -149,7 +149,7 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
     };
     // Updates are submitted on the token's own domain.
     dc.send_paid(&mut client, &domain, request).await?;
-    println!("Token update submitted successfully");
+    println!("Token update sent ({})", crate::outcome::UNCONFIRMED);
     for note in notes {
         eprintln!("{note}");
     }

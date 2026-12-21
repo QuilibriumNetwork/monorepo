@@ -111,6 +111,6 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
         timestamp: 0,
     };
     dc.send_paid(&mut client, &domain, request).await?;
-    println!("Compute update submitted successfully");
+    println!("Compute update sent ({})", crate::outcome::UNCONFIRMED);
     Ok(())
 }
