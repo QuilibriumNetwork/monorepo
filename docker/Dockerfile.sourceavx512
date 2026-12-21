@@ -61,14 +61,23 @@ RUN ARCH=$(dpkg --print-architecture) && \
 ARG GMP_VERSION=6.3.0
 # sha256 of gmp-6.3.0.tar.xz; set it together with GMP_VERSION.
 ARG GMP_SHA256=a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898
+# Mirrors are tried in order; each download must pass GMP_SHA256.
+ARG GMP_MIRRORS="https://gmplib.org/download/gmp https://ftp.gnu.org/gnu/gmp"
 # Force cross-compile mode (--build != --host) so configure does not
 # attempt to RUN test binaries. The build container's CPU may lack
 # AVX-512, but the produced object code targets skylake-avx512 and
 # will only ever run on hosts that have it. Without cross-compile
 # mode, GMP's ABI probe SIGILLs on the build machine and configure
 # aborts with "program does not run".
-RUN wget https://gmplib.org/download/gmp/gmp-${GMP_VERSION}.tar.xz && \
-    echo "${GMP_SHA256}  gmp-${GMP_VERSION}.tar.xz" | sha256sum -c - && \
+RUN ok= && \
+    for m in ${GMP_MIRRORS}; do \
+        if wget -T 30 -t 2 "$m/gmp-${GMP_VERSION}.tar.xz" && \
+           echo "${GMP_SHA256}  gmp-${GMP_VERSION}.tar.xz" | sha256sum -c -; then \
+            ok=1; break; \
+        fi; \
+        rm -f gmp-${GMP_VERSION}.tar.xz; \
+    done && \
+    test -n "$ok" && \
     tar -xf gmp-${GMP_VERSION}.tar.xz && \
     cd gmp-${GMP_VERSION} && \
     ./configure \
