@@ -545,6 +545,16 @@ const PROOF_WORKER_BUSY_RUNBOOK: &str = "none while it recovers: the frame waits
     proof worker slot. If it persists, check the node's worker processes (local slot: this \
     process's verifications; node-wide slot: other node processes) and the host's memory and \
     CPU";
+/// What an operator checks while a finalized frame's message is retried
+/// after its verification timed out.
+const PROOF_WORKER_TIMEOUT_RUNBOOK: &str = "none while it recovers: the frame retries in place, \
+    the next verification with the whole proofWorker.wallTimeoutSecs. If it persists, check this \
+    node's CPU and memory load and the proof worker's verification lines";
+/// What an operator checks once a finalized frame's verifications have
+/// timed out for [`PROOF_WORKER_BUSY_ESCALATE_AFTER`].
+const PROOF_WORKER_TIMEOUT_STUCK_RUNBOOK: &str = "GLOBAL execution of this frame waits on a \
+    proof verification that overruns proofWorker.wallTimeoutSecs on every try: check this \
+    node's CPU and memory load; on a host that is not loaded, raise proofWorker.wallTimeoutSecs";
 /// What an operator does about a boundary pass held by a local fault.
 /// Never to remove a damaged marker: the pass would run again on a state it
 /// may already have changed, and evict more than the network did (evictions
@@ -3099,10 +3109,12 @@ impl FrameMaterializer {
     }
 
     /// Run `attempt`, one message's validation or execution of finalized
-    /// frame `frame`, again in place while the proof worker refuses it busy:
-    /// the refusal is transient, and the engines keep none of a refused
-    /// message's writes, so the frame's staged execution goes on rather
-    /// than stop the node ([`wait_out_busy_proof_worker`]). Tentative
+    /// frame `frame`, again in place while the proof worker refuses it busy
+    /// or its verification times out: both are transient (a timeout caches
+    /// no verdict, and the next try gets the whole wall timeout), and the
+    /// engines keep none of a refused message's writes, so the frame's staged
+    /// execution goes on rather than stop the node
+    /// ([`wait_out_busy_proof_worker`]). Tentative
     /// execution returns the refusal: its caller retries the whole attempt
     /// and then runs the frame in place.
     fn wait_for_proof_worker<T>(
@@ -3885,10 +3897,54 @@ fn sleep_unless_shut_down(
     }
 }
 
+/// A proof-worker refusal a finalized frame's message waits out in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransientRefusal {
+    /// No free slot within the admission wait.
+    Busy,
+    /// The verification overran its deadline and its child was killed.
+    Timeout,
+}
+
+impl TransientRefusal {
+    fn of(error: &QuilError) -> Option<Self> {
+        use quil_execution::token_intrinsic::{is_proof_worker_busy, is_proof_worker_timeout};
+        if is_proof_worker_busy(error) {
+            Some(Self::Busy)
+        } else if is_proof_worker_timeout(error) {
+            Some(Self::Timeout)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Timeout => "timeout",
+        }
+    }
+
+    fn runbook(self) -> &'static str {
+        match self {
+            Self::Busy => PROOF_WORKER_BUSY_RUNBOOK,
+            Self::Timeout => PROOF_WORKER_TIMEOUT_RUNBOOK,
+        }
+    }
+
+    fn stuck_runbook(self) -> &'static str {
+        match self {
+            Self::Busy => PROOF_WORKER_BUSY_STUCK_RUNBOOK,
+            Self::Timeout => PROOF_WORKER_TIMEOUT_STUCK_RUNBOOK,
+        }
+    }
+}
+
 /// Run `attempt`, one message's validation or execution of finalized frame
-/// `frame`, again while the proof worker refuses it busy, the wait between
-/// tries growing from [`PROOF_WORKER_BUSY_FIRST_WAIT`] to
-/// [`PROOF_WORKER_BUSY_MAX_WAIT`]. It warns at the first refusal, with the
+/// `frame`, again while the proof worker refuses it busy or its verification
+/// times out ([`TransientRefusal`]), the wait between tries growing from
+/// [`PROOF_WORKER_BUSY_FIRST_WAIT`] to [`PROOF_WORKER_BUSY_MAX_WAIT`]. It
+/// warns at the first refusal, with its kind and, for a busy one, the
 /// admission that refused and what held it, then at most every
 /// [`PROOF_WORKER_BUSY_WARN_EVERY`] with the refusals so far; logs one
 /// `error!` once it has waited [`PROOF_WORKER_BUSY_ESCALATE_AFTER`]; and ends
@@ -3906,9 +3962,11 @@ fn wait_out_busy_proof_worker<T>(
     let mut warned: Option<std::time::Instant> = None;
     let mut escalated = false;
     loop {
-        let error = match attempt() {
-            Err(error) if quil_execution::token_intrinsic::is_proof_worker_busy(&error) => error,
-            result => {
+        let result = attempt();
+        let refusal = result.as_ref().err().and_then(TransientRefusal::of);
+        let (refusal, error) = match (refusal, result) {
+            (Some(refusal), Err(error)) => (refusal, error),
+            (_, result) => {
                 if refusals > 0 {
                     log_busy_wait_end(
                         frame,
@@ -3929,10 +3987,11 @@ fn wait_out_busy_proof_worker<T>(
                 frame,
                 refusals,
                 waited_ms,
+                refusal = refusal.label(),
                 %error,
                 scope = "this node",
                 action = "none: the next start executes the frame",
-                "proof worker busy for a finalized frame's message while the node shuts down; \
+                "proof worker refused a finalized frame's message while the node shuts down; \
                  stopped waiting, the frame is not executed in this process"
             );
             return Err(error);
@@ -3953,11 +4012,12 @@ fn wait_out_busy_proof_worker<T>(
                 refusals,
                 waited_s = waited.as_secs(),
                 threshold_s = PROOF_WORKER_BUSY_ESCALATE_AFTER.as_secs(),
+                refusal = refusal.label(),
                 %error,
                 latest_refusal = %latest_refusal(),
                 scope = "this node",
-                action = PROOF_WORKER_BUSY_STUCK_RUNBOOK,
-                "proof worker has refused a finalized frame's message busy past the stuck \
+                action = refusal.stuck_runbook(),
+                "proof worker has refused a finalized frame's message past the stuck \
                  threshold; GLOBAL execution still waits in place"
             );
         } else if since_warned.is_none_or(|since| since >= PROOF_WORKER_BUSY_WARN_EVERY) {
@@ -3967,11 +4027,12 @@ fn wait_out_busy_proof_worker<T>(
                 refusals,
                 wait_ms = wait.as_millis() as u64,
                 waited_ms,
+                refusal = refusal.label(),
                 %error,
                 latest_refusal = %latest_refusal(),
                 scope = "this node",
-                action = PROOF_WORKER_BUSY_RUNBOOK,
-                "proof worker busy for a finalized frame's message; retrying in place"
+                action = refusal.runbook(),
+                "proof worker refused a finalized frame's message; retrying in place"
             );
         }
         clock.sleep(wait, shutdown);
@@ -3992,7 +4053,7 @@ fn log_busy_wait_end<T>(
             frame,
             refusals,
             waited_ms,
-            "proof worker admitted the finalized frame's message after busy refusals; GLOBAL \
+            "proof worker admitted the finalized frame's message after refusals; GLOBAL \
              execution goes on"
         ),
         Err(error) if error.is_execution_unavailable() => warn!(
@@ -4002,7 +4063,7 @@ fn log_busy_wait_end<T>(
             %error,
             scope = "this node",
             action = "see the frame's failure line",
-            "proof worker no longer busy for the finalized frame's message, but its execution \
+            "proof worker no longer refuses the finalized frame's message, but its execution \
              is unavailable; the frame stops"
         ),
         Err(error) => info!(
@@ -4010,7 +4071,7 @@ fn log_busy_wait_end<T>(
             refusals,
             waited_ms,
             %error,
-            "proof worker no longer busy for the finalized frame's message, which then failed; \
+            "proof worker no longer refuses the finalized frame's message, which then failed; \
              the frame skips it"
         ),
     }
@@ -4164,6 +4225,73 @@ mod tests {
         assert!(
             lines_with(&log, "WARN", "retrying in place").len() <= bound as usize,
             "{log}"
+        );
+    }
+
+    /// A verification that timed out on a finalized frame's message is
+    /// retried in place, not returned to stop the node: the timeout caches
+    /// no verdict and the engines keep none of the message's writes. The
+    /// wait warns with the timeout's runbook, and a wait past the stuck
+    /// threshold names the wall timeout to check.
+    #[test]
+    fn a_timed_out_verification_is_retried_in_place() {
+        use quil_lattice_ct::confidential::relation::backend::{
+            worker_client::ClientError, worker_process::WorkerError,
+        };
+        // As `TokenPolicy` reports a killed verification.
+        let timeout = || {
+            QuilError::ExecutionUnavailable(format!(
+                "token proof worker: {:?}",
+                ClientError::Process(WorkerError::Timeout)
+            ))
+        };
+        let wait = |timeouts: usize| {
+            let clock = SimulatedClock::new();
+            let mut left = timeouts;
+            let mut result = None;
+            let log = logged(|| {
+                result = Some(wait_out_busy_proof_worker(
+                    7,
+                    &tokio_util::sync::CancellationToken::new(),
+                    &clock,
+                    || match left {
+                        0 => Ok(()),
+                        _ => {
+                            left -= 1;
+                            Err(timeout())
+                        }
+                    },
+                ));
+            });
+            (result.unwrap(), left, log)
+        };
+        let (result, left, log) = wait(1);
+        assert!(
+            result.is_ok() && left == 0,
+            "timeout_stops_frame: a timed-out verification of a finalized frame's message \
+             returned {result:?} with {left} timeouts left instead of being retried in place"
+        );
+        let warns = lines_with(&log, "WARN", "retrying in place");
+        assert_eq!(warns.len(), 1, "{log}");
+        assert!(
+            warns[0].contains("refusal=\"timeout\"") || warns[0].contains("refusal=timeout"),
+            "{}",
+            warns[0]
+        );
+        assert!(warns[0].contains("wallTimeoutSecs"), "{}", warns[0]);
+        assert_eq!(
+            lines_with(&log, "INFO", "GLOBAL execution goes on").len(),
+            1,
+            "{log}"
+        );
+        let (result, _, log) = wait(1000);
+        assert!(result.is_ok(), "{result:?}");
+        let errors = lines_with(&log, "ERROR", "stuck threshold");
+        assert_eq!(errors.len(), 1, "{log}");
+        assert!(
+            errors[0].contains("raise proofWorker.wallTimeoutSecs"),
+            "{}",
+            errors[0]
         );
     }
 

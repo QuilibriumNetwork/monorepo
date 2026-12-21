@@ -269,6 +269,28 @@ mod tests {
         ));
     }
 
+    /// A verification killed at its deadline reads as `PROOF_WORKER_TIMEOUT`,
+    /// distinct from a busy worker and from other worker failures.
+    #[test]
+    fn a_timed_out_verification_is_recognizably_timed_out() {
+        use quil_lattice_ct::confidential::relation::backend::worker_client::ClientError;
+        let unavailable = |error: ClientError| {
+            QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}"))
+        };
+        let timeout = unavailable(ClientError::Process(WorkerError::Timeout));
+        assert!(super::super::is_proof_worker_timeout(&timeout));
+        assert!(!super::super::is_proof_worker_busy(&timeout));
+        assert!(!super::super::is_proof_worker_timeout(&unavailable(
+            ClientError::Busy
+        )));
+        assert!(!super::super::is_proof_worker_timeout(&unavailable(
+            ClientError::Process(WorkerError::UnexpectedExit(Some(1)))
+        )));
+        assert!(!super::super::is_proof_worker_timeout(
+            &QuilError::InvalidArgument(super::super::PROOF_WORKER_TIMEOUT.into())
+        ));
+    }
+
     /// Callers verifying one operation at the same time share a single
     /// verification; an attempt that ends without a verdict leaves the next
     /// caller to verify, and only the caller whose attempt failed sees it.
