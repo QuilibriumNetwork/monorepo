@@ -55,8 +55,8 @@ use registry_rows::RegistryRows;
 #[path = "prover_registry_penalties.rs"]
 mod penalties;
 pub use penalties::{
-    boundary_pass_stages, boundary_stage_done, boundary_stage_refused, note_boundary_pass,
-    open_boundary_pass, LeaveDeparture, SeniorityPenalty, SeniorityPenaltyPass,
+    boundary_pass_marker, boundary_pass_stages, boundary_stage_done, boundary_stage_refused,
+    note_boundary_pass, open_boundary_pass, LeaveDeparture, SeniorityPenalty, SeniorityPenaltyPass,
     BOUNDARY_PASS_EVICTIONS, BOUNDARY_PASS_EVICTIONS_REFUSED, BOUNDARY_PASS_PENALTIES,
     BOUNDARY_PASS_PENALTIES_REFUSED,
 };

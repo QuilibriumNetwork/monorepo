@@ -6455,6 +6455,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     }
                                 }
                             }
+                            // A frame held at its epoch boundary pass is retried on
+                            // the state its batch committed; a pull now would change
+                            // that state under its pass. The reconcile resumes at the
+                            // first cycle after the hold ends.
+                            if let Some(held) = sync_mat.as_ref().and_then(|m| m.boundary_held_frame()) {
+                                if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: waits for a held boundary frame", &[], &[]) {
+                                    warn!(attempts, held, scope = "this node",
+                                        action = "none while the held frame's retries are logged",
+                                        "reconcile: GLOBAL execution holds a frame at its epoch boundary pass; \
+                                         the prover tree is not pulled until the hold ends");
+                                }
+                                continue;
+                            }
                             // DETERMINISTIC CONVERGENCE TARGET + TRY EVERY PEER.
                             // Pin to the latest FINALIZED frame's
                             // prover_tree_commitment — a single value every archive
@@ -6650,7 +6663,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                     .ok()
                                                     .and_then(|f| f.header.map(|h| h.frame_number))
                                                     .unwrap_or(0);
-                                                m.set_prover_root_synced(true, vf);
                                                 // BRIDGE THE FOREST SYNC TO THE VOTE GATE. The
                                                 // trust-sync updated the forest TREE, but #1 (the
                                                 // vote seam) and the producer read the IN-MEMORY
@@ -6659,16 +6671,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 // reconcile does NOT touch. Without re-seeding it
                                                 // the sync converges every 5 min (match_ok=true)
                                                 // yet #1 keeps nullifying on the old root and the
-                                                // halt never clears. `record_current_prover_root`
-                                                // re-records that entry from the freshly-synced
-                                                // LIVE forest root, so the vote gate now sees the
-                                                // converged root and consensus can resume.
-                                                m.record_current_prover_root();
-                                                // The synced prover shard may hold
-                                                // split or merge requests whose
-                                                // pending records this node never
-                                                // wrote: scan at the next frame.
-                                                quil_execution::global_intrinsic::intrinsic::request_pending_repair();
+                                                // halt never clears. The adoption re-records that
+                                                // entry from the freshly-synced LIVE forest root,
+                                                // so the vote gate now sees the converged root
+                                                // and consensus can resume.
+                                                //
                                                 // SHARD/CURSOR CONSISTENCY. The reconcile just
                                                 // pulled the global prover shard to the head's
                                                 // (QC'd) prover_tree_commitment. If the durable
@@ -6688,23 +6695,48 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 // the poller); only the re-derivation of
                                                 // already-committed state is skipped — exactly
                                                 // what `run_state_jump` does after a full sync.
-                                                let cursor = m.last_materialized_frame();
-                                                if vf > cursor {
-                                                    match sync_cs
-                                                        .put_global_materialized_cursor(vf)
-                                                    {
-                                                        Ok(()) => {
-                                                            m.seed_cursor(vf);
+                                                //
+                                                // The same batch marks the boundary pass of the
+                                                // cursor's epoch done: the synced state holds it.
+                                                // Nothing is adopted while GLOBAL execution holds
+                                                // a frame: the cursor would pass the frame its
+                                                // marker names, and nothing then recovers it. The
+                                                // mismatch stays, so the next cycle after the
+                                                // hold reconciles again.
+                                                match m.adopt_reconciled_head(vf) {
+                                                    Ok(quil_engine::frame_materializer::ReconciledHead::Held(held)) => {
+                                                        if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: GLOBAL execution holds a frame", &[], &[]) {
+                                                            warn!(
+                                                                attempts,
+                                                                held,
+                                                                head = vf,
+                                                                scope = "this node",
+                                                                action = "none while the held frame's retries are logged; \
+                                                                          else see its recovery error",
+                                                                "reconcile: GLOBAL execution holds a frame; the synced \
+                                                                 head is not adopted until the hold ends, and the \
+                                                                 next cycle reconciles again",
+                                                            );
+                                                        }
+                                                    }
+                                                    Ok(quil_engine::frame_materializer::ReconciledHead::Adopted { from: cursor, to }) => {
+                                                        m.set_prover_root_synced(true, vf);
+                                                        // The synced prover shard may hold
+                                                        // split or merge requests whose
+                                                        // pending records this node never
+                                                        // wrote: scan at the next frame.
+                                                        quil_execution::global_intrinsic::intrinsic::request_pending_repair();
+                                                        if to > cursor {
                                                             // The skipped frames' local
                                                             // records (shard grid, pending
                                                             // splits and merges) are never
                                                             // written here.
                                                             warn!(
                                                                 from = cursor,
-                                                                to = vf,
+                                                                to,
                                                                 skipped_from = cursor + 1,
-                                                                skipped_to = vf,
-                                                                skipped_frames = vf - cursor,
+                                                                skipped_to = to,
+                                                                skipped_frames = to - cursor,
                                                                 "reconcile: advanced materialized \
                                                                  cursor to the synced prover head \
                                                                  (breaks the shard-ahead-of-cursor \
@@ -6721,15 +6753,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                                  shard grid` line with other archives",
                                                             );
                                                         }
-                                                        Err(e) => if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: cursor advance failed", &[], &[]) {
-                                                            warn!(
-                                                                attempts,
-                                                                error = %e,
-                                                                cursor = vf,
-                                                                "reconcile: cursor advance failed",
-                                                            );
-                                                        },
                                                     }
+                                                    Err(e) => if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: cursor advance failed", &[], &[]) {
+                                                        warn!(
+                                                            attempts,
+                                                            error = %e,
+                                                            cursor = vf,
+                                                            "reconcile: cursor advance failed",
+                                                        );
+                                                    },
                                                 }
                                             }
                                         }

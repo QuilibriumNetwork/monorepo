@@ -69,15 +69,20 @@ pub fn boundary_stage_done(stages: u8, stage: u8) -> bool {
         || (stage == BOUNDARY_PASS_PENALTIES && stages & BOUNDARY_PASS_EVICTIONS != 0)
 }
 
+/// The boundary-pass marker's value: `epoch`, then its stage bits `stages`.
+pub fn boundary_pass_marker(epoch: u64, stages: u8) -> Vec<u8> {
+    let mut value = epoch.to_be_bytes().to_vec();
+    value.push(stages);
+    value
+}
+
 /// Open `epoch`'s boundary pass in `state`, with no stage done, whatever
 /// marker was there (a damaged one included). Staged with the boundary
 /// frame's state batch, so a restart before the pass finds every stage owed.
 pub fn open_boundary_pass(state: &HypergraphState, epoch: u64) {
-    let mut value = epoch.to_be_bytes().to_vec();
-    value.push(0);
     state.stage_records([quil_types::store::RecordMutation {
         key: quil_store::encoding::global_boundary_pass_key(),
-        value: Some(value),
+        value: Some(boundary_pass_marker(epoch, 0)),
     }]);
 }
 
@@ -100,11 +105,10 @@ pub fn boundary_pass_stages(state: &HypergraphState, epoch: u64) -> QuilResult<u
 /// Record `stage` of `epoch`'s boundary pass as done in `state`, beside the
 /// stage's own writes: the caller commits them in one batch.
 pub fn note_boundary_pass(state: &HypergraphState, epoch: u64, stage: u8) -> QuilResult<()> {
-    let mut value = epoch.to_be_bytes().to_vec();
-    value.push(boundary_pass_stages(state, epoch)? | stage);
+    let stages = boundary_pass_stages(state, epoch)? | stage;
     state.stage_records([quil_types::store::RecordMutation {
         key: quil_store::encoding::global_boundary_pass_key(),
-        value: Some(value),
+        value: Some(boundary_pass_marker(epoch, stages)),
     }]);
     Ok(())
 }

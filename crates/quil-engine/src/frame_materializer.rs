@@ -34,7 +34,7 @@ pub use execution_branch::{
 };
 #[path = "frame_materializer_checkpoint.rs"]
 mod execution_checkpoint;
-pub use execution_checkpoint::{GlobalExecutionCheckpoint, UnfinishedExecution};
+pub use execution_checkpoint::{GlobalExecutionCheckpoint, ReconciledHead, UnfinishedExecution};
 #[path = "frame_materializer_selected_parent.rs"]
 mod selected_parent;
 pub(crate) use selected_parent::ParentStateDifference;
@@ -5722,6 +5722,70 @@ mod tests {
             "BUNDLES_LOST: the held frame's consumed bundles were not handed back"
         );
         assert_eq!(materializer.boundary_held_frame(), None);
+    }
+
+    /// A prover-tree reconcile adopts nothing while a frame is held at its
+    /// epoch boundary pass in this process: neither the cursor nor the
+    /// root moves past it. Once the hold ends, the next reconcile adopts its
+    /// head. (This store keeps no execution checkpoint, so only the
+    /// process's own hold names the frame.)
+    #[test]
+    fn a_reconcile_adopts_nothing_while_a_boundary_frame_is_held() {
+        let (materializer, store) = boundary_pass_materializer();
+        let epoch = 940u64;
+        let boundary = quil_types::consensus::epoch_start_frame(epoch);
+        let frame = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: boundary,
+                difficulty: 200_000,
+                ..Default::default()
+            }),
+            requests: Vec::new(),
+        };
+        let cursor = || {
+            let txn = store.new_transaction(false).unwrap();
+            let cursor = txn
+                .get(&quil_store::encoding::global_materialized_cursor_key())
+                .unwrap();
+            txn.abort().unwrap();
+            cursor
+        };
+        materializer.seed_cursor(boundary - 1);
+        quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(epoch));
+        let executed = materializer.materialize(&frame);
+        quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+        assert!(
+            executed.is_err(),
+            "SETUP: the boundary pass must hold its frame"
+        );
+        assert_eq!(
+            materializer.boundary_held_frame(),
+            Some(boundary),
+            "SETUP: held"
+        );
+        let (durable, in_memory) = (cursor(), materializer.last_materialized_frame());
+        let head = boundary + 5;
+        let adopted = materializer.adopt_reconciled_head(head).unwrap();
+        assert_eq!(
+            (adopted, cursor(), materializer.last_materialized_frame()),
+            (ReconciledHead::Held(boundary), durable, in_memory),
+            "PAST_HOLD: a reconcile moved the cursor past the frame held at its boundary pass"
+        );
+        let HeldBoundary::Retry(wait) = materializer.retry_held_boundary_pass() else {
+            panic!("SETUP: a held frame waits before its first retry");
+        };
+        std::thread::sleep(wait);
+        assert!(matches!(
+            materializer.retry_held_boundary_pass(),
+            HeldBoundary::Recovered(_)
+        ));
+        let adopted = materializer.adopt_reconciled_head(head).unwrap();
+        assert!(
+            matches!(adopted, ReconciledHead::Adopted { to, .. } if to == head),
+            "NO_RESUME: the reconcile after the hold did not adopt its head: {adopted:?}"
+        );
+        assert_eq!(cursor(), Some(head.to_be_bytes().to_vec()));
+        assert_eq!(materializer.last_materialized_frame(), head);
     }
 
     /// A hold keeps the seat parts its frame applied, for the mempool to

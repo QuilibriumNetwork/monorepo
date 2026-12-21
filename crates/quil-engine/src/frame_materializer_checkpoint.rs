@@ -20,6 +20,19 @@ pub enum UnfinishedExecution {
     Applied(u64),
 }
 
+/// What [`FrameMaterializer::adopt_reconciled_head`] did with the head a
+/// verified prover-tree reconcile synced to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconciledHead {
+    /// GLOBAL execution holds this frame (at its epoch boundary pass, or its
+    /// unfinished-execution marker stands): nothing was recorded, and the
+    /// reconcile is retried once the hold ends.
+    Held(u64),
+    /// The durable cursor moved from `from` to `to` (equal when the head was
+    /// not past it), with the boundary-pass marker naming `to`'s epoch.
+    Adopted { from: u64, to: u64 },
+}
+
 /// An unfinished-execution marker resolved: the outcome, the durable cursor
 /// and the marker.
 type Unfinished = (UnfinishedExecution, u64, GlobalExecutionCheckpoint);
@@ -364,6 +377,69 @@ impl FrameMaterializer {
             "recovered unfinished GLOBAL execution; the next certified frame authenticates the state"
         );
         Ok(Some(outcome))
+    }
+
+    /// Adopt the state a verified prover-tree reconcile left in the forest,
+    /// pinned to the QC'd root of `head`: record the live prover root at the
+    /// cursor (the vote gate reads it), then, in one store batch, move the
+    /// durable cursor up to `head` and mark the boundary pass of the cursor's
+    /// epoch done. The synced state already holds that pass; a marker left
+    /// from this node's own run would describe a state it no longer has.
+    ///
+    /// Nothing is recorded while GLOBAL execution holds a frame, at its
+    /// epoch boundary pass or by its unfinished-execution marker: moving the
+    /// cursor past it leaves the marker naming a frame the cursor no longer
+    /// matches, which no retry or restart then recovers. The caller tries
+    /// again after the hold ends. Runs under the frame lock, so no frame
+    /// executes meanwhile.
+    pub fn adopt_reconciled_head(&self, head: u64) -> Result<ReconciledHead> {
+        let _execution = self
+            .frame_execution
+            .lock()
+            .map_err(|_| unavailable("materializer frame lock poisoned"))?;
+        let _named = self.name_frame_lock("prover tree reconcile", head);
+        if let Some(frame) = self.boundary_held_frame() {
+            return Ok(ReconciledHead::Held(frame));
+        }
+        let pending = self
+            .hypergraph
+            .read_execution_record(&quil_store::encoding::global_execution_pending_key())?;
+        if let Some(pending) = pending {
+            let frame = GlobalExecutionCheckpoint::decode(&pending)?
+                .map_or(u64::MAX, |marked| marked.frame_number);
+            return Ok(ReconciledHead::Held(frame));
+        }
+        self.record_current_prover_root();
+        let _forest = self.hypergraph.lock_forest_writes();
+        let txn = self.hypergraph_store.new_transaction(false)?;
+        let cursor_key = quil_store::encoding::global_materialized_cursor_key();
+        let from = match txn.get(&cursor_key)? {
+            None => 0,
+            Some(bytes) => u64::from_be_bytes(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| unavailable("malformed GLOBAL materialized cursor"))?,
+            ),
+        };
+        let to = from.max(head);
+        if to > from {
+            txn.set(&cursor_key, &to.to_be_bytes())?;
+        }
+        txn.set(
+            &quil_store::encoding::global_boundary_pass_key(),
+            &quil_execution::prover_registry::boundary_pass_marker(
+                quil_types::consensus::epoch_for_frame(to),
+                quil_execution::prover_registry::BOUNDARY_PASS_PENALTIES
+                    | quil_execution::prover_registry::BOUNDARY_PASS_EVICTIONS,
+            ),
+        )?;
+        txn.commit()?;
+        self.last_materialized_frame.fetch_max(to, Ordering::SeqCst);
+        if let Some(cf) = &self.current_frame {
+            cf.materialize(to);
+        }
+        Ok(ReconciledHead::Adopted { from, to })
     }
 
     /// The stored frame `marked` names, whose body holds the records its
