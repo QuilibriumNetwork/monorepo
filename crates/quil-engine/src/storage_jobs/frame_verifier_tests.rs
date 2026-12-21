@@ -144,6 +144,31 @@ impl Admission {
             Duration::from_millis(800),
         )))
     }
+
+    /// A strict (macOS) admission for the node's tests, `available` bytes
+    /// available at normal pressure.
+    pub(crate) fn strict_with_available_for_tests(available: u64) -> &'static Admission {
+        Box::leak(Box::new(strict(
+            available,
+            || HostMemory {
+                pressure: Some(1),
+                capacity: None,
+            },
+            running,
+            Duration::from_millis(800),
+        )))
+    }
+
+    /// What the work due now on `receiver` returned, granted by a pass of
+    /// this admission ([`started`]); panics with `kept` once a pass left it
+    /// waiting.
+    pub(crate) fn started_for_tests(
+        &self,
+        receiver: &mpsc::Receiver<Option<Reservation>>,
+        kept: &str,
+    ) -> Option<Reservation> {
+        started(self, receiver, kept)
+    }
 }
 
 /// [`Admission::reserve_verifier`] of a 3 GiB check on a thread of its own,

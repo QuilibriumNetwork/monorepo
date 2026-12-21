@@ -3443,6 +3443,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// A settlement part reserves what opening its replicas holds, never
+    /// the replicas whole: four full leaves (4 GiB, as the 3.5 GiB part a
+    /// macOS node waited on with no end) are granted at once under strict
+    /// admission whose share (768 MiB of 1 GiB available) is below them.
+    #[test]
+    fn a_settlement_larger_than_the_share_is_granted_its_memory() {
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let leaves: Vec<Vec<u32>> = (0..4).map(|leaf| vec![leaf]).collect();
+        let epoch = 3;
+        let bytes = seat_part_bytes(
+            &replicas,
+            &[0x5D; 32],
+            &[0x6C; 32],
+            None,
+            Some((epoch, &leaves)),
+        )
+        .unwrap();
+        let admission = crate::storage_jobs::Admission::strict_with_available_for_tests(1 << 30);
+        let (granted, granted_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = granted.send(admission.reserve_settlement_until(
+                bytes,
+                epoch,
+                u64::MAX,
+                &|| false,
+                &|| false,
+            ));
+        });
+        let reservation = admission.started_for_tests(
+            &granted_rx,
+            &format!("PART-WHOLE: a settlement of {bytes} bytes waits beyond the share"),
+        );
+        assert!(reservation.is_some(), "the settlement gave up");
+    }
+
     /// A settlement missing a replica names why the worker's store lacks
     /// it (never encoded, leaf missing, evicted) and the epochs the store
     /// holds; the store's opening logs those epochs (2026-12-02: twelve

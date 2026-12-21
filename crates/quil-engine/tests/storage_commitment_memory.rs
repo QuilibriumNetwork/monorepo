@@ -288,6 +288,86 @@ fn a_frame_commitment_allocates_a_bounded_share_of_the_replica() {
     }
 }
 
+/// GLOBAL's record of two frames `slot`'s member committed from its whole
+/// replicas ([`reference_root`]): the frames chained, their accumulator,
+/// the frames' beacons and roots.
+fn chain_frames(leaves: &[Leaf], slot: &mut StorageSeatSlot) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    let frames = [(40u64, [0x31u8; 32]), (47, [0x33; 32])];
+    let roots: Vec<[u8; 32]> = frames
+        .iter()
+        .map(|(frame, rho_n)| reference_root(leaves, slot.epoch, *frame, rho_n))
+        .collect();
+    slot.frames = frames.len() as u64;
+    slot.chained = frames
+        .iter()
+        .map(|(frame, _)| (*frame, frame + 290))
+        .collect();
+    slot.accumulator = quil_execution::global_intrinsic::storage_seat::chain(
+        frames
+            .iter()
+            .zip(&roots)
+            .map(|((frame, rho_n), root)| (*frame, &rho_n[..], root)),
+    );
+    (frames.iter().map(|(_, rho_n)| *rho_n).collect(), roots)
+}
+
+/// A settlement opens its held leaves where its frames' queries fall, from
+/// a store reopened as after a restart: it holds less than one replica,
+/// read whole (`replica_load_bytes`) or allocated. Before, it read every
+/// held replica whole at once (a macOS node's settlement of 3.5 GiB of
+/// replicas waited for that memory with no end).
+#[test]
+fn a_settlement_holds_less_than_one_replica() {
+    let epoch = 1400;
+    let n = 1usize << 18; // 8 MiB replicas
+    let dir = tempfile::tempdir().unwrap();
+    let open = || ReplicaStore::new(Arc::new(quil_store::RocksDb::open(dir.path()).unwrap()));
+    let replicas = open();
+    let (leaves, mut slot) = seat(&[n, n, n], epoch, &|leaf, cap, root| {
+        replicas
+            .put_hash(epoch, &leaf.leaf_id, &leaf.nodes, cap, root)
+            .unwrap()
+    });
+    replicas
+        .put_partition(epoch, &FILTER, &slot.leaves)
+        .unwrap();
+    replicas
+        .put_leaf_nodes(epoch, &FILTER, &[n as u64; 3])
+        .unwrap();
+    let (beacons, roots) = chain_frames(&leaves, &mut slot);
+    drop(replicas);
+    let reopened = open();
+    let replica_bytes = n * NODE_BYTES;
+    quil_store::replica_store::replica_load_bytes();
+    let (seat, peak) = measured(|| {
+        quil_engine::storage_snapshot::prepare_member_seat(
+            &reopened,
+            &MEMBER,
+            &FILTER,
+            epoch,
+            None,
+            Some((&slot, &beacons)),
+        )
+    });
+    let (_, loaded) = quil_store::replica_store::replica_load_bytes();
+    let seat = seat.unwrap_or_else(|error| panic!("SETTLE-FAILED: {error}"));
+    assert_eq!(
+        seat.part.frames.iter().map(|f| f.root).collect::<Vec<_>>(),
+        roots
+    );
+    println!(
+        "settlement leaves={} replica_bytes={replica_bytes} loaded_peak={loaded} \
+         alloc_peak={peak}",
+        leaves.len()
+    );
+    assert!(
+        (loaded as usize) < replica_bytes && peak < replica_bytes,
+        "SETTLE-PEAK: a settlement of {} replicas of {replica_bytes} bytes held {loaded} bytes \
+         of replicas read whole and allocated {peak} bytes at its peak: one replica or more",
+        leaves.len()
+    );
+}
+
 /// Full scale (run with `--run-ignored only`; `QUIL_REPLICA_MIB` sets the
 /// size, default 929 MiB, the replica size seen on mainnet): time and peak
 /// memory of storing a replica and of a frame's commitment over it, on disk
