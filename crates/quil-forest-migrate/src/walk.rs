@@ -32,6 +32,13 @@ fn phase_strs(p: Phase) -> (&'static str, &'static str) {
     }
 }
 
+/// A forest commit's failure with its whole cause chain: the JMT wraps the
+/// store's error in a "failed to insert key" context, so `{e}` alone hid
+/// whether a read cap, a missing node or an I/O error stopped the commit.
+pub(crate) fn forest_commit_error(what: &str, e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{what}: {e:#}")
+}
+
 /// One shard's conversion result: the forest [`ShardRoots`] plus the
 /// aggregates the app-level [`ShardEntry`] needs. `num_leaves`/`total_size`
 /// mirror the legacy `ShardMetadata`, which sourced them from the
@@ -101,7 +108,7 @@ pub fn convert_shard(
     }
     let roots = forest
         .commit_shard_raw(&shard_key.l2, version, phase_leaves)
-        .map_err(|e| anyhow::anyhow!("commit_shard_raw: {e}"))?;
+        .map_err(|e| forest_commit_error("commit_shard_raw", e))?;
     Ok(ShardConversion {
         roots,
         num_leaves,
@@ -154,7 +161,7 @@ fn commit_subshard_phase(
     let shard_id = Forest::addr_path_shard_id(app_l2, prefix);
     let root = forest
         .commit_shard_phase_raw(&shard_id, phase, version, leaves)
-        .map_err(|e| anyhow::anyhow!("commit_shard_phase_raw: {e}"))?;
+        .map_err(|e| forest_commit_error("commit_shard_phase_raw", e))?;
     forest
         .write_head_version(&shard_id, phase, version)
         .map_err(|e| anyhow::anyhow!("write_head_version: {e}"))?;
@@ -275,7 +282,7 @@ pub fn convert_app_at_versions(
                             &mut num_leaves,
                             &mut total_size,
                         )
-                        .map_err(|e| quil_types::error::QuilError::Store(e.to_string()))?;
+                        .map_err(|e| quil_types::error::QuilError::Store(format!("{e:#}")))?;
                         phase_roots[phase as usize][c] = Some(root);
                         sub_has_state[c] = true;
                         cur_sub = Some(si);
@@ -511,7 +518,7 @@ pub fn convert_db(
     for (g, apps) in global_apps {
         let root = forest
             .commit_global(g, version, apps)
-            .map_err(|e| anyhow::anyhow!("commit_global: {e}"))?;
+            .map_err(|e| forest_commit_error("commit_global", e))?;
         forest
             .write_global_head_version(g, version)
             .map_err(|e| anyhow::anyhow!("write_global_head_version: {e}"))?;
@@ -813,6 +820,19 @@ mod tests {
             t.insert(k, v, &[], &BigInt::from(v.len() as u64)).unwrap();
         }
         serialize_go_tree(t.root.as_ref()).unwrap()
+    }
+
+    /// A commit the JMT stops names its cause, not only the context it adds.
+    #[test]
+    fn a_forest_commit_error_carries_its_cause() {
+        let stopped = anyhow::anyhow!("overlay read operation limit: 5 reads allowed")
+            .context("failed to insert key 0 for version 4");
+        let text = forest_commit_error("commit_global", stopped).to_string();
+        assert!(
+            text.contains("commit_global: failed to insert key 0 for version 4"),
+            "{text}"
+        );
+        assert!(text.contains("overlay read operation limit"), "{text}");
     }
 
     #[test]

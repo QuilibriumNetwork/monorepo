@@ -644,6 +644,13 @@ struct SyncStep<'a> {
     rebases: u32,
 }
 
+/// A forest commit's failure with its whole cause chain: the JMT wraps the
+/// store's error in a "failed to insert key" context, so `{e}` alone hid
+/// whether a read cap, a missing node or an I/O error stopped the commit.
+fn forest_commit_error(what: &str, e: anyhow::Error) -> QuilError {
+    QuilError::ExecutionUnavailable(format!("{what}: {e:#}"))
+}
+
 /// A forest sync step's error, prefixed with the step's name. A
 /// reconstructed subtree differing from its source also warns once with
 /// the step's context and both roots (first 8 bytes): the one place every
@@ -669,7 +676,9 @@ fn sync_step_error(e: anyhow::Error, at: SyncStep<'_>) -> QuilError {
             at.step
         );
     }
-    QuilError::Internal(format!("{}: {e}", at.step))
+    // `{e:#}`: a staged phase commits through the JMT, whose "failed to
+    // insert key" context would otherwise hide the cause.
+    QuilError::Internal(format!("{}: {e:#}", at.step))
 }
 
 /// What [`HypergraphCrdt::checkpoint_synced_view`] found.
@@ -2310,7 +2319,7 @@ impl HypergraphCrdt {
             .unwrap_or(0);
         let (root, puts) = forest
             .commit_shard_phase_raw_staged(shard_id, PHASES[phase_idx], ver, leaves)
-            .map_err(|e| QuilError::ExecutionUnavailable(format!("forest commit: {e}")))?;
+            .map_err(|e| forest_commit_error("forest commit", e))?;
         versions.insert((shard_id.to_vec(), phase_idx), ver);
         for (k, v) in puts {
             txn.set(&k, &v)?;
@@ -3391,9 +3400,10 @@ impl HypergraphCrdt {
                     global_versions.insert(bucket, ver);
                 }
                 Err(e) => {
-                    return Err(QuilError::ExecutionUnavailable(format!(
-                        "L1 global bucket {bucket} commit failed: {e}"
-                    )));
+                    return Err(forest_commit_error(
+                        &format!("L1 global bucket {bucket} commit failed"),
+                        e,
+                    ));
                 }
             }
         }
@@ -5520,7 +5530,7 @@ impl HypergraphCrdt {
                     &bits,
                     target.map(|_| roots[phase_idx]),
                 )
-                .map_err(|e| QuilError::Internal(format!("rewind phase {phase_idx}: {e}")))?;
+                .map_err(|e| QuilError::Internal(format!("rewind phase {phase_idx}: {e:#}")))?;
             if target.is_none() && !empty(&phase.root()) {
                 return Err(QuilError::Internal(format!(
                     "rewind phase {phase_idx} did not empty the shard"
@@ -10325,6 +10335,49 @@ mod sync_mismatch_log_tests {
             &reconstructed,
         );
         assert_one_line(&logs, text, &fields);
+    }
+}
+
+#[cfg(test)]
+mod forest_commit_error_tests {
+    use super::*;
+
+    /// A commit the JMT stops names its cause, not only the context it adds.
+    #[test]
+    fn a_forest_commit_error_carries_its_cause() {
+        let stopped = anyhow::anyhow!("overlay read operation limit: 5 reads allowed")
+            .context("failed to insert key 0 for version 4");
+        let text = forest_commit_error("forest commit", stopped).to_string();
+        assert!(
+            text.contains("forest commit: failed to insert key 0 for version 4"),
+            "{text}"
+        );
+        assert!(text.contains("overlay read operation limit"), "{text}");
+    }
+
+    /// A sync step the JMT stops names its cause too.
+    #[test]
+    fn a_sync_step_error_carries_its_cause() {
+        let stopped = anyhow::anyhow!("overlay read operation limit: 5 reads allowed")
+            .context("failed to insert key 0 for version 4");
+        let step = SyncStep {
+            step: "stage synced phase",
+            shard: &[0x74; 32],
+            phase: 0,
+            bit_path_bits: 0,
+            base_version: None,
+            staged_version: 4,
+            chunk: 0,
+            chunk_leaves: 1,
+            planned_leaves: 1,
+            rebases: 0,
+        };
+        let text = sync_step_error(stopped, step).to_string();
+        assert!(
+            text.contains("stage synced phase: failed to insert key 0 for version 4"),
+            "{text}"
+        );
+        assert!(text.contains("overlay read operation limit"), "{text}");
     }
 }
 
