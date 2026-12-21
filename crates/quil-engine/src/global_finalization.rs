@@ -203,6 +203,8 @@ struct State {
 pub(crate) struct IngestMarks {
     /// The frame whose ingest is running, or 0.
     running: AtomicU64,
+    /// Highest frame whose ingest has started.
+    started: AtomicU64,
     /// Highest frame whose ingest is complete.
     done: AtomicU64,
 }
@@ -210,6 +212,14 @@ pub(crate) struct IngestMarks {
 impl IngestMarks {
     pub(crate) fn running(&self) -> u64 {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// Highest frame whose ingest has started. It stays marked after a call
+    /// that failed or found an application frame missing, until that frame's
+    /// ingest completes ([`Self::done`]) or the frame publishes: a canonical
+    /// frame noted nowhere else may still change the application state.
+    pub(crate) fn started(&self) -> u64 {
+        self.started.load(Ordering::SeqCst)
     }
 
     pub(crate) fn done(&self) -> u64 {
@@ -230,7 +240,8 @@ impl Drop for RunningIngest<'_> {
 /// to execute requires: every shard's frames through the highest one the frame
 /// references. `Ok(false)` while a needed application frame is missing.
 ///
-/// Call it like the closure it holds. Every call is marked while it runs,
+/// Call it like the closure it holds. Every call is marked while it runs, and
+/// its frame until it completes or publishes ([`IngestMarks::started`]),
 /// whoever makes it and whether or not a pipeline exists yet: the pipeline,
 /// and the catch-up worker for a canonical record. Calls must not overlap,
 /// since the first to end would clear the mark of the other. They cannot: one
@@ -251,7 +262,10 @@ impl SequencedIngest {
             let marks = marks.clone();
             move |frame: &GlobalFrame| {
                 let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                // Running before started: a reader that sees the started
+                // mark but not the running one takes the ingest as stopped.
                 marks.running.store(number, Ordering::SeqCst);
+                marks.started.fetch_max(number, Ordering::SeqCst);
                 let _running = RunningIngest(&marks);
                 let ingested = ingest(frame);
                 if matches!(ingested, Ok(true)) {
