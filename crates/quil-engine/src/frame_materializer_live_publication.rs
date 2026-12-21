@@ -177,6 +177,13 @@ impl FrameMaterializer {
         let frame_guard = patience
             .lock(&self.frame_execution)
             .ok_or_else(|| unavailable("canonical materializer is busy or poisoned"))?;
+        let named = self.name_frame_lock(
+            "atomic publication",
+            frame
+                .header
+                .as_ref()
+                .map_or(0, |header| header.frame_number),
+        );
         let capture_started = std::time::Instant::now();
         let captured = self.capture_execution_branch_with(
             limits,
@@ -218,6 +225,11 @@ impl FrameMaterializer {
             txn.commit()?;
         }
         let result = branch.materialize(frame)?;
+        #[cfg(test)]
+        crate::frame_materializer::tests::observe_frame_lock(
+            "after the branch's execution",
+            named.is_some(),
+        );
         timing.mark("execute frame");
         branch.log_reads(
             if write_clock {
@@ -293,6 +305,7 @@ impl FrameMaterializer {
         drop(status);
         drop(coverage);
         drop(publication);
+        drop(named);
         drop(frame_guard);
         Ok(Some(result))
     }

@@ -323,12 +323,14 @@ fn identity(header: &GlobalFrameHeader) -> Result<Digest> {
 }
 
 /// This node's single GLOBAL execution lease. While it is held, votes defer
-/// and a leader waits, so a long hold is logged with its holder.
+/// and a leader waits, so a long hold is logged with its holder, and lines
+/// that wait for it name it ([`quil_types::global_execution`]).
 struct Admission {
     active: Arc<AtomicBool>,
     holder: &'static str,
     frame: u64,
     since: Instant,
+    _named: quil_types::global_execution::Holding,
 }
 impl Admission {
     fn new(active: Arc<AtomicBool>, holder: &'static str, frame: u64) -> Self {
@@ -337,6 +339,11 @@ impl Admission {
             holder,
             frame,
             since: Instant::now(),
+            _named: quil_types::global_execution::hold(
+                quil_types::global_execution::Hold::Lease,
+                holder,
+                frame,
+            ),
         }
     }
 }

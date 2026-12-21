@@ -281,6 +281,10 @@ impl FrameMaterializer {
             .frame_execution
             .lock()
             .map_err(|_| unavailable("materializer frame lock poisoned"))?;
+        let _named = self.name_frame_lock(
+            "unfinished-execution recovery",
+            self.last_materialized_frame(),
+        );
         if !self.checkpoint_store_available()? {
             return Ok(None);
         }
