@@ -741,7 +741,9 @@ fn global_execution_carries_the_frame_pomw_basis() {
 
 /// A finalized frame's deploy, its validation and execution each refused
 /// a busy proof worker twice, waits in place: the frame is applied, the
-/// deploy executed once, to the state an unrefused node reaches.
+/// deploy executed once, to the state an unrefused node reaches. Its busy
+/// waits count the deploy as one message and end with the frame's messages,
+/// before its commit.
 #[test]
 fn a_busy_proof_worker_delays_a_finalized_frame_without_failing_it() {
     let config = quil_execution::token_intrinsic::config::TokenConfiguration {
@@ -776,11 +778,30 @@ fn a_busy_proof_worker_delays_a_finalized_frame_without_failing_it() {
         .unwrap();
     let mut input = frame(1, root);
     input.requests[0] = paid.bundle(&fixture.source.hypergraph, genesis);
-    let result = fixture.source.materialize(&input);
+    std::env::set_var("QUIL_MAT_STAGE_TIMING", "1");
+    let (result, log) = materialize_logged(&fixture, &input);
     println!("REACH busy proof worker");
     let result = result.unwrap_or_else(|error| {
         panic!("busy_stopped_the_frame: a busy proof worker failed frame 1: {error}")
     });
+    let ends = busy_wait_ends(&log);
+    assert!(
+        ends.len() == 1 && ends[0].contains("refusals=4 "),
+        "the frame's four refusals end with one line: {ends:?}"
+    );
+    assert!(
+        ends[0].contains("messages=1 ") && ends[0].contains("skipped=0 "),
+        "busy_message_counted_per_wait: one message refused at validation and at execution: {}",
+        ends[0]
+    );
+    let end = log.find(ends[0]).unwrap();
+    let executed_all = log
+        .find("MAT stage: process_message loop done")
+        .expect("harness: the line that follows the frame's messages");
+    assert!(
+        end < executed_all,
+        "busy_wait_ends_after_the_messages: the end line follows the frame's messages:\n{log}"
+    );
     assert_eq!(
         (result.processed, result.skipped),
         (1, 0),
@@ -919,6 +940,60 @@ fn busy() -> quil_types::error::QuilError {
     quil_types::error::QuilError::ExecutionUnavailable(
         quil_execution::token_intrinsic::PROOF_WORKER_BUSY.into(),
     )
+}
+
+/// What materializing `input` returns, and what it logs.
+fn materialize_logged(
+    fixture: &Fixture,
+    input: &quil_types::proto::global::GlobalFrame,
+) -> (Result<MaterializeResult>, String) {
+    let mut result = None;
+    let log = crate::frame_materializer::tests::logged(|| {
+        result = Some(fixture.source.materialize(input));
+    });
+    (result.unwrap(), log)
+}
+
+/// The lines of `log` that end a frame's busy waits, its execution going on.
+fn busy_wait_ends(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains("went on past the refusals"))
+        .collect()
+}
+
+/// A message refused a busy proof worker and then found invalid is skipped,
+/// and the end of the frame's busy waits counts it so: whether its
+/// validation or its execution fails, and though only the validation before
+/// that execution was refused.
+#[test]
+fn a_busy_then_invalid_message_is_counted_skipped() {
+    let invalid = || quil_types::error::QuilError::InvalidArgument("not a valid deploy".into());
+    for (case, validate, process) in [
+        ("validation", vec![busy(), invalid()], vec![]),
+        ("execution", vec![], vec![busy(), invalid()]),
+        ("execution-unrefused", vec![busy()], vec![invalid()]),
+    ] {
+        let (fixture, input, executed) =
+            refused_deploy(format!("materializer busy {case} token").as_bytes(), vec![]);
+        fixture
+            .source
+            .execution_manager
+            .refuse_for_test("token", validate, process);
+        let (result, log) = materialize_logged(&fixture, &input);
+        println!("REACH busy then invalid");
+        let result = result.unwrap();
+        assert_eq!((result.processed, result.skipped), (0, 1), "{case}");
+        assert_eq!(executed.load(Ordering::SeqCst), 0, "{case}");
+        let ends = busy_wait_ends(&log);
+        assert_eq!(ends.len(), 1, "{case}: {log}");
+        assert!(
+            ends[0].contains("refusals=1 ")
+                && ends[0].contains("messages=1 ")
+                && ends[0].contains("skipped=1 "),
+            "busy_skip_uncounted: {case} failed after a refusal: {}",
+            ends[0]
+        );
+    }
 }
 
 /// A busy wait that ends in an unavailable execution other than busy says
