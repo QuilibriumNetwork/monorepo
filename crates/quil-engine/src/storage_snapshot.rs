@@ -2371,13 +2371,14 @@ pub fn log_held_replicas(core_id: u32, db: &Arc<dyn quil_types::store::KvDb>) {
 }
 
 /// This member's replicas of a seat's registered leaves for `epoch`, as its
-/// commitments open them and its epoch proof proves them.
+/// commitments open them and its epoch proof proves them: each leaf's cap,
+/// its nodes read where a query opens them ([`Self::openings`]), never
+/// whole (a macOS node's settlement of 3.5 GiB of replicas waited for that
+/// memory with no end).
 pub struct HeldReplicas {
     pub leaves: Vec<quil_execution::global_intrinsic::storage_epoch_proof::HeldLeaf>,
-    stored: Vec<(
-        quil_store::replica_store::HashReplica,
-        quil_crypto::storage_proof::MerkleCap,
-    )>,
+    epoch: u64,
+    stored: Vec<Arc<quil_store::replica_store::HashLeaf>>,
 }
 
 impl HeldReplicas {
@@ -2390,12 +2391,13 @@ impl HeldReplicas {
         use quil_types::error::QuilError;
         let mut held = Self {
             leaves: Vec::new(),
+            epoch,
             stored: Vec::new(),
         };
         for prefix in leaves {
             let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
             let stored = replicas
-                .get_hash(epoch, &leaf_id)?
+                .get_hash_leaf(epoch, &leaf_id)?
                 .ok_or_else(|| missing_replica(replicas, filter, epoch, &leaf_id))?;
             let registered =
                 quil_crypto::storage_proof::parse_registration_root(&stored.registration_root)
@@ -2404,33 +2406,56 @@ impl HeldReplicas {
                             "a stored replica without a hash registration".into(),
                         )
                     })?;
-            let cap = quil_crypto::storage_proof::MerkleCap::from_bytes(&stored.cap).ok_or_else(
-                || QuilError::InvalidArgument("a stored replica's cap does not decode".into()),
-            )?;
             held.leaves.push(
                 quil_execution::global_intrinsic::storage_epoch_proof::HeldLeaf {
                     leaf_id,
-                    n: cap.n,
+                    n: stored.cap.n,
                     comm_r: registered.comm_r,
                 },
             );
-            held.stored.push((stored, cap));
+            held.stored.push(stored);
         }
         Ok(held)
     }
 
-    pub fn replicas(
+    /// What `member` opens of these leaves in a frame whose beacon is
+    /// `rho_n` (`storage_epoch_proof::frame_openings_from`): only the
+    /// subtrees below each cap its queries fall in are read.
+    pub fn openings(
         &self,
-    ) -> Vec<quil_execution::global_intrinsic::storage_epoch_proof::HeldReplica<'_>> {
-        self.stored
-            .iter()
-            .map(|(stored, cap)| {
-                quil_execution::global_intrinsic::storage_epoch_proof::HeldReplica {
-                    replica: &stored.replica,
-                    cap,
+        replicas: &ReplicaStore,
+        member: &[u8],
+        rho_n: &[u8],
+    ) -> Result<Vec<quil_execution::global_intrinsic::storage_epoch_proof::Opened>> {
+        use quil_types::error::QuilError;
+        let caps: Vec<&quil_crypto::storage_proof::MerkleCap> =
+            self.stored.iter().map(|leaf| &leaf.cap).collect();
+        let mut failed = None;
+        let opened = quil_execution::global_intrinsic::storage_epoch_proof::frame_openings_from(
+            member,
+            self.epoch,
+            &self.leaves,
+            &caps,
+            rho_n,
+            &mut |i, nodes| match replicas.read_nodes(
+                self.epoch,
+                &self.leaves[i].leaf_id,
+                &self.stored[i],
+                nodes,
+            ) {
+                Ok(nodes) => Some(nodes),
+                Err(error) => {
+                    failed.get_or_insert(error);
+                    None
                 }
-            })
-            .collect()
+            },
+        );
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        opened.ok_or_else(|| {
+            QuilError::InvalidArgument("a stored replica is not the registered one".into())
+        })
     }
 }
 
@@ -2522,10 +2547,28 @@ pub fn chained_beacons(
         .collect()
 }
 
+/// Bytes settling a held leaf of `n` nodes holds ([`HeldReplicas`]): its
+/// cap, a frame's worth of the subtrees below it read at a time, and the
+/// openings of an epoch's frames at most, each with a path of a 64-level
+/// tree at most. A full 1 GiB leaf holds about 5 MiB, not its replica.
+fn settled_leaf_bytes(n: u64) -> u64 {
+    use quil_crypto::storage_proof::{CAP_HEIGHT, NODE_BYTES};
+    let node_bytes = NODE_BYTES as u64;
+    let subtree = 1u64 << CAP_HEIGHT;
+    let cap = n.div_ceil(subtree).saturating_mul(2 * node_bytes);
+    let openings = quil_types::consensus::EPOCH_LENGTH_FRAMES
+        * u64::from(quil_types::consensus::STORAGE_QUERIES_PER_LEAF)
+        * (1 + 64)
+        * node_bytes;
+    cap.saturating_add(subtree * node_bytes)
+        .saturating_add(openings)
+}
+
 /// Peak bytes preparing a seat's part holds ([`prepare_member_seat`]): the
-/// replicas it seals (`sealed`: their epoch and leaves) and settles, all
-/// loaded at once, and relabelling its largest sealed leaf. A leaf whose node
-/// count was not recorded counts as a full one.
+/// replicas it seals (`sealed`: their epoch and leaves), all loaded at once,
+/// relabelling its largest sealed leaf, and what opening the leaves it
+/// settles holds ([`settled_leaf_bytes`]). A leaf whose node count was not
+/// recorded counts as a full one.
 fn seat_part_bytes(
     replicas: &ReplicaStore,
     member: &[u8],
@@ -2572,7 +2615,7 @@ fn seat_part_bytes(
     }
     if let Some((epoch, leaves)) = settled {
         for n in nodes(epoch, leaves)? {
-            loaded = loaded.saturating_add(n.saturating_mul(node_bytes));
+            loaded = loaded.saturating_add(settled_leaf_bytes(n));
         }
     }
     Ok(loaded.saturating_add(relabel))
@@ -2695,56 +2738,45 @@ pub fn prepare_member_seat(
             });
         }
     }
-    let held = match settle {
-        Some((slot, beacons)) => {
-            if slot.chained.len() as u64 != slot.frames || beacons.len() != slot.chained.len() {
-                return Err(QuilError::InvalidArgument(format!(
-                    "GLOBAL chained {} roots, {} listed, {} beacons",
-                    slot.frames,
-                    slot.chained.len(),
-                    beacons.len()
-                )));
-            }
-            let held = HeldReplicas::load(replicas, filter, epoch, &slot.leaves)?;
-            let opened = held.replicas();
-            for (&(frame_number, _), rho_n) in slot.chained.iter().zip(beacons) {
-                let values =
-                    epoch_proof::frame_openings(member, epoch, &held.leaves, &opened, rho_n)
-                        .ok_or_else(|| {
-                            QuilError::InvalidArgument(
-                                "a stored replica is not the registered one".into(),
-                            )
-                        })?;
-                let root = epoch_proof::openings_root(frame_number, &values).ok_or_else(|| {
-                    QuilError::InvalidArgument("a replica node is not canonical".into())
-                })?;
-                claim.frames.push(epoch_proof::CommittedFrame {
-                    frame_number,
-                    rho_n: *rho_n,
-                    root,
-                });
-            }
-            let chained = quil_execution::global_intrinsic::storage_seat::chain(
-                claim
-                    .frames
-                    .iter()
-                    .map(|f| (f.frame_number, &f.rho_n[..], &f.root)),
-            );
-            if chained != slot.accumulator {
-                return Err(QuilError::InvalidArgument(
-                    "GLOBAL chained other roots than this member's replicas give".into(),
-                ));
-            }
-            claim.held = held.leaves.clone();
-            Some(held)
+    // Each settled frame's openings, its held leaves read only where its
+    // queries fall.
+    let mut opened = Vec::new();
+    if let Some((slot, beacons)) = settle {
+        if slot.chained.len() as u64 != slot.frames || beacons.len() != slot.chained.len() {
+            return Err(QuilError::InvalidArgument(format!(
+                "GLOBAL chained {} roots, {} listed, {} beacons",
+                slot.frames,
+                slot.chained.len(),
+                beacons.len()
+            )));
         }
-        None => None,
-    };
+        let held = HeldReplicas::load(replicas, filter, epoch, &slot.leaves)?;
+        for (&(frame_number, _), rho_n) in slot.chained.iter().zip(beacons) {
+            let values = held.openings(replicas, member, rho_n)?;
+            let root = epoch_proof::openings_root(frame_number, &values).ok_or_else(|| {
+                QuilError::InvalidArgument("a replica node is not canonical".into())
+            })?;
+            claim.frames.push(epoch_proof::CommittedFrame {
+                frame_number,
+                rho_n: *rho_n,
+                root,
+            });
+            opened.push(values);
+        }
+        let chained = quil_execution::global_intrinsic::storage_seat::chain(
+            claim
+                .frames
+                .iter()
+                .map(|f| (f.frame_number, &f.rho_n[..], &f.root)),
+        );
+        if chained != slot.accumulator {
+            return Err(QuilError::InvalidArgument(
+                "GLOBAL chained other roots than this member's replicas give".into(),
+            ));
+        }
+        claim.held = held.leaves;
+    }
     let sealed_refs: Vec<&[u8]> = sealed.iter().map(|replica| &replica[..]).collect();
-    let held_refs = held
-        .as_ref()
-        .map(HeldReplicas::replicas)
-        .unwrap_or_default();
     // The labels kept when each sealed leaf was labelled, opened instead of
     // labelling it again.
     if !kept.is_empty() {
@@ -2759,9 +2791,8 @@ pub fn prepare_member_seat(
                 .map(|kept| kept as &dyn quil_crypto::storage_proof::LabelSource)
         })
         .collect();
-    let witness =
-        epoch_proof::prepare_with_labels(member, &claim, &sealed_refs, &held_refs, &labels)
-            .map_err(QuilError::InvalidArgument)?;
+    let witness = epoch_proof::prepare_with_opened(member, &claim, &sealed_refs, &labels, opened)
+        .map_err(QuilError::InvalidArgument)?;
     Ok(crate::storage_epoch_batch::PreparedSeat {
         member: *member,
         part: SeatProof {
