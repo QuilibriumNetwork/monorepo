@@ -224,6 +224,49 @@ pub fn verify_settlement_relay(
     )
 }
 
+/// Structural checks of what a certified header relays to GLOBAL frame
+/// `global_frame`: its settlement relay, its accumulator report (canonical,
+/// naming only subtrees its own shard can own) and its spend relay, in that
+/// order. Reads no state, so every node decides alike. GLOBAL execution, the
+/// seal drain and the archives' sequenced ingest share it: ingest must not
+/// move a shard through a header execution refuses.
+#[cfg_attr(not(feature = "confidential-tokens"), allow(unused_variables))]
+pub fn verify_header_relays(global_frame: u64, frame_header: &FrameHeader) -> Result<()> {
+    verify_settlement_relay(frame_header)?;
+    #[cfg(feature = "confidential-tokens")]
+    crate::token_intrinsic::global_accumulator::verify_report(
+        &frame_header.address,
+        &frame_header.accumulator,
+    )?;
+    #[cfg(feature = "confidential-tokens")]
+    crate::token_intrinsic::global_commit::verify_relay(
+        global_frame,
+        frame_header.frame_number,
+        &frame_header.spends,
+    )?;
+    Ok(())
+}
+
+/// Refuse a header whose accumulator report GLOBAL frame `global_frame`
+/// refuses whatever it executes before the header
+/// ([`refuse_report`](crate::token_intrinsic::global_accumulator::refuse_report)).
+/// `state` is committed state before that frame.
+#[cfg_attr(not(feature = "confidential-tokens"), allow(unused_variables))]
+pub fn refuse_header_report(
+    state: &HypergraphState,
+    global_frame: u64,
+    frame_header: &FrameHeader,
+) -> Result<()> {
+    #[cfg(feature = "confidential-tokens")]
+    crate::token_intrinsic::global_accumulator::refuse_report(
+        state,
+        global_frame,
+        &frame_header.address,
+        &frame_header.accumulator,
+    )?;
+    Ok(())
+}
+
 /// Write the GLOBAL settlement record of every relayed entry not yet recorded.
 /// Idempotent: a header re-carries its window, so most entries are repeats.
 /// From the committed-credit frame (`settlement_record::committed_credit_frame`)

@@ -12,13 +12,30 @@ use quil_types::{
 use super::{
     body_availability_holding,
     fh_r1_tests::{frame_carrying, single, Rig, StubFrameProver},
-    live_header_judge, shard_body_availability, shard_body_fetch, vouched_shard_headers,
-    HeaderVouch, VoteVerdicts, VouchedHeaders,
+    live_header_judge, shard_body_availability, shard_body_fetch, vouch_shard_header,
+    vouched_shard_headers, HeaderVouch, VoteVerdicts, VouchedHeaders,
 };
 use quil_engine::leader_provider::{ShardBodyAsk, ShardBodyNeed};
 
 /// A GLOBAL frame whose window is `[7, 19]`.
 const FRAME: u64 = 20;
+
+/// This thread's strict vouch frame, until dropped. Its absence is a build
+/// that never schedules it.
+pub(super) struct StrictVouch;
+
+impl StrictVouch {
+    pub(super) fn from(frame: u64) -> Self {
+        quil_execution::global_intrinsic::handoff::set_strict_vouch_frame_for_thread(Some(frame));
+        Self
+    }
+}
+
+impl Drop for StrictVouch {
+    fn drop(&mut self) {
+        quil_execution::global_intrinsic::handoff::set_strict_vouch_frame_for_thread(None);
+    }
+}
 
 fn vouched(rig: &Rig, frame: &GlobalFrame) -> VouchedHeaders {
     vouched_shard_headers(
@@ -29,6 +46,7 @@ fn vouched(rig: &Rig, frame: &GlobalFrame) -> VouchedHeaders {
         &StubFrameProver,
         rig.registry.as_ref(),
     )
+    .unwrap()
 }
 
 /// A copy with a rewritten field, in either order, never takes the genuine
@@ -130,6 +148,571 @@ fn fh_liveness_hook_waits_for_an_in_window_anchor_it_lacks_and_recovers() {
     );
     assert_eq!(rig.height(), 1, "and the genuine header alone decided");
     eprintln!("FH LIVENESS: an in-window anchor gap waits and recovers");
+}
+
+/// The hook sequences nothing for a certified header whose relays or report
+/// GLOBAL execution refuses (`edit` makes it so before the committee signs):
+/// its body is held and stays unmaterialized, and the shard then advances
+/// through a valid frame of the same number.
+fn hook_refuses_a_certified_header(case: &str, edit: impl FnOnce(&mut FrameHeader)) {
+    hook_refuses_on(&Rig::new(), case, edit);
+}
+
+/// [`hook_refuses_a_certified_header`] on `rig`'s state and shard.
+fn hook_refuses_on(rig: &Rig, case: &str, edit: impl FnOnce(&mut FrameHeader)) {
+    let _strict = StrictVouch::from(0);
+    use quil_execution::global_intrinsic::{
+        conversions, intrinsic::GlobalIntrinsic, prover_shard_update,
+    };
+    let anchor = FRAME - 1;
+    rig.hold(anchor);
+    let malformed = rig.certified_as(1, anchor, vec![0x33; 32], edit);
+    let op = conversions::frame_header_from_proto(&malformed);
+    GlobalIntrinsic::check_anchor_and_output(Some(rig.clock.as_ref()), FRAME, &op)
+        .expect("setup: the output must cover the malformed field");
+    prover_shard_update::verify_frame_header_session(
+        &HypergraphState::new(rig.crdt.clone()),
+        &op,
+        &StubFrameProver,
+        &quil_crypto::FalconKeyConstructor,
+        rig.registry.as_ref(),
+        anchor,
+        FRAME,
+    )
+    .expect("setup: the certificate must verify");
+
+    rig.admit_body(&malformed);
+    let input = frame_carrying(FRAME, vec![malformed.clone()]);
+    let ready = (rig.hook)(&input);
+    assert!(
+        matches!(ready, Ok(true)),
+        "{case}: execution skips the header, so nothing waits for it: {ready:?}"
+    );
+    assert_eq!(
+        rig.height(),
+        0,
+        "{case}: a header execution refuses must materialize nothing"
+    );
+    let verdict = vouch_shard_header(
+        &malformed,
+        FRAME,
+        rig.clock.as_ref(),
+        &HypergraphState::new(rig.crdt.clone()),
+        &StubFrameProver,
+        rig.registry.as_ref(),
+        true,
+    );
+    assert!(
+        matches!(verdict, HeaderVouch::Refused(_)),
+        "{case}: the verdict must be a refusal: {verdict:?}"
+    );
+
+    let genuine = rig.certified(1, anchor);
+    rig.admit_body(&genuine);
+    let ready = (rig.hook)(&frame_carrying(FRAME + 1, vec![genuine]));
+    assert!(
+        matches!(ready, Ok(true)),
+        "{case}: the valid frame must not wait: {ready:?}"
+    );
+    assert_eq!(
+        rig.height(),
+        1,
+        "{case}: the valid frame must materialize after the refused one"
+    );
+}
+
+/// Settlements relayed by a shard that is no QUIL token shard.
+fn malformed_settlements(header: &mut FrameHeader) {
+    header.settlements = vec![0xff; 3];
+}
+
+/// An accumulator report that does not decode.
+pub(super) fn malformed_report(header: &mut FrameHeader) {
+    header.accumulator = vec![0xff; 3];
+}
+
+/// A spend relay that does not decode.
+fn malformed_spends(header: &mut FrameHeader) {
+    header.spends = vec![0xff; 3];
+}
+
+#[test]
+fn hook_refuses_a_certified_header_with_a_malformed_settlement_relay() {
+    hook_refuses_a_certified_header("settlement relay", malformed_settlements);
+}
+
+#[test]
+fn hook_refuses_a_certified_header_with_a_malformed_accumulator_report() {
+    hook_refuses_a_certified_header("accumulator report", malformed_report);
+}
+
+#[test]
+fn hook_refuses_a_certified_header_with_a_malformed_spend_relay() {
+    hook_refuses_a_certified_header("spend relay", malformed_spends);
+}
+
+/// Storage attestation bytes that do not decode. No output binds them, so a
+/// relayer can write them beside a genuine certificate.
+fn malformed_attestation(header: &mut FrameHeader) {
+    header.storage_attestation = vec![0xff; 3];
+}
+
+/// Execution refuses undecodable storage attestation bytes before the hash
+/// storage epoch. The refusal is of this copy: the genuine one, with the same
+/// output, still moves the shard.
+#[test]
+fn hook_refuses_a_certified_header_with_undecodable_attestation_bytes() {
+    hook_refuses_a_certified_header("storage attestation", malformed_attestation);
+}
+
+/// From the hash storage epoch execution does not read the bytes, so a header
+/// is vouched for whatever they hold.
+#[test]
+fn attestation_bytes_are_not_read_from_the_hash_storage_epoch() {
+    let anchor = FRAME - 1;
+    let rig = Rig::new();
+    rig.hold(anchor);
+    let header = rig.certified_as(1, anchor, vec![0x33; 32], malformed_attestation);
+    quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
+    let verdict = vouch_shard_header(
+        &header,
+        FRAME,
+        rig.clock.as_ref(),
+        &HypergraphState::new(rig.crdt.clone()),
+        &StubFrameProver,
+        rig.registry.as_ref(),
+        true,
+    );
+    quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+    assert!(
+        matches!(verdict, HeaderVouch::Vouched),
+        "hash epoch: execution ignores the attestation bytes: {verdict:?}"
+    );
+}
+
+/// A well-formed report of a whole application: `coins` under a root made of
+/// `root`.
+pub(super) fn report(context: u8, coins: u64, root: u8) -> Vec<u8> {
+    use quil_execution::token_intrinsic::shard_accumulator::{ShardReport, SubtreeReport};
+    use quil_lattice_ct::confidential::relation::membership::{Node, NODE_BYTES};
+    let mut bytes = [0; NODE_BYTES];
+    bytes[0] = root;
+    ShardReport {
+        context: [context; 32],
+        subtrees: vec![SubtreeReport {
+            width: quil_execution::token_intrinsic::coin_blocks::INITIAL_BLOCK_BITS,
+            coins,
+            root: Node::from_bytes(&bytes).unwrap(),
+        }],
+        attestations: Vec::new(),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// What execution answers to `report` from the rig's shard, on its state.
+fn executed_report(rig: &Rig, report: &[u8]) -> quil_types::error::Result<bool> {
+    quil_execution::token_intrinsic::global_accumulator::materialize_report(
+        &HypergraphState::new(rig.crdt.clone()),
+        FRAME,
+        &rig.session.filter,
+        report,
+    )
+}
+
+/// Commit `report` from the rig's shard, as an executed header left it.
+fn commit_report(rig: &Rig, report: &[u8]) {
+    let state = HypergraphState::new(rig.crdt.clone());
+    quil_execution::token_intrinsic::global_accumulator::materialize_report(
+        &state,
+        0,
+        &rig.session.filter,
+        report,
+    )
+    .unwrap();
+    state.commit().unwrap();
+    state.abort();
+    rig.crdt
+        .commit_with_global_cursor(0, &quil_store::encoding::global_materialized_cursor_key())
+        .unwrap();
+}
+
+/// A report attesting a block before the orphan re-placement frame decodes
+/// and names a block its shard holds, and execution refuses it.
+#[test]
+fn hook_refuses_a_certified_header_attesting_a_block_too_early() {
+    use quil_execution::token_intrinsic::{
+        coin_blocks,
+        global_commit::holds_block_records,
+        shard_accumulator::{BlockAttestation, ShardReport},
+    };
+    let path = |value: u64, bits: u32| -> Vec<bool> {
+        (0..bits)
+            .map(|bit| (value >> (bits - 1 - bit)) & 1 == 1)
+            .collect()
+    };
+    let block = coin_blocks::block_id(coin_blocks::INITIAL_BLOCK_BITS, 0).unwrap();
+    let bits = u32::from(coin_blocks::INITIAL_BLOCK_BITS) + 1;
+    let shard = (0..1u64 << bits)
+        .map(|value| path(value, bits))
+        .find(|shard| holds_block_records(shard, block))
+        .unwrap();
+    let rig = Rig::on(quil_forest::encode_shard_bit_path(&[0x68; 32], &shard));
+    let early = ShardReport {
+        context: [0x11; 32],
+        subtrees: Vec::new(),
+        attestations: vec![BlockAttestation {
+            block,
+            coins: 0,
+            escrows: 0,
+        }],
+    }
+    .encode()
+    .unwrap();
+    let refused = executed_report(&rig, &early).expect_err("setup: execution must refuse it");
+    assert!(
+        refused
+            .to_string()
+            .contains("before the orphan re-placement"),
+        "setup: {refused}"
+    );
+    hook_refuses_on(&rig, "early attestation", |header| {
+        header.accumulator = early;
+    });
+}
+
+/// A report under another context than the one its application is recorded
+/// under: execution refuses it whatever else the GLOBAL frame carries.
+#[test]
+fn hook_refuses_a_certified_header_reporting_under_another_context() {
+    let rig = Rig::new();
+    commit_report(&rig, &report(0x11, 5, 1));
+    let other = report(0x22, 6, 2);
+    let refused = executed_report(&rig, &other).expect_err("setup: execution must refuse it");
+    assert!(
+        refused.to_string().contains("context differs"),
+        "setup: {refused}"
+    );
+    hook_refuses_on(&rig, "report context", |header| header.accumulator = other);
+}
+
+/// The rig's shard frame `frame` over `parent`, anchored to GLOBAL frame 2
+/// and carrying `accumulator`, its body held.
+pub(super) fn reporting(rig: &Rig, frame: u64, parent: &[u8], accumulator: Vec<u8>) -> FrameHeader {
+    let header = rig.certified_as(frame, 2, parent.to_vec(), |header| {
+        header.accumulator = accumulator;
+    });
+    rig.admit_body(&header);
+    header
+}
+
+/// What a child of `header` names as its parent.
+pub(super) fn named(header: &FrameHeader) -> [u8; 32] {
+    quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap()
+}
+
+/// A report equivocating with the one its shard's last frame carried, whether
+/// an earlier GLOBAL frame committed that or the same frame carries it: the
+/// shard stays where execution leaves it, the next GLOBAL frames publish, and
+/// the valid frame of the same number moves it.
+#[test]
+fn the_shard_does_not_move_through_an_equivocating_report() {
+    let _strict = StrictVouch::from(0);
+    for together in [false, true] {
+        let case = if together { "same frame" } else { "committed" };
+        let rig = Rig::new();
+        let pipeline = rig.pipeline();
+        let mut parent = rig.publish_through(&pipeline, 2);
+        let mut publish = |headers: Vec<FrameHeader>| {
+            let input = rig.next_frame(&parent, headers.into_iter().map(single).collect());
+            let number = input.header.as_ref().unwrap().frame_number;
+            assert!(pipeline.offer(input.clone()));
+            assert!(
+                matches!(pipeline.step(number), FinalizationStep::Published { .. }),
+                "{case}: GLOBAL frame {number} must publish"
+            );
+            parent = input;
+        };
+        let first = reporting(&rig, 1, &[0x33; 32], report(0x11, 5, 1));
+        let other = reporting(&rig, 2, &named(&first), report(0x11, 5, 2));
+        if together {
+            publish(vec![first.clone(), other]);
+        } else {
+            publish(vec![first.clone()]);
+            publish(vec![other]);
+        }
+        assert_eq!(
+            executed_tip(&rig),
+            Some(1),
+            "{case}: execution must skip the equivocating header"
+        );
+        assert_eq!(
+            rig.height(),
+            1,
+            "{case}: the shard moved through an equivocating report"
+        );
+        publish(Vec::new());
+        assert_eq!(
+            rig.height(),
+            1,
+            "{case}: a held header execution refused must stay unmaterialized"
+        );
+        let genuine = reporting(&rig, 2, &named(&first), report(0x11, 6, 2));
+        publish(vec![genuine]);
+        assert_eq!(executed_tip(&rig), Some(2), "{case}: the valid frame");
+        assert_eq!(rig.height(), 2, "{case}: the valid frame must materialize");
+    }
+}
+
+/// A header whose report equivocates with the committed one, and which an
+/// earlier header of the same GLOBAL frame makes merely stale: execution
+/// accepts it, so the shard has moved through it by the next GLOBAL frame,
+/// which carries nothing of the shard.
+#[test]
+fn a_header_execution_accepted_moves_the_shard_by_the_next_global_frame() {
+    let _strict = StrictVouch::from(0);
+    let rig = Rig::new();
+    let pipeline = rig.pipeline();
+    let parent = rig.publish_through(&pipeline, 2);
+    let first = reporting(&rig, 1, &[0x33; 32], report(0x11, 5, 1));
+    let second = reporting(&rig, 2, &named(&first), report(0x11, 6, 2));
+    let stale = reporting(&rig, 3, &named(&second), report(0x11, 5, 3));
+    let opening = rig.next_frame(&parent, vec![single(first)]);
+    assert!(pipeline.offer(opening.clone()));
+    assert!(matches!(
+        pipeline.step(3),
+        FinalizationStep::Published { .. }
+    ));
+    let carrying = rig.next_frame(&opening, vec![single(second), single(stale)]);
+    assert!(pipeline.offer(carrying.clone()));
+    assert!(matches!(
+        pipeline.step(4),
+        FinalizationStep::Published { .. }
+    ));
+    assert_eq!(
+        executed_tip(&rig),
+        Some(3),
+        "setup: execution must accept the stale report"
+    );
+    let next = rig.next_frame(&carrying, Vec::new());
+    // Without the record of frame 4 nothing tells which header it held.
+    rig.db
+        .inner()
+        .delete(quil_store::encoding::clock_global_frame_key(4))
+        .unwrap();
+    let ready = (rig.hook)(&next);
+    assert!(
+        matches!(ready, Ok(false)),
+        "hold: the missing record of the executed frame must be waited for: {ready:?}"
+    );
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame(&carrying, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    assert!(pipeline.offer(next));
+    assert!(matches!(
+        pipeline.step(5),
+        FinalizationStep::Published { .. }
+    ));
+    assert_eq!(
+        rig.height(),
+        3,
+        "hold: a header execution accepted must move the shard by the next GLOBAL frame"
+    );
+}
+
+/// A seal's drain headers report before the headers after the seal, so a
+/// report contradicting a drained one is held.
+#[test]
+fn a_drained_report_counts_against_the_later_headers() {
+    use quil_cw_consensus::handoff::{Checkpoint, Seal};
+    use quil_execution::global_intrinsic::{conversions, handoff};
+    use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
+    let rig = Rig::new();
+    let certified = |coins, root| {
+        rig.certified_as(1, FRAME - 1, vec![0x33; 32], |header| {
+            header.accumulator = report(0x11, coins, root);
+        })
+    };
+    let seal = handoff::SealSubmission {
+        submission: handoff::CertificateSubmission {
+            seal: Seal {
+                request: [1; 32],
+                session: rig.session.id().unwrap(),
+                view: 9,
+                checkpoint: Checkpoint {
+                    frame: 1,
+                    view: 5,
+                    digest: [0x33; 32],
+                    state_roots: [[0x40; 32]; 4],
+                    history_root: [0x44; 32],
+                },
+            },
+            certificate: vec![1],
+        },
+        drain: vec![conversions::frame_header_from_proto(&certified(5, 1))
+            .to_canonical_bytes()
+            .unwrap()],
+    };
+    let mut frame = frame_carrying(FRAME, vec![certified(5, 1), certified(5, 2)]);
+    frame.requests.insert(
+        0,
+        MessageBundle {
+            requests: vec![MessageRequest {
+                request: Some(Request::CommitteeHandoff(
+                    seal.to_canonical_bytes().unwrap(),
+                )),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let state = HypergraphState::new(rig.crdt.clone());
+    // The first header is certain to be refused, so only the drain counts.
+    let held = super::held_reports(&frame, FRAME, &state, |position| position == 0).unwrap();
+    assert_eq!(
+        held.keys().copied().collect::<Vec<_>>(),
+        [1],
+        "drain: a report contradicting a drained one must be held: {held:?}"
+    );
+}
+
+/// GLOBAL accepts frame N+1 of a shard without asking whether N executed, so
+/// after a refused N an archive follows N+1 and never halts. N+1 is built on
+/// N, so its body needs N's: the shard moves through both. Stopping it there
+/// would freeze a shard GLOBAL goes on rewarding.
+#[test]
+fn a_shard_follows_the_header_global_accepts_after_a_refused_one() {
+    let _strict = StrictVouch::from(0);
+    let rig = Rig::new();
+    let pipeline = rig.pipeline();
+    let parent = rig.publish_through(&pipeline, 2);
+    let refused = rig.certified_as(1, 2, vec![0x33; 32], malformed_report);
+    rig.admit_body(&refused);
+    let next = rig.certified_over(2, 2, named(&refused).to_vec());
+    rig.admit_body(&next);
+    let input = rig.next_frame(&parent, vec![single(refused)]);
+    assert!(pipeline.offer(input.clone()));
+    assert!(matches!(
+        pipeline.step(3),
+        FinalizationStep::Published { .. }
+    ));
+    assert_eq!(executed_tip(&rig), None, "execution refuses frame 1");
+    assert_eq!(rig.height(), 0, "and the shard does not move through it");
+    assert!(pipeline.offer(rig.next_frame(&input, vec![single(next)])));
+    assert!(
+        matches!(pipeline.step(4), FinalizationStep::Published { .. }),
+        "no halt: the GLOBAL frame carrying frame 2 must publish"
+    );
+    assert_eq!(executed_tip(&rig), Some(2), "GLOBAL accepts frame 2");
+    assert_eq!(rig.height(), 2, "no halt: the shard must follow frame 2");
+}
+
+/// A GLOBAL voter refuses a certified header whose relays or attestation
+/// bytes execution refuses, and asks for no body of it.
+#[test]
+fn a_voter_refuses_a_certified_header_with_malformed_relays() {
+    let _strict = StrictVouch::from(0);
+    type Edit = fn(&mut FrameHeader);
+    let cases: [(&str, Edit); 4] = [
+        ("settlement relay", malformed_settlements),
+        ("accumulator report", malformed_report),
+        ("spend relay", malformed_spends),
+        ("storage attestation", malformed_attestation),
+    ];
+    let rig = Rig::new();
+    rig.hold(FRAME - 1);
+    rig.crdt
+        .commit_with_global_cursor(
+            FRAME - 1,
+            &quil_store::encoding::global_materialized_cursor_key(),
+        )
+        .unwrap();
+    let fetch = shard_body_fetch(
+        rig.ingest.clone(),
+        live_header_judge(
+            rig.crdt.clone(),
+            std::sync::Arc::new(StubFrameProver),
+            rig.registry.clone(),
+            rig.clock.clone(),
+        ),
+    );
+    for (case, edit) in cases {
+        let malformed = rig.certified_as(1, FRAME - 1, vec![0x33; 32], edit);
+        assert_eq!(
+            fetch(&malformed, FRAME),
+            ShardBodyAsk::Refused,
+            "vote {case}: the voter must refuse the header"
+        );
+    }
+    assert_eq!(
+        fetch(&rig.certified(1, FRAME - 1), FRAME),
+        ShardBodyAsk::Asked,
+        "the valid header of the same number is asked for"
+    );
+}
+
+/// The highest frame of the rig's session that GLOBAL execution committed.
+pub(super) fn executed_tip(rig: &Rig) -> Option<u64> {
+    let state = HypergraphState::new(rig.crdt.clone());
+    let id = rig.session.id().unwrap();
+    let tip = quil_execution::global_intrinsic::handoff::session_tip(&state, &id).unwrap();
+    tip.map(|tip| tip.frame)
+}
+
+/// The same on the whole path: execution skips each such header and the hook
+/// moves the shard no further than execution does, so the frame publishes
+/// with the shard where it was, and the next frame carries a valid header.
+/// The session's tip says what executed: a refused operation rolls back and
+/// its message may still count as processed.
+#[test]
+fn finalization_skips_a_malformed_relay_and_leaves_the_shard_unmoved() {
+    let _strict = StrictVouch::from(0);
+    type Edit = fn(&mut FrameHeader);
+    let cases: [(&str, Edit); 4] = [
+        ("settlement relay", malformed_settlements),
+        ("accumulator report", malformed_report),
+        ("spend relay", malformed_spends),
+        ("storage attestation", malformed_attestation),
+    ];
+    for (case, edit) in cases {
+        let rig = Rig::new();
+        let pipeline = rig.pipeline();
+        let parent = rig.publish_through(&pipeline, 2);
+        let malformed = rig.certified_as(1, 2, vec![0x33; 32], edit);
+        rig.admit_body(&malformed);
+        let input = rig.next_frame(&parent, vec![single(malformed)]);
+        assert!(pipeline.offer(input.clone()));
+        assert!(
+            matches!(pipeline.step(3), FinalizationStep::Published { .. }),
+            "{case}: GLOBAL frame 3 must publish"
+        );
+        assert_eq!(
+            executed_tip(&rig),
+            None,
+            "{case}: execution must skip the header"
+        );
+        assert_eq!(
+            rig.height(),
+            0,
+            "{case}: the shard moved through a header execution skipped"
+        );
+
+        let genuine = rig.certified(1, 2);
+        rig.admit_body(&genuine);
+        assert!(pipeline.offer(rig.next_frame(&input, vec![single(genuine)])));
+        assert!(
+            matches!(pipeline.step(4), FinalizationStep::Published { .. }),
+            "{case}: GLOBAL frame 4 must publish"
+        );
+        assert_eq!(rig.height(), 1, "{case}: the valid frame must materialize");
+        assert_eq!(
+            executed_tip(&rig),
+            Some(1),
+            "{case}: execution must act on the valid header"
+        );
+    }
 }
 
 /// The same wait on the whole path: finalization retries while the record is

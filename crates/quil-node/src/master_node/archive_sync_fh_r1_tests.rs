@@ -30,7 +30,7 @@ use quil_cw_consensus::{
     falcon_base::FalconPrivateKey,
     falcon_scheme::Generic,
     falcon_simplex::SimplexFalconScheme,
-    handoff::Session,
+    handoff::{Seal, Session},
 };
 use quil_engine::{
     archive_ingest::{lock_ingest, ArchiveAppShardIngest},
@@ -324,6 +324,8 @@ pub(super) struct Rig {
     pub(super) hook: SequencedIngest,
     /// The records the hook waits for.
     pub(super) wanted: super::IngestRecords,
+    /// What this archive checks a GLOBAL proposal's recorded values against.
+    pub(super) leader: Arc<GlobalLeaderProvider>,
     executor: Arc<GlobalParentExecutor>,
     verifier: Arc<GlobalFrameVerifier>,
     pub(super) source: Arc<FrameMaterializer>,
@@ -332,6 +334,21 @@ pub(super) struct Rig {
 
 impl Rig {
     pub(super) fn new() -> Self {
+        Self::on(vec![0x68; 32])
+    }
+
+    /// The same with the session on shard `filter`.
+    pub(super) fn on(filter: Vec<u8>) -> Self {
+        Self::at(filter, 1)
+    }
+
+    /// The same with no session: GLOBAL records none for the shard, whose
+    /// active provers certify its frames in the legacy namespace.
+    pub(super) fn legacy() -> Self {
+        Self::at(vec![0x68; 32], 0)
+    }
+
+    fn at(filter: Vec<u8>, generation: u64) -> Self {
         let members: Vec<_> = (0..4)
             .map(|_| quil_crypto::FalconSigner::generate())
             .collect();
@@ -341,6 +358,8 @@ impl Rig {
             Arc::new(quil_crypto::FalconSigner::generate()),
             members.iter().map(falcon_key).collect(),
             sorted,
+            filter,
+            generation,
         )
     }
 
@@ -350,6 +369,8 @@ impl Rig {
             self.signer.clone(),
             self.keys.clone(),
             self.session.members.clone(),
+            self.session.filter.clone(),
+            self.session.generation,
         )
     }
 
@@ -357,12 +378,14 @@ impl Rig {
         signer: Arc<quil_crypto::FalconSigner>,
         keys: Vec<FalconPrivateKey>,
         sorted: Vec<Vec<u8>>,
+        filter: Vec<u8>,
+        generation: u64,
     ) -> Self {
         crate::consensus_settings::initialize(1);
         let session = Session {
             chain_id: [0x21; 32],
-            filter: vec![0x68; 32],
-            generation: 1,
+            filter,
+            generation,
             genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
             base_frame: 0,
             authorization: [0x34; 32],
@@ -391,7 +414,9 @@ impl Rig {
             .unwrap();
         }
         let state = HypergraphState::new(crdt.clone());
-        handoff::initialize(&state, 0, &session).unwrap();
+        if generation > 0 {
+            handoff::initialize(&state, 0, &session).unwrap();
+        }
         state.commit().unwrap();
         state.abort();
         crdt.commit_with_global_cursor(0, &quil_store::encoding::global_materialized_cursor_key())
@@ -445,7 +470,7 @@ impl Rig {
         save(clock.as_ref(), &genesis);
         let executor = Arc::new(GlobalParentExecutor::new(
             source.clone(),
-            leader,
+            leader.clone(),
             0,
             0,
             identity(&genesis),
@@ -462,6 +487,7 @@ impl Rig {
             ingest: cell,
             hook,
             wanted,
+            leader,
             executor,
             verifier,
             source,
@@ -587,6 +613,18 @@ impl Rig {
         anchor: u64,
         parent_selector: Vec<u8>,
     ) -> FrameHeader {
+        self.certified_as(frame, anchor, parent_selector, |_| {})
+    }
+
+    /// The same with the fields `edit` sets before the committee certifies it,
+    /// so the output and the certificate cover them.
+    pub(super) fn certified_as(
+        &self,
+        frame: u64,
+        anchor: u64,
+        parent_selector: Vec<u8>,
+        edit: impl FnOnce(&mut FrameHeader),
+    ) -> FrameHeader {
         let beacon = quil_crypto::porep::derive_storage_beacon(anchor, &global_output(anchor));
         let first = frame == self.session.base_frame + 1;
         let view = 5 + frame;
@@ -606,6 +644,7 @@ impl Rig {
             state_roots: vec![vec![0; 32]; 4],
             ..Default::default()
         };
+        edit(&mut header);
         header.output = quil_crypto::porep::deterministic_app_frame_output(
             &header.parent_selector,
             &header.requests_root,
@@ -639,6 +678,19 @@ impl Rig {
         header
     }
 
+    /// The session's certificate of `seal`.
+    pub(super) fn certify_seal(&self, seal: &Seal) -> Vec<u8> {
+        sign_finalization(
+            &self.session.namespace().unwrap(),
+            self.session.generation,
+            &self.keys,
+            3,
+            seal.view,
+            seal.checkpoint.view,
+            seal.digest(),
+        )
+    }
+
     /// `header` as a leader carrying a tampered copy rewrites it.
     pub(super) fn rewritten(header: &FrameHeader, frame: u64) -> FrameHeader {
         FrameHeader {
@@ -649,10 +701,15 @@ impl Rig {
 
     /// Hand the ingest a frame's body, as the gap fetch does.
     pub(super) fn admit_body(&self, header: &FrameHeader) {
+        self.admit_body_of(header, Vec::new());
+    }
+
+    /// The same for a frame that carried `requests`.
+    pub(super) fn admit_body_of(&self, header: &FrameHeader, requests: Vec<MessageBundle>) {
         lock_ingest(self.ingest.get().unwrap()).admit_verified(
             AppShardFrame {
                 header: Some(header.clone()),
-                requests: Vec::new(),
+                requests,
                 storage_attestation: None,
             },
             true,

@@ -295,6 +295,24 @@ fn presence_exclusion_is_not_scheduled_by_default() {
     assert!(exclusion::require_claims_active(u64::MAX - 1).is_err());
 }
 
+/// Strict vouching is GLOBAL consensus and not scheduled on mainnet; a
+/// process that never fixed its network reads no setting.
+#[test]
+fn strict_vouching_is_not_scheduled_by_default() {
+    assert_eq!(MAINNET_STRICT_VOUCH_FRAME, None);
+    assert_eq!(strict_vouch_frame_for(0, None), u64::MAX);
+    assert_eq!(strict_vouch_frame_for(0, Some("7")), u64::MAX);
+    assert_eq!(strict_vouch_frame_for(1, Some("7")), 7);
+    assert_eq!(strict_vouch_frame_for(1, Some("soon")), u64::MAX);
+    assert_eq!(strict_vouch_frame_for(1, None), u64::MAX);
+    set_strict_vouch_frame_for_thread(None);
+    assert_eq!(
+        strict_vouch_frame(),
+        u64::MAX,
+        "without init, the mainnet value"
+    );
+}
+
 /// Simplex quorum and the back-off: 1, 2, 4, 8, then 16 epochs for strikes
 /// in a row; a strike long after the last exclusion starts again at one.
 #[test]

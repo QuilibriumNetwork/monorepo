@@ -142,6 +142,7 @@ pub struct MemStore {
     coin_change_installing: Mutex<std::collections::HashSet<Vec<u8>>>,
     phase_root_clear_failure: Mutex<bool>,
     read_failure_phase: Mutex<Option<String>>,
+    read_failure_filter: Mutex<Option<ReadFailure>>,
     commit_setup_failures: Mutex<(bool, bool)>,
     nodes: Mutex<HashMap<String, Vec<u8>>>,
     roots: Mutex<HashMap<String, Vec<u8>>>,
@@ -160,6 +161,9 @@ pub struct MemStore {
     /// Takes the captures instead, once [`Self::capture_from`] set it.
     capture_source: Mutex<Option<CaptureSource>>,
 }
+
+/// Picks, by key, the underlying-blob reads [`MemStore`] fails.
+pub type ReadFailure = Box<dyn FnMut(&[u8]) -> bool + Send>;
 
 type CaptureSource =
     Arc<dyn Fn() -> Result<Option<Arc<dyn quil_types::store::SnapshotReadable>>> + Send + Sync>;
@@ -187,6 +191,7 @@ impl MemStore {
             snapshots: Mutex::new(None),
             capture_source: Mutex::new(None),
             read_failure_phase: Mutex::new(None),
+            read_failure_filter: Mutex::new(None),
             commit_setup_failures: Mutex::new((false, false)),
             nodes: Mutex::new(HashMap::new()),
             roots: Mutex::new(HashMap::new()),
@@ -233,6 +238,13 @@ impl MemStore {
     /// Inject underlying-blob I/O failures for one phase; test utility only.
     pub fn fail_vertex_reads(&self, phase: Option<&str>) {
         *self.read_failure_phase.lock().unwrap() = phase.map(str::to_owned);
+    }
+
+    /// Inject underlying-blob I/O failures for the reads `fail` picks by
+    /// key, in either phase, such as only the first of one key; test
+    /// utility only.
+    pub fn fail_vertex_reads_where(&self, fail: Option<ReadFailure>) {
+        *self.read_failure_filter.lock().unwrap() = fail;
     }
 
     /// Inject transaction-creation or root-read failures before commit staging.
@@ -415,7 +427,14 @@ impl HypergraphStore for MemStore {
         shard: &ShardKey,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        if self.read_failure_phase.lock().unwrap().as_deref() == Some(phase) {
+        if self.read_failure_phase.lock().unwrap().as_deref() == Some(phase)
+            || self
+                .read_failure_filter
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|fail| fail(key))
+        {
             return Err(QuilError::Store(
                 "injected underlying-blob read failure".into(),
             ));

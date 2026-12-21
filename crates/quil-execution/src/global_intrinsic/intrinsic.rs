@@ -3195,6 +3195,34 @@ impl GlobalIntrinsic {
         self.audit_storage_attestation_timed(frame_number, op, bitmask, state, va_disc, &mut timing)
     }
 
+    /// The storage attestation `op` carries for GLOBAL execution to audit,
+    /// refusing bytes that do not decode. `None` when there is nothing to
+    /// read: no anchor, no bytes, or a hash-proof epoch, whose frames commit
+    /// a root the member's epoch proof covers (`storage_seat`, decided
+    /// 2026-10-21). The archives' sequenced ingest applies it too. The frame
+    /// output does not bind the bytes, so a refusal is of this copy only.
+    pub fn decode_storage_attestation(
+        op: &super::frame_header::FrameHeader,
+    ) -> Result<Option<quil_types::proto::global::StorageAttestation>> {
+        if op.global_frame_number == 0
+            || op.storage_attestation.is_empty()
+            || quil_types::consensus::hash_storage_proofs_at(
+                quil_types::consensus::epoch_for_frame(op.global_frame_number),
+            )
+        {
+            return Ok(None);
+        }
+        <quil_types::proto::global::StorageAttestation as prost::Message>::decode(
+            op.storage_attestation.as_slice(),
+        )
+        .map(Some)
+        .map_err(|e| {
+            QuilError::InvalidArgument(format!(
+                "invoke_frame_header: storage attestation decode failed: {e}"
+            ))
+        })
+    }
+
     /// The PoRep storage audit of `op`, marking in `timing` where its registry
     /// lookups end; the caller marks the end of the possession checks.
     fn audit_storage_attestation_timed(
@@ -3238,25 +3266,11 @@ impl GlobalIntrinsic {
             )));
         }
 
-        // Anchor is in lockstep. If there's no attestation payload, there are no
-        // openings to audit — nothing more to do. A hash-proof epoch carries
-        // none to audit either: its frames commit a root the member's epoch
-        // proof covers (`storage_seat`, decided 2026-10-21).
-        if op.storage_attestation.is_empty()
-            || quil_types::consensus::hash_storage_proofs_at(
-                quil_types::consensus::epoch_for_frame(op.global_frame_number),
-            )
-        {
+        // Anchor is in lockstep. Without an attestation there are no
+        // openings to audit — nothing more to do.
+        let Some(att) = Self::decode_storage_attestation(op)? else {
             return Ok(());
-        }
-        let att = <quil_types::proto::global::StorageAttestation as prost::Message>::decode(
-            op.storage_attestation.as_slice(),
-        )
-        .map_err(|e| {
-            QuilError::InvalidArgument(format!(
-                "invoke_frame_header: storage attestation decode failed: {e}"
-            ))
-        })?;
+        };
         let openings: Vec<quil_crypto::porep::StorageOpening> = att
             .openings
             .iter()
@@ -3425,7 +3439,6 @@ impl GlobalIntrinsic {
     /// [`Self::check_drain_header`] for a header the seal certifies
     /// ([`Self::drain_certified_by_seal`]): everything but its own certificate.
     /// Every drain header passes these checks, so they live only here.
-    #[cfg_attr(not(feature = "confidential-tokens"), allow(unused_variables))]
     fn check_seal_certified_header(
         &self,
         frame_number: u64,
@@ -3433,16 +3446,7 @@ impl GlobalIntrinsic {
     ) -> Result<()> {
         Self::refuse_malformed_fee_total(frame_number, op)?;
         self.verify_shard_frame_output(op)?;
-        super::prover_shard_update::verify_settlement_relay(op)?;
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_accumulator::verify_report(&op.address, &op.accumulator)?;
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_commit::verify_relay(
-            frame_number,
-            op.frame_number,
-            &op.spends,
-        )?;
-        Ok(())
+        super::prover_shard_update::verify_header_relays(frame_number, op)
     }
 
     /// Which drain headers, carrying no certificate of their own, the seal's
@@ -4018,17 +4022,7 @@ impl GlobalIntrinsic {
             )?;
             return Ok(());
         }
-        super::prover_shard_update::verify_settlement_relay(op)?;
-        // A certified header's accumulator report must be canonical and name
-        // subtrees its own shard can own; checked by every node, like the relay.
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_accumulator::verify_report(&op.address, &op.accumulator)?;
-        #[cfg(feature = "confidential-tokens")]
-        crate::token_intrinsic::global_commit::verify_relay(
-            frame_number,
-            op.frame_number,
-            &op.spends,
-        )?;
+        super::prover_shard_update::verify_header_relays(frame_number, op)?;
         timing.mark("verify relay/report");
 
         // From the anchored issuance epoch GLOBAL credits each frame of an
@@ -7860,6 +7854,32 @@ mod tests {
             );
         }
         quil_types::consensus::set_strict_validation_epoch_for_thread(None);
+    }
+
+    /// A seal's drain refuses a header whose relays or report do not decode,
+    /// as `invoke_frame_header` does, though its output covers them.
+    #[test]
+    fn a_seal_drain_header_with_a_malformed_relay_is_refused() {
+        type Edit = fn(&mut crate::global_intrinsic::frame_header::FrameHeader);
+        let cases: [(&str, Edit); 3] = [
+            ("settlement relay", |op| op.settlements = vec![0xff; 3]),
+            ("accumulator report", |op| op.accumulator = vec![0xff; 3]),
+            ("spend relay", |op| op.spends = vec![0xff; 3]),
+        ];
+        let gi = GlobalIntrinsic::new(std::sync::Arc::new(crate::testing::NoopKeyManager));
+        gi.check_seal_certified_header(100, &header_with_fee_total(Vec::new()))
+            .expect("harness: a drain header without relays passes");
+        for (case, edit) in cases {
+            let mut op = header_with_fee_total(Vec::new());
+            edit(&mut op);
+            stamp_unanchored(&mut op);
+            gi.verify_shard_frame_output(&op)
+                .expect("harness: the output covers the malformed field");
+            assert!(
+                gi.check_seal_certified_header(100, &op).is_err(),
+                "DRAIN-RELAY-ACCEPTED: a drain header with a malformed {case} was accepted"
+            );
+        }
     }
 
     /// From the required-anchor epoch GLOBAL refuses a shard frame header
