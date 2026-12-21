@@ -1157,8 +1157,9 @@ impl SubmitRetryQueue {
 
     /// As this node shuts down, log what the queue still holds, by kind,
     /// which no send will deliver, the drops left unlogged
-    /// ([`Self::log_drops`]), the open interval's sends ([`Sends`]) and its
-    /// reward proof summary, its queued reward proofs counted as dropped by
+    /// ([`Self::log_drops`]), each unreported window's partial tally
+    /// ([`Self::report_open_windows`]), the open interval's sends
+    /// ([`Sends`]) and its reward proof summary, its queued reward proofs counted as dropped by
     /// the shutdown. Returns
     /// the kinds counted and the summary's deliveries.
     pub(crate) fn at_shutdown(
@@ -1188,6 +1189,7 @@ impl SubmitRetryQueue {
             info!("prover submission retry queue empty at shutdown");
         }
         self.report_drops(true);
+        self.report_open_windows();
         let sends = self.sends.lock().unwrap().flush(Instant::now());
         if let Some(sends) = sends {
             log_sends(&sends, true);
@@ -1313,72 +1315,122 @@ impl SubmitRetryQueue {
             std::mem::replace(&mut *tally, open).into_iter().collect()
         };
         for ((window_end, kind), t) in ended {
-            let last_refusal = t
-                .last_refusal
-                .as_ref()
-                .map_or("none", |(refusals, _)| refusals.as_str());
-            if let SubmissionKind::CapacityCertificate { epoch }
-            | SubmissionKind::CapacityPrecommit { epoch } = kind
-            {
-                macro_rules! capacity_line {
-                    ($level:ident) => {
-                        $level!(kind = kind.label(), epoch, global_until = window_end,
-                            published = t.published, sent = t.sent, messages = t.proofs,
-                            delivered_first = t.delivered_first, delivered_later = t.delivered_later,
-                            max_sends = t.max_sends, accepted = t.accepted,
-                            refused = t.refused, refused_for_good = t.refused_for_good,
-                            undelivered = t.undelivered, last_refusal,
-                            "capacity messages of an epoch whose window ended: handed over by the engine, sends to \
-                             the archives, distinct messages sent, of them taken at their first send or only after \
-                             more (the engine sends one again unchanged until GLOBAL takes it), the most sends one \
-                             message took, sends an archive took, sends no archive took (refused: one \
-                             asked for a retry; refused_for_good: none did; the engine sends both again; \
-                             last_refusal tells a refusal from no answer), \
-                             messages not sent as GLOBAL refused them already, and the last refusal. A \
-                             certificate's commit shows in its 'sector certificate committed' line; undelivered \
-                             above 0 means the engine handed one over too late (check what held up its proving)")
-                    };
-                }
-                if t.undelivered > 0 {
-                    capacity_line!(warn);
-                } else {
-                    capacity_line!(info);
-                }
-                continue;
-            }
-            // A window ending at the start of epoch E + 2 settles epoch E.
-            let epoch = (window_end / quil_types::consensus::epoch_length_frames().max(1))
-                .saturating_sub(2);
-            macro_rules! window_line {
-                ($level:ident) => {
-                    $level!(epoch, window_end, published = t.published, folded = t.folded,
-                        sent = t.sent, proofs = t.proofs, delivered_first = t.delivered_first,
-                        delivered_later = t.delivered_later, max_sends = t.max_sends,
-                        duplicates = t.duplicates, duplicate_bytes = t.duplicate_bytes,
-                        accepted = t.accepted, refused = t.refused,
-                        refused_for_good = t.refused_for_good, undelivered = t.undelivered,
-                        dropped = t.dropped, settled = t.settled, late = t.late, last_refusal, whose = t.whose(),
-                        "storage epoch proofs of a window that ended: published by this node's workers (folded: sent again while \
-                         the retry queue held their seats, so they went at its next round instead of at once), sends to the \
-                         archives, distinct proofs sent, of them taken at their first send or only after more, the most sends \
-                         one proof took, copies an archive took of a proof one took before and their bytes (a GLOBAL frame \
-                         that carries one spends them for nothing), sends an archive took, sends no archive took (refused: \
-                         to be sent again; refused_for_good: not; last_refusal tells a refusal from no answer), proofs \
-                         undelivered when the window ended (late: handed over after it), proofs a full retry queue dropped, \
-                         proofs not sent or dropped as they held a seat this node's view showed settled, closed or sealed \
-                         (GLOBAL refuses them whole), the last refusal, and whose problem a loss is. Settlement shows in each \
-                         worker's 'storage settlement recorded' line; undelivered above 0 means GLOBAL withholds those seats' \
-                         storage share; dropped above 0 that those seats settle only if a worker's later send of them landed \
-                         (check that line); delivered_later or refused well above accepted that the archives' held proofs \
-                         were full or that they gave no answer (last_refusal tells which)")
-                };
-            }
-            if t.undelivered > 0 || t.dropped > 0 {
-                window_line!(warn);
-            } else {
-                window_line!(info);
-            }
+            log_window(window_end, kind, &t, false);
         }
+    }
+
+    /// As this node shuts down, log, once, the partial tally of each window
+    /// not yet reported ([`Self::report_windows`]): the restart loses it.
+    /// The proofs the queue still holds for a window count as undelivered,
+    /// as the queue is kept in memory only.
+    fn report_open_windows(&self) {
+        let mut held = std::collections::BTreeMap::<(u64, SubmissionKind), u64>::new();
+        for proof in self
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|queued| queued.proof.as_ref())
+        {
+            *held.entry(proof.tally_key()).or_default() += 1;
+        }
+        let open = std::mem::take(&mut *self.tally.lock().unwrap());
+        for ((window_end, kind), mut t) in open {
+            t.undelivered += held.get(&(window_end, kind)).copied().unwrap_or(0);
+            log_window(window_end, kind, &t, true);
+        }
+    }
+}
+
+/// Log what became of the storage epoch proofs (or capacity messages) of
+/// the window ending at `window_end`: ended, or, `open_at_shutdown`, the
+/// partial counts of one not yet reported as this node shuts down.
+fn log_window(window_end: u64, kind: SubmissionKind, t: &WindowTally, open_at_shutdown: bool) {
+    // The line's head, and what an open window's partial counts mean.
+    let (seat_head, capacity_head, note) = if open_at_shutdown {
+        (
+            "storage epoch proofs of a window still open at shutdown",
+            "capacity messages of an epoch whose window was still open at shutdown",
+            " (partial counts, lost with the restart: its window had not ended, or ended since the \
+             last report; undelivered counts what the in-memory retry queue held, dropped by the shutdown)",
+        )
+    } else {
+        (
+            "storage epoch proofs of a window that ended",
+            "capacity messages of an epoch whose window ended",
+            "",
+        )
+    };
+    let whose = if open_at_shutdown && t.undelivered > 0 {
+        "the shutdown's: the retry queue is kept in memory only, so the proofs it held were dropped \
+         undelivered; see the 'retry queue at shutdown' line"
+    } else {
+        t.whose()
+    };
+    let last_refusal = t
+        .last_refusal
+        .as_ref()
+        .map_or("none", |(refusals, _)| refusals.as_str());
+    if let SubmissionKind::CapacityCertificate { epoch }
+    | SubmissionKind::CapacityPrecommit { epoch } = kind
+    {
+        macro_rules! capacity_line {
+            ($level:ident) => {
+                $level!(kind = kind.label(), epoch, global_until = window_end,
+                    published = t.published, sent = t.sent, messages = t.proofs,
+                    delivered_first = t.delivered_first, delivered_later = t.delivered_later,
+                    max_sends = t.max_sends, accepted = t.accepted,
+                    refused = t.refused, refused_for_good = t.refused_for_good,
+                    undelivered = t.undelivered, last_refusal, open_at_shutdown,
+                    "{capacity_head}{note}: handed over by the engine, sends to \
+                     the archives, distinct messages sent, of them taken at their first send or only after \
+                     more (the engine sends one again unchanged until GLOBAL takes it), the most sends one \
+                     message took, sends an archive took, sends no archive took (refused: one \
+                     asked for a retry; refused_for_good: none did; the engine sends both again; \
+                     last_refusal tells a refusal from no answer), \
+                     messages not sent as GLOBAL refused them already, and the last refusal. A \
+                     certificate's commit shows in its 'sector certificate committed' line; undelivered \
+                     above 0 means the engine handed one over too late (check what held up its proving)")
+            };
+        }
+        if t.undelivered > 0 {
+            capacity_line!(warn);
+        } else {
+            capacity_line!(info);
+        }
+        return;
+    }
+    // A window ending at the start of epoch E + 2 settles epoch E.
+    let epoch =
+        (window_end / quil_types::consensus::epoch_length_frames().max(1)).saturating_sub(2);
+    macro_rules! window_line {
+        ($level:ident) => {
+            $level!(epoch, window_end, published = t.published, folded = t.folded,
+                sent = t.sent, proofs = t.proofs, delivered_first = t.delivered_first,
+                delivered_later = t.delivered_later, max_sends = t.max_sends,
+                duplicates = t.duplicates, duplicate_bytes = t.duplicate_bytes,
+                accepted = t.accepted, refused = t.refused,
+                refused_for_good = t.refused_for_good, undelivered = t.undelivered,
+                dropped = t.dropped, settled = t.settled, late = t.late, last_refusal, whose, open_at_shutdown,
+                "{seat_head}{note}: published by this node's workers (folded: sent again while \
+                 the retry queue held their seats, so they went at its next round instead of at once), sends to the \
+                 archives, distinct proofs sent, of them taken at their first send or only after more, the most sends \
+                 one proof took, copies an archive took of a proof one took before and their bytes (a GLOBAL frame \
+                 that carries one spends them for nothing), sends an archive took, sends no archive took (refused: \
+                 to be sent again; refused_for_good: not; last_refusal tells a refusal from no answer), proofs \
+                 undelivered when the window ended (late: handed over after it), proofs a full retry queue dropped, \
+                 proofs not sent or dropped as they held a seat this node's view showed settled, closed or sealed \
+                 (GLOBAL refuses them whole), the last refusal, and whose problem a loss is. Settlement shows in each \
+                 worker's 'storage settlement recorded' line; undelivered above 0 means GLOBAL withholds those seats' \
+                 storage share; dropped above 0 that those seats settle only if a worker's later send of them landed \
+                 (check that line); delivered_later or refused well above accepted that the archives' held proofs \
+                 were full or that they gave no answer (last_refusal tells which)")
+        };
+    }
+    if t.undelivered > 0 || t.dropped > 0 {
+        window_line!(warn);
+    } else {
+        window_line!(info);
     }
 }
 
@@ -9441,6 +9493,91 @@ mod tests {
             "summary_flushed: {flushed:?}"
         );
         assert_eq!(delivery_counts(), DeliveryCounts::default());
+    }
+
+    /// A window still open as this node shuts down logs its partial tally
+    /// once, marked open at shutdown, with the proofs the queue still
+    /// holds for it counted undelivered: a restart inside a proof window
+    /// no longer loses its counts unseen.
+    #[test]
+    fn an_open_window_logs_its_partial_tally_at_shutdown() {
+        let logs = Logs::capture();
+        let bundle = storage_proof_bundle(1, &[(7, 1501, false, true)], 64);
+        let proof = StorageProofSubmission::of(&bundle).unwrap();
+        queue_open_window(&proof, &bundle, |queue| {
+            queue.at_shutdown();
+        });
+        let open = logs.lines("storage epoch proofs of a window still open at shutdown");
+        eprintln!("REACH open-window lines={}", open.len());
+        assert!(
+            open.len() == 1
+                && [
+                    "epoch=1501",
+                    "published=2",
+                    "sent=3",
+                    "proofs=2",
+                    "delivered_first=1",
+                    "accepted=1",
+                    "refused=2",
+                    "undelivered=1",
+                    "open_at_shutdown=true",
+                ]
+                .iter()
+                .all(|field| has_field(&open[0], field))
+                && open[0].contains("WARN")
+                && open[0].contains("the shutdown's"),
+            "OPEN-TALLY: the open window's partial tally was not logged at shutdown: {open:?}"
+        );
+        assert!(
+            logs.lines("of a window that ended").is_empty(),
+            "OPEN-TALLY: an open window was reported as ended"
+        );
+    }
+
+    /// The open windows' tally is taken at shutdown: a second call logs
+    /// nothing more.
+    #[test]
+    fn an_open_window_is_reported_once() {
+        let logs = Logs::capture();
+        let bundle = storage_proof_bundle(1, &[(7, 1501, false, true)], 64);
+        let proof = StorageProofSubmission::of(&bundle).unwrap();
+        queue_open_window(&proof, &bundle, |queue| {
+            queue.at_shutdown();
+            queue.at_shutdown();
+        });
+        let open = logs.lines("of a window still open at shutdown");
+        eprintln!("REACH open-window-once lines={}", open.len());
+        assert_eq!(
+            open.len(),
+            1,
+            "OPEN-ONCE: an open window was reported {} times",
+            open.len()
+        );
+    }
+
+    /// A queue holding `bundle` (of `proof`), its window's tally counting
+    /// two proofs published, three sends, one taken at once and two
+    /// refused; then `shut`.
+    fn queue_open_window(
+        proof: &StorageProofSubmission,
+        bundle: &[u8],
+        shut: impl FnOnce(&SubmitRetryQueue),
+    ) {
+        let queue = SubmitRetryQueue::default();
+        queue.tally_of(proof, |t| {
+            *t = super::WindowTally {
+                published: 2,
+                sent: 3,
+                proofs: 2,
+                delivered_first: 1,
+                max_sends: 2,
+                accepted: 1,
+                refused: 2,
+                ..Default::default()
+            }
+        });
+        queue.push(bundle.to_vec());
+        shut(&queue);
     }
 }
 
