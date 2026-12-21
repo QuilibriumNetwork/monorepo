@@ -23,13 +23,16 @@ use super::TokenCtx;
 /// deployed the application (`init_metadata_vertex`).
 const TYPE_DOMAIN_KEY: [u8; 32] = [0xFF; 32];
 
+const BURNABLE: u32 = 1 << 1;
+const TENDERABLE: u32 = 1 << 5;
+
 const BEHAVIOR_FLAGS: [(u32, &str); 6] = [
     (1 << 0, "mintable"),
-    (1 << 1, "burnable"),
+    (BURNABLE, "burnable"),
     (1 << 2, "divisible"),
     (1 << 3, "acceptable"),
     (1 << 4, "expirable"),
-    (1 << 5, "tenderable"),
+    (TENDERABLE, "tenderable"),
 ];
 
 pub(crate) async fn run(tc: &TokenCtx, domain: &str) -> anyhow::Result<()> {
@@ -108,7 +111,8 @@ pub(crate) fn token_config_from_metadata_vertex(blob: &[u8]) -> anyhow::Result<T
 
 /// One `Field: value` line per field: name, symbol, units, supply, behavior
 /// and mint strategy always, the strategy's terms and the additional
-/// reference where set.
+/// reference where set. A burnable or tenderable token gets a line saying
+/// no node acts on that flag yet.
 pub(crate) fn info_lines(cfg: &TokenConfiguration) -> anyhow::Result<Vec<String>> {
     let proto =
         token_config_to_proto(cfg).map_err(|e| anyhow::anyhow!("token configuration: {e}"))?;
@@ -119,8 +123,18 @@ pub(crate) fn info_lines(cfg: &TokenConfiguration) -> anyhow::Result<Vec<String>
         format!("Units: {}", number(&cfg.units)),
         format!("Supply: {}", number(&cfg.supply)),
         format!("Behavior: {}", behavior(cfg.behavior)),
-        format!("Mint strategy: {}", mint_behavior(strategy.mint_behavior)),
     ];
+    // Flags the chain records but no node acts on yet.
+    if cfg.behavior & BURNABLE != 0 {
+        lines.push("Burn: not available on this network yet (no burn operation)".to_string());
+    }
+    if cfg.behavior & TENDERABLE != 0 {
+        lines.push("Tender: not enforced on this network yet".to_string());
+    }
+    lines.push(format!(
+        "Mint strategy: {}",
+        mint_behavior(strategy.mint_behavior)
+    ));
     let mut field = |name: &str, value: String| lines.push(format!("{name}: {value}"));
     if strategy.proof_basis != ProofBasisType::NoProofBasis as i32 {
         let basis = match ProofBasisType::try_from(strategy.proof_basis) {
@@ -138,7 +152,11 @@ pub(crate) fn info_lines(cfg: &TokenConfiguration) -> anyhow::Result<Vec<String>
         } else {
             format!("key type {}", authority.key_type)
         };
-        let burn = if authority.can_burn { "yes" } else { "no" };
+        let burn = if authority.can_burn {
+            "yes, not usable yet"
+        } else {
+            "no"
+        };
         let key = short_hex(&authority.public_key);
         let value = format!("{key} ({kind}, can burn: {burn})");
         field("Mint authority", value);
@@ -340,11 +358,13 @@ mod tests {
             "Supply: 10000".to_string(),
             "Behavior: mintable, burnable, divisible, acceptable, expirable, tenderable, 0x40"
                 .to_string(),
+            "Burn: not available on this network yet (no burn operation)".to_string(),
+            "Tender: not enforced on this network yet".to_string(),
             "Mint strategy: payment".to_string(),
             "Proof basis: merkle entitlement with signature".to_string(),
             format!("Entitlement root: {}", "11".repeat(32)),
             format!(
-                "Mint authority: {}…{} (Falcon-512, can burn: yes)",
+                "Mint authority: {}…{} (Falcon-512, can burn: yes, not usable yet)",
                 "22".repeat(8),
                 "22".repeat(8)
             ),
@@ -356,6 +376,38 @@ mod tests {
             lines_of(&deployed(&every_field())),
             want,
             "token info: printed configuration"
+        );
+    }
+
+    #[test]
+    fn token_info_marks_no_burn_or_tender_when_unset() {
+        let mut proto = token_config_to_proto(&every_field()).unwrap();
+        // Every flag but burnable and tenderable.
+        proto.behavior = 0x7f & !(BURNABLE | TENDERABLE);
+        if let Some(authority) = proto
+            .mint_strategy
+            .as_mut()
+            .and_then(|strategy| strategy.authority.as_mut())
+        {
+            authority.can_burn = false;
+        }
+        let lines = lines_of(&deployed(&token_config_from_proto(&proto).unwrap()));
+        assert_eq!(
+            lines[4..6],
+            [
+                "Behavior: mintable, divisible, acceptable, expirable, 0x40".to_string(),
+                "Mint strategy: payment".to_string(),
+            ],
+            "token info: lines after behavior without burnable or tenderable"
+        );
+        let authority = format!(
+            "Mint authority: {}…{} (Falcon-512, can burn: no)",
+            "22".repeat(8),
+            "22".repeat(8)
+        );
+        assert!(
+            lines.contains(&authority),
+            "token info: mint authority without canburn: {lines:?}"
         );
     }
 

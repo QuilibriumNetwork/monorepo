@@ -141,6 +141,7 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
         println!("  {change}");
     }
 
+    let notes = super::token::unenforced_notes(&cfg);
     let signed = build_token_update(&dc.key_manager, &domain, cfg, binding.as_deref())?;
     let request = MessageRequest {
         request: Some(Request::TokenUpdate(signed)),
@@ -149,6 +150,9 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
     // Updates are submitted on the token's own domain.
     dc.send_paid(&mut client, &domain, request).await?;
     println!("Token update submitted successfully");
+    for note in notes {
+        eprintln!("{note}");
+    }
     Ok(())
 }
 
@@ -560,6 +564,34 @@ mod tests {
             updated.mint_strategy,
             Some(same),
             "same basis lost its terms"
+        );
+    }
+
+    #[test]
+    fn update_notes_the_burn_and_tender_flags_it_keeps_or_sets() {
+        use super::super::token::{unenforced_notes, BURN_NOTE, TENDER_NOTE};
+
+        let mut current = paid_mint_token();
+        current.behavior = MINTABLE;
+        assert_eq!(
+            unenforced_notes(&updated_config(&current, &["name=Renamed".to_string()]).unwrap()),
+            Vec::<&str>::new(),
+            "update: a note without burnable, canburn or tenderable"
+        );
+
+        let args = ["behavior=mintable,burnable,tenderable".to_string()];
+        assert_eq!(
+            unenforced_notes(&updated_config(&current, &args).unwrap()),
+            vec![BURN_NOTE, TENDER_NOTE],
+            "update: setting burnable and tenderable"
+        );
+
+        // A burnable token keeps the note through an update of another field.
+        let kept = updated_config(&paid_mint_token(), &["name=Renamed".to_string()]).unwrap();
+        assert_eq!(
+            unenforced_notes(&kept),
+            vec![BURN_NOTE],
+            "update: a burnable token renamed"
         );
     }
 

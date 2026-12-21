@@ -180,7 +180,38 @@ pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
     for reference in &cfg.additional_reference {
         println!("  Additional reference: {}", hex::encode(reference));
     }
+    for note in unenforced_notes(&cfg) {
+        eprintln!("{note}");
+    }
     Ok(())
+}
+
+/// The note for a token the configuration marks burnable, or whose mint
+/// authority it lets burn: no node has a burn operation yet.
+pub(super) const BURN_NOTE: &str = "Note: \"burnable\" and \"canburn\" are recorded but nothing can burn this token yet: the network has no burn operation, so supply only grows.";
+
+/// The note for a token the configuration marks tenderable: no node checks
+/// the flag yet.
+pub(super) const TENDER_NOTE: &str =
+    "Note: \"tenderable\" is recorded but no node enforces it yet.";
+
+/// A note for each setting in `cfg` that the chain records but no node acts
+/// on yet, printed after a deploy or an update so the deployer does not
+/// rely on it.
+pub(super) fn unenforced_notes(cfg: &TokenConfiguration) -> Vec<&'static str> {
+    let can_burn = cfg
+        .mint_strategy
+        .as_ref()
+        .and_then(|strategy| strategy.authority.as_ref())
+        .is_some_and(|authority| authority.can_burn);
+    let mut notes = Vec::new();
+    if cfg.behavior & BURNABLE != 0 || can_burn {
+        notes.push(BURN_NOTE);
+    }
+    if cfg.behavior & TENDERABLE != 0 {
+        notes.push(TENDER_NOTE);
+    }
+    notes
 }
 
 /// The `additionalreference=<address>` arg: the 64-byte address (hex or
@@ -225,5 +256,72 @@ fn parse_bigint_be(s: &str) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("negative value")
     } else {
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quil_types::proto::token::Authority;
+
+    use super::*;
+
+    fn with_behavior(behavior: u32) -> TokenConfiguration {
+        TokenConfiguration {
+            behavior,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn deploy_notes_a_burn_setting_no_node_executes() {
+        assert_eq!(
+            unenforced_notes(&with_behavior(MINTABLE | BURNABLE)),
+            vec![BURN_NOTE],
+            "deploy: burnable token note"
+        );
+
+        let mut can_burn = with_behavior(MINTABLE);
+        can_burn.mint_strategy = Some(TokenMintStrategy {
+            mint_behavior: TokenMintBehavior::MintWithAuthority as i32,
+            authority: Some(Authority {
+                key_type: 0,
+                public_key: vec![0x22; 897],
+                can_burn: true,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            unenforced_notes(&can_burn),
+            vec![BURN_NOTE],
+            "deploy: canburn authority note"
+        );
+    }
+
+    #[test]
+    fn deploy_notes_a_tenderable_token() {
+        assert_eq!(
+            unenforced_notes(&with_behavior(TENDERABLE)),
+            vec![TENDER_NOTE],
+            "deploy: tenderable token note"
+        );
+    }
+
+    #[test]
+    fn deploy_notes_nothing_without_those_settings() {
+        let mut cfg = with_behavior(MINTABLE | DIVISIBLE | ACCEPTABLE | EXPIRABLE);
+        cfg.mint_strategy = Some(TokenMintStrategy {
+            mint_behavior: TokenMintBehavior::MintWithAuthority as i32,
+            authority: Some(Authority {
+                key_type: 0,
+                public_key: vec![0x22; 897],
+                can_burn: false,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            unenforced_notes(&cfg),
+            Vec::<&str>::new(),
+            "deploy: a note without burnable, canburn or tenderable"
+        );
     }
 }
