@@ -21,6 +21,7 @@ use prost::Message;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
+use crate::global_service::{bounded_read, forest_reader, ReadQueue, FOREST_READ_WAIT};
 use crate::peer_auth_middleware::AuthenticatedPeer;
 use quil_hypergraph::addressing::get_bloom_filter_indices;
 use quil_store::{RocksInboxStore, INBOX_MESSAGE_KEY_LEN};
@@ -129,6 +130,11 @@ const REJECTION_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Number of [`Rejection`] reasons.
 const REJECTION_REASONS: usize = 8;
 
+/// Inbox reads that run at once. Further reads wait in [`INBOX_READS`] as
+/// forest reads do in theirs, and past its bounds are refused as busy.
+static INBOX_READ_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static INBOX_READS: ReadQueue = ReadQueue::new("inbox");
+
 /// Bounds on what the inbox accepts, stores and serves.
 #[derive(Debug, Clone)]
 pub struct InboxLimits {
@@ -162,8 +168,6 @@ pub struct InboxLimits {
     pub scan_rows: usize,
     /// Filters one sync request may name.
     pub sync_filters: usize,
-    /// Reads that run at once; further reads wait.
-    pub concurrent_reads: usize,
 }
 
 impl Default for InboxLimits {
@@ -184,7 +188,6 @@ impl Default for InboxLimits {
             response_hubs: 4096,
             scan_rows: 16 * 1024,
             sync_filters: 64,
-            concurrent_reads: 4,
         }
     }
 }
@@ -387,12 +390,10 @@ struct InboxGuard {
     limits: InboxLimits,
     state: parking_lot::Mutex<InboxState>,
     ready: tokio::sync::Notify,
-    reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl InboxGuard {
     fn new(store: Arc<RocksInboxStore>, limits: InboxLimits) -> Self {
-        let reads = Arc::new(tokio::sync::Semaphore::new(limits.concurrent_reads.max(1)));
         Self {
             store,
             limits,
@@ -407,7 +408,6 @@ impl InboxGuard {
                 rejections: RejectionLog::default(),
             }),
             ready: tokio::sync::Notify::new(),
-            reads,
         }
     }
 
@@ -717,24 +717,23 @@ impl DispatchRpcServer {
         reason.status(message)
     }
 
-    /// Run a store read on the blocking pool, at most
-    /// [`InboxLimits::concurrent_reads`] at once.
-    async fn run_read<T, F>(&self, read: F) -> Result<T, Status>
+    /// Run a store read for `peer` on the blocking pool, waiting briefly
+    /// for one of [`INBOX_READ_WORKERS`].
+    #[allow(clippy::result_large_err)] // the RPC answers this Status by value
+    async fn run_read<T, F>(&self, peer: Option<Vec<u8>>, read: F) -> Result<T, Status>
     where
         T: Send + 'static,
         F: FnOnce(&RocksInboxStore, &InboxLimits) -> Result<T, Status> + Send + 'static,
     {
-        let permit = Arc::clone(&self.guard.reads)
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("inbox reads are closed"))?;
         let guard = Arc::clone(&self.guard);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            read(&guard.store, &guard.limits)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("inbox read failed: {e}")))?
+        bounded_read(
+            &INBOX_READS,
+            &INBOX_READ_WORKERS,
+            FOREST_READ_WAIT,
+            peer,
+            move || read(&guard.store, &guard.limits),
+        )
+        .await?
     }
 }
 
@@ -798,10 +797,12 @@ impl DispatchService for DispatchRpcServer {
         Ok(Response::new(()))
     }
 
+    #[allow(clippy::result_large_err)] // the RPC answers this Status by value
     async fn get_inbox_messages(
         &self,
         request: Request<InboxMessageRequest>,
     ) -> Result<Response<InboxMessageResponse>, Status> {
+        let peer = forest_reader(request.extensions());
         let req = request.into_inner();
         if req.filter.is_empty() {
             return Err(Status::invalid_argument("filter is required"));
@@ -825,7 +826,7 @@ impl DispatchService for DispatchRpcServer {
             address: req.address,
         };
         let messages = self
-            .run_read(move |store, limits| {
+            .run_read(peer, move |store, limits| {
                 let mut budget = ReadBudget::new(limits);
                 let mut messages = Vec::new();
                 read_messages(store, &query, &mut budget, &mut messages)?;
@@ -926,6 +927,7 @@ impl DispatchService for DispatchRpcServer {
         }))
     }
 
+    #[allow(clippy::result_large_err)] // the RPC answers this Status by value
     async fn sync(
         &self,
         request: Request<DispatchSyncRequest>,
@@ -933,6 +935,7 @@ impl DispatchService for DispatchRpcServer {
         // Aggregate the current state (messages + hub associations)
         // for every requested filter into a single response, bounded by
         // one page (`InboxLimits`). Mirrors Go's non-streaming `Sync` RPC.
+        let peer = forest_reader(request.extensions());
         let req = request.into_inner();
         let max_filters = self.guard.limits.sync_filters;
         if req.filters.len() > max_filters {
@@ -953,7 +956,7 @@ impl DispatchService for DispatchRpcServer {
             filters.push(filter);
         }
         let (messages, hubs) = self
-            .run_read(move |store, limits| {
+            .run_read(peer, move |store, limits| {
                 let mut budget = ReadBudget::new(limits);
                 let mut messages = Vec::new();
                 let mut hubs = Vec::with_capacity(filters.len());
@@ -1575,10 +1578,8 @@ mod tests {
     }
 
     /// Holds every slot an inbox read runs on.
-    fn take_read_slots(server: &DispatchRpcServer) -> tokio::sync::OwnedSemaphorePermit {
-        Arc::clone(&server.guard.reads)
-            .try_acquire_many_owned(4)
-            .unwrap()
+    fn take_read_slots() -> tokio::sync::SemaphorePermit<'static> {
+        INBOX_READ_WORKERS.try_acquire_many(4).unwrap()
     }
 
     type InboxRead = tokio::task::JoinHandle<Result<Response<InboxMessageResponse>, Status>>;
@@ -1616,7 +1617,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn inbox_reads_past_the_queue_are_refused_and_later_ones_served() {
         let server = Arc::new(test_server(None));
-        let slots = take_read_slots(&server);
+        let slots = take_read_slots();
         let waiting: Vec<_> = (0..64)
             .map(|_| read_by(&server, quil_p2p::PeerId::random()))
             .collect();
@@ -1644,7 +1645,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_waiting_inbox_read_is_refused_in_time() {
         let server = Arc::new(test_server(None));
-        let _slots = take_read_slots(&server);
+        let _slots = take_read_slots();
         let read = read_by(&server, quil_p2p::PeerId::random());
         assert!(
             refused_within(10, read).await,
@@ -1657,7 +1658,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn one_peers_inbox_reads_take_a_bounded_share() {
         let server = Arc::new(test_server(None));
-        let slots = take_read_slots(&server);
+        let slots = take_read_slots();
         let peer = quil_p2p::PeerId::random();
         let _own: Vec<_> = (0..8).map(|_| read_by(&server, peer)).collect();
         settle().await;

@@ -26,11 +26,16 @@
 //! more of the lane than an eighth for its holder, or than half for all
 //! holders: a stream may idle between messages for ever, so neither one
 //! holder nor many can pin a lane full. A request whose body has ended is
-//! never cut: nothing would stop its handler, which keeps the message. It
-//! counts in both shares, so past them only such requests stay, and each
-//! ends with its handler, at the listener's request timeout at the latest.
-//! A Committee share needs neither cap: it is no pool, so what a member
-//! pins there refuses that member alone.
+//! never cut: nothing would stop its handler, which keeps the message, and
+//! may wait with it until the listener's request timeout. It counts in both
+//! shares, and is refused as its body ends, before its handler runs, if its
+//! holder's such requests would hold more than a third of what all of them
+//! leave of the lane. So one holder has at most a quarter of a lane under
+//! its handlers, and each further one a quarter of the rest: a share of
+//! what is left, as a cap for all holders would let a few refuse the
+//! others. A holder's only such request in a lane is always taken. A
+//! Committee share needs none of these caps: it is no pool, so what a
+//! member pins there refuses that member alone.
 //!
 //! Committee and Prover enforce only when configured; otherwise they count
 //! what they would refuse and refuse nothing. A message not whole by
@@ -93,6 +98,12 @@ const PINNED: [usize; 2] = [POOL[SMALL] / 8, POOL[LARGE] / 8];
 /// The same for all holders together: four at their own share, and half
 /// the lane stays open to callers holding less.
 const PINNED_ALL: [usize; 2] = [POOL[SMALL] / 2, POOL[LARGE] / 2];
+/// What one holder's requests whose bodies ended may hold of a pooled lane:
+/// one part in this many of what all such requests leave of it. At 3 a
+/// caller may have two of the largest submissions verified at once while
+/// two others are, and full submissions take eight holders to fill the
+/// large lane.
+const CLOSED_PART: usize = 3;
 
 /// Requests that can be cut: those that handed no message over yet, and
 /// those that did, whose body is still open, which can be cut only past
@@ -308,6 +319,9 @@ struct Stats {
     /// Prover: each identity's peak.
     holder_peaks: HashMap<Key, usize>,
     refused: u64,
+    /// Refused as their bodies ended, for their holder's share of
+    /// [`CLOSED_PART`]; not in `refused`.
+    refused_ended: u64,
     preempted: u64,
     would_refuse: u64,
     would_preempt: u64,
@@ -332,6 +346,10 @@ struct ClassState {
     pinned: HashMap<Key, [usize; 2]>,
     /// The sum of `pinned`.
     pinned_all: [usize; 2],
+    /// Per holder and lane, what its requests whose body closed hold.
+    closed: HashMap<Key, [usize; 2]>,
+    /// The sum of `closed`.
+    closed_all: [usize; 2],
     /// A refusal began it; a minute without one ends it.
     refusing: bool,
     heavy_live: usize,
@@ -345,6 +363,37 @@ struct State {
     next_id: u64,
     /// The ten-minute window the counts began in.
     window: Option<u64>,
+}
+
+/// Adds what a request of `key` holds to a total per holder and its sum.
+fn tally(
+    totals: &mut HashMap<Key, [usize; 2]>,
+    all: &mut [usize; 2],
+    key: &Key,
+    charged: [usize; 2],
+) {
+    let total = totals.entry(key.clone()).or_default();
+    for lane in [SMALL, LARGE] {
+        total[lane] += charged[lane];
+        all[lane] += charged[lane];
+    }
+}
+
+/// Takes back what [`tally`] added.
+fn untally(
+    totals: &mut HashMap<Key, [usize; 2]>,
+    all: &mut [usize; 2],
+    key: &Key,
+    charged: [usize; 2],
+) {
+    let total = totals.get_mut(key).expect("a counted holder");
+    for lane in [SMALL, LARGE] {
+        total[lane] -= charged[lane];
+        all[lane] -= charged[lane];
+    }
+    if *total == [0, 0] {
+        totals.remove(key);
+    }
 }
 
 impl State {
@@ -367,7 +416,7 @@ impl State {
         let request = self.requests.get(&id)?;
         let (class, key) = (request.class, request.key.clone());
         let charged = [request.in_lane(SMALL), request.in_lane(LARGE)];
-        let (pins, kind) = (request.pins(), request.cuttable());
+        let (pins, closed, kind) = (request.pins(), request.closed, request.cuttable());
         let state = &mut self.classes[class.index()];
         let held = state.holders.get(&key).copied().unwrap_or_default();
         for cuttable in &mut state.cuttable {
@@ -376,14 +425,10 @@ impl State {
             }
         }
         if pins && charged != [0, 0] {
-            let total = state.pinned.get_mut(&key).expect("a pinning holder");
-            for lane in [SMALL, LARGE] {
-                total[lane] -= charged[lane];
-                state.pinned_all[lane] -= charged[lane];
-            }
-            if *total == [0, 0] {
-                state.pinned.remove(&key);
-            }
+            untally(&mut state.pinned, &mut state.pinned_all, &key, charged);
+        }
+        if closed && charged != [0, 0] {
+            untally(&mut state.closed, &mut state.closed_all, &key, charged);
         }
         if let Some(cuttable) = kind.map(|kind| &mut state.cuttable[kind]) {
             if let Some(sets) = cuttable.requests.get_mut(&key) {
@@ -405,11 +450,10 @@ impl State {
         if let Some(request) = self.requests.get(&id) {
             let charged = [request.in_lane(SMALL), request.in_lane(LARGE)];
             if request.pins() && charged != [0, 0] {
-                let total = state.pinned.entry(key.clone()).or_default();
-                for lane in [SMALL, LARGE] {
-                    total[lane] += charged[lane];
-                    state.pinned_all[lane] += charged[lane];
-                }
+                tally(&mut state.pinned, &mut state.pinned_all, key, charged);
+            }
+            if request.closed && charged != [0, 0] {
+                tally(&mut state.closed, &mut state.closed_all, key, charged);
             }
             if let Some(kind) = request.cuttable().filter(|_| charged != [0, 0]) {
                 let sets = state.cuttable[kind]
@@ -543,6 +587,29 @@ impl State {
         arriving.max(idle).map(|(_, _, (_, id))| id)
     }
 
+    /// Request `id`, once closed, would take its holder's closed requests
+    /// past their part of a lane ([`CLOSED_PART`]), and is not the only one
+    /// of them there. What can be cut leaves room here: it gives way to a
+    /// caller holding less, so filling a lane with it refuses nobody.
+    fn past_closed_part(&self, id: u64) -> bool {
+        let request = &self.requests[&id];
+        let state = &self.classes[request.class.index()];
+        let closed = state.closed.get(&request.key).copied();
+        let closed = closed.unwrap_or_default();
+        [SMALL, LARGE].into_iter().any(|lane| {
+            let charged = request.in_lane(lane);
+            let left = POOL[lane].saturating_sub(state.closed_all[lane] + charged);
+            charged > 0 && closed[lane] > 0 && closed[lane] + charged > left / CLOSED_PART
+        })
+    }
+
+    /// Request `id` is never cut from now on.
+    fn close(&mut self, id: u64) {
+        let (class, key) = self.unindex(id).expect("a live request");
+        self.requests.get_mut(&id).expect("a live request").closed = true;
+        self.index(class, &key, id);
+    }
+
     fn cut(&mut self, id: u64) {
         self.release_all(id);
         let request = self.requests.get_mut(&id).expect("a live request");
@@ -574,6 +641,8 @@ impl std::fmt::Debug for PeerBudget {
 
 const REFUSED: &str = "peer listener request bytes: this caller's class is full; retry later";
 const PREEMPTED: &str = "peer listener request bytes: cut for a caller holding less; retry later";
+const CLOSED: &str = "peer listener request bytes: this caller has too many requests in work; \
+                      retry once one is answered";
 
 impl PeerBudget {
     pub fn new(config: BudgetConfig, classify: Classifier) -> Self {
@@ -788,17 +857,43 @@ impl PeerBudget {
         state.index(class, &key, id);
     }
 
-    /// The request is never cut from now on; false if it was already cut
-    /// or refused.
-    fn body_closed(&self, id: u64) -> bool {
+    /// The body was dropped or failed: whatever kept its message still
+    /// does, so there is nothing to refuse.
+    fn body_closed(&self, id: u64) {
         let mut state = self.state.lock();
-        if state.requests.get(&id).is_none_or(|request| request.ended) {
-            return false;
+        let request = state.requests.get(&id);
+        if request.is_some_and(|request| !request.ended) {
+            state.close(id);
         }
-        let (class, key) = state.unindex(id).expect("a live request");
-        state.requests.get_mut(&id).expect("a live request").closed = true;
-        state.index(class, &key, id);
-        true
+    }
+
+    /// The body ended and its handler runs next, if this takes it; else the
+    /// request was cut before, or its holder has its part of the lane under
+    /// handlers already.
+    fn body_ended(&self, id: u64) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        let class = match state.requests.get(&id) {
+            Some(request) if !request.ended => request.class,
+            _ => return Err(Status::resource_exhausted(PREEMPTED)),
+        };
+        if class != Class::Committee && state.past_closed_part(id) {
+            let enforced = self.enforced(class);
+            if enforced {
+                state.release_all(id);
+            }
+            let request = state.requests.get_mut(&id).expect("a live request");
+            request.ended = enforced;
+            let observed = std::mem::replace(&mut request.observed, true);
+            let stats = &mut state.classes[class.index()].stats;
+            stats.event = true;
+            if enforced {
+                stats.refused_ended += 1;
+                return Err(Status::resource_exhausted(CLOSED));
+            }
+            stats.would_refuse += u64::from(!observed);
+        }
+        state.close(id);
+        Ok(())
     }
 
     fn deadline_passed(&self, id: u64) {
@@ -846,7 +941,8 @@ impl PeerBudget {
         for class in Class::ALL {
             let enforced = self.enforced(class);
             let part = self.part(&state.classes[class.index()], class, enforced);
-            if enforced && class != Class::Other && state.classes[class.index()].stats.refused > 0 {
+            let stats = &state.classes[class.index()].stats;
+            if enforced && class != Class::Other && stats.refused + stats.refused_ended > 0 {
                 refusing.push(class.name());
             }
             parts.push(part);
@@ -905,7 +1001,7 @@ impl PeerBudget {
         let sizes = class.sizes();
         let mut part = format!(
             "mode={} small={}/{} large={}/{}{} holders={} holder_peak={} top={} refused={} \
-             preempted={} would_refuse={} would_preempt={} deadlines={}",
+             preempted={} would_refuse={} would_preempt={} deadlines={} refused_ended={}",
             if enforced { "enforce" } else { "observe" },
             stats.lane_peak[SMALL],
             sizes[SMALL],
@@ -927,6 +1023,7 @@ impl PeerBudget {
             stats.would_refuse,
             stats.would_preempt,
             stats.deadlines,
+            stats.refused_ended,
         );
         match class {
             Class::Other => {
@@ -1088,10 +1185,14 @@ impl Ticket {
         self.budget.message_complete(self.id);
     }
 
-    /// The body ended or was dropped; false if the request was cut or
-    /// refused before.
-    fn body_closed(&self) -> bool {
-        self.budget.body_closed(self.id)
+    /// The body was dropped or failed.
+    fn body_closed(&self) {
+        self.budget.body_closed(self.id);
+    }
+
+    /// The body ended; or why its handler must not run.
+    fn body_ended(&self) -> Result<(), Status> {
+        self.budget.body_ended(self.id)
     }
 
     /// Cut for another caller.
@@ -1303,13 +1404,12 @@ impl BudgetedBody {
         self.deadline = None;
     }
 
-    /// The body ended, `trailers` its last frame. A cut that came first
-    /// fails it, so tonic drops the message whose charge the cut freed.
+    /// The body ended, `trailers` its last frame. A cut that came first, or
+    /// a refusal now, fails it, so tonic drops the message whose charge that
+    /// freed.
     fn end(&mut self, trailers: Option<http::HeaderMap>) -> Result<(), Status> {
         self.closed = true;
-        if !self.ticket.body_closed() {
-            return Err(Status::resource_exhausted(PREEMPTED));
-        }
+        self.ticket.body_ended()?;
         self.flush();
         self.trailers = trailers;
         self.ended = true;

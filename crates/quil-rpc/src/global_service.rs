@@ -805,10 +805,10 @@ static HISTORY_FORWARD_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore:
 /// Concurrent own-worker GLOBAL anchor fetches from archives.
 static GLOBAL_ANCHOR_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-/// How long a forest read waits for a storage slot before the archive answers
-/// busy. A syncing client retries; a long queue would only hold its
-/// connection open.
-const FOREST_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a read of a [`ReadQueue`] waits for a storage slot before the
+/// node answers busy. A syncing client retries; a long queue would only hold
+/// its connection open.
+pub(crate) const FOREST_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Reads waiting for a slot beyond which further reads are refused at once.
 const MAX_FOREST_READ_WAITERS: usize = 64;
 /// Storage slots one authenticated peer may hold at once, so a single syncing
@@ -825,13 +825,31 @@ pub const MAX_FOREST_LEAVES: usize = 65_536;
 /// bytes; the client asks again for the rest.
 pub const MAX_FOREST_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
-static FOREST_READ_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static FOREST_READ_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FOREST_READ_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One kind of read that waits for its own storage slots: the reads waiting,
+/// at most `MAX_FOREST_READ_WAITERS`, and each peer's, at most
+/// `FOREST_READ_SLOTS_PER_PEER` queued or running.
+pub(crate) struct ReadQueue {
+    what: &'static str,
+    waiters: std::sync::atomic::AtomicUsize,
+    peers: parking_lot::Mutex<std::collections::BTreeMap<Vec<u8>, usize>>,
+    refused: std::sync::atomic::AtomicU64,
+    queued: std::sync::atomic::AtomicU64,
+}
+
+impl ReadQueue {
+    pub(crate) const fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            peers: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            refused: std::sync::atomic::AtomicU64::new(0),
+            queued: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+static FOREST_READS: ReadQueue = ReadQueue::new("forest");
 static FOREST_LEAVES_LISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FOREST_READ_PEER_SLOTS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<Vec<u8>, usize>>,
-> = std::sync::LazyLock::new(Default::default);
 
 /// Forest reads this process has served, refused and queued, and its read
 /// cache, since start.
@@ -847,44 +865,60 @@ pub struct ForestReadStats {
 pub fn forest_read_stats() -> ForestReadStats {
     ForestReadStats {
         cache: crate::forest_read_cache::ForestReadCache::process().stats(),
-        refused: FOREST_READ_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
-        queued: FOREST_READ_QUEUED.load(std::sync::atomic::Ordering::Relaxed),
+        refused: FOREST_READS
+            .refused
+            .load(std::sync::atomic::Ordering::Relaxed),
+        queued: FOREST_READS
+            .queued
+            .load(std::sync::atomic::Ordering::Relaxed),
         listed: FOREST_LEAVES_LISTED.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
 /// The authenticated caller, for the per-peer slot limit.
-fn forest_reader(extensions: &tonic::Extensions) -> Option<Vec<u8>> {
+pub(crate) fn forest_reader(extensions: &tonic::Extensions) -> Option<Vec<u8>> {
     extensions
         .get::<crate::peer_auth_middleware::AuthenticatedPeer>()
         .map(|auth| auth.peer_id.to_bytes())
 }
 
-/// One of a peer's storage slots, released on drop.
-struct PeerSlot(Option<Vec<u8>>);
+/// One of a peer's storage slots of a queue, released on drop.
+struct PeerSlot {
+    queue: &'static ReadQueue,
+    peer: Option<Vec<u8>>,
+}
 
 impl PeerSlot {
-    fn take(peer: Option<Vec<u8>>, limit: usize) -> Result<Self, Status> {
-        let Some(peer) = peer else {
-            return Ok(Self(None));
-        };
-        let mut slots = FOREST_READ_PEER_SLOTS.lock();
-        let held = slots.entry(peer.clone()).or_insert(0);
-        if *held >= limit {
-            FOREST_READ_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err(Status::resource_exhausted(
-                "forest reads for this peer at their limit; retry later",
-            ));
+    #[allow(clippy::result_large_err)] // the RPC answers this Status by value
+    fn take(
+        queue: &'static ReadQueue,
+        peer: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<Self, Status> {
+        if let Some(peer) = &peer {
+            let mut slots = queue.peers.lock();
+            let held = slots.entry(peer.clone()).or_insert(0);
+            if *held >= limit {
+                queue
+                    .refused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(Status::resource_exhausted(format!(
+                    "{} reads for this peer at their limit; retry later",
+                    queue.what
+                )));
+            }
+            *held += 1;
         }
-        *held += 1;
-        Ok(Self(Some(peer)))
+        Ok(Self { queue, peer })
     }
 }
 
 impl Drop for PeerSlot {
     fn drop(&mut self) {
-        let Some(peer) = self.0.take() else { return };
-        let mut slots = FOREST_READ_PEER_SLOTS.lock();
+        let Some(peer) = self.peer.take() else {
+            return;
+        };
+        let mut slots = self.queue.peers.lock();
         if let Some(held) = slots.get_mut(&peer) {
             *held = held.saturating_sub(1);
             if *held == 0 {
@@ -908,11 +942,22 @@ async fn forest_read<T: Send + 'static>(
     .await
 }
 
+/// [`bounded_read`] in the forest reads' queue.
+async fn bounded_forest_read<T: Send + 'static>(
+    workers: &'static tokio::sync::Semaphore,
+    wait: std::time::Duration,
+    peer: Option<Vec<u8>>,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Status> {
+    bounded_read(&FOREST_READS, workers, wait, peer, read).await
+}
+
 /// Run `read` on a storage slot. A free slot is taken at once; otherwise the
-/// read waits up to `wait` in a bounded queue, and is refused as busy past
+/// read waits up to `wait` in the bounded `queue`, and is refused as busy past
 /// that or when the queue is full. A peer holds at most
 /// `FOREST_READ_SLOTS_PER_PEER` slots, queued or running.
-async fn bounded_forest_read<T: Send + 'static>(
+pub(crate) async fn bounded_read<T: Send + 'static>(
+    queue: &'static ReadQueue,
     workers: &'static tokio::sync::Semaphore,
     wait: std::time::Duration,
     peer: Option<Vec<u8>>,
@@ -920,10 +965,10 @@ async fn bounded_forest_read<T: Send + 'static>(
 ) -> Result<T, Status> {
     use std::sync::atomic::Ordering;
     let busy = || {
-        FOREST_READ_REFUSED.fetch_add(1, Ordering::Relaxed);
-        Status::resource_exhausted("forest read workers busy; retry later")
+        queue.refused.fetch_add(1, Ordering::Relaxed);
+        Status::resource_exhausted(format!("{} read workers busy; retry later", queue.what))
     };
-    let peer_slot = PeerSlot::take(peer, FOREST_READ_SLOTS_PER_PEER)?;
+    let peer_slot = PeerSlot::take(queue, peer, FOREST_READ_SLOTS_PER_PEER)?;
     let permit = match workers.try_acquire() {
         Ok(permit) => permit,
         Err(_) if wait.is_zero() => return Err(busy()),
@@ -931,11 +976,11 @@ async fn bounded_forest_read<T: Send + 'static>(
             // A cancelled RPC drops this future mid-wait; the place still
             // leaves.
             let Some(place) =
-                crate::queue_place::QueuePlace::take(&FOREST_READ_WAITERS, MAX_FOREST_READ_WAITERS)
+                crate::queue_place::QueuePlace::take(&queue.waiters, MAX_FOREST_READ_WAITERS)
             else {
                 return Err(busy());
             };
-            FOREST_READ_QUEUED.fetch_add(1, Ordering::Relaxed);
+            queue.queued.fetch_add(1, Ordering::Relaxed);
             let acquired = tokio::time::timeout(wait, workers.acquire()).await;
             place.leave();
             match acquired {
@@ -950,7 +995,7 @@ async fn bounded_forest_read<T: Send + 'static>(
         read()
     })
     .await
-    .map_err(|e| Status::internal(format!("forest read task failed: {e}")))
+    .map_err(|e| Status::internal(format!("{} read task failed: {e}", queue.what)))
 }
 
 /// How long a batched read may go on reading storage from its arrival, slot
@@ -3318,14 +3363,14 @@ mod forest_read_tests {
         let wait = std::time::Duration::from_secs(60);
         let until_counted = |want: usize| async move {
             for _ in 0..1_000_000 {
-                if FOREST_READ_WAITERS.load(Ordering::Relaxed) == want {
+                if FOREST_READS.waiters.load(Ordering::Relaxed) == want {
                     return;
                 }
                 tokio::task::yield_now().await;
             }
             panic!(
                 "the queue never counted {want} (counts {})",
-                FOREST_READ_WAITERS.load(Ordering::Relaxed)
+                FOREST_READS.waiters.load(Ordering::Relaxed)
             );
         };
         let waiting: Vec<_> = (0..MAX_FOREST_READ_WAITERS)
@@ -3342,7 +3387,7 @@ mod forest_read_tests {
         }
         println!("REACH forest-read-queue cancelled waiters");
         assert_eq!(
-            FOREST_READ_WAITERS.load(Ordering::Relaxed),
+            FOREST_READS.waiters.load(Ordering::Relaxed),
             0,
             "cancelled forest reads still hold their queue places"
         );
@@ -3359,6 +3404,7 @@ mod forest_read_tests {
     /// A read waits briefly for a slot instead of being refused at once, and
     /// one peer holds at most its share of the slots.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::result_large_err)] // the RPC answers this Status by value
     async fn reads_queue_briefly_and_each_peer_holds_a_bounded_share() {
         static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -3397,22 +3443,23 @@ mod forest_read_tests {
         drop(held);
 
         let peer = b"one syncing peer".to_vec();
+        let take = |peer: &[u8]| {
+            PeerSlot::take(
+                &FOREST_READS,
+                Some(peer.to_vec()),
+                FOREST_READ_SLOTS_PER_PEER,
+            )
+        };
         let slots: Vec<_> = (0..FOREST_READ_SLOTS_PER_PEER)
-            .map(|_| PeerSlot::take(Some(peer.clone()), FOREST_READ_SLOTS_PER_PEER).unwrap())
+            .map(|_| take(&peer).unwrap())
             .collect();
         assert_eq!(
-            PeerSlot::take(Some(peer.clone()), FOREST_READ_SLOTS_PER_PEER)
-                .err()
-                .unwrap()
-                .code(),
+            take(&peer).err().unwrap().code(),
             tonic::Code::ResourceExhausted,
         );
-        assert!(PeerSlot::take(Some(b"another peer".to_vec()), FOREST_READ_SLOTS_PER_PEER).is_ok());
+        assert!(take(b"another peer").is_ok());
         drop(slots);
-        assert!(
-            PeerSlot::take(Some(peer), FOREST_READ_SLOTS_PER_PEER).is_ok(),
-            "released on drop"
-        );
+        assert!(take(&peer).is_ok(), "released on drop");
     }
 
     /// A batch answers a prefix in order, stopping at the byte budget, with
@@ -3660,7 +3707,10 @@ mod forest_read_tests {
         let server = GlobalRpcServer::new(Arc::new(NoFrames)).with_forest_server(forest.clone());
         let peer = quil_p2p::PeerId::random();
         let _held: Vec<_> = (0..FOREST_READ_SLOTS_PER_PEER)
-            .map(|_| PeerSlot::take(Some(peer.to_bytes()), FOREST_READ_SLOTS_PER_PEER).unwrap())
+            .map(|_| {
+                let peer = Some(peer.to_bytes());
+                PeerSlot::take(&FOREST_READS, peer, FOREST_READ_SLOTS_PER_PEER).unwrap()
+            })
             .collect();
         let request = |node_keys: Vec<Vec<u8>>| {
             let mut request = Request::new(global::GetForestNodesRequest {

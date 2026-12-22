@@ -522,14 +522,14 @@ fn refusing_begins_at_a_refusal_and_ends_after_a_quiet_minute() {
 }
 
 /// The cut index as a scan of the requests rebuilds it: the requests that
-/// can be cut, arriving and idle, and what the others and the idle hold,
-/// per holder and in all.
-type Index = ([Cuttable; 2], HashMap<Key, [usize; 2]>, [usize; 2]);
+/// can be cut, arriving and idle, and per holder and in all what the others
+/// and the idle hold, and what the others alone do.
+type Index = ([Cuttable; 2], Totals, Totals);
+type Totals = (HashMap<Key, [usize; 2]>, [usize; 2]);
 
 fn scanned_index(state: &State, class: Class) -> Index {
     let mut cuttable: [Cuttable; 2] = Default::default();
-    let mut pinned: HashMap<Key, [usize; 2]> = HashMap::new();
-    let mut pinned_all = [0; 2];
+    let (mut pinned, mut closed) = (Totals::default(), Totals::default());
     let holders = &state.classes[class.index()].holders;
     for (&id, request) in &state.requests {
         if request.class != class || request.ended {
@@ -542,10 +542,13 @@ fn scanned_index(state: &State, class: Class) -> Index {
                 continue;
             }
             if request.handed || request.closed {
-                pinned.entry(key.clone()).or_default()[lane] += charged;
-                pinned_all[lane] += charged;
+                pinned.0.entry(key.clone()).or_default()[lane] += charged;
+                pinned.1[lane] += charged;
             }
-            if !request.closed {
+            if request.closed {
+                closed.0.entry(key.clone()).or_default()[lane] += charged;
+                closed.1[lane] += charged;
+            } else {
                 let kind = if request.handed { IDLE } else { ARRIVING };
                 let index = &mut cuttable[kind];
                 index.requests.entry(key.clone()).or_default()[lane].insert((charged, id));
@@ -553,7 +556,7 @@ fn scanned_index(state: &State, class: Class) -> Index {
             }
         }
     }
-    (cuttable, pinned, pinned_all)
+    (cuttable, pinned, closed)
 }
 
 /// The victim's holder's holding and the victim's charge, by a scan of
@@ -627,6 +630,9 @@ fn the_cut_index_matches_a_scan() {
             if next(4) == 0 {
                 live[at].body_closed();
             }
+            if next(4) == 0 {
+                let _ = live[at].body_ended();
+            }
             if next(5) == 0 {
                 live.swap_remove(next(live.len()));
             }
@@ -639,7 +645,7 @@ fn the_cut_index_matches_a_scan() {
         let state = budget.state.lock();
         for class in [Class::Other, Class::Prover] {
             let class_state = &state.classes[class.index()];
-            let (cuttable, pinned, pinned_all) = scanned_index(&state, class);
+            let (cuttable, (pinned, pinned_all), closed) = scanned_index(&state, class);
             for kind in [ARRIVING, IDLE] {
                 let (index, scan) = (&class_state.cuttable[kind], &cuttable[kind]);
                 assert_eq!(
@@ -655,6 +661,11 @@ fn the_cut_index_matches_a_scan() {
                 (&class_state.pinned, class_state.pinned_all),
                 (&pinned, pinned_all),
                 "INDEX: step {step}: what is pinned differs from a scan"
+            );
+            assert_eq!(
+                (&class_state.closed, class_state.closed_all),
+                (&closed.0, closed.1),
+                "INDEX: step {step}: what closed requests hold differs from a scan"
             );
             for lane in [SMALL, LARGE] {
                 let all_over = pinned_all[lane] > PINNED_ALL[lane];
@@ -688,11 +699,15 @@ fn the_cut_index_matches_a_scan() {
     drop(live);
     assert_eq!(budget.charged(), 0, "RELEASE: bytes stayed charged");
     let state = budget.state.lock();
+    let refused = state.classes.iter().map(|class| class.stats.refused_ended);
+    assert!(refused.sum::<u64>() > 0, "INDEX: no ended body was refused");
     for class in &state.classes {
         assert!(
             class.cuttable == <[Cuttable; 2]>::default()
                 && class.pinned.is_empty()
-                && class.pinned_all == [0, 0],
+                && class.pinned_all == [0, 0]
+                && class.closed.is_empty()
+                && class.closed_all == [0, 0],
             "INDEX: entries stayed after every request ended"
         );
     }
