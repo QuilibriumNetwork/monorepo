@@ -55,7 +55,8 @@ pub const Q_P: usize = 8;
 pub const BACK_TIER: Duration = Duration::from_secs(600);
 /// Digests remembered as turned (32 B each).
 pub const TURNED_ENTRIES: usize = 8192;
-/// Settlement stamps kept.
+/// Settlement stamps kept: one per verdict, made at the verdict, so no
+/// unverified offer evicts one.
 pub const SETTLE_ENTRIES: usize = 4096;
 /// A verdict rides once `SETTLE_MARGIN` times its verification time passed
 /// since its first offer here: members that verified on arrival had as
@@ -146,6 +147,11 @@ struct Entry {
     /// Provers that submitted it, in order.
     provers: Vec<Vec<u8>>,
     verifying: bool,
+    /// When it was first offered here: its stamp's start at a verdict.
+    offered: Instant,
+    /// Turns that found no worker slot, and when the first did.
+    busy: u32,
+    busy_since: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +184,10 @@ pub struct LaneStats {
     pub accepted: usize,
     pub rejected: usize,
     pub failed: usize,
+    /// Turns that found no worker slot (requeued).
+    pub busy: usize,
+    /// Entries whose busy wait ended with a verdict.
+    pub busy_ended: usize,
     pub released: usize,
     pub evicted_o: usize,
     pub refused_full: usize,
@@ -347,22 +357,15 @@ impl GlobalProofLane {
                 job,
                 provers,
                 verifying: false,
+                offered: now,
+                busy: 0,
+                busy_since: None,
             },
         );
         state.bytes += bytes;
         match &sender {
             Sender::Prover(prover) => Self::queue_for(&mut state, prover, digest),
             Sender::Other => state.others.push(digest),
-        }
-        if !state.stamps.contains_key(&digest) {
-            Self::stamp(
-                &mut state,
-                digest,
-                Stamp {
-                    queued: now,
-                    settled: None,
-                },
-            );
         }
         let start = if self.spawn {
             state.target_threads.saturating_sub(state.threads)
@@ -520,21 +523,39 @@ impl GlobalProofLane {
             });
         let now = Instant::now();
         let mut state = self.lock();
-        let Some(entry) = state.entries.remove(&digest) else {
+        let Some(mut entry) = state.entries.remove(&digest) else {
             return Some(verdict);
         };
         state.bytes -= entry.bytes;
+        if verdict == LaneVerdict::Busy {
+            state.window.busy += 1;
+            entry.busy = entry.busy.saturating_add(1);
+            entry.busy_since.get_or_insert(now);
+        } else if let Some(since) = entry.busy_since.take() {
+            state.window.busy_ended += 1;
+            info!(
+                submission = %hex::encode(&digest[..8]),
+                operations,
+                busy_turns = entry.busy,
+                wait_secs = now.saturating_duration_since(since).as_secs(),
+                verdict = ?verdict,
+                "GLOBAL proof lane busy wait ended: a worker slot came free for it"
+            );
+            entry.busy = 0;
+        }
         match verdict {
             LaneVerdict::Accepted => {
                 state.window.accepted += 1;
                 state.failures.remove(&digest);
+                // Stamped at its verdict, from its first offer here: an
+                // unverified offer stamps nothing, so evicts no margin.
                 match state.stamps.get_mut(&digest) {
                     Some(stamp) => {
                         stamp.settled.get_or_insert(now);
                     }
                     None => {
                         let stamp = Stamp {
-                            queued: now,
+                            queued: entry.offered,
                             settled: Some(now),
                         };
                         Self::stamp(&mut state, digest, stamp);
@@ -737,11 +758,22 @@ impl GlobalProofLane {
     }
 
     /// The settlement of `digest`, whose verdict this node's cache holds
-    /// accepted, at `now`. Without a stamp it rides: it was cached before
-    /// its first offer here, or [`SETTLE_ENTRIES`] newer offers passed. A
-    /// verdict another path cached is stamped settled now.
+    /// accepted, at `now`. A pending digest whose verdict another path
+    /// cached is stamped settled now, from its first offer here. Otherwise
+    /// without a stamp it rides: it was cached before any offer here, or
+    /// [`SETTLE_ENTRIES`] newer verdicts passed.
     pub fn settlement(&self, digest: &[u8; 32], now: Instant) -> Settlement {
         let mut state = self.lock();
+        if !state.stamps.contains_key(digest) {
+            let Some(queued) = state.entries.get(digest).map(|e| e.offered) else {
+                return Settlement::Settled;
+            };
+            let stamp = Stamp {
+                queued,
+                settled: None,
+            };
+            Self::stamp(&mut state, *digest, stamp);
+        }
         let Some(stamp) = state.stamps.get_mut(digest) else {
             return Settlement::Settled;
         };
@@ -832,6 +864,8 @@ impl GlobalProofLane {
             accepted = w.accepted,
             rejected = w.rejected,
             failed = w.failed,
+            busy = w.busy,
+            busy_ended = w.busy_ended,
             released = w.released,
             evicted_o = w.evicted_o,
             refused_full = w.refused_full,

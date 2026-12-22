@@ -421,3 +421,40 @@ fn a_pending_verdict_cached_elsewhere_keeps_its_margin() {
     assert!(queued <= after_offer, "T14: from its first offer");
     assert_eq!(settled, Some(at), "T14: settled when first seen cached");
 }
+
+/// T15: a turn that finds no worker slot is counted and requeued; its wait
+/// ends, counted, at its verdict. Fails with "BUSY UNCOUNTED" otherwise.
+#[test]
+fn a_busy_turn_is_counted_and_its_wait_ends_at_a_verdict() {
+    let lane = GlobalProofLane::new(15, false);
+    let turns = Arc::new(AtomicUsize::new(0));
+    let x = key(3);
+    let seen = turns.clone();
+    let busy_then_accepted: LaneJob = Arc::new(move || {
+        if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+            LaneVerdict::Busy
+        } else {
+            LaneVerdict::Accepted
+        }
+    });
+    lane.offer(x, 10, 1, busy_then_accepted, Sender::Other);
+    for turn in 1..=2 {
+        assert!(lane.run_one(), "T15 SETUP: busy turn {turn} ran");
+        assert!(lane.pending(&x), "T15: requeued after busy turn {turn}");
+    }
+    assert_eq!(
+        lane.stats().busy,
+        2,
+        "BUSY UNCOUNTED: two busy turns were not counted"
+    );
+    assert_eq!(lane.stats().busy_ended, 0, "T15: still waiting");
+    assert!(lane.run_one(), "T15 SETUP: the third turn ran");
+    assert!(lane.held(&x), "T15: accepted at its third turn");
+    assert_eq!(
+        lane.stats().busy_ended,
+        1,
+        "BUSY UNCOUNTED: the busy wait's end was not counted"
+    );
+    assert_eq!(lane.stats().busy, 2, "T15: no busy turn added");
+    assert!(!lane.released(&x), "T15: busy turns are no failures");
+}
