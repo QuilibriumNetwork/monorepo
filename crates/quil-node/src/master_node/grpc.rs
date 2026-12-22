@@ -2410,118 +2410,10 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     };
 
     // Submit handler
-    let submit_mc = message_collector.clone();
-    let submit_cf = current_frame.clone();
-    let submit_prover = prover_authorizer.clone();
-    let submit_handler: quil_rpc::SubmitHandler = Arc::new(
-        move |request: tonic::Request<quil_types::proto::global::SubmitGlobalMessageRequest>| {
-            let submit_mc = submit_mc.clone();
-            let submit_cf = submit_cf.clone();
-            let submit_prover = submit_prover.clone();
-            Box::pin(async move {
-                use quil_rpc::SubmitRefusal;
-                let auth = request
-                    .extensions()
-                    .get::<quil_rpc::peer_auth_middleware::AuthenticatedPeer>()
-                    .cloned();
-                let Some(auth) = auth else {
-                    quil_engine::metrics::inc_grpc_submits_rejected();
-                    return Err(
-                        "unauthenticated peer — submit requires a valid Ed448 client cert".into(),
-                    );
-                };
-                // Presence-only, matching Go `SubmitGlobalMessage` (services.go:525):
-                // any authenticated peer may submit; message CONTENT is prover-validated
-                // downstream. (The self-OR-active-prover gate applies to
-                // `GetGlobalProposal`, not the submit path.)
-                let data = request.into_inner().data;
-                if data.is_empty() {
-                    quil_engine::metrics::inc_grpc_submits_rejected();
-                    return Err("empty payload".into());
-                }
-                // Tag with the CONSENSUS RANK (not the frame number) — the
-                // collector is keyed by rank and the leader collects via
-                // `collect_for_rank(rank)`. Tagging with `effective()` (the
-                // frame number, larger by the genesis offset) put messages
-                // out of the collect range, so they never landed.
-                let rank = submit_cf.effective_rank();
-                // Shard frames are verified before they are held, and a copy of
-                // a held precommit has signatures checked; that runs on the
-                // blocking pool, not the runtime that delivers consensus.
-                let outcome = if submit_mc.requires_verification_by(&data, &auth.peer_id.to_bytes())
-                {
-                    // Held back for a slot rather than refused: the submitter
-                    // retries only when every archive refuses.
-                    let wait = std::time::Duration::from_secs(5);
-                    let Some(permit) = super::message_loop::SHARD_FRAME_VERIFY_TASKS
-                        .enter_within(wait)
-                        .await
-                    else {
-                        return Err(SubmitRefusal::retry_later(
-                            "message verification is saturated",
-                        ));
-                    };
-                    let collector = submit_mc.clone();
-                    let sender = auth.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        // Only this node and active provers may have a frame
-                        // held before it can be verified.
-                        let provenance = if submit_prover(&sender) {
-                            quil_engine::message_collector::Provenance::Prover
-                        } else {
-                            quil_engine::message_collector::Provenance::Other
-                        };
-                        admit_peer_submit(&collector, rank, data, provenance, &sender)
-                    })
-                    .await
-                    .map_err(|error| {
-                        SubmitRefusal::retry_later(format!("verification task failed: {error}"))
-                    })?
-                } else {
-                    // Storage epoch proofs from active provers are held apart
-                    // from any other sender's; the lookup runs only for them.
-                    let provenance =
-                        quil_engine::message_collector::sender_provenance(&data, || {
-                            submit_prover(&auth)
-                        });
-                    admit_peer_submit(&submit_mc, rank, data, provenance, &auth)
-                };
-                match outcome {
-                    quil_engine::message_collector::SubmitOutcome::Accepted => {
-                        tracing::debug!(peer = %auth.peer_id, rank, "accepted gRPC submit");
-                        quil_engine::metrics::inc_grpc_submits_accepted();
-                        Ok(())
-                    }
-                    // Already delivered (or superseded by a newer shard frame) —
-                    // the submitter's work is NOT lost, so report success. This is
-                    // what stops a prover's idempotent bundle re-submission from
-                    // being reported back to it as "message likely dropped" and
-                    // triggering a wasteful gossip-fallback + retry.
-                    quil_engine::message_collector::SubmitOutcome::Duplicate => {
-                        quil_engine::metrics::inc_grpc_submits_duplicate();
-                        Ok(())
-                    }
-                    quil_engine::message_collector::SubmitOutcome::Filtered(refusal) => {
-                        quil_engine::metrics::inc_grpc_submits_rejected();
-                        // The submitter cannot read this log, so the reply says
-                        // why, with this node's executed frame against its head:
-                        // a node still executing older frames judges shard
-                        // addresses and ranks by its own state. A full mempool
-                        // asks for a retry.
-                        let (executed, head) = (submit_cf.materialized(), submit_cf.effective());
-                        note_submit_refusal(refusal, auth.peer_id.to_string(), executed, head);
-                        Err(submit_refusal_reply(
-                            &submit_mc,
-                            refusal,
-                            rank,
-                            (executed, head),
-                            std::time::Instant::now(),
-                        ))
-                    }
-                }
-            })
-        },
+    let submit_handler = peer_submit_handler(
+        message_collector.clone(),
+        current_frame.clone(),
+        prover_authorizer.clone(),
     );
     // Direct global-consensus delivery handler. Peer archives call
     // `SubmitGlobalConsensus(bitmask, data)`; the intake checks each message
@@ -8102,6 +7994,125 @@ mod settled_view_tests {
     }
 }
 
+/// The peer listener's `SubmitGlobalMessage`: hands each message to
+/// `submit_mc` at `submit_cf`'s rank, `submit_prover` telling whether its
+/// sender is this node or an active prover.
+fn peer_submit_handler(
+    submit_mc: Arc<quil_engine::message_collector::MessageCollector>,
+    submit_cf: Arc<quil_engine::current_frame::CurrentFrame>,
+    submit_prover: Arc<
+        dyn Fn(&quil_rpc::peer_auth_middleware::AuthenticatedPeer) -> bool + Send + Sync,
+    >,
+) -> quil_rpc::SubmitHandler {
+    use quil_types::proto::global::SubmitGlobalMessageRequest;
+    Arc::new(move |request: tonic::Request<SubmitGlobalMessageRequest>| {
+        let submit_mc = submit_mc.clone();
+        let submit_cf = submit_cf.clone();
+        let submit_prover = submit_prover.clone();
+        Box::pin(async move {
+            use quil_rpc::SubmitRefusal;
+            let auth = request
+                .extensions()
+                .get::<quil_rpc::peer_auth_middleware::AuthenticatedPeer>()
+                .cloned();
+            let Some(auth) = auth else {
+                quil_engine::metrics::inc_grpc_submits_rejected();
+                return Err(
+                    "unauthenticated peer — submit requires a valid Ed448 client cert".into(),
+                );
+            };
+            // Presence-only, matching Go `SubmitGlobalMessage` (services.go:525):
+            // any authenticated peer may submit; message CONTENT is prover-validated
+            // downstream. (The self-OR-active-prover gate applies to
+            // `GetGlobalProposal`, not the submit path.)
+            let data = request.into_inner().data;
+            if data.is_empty() {
+                quil_engine::metrics::inc_grpc_submits_rejected();
+                return Err("empty payload".into());
+            }
+            // Tag with the CONSENSUS RANK (not the frame number) — the
+            // collector is keyed by rank and the leader collects via
+            // `collect_for_rank(rank)`. Tagging with `effective()` (the
+            // frame number, larger by the genesis offset) put messages
+            // out of the collect range, so they never landed.
+            let rank = submit_cf.effective_rank();
+            // Shard frames are verified before they are held, and a copy of
+            // a held precommit has signatures checked; that runs on the
+            // blocking pool, not the runtime that delivers consensus.
+            let outcome = if submit_mc.requires_verification_by(&data, &auth.peer_id.to_bytes()) {
+                // Held back for a slot rather than refused: the submitter
+                // retries only when every archive refuses.
+                let wait = std::time::Duration::from_secs(5);
+                let Some(permit) = super::message_loop::SHARD_FRAME_VERIFY_TASKS
+                    .enter_within(wait)
+                    .await
+                else {
+                    return Err(SubmitRefusal::retry_later(
+                        "message verification is saturated",
+                    ));
+                };
+                let collector = submit_mc.clone();
+                let sender = auth.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    // Only this node and active provers may have a frame
+                    // held before it can be verified.
+                    let provenance = if submit_prover(&sender) {
+                        quil_engine::message_collector::Provenance::Prover
+                    } else {
+                        quil_engine::message_collector::Provenance::Other
+                    };
+                    admit_peer_submit(&collector, rank, data, provenance, &sender)
+                })
+                .await
+                .map_err(|error| {
+                    SubmitRefusal::retry_later(format!("verification task failed: {error}"))
+                })?
+            } else {
+                // Storage epoch proofs from active provers are held apart
+                // from any other sender's; the lookup runs only for them.
+                let provenance = quil_engine::message_collector::sender_provenance(&data, || {
+                    submit_prover(&auth)
+                });
+                admit_peer_submit(&submit_mc, rank, data, provenance, &auth)
+            };
+            match outcome {
+                quil_engine::message_collector::SubmitOutcome::Accepted => {
+                    tracing::debug!(peer = %auth.peer_id, rank, "accepted gRPC submit");
+                    quil_engine::metrics::inc_grpc_submits_accepted();
+                    Ok(())
+                }
+                // Already delivered (or superseded by a newer shard frame) —
+                // the submitter's work is NOT lost, so report success. This is
+                // what stops a prover's idempotent bundle re-submission from
+                // being reported back to it as "message likely dropped" and
+                // triggering a wasteful gossip-fallback + retry.
+                quil_engine::message_collector::SubmitOutcome::Duplicate => {
+                    quil_engine::metrics::inc_grpc_submits_duplicate();
+                    Ok(())
+                }
+                quil_engine::message_collector::SubmitOutcome::Filtered(refusal) => {
+                    quil_engine::metrics::inc_grpc_submits_rejected();
+                    // The submitter cannot read this log, so the reply says
+                    // why, with this node's executed frame against its head:
+                    // a node still executing older frames judges shard
+                    // addresses and ranks by its own state. A full mempool
+                    // asks for a retry.
+                    let (executed, head) = (submit_cf.materialized(), submit_cf.effective());
+                    note_submit_refusal(refusal, auth.peer_id.to_string(), executed, head);
+                    Err(submit_refusal_reply(
+                        &submit_mc,
+                        refusal,
+                        rank,
+                        (executed, head),
+                        std::time::Instant::now(),
+                    ))
+                }
+            }
+        })
+    })
+}
+
 /// Admits a peer's submit: a capacity message is charged to the share of
 /// `peer`, by its authenticated identity.
 fn admit_peer_submit(
@@ -8132,11 +8143,14 @@ fn admit_user_submit(
 #[cfg(test)]
 mod submit_sender_tests {
     use super::super::message_loop::admit_prover_message;
-    use super::{admit_peer_submit, admit_user_submit};
+    use super::{admit_peer_submit, admit_user_submit, peer_submit_handler};
     use quil_engine::message_collector::{MessageCollector, Provenance, SubmitOutcome};
     use quil_p2p::node::ReceivedMessage;
     use quil_p2p::PeerId;
     use quil_rpc::peer_auth_middleware::AuthenticatedPeer;
+    use quil_types::proto::global;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
 
     const RANK: u64 = 1;
 
@@ -8275,6 +8289,203 @@ mod submit_sender_tests {
         );
         let other = admit_peer_submit(&mc, RANK, precommit(9, 253), Provenance::Prover, &b);
         admitted_beside("NodeService", &[("a peer", other), ("this node", local(9))]);
+    }
+
+    struct NoFrames;
+    impl quil_rpc::FrameLookup for NoFrames {
+        fn get_latest_frame(&self) -> Result<global::GlobalFrame, String> {
+            Err("unused".into())
+        }
+        fn get_frame(&self, _: u64) -> Result<global::GlobalFrame, String> {
+            Err("unused".into())
+        }
+        fn get_global_proposal(&self, _: u64) -> Result<global::GlobalProposal, String> {
+            Err("unused".into())
+        }
+    }
+
+    type Server = quil_rpc::request_limits::Limited<
+        global::global_service_server::GlobalServiceServer<quil_rpc::GlobalRpcServer>,
+    >;
+
+    /// The peer listener's submit handler behind its request budget. The
+    /// checks of messages from `parked` wait until `release` is dropped.
+    struct Submits {
+        server: Server,
+        budget: Arc<quil_rpc::request_budget::PeerBudget>,
+        parked: PeerId,
+        checks: Arc<AtomicUsize>,
+        release: mpsc::Sender<()>,
+    }
+
+    fn submits() -> Submits {
+        let collector = MessageCollector::new();
+        collector.set_class_shares();
+        collector.set_shard_frame_verifier(Arc::new(|_: &[u8]| {
+            quil_engine::message_collector::ShardFrameVerdict::Valid
+        }));
+        let frame = quil_engine::current_frame::CurrentFrame::new();
+        frame.observe_rank(RANK);
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (parked, checks) = (PeerId::random(), Arc::new(AtomicUsize::new(0)));
+        let seen = checks.clone();
+        let handler = peer_submit_handler(
+            Arc::new(collector),
+            frame,
+            Arc::new(move |sender: &AuthenticatedPeer| {
+                if sender.peer_id == parked {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let _ = held.lock().unwrap().recv();
+                }
+                true
+            }),
+        );
+        let server = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames))
+            .with_self_peer_id(PeerId::random().to_bytes())
+            .with_submit_handler(handler)
+            .into_service();
+        let budget = quil_rpc::request_budget::PeerBudget::new(
+            Default::default(),
+            Arc::new(|_: &[u8]| Default::default()),
+        );
+        Submits {
+            server,
+            budget: Arc::new(budget),
+            parked,
+            checks,
+            release,
+        }
+    }
+
+    impl Submits {
+        /// The submission of `data` by `sender` at `address`.
+        async fn submit(
+            &self,
+            sender: PeerId,
+            address: [u8; 4],
+            data: Vec<u8>,
+        ) -> Result<(), tonic::Status> {
+            let mut request = tonic::Request::new(global::SubmitGlobalMessageRequest { data });
+            let extensions = request.extensions_mut();
+            extensions.insert(AuthenticatedPeer {
+                peer_id: sender,
+                falcon_public_key: Vec::new(),
+            });
+            extensions.insert(quil_rpc::pqnoise_channel::PqConnectInfo {
+                peer_id: sender,
+                source: Some(address.into()),
+                budget: Some(self.budget.clone()),
+                standing: Default::default(),
+            });
+            let server = self.server.clone();
+            let mut client = global::global_service_client::GlobalServiceClient::new(server);
+            client.submit_global_message(request).await.map(|_| ())
+        }
+
+        /// Submits `data` from the parked sender and cancels it once its
+        /// check runs; or why it was refused.
+        async fn submit_and_cancel(&self, data: Vec<u8>) -> Result<(), tonic::Status> {
+            let before = self.checks.load(Ordering::SeqCst);
+            let mut call = Box::pin(self.submit(self.parked, [198, 51, 100, 1], data));
+            loop {
+                if let std::task::Poll::Ready(answer) = futures::poll!(call.as_mut()) {
+                    return answer;
+                }
+                if self.checks.load(Ordering::SeqCst) > before {
+                    return Ok(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Ends the parked checks and waits until nothing is charged.
+        async fn released(self) -> bool {
+            drop(self.release);
+            let budget = self.budget;
+            let settled = async {
+                while budget.charged() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let limit = std::time::Duration::from_secs(60);
+            tokio::time::timeout(limit, settled).await.is_ok()
+        }
+    }
+
+    /// A submission of about the largest size, carrying a shard frame, which
+    /// is verified off the runtime.
+    fn largest_submission(frame_number: u64) -> Vec<u8> {
+        use quil_execution::global_intrinsic::frame_header::{FrameHeader, TYPE_FRAME_HEADER};
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let header = FrameHeader {
+            address: vec![0x11; 32],
+            frame_number,
+            output: vec![0; quil_engine::message_collector::MAX_SUBMISSION_BYTES - 4096],
+            ..Default::default()
+        };
+        CanonicalMessageBundle {
+            requests: vec![Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_FRAME_HEADER,
+                inner_bytes: header.to_canonical_bytes().unwrap(),
+            })],
+            timestamp: 0,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// A caller that resets its submission while it is checked leaves the
+    /// check behind, which owns the message: it stays charged until then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_submission_stays_charged_until_its_check_ends() {
+        let submits = submits();
+        let data = largest_submission(1);
+        let bytes = data.len();
+        submits.submit_and_cancel(data).await.unwrap();
+        let held = submits.budget.charged();
+        assert!(
+            held >= bytes,
+            "CANCELLED_SUBMIT: {held} bytes charged while the check holds {bytes}"
+        );
+        assert!(
+            submits.released().await,
+            "CANCELLED_SUBMIT: bytes stayed charged after the check ended"
+        );
+    }
+
+    /// One network that submits and resets in turn is refused past its part
+    /// of the lane, and another network's submissions are taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_networks_cancelled_submissions_are_refused_past_its_part() {
+        let submits = submits();
+        let mut refused = None;
+        for frame in 1..=6 {
+            if let Err(status) = submits.submit_and_cancel(largest_submission(frame)).await {
+                refused = Some((frame, status.code()));
+                break;
+            }
+        }
+        assert_eq!(
+            refused,
+            Some((3, tonic::Code::ResourceExhausted)),
+            "CANCELLED_SUBMITS: one network's cancelled submissions passed its part"
+        );
+        let other = PeerId::random();
+        for (what, data) in [
+            ("small", precommit(7, 1)),
+            ("largest", largest_submission(9)),
+        ] {
+            let answer = submits.submit(other, [203, 0, 113, 1], data).await;
+            assert!(
+                answer.is_ok(),
+                "CANCELLED_SUBMITS: another network's {what} submission was refused: {answer:?}"
+            );
+        }
+        assert!(
+            submits.released().await,
+            "CANCELLED_SUBMITS: bytes stayed charged after the checks ended"
+        );
     }
 }
 

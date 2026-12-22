@@ -379,8 +379,9 @@ async fn one_networks_waiting_submissions_do_not_refuse_another_networks() {
 }
 
 /// A lockout by requests with handlers takes at least fifteen networks in
-/// the small lane, with the heaviest reads and then the least requests, and
-/// eight in the large one.
+/// the small lane, with the heaviest reads and then the least requests. In
+/// the large one it takes eight with full submissions alone, and seven with
+/// the sizes of [`six_networks_mixed_submissions_do_not_refuse_anothers`].
 #[tokio::test]
 async fn a_lockout_by_waiting_requests_takes_many_networks() {
     let budget = budget(BudgetConfig::default());
@@ -401,6 +402,42 @@ async fn a_lockout_by_waiting_requests_takes_many_networks() {
     assert!(
         ended(&budget, [99, 0, 0], 3, SUBMISSION).await.is_ok(),
         "LOCKOUT: seven networks' waiting submissions refused another's"
+    );
+}
+
+/// The sizes that fill the large lane with the fewest networks: each network
+/// fills its part to the byte with what a full submission leaves of it. Six
+/// leave room for another network's full submission; a seventh network's
+/// leaves too little for the next.
+#[tokio::test]
+async fn six_networks_mixed_submissions_do_not_refuse_anothers() {
+    let budget = budget(BudgetConfig::default());
+    let full = SUBMISSION;
+    // Of the lane's 32 submissions they take 8, 6, 4.5, 3.375, 3 and 3: a
+    // submission is charged three times its length.
+    let mix: [&[usize]; 6] = [
+        &[full, full, 2 * full / 3],
+        &[full, full],
+        &[full, full / 2],
+        &[full, full / 8],
+        &[full],
+        &[full],
+    ];
+    let mut held = Vec::new();
+    for (net, sizes) in mix.into_iter().enumerate() {
+        for &bytes in sizes {
+            let taken = ended(&budget, [net as u8 + 1, 0, 0], 3, bytes).await;
+            held.push(taken.expect("LOCKOUT: the mix is over a network's part"));
+        }
+    }
+    let seventh = ended(&budget, [99, 0, 0], 3, full).await;
+    assert!(
+        seventh.is_ok(),
+        "LOCKOUT: six networks' mixed submissions refused another's"
+    );
+    assert!(
+        ended(&budget, [98, 0, 0], 3, full).await.is_err(),
+        "LOCKOUT: seven networks' mixed submissions left room for an eighth's"
     );
 }
 

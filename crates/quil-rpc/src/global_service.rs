@@ -3190,6 +3190,191 @@ mod app_shards_cache_tests {
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);
     }
 
+    type Server = crate::request_limits::Limited<
+        global::global_service_server::GlobalServiceServer<GlobalRpcServer>,
+    >;
+
+    /// A server behind its request budget, whose first read of the shard
+    /// rows waits until `release` is dropped.
+    struct Listener {
+        server: Server,
+        budget: Arc<crate::request_budget::PeerBudget>,
+        store: Arc<OneShard>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn listener() -> Listener {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let store = Arc::new(OneShard {
+            reads: AtomicUsize::new(0),
+            gate: Some(std::sync::Mutex::new(held)),
+        });
+        let server = GlobalRpcServer::new(Arc::new(NoFrames))
+            .with_self_peer_id(quil_p2p::PeerId::random().to_bytes())
+            .with_shards_store(store.clone())
+            .with_app_shards_provider(sized(Arc::new(AtomicU64::new(7))))
+            .with_app_shards_version(Arc::new(|| Some(9)))
+            .with_submit_handler(Arc::new(|_| Box::pin(async { Ok(()) })))
+            .into_service();
+        let budget = crate::request_budget::PeerBudget::new(
+            Default::default(),
+            Arc::new(|_: &[u8]| Default::default()),
+        );
+        Listener {
+            server,
+            budget: Arc::new(budget),
+            store,
+            release,
+        }
+    }
+
+    impl Listener {
+        fn client(&self) -> global::global_service_client::GlobalServiceClient<Server> {
+            global::global_service_client::GlobalServiceClient::new(self.server.clone())
+        }
+
+        /// `message` from a stranger at `address`.
+        fn request<T>(&self, address: [u8; 4], message: T) -> Request<T> {
+            let peer_id = quil_p2p::PeerId::random();
+            let mut request = Request::new(message);
+            let extensions = request.extensions_mut();
+            extensions.insert(crate::peer_auth_middleware::AuthenticatedPeer {
+                peer_id,
+                falcon_public_key: Vec::new(),
+            });
+            extensions.insert(crate::pqnoise_channel::PqConnectInfo {
+                peer_id,
+                source: Some(address.into()),
+                budget: Some(self.budget.clone()),
+                standing: Default::default(),
+            });
+            request
+        }
+
+        /// Asks for the shards of the longest key and prefix, and cancels
+        /// while the answer is read; or why it was refused.
+        async fn ask_and_cancel(&self) -> Result<(), Status> {
+            let longest = global::GetAppShardsRequest {
+                shard_key: vec![1; 64],
+                prefix: vec![1; 257],
+            };
+            let request = self.request([198, 51, 100, 1], longest);
+            let mut client = self.client();
+            let mut call = Box::pin(client.get_app_shards(request));
+            // One poll runs the handler up to its wait for the answer.
+            let answer = futures::poll!(call.as_mut());
+            drop(call);
+            tokio::task::yield_now().await;
+            match answer {
+                std::task::Poll::Pending => Ok(()),
+                std::task::Poll::Ready(answer) => answer.map(|_| ()),
+            }
+        }
+
+        /// Ends the parked read and waits until nothing is charged.
+        async fn released(self) -> bool {
+            drop(self.release);
+            let budget = self.budget;
+            let settled = async {
+                while budget.charged() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let limit = std::time::Duration::from_secs(60);
+            tokio::time::timeout(limit, settled).await.is_ok()
+        }
+    }
+
+    /// A caller that resets its request leaves the read behind, which owns
+    /// the key and prefix: they stay charged until it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_shard_read_stays_charged_until_it_ends() {
+        let listener = listener();
+        listener.ask_and_cancel().await.unwrap();
+        while listener.store.reads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let held = listener.budget.charged();
+        assert!(
+            held > crate::request_budget::FLOOR,
+            "CANCELLED_READ: {held} bytes charged while the read holds its request"
+        );
+        assert!(
+            listener.released().await,
+            "CANCELLED_READ: bytes stayed charged after the read ended"
+        );
+    }
+
+    /// One network that asks and resets in turn is refused past its part of
+    /// the lane, and another network's join is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_networks_cancelled_shard_reads_are_refused_past_its_part() {
+        let listener = listener();
+        // The whole lane holds 16,384 floors.
+        let mut refused = None;
+        for _ in 0..16_384 {
+            if let Err(status) = listener.ask_and_cancel().await {
+                refused = Some(status.code());
+                break;
+            }
+        }
+        assert_eq!(
+            refused,
+            Some(tonic::Code::ResourceExhausted),
+            "CANCELLED_READS: one network's cancelled reads passed its part"
+        );
+        let join = global::SubmitGlobalMessageRequest {
+            data: vec![1; 32 << 10],
+        };
+        let join = listener.request([203, 0, 113, 1], join);
+        assert!(
+            listener.client().submit_global_message(join).await.is_ok(),
+            "CANCELLED_READS: another network's join was refused"
+        );
+        assert!(
+            listener.released().await,
+            "CANCELLED_READS: bytes stayed charged after the reads ended"
+        );
+    }
+
+    /// A prefix holds a sentinel and at most one level for each bit of an
+    /// application's address, and a key is at most a filter: a longer one
+    /// names no shard, and is refused before it is copied or read.
+    #[tokio::test]
+    async fn a_shard_key_or_prefix_longer_than_a_real_one_is_refused() {
+        let store = Arc::new(OneShard {
+            reads: AtomicUsize::new(0),
+            gate: None,
+        });
+        let server = Arc::new(GlobalRpcServer::new(Arc::new(NoFrames)).with_shards_store(store));
+        let ask = |key: usize, prefix: Vec<u32>| {
+            let request = global::GetAppShardsRequest {
+                shard_key: vec![1; key],
+                prefix,
+            };
+            let server = server.clone();
+            async move { server.get_app_shards(Request::new(request)).await }
+        };
+        let deepest = quil_forest::bit_path_to_prefix(&[true; 256]);
+        for key in [0, 32, 35, 64] {
+            for prefix in [Vec::new(), deepest.clone()] {
+                assert!(
+                    ask(key, prefix).await.is_ok(),
+                    "SHARD_BOUND: a real request of a {key}-byte key was refused"
+                );
+            }
+        }
+        let over = [deepest, vec![1]].concat();
+        for (what, key, prefix) in [("prefix", 35, over), ("key", 65, vec![1])] {
+            let refused = ask(key, prefix).await.err().map(|status| status.code());
+            assert_eq!(
+                refused,
+                Some(tonic::Code::InvalidArgument),
+                "SHARD_BOUND: a {what} no shard has was read"
+            );
+        }
+    }
+
     /// Two applications' shards; a read of the first is held until released.
     struct TwoApps {
         held: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
