@@ -1010,7 +1010,10 @@ pub fn offer_message(
 /// Offer an arriving GLOBAL message (a gRPC submit or a gossip delivery)
 /// to this process's lane when it routes to a confidential verifier and
 /// its proofs are not cached here: `frame` is the GLOBAL frame it would
-/// ride. Cheap otherwise: a decode, a route and a cache probe.
+/// ride. Cheap otherwise: a decode, a route and a cache probe. A bundle the
+/// collector took apart is offered without its shard frame headers, as it is
+/// held: a verdict under the whole bundle's digest stamps none a leader asks
+/// about ([`GlobalProofLane::settlement`]), and what it holds rode at once.
 pub fn offer_arrival(
     exec: &Arc<ExecutionEngineManager>,
     registry: &dyn quil_types::consensus::ProverRegistry,
@@ -1018,6 +1021,8 @@ pub fn offer_arrival(
     frame: u64,
     sender: Sender,
 ) -> Option<Offered> {
+    let companions = crate::message_collector::split_companions(raw);
+    let raw = companions.as_deref().unwrap_or(raw);
     let address = crate::frame_materializer::global_message_route(
         raw,
         frame,

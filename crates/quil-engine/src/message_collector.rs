@@ -50,7 +50,7 @@ mod seat_density_tests;
 mod share_meaning_tests;
 #[cfg(test)]
 mod unverified_share_tests;
-pub(crate) use cert_union::order_copies_by_signers;
+pub(crate) use cert_union::{order_copies_by_signers, split_companions};
 pub use cert_union::{session_committees, Committee, CommitteeSource};
 pub use seal_room::SEAL_ROOM_HINT_MOST;
 pub use seal_waiting::SEAL_WAIT_STALE;
@@ -5935,12 +5935,15 @@ impl MessageCollector {
         }
 
         if !verified {
-            // A bundle of several shard frames could not be compared with the
-            // copies of each: its frames are admitted one by one. So is one
-            // carrying fee vote fence evidence beside a frame: judged whole
-            // by the frame's keys and verdict (until 2026-11-22), a frame
-            // superseded, waiting or refused dropped new evidence with it.
-            let split = checks.len() > 1 || (!checks.is_empty() && !evidence.is_empty());
+            // A header, a shard frame's or fee vote fence evidence, is admitted
+            // apart from every other request of its bundle. Several frames
+            // could not be compared with the copies of each. Evidence judged
+            // whole by a frame's keys and verdict (until 2026-11-22) was
+            // dropped with a frame superseded, waiting or refused. Any other
+            // request judged by the header alone (until 2026-12-22) skipped
+            // the leader's gate on confidential proofs, and the header lost
+            // its place in the proposal with it.
+            let split = carries_header && cert_union::several_requests(&message.data);
             if split && self.shard_frame_verifier.read().unwrap().is_some() {
                 return self.admit_parts(rank, &message.data, provenance, sender);
             }
@@ -6052,8 +6055,8 @@ impl MessageCollector {
                 if let Some(slot) = slot {
                     let verdict = verify(&message.data, provenance);
                     drop(slot);
-                    // Fee vote fence evidence (a bundle carrying it beside a
-                    // frame is split above) waits for no shard's held frames:
+                    // Fee vote fence evidence (a bundle carrying it beside any
+                    // request is split above) waits for no shard's held frames:
                     // only an invalid verdict refuses it, and any other files
                     // it unverified for the leader to verify, as before it was
                     // verified here, if this node or an active prover
