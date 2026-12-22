@@ -865,6 +865,52 @@ fn a_leaf_alone_whose_kernel_goes_off_before_its_columns_are_taken_is_labelled_a
     );
 }
 
+/// The kernel is off before the leaves start, so all their work is generic:
+/// a leaf alone, and a batch where the build has generic ones, is labelled
+/// once and no caller told to restart.
+#[test]
+fn leaves_started_after_the_kernel_went_off_are_labelled_once() {
+    static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+    for lanes in [1, 2] {
+        if lanes > Kernel::Generic.lanes() {
+            eprintln!("SKIPPED: the generic kernel batches no lanes in this build");
+            return;
+        }
+        let Some(kernel @ Kernel::Avx2(token)) = unchecked() else {
+            return;
+        };
+        token.turn_off("another batch");
+        let (requests, members) = requests(kernel, 0..lanes);
+        std::thread::scope(|scope| {
+            for (lane, (held, receiver)) in members.into_iter().enumerate() {
+                scope.spawn(move || {
+                    let (mut layers, mut restarts) = (Vec::new(), 0);
+                    let labels = receive(
+                        nodes(lane),
+                        LAYERS,
+                        receiver,
+                        &held.attempt,
+                        &mut |step| {
+                            restarts += usize::from(matches!(step, Step::Restart));
+                            push(step, &mut layers);
+                        },
+                        &|| false,
+                    );
+                    let (_, columns) = labels.expect("labels");
+                    assert!((layers, columns) == generic(lane), "lane {lane} of {lanes}");
+                    assert_eq!(
+                        (restarts, held.attempt.load(Ordering::Acquire)),
+                        (0, 0),
+                        "OFF-BEFORE: restarts and attempt of lane {lane} of {lanes}, \
+                         labelled generically from the start"
+                    );
+                });
+            }
+            run(&QUEUE, requests);
+        });
+    }
+}
+
 /// Whether the thread named `name` is seen asleep twice running, at most a
 /// minute on: a worker past its last fold sleeps only to hand over.
 #[cfg(target_os = "linux")]

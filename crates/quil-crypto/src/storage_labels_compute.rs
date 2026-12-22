@@ -886,7 +886,8 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
             }
             columns[lane].update(kernel, &cur[lane])?;
             let nodes = Arc::new(std::mem::take(&mut cur[lane]));
-            let delivered = deliver(request, request.message(layer, nodes.clone()), &mut || {
+            let message = request.message(layer, nodes.clone());
+            let delivered = deliver(kernel, request, message, &mut || {
                 release_cancelled(
                     requests,
                     &mut prev,
@@ -930,7 +931,8 @@ fn compute(requests: &[Request]) -> std::io::Result<Ended> {
             let nodes = Arc::new(own.finish()?);
             // Its caller may be long with the last layer: the others' memory
             // does not wait for it.
-            let delivered = deliver(request, request.message(layers, nodes), &mut || {
+            let message = request.message(layers, nodes);
+            let delivered = deliver(kernel, request, message, &mut || {
                 release_cancelled(
                     requests,
                     &mut prev,
@@ -964,13 +966,19 @@ enum Delivered {
 }
 
 /// Hand `message` to its caller, `waiting` run again and again until the
-/// caller takes it.
-fn deliver(request: &Request, mut message: Message, waiting: &mut dyn FnMut()) -> Delivered {
+/// caller takes it. `kernel` is the one that computed it, the generic one
+/// when the request's own was off before the work began.
+fn deliver(
+    kernel: Kernel,
+    request: &Request,
+    mut message: Message,
+    waiting: &mut dyn FnMut(),
+) -> Delivered {
     loop {
         if request.cancelled.load(Ordering::Relaxed) {
             return Delivered::Gone;
         }
-        if request.kernel.is_off() {
+        if kernel.is_off() {
             return Delivered::KernelOff;
         }
         match request.sender.try_send(message) {
@@ -1095,7 +1103,8 @@ fn compute_scalar(request: &Request) -> std::io::Result<Ended> {
     let columns = Arc::new(columns.finish()?);
     // The kernel may go off while the columns are read back or the caller is
     // long with the last layer: none folded with it is handed over then.
-    match deliver(request, request.message(layers, columns), &mut || {}) {
+    let message = request.message(layers, columns);
+    match deliver(kernel, request, message, &mut || {}) {
         Delivered::KernelOff => Ok(Ended::KernelOff),
         Delivered::Taken | Delivered::Gone => Ok(Ended::Done),
     }
