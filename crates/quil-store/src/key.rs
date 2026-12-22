@@ -4,12 +4,11 @@ use quil_types::error::{QuilError, Result};
 use quil_types::proto::keys;
 use quil_types::store;
 
+use crate::encoding::KEY_BUNDLE;
+
 // ---------------------------------------------------------------------------
 // Key store prefix constants
 // ---------------------------------------------------------------------------
-
-/// Top-level store discriminator for all key-bundle data.
-const KEY_BUNDLE: u8 = 0x03;
 
 // Sub-type discriminators within KEY_BUNDLE.
 const KEY_IDENTITY: u8 = 0x30;

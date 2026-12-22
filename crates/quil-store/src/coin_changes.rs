@@ -19,6 +19,10 @@ pub(crate) const DISABLED: &[u8] = b"quil/local/coin-changes/v1/disabled";
 pub(crate) const INSTALL_TARGETS: &[u8] = b"quil/local/coin-changes/v1/install-targets/";
 /// Canonical import readiness is independent of the optional Coin journal.
 pub const SNAPSHOT_INSTALL_STATE: &[u8] = b"quil/local/canonical-snapshot/installing/v1";
+const _: () = assert!(
+    NAMESPACE[0] == crate::encoding::NAMED_RECORD
+        && SNAPSHOT_INSTALL_STATE[0] == crate::encoding::NAMED_RECORD
+);
 pub(crate) const RESET_REQUEST: &[u8] = b"quil/local/coin-changes/v1/reset-request";
 pub(crate) const INSTALLING: &[u8] = b"quil/local/coin-changes/v1/installing";
 pub(crate) const INSTALL_OVERFLOW: &[u8] = b"quil/local/coin-changes/v1/install-overflow";

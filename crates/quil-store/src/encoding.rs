@@ -55,12 +55,19 @@ store_prefixes! {
     /// `app_root → [(prefix, sub_root, version)]` manifest for split apps, so a
     /// sync-by-hash of an aggregate app root can be broken into per-sub-shard syncs.
     HG_APP_MANIFEST = 0x36 => "app_manifest",
+    /// Index of the large vertex-adds rows ([`crate::large_vertex_index`]).
+    LARGE_VERTEX_INDEX = 0x37 => "large_vertex_index",
     /// Dispatch inbox messages ([`crate::RocksInboxStore`]).
     DISPATCH_INBOX_MESSAGE = 0x40 => "dispatch_inbox",
     /// Dispatch hub association adds.
     DISPATCH_HUB_ADD = 0x41 => "dispatch_hubs",
     /// Dispatch hub association deletes (tombstones).
     DISPATCH_HUB_DELETE = 0x42 => "dispatch_hubs",
+    /// `M`, of the one text key `MIGRATION` ([`crate::migration`]).
+    SCHEMA_VERSION = 0x4D => "schema_version",
+    /// `q`, of the records under text keys starting `quil/`
+    /// ([`crate::coin_changes`] and node-local records).
+    NAMED_RECORD = 0x71 => "named_records",
     MIGRATION = 0xF0 => "migration",
     /// The forest's namespace ([`crate::FOREST_NAMESPACE`]).
     FOREST_PREFIX = 0xF7 => "forest_other",
@@ -1413,6 +1420,9 @@ mod tests {
             (blob(&app), "blobs_app"),
             (vec![HG_ROOT_VERSION, 1], "root_index"),
             (vec![WORKER, 0xff, 0xff], "workers"),
+            (vec![0x37, 0x01, 9], "large_vertex_index"),
+            (b"MIGRATION".to_vec(), "schema_version"),
+            (b"quil/local/".to_vec(), "named_records"),
         ] {
             assert_eq!(name(&key), Some(expected), "{key:02x?}");
         }
@@ -1424,6 +1434,10 @@ mod tests {
     /// store prefix declares stays unlisted.
     #[test]
     fn every_store_prefix_lands_in_its_named_keyspace() {
+        for byte in 0..=u8::MAX {
+            let declared = STORE_PREFIXES.iter().filter(|(_, p)| *p == byte).count();
+            assert!(declared <= 1, "{byte:#04x} declared twice");
+        }
         let keyspaces = size_keyspaces();
         let name = |key: &[u8]| {
             keyspaces
@@ -1452,9 +1466,7 @@ mod tests {
             Some("tree_nodes_by_path")
         );
         for byte in 0..=u8::MAX {
-            let declared = STORE_PREFIXES.iter().filter(|(_, p)| *p == byte).count();
-            assert!(declared <= 1, "{byte:#04x} declared twice");
-            if declared == 0 {
+            if STORE_PREFIXES.iter().all(|(_, p)| *p != byte) {
                 assert_eq!(name(&[byte, 1]), None, "{byte:#04x}");
             }
         }
