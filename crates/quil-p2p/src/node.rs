@@ -986,6 +986,7 @@ impl P2PNode {
         let direct_answers: SharedDirectAnswers = Default::default();
         let loop_direct_answers = direct_answers.clone();
         let gossip_traffic = swarm.behaviour().blossomsub.traffic();
+        let gossip_stream_buffers = swarm.behaviour().blossomsub.stream_buffer_bytes();
         let loop_gossip_traffic = gossip_traffic.clone();
         sup.spawn("p2p-swarm", move |cancel_token| async move {
             debug!("P2P swarm event loop started");
@@ -1839,6 +1840,7 @@ impl P2PNode {
                 direct_stats,
                 direct_answers,
                 gossip_traffic,
+                gossip_stream_buffers,
                 global_frame_gate: Default::default(),
             },
             msg_rx,
@@ -2011,6 +2013,8 @@ pub struct P2PHandle {
     direct_answers: SharedDirectAnswers,
     /// This process's gossip traffic by class, counted by the swarm.
     gossip_traffic: std::sync::Arc<crate::gossip_traffic::GossipTraffic>,
+    /// The bytes the gossip streams' buffers hold, counted by the streams.
+    gossip_stream_buffers: std::sync::Arc<libp2p::gossipsub::StreamBufferBytes>,
     /// GLOBAL_FRAME admission state, shared by the gossip validator and the
     /// receive loop that verifies frames.
     global_frame_gate: std::sync::Arc<crate::global_frame_gate::GlobalFrameGate>,
@@ -2454,6 +2458,12 @@ impl P2PHandle {
         self.gossip_traffic.snapshot()
     }
 
+    /// Bytes this process's gossip streams hold in their buffers, both
+    /// directions together: messages in flight and a small buffer per stream.
+    pub fn gossip_stream_buffer_bytes(&self) -> usize {
+        self.gossip_stream_buffers.get()
+    }
+
     /// The counters behind [`gossip_traffic`](Self::gossip_traffic), for a
     /// reader that outlives this handle's borrow.
     pub fn gossip_traffic_counters(&self) -> std::sync::Arc<crate::gossip_traffic::GossipTraffic> {
@@ -2546,6 +2556,7 @@ impl P2PHandle {
             direct_stats: Default::default(),
             direct_answers: Default::default(),
             gossip_traffic: Default::default(),
+            gossip_stream_buffers: Default::default(),
             global_frame_gate: Default::default(),
         }
     }

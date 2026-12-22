@@ -255,6 +255,13 @@ impl BlossomSubBehaviour {
         self.traffic.clone()
     }
 
+    /// The count of bytes the gossip streams' buffers hold. It belongs to the
+    /// behaviour that [`set_signing_identity`](Self::set_signing_identity)
+    /// builds, so take it after that call.
+    pub fn stream_buffer_bytes(&self) -> Arc<gossipsub::StreamBufferBytes> {
+        self.inner.stream_buffer_bytes()
+    }
+
     /// Shared handle to this behaviour's prometheus registry.
     pub fn metrics_registry(&self) -> crate::metrics::SharedRegistry {
         self.metrics_registry.clone()

@@ -64,6 +64,7 @@ use crate::{
     peer_score::{PeerScore, PeerScoreParams, PeerScoreState, PeerScoreThresholds, RejectReason},
     protocol::RejectedRpcStats,
     rpc::Sender,
+    stream_buffers::StreamBufferBytes,
     subscription_filter::{AllowAllSubscriptionFilter, TopicSubscriptionFilter},
     time_cache::DuplicateCache,
     topic::{Hasher, Topic, TopicHash},
@@ -653,6 +654,12 @@ where
     /// than an RPC may or were malformed (see [`RejectedRpcStats`]).
     pub fn rejected_rpc_stats(&self) -> RejectedRpcStats {
         self.rejected_rpcs
+    }
+
+    /// QUILIBRIUM: the count of bytes the buffers of this behaviour's streams hold, messages in
+    /// flight included.
+    pub fn stream_buffer_bytes(&self) -> Arc<StreamBufferBytes> {
+        self.config.protocol_config().stream_buffers
     }
 
     /// QUILIBRIUM: RPCs dropped because their peer had left the connected peer list (see

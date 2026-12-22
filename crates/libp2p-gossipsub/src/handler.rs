@@ -36,9 +36,10 @@ use libp2p_swarm::{
 use web_time::Instant;
 
 use crate::{
-    protocol::{poll_flush_outbound, GossipsubCodec, ProtocolConfig, RpcRejection},
+    protocol::{poll_flush_outbound, release_unused, GossipsubCodec, ProtocolConfig, RpcRejection},
     rpc::Receiver,
     rpc_proto::proto,
+    stream_buffers::QUIET,
     types::{PeerKind, RawMessage, Rpc, RpcOut},
     ValidationError,
 };
@@ -288,8 +289,11 @@ impl EnabledHandler {
                         continue;
                     }
 
-                    self.outbound_substream =
-                        Some(OutboundSubstreamState::WaitingOutput(substream));
+                    // QUILIBRIUM: the connection's own traffic, pings included, polls the
+                    // handler, so a quiet stream needs no timer to release its buffer.
+                    self.outbound_substream = Some(OutboundSubstreamState::WaitingOutput(
+                        release_unused(substream, QUIET),
+                    ));
                     break;
                 }
                 Some(OutboundSubstreamState::PendingSend(mut substream, message)) => {
@@ -389,8 +393,9 @@ impl EnabledHandler {
                                 Some(InboundSubstreamState::Closing(substream));
                         }
                         Poll::Pending => {
-                            self.inbound_substream =
-                                Some(InboundSubstreamState::WaitingInput(substream));
+                            self.inbound_substream = Some(InboundSubstreamState::WaitingInput(
+                                release_unused(substream, QUIET),
+                            ));
                             break;
                         }
                     }
