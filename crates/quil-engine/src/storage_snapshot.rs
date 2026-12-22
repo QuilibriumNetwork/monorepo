@@ -2564,6 +2564,75 @@ fn settled_leaf_bytes(n: u64) -> u64 {
         .saturating_add(openings)
 }
 
+/// Each of `leaves`' node count at `epoch` as the store recorded it; a full
+/// leaf's where it was not.
+fn leaf_node_counts(
+    replicas: &ReplicaStore,
+    filter: &[u8],
+    epoch: u64,
+    leaves: &[Vec<u32>],
+) -> Result<Vec<u64>> {
+    let full =
+        quil_crypto::storage_proof::data_node_count(crate::app_shard_metadata::LEAF_MAX_BYTES);
+    let recorded: std::collections::HashMap<Vec<u32>, u64> = match (
+        replicas.get_partition(epoch, filter)?,
+        replicas.get_leaf_nodes(epoch, filter)?,
+    ) {
+        (Some(prefixes), Some(nodes)) if prefixes.len() == nodes.len() => {
+            prefixes.into_iter().zip(nodes).collect()
+        }
+        _ => Default::default(),
+    };
+    Ok(leaves
+        .iter()
+        .map(|leaf| recorded.get(leaf).copied().unwrap_or(full))
+        .collect())
+}
+
+/// Convert the leaves of `epoch` a settlement opens that an earlier build
+/// stored whole (`ReplicaStore::stored_whole`) to the chunked layout, holding
+/// the memory of the largest: converting one reads it whole, one at a time,
+/// which opening the leaves never does ([`settled_leaf_bytes`]). A settlement
+/// can be the first to read them: after an upgrade from such a build once
+/// the frames challenging `epoch` are over, no frame converted them.
+fn convert_settled_whole(
+    replicas: &ReplicaStore,
+    filter: &[u8],
+    epoch: u64,
+    leaves: &[Vec<u32>],
+) -> Result<()> {
+    let mut whole = Vec::new();
+    for (prefix, n) in leaves
+        .iter()
+        .zip(leaf_node_counts(replicas, filter, epoch, leaves)?)
+    {
+        let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
+        if replicas.stored_whole(epoch, &leaf_id)? {
+            whole.push((leaf_id, n));
+        }
+    }
+    let Some(bytes) = whole
+        .iter()
+        .map(|(_, n)| {
+            n.saturating_mul(quil_crypto::storage_proof::NODE_BYTES as u64)
+                .saturating_add(settled_leaf_bytes(*n))
+        })
+        .max()
+    else {
+        return Ok(());
+    };
+    let _memory = if quil_types::consensus::persistent_storage_at(epoch) {
+        crate::storage_jobs::reserve(bytes)
+    } else {
+        settlement_memory(bytes, epoch)
+            .ok_or_else(|| unavailable(crate::storage_epoch_batch::memory_gave_up_error(epoch)))?
+    };
+    for (leaf_id, _) in whole {
+        replicas.get_hash_leaf(epoch, &leaf_id)?;
+    }
+    Ok(())
+}
+
 /// Peak bytes preparing a seat's part holds ([`prepare_member_seat`]): the
 /// replicas it seals (`sealed`: their epoch and leaves), all loaded at once,
 /// relabelling its largest sealed leaf, and what opening the leaves it
@@ -2576,23 +2645,7 @@ fn seat_part_bytes(
     sealed: Option<(u64, &[Vec<u32>])>,
     settled: Option<(u64, &[Vec<u32>])>,
 ) -> Result<u64> {
-    let full =
-        quil_crypto::storage_proof::data_node_count(crate::app_shard_metadata::LEAF_MAX_BYTES);
-    let nodes = |epoch: u64, leaves: &[Vec<u32>]| -> Result<Vec<u64>> {
-        let recorded: std::collections::HashMap<Vec<u32>, u64> = match (
-            replicas.get_partition(epoch, filter)?,
-            replicas.get_leaf_nodes(epoch, filter)?,
-        ) {
-            (Some(prefixes), Some(nodes)) if prefixes.len() == nodes.len() => {
-                prefixes.into_iter().zip(nodes).collect()
-            }
-            _ => Default::default(),
-        };
-        Ok(leaves
-            .iter()
-            .map(|leaf| recorded.get(leaf).copied().unwrap_or(full))
-            .collect())
-    };
+    let nodes = |epoch: u64, leaves: &[Vec<u32>]| leaf_node_counts(replicas, filter, epoch, leaves);
     let node_bytes = quil_crypto::storage_proof::NODE_BYTES as u64;
     let (mut loaded, mut relabel) = (0u64, 0u64);
     if let Some((epoch, leaves)) = sealed {
@@ -2638,6 +2691,9 @@ pub fn prepare_member_seat(
     seal: Option<(&quil_types::consensus::StorageSeatSlot, &[u8], &Captured)>,
     settle: Option<(&quil_types::consensus::StorageSeatSlot, &[[u8; 32]])>,
 ) -> Result<crate::storage_epoch_batch::PreparedSeat> {
+    if let Some((slot, _)) = settle {
+        convert_settled_whole(replicas, filter, epoch, &slot.leaves)?;
+    }
     if let Some((slot, _)) = settle.filter(|(slot, _)| slot.sealed_at.is_some()) {
         persistent::observe_sealed(replicas, member, filter, slot)?;
     }

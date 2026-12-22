@@ -5,7 +5,7 @@
 //! One allocator-measuring test per binary run keeps the accounting isolated
 //! (nextest runs each test in its own process).
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use quil_crypto::storage_proof::{
@@ -365,6 +365,96 @@ fn a_settlement_holds_less_than_one_replica() {
         "SETTLE-PEAK: a settlement of {} replicas of {replica_bytes} bytes held {loaded} bytes \
          of replicas read whole and allocated {peak} bytes at its peak: one replica or more",
         leaves.len()
+    );
+}
+
+/// The value builds before the chunked layout stored a hash leaf as, under
+/// `[STORAGE_REPLICA][epoch BE][leaf_id]` (`storage_commitment_legacy.rs`).
+fn put_whole(db: &dyn quil_types::store::KvDb, epoch: u64, leaf: &Leaf, cap: &[u8], root: &[u8]) {
+    let mut key = vec![quil_store::encoding::STORAGE_REPLICA];
+    key.extend_from_slice(&epoch.to_be_bytes());
+    key.extend_from_slice(&leaf.leaf_id);
+    let mut value = vec![0xA5];
+    value.extend_from_slice(&(cap.len() as u32).to_be_bytes());
+    value.extend_from_slice(cap);
+    value.extend_from_slice(&(root.len() as u32).to_be_bytes());
+    value.extend_from_slice(root);
+    value.extend_from_slice(&leaf.nodes);
+    db.set(&key, &value).unwrap();
+}
+
+static CONVERSIONS: AtomicUsize = AtomicUsize::new(0);
+static UNRESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Each conversion of a leaf stored whole: the bytes it holds beyond what
+/// the storage jobs reserved then.
+fn conversion_probe(bytes: u64) {
+    CONVERSIONS.fetch_add(1, Ordering::Relaxed);
+    let held = quil_engine::storage_jobs::held_bytes();
+    UNRESERVED.fetch_max(bytes.saturating_sub(held), Ordering::Relaxed);
+}
+
+/// Leaves an earlier build stored whole that no frame of this build opened
+/// (it started once their epoch's frames were over): the settlement converts
+/// them, reading each whole, one at a time and within memory it reserved,
+/// then opens them as their frames committed.
+#[test]
+fn a_settlement_reserves_converting_leaves_stored_whole() {
+    quil_store::replica_store::on_whole_conversion(conversion_probe);
+    let epoch = 1400;
+    let n = 1usize << 18;
+    let db: Arc<dyn quil_types::store::KvDb> =
+        Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let replicas = ReplicaStore::new(db.clone());
+    let (leaves, mut slot) = seat(&[n, n], epoch, &|leaf, cap, root| {
+        put_whole(db.as_ref(), epoch, leaf, cap, root)
+    });
+    replicas
+        .put_partition(epoch, &FILTER, &slot.leaves)
+        .unwrap();
+    replicas
+        .put_leaf_nodes(epoch, &FILTER, &[n as u64; 2])
+        .unwrap();
+    for leaf in &leaves {
+        assert!(replicas.stored_whole(epoch, &leaf.leaf_id).unwrap());
+    }
+    let (beacons, roots) = chain_frames(&leaves, &mut slot);
+    let replica_bytes = (n * NODE_BYTES) as u64;
+    quil_store::replica_store::replica_load_bytes();
+    let seat = quil_engine::storage_snapshot::prepare_member_seat(
+        &replicas,
+        &MEMBER,
+        &FILTER,
+        epoch,
+        None,
+        Some((&slot, &beacons)),
+    )
+    .unwrap_or_else(|error| panic!("CONVERT-SETTLE: settling leaves stored whole failed: {error}"));
+    let (_, loaded) = quil_store::replica_store::replica_load_bytes();
+    assert_eq!(
+        seat.part.frames.iter().map(|f| f.root).collect::<Vec<_>>(),
+        roots
+    );
+    let unreserved = UNRESERVED.load(Ordering::Relaxed);
+    println!(
+        "settlement converting leaves={} replica_bytes={replica_bytes} loaded_peak={loaded} \
+         conversions={} unreserved={unreserved}",
+        leaves.len(),
+        CONVERSIONS.load(Ordering::Relaxed)
+    );
+    assert_eq!(CONVERSIONS.load(Ordering::Relaxed), leaves.len());
+    for leaf in &leaves {
+        assert!(!replicas.stored_whole(epoch, &leaf.leaf_id).unwrap());
+    }
+    assert!(
+        loaded < 2 * replica_bytes,
+        "CONVERT-ONE: converting {} leaves held {loaded} bytes of replicas at once",
+        leaves.len()
+    );
+    assert_eq!(
+        unreserved, 0,
+        "CONVERT-RESERVED: converting a leaf stored whole held {unreserved} bytes beyond the \
+         storage jobs' reservations"
     );
 }
 
