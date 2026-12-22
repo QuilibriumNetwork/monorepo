@@ -441,12 +441,13 @@ fn journal_hold(core_id: u32, base: Option<std::path::PathBuf>) -> HeldFloors {
     })
 }
 
-/// For a shard whose frames an engine left in the store of `clock`, past
-/// the checkpoint its running session starts from, of a session GLOBAL ended
-/// without executing it: that checkpoint
-/// ([`quil_engine::app_handoff::ended_frames_floor`]). The start that takes
-/// the shard up again rewinds those frames, and reads each to do so: after
-/// a prune to the latest one it found none to rewind, and the member could
+/// For a shard an engine left in the store of `clock`, the lowest frame the
+/// start that takes it up again reads
+/// ([`quil_engine::app_handoff::ended_frames_floor`]): the checkpoint its
+/// running session starts from when the frames past it are not that
+/// session's, as those of a session GLOBAL fenced there or ended
+/// unexecuted. That start rewinds them, and reads them to do so: after a
+/// prune to the latest one it found none to rewind, and the member could
 /// neither vote nor catch up over their state. The start ends the hold, as
 /// does a later session GLOBAL bases past the frames. `global` gives the
 /// GLOBAL state to judge a shard by, `None` for one not to judge; a shard it
@@ -565,7 +566,7 @@ struct LocalHold {
     /// What kept journals of shards no host runs start from
     /// ([`journal_hold`]).
     journals: HeldFloors,
-    /// What a later start rewinds of shards an engine left
+    /// What a later start reads of shards an engine left
     /// ([`ended_hold`]).
     ended: HeldFloors,
     /// [`quil_store::ShardView::barrier`].
@@ -1329,7 +1330,7 @@ fn prune_unserved(
         .map(|(filter, _)| filter.clone())
         .collect();
     let examined: HashSet<&Vec<u8>> = kept.keys().chain(shards.keys()).collect();
-    let floors = |hold: &HeldFloors| {
+    let floors = |hold: &dyn Fn(&[u8]) -> Option<u64>| {
         let mut floors: Vec<(Vec<u8>, u64)> = examined
             .iter()
             .filter_map(|filter| hold(filter).map(|floor| ((*filter).clone(), floor)))
@@ -1337,9 +1338,13 @@ fn prune_unserved(
         floors.sort_unstable_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
         floors
     };
-    totals.held_floors = floors(&pass.hold.floors);
-    totals.journal_floors = floors(&pass.hold.journals);
-    totals.ended_floors = floors(&pass.hold.ended);
+    totals.held_floors = floors(&*pass.hold.floors);
+    totals.journal_floors = floors(&*pass.hold.journals);
+    // A shard within the idle bound keeps all its frames whatever it holds.
+    totals.ended_floors = floors(&|filter| {
+        let recent = kept.get(filter) == Some(&quil_store::KeptShard::Recent);
+        (!recent).then(|| (pass.hold.ended)(filter)).flatten()
+    });
     totals.tip_lagging = lagging;
     totals.above_tip_frames = above_tip.values().sum();
     totals.tips = committed.as_ref().map_or(0, |tips| tips.len() as u64);
@@ -2717,12 +2722,10 @@ mod unserved_tests {
         );
     }
 
-    /// A shard whose predecessor session sealed frame 3 (view 5), whose next
-    /// session (generation 2) GLOBAL ended there having executed none of its
-    /// frames, and whose generation 3, based on frame 3, GLOBAL executed
-    /// through frame 7 (view 20, output 0x77...). The member's shard and
-    /// store hold frames 4 and 5 of `held`, generation 2 or 3, all of them
-    /// three days old.
+    /// A shard a member left, whose first session closed at frame 3 and whose
+    /// running session `head`, based there, GLOBAL executed through frame 7
+    /// (view 20, output 0x77...). The member's shard and store hold frames
+    /// past the checkpoint, all of them three days old.
     struct LeftShard {
         global: Arc<quil_hypergraph::HypergraphCrdt>,
         shard: Arc<quil_hypergraph::HypergraphCrdt>,
@@ -2795,168 +2798,275 @@ mod unserved_tests {
         sent
     }
 
+    /// The first session of a shard, asked to close at GLOBAL frame 3, and a
+    /// member's shard that materialized its frames 1 to 3.
+    struct Predecessor {
+        global: Arc<quil_hypergraph::HypergraphCrdt>,
+        state: quil_execution::hypergraph_state::HypergraphState,
+        db: quil_store::RocksDb,
+        shard: Arc<quil_hypergraph::HypergraphCrdt>,
+        filter: Vec<u8>,
+        signers: Vec<quil_crypto::FalconSigner>,
+        source: quil_cw_consensus::handoff::Session,
+        request: [u8; 32],
+        /// The checkpoint a seal of frame 3 names.
+        checkpoint: quil_cw_consensus::handoff::Checkpoint,
+    }
+
+    impl Predecessor {
+        fn closing() -> Self {
+            use quil_cw_consensus::handoff::{Checkpoint, Session};
+            use quil_execution::global_intrinsic::handoff::{self, history};
+            use quil_types::crypto::Signer as _;
+            let filter = vec![0x02; 32];
+            let global = crdt();
+            let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+            let signers: Vec<_> = (0..3)
+                .map(|_| quil_crypto::FalconSigner::generate())
+                .collect();
+            let mut members: Vec<Vec<u8>> =
+                signers.iter().map(|s| s.public_key().to_vec()).collect();
+            members.sort();
+            let source = Session {
+                chain_id: [7; 32],
+                filter: filter.clone(),
+                generation: 1,
+                genesis: digest(0),
+                base_frame: 0,
+                authorization: [0; 32],
+                members,
+            };
+            // The shard's state and frames share one database, as a
+            // worker's do.
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let shard = crdt_on(&db);
+            shard.set_unified_tree(true);
+            let mut history = history::start(&source).unwrap();
+            for n in 1..=3 {
+                if n == 3 {
+                    shard.add_vertex(&vertex(1), b"one").unwrap();
+                }
+                history = history::link(history, &materialize(&shard, &filter, n)).unwrap();
+            }
+            let checkpoint = Checkpoint {
+                frame: 3,
+                view: 5,
+                digest: digest(0x33),
+                state_roots: shard.capture_committed_shard(&filter).unwrap().roots,
+                history_root: history,
+            };
+            let mut this = Self {
+                global,
+                state,
+                db,
+                shard,
+                filter,
+                signers,
+                source,
+                request: [0; 32],
+                checkpoint,
+            };
+            this.commit(1);
+            handoff::initialize(&this.state, 2, &this.source).unwrap();
+            this.commit(2);
+            this.request = this.next_session(3);
+            this
+        }
+
+        fn commit(&self, frame: u64) {
+            self.state.commit().unwrap();
+            self.state.abort();
+            let cursor = quil_store::encoding::global_materialized_cursor_key();
+            self.global
+                .commit_with_global_cursor(frame, &cursor)
+                .unwrap();
+        }
+
+        /// Asks the running session, at GLOBAL frame `frame`, to close for a
+        /// next one of the same members.
+        fn next_session(&self, frame: u64) -> [u8; 32] {
+            use quil_execution::global_intrinsic::handoff::{self, DesiredCommittee};
+            let request = handoff::schedule(
+                &self.state,
+                frame,
+                vec![self.filter.clone()],
+                vec![DesiredCommittee {
+                    filter: self.filter.clone(),
+                    members: self.source.members.clone(),
+                }],
+            )
+            .unwrap();
+            self.commit(frame);
+            request.id().unwrap()
+        }
+
+        /// Fences the session asked to close at `requested`; the frame that
+        /// happened at.
+        fn fence(&self, requested: u64) -> u64 {
+            use quil_execution::global_intrinsic::handoff::schedule;
+            let due = schedule::fence_due_frame(requested);
+            let filters = [self.filter.clone()];
+            assert_eq!(
+                schedule::fence_stalled_sources(&self.state, due, &filters, None).unwrap(),
+                1
+            );
+            self.commit(due);
+            due
+        }
+
+        fn running(&self) -> quil_cw_consensus::handoff::Session {
+            quil_execution::global_intrinsic::handoff::head(&self.state, &self.filter)
+                .unwrap()
+                .unwrap()
+        }
+
+        /// GLOBAL executes the running session through frame 7, at its frame
+        /// `at`; the member leaves with `past` stored, the shard's frames
+        /// after the checkpoint, each its output, parent and anchor, and
+        /// those to `cursor` materialized.
+        fn leave(self, at: u64, cursor: u64, past: &[(u8, [u8; 32], u64)]) -> LeftShard {
+            let head = self.running();
+            let tip = quil_cw_consensus::handoff::Checkpoint {
+                frame: 7,
+                view: 20,
+                digest: digest(0x77),
+                state_roots: [[3; 32]; 4],
+                history_root: [0; 32],
+            };
+            quil_execution::global_intrinsic::handoff::record_session_tip(
+                &self.state,
+                at,
+                &head.id().unwrap(),
+                &tip,
+            )
+            .unwrap();
+            self.commit(at);
+            for n in 4..=cursor {
+                self.shard
+                    .add_vertex(&vertex(n as u8), b"past the checkpoint")
+                    .unwrap();
+                materialize(&self.shard, &self.filter, n);
+            }
+            let clock = Arc::new(quil_store::RocksClockStore::new(self.db.inner()));
+            let stamp = now_ms() - (3 * DAY).as_millis() as i64;
+            let before = [
+                (0x31, digest(0), 0),
+                (0x32, digest(0x31), 0),
+                (0x33, digest(0x32), 0),
+            ];
+            for (n, (output, parent, anchor)) in (1u64..).zip(before.iter().chain(past)) {
+                let frame = global::AppShardFrame {
+                    header: Some(global::FrameHeader {
+                        address: self.filter.clone(),
+                        frame_number: n,
+                        rank: n + 2,
+                        timestamp: stamp,
+                        global_frame_number: *anchor,
+                        output: vec![*output; 32],
+                        parent_selector: parent.to_vec(),
+                        state_roots: self
+                            .checkpoint
+                            .state_roots
+                            .iter()
+                            .map(|root| root.to_vec())
+                            .collect(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let selector = [n as u8; 32];
+                let txn = clock.new_transaction(false).unwrap();
+                clock
+                    .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+                    .unwrap();
+                txn.commit().unwrap();
+                let txn = clock.new_transaction(false).unwrap();
+                clock
+                    .commit_shard_clock_frame(&self.filter, n, &selector, txn.as_ref(), false)
+                    .unwrap();
+                txn.commit().unwrap();
+            }
+            LeftShard {
+                global: self.global,
+                shard: self.shard,
+                clock,
+                filter: self.filter,
+                head,
+            }
+        }
+    }
+
+    fn vertex(byte: u8) -> quil_hypergraph::Location {
+        quil_hypergraph::Location {
+            app_address: [0x02; 32],
+            data_address: [byte; 32],
+        }
+    }
+
     /// A member that left on the frames GLOBAL never executed.
     fn left_on_ended_session() -> LeftShard {
         left_on_generation(2)
     }
 
+    /// The first session sealed frame 3; GLOBAL ended the next one
+    /// (generation 2) there, having executed none of its frames, and
+    /// generation 3 runs. The member left on frames 4 and 5 of generation
+    /// `held`, 2 or 3; generation 2's were finalized by its members only.
     fn left_on_generation(held: u64) -> LeftShard {
-        use quil_cw_consensus::handoff::{Checkpoint, Seal, Session};
-        use quil_execution::global_intrinsic::handoff::{
-            self, history, schedule, CertificateSubmission, DesiredCommittee,
-        };
-        use quil_types::crypto::Signer as _;
-        let filter = vec![0x02; 32];
-        let global = crdt();
-        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
-        let commit = |frame| {
-            state.commit().unwrap();
-            state.abort();
-            let cursor = quil_store::encoding::global_materialized_cursor_key();
-            global.commit_with_global_cursor(frame, &cursor).unwrap();
-        };
-        let signers: Vec<_> = (0..3)
-            .map(|_| quil_crypto::FalconSigner::generate())
-            .collect();
-        let mut members: Vec<Vec<u8>> = signers.iter().map(|s| s.public_key().to_vec()).collect();
-        members.sort();
-        let next_session = |frame| {
-            handoff::schedule(
-                &state,
-                frame,
-                vec![filter.clone()],
-                vec![DesiredCommittee {
-                    filter: filter.clone(),
-                    members: members.clone(),
-                }],
-            )
-            .unwrap()
-        };
-        let source = Session {
-            chain_id: [7; 32],
-            filter: filter.clone(),
-            generation: 1,
-            genesis: digest(0),
-            base_frame: 0,
-            authorization: [0; 32],
-            members: members.clone(),
-        };
-        commit(1);
-        handoff::initialize(&state, 2, &source).unwrap();
-        commit(2);
-        let request = next_session(3);
-        commit(3);
-
-        // The predecessor's frames 1 to 3, sealed there. The shard's state
-        // and frames share one database, as a worker's do.
-        let db = quil_store::RocksDb::open_in_memory().unwrap();
-        let shard = crdt_on(&db);
-        shard.set_unified_tree(true);
-        let vertex = |byte| quil_hypergraph::Location {
-            app_address: [0x02; 32],
-            data_address: [byte; 32],
-        };
-        let mut history = history::start(&source).unwrap();
-        for n in 1..=3 {
-            if n == 3 {
-                shard.add_vertex(&vertex(1), b"one").unwrap();
-            }
-            history = history::link(history, &materialize(&shard, &filter, n)).unwrap();
-        }
-        let roots = shard.capture_committed_shard(&filter).unwrap().roots;
+        use quil_cw_consensus::handoff::Seal;
+        use quil_execution::global_intrinsic::handoff::{self, CertificateSubmission};
+        let shard = Predecessor::closing();
         let seal = Seal {
-            request: request.id().unwrap(),
-            session: source.id().unwrap(),
+            request: shard.request,
+            session: shard.source.id().unwrap(),
             view: 9,
-            checkpoint: Checkpoint {
-                frame: 3,
-                view: 5,
-                digest: digest(0x33),
-                state_roots: roots,
-                history_root: history,
-            },
+            checkpoint: shard.checkpoint.clone(),
         };
-        let certificate = quil_engine::test_support::certify_seal(&source, &signers, &seal);
-        handoff::record_session_tip(&state, 4, &seal.session, &seal.checkpoint).unwrap();
+        let certificate =
+            quil_engine::test_support::certify_seal(&shard.source, &shard.signers, &seal);
+        handoff::record_session_tip(&shard.state, 4, &seal.session, &seal.checkpoint).unwrap();
         let submission = CertificateSubmission { seal, certificate };
-        assert!(handoff::apply_submission(&state, 4, &submission).unwrap());
-        commit(4);
+        assert!(handoff::apply_submission(&shard.state, 4, &submission).unwrap());
+        shard.commit(4);
 
-        // Generation 2, fenced at its base; generation 3 runs on.
-        let ended = handoff::head(&state, &filter).unwrap().unwrap();
+        let ended = shard.running();
         assert_eq!((ended.generation, ended.base_frame), (2, 3));
-        next_session(5);
-        commit(5);
-        let fenced = schedule::fence_due_frame(5);
-        let filters = [filter.clone()];
-        assert_eq!(
-            schedule::fence_stalled_sources(&state, fenced, &filters, None).unwrap(),
-            1
-        );
-        commit(fenced);
-        let head = handoff::head(&state, &filter).unwrap().unwrap();
+        shard.next_session(5);
+        let fenced = shard.fence(5);
+        let head = shard.running();
         assert_eq!((head.generation, head.base_frame), (3, 3));
-        let tip = Checkpoint {
-            frame: 7,
-            view: 20,
-            digest: digest(0x77),
-            state_roots: [[3; 32]; 4],
-            history_root: [0; 32],
-        };
-        handoff::record_session_tip(&state, fenced + 1, &head.id().unwrap(), &tip).unwrap();
-        commit(fenced + 1);
-
-        // Frames 4 and 5 of the session held. Generation 2's were finalized
-        // by its members only.
-        let held = if held == 2 { &ended } else { &head };
         assert_ne!(ended.genesis, head.genesis);
-        for n in 4..=5 {
-            shard
-                .add_vertex(&vertex(n as u8), b"past the checkpoint")
-                .unwrap();
-            materialize(&shard, &filter, n);
-        }
-        let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
-        let stamp = now_ms() - (3 * DAY).as_millis() as i64;
-        for (n, output, parent) in [
-            (1u64, 0x31, digest(0)),
-            (2, 0x32, digest(0x31)),
-            (3, 0x33, digest(0x32)),
-            (4, 0x44, held.genesis),
-            (5, 0x45, digest(0x44)),
-        ] {
-            let frame = global::AppShardFrame {
-                header: Some(global::FrameHeader {
-                    address: filter.clone(),
-                    frame_number: n,
-                    rank: n + 2,
-                    timestamp: stamp,
-                    output: vec![output; 32],
-                    parent_selector: parent.to_vec(),
-                    state_roots: roots.iter().map(|root| root.to_vec()).collect(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let selector = [n as u8; 32];
-            let txn = clock.new_transaction(false).unwrap();
-            clock
-                .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
-                .unwrap();
-            txn.commit().unwrap();
-            let txn = clock.new_transaction(false).unwrap();
-            clock
-                .commit_shard_clock_frame(&filter, n, &selector, txn.as_ref(), false)
-                .unwrap();
-            txn.commit().unwrap();
-        }
-        LeftShard {
-            global,
-            shard,
-            clock,
-            filter,
-            head,
-        }
+        let held = if held == 2 { ended } else { head };
+        let past = [(0x44, held.genesis, 0), (0x45, digest(0x44), 0)];
+        shard.leave(fenced + 1, 5, &past)
+    }
+
+    /// GLOBAL fenced the first session at frame 3, and generation 2 runs from
+    /// there. The member left on what `past` gives, for generation 2 and the
+    /// GLOBAL frame of the fence ([`Predecessor::leave`]), with its cursor at
+    /// `cursor`.
+    fn left_past_a_fence<const N: usize>(
+        cursor: u64,
+        past: impl FnOnce(&quil_cw_consensus::handoff::Session, u64) -> [(u8, [u8; 32], u64); N],
+    ) -> LeftShard {
+        let shard = Predecessor::closing();
+        // A fence at an executed tip certifies neither roots nor history.
+        quil_execution::global_intrinsic::handoff::record_session_tip(
+            &shard.state,
+            4,
+            &shard.source.id().unwrap(),
+            &quil_cw_consensus::handoff::Checkpoint {
+                state_roots: [[1; 32]; 4],
+                history_root: [2; 32],
+                ..shard.checkpoint.clone()
+            },
+        )
+        .unwrap();
+        let fenced = shard.fence(3);
+        let head = shard.running();
+        assert_eq!((head.generation, head.base_frame), (2, 3));
+        let past = past(&head, fenced);
+        shard.leave(fenced + 1, cursor, &past)
     }
 
     /// A worker left a shard while it held frames GLOBAL never executed, of a
@@ -3191,6 +3301,131 @@ mod unserved_tests {
                     "the summary names the hold: {logged}"
                 );
             }
+        }
+    }
+
+    /// A worker takes up again a shard it left on the frame after the one
+    /// GLOBAL fenced its session at. That frame extends the fenced one, so
+    /// the start rewinds it wherever it anchors, before the fence or after,
+    /// and the prune keeps the frames that takes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_shard_past_a_fence_is_rewound_after_a_prune() {
+        let _policy = HandoffPolicy::active();
+        let (mut rewound, mut outcomes) = (Vec::new(), Vec::new());
+        for late in [false, true] {
+            for store in ["unpruned", "worker", "master"] {
+                let left = left_past_a_fence(4, |_, fenced| {
+                    let anchor = if late { fenced + 5 } else { fenced - 1 };
+                    [(0x44, digest(0x33), anchor)]
+                });
+                let done = match store {
+                    "worker" => prune_worker_store(&left, 91_301),
+                    "master" => prune_masters_store(&left, Arc::downgrade(&left.global)),
+                    _ => UnservedTotals::default(),
+                };
+                let taken = take_up_again(&left).await;
+                let deleted = if store == "unpruned" { 0 } else { 2 };
+                rewound.push(
+                    done.frames == deleted
+                        && (&taken.started, taken.cursor, &taken.replayed)
+                            == (&Ok(true), 3, &Ok(4)),
+                );
+                outcomes.push(format!(
+                    "anchored late {late}, store {store}, {} deleted: {taken:?}",
+                    done.frames
+                ));
+            }
+        }
+        assert_eq!(rewound, [true; 6], "past_a_fence: {outcomes:#?}");
+    }
+
+    /// A member stopped between storing frames and executing them replays
+    /// from its cursor, whose frame the next one links to: the prune keeps
+    /// it and the later ones, whichever session they are of.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_shard_whose_store_is_ahead_of_its_cursor_replays_after_a_prune() {
+        let _policy = HandoffPolicy::active();
+        for own in [false, true] {
+            for store in ["unpruned", "worker"] {
+                let left = left_past_a_fence(3, |head, fenced| {
+                    if own {
+                        [
+                            (0x74, head.genesis, fenced + 1),
+                            (0x75, digest(0x74), fenced + 1),
+                        ]
+                    } else {
+                        [
+                            (0x44, digest(0x33), fenced - 1),
+                            (0x45, digest(0x44), fenced - 1),
+                        ]
+                    }
+                });
+                let mut done = UnservedTotals::default();
+                if store == "worker" {
+                    done = prune_worker_store(&left, 91_311);
+                }
+                let taken = take_up_again(&left).await;
+                assert_eq!(
+                    (taken.cursor, &taken.replayed),
+                    (3, &Ok(4)),
+                    "ahead_of_cursor, own {own}, store {store}: {taken:?}; {done:?}"
+                );
+            }
+        }
+    }
+
+    /// Frames that name the running session's genesis past a fence but break
+    /// its chain below the frame GLOBAL executed are re-anchored by the
+    /// start, after a prune as before one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_shard_on_a_broken_chain_is_reanchored_after_a_prune() {
+        let _policy = HandoffPolicy::active();
+        for store in ["unpruned", "worker"] {
+            let left = left_past_a_fence(5, |head, fenced| {
+                [
+                    (0x74, head.genesis, fenced + 1),
+                    (0x45, digest(0x44), fenced + 1),
+                ]
+            });
+            let mut done = UnservedTotals::default();
+            if store == "worker" {
+                done = prune_worker_store(&left, 91_321);
+            }
+            let taken = take_up_again(&left).await;
+            assert!(
+                taken.reanchors,
+                "broken_chain, store {store}: {taken:?}; {done:?}"
+            );
+        }
+    }
+
+    /// The running session's own frames past a fence are not held: the
+    /// shard keeps only its latest, and its start goes on from there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_shard_on_its_own_frames_past_a_fence_keeps_only_its_latest() {
+        let _policy = HandoffPolicy::active();
+        for store in ["worker", "master"] {
+            let left = left_past_a_fence(5, |head, fenced| {
+                [
+                    (0x74, head.genesis, fenced + 1),
+                    (0x75, digest(0x74), fenced + 1),
+                ]
+            });
+            let done = match store {
+                "worker" => prune_worker_store(&left, 91_331),
+                _ => prune_masters_store(&left, Arc::downgrade(&left.global)),
+            };
+            assert_eq!(
+                (frames(&left.clock, &left.filter, 5), done.ended_floors),
+                (1, Vec::new()),
+                "own_past_a_fence, store {store}: (frames kept, holds)"
+            );
+            let taken = take_up_again(&left).await;
+            assert_eq!(
+                (taken.cursor, &taken.replayed),
+                (5, &Ok(6)),
+                "own_past_a_fence, store {store}: {taken:?}"
+            );
         }
     }
 
