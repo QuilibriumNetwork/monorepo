@@ -1357,6 +1357,9 @@ impl FrameMaterializer {
                     routed.push((address, bytes));
                 }
             }
+            if LEADER_TRIAL.with(std::cell::Cell::get) {
+                note_leader_trial(&self.execution_manager, frame_number, &routed);
+            }
             self.execution_manager
                 .preverify_global_bundles(frame_number, &routed);
         }
@@ -2581,6 +2584,57 @@ impl FrameMaterializer {
         }
     }
 
+    /// `frame`'s bundles as its execution routes them, `(address, canonical
+    /// bytes)`, as the pre-verification ahead of its execution sees them.
+    pub(crate) fn routed_global_bundles(
+        &self,
+        frame: &quil_types::proto::global::GlobalFrame,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let frame_number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        let uncovered_shard_tx_active = frame_number
+            >= quil_execution::token_intrinsic::constants::global_uncovered_shard_tx_frame(
+                self.execution_manager.pricing_network(),
+            );
+        let mut routed = Vec::new();
+        for bundle in &frame.requests {
+            let address =
+                self.materialization_route(bundle, uncovered_shard_tx_active, frame_number)?;
+            if let Ok(bytes) = crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(
+                bundle,
+                Some(frame_number),
+            ) {
+                routed.push((address, bytes));
+            }
+        }
+        Ok(routed)
+    }
+
+    /// Queue the verification of `frame`'s uncached confidential proofs in
+    /// the admission queue's frame lane, ahead of its execution: a leader
+    /// whose cached-only ancestry execution missed them proposes once they
+    /// are verified. How many submissions are queued or verifying.
+    pub(crate) fn offer_global_frame_proofs(
+        &self,
+        frame: &quil_types::proto::global::GlobalFrame,
+    ) -> usize {
+        let frame_number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        let Ok(routed) = self.routed_global_bundles(frame) else {
+            return 0;
+        };
+        routed
+            .iter()
+            .filter(|(address, canonical)| {
+                crate::admission_verify::offer_global_frame_submission(
+                    crate::admission_verify::global(),
+                    &self.execution_manager,
+                    address,
+                    canonical,
+                    frame_number,
+                )
+            })
+            .count()
+    }
+
     fn shard_is_uncovered(&self, domain: &[u8], frame_number: u64) -> bool {
         let active = self
             .prover_registry
@@ -3801,6 +3855,81 @@ fn bundle_deploy_base_domain(bundle: &quil_types::proto::global::MessageBundle) 
         }
     }
     None
+}
+
+thread_local! {
+    /// Set while this thread runs a GLOBAL leader's proposal trial, under
+    /// the execution lease ([`leader_trial`]).
+    static LEADER_TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leader trials that met a confidential proof this node had not verified,
+/// since this process started.
+pub static LEADER_TRIAL_UNCACHED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Marks this thread's GLOBAL proposal trial until dropped.
+#[must_use]
+pub(crate) struct LeaderTrial(bool);
+
+impl Drop for LeaderTrial {
+    fn drop(&mut self) {
+        LEADER_TRIAL.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Mark this thread's GLOBAL proposal trial: one that verifies a proof
+/// warns ([`note_leader_trial`]).
+pub(crate) fn leader_trial() -> LeaderTrial {
+    LeaderTrial(LEADER_TRIAL.with(|cell| cell.replace(true)))
+}
+
+/// Backstop of the leader's selection: a proposal trial about to verify a
+/// confidential proof under the lease (its verdict left the cache after
+/// selection) warns and counts.
+fn note_leader_trial(
+    exec: &Arc<quil_execution::ExecutionEngineManager>,
+    frame_number: u64,
+    routed: &[(Vec<u8>, Vec<u8>)],
+) {
+    use quil_execution::manager::{ConfidentialStanding, ExecutingFrame};
+    let standing = exec.confidential_standing_for(ExecutingFrame::Global(frame_number), routed);
+    if let ConfidentialStanding::Uncached(operations) = standing {
+        let total = LEADER_TRIAL_UNCACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::warn!(
+            frame = frame_number,
+            operations = operations.len(),
+            total,
+            check = "no action if rare: a verdict left the cache between selection and trial; report repeats",
+            "GLOBAL leader trial verified an uncached proof under the lease"
+        );
+    }
+}
+
+/// The venue GLOBAL frame `frame_number` executes collected message `raw`
+/// in, routed as materialization routes it (uncovered shards by
+/// `registry`'s active provers); `None` when `raw` does not decode.
+pub(crate) fn global_message_route(
+    raw: &[u8],
+    frame_number: u64,
+    pricing_network: u8,
+    registry: &dyn ProverRegistry,
+) -> Option<Vec<u8>> {
+    let bundle = crate::consensus_wire::decode_message_bundle_at(raw, Some(frame_number)).ok()?;
+    let uncovered_active = frame_number
+        >= quil_execution::token_intrinsic::constants::global_uncovered_shard_tx_frame(
+            pricing_network,
+        );
+    Some(bundle_global_route(&bundle, uncovered_active, |domain| {
+        let active = registry
+            .get_active_provers(domain, frame_number)
+            .map(|p| p.len())
+            .unwrap_or(0);
+        quil_execution::token_intrinsic::constants::shard_is_globally_executed(
+            pricing_network,
+            active as u64,
+        )
+    }))
 }
 
 fn bundle_global_route(

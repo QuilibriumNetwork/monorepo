@@ -2414,10 +2414,23 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     };
 
     // Submit handler
+    let offer_proofs: ProofOffer = {
+        let (exec, provers) = (exec_manager.clone(), prover_registry.clone());
+        Arc::new(move |data: &[u8], frame, sender| {
+            quil_engine::global_proof_lane::offer_arrival(
+                &exec,
+                provers.as_ref(),
+                data,
+                frame,
+                sender,
+            );
+        })
+    };
     let submit_handler = peer_submit_handler(
         message_collector.clone(),
         current_frame.clone(),
         prover_authorizer.clone(),
+        offer_proofs,
     );
     // Direct global-consensus delivery handler. Peer archives call
     // `SubmitGlobalConsensus(bitmask, data)`; the intake checks each message
@@ -8012,21 +8025,28 @@ mod settled_view_tests {
     }
 }
 
+/// Offers a message, for the GLOBAL frame it would ride, to the GLOBAL proof
+/// lane from its sender.
+type ProofOffer = Arc<dyn Fn(&[u8], u64, quil_engine::global_proof_lane::Sender) + Send + Sync>;
+
 /// The peer listener's `SubmitGlobalMessage`: hands each message to
 /// `submit_mc` at `submit_cf`'s rank, `submit_prover` telling whether its
-/// sender is this node or an active prover.
+/// sender is this node or an active prover, and each one taken to
+/// `offer_proofs`.
 fn peer_submit_handler(
     submit_mc: Arc<quil_engine::message_collector::MessageCollector>,
     submit_cf: Arc<quil_engine::current_frame::CurrentFrame>,
     submit_prover: Arc<
         dyn Fn(&quil_rpc::peer_auth_middleware::AuthenticatedPeer) -> bool + Send + Sync,
     >,
+    offer_proofs: ProofOffer,
 ) -> quil_rpc::SubmitHandler {
     use quil_types::proto::global::SubmitGlobalMessageRequest;
     Arc::new(move |request: tonic::Request<SubmitGlobalMessageRequest>| {
         let submit_mc = submit_mc.clone();
         let submit_cf = submit_cf.clone();
         let submit_prover = submit_prover.clone();
+        let offer_proofs = offer_proofs.clone();
         Box::pin(async move {
             use quil_rpc::SubmitRefusal;
             let auth = request
@@ -8054,6 +8074,8 @@ fn peer_submit_handler(
             // frame number, larger by the genesis offset) put messages
             // out of the collect range, so they never landed.
             let rank = submit_cf.effective_rank();
+            // Kept for the GLOBAL proof lane once the collector takes it.
+            let offered = data.clone();
             // Shard frames are verified before they are held, and a copy of
             // a held precommit has signatures checked; that runs on the
             // blocking pool, not the runtime that delivers consensus.
@@ -8071,11 +8093,12 @@ fn peer_submit_handler(
                 };
                 let collector = submit_mc.clone();
                 let sender = auth.clone();
+                let is_prover = submit_prover.clone();
                 quil_rpc::request_budget::spawn_blocking(move || {
                     let _permit = permit;
                     // Only this node and active provers may have a frame
                     // held before it can be verified.
-                    let provenance = if submit_prover(&sender) {
+                    let provenance = if is_prover(&sender) {
                         quil_engine::message_collector::Provenance::Prover
                     } else {
                         quil_engine::message_collector::Provenance::Other
@@ -8098,6 +8121,19 @@ fn peer_submit_handler(
                 quil_engine::message_collector::SubmitOutcome::Accepted => {
                     tracing::debug!(peer = %auth.peer_id, rank, "accepted gRPC submit");
                     quil_engine::metrics::inc_grpc_submits_accepted();
+                    // Class P for active provers (one queue each), O for
+                    // any other sender; verified off the execution lease.
+                    // The offer reads the message, so it holds the request's
+                    // charge until it ends; the lane bounds what it keeps.
+                    let frame = submit_cf.effective().saturating_add(1);
+                    quil_rpc::request_budget::spawn_blocking(move || {
+                        let sender = if submit_prover(&auth) {
+                            quil_engine::global_proof_lane::Sender::Prover(auth.peer_id.to_bytes())
+                        } else {
+                            quil_engine::global_proof_lane::Sender::Other
+                        };
+                        offer_proofs(&offered, frame, sender);
+                    });
                     Ok(())
                 }
                 // Already delivered (or superseded by a newer shard frame) —
@@ -8162,6 +8198,7 @@ fn admit_user_submit(
 mod submit_sender_tests {
     use super::super::message_loop::admit_prover_message;
     use super::{admit_peer_submit, admit_user_submit, peer_submit_handler};
+    use quil_engine::global_proof_lane::Sender;
     use quil_engine::message_collector::{MessageCollector, Provenance, SubmitOutcome};
     use quil_p2p::node::ReceivedMessage;
     use quil_p2p::PeerId;
@@ -8343,13 +8380,16 @@ mod submit_sender_tests {
     >;
 
     /// The peer listener's submit handler behind its request budget. The
-    /// checks of messages from `parked` wait until `release` is dropped.
+    /// checks of messages from `parked`, and the proof offers of those from
+    /// `offering`, wait until `release` is dropped.
     struct Submits {
         server: Server,
         budget: Arc<quil_rpc::request_budget::PeerBudget>,
         parked: PeerId,
         checks: Arc<AtomicUsize>,
-        release: mpsc::Sender<()>,
+        offering: PeerId,
+        offers: Arc<AtomicUsize>,
+        release: [mpsc::Sender<()>; 2],
     }
 
     fn submits() -> Submits {
@@ -8364,6 +8404,10 @@ mod submit_sender_tests {
         let held = Mutex::new(held);
         let (parked, checks) = (PeerId::random(), Arc::new(AtomicUsize::new(0)));
         let seen = checks.clone();
+        let (release_offers, held_offers) = mpsc::channel::<()>();
+        let held_offers = Mutex::new(held_offers);
+        let (offering, offers) = (PeerId::random(), Arc::new(AtomicUsize::new(0)));
+        let offered = offers.clone();
         let handler = peer_submit_handler(
             Arc::new(collector),
             frame,
@@ -8373,6 +8417,12 @@ mod submit_sender_tests {
                     let _ = held.lock().unwrap().recv();
                 }
                 true
+            }),
+            Arc::new(move |_: &[u8], _, sender| {
+                if sender == Sender::Prover(offering.to_bytes()) {
+                    offered.fetch_add(1, Ordering::SeqCst);
+                    let _ = held_offers.lock().unwrap().recv();
+                }
             }),
         );
         let server = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames))
@@ -8388,7 +8438,9 @@ mod submit_sender_tests {
             budget: Arc::new(budget),
             parked,
             checks,
-            release,
+            offering,
+            offers,
+            release: [release, release_offers],
         }
     }
 
@@ -8433,7 +8485,7 @@ mod submit_sender_tests {
             }
         }
 
-        /// Ends the parked checks and waits until nothing is charged.
+        /// Ends the parked checks and offers and waits until nothing is charged.
         async fn released(self) -> bool {
             drop(self.release);
             let budget = self.budget;
@@ -8485,6 +8537,29 @@ mod submit_sender_tests {
         assert!(
             submits.released().await,
             "CANCELLED_SUBMIT: bytes stayed charged after the check ended"
+        );
+    }
+
+    /// The proof offer of an accepted submission runs on after its answer
+    /// and reads the message: it stays charged until then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accepted_submission_stays_charged_until_its_proof_offer_ends() {
+        let submits = submits();
+        let data = largest_submission(1);
+        let bytes = data.len();
+        let answer = submits.submit(submits.offering, [198, 51, 100, 1], data);
+        answer.await.unwrap();
+        while submits.offers.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let held = submits.budget.charged();
+        assert!(
+            held >= bytes,
+            "UNCHARGED_OFFER: {held} bytes charged while the offer holds {bytes}"
+        );
+        assert!(
+            submits.released().await,
+            "UNCHARGED_OFFER: bytes stayed charged after the offer ended"
         );
     }
 

@@ -1292,8 +1292,13 @@ static WORKER_SLOTS: Mutex<Option<WorkerSlots>> = Mutex::new(None);
 /// `slots` for the proof wait warnings ([`proof_queue_wait`]); logged once
 /// per call (at startup).
 pub fn use_worker_slots(slots: WorkerSlots) {
-    let threads = background_threads(Some(slots.slots));
+    let background = background_threads(Some(slots.slots));
+    // The GLOBAL proof lane's threads are its own: frames, warm-ups and
+    // seat prewarms queued here never take them.
+    let lane_threads = crate::global_proof_lane::lane_threads(Some(slots.slots));
+    let threads = background.saturating_sub(lane_threads).max(1);
     global().set_threads(threads);
+    crate::global_proof_lane::global().set_threads(lane_threads);
     *WORKER_SLOTS.lock().unwrap_or_else(|p| p.into_inner()) = Some(slots);
     info!(
         scope = "this process",
@@ -1301,8 +1306,10 @@ pub fn use_worker_slots(slots: WorkerSlots) {
         worker_slots_source = slots.slots_source(),
         worker_slots_automatic = %or_unknown(slots.automatic),
         threads,
-        "confidential proof admission queue sized: it verifies up to `threads` submissions at once and \
-         leaves the rest of this process's `worker_slots` to frames and proposals verifying inline"
+        global_lane_threads = lane_threads,
+        "confidential proof admission queue sized: it verifies up to `threads` submissions at once, the \
+         GLOBAL proof lane up to `global_lane_threads` GLOBAL messages, and leaves the rest of this \
+         process's `worker_slots` to frames and proposals verifying inline"
     );
 }
 
@@ -1520,6 +1527,24 @@ pub fn offer_frame_submission(
 ) -> bool {
     let executing = quil_execution::manager::ExecutingFrame::App(anchor);
     let Some((operations, digest, job)) = submission_job(exec, application, canonical, executing)
+    else {
+        return false;
+    };
+    queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
+}
+
+/// [`offer_frame_submission`] for GLOBAL frame `frame`, executed in the
+/// global venue at `address` (its route): what that frame's commit refuses
+/// before the proof is not verified.
+pub fn offer_global_frame_submission(
+    queue: &Arc<AdmissionQueue>,
+    exec: &Arc<quil_execution::ExecutionEngineManager>,
+    address: &[u8],
+    canonical: &[u8],
+    frame: u64,
+) -> bool {
+    let executing = quil_execution::manager::ExecutingFrame::Global(frame);
+    let Some((operations, digest, job)) = submission_job(exec, address, canonical, executing)
     else {
         return false;
     };

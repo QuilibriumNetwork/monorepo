@@ -353,6 +353,11 @@ impl Admission {
 /// about 126 lines an hour on every archive (2026-10-27).
 const LONG_LEASE_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Proposals whose cached-only ancestry execution met a confidential proof
+/// not verified here yet, since this process started.
+pub(crate) static ANCESTRY_MISSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for Admission {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
@@ -680,8 +685,10 @@ impl PreparedGlobalParent {
             .as_ref()
             .ok_or_else(|| unavailable("selected GLOBAL parent missing header"))?;
         let parent = self.context.parent.as_ref().to_vec();
-        let prove =
-            || leader.prove_next_state(self.context.view, filter, header.frame_number, &parent);
+        let prove = || {
+            let _trial = crate::frame_materializer::leader_trial();
+            leader.prove_next_state(self.context.view, filter, header.frame_number, &parent)
+        };
         let mut state = prove()?;
         // Members execute this frame only as the parent of the next one, so
         // a frame past one frame's write budget is caught here or nowhere.
@@ -1645,7 +1652,32 @@ impl GlobalParentExecutor {
             let txn = clock.new_transaction(false)?;
             clock.put_global_clock_frame(frame, txn.as_ref())?;
             txn.commit()?;
-            let result = branch.materialize(frame)?;
+            // A proposal executes its ancestors with cached verdicts only,
+            // this one call: a proof any sender chooses never verifies
+            // under the lease. Votes verify as every member does.
+            let cached_only = for_proposal;
+            let result = {
+                let _scope = cached_only.then(quil_execution::manager::cached_only_scope);
+                branch.materialize(frame)
+            };
+            let result = match result {
+                Err(error)
+                    if cached_only && quil_execution::manager::is_not_verified_here_yet(&error) =>
+                {
+                    let offered = self.source.offer_global_frame_proofs(frame);
+                    ANCESTRY_MISSES.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        frame = header.frame_number,
+                        parent = number,
+                        offered,
+                        misses = ANCESTRY_MISSES.load(Ordering::Relaxed),
+                        check = "no action: this leader proposes once the frame lane verified them, the lease free meanwhile",
+                        "GLOBAL proposal ancestor carries a confidential proof not verified here yet; lease released, proofs queued",
+                    );
+                    return Err(error);
+                }
+                result => result?,
+            };
             #[cfg(test)]
             let result = self.with_planted(result, header.frame_number);
             consumed.extend(result.consumed_bundles);

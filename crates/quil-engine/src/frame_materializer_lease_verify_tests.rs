@@ -356,3 +356,6 @@ fn a_proposal_over_an_unverified_ancestor_does_not_hold_the_lease() {
         RETURN_WITHIN.as_secs()
     );
 }
+
+#[path = "frame_materializer_lease_gate_tests.rs"]
+mod gate_tests;

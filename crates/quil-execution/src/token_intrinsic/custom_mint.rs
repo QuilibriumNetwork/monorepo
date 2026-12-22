@@ -338,6 +338,10 @@ pub(crate) fn verify_custom_mint_with_worker(
             budget,
         )?;
     } else {
+        // In process, nothing is cached: a cached-only execution verifies none.
+        if super::dispatch::executing_cached_only() {
+            return Err(super::dispatch::not_verified_here_yet());
+        }
         let relation = mint
             .statement
             .public_relation(max_outputs)

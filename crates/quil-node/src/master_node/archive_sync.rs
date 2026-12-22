@@ -6211,7 +6211,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 )
                                                 .with_body_availability(sync_bodies.clone())
                                                 .with_body_fetch(sync_fetch.clone())
-                                                .with_proof_settlement(sync_settlement.clone());
+                                                .with_proof_settlement(sync_settlement.clone())
+                                                .with_proof_lane(Some(
+                                                    quil_engine::global_proof_lane::global().clone(),
+                                                ));
+                                            sync_mc.set_proof_lane(
+                                                quil_engine::global_proof_lane::global().clone(),
+                                            );
                                             let leader_provider = Arc::new(leader_provider);
 
                                             let selected_parent_execution = sync_mat.as_ref().map(|materializer| {

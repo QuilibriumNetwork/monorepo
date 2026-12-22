@@ -44,6 +44,7 @@ pub mod genesis;
 pub mod global_anchor;
 pub mod global_catch_up;
 pub mod global_finalization;
+pub mod global_proof_lane;
 pub mod global_stall;
 pub mod global_view_refresh;
 mod gossip_frames;

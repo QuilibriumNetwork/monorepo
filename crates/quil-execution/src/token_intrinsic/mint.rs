@@ -281,6 +281,10 @@ fn verify_decoded_mint(
             budget,
         )?;
     } else {
+        // In process, nothing is cached: a cached-only execution verifies none.
+        if super::dispatch::executing_cached_only() {
+            return Err(super::dispatch::not_verified_here_yet());
+        }
         let relation = mint
             .statement
             .public_relation(max_claims, max_outputs)

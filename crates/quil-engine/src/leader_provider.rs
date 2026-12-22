@@ -214,6 +214,24 @@ impl RejectedMessages {
     }
 }
 
+/// Held-message bucket: this archive builds no confidential proof verifier.
+pub(crate) const NO_VERIFIER: &str = "no confidential proof verifier on this archive";
+/// Held-message bucket: the proof worker failed this message's proofs
+/// [`crate::global_proof_lane::MAX_FAILURES`] times.
+pub(crate) const RELEASED_HERE: &str = "confidential proof released here";
+
+/// What a leader does with a GLOBAL message's confidential proofs
+/// ([`GlobalLeaderProvider::confidential_gate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfidentialGate {
+    /// None, or verified here and settled: validated as any message.
+    Proceed,
+    /// Left out of this proposal, kept in the mempool, under this bucket.
+    Hold(&'static str),
+    /// A proof this node's verifier rejected.
+    Refuse,
+}
+
 /// Longest a leader spends validating mempool messages for one proposal. The
 /// proof and execution must still fit the selected-parent deadline (60 s) and
 /// the frame cadence; the rest wait for a later frame.
@@ -858,6 +876,10 @@ pub struct GlobalLeaderProvider {
     /// proofs it would sequence ([`ShardProofSettlement`]). `None` never
     /// waits.
     proof_settlement: Option<ShardProofSettlement>,
+    /// Verifies, off the execution lease, the confidential proofs this
+    /// leader holds back ([`crate::global_proof_lane`]). `None`: they are
+    /// held and offered nowhere.
+    proof_lane: Option<Arc<crate::global_proof_lane::GlobalProofLane>>,
     /// What the public mempool held when this execution-branch leader's
     /// proposal copied it ([`MessageCollector::take_proposal_pool`]), for
     /// the proposal line.
@@ -1000,6 +1022,7 @@ impl GlobalLeaderProvider {
         leader.body_availability = self.body_availability.clone();
         leader.body_fetch = self.body_fetch.clone();
         leader.proof_settlement = self.proof_settlement.clone();
+        leader.proof_lane = self.proof_lane.clone();
         leader.pool = self.message_collector.take_proposal_pool();
         leader.mempool = Some((self.message_collector.clone(), ancestors.base));
         Ok(leader)
@@ -1045,6 +1068,7 @@ impl GlobalLeaderProvider {
             body_availability: None,
             body_fetch: None,
             proof_settlement: None,
+            proof_lane: None,
             pool: None,
             mempool: None,
             carried_only: std::sync::Mutex::new(None),
@@ -1138,6 +1162,83 @@ impl GlobalLeaderProvider {
     pub fn with_proof_settlement(mut self, settlement: Option<ShardProofSettlement>) -> Self {
         self.proof_settlement = settlement;
         self
+    }
+
+    /// Offer the confidential proofs this leader holds back to `lane`.
+    pub fn with_proof_lane(
+        mut self,
+        lane: Option<Arc<crate::global_proof_lane::GlobalProofLane>>,
+    ) -> Self {
+        self.proof_lane = lane;
+        self
+    }
+
+    /// Whether GLOBAL message `raw`, with confidential operations, may ride
+    /// this leader's proposal of frame `frame_number`: only once this node
+    /// verified its proofs and their settlement margin passed. Anything
+    /// else is held (offered to the proof lane) or refused, never verified
+    /// here: this runs under the GLOBAL execution lease.
+    fn confidential_gate(
+        &self,
+        validator: &Arc<quil_execution::ExecutionEngineManager>,
+        frame_number: u64,
+        raw: &[u8],
+    ) -> ConfidentialGate {
+        self.confidential_gate_with(self.proof_lane.as_ref(), validator, frame_number, raw)
+    }
+
+    /// [`Self::confidential_gate`] offering to `lane`.
+    pub(crate) fn confidential_gate_with(
+        &self,
+        lane: Option<&Arc<crate::global_proof_lane::GlobalProofLane>>,
+        validator: &Arc<quil_execution::ExecutionEngineManager>,
+        frame_number: u64,
+        raw: &[u8],
+    ) -> ConfidentialGate {
+        use crate::global_proof_lane::{Sender, Settlement};
+        use quil_execution::manager::{ConfidentialStanding, ExecutingFrame};
+        let Some(address) = crate::frame_materializer::global_message_route(
+            raw,
+            frame_number,
+            validator.pricing_network(),
+            &*self.prover_registry,
+        ) else {
+            return ConfidentialGate::Proceed;
+        };
+        let pair = [(address.clone(), raw.to_vec())];
+        let digest = crate::admission_verify::digest(raw);
+        let standing =
+            validator.confidential_standing_for(ExecutingFrame::Global(frame_number), &pair);
+        match standing {
+            ConfidentialStanding::Clear => ConfidentialGate::Proceed,
+            ConfidentialStanding::NoVerifier => ConfidentialGate::Hold(NO_VERIFIER),
+            ConfidentialStanding::Rejected => ConfidentialGate::Refuse,
+            _ if lane.is_some_and(|lane| lane.released(&digest)) => {
+                ConfidentialGate::Hold(RELEASED_HERE)
+            }
+            ConfidentialStanding::Cached => match lane {
+                Some(lane)
+                    if lane.settlement(&digest, std::time::Instant::now())
+                        == Settlement::Unsettled =>
+                {
+                    ConfidentialGate::Hold(quil_execution::manager::NOT_VERIFIED_HERE_YET)
+                }
+                _ => ConfidentialGate::Proceed,
+            },
+            ConfidentialStanding::Uncached(_) => {
+                if let Some(lane) = lane {
+                    crate::global_proof_lane::offer_message(
+                        lane,
+                        validator,
+                        &address,
+                        raw,
+                        frame_number,
+                        Sender::Other,
+                    );
+                }
+                ConfidentialGate::Hold(quil_execution::manager::NOT_VERIFIED_HERE_YET)
+            }
+        }
     }
 
     /// Compute the `prover_tree_commitment` for the frame being proved:
@@ -1872,6 +1973,9 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                     .ok()
                     .map(|committed| (frame_number, prior_state_id.to_vec(), committed));
                 self.rejected.lock().unwrap().enter(context.clone());
+                if let Some(lane) = &self.proof_lane {
+                    lane.expire(std::time::Instant::now());
+                }
                 while let Some((index, raw)) = handoff.next_message() {
                     if crate::message_collector::bundle_has_shard_frame(&raw) {
                         // Windowed lockstep: a shard proof rides ONLY if its ANCHOR
@@ -1958,11 +2062,41 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                     let staged = self.rejected.lock().unwrap().staged(&hash);
                     #[cfg(not(test))]
                     let staged = None;
+                    // Confidential proofs ride only verified here and
+                    // settled: none is verified under the lease.
+                    let gate = match staged {
+                        Some(_) => ConfidentialGate::Proceed,
+                        None => self.confidential_gate(validator, frame_number, &raw),
+                    };
+                    if let ConfidentialGate::Hold(reason) = gate {
+                        if reason == NO_VERIFIER {
+                            if let Some(since_last) = crate::bounded_warn::due(
+                                "GLOBAL leader without a proof verifier",
+                                &[],
+                                &[],
+                            ) {
+                                tracing::warn!(
+                                    frame = frame_number,
+                                    message = %hex::encode(&hash[..8]),
+                                    since_last,
+                                    check = "this archive's proposals leave confidential messages out; others carry them; enable this archive's proof worker",
+                                    "GLOBAL leader holds a confidential message: no confidential proof verifier on this archive",
+                                );
+                            }
+                        }
+                        *held
+                            .entry(format!("{} :: {}", msg_type(&raw), reason))
+                            .or_insert(0) += 1;
+                        continue;
+                    }
                     // A seal proof rides only when this archive's own copies
                     // of its sampled values match it; one it cannot check
                     // stays in the mempool for a leader that can.
                     let outcome = match staged {
                         Some(error) => Err(error),
+                        None if gate == ConfidentialGate::Refuse => Err(QuilError::InvalidArgument(
+                            "confidential proof rejected by this node's verifier".into(),
+                        )),
                         None => validator
                             .validate_message(frame_number, &global_addr, &raw)
                             .and_then(|()| {

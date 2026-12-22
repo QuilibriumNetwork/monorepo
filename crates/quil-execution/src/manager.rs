@@ -298,6 +298,52 @@ impl PreverifyCounts {
     }
 }
 
+/// The reason a cached-only execution ([`cached_only_scope`]) gives for a
+/// confidential operation whose verdict is not cached: retryable, never a
+/// verdict.
+pub const NOT_VERIFIED_HERE_YET: &str = "confidential proof not verified here yet";
+
+/// Whether `error` is a cached-only execution's miss ([`cached_only_scope`]).
+pub fn is_not_verified_here_yet(error: &QuilError) -> bool {
+    error.is_execution_unavailable() && error.to_string().contains(NOT_VERIFIED_HERE_YET)
+}
+
+/// While the returned guard lives, confidential operations executed on this
+/// thread use cached verdicts only, and one not cached fails as a retryable
+/// [`NOT_VERIFIED_HERE_YET`]. Scope it to one call.
+pub fn cached_only_scope() -> CachedOnlyScope {
+    CachedOnlyScope {
+        #[cfg(feature = "native-proof")]
+        _guard: crate::token_intrinsic::dispatch::cached_only(),
+    }
+}
+
+/// The scope of [`cached_only_scope`].
+#[must_use = "cached-only execution ends when the guard is dropped"]
+pub struct CachedOnlyScope {
+    #[cfg(feature = "native-proof")]
+    _guard: crate::token_intrinsic::dispatch::CachedOnly,
+}
+
+/// Where the confidential token operations of a GLOBAL message stand on
+/// this node ([`ExecutionEngineManager::confidential_standing_for`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfidentialStanding {
+    /// It carries none the token suite verifies.
+    Clear,
+    /// Every one is cached accepted, or execution refuses it before its
+    /// proof: executing it verifies nothing.
+    Cached,
+    /// One is cached as rejected: no frame executes it on any node of this
+    /// policy.
+    Rejected,
+    /// These are not cached: executing it would verify them.
+    Uncached(Vec<OperationEstimate>),
+    /// This node has no proof worker: executing it would verify in-process
+    /// or fail.
+    NoVerifier,
+}
+
 /// One confidential operation as its verification estimate sees it: its
 /// bytes, and the least time its verification takes by its structure (a
 /// shield's sources), which no measurement lowers.
@@ -693,6 +739,10 @@ impl ExecutionEngineManager {
     ) -> PreverifyCounts {
         #[cfg(feature = "native-proof")]
         {
+            // A cached-only execution verifies nothing, here either.
+            if crate::token_intrinsic::dispatch::executing_cached_only() {
+                return PreverifyCounts::default();
+            }
             let routed: Vec<(Vec<u8>, Vec<u8>)> = bundles
                 .iter()
                 .filter(|(address, _)| {
@@ -790,6 +840,67 @@ impl ExecutionEngineManager {
         {
             let _ = (frame, bundles);
             Vec::new()
+        }
+    }
+
+    /// Where the confidential token operations of `bundles`, executed by
+    /// `frame`, stand on this node: what a GLOBAL leader may carry without
+    /// verifying a proof under its execution lease. Unlike
+    /// [`Self::unverified_confidential_operations_for`], it tells a node
+    /// without a proof worker from one with every verdict cached.
+    pub fn confidential_standing_for(
+        &self,
+        frame: ExecutingFrame,
+        bundles: &[(Vec<u8>, Vec<u8>)],
+    ) -> ConfidentialStanding {
+        #[cfg(feature = "native-proof")]
+        {
+            let routed: Vec<(Vec<u8>, Vec<u8>)> = bundles
+                .iter()
+                .filter(|(address, _)| {
+                    self.select_engine(address)
+                        .map(|name| name == "token")
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            let operations = TokenExecutionEngine::confidential_operations(&routed);
+            if operations.is_empty() {
+                return ConfidentialStanding::Clear;
+            }
+            let policy = match self.engines.read() {
+                Ok(engines) => engines
+                    .get("token")
+                    .and_then(|e| e.as_any())
+                    .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
+                    .and_then(TokenExecutionEngine::token_verifier)
+                    .map(|(policy, _)| policy),
+                Err(_) => None,
+            };
+            let Some(policy) = policy else {
+                return ConfidentialStanding::NoVerifier;
+            };
+            if operations
+                .iter()
+                .any(|(address, bytes, tp)| policy.verdict_rejected(address, bytes, *tp))
+            {
+                return ConfidentialStanding::Rejected;
+            }
+            let refused = |address: &[u8], bytes: &[u8], tp: u32| {
+                self.proof_refused(&policy.network, address, bytes, tp, frame)
+            };
+            let uncached =
+                TokenExecutionEngine::unverified_operation_estimates(&policy, &routed, &refused);
+            if uncached.is_empty() {
+                ConfidentialStanding::Cached
+            } else {
+                ConfidentialStanding::Uncached(uncached)
+            }
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (frame, bundles);
+            ConfidentialStanding::Clear
         }
     }
 
