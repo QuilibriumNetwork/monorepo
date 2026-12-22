@@ -449,9 +449,11 @@ fn journal_hold(core_id: u32, base: Option<std::path::PathBuf>) -> HeldFloors {
 /// unexecuted. That start rewinds them, and reads them to do so: after a
 /// prune to the latest one it found none to rewind, and the member could
 /// neither vote nor catch up over their state. The start ends the hold, as
-/// does a later session GLOBAL bases past the frames. `global` gives the
-/// GLOBAL state to judge a shard by, `None` for one not to judge; a shard it
-/// cannot judge keeps all its frames.
+/// does a later session GLOBAL bases past the frames. Frames stored past the
+/// materialized cursor are held from the cursor until it reaches the latest,
+/// whatever session runs: the catch-up replays from there. `global` gives
+/// the GLOBAL state to judge a shard by, `None` for one not to judge; a
+/// shard it cannot judge keeps all its frames.
 fn ended_hold(
     clock: &Arc<quil_store::RocksClockStore>,
     global: impl Fn(&[u8]) -> Option<Option<Arc<quil_hypergraph::HypergraphCrdt>>>
@@ -2920,14 +2922,12 @@ mod unserved_tests {
                 .unwrap()
         }
 
-        /// GLOBAL executes the running session through frame 7, at its frame
-        /// `at`; the member leaves with `past` stored, the shard's frames
-        /// after the checkpoint, each its output, parent and anchor, and
-        /// those to `cursor` materialized.
-        fn leave(self, at: u64, cursor: u64, past: &[(u8, [u8; 32], u64)]) -> LeftShard {
+        /// GLOBAL executes the running session through the fourth frame past
+        /// its base, at GLOBAL frame `at`; that session.
+        fn execute(&self, at: u64) -> quil_cw_consensus::handoff::Session {
             let head = self.running();
             let tip = quil_cw_consensus::handoff::Checkpoint {
-                frame: 7,
+                frame: head.base_frame + 4,
                 view: 20,
                 digest: digest(0x77),
                 state_roots: [[3; 32]; 4],
@@ -2941,6 +2941,15 @@ mod unserved_tests {
             )
             .unwrap();
             self.commit(at);
+            head
+        }
+
+        /// GLOBAL executes the running session at its frame `at`
+        /// ([`Self::execute`]); the member leaves with `past` stored, the
+        /// shard's frames after the checkpoint, each its output, parent and
+        /// anchor, and those to `cursor` materialized.
+        fn leave(self, at: u64, cursor: u64, past: &[(u8, [u8; 32], u64)]) -> LeftShard {
+            let head = self.execute(at);
             for n in 4..=cursor {
                 self.shard
                     .add_vertex(&vertex(n as u8), b"past the checkpoint")
@@ -3042,13 +3051,8 @@ mod unserved_tests {
     }
 
     /// GLOBAL fenced the first session at frame 3, and generation 2 runs from
-    /// there. The member left on what `past` gives, for generation 2 and the
-    /// GLOBAL frame of the fence ([`Predecessor::leave`]), with its cursor at
-    /// `cursor`.
-    fn left_past_a_fence<const N: usize>(
-        cursor: u64,
-        past: impl FnOnce(&quil_cw_consensus::handoff::Session, u64) -> [(u8, [u8; 32], u64); N],
-    ) -> LeftShard {
+    /// there; the GLOBAL frame of the fence.
+    fn fenced() -> (Predecessor, u64) {
         let shard = Predecessor::closing();
         // A fence at an executed tip certifies neither roots nor history.
         quil_execution::global_intrinsic::handoff::record_session_tip(
@@ -3065,8 +3069,36 @@ mod unserved_tests {
         let fenced = shard.fence(3);
         let head = shard.running();
         assert_eq!((head.generation, head.base_frame), (2, 3));
-        let past = past(&head, fenced);
+        (shard, fenced)
+    }
+
+    /// The member left, past a fence ([`fenced`]), on what `past` gives for
+    /// generation 2 and the GLOBAL frame of the fence
+    /// ([`Predecessor::leave`]), with its cursor at `cursor`.
+    fn left_past_a_fence<const N: usize>(
+        cursor: u64,
+        past: impl FnOnce(&quil_cw_consensus::handoff::Session, u64) -> [(u8, [u8; 32], u64); N],
+    ) -> LeftShard {
+        let (shard, fenced) = fenced();
+        let past = past(&shard.running(), fenced);
         shard.leave(fenced + 1, cursor, &past)
+    }
+
+    /// The member left on frames 4 and 5 of generation 2 ([`fenced`]), with
+    /// only frame 4 materialized; GLOBAL has since executed that session
+    /// through frame 7 and fenced it there, and generation 3 runs.
+    fn left_below_a_later_base() -> LeftShard {
+        let (shard, fenced) = fenced();
+        let ran = shard.execute(fenced + 1);
+        shard.next_session(fenced + 2);
+        let later = shard.fence(fenced + 2);
+        let head = shard.running();
+        assert_eq!((head.generation, head.base_frame), (3, 7));
+        let past = [
+            (0x74, ran.genesis, fenced + 1),
+            (0x75, digest(0x74), fenced + 1),
+        ];
+        shard.leave(later + 1, 4, &past)
     }
 
     /// A worker left a shard while it held frames GLOBAL never executed, of a
@@ -3341,7 +3373,9 @@ mod unserved_tests {
 
     /// A member stopped between storing frames and executing them replays
     /// from its cursor, whose frame the next one links to: the prune keeps
-    /// it and the later ones, whichever session they are of.
+    /// it and the later ones, whichever session they are of, also once
+    /// GLOBAL has a session based past them, until the cursor reaches the
+    /// latest.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_left_shard_whose_store_is_ahead_of_its_cursor_replays_after_a_prune() {
         let _policy = HandoffPolicy::active();
@@ -3371,6 +3405,32 @@ mod unserved_tests {
                     "ahead_of_cursor, own {own}, store {store}: {taken:?}; {done:?}"
                 );
             }
+        }
+        for store in ["unpruned", "worker"] {
+            let left = left_below_a_later_base();
+            let floor = || {
+                quil_engine::app_handoff::ended_frames_floor(
+                    Some(&left.global),
+                    left.clock.as_ref(),
+                    &left.filter,
+                )
+                .unwrap()
+            };
+            let mut done = UnservedTotals::default();
+            if store == "worker" {
+                done = prune_worker_store(&left, 91_341);
+            }
+            let taken = take_up_again(&left).await;
+            assert_eq!(
+                (taken.cursor, &taken.replayed),
+                (4, &Ok(5)),
+                "below_a_later_base, store {store}: {taken:?}; {done:?}"
+            );
+            if store == "worker" {
+                let held = vec![(left.filter.clone(), 4)];
+                assert_eq!((done.frames, done.ended_floors), (3, held));
+            }
+            assert_eq!(floor(), None, "the cursor reached the latest frame");
         }
     }
 

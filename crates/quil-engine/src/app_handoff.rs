@@ -1285,13 +1285,15 @@ fn held_ended_session<'a>(
 ///   them the start takes the member for one that joined later, which votes
 ///   on nothing over that state and links no archive frame to it;
 /// - the materialized cursor, when the store holds later frames: the next
-///   frame replayed links to the one there.
+///   frame replayed links to the one there, whichever session runs now.
 ///
 /// `None` when no engine materialized the shard in this store, or neither
-/// holds. The first ends with that start, the second once the cursor reaches
-/// the latest frame, and both once GLOBAL has a later session based past the
-/// cursor: then no start rewinds or replays from it. An error when that
-/// cannot be read, or no `global` is there to read it.
+/// holds. The first ends with that start, or once GLOBAL has a later session
+/// based past the cursor: no start rewinds to a checkpoint below that. The
+/// second ends only once the cursor reaches the latest frame: a member behind
+/// a later session's base still replays from its cursor to catch up. A shard
+/// never taken up again keeps those frames, and gains none. An error when
+/// that cannot be read, or no `global` is there to read it.
 pub fn ended_frames_floor(
     global: Option<&Arc<HypergraphCrdt>>,
     clock: &dyn ClockStore,
@@ -1315,8 +1317,7 @@ pub fn ended_frames_floor(
         return Ok(None);
     };
     let latest = clock.get_latest_shard_clock_frame_number(filter)?;
-    let replays = cursor >= session.base_frame && latest.is_some_and(|latest| latest > cursor);
-    let mut floor = replays.then_some(cursor);
+    let mut floor = latest.filter(|&latest| latest > cursor).map(|_| cursor);
     let executed = handoff::session_tip(&view, &session.id()?)?;
     for (source, checkpoint) in effective_origins(&view, &session)?.origins {
         if source.filter != filter || cursor <= checkpoint.frame {
