@@ -21,6 +21,7 @@ use std::pin::Pin;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::request_budget;
 use quil_types::proto::application::Message as AppMessage;
 use quil_types::proto::global::{
     mixnet_service_server::MixnetService, PutMessageRequest, PutMessageResponse,
@@ -68,7 +69,7 @@ impl MixnetService for MixnetRpcServer {
         // implementation will fan-in these messages to the mix queue
         // and fan-out shuffled ciphertexts.
         let mut inbound = request.into_inner();
-        tokio::spawn(async move {
+        request_budget::spawn(async move {
             while let Ok(Some(_msg)) = inbound.message().await {
                 // Silently accept — permissive stub.
             }

@@ -10,6 +10,15 @@ use quil_types::proto::global;
 use quil_types::proto::global::global_service_server::GlobalService;
 use quil_types::store::ShardsStore;
 
+use crate::request_budget;
+
+/// The longest shard key a peer asks `GetAppShards` for: this node's own
+/// callers send 35 bytes, and older nodes their whole filter.
+pub(crate) const MAX_SHARD_KEY_BYTES: usize =
+    quil_execution::global_intrinsic::prover_ops::MAX_FILTER_LEN;
+/// The longest shard prefix, as [`quil_forest::bit_path_to_prefix`] builds
+/// it: a sentinel, then one level for each bit of a 32-byte address.
+pub(crate) const MAX_SHARD_PREFIX_LEVELS: usize = 1 + 256;
 /// Channel capacity for the global-messages broadcast. Slow
 /// subscribers get `Lagged` errors (which the stream wrapper
 /// surfaces but doesn't drop the connection), matching Go's
@@ -389,7 +398,7 @@ impl FrameReadBound {
                 _ => return Err(self.busy()),
             },
         };
-        Ok(tokio::task::spawn_blocking(move || {
+        Ok(request_budget::spawn_blocking(move || {
             let _held = (admitted, slot);
             read()
         }))
@@ -805,10 +814,10 @@ static HISTORY_FORWARD_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore:
 /// Concurrent own-worker GLOBAL anchor fetches from archives.
 static GLOBAL_ANCHOR_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-/// How long a forest read waits for a storage slot before the archive answers
-/// busy. A syncing client retries; a long queue would only hold its
-/// connection open.
-const FOREST_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a read of a [`ReadQueue`] waits for a storage slot before the
+/// node answers busy. A syncing client retries; a long queue would only hold
+/// its connection open.
+pub(crate) const FOREST_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Reads waiting for a slot beyond which further reads are refused at once.
 const MAX_FOREST_READ_WAITERS: usize = 64;
 /// Storage slots one authenticated peer may hold at once, so a single syncing
@@ -825,13 +834,31 @@ pub const MAX_FOREST_LEAVES: usize = 65_536;
 /// bytes; the client asks again for the rest.
 pub const MAX_FOREST_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
-static FOREST_READ_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static FOREST_READ_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FOREST_READ_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One kind of read that waits for its own storage slots: the reads waiting,
+/// at most `MAX_FOREST_READ_WAITERS`, and each peer's, at most
+/// `FOREST_READ_SLOTS_PER_PEER` queued or running.
+pub(crate) struct ReadQueue {
+    what: &'static str,
+    waiters: std::sync::atomic::AtomicUsize,
+    peers: parking_lot::Mutex<std::collections::BTreeMap<Vec<u8>, usize>>,
+    refused: std::sync::atomic::AtomicU64,
+    queued: std::sync::atomic::AtomicU64,
+}
+
+impl ReadQueue {
+    pub(crate) const fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            peers: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            refused: std::sync::atomic::AtomicU64::new(0),
+            queued: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+static FOREST_READS: ReadQueue = ReadQueue::new("forest");
 static FOREST_LEAVES_LISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FOREST_READ_PEER_SLOTS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<Vec<u8>, usize>>,
-> = std::sync::LazyLock::new(Default::default);
 
 /// Forest reads this process has served, refused and queued, and its read
 /// cache, since start.
@@ -847,44 +874,60 @@ pub struct ForestReadStats {
 pub fn forest_read_stats() -> ForestReadStats {
     ForestReadStats {
         cache: crate::forest_read_cache::ForestReadCache::process().stats(),
-        refused: FOREST_READ_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
-        queued: FOREST_READ_QUEUED.load(std::sync::atomic::Ordering::Relaxed),
+        refused: FOREST_READS
+            .refused
+            .load(std::sync::atomic::Ordering::Relaxed),
+        queued: FOREST_READS
+            .queued
+            .load(std::sync::atomic::Ordering::Relaxed),
         listed: FOREST_LEAVES_LISTED.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
 /// The authenticated caller, for the per-peer slot limit.
-fn forest_reader(extensions: &tonic::Extensions) -> Option<Vec<u8>> {
+pub(crate) fn forest_reader(extensions: &tonic::Extensions) -> Option<Vec<u8>> {
     extensions
         .get::<crate::peer_auth_middleware::AuthenticatedPeer>()
         .map(|auth| auth.peer_id.to_bytes())
 }
 
-/// One of a peer's storage slots, released on drop.
-struct PeerSlot(Option<Vec<u8>>);
+/// One of a peer's storage slots of a queue, released on drop.
+struct PeerSlot {
+    queue: &'static ReadQueue,
+    peer: Option<Vec<u8>>,
+}
 
 impl PeerSlot {
-    fn take(peer: Option<Vec<u8>>, limit: usize) -> Result<Self, Status> {
-        let Some(peer) = peer else {
-            return Ok(Self(None));
-        };
-        let mut slots = FOREST_READ_PEER_SLOTS.lock();
-        let held = slots.entry(peer.clone()).or_insert(0);
-        if *held >= limit {
-            FOREST_READ_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err(Status::resource_exhausted(
-                "forest reads for this peer at their limit; retry later",
-            ));
+    #[allow(clippy::result_large_err)] // the RPC answers this Status by value
+    fn take(
+        queue: &'static ReadQueue,
+        peer: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<Self, Status> {
+        if let Some(peer) = &peer {
+            let mut slots = queue.peers.lock();
+            let held = slots.entry(peer.clone()).or_insert(0);
+            if *held >= limit {
+                queue
+                    .refused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(Status::resource_exhausted(format!(
+                    "{} reads for this peer at their limit; retry later",
+                    queue.what
+                )));
+            }
+            *held += 1;
         }
-        *held += 1;
-        Ok(Self(Some(peer)))
+        Ok(Self { queue, peer })
     }
 }
 
 impl Drop for PeerSlot {
     fn drop(&mut self) {
-        let Some(peer) = self.0.take() else { return };
-        let mut slots = FOREST_READ_PEER_SLOTS.lock();
+        let Some(peer) = self.peer.take() else {
+            return;
+        };
+        let mut slots = self.queue.peers.lock();
         if let Some(held) = slots.get_mut(&peer) {
             *held = held.saturating_sub(1);
             if *held == 0 {
@@ -908,11 +951,22 @@ async fn forest_read<T: Send + 'static>(
     .await
 }
 
+/// [`bounded_read`] in the forest reads' queue.
+async fn bounded_forest_read<T: Send + 'static>(
+    workers: &'static tokio::sync::Semaphore,
+    wait: std::time::Duration,
+    peer: Option<Vec<u8>>,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Status> {
+    bounded_read(&FOREST_READS, workers, wait, peer, read).await
+}
+
 /// Run `read` on a storage slot. A free slot is taken at once; otherwise the
-/// read waits up to `wait` in a bounded queue, and is refused as busy past
+/// read waits up to `wait` in the bounded `queue`, and is refused as busy past
 /// that or when the queue is full. A peer holds at most
 /// `FOREST_READ_SLOTS_PER_PEER` slots, queued or running.
-async fn bounded_forest_read<T: Send + 'static>(
+pub(crate) async fn bounded_read<T: Send + 'static>(
+    queue: &'static ReadQueue,
     workers: &'static tokio::sync::Semaphore,
     wait: std::time::Duration,
     peer: Option<Vec<u8>>,
@@ -920,10 +974,10 @@ async fn bounded_forest_read<T: Send + 'static>(
 ) -> Result<T, Status> {
     use std::sync::atomic::Ordering;
     let busy = || {
-        FOREST_READ_REFUSED.fetch_add(1, Ordering::Relaxed);
-        Status::resource_exhausted("forest read workers busy; retry later")
+        queue.refused.fetch_add(1, Ordering::Relaxed);
+        Status::resource_exhausted(format!("{} read workers busy; retry later", queue.what))
     };
-    let peer_slot = PeerSlot::take(peer, FOREST_READ_SLOTS_PER_PEER)?;
+    let peer_slot = PeerSlot::take(queue, peer, FOREST_READ_SLOTS_PER_PEER)?;
     let permit = match workers.try_acquire() {
         Ok(permit) => permit,
         Err(_) if wait.is_zero() => return Err(busy()),
@@ -931,11 +985,11 @@ async fn bounded_forest_read<T: Send + 'static>(
             // A cancelled RPC drops this future mid-wait; the place still
             // leaves.
             let Some(place) =
-                crate::queue_place::QueuePlace::take(&FOREST_READ_WAITERS, MAX_FOREST_READ_WAITERS)
+                crate::queue_place::QueuePlace::take(&queue.waiters, MAX_FOREST_READ_WAITERS)
             else {
                 return Err(busy());
             };
-            FOREST_READ_QUEUED.fetch_add(1, Ordering::Relaxed);
+            queue.queued.fetch_add(1, Ordering::Relaxed);
             let acquired = tokio::time::timeout(wait, workers.acquire()).await;
             place.leave();
             match acquired {
@@ -944,13 +998,13 @@ async fn bounded_forest_read<T: Send + 'static>(
             }
         }
     };
-    tokio::task::spawn_blocking(move || {
+    request_budget::spawn_blocking(move || {
         let _permit = permit;
         let _peer_slot = peer_slot;
         read()
     })
     .await
-    .map_err(|e| Status::internal(format!("forest read task failed: {e}")))
+    .map_err(|e| Status::internal(format!("{} read task failed: {e}", queue.what)))
 }
 
 /// How long a batched read may go on reading storage from its arrival, slot
@@ -1240,7 +1294,7 @@ impl GlobalRpcServer {
     /// same is served by `get_frame`, which refuses both.
     async fn own_worker_anchor(&self, frame_number: u64) -> Result<global::GlobalFrame, Status> {
         let frames = self.frames.clone();
-        let held = tokio::task::spawn_blocking(move || frames.get_anchor_frame(frame_number))
+        let held = request_budget::spawn_blocking(move || frames.get_anchor_frame(frame_number))
             .await
             .map_err(|e| Status::internal(format!("get_global_frame task panicked: {e}")))?
             .map_err(|e| Status::unavailable(format!("frame {frame_number} unreadable: {e}")))?;
@@ -1425,7 +1479,7 @@ impl GlobalService for GlobalRpcServer {
             let frames = self.frames.clone();
             let read = move || frames.get_frame_header(frame_number);
             let task = if own {
-                tokio::task::spawn_blocking(read)
+                request_budget::spawn_blocking(read)
             } else if frame_number != 0 {
                 let held = HeaderReadSlot::take(peer).map_err(|s| *s)?;
                 HEAD_READS
@@ -1459,7 +1513,7 @@ impl GlobalService for GlobalRpcServer {
             let frames = self.frames.clone();
             let read = move || frames.get_frame_header(0);
             let task = if own {
-                tokio::task::spawn_blocking(read)
+                request_budget::spawn_blocking(read)
             } else {
                 HEAD_READS.spawn(read).await?
             };
@@ -1503,7 +1557,7 @@ impl GlobalService for GlobalRpcServer {
         // head read fails passes over the archive for a minute. This node's
         // own workers take neither: they must not wait behind peers.
         let task = if own {
-            tokio::task::spawn_blocking(read)
+            request_budget::spawn_blocking(read)
         } else if frame_number != 0 {
             self.frame_reads.spawn(read).await?
         } else {
@@ -1545,7 +1599,7 @@ impl GlobalService for GlobalRpcServer {
         let frame_number = req.frame_number;
         let read = move || frames.get_global_proposal(frame_number);
         let task = if own {
-            tokio::task::spawn_blocking(read)
+            request_budget::spawn_blocking(read)
         } else {
             self.frame_reads.spawn(read).await?
         };
@@ -1578,6 +1632,12 @@ impl GlobalService for GlobalRpcServer {
         };
         let app_shards = self.app_shards.clone();
         let req = request.into_inner();
+        // Checked before the detached read copies and keeps them.
+        if req.shard_key.len() > MAX_SHARD_KEY_BYTES || req.prefix.len() > MAX_SHARD_PREFIX_LEVELS {
+            return Err(Status::invalid_argument(
+                "shard key or prefix longer than any shard's",
+            ));
+        }
         let include_shard_key = req.shard_key.len() != 35;
         let key = (req.shard_key, req.prefix);
         let topologies = self.app_shard_topologies.clone();
@@ -1585,7 +1645,7 @@ impl GlobalService for GlobalRpcServer {
         // Detached so a caller that gives up still leaves its read behind: the
         // blocking work cannot be cancelled, and the next caller must not
         // start a second copy of it.
-        let task = tokio::spawn(async move {
+        let task = request_budget::spawn(async move {
             let started = std::time::Instant::now();
             // Where a slow call's time went: waiting for the shared rows,
             // reading them (None: kept from this frame), waiting for a blocking
@@ -1608,7 +1668,7 @@ impl GlobalService for GlobalRpcServer {
                         let read_started = std::time::Instant::now();
                         let (store, (shard_key, prefix)) = (shards_store, key.clone());
                         let rows = Arc::new(
-                            tokio::task::spawn_blocking(move || {
+                            request_budget::spawn_blocking(move || {
                                 read_shard_topology(store.as_ref(), &shard_key, &prefix)
                             })
                             .await
@@ -1631,7 +1691,7 @@ impl GlobalService for GlobalRpcServer {
             // would report `size=0` and `build_proposal_descriptors` would
             // filter it out → no ProposeJoin.
             let shard_reads_started = std::time::Instant::now();
-            let (info, shard_reads, sections) = tokio::task::spawn_blocking(move || {
+            let (info, shard_reads, sections) = request_budget::spawn_blocking(move || {
                 let started = std::time::Instant::now();
                 let sections = quil_execution::step_timing::collect();
                 let info: Vec<global::AppShardInfo> = topology
@@ -1724,7 +1784,7 @@ impl GlobalService for GlobalRpcServer {
         // work → offload to the blocking pool so it doesn't hold an async
         // worker on the dedicated peer-gRPC runtime.
         let global_shards = self.global_shards.clone();
-        let (size, commitment) = tokio::task::spawn_blocking(move || match &global_shards {
+        let (size, commitment) = request_budget::spawn_blocking(move || match &global_shards {
             Some(p) => {
                 let entries = p(&l1, &l2);
                 let mut total = num_bigint::BigInt::from(0u64);
@@ -3145,6 +3205,191 @@ mod app_shards_cache_tests {
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);
     }
 
+    type Server = crate::request_limits::Limited<
+        global::global_service_server::GlobalServiceServer<GlobalRpcServer>,
+    >;
+
+    /// A server behind its request budget, whose first read of the shard
+    /// rows waits until `release` is dropped.
+    struct Listener {
+        server: Server,
+        budget: Arc<crate::request_budget::PeerBudget>,
+        store: Arc<OneShard>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn listener() -> Listener {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let store = Arc::new(OneShard {
+            reads: AtomicUsize::new(0),
+            gate: Some(std::sync::Mutex::new(held)),
+        });
+        let server = GlobalRpcServer::new(Arc::new(NoFrames))
+            .with_self_peer_id(quil_p2p::PeerId::random().to_bytes())
+            .with_shards_store(store.clone())
+            .with_app_shards_provider(sized(Arc::new(AtomicU64::new(7))))
+            .with_app_shards_version(Arc::new(|| Some(9)))
+            .with_submit_handler(Arc::new(|_| Box::pin(async { Ok(()) })))
+            .into_service();
+        let budget = crate::request_budget::PeerBudget::new(
+            Default::default(),
+            Arc::new(|_: &[u8]| Default::default()),
+        );
+        Listener {
+            server,
+            budget: Arc::new(budget),
+            store,
+            release,
+        }
+    }
+
+    impl Listener {
+        fn client(&self) -> global::global_service_client::GlobalServiceClient<Server> {
+            global::global_service_client::GlobalServiceClient::new(self.server.clone())
+        }
+
+        /// `message` from a stranger at `address`.
+        fn request<T>(&self, address: [u8; 4], message: T) -> Request<T> {
+            let peer_id = quil_p2p::PeerId::random();
+            let mut request = Request::new(message);
+            let extensions = request.extensions_mut();
+            extensions.insert(crate::peer_auth_middleware::AuthenticatedPeer {
+                peer_id,
+                falcon_public_key: Vec::new(),
+            });
+            extensions.insert(crate::pqnoise_channel::PqConnectInfo {
+                peer_id,
+                source: Some(address.into()),
+                budget: Some(self.budget.clone()),
+                standing: Default::default(),
+            });
+            request
+        }
+
+        /// Asks for the shards of the longest key and prefix, and cancels
+        /// while the answer is read; or why it was refused.
+        async fn ask_and_cancel(&self) -> Result<(), Status> {
+            let longest = global::GetAppShardsRequest {
+                shard_key: vec![1; 64],
+                prefix: vec![1; 257],
+            };
+            let request = self.request([198, 51, 100, 1], longest);
+            let mut client = self.client();
+            let mut call = Box::pin(client.get_app_shards(request));
+            // One poll runs the handler up to its wait for the answer.
+            let answer = futures::poll!(call.as_mut());
+            drop(call);
+            tokio::task::yield_now().await;
+            match answer {
+                std::task::Poll::Pending => Ok(()),
+                std::task::Poll::Ready(answer) => answer.map(|_| ()),
+            }
+        }
+
+        /// Ends the parked read and waits until nothing is charged.
+        async fn released(self) -> bool {
+            drop(self.release);
+            let budget = self.budget;
+            let settled = async {
+                while budget.charged() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let limit = std::time::Duration::from_secs(60);
+            tokio::time::timeout(limit, settled).await.is_ok()
+        }
+    }
+
+    /// A caller that resets its request leaves the read behind, which owns
+    /// the key and prefix: they stay charged until it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_shard_read_stays_charged_until_it_ends() {
+        let listener = listener();
+        listener.ask_and_cancel().await.unwrap();
+        while listener.store.reads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let held = listener.budget.charged();
+        assert!(
+            held > crate::request_budget::FLOOR,
+            "CANCELLED_READ: {held} bytes charged while the read holds its request"
+        );
+        assert!(
+            listener.released().await,
+            "CANCELLED_READ: bytes stayed charged after the read ended"
+        );
+    }
+
+    /// One network that asks and resets in turn is refused past its part of
+    /// the lane, and another network's join is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_networks_cancelled_shard_reads_are_refused_past_its_part() {
+        let listener = listener();
+        // The whole lane holds 16,384 floors.
+        let mut refused = None;
+        for _ in 0..16_384 {
+            if let Err(status) = listener.ask_and_cancel().await {
+                refused = Some(status.code());
+                break;
+            }
+        }
+        assert_eq!(
+            refused,
+            Some(tonic::Code::ResourceExhausted),
+            "CANCELLED_READS: one network's cancelled reads passed its part"
+        );
+        let join = global::SubmitGlobalMessageRequest {
+            data: vec![1; 32 << 10],
+        };
+        let join = listener.request([203, 0, 113, 1], join);
+        assert!(
+            listener.client().submit_global_message(join).await.is_ok(),
+            "CANCELLED_READS: another network's join was refused"
+        );
+        assert!(
+            listener.released().await,
+            "CANCELLED_READS: bytes stayed charged after the reads ended"
+        );
+    }
+
+    /// A prefix holds a sentinel and at most one level for each bit of an
+    /// application's address, and a key is at most a filter: a longer one
+    /// names no shard, and is refused before it is copied or read.
+    #[tokio::test]
+    async fn a_shard_key_or_prefix_longer_than_a_real_one_is_refused() {
+        let store = Arc::new(OneShard {
+            reads: AtomicUsize::new(0),
+            gate: None,
+        });
+        let server = Arc::new(GlobalRpcServer::new(Arc::new(NoFrames)).with_shards_store(store));
+        let ask = |key: usize, prefix: Vec<u32>| {
+            let request = global::GetAppShardsRequest {
+                shard_key: vec![1; key],
+                prefix,
+            };
+            let server = server.clone();
+            async move { server.get_app_shards(Request::new(request)).await }
+        };
+        let deepest = quil_forest::bit_path_to_prefix(&[true; 256]);
+        for key in [0, 32, 35, 64] {
+            for prefix in [Vec::new(), deepest.clone()] {
+                assert!(
+                    ask(key, prefix).await.is_ok(),
+                    "SHARD_BOUND: a real request of a {key}-byte key was refused"
+                );
+            }
+        }
+        let over = [deepest, vec![1]].concat();
+        for (what, key, prefix) in [("prefix", 35, over), ("key", 65, vec![1])] {
+            let refused = ask(key, prefix).await.err().map(|status| status.code());
+            assert_eq!(
+                refused,
+                Some(tonic::Code::InvalidArgument),
+                "SHARD_BOUND: a {what} no shard has was read"
+            );
+        }
+    }
+
     /// Two applications' shards; a read of the first is held until released.
     struct TwoApps {
         held: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -3318,14 +3563,14 @@ mod forest_read_tests {
         let wait = std::time::Duration::from_secs(60);
         let until_counted = |want: usize| async move {
             for _ in 0..1_000_000 {
-                if FOREST_READ_WAITERS.load(Ordering::Relaxed) == want {
+                if FOREST_READS.waiters.load(Ordering::Relaxed) == want {
                     return;
                 }
                 tokio::task::yield_now().await;
             }
             panic!(
                 "the queue never counted {want} (counts {})",
-                FOREST_READ_WAITERS.load(Ordering::Relaxed)
+                FOREST_READS.waiters.load(Ordering::Relaxed)
             );
         };
         let waiting: Vec<_> = (0..MAX_FOREST_READ_WAITERS)
@@ -3342,7 +3587,7 @@ mod forest_read_tests {
         }
         println!("REACH forest-read-queue cancelled waiters");
         assert_eq!(
-            FOREST_READ_WAITERS.load(Ordering::Relaxed),
+            FOREST_READS.waiters.load(Ordering::Relaxed),
             0,
             "cancelled forest reads still hold their queue places"
         );
@@ -3359,6 +3604,7 @@ mod forest_read_tests {
     /// A read waits briefly for a slot instead of being refused at once, and
     /// one peer holds at most its share of the slots.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::result_large_err)] // the RPC answers this Status by value
     async fn reads_queue_briefly_and_each_peer_holds_a_bounded_share() {
         static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -3397,22 +3643,23 @@ mod forest_read_tests {
         drop(held);
 
         let peer = b"one syncing peer".to_vec();
+        let take = |peer: &[u8]| {
+            PeerSlot::take(
+                &FOREST_READS,
+                Some(peer.to_vec()),
+                FOREST_READ_SLOTS_PER_PEER,
+            )
+        };
         let slots: Vec<_> = (0..FOREST_READ_SLOTS_PER_PEER)
-            .map(|_| PeerSlot::take(Some(peer.clone()), FOREST_READ_SLOTS_PER_PEER).unwrap())
+            .map(|_| take(&peer).unwrap())
             .collect();
         assert_eq!(
-            PeerSlot::take(Some(peer.clone()), FOREST_READ_SLOTS_PER_PEER)
-                .err()
-                .unwrap()
-                .code(),
+            take(&peer).err().unwrap().code(),
             tonic::Code::ResourceExhausted,
         );
-        assert!(PeerSlot::take(Some(b"another peer".to_vec()), FOREST_READ_SLOTS_PER_PEER).is_ok());
+        assert!(take(b"another peer").is_ok());
         drop(slots);
-        assert!(
-            PeerSlot::take(Some(peer), FOREST_READ_SLOTS_PER_PEER).is_ok(),
-            "released on drop"
-        );
+        assert!(take(&peer).is_ok(), "released on drop");
     }
 
     /// A batch answers a prefix in order, stopping at the byte budget, with
@@ -3660,7 +3907,10 @@ mod forest_read_tests {
         let server = GlobalRpcServer::new(Arc::new(NoFrames)).with_forest_server(forest.clone());
         let peer = quil_p2p::PeerId::random();
         let _held: Vec<_> = (0..FOREST_READ_SLOTS_PER_PEER)
-            .map(|_| PeerSlot::take(Some(peer.to_bytes()), FOREST_READ_SLOTS_PER_PEER).unwrap())
+            .map(|_| {
+                let peer = Some(peer.to_bytes());
+                PeerSlot::take(&FOREST_READS, peer, FOREST_READ_SLOTS_PER_PEER).unwrap()
+            })
             .collect();
         let request = |node_keys: Vec<Vec<u8>>| {
             let mut request = Request::new(global::GetForestNodesRequest {

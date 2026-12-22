@@ -24,6 +24,7 @@ pub mod pubsub_proxy;
 mod queue_place;
 pub mod quil_tls;
 pub mod reachability;
+pub mod request_budget;
 pub mod request_limits;
 pub mod shard_info_refresh;
 pub mod stub_services;

@@ -32,6 +32,7 @@ use quil_types::proto::global::{
 };
 
 use crate::archive_client::QuilPqNoiseConnector;
+use crate::request_budget;
 use quil_engine::worker_node::multiaddr_to_socket_addr;
 
 /// Capability id a peer must advertise in its `PeerInfo.capabilities` to accept
@@ -315,6 +316,7 @@ impl Transport for OnionTransport {
         // Reader: inbound ReceiveMessages from this client stream → on_receive.
         let inner = Arc::clone(&self.inner);
         let peer_key = peer_id.to_vec();
+        // Holds no request message.
         tokio::spawn(async move {
             let mut inbound = response.into_inner();
             loop {
@@ -399,7 +401,7 @@ impl OnionService for OnionTransport {
         let (tx, rx) = mpsc::channel::<Result<ReceiveMessage, Status>>(1024);
         let transport = self.clone();
 
-        tokio::spawn(async move {
+        request_budget::spawn(async move {
             let mut registered: Option<Vec<u8>> = None;
             loop {
                 match inbound.message().await {
