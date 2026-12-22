@@ -1093,8 +1093,12 @@ fn compute_scalar(request: &Request) -> std::io::Result<Ended> {
     drop(prev);
     drop(cur);
     let columns = Arc::new(columns.finish()?);
-    let _ = request.sender.send(request.message(layers, columns));
-    Ok(Ended::Done)
+    // The kernel may go off while the columns are read back or the caller is
+    // long with the last layer: none folded with it is handed over then.
+    match deliver(request, request.message(layers, columns), &mut || {}) {
+        Delivered::KernelOff => Ok(Ended::KernelOff),
+        Delivered::Taken | Delivered::Gone => Ok(Ended::Done),
+    }
 }
 
 #[cfg(test)]
