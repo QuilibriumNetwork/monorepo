@@ -36,7 +36,7 @@ use libp2p_swarm::{
 use web_time::Instant;
 
 use crate::{
-    protocol::{GossipsubCodec, ProtocolConfig, RpcRejection},
+    protocol::{poll_flush_outbound, GossipsubCodec, ProtocolConfig, RpcRejection},
     rpc::Receiver,
     rpc_proto::proto,
     types::{PeerKind, RawMessage, Rpc, RpcOut},
@@ -321,8 +321,9 @@ impl EnabledHandler {
                         }
                     }
                 }
-                Some(OutboundSubstreamState::PendingFlush(mut substream)) => {
-                    match Sink::poll_flush(Pin::new(&mut substream), cx) {
+                Some(OutboundSubstreamState::PendingFlush(substream)) => {
+                    let (substream, flushed) = poll_flush_outbound(substream, cx);
+                    match flushed {
                         Poll::Ready(Ok(())) => {
                             self.last_io_activity = Instant::now();
                             self.outbound_substream =

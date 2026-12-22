@@ -107,6 +107,8 @@ mod peer_score;
 mod protocol;
 mod rpc;
 mod rpc_proto;
+#[cfg(test)]
+mod stream_buffer_tests;
 mod subscription_filter;
 mod time_cache;
 mod topic;

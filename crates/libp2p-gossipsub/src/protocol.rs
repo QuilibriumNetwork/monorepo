@@ -24,6 +24,7 @@ use std::{
     fmt, io,
     pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -370,6 +371,21 @@ where
             protocol_id.kind,
         )))
     }
+}
+
+/// QUILIBRIUM: flushes an outbound stream and hands it back with the outcome.
+pub(crate) fn poll_flush_outbound<T>(
+    mut stream: Framed<T, GossipsubCodec>,
+    cx: &mut Context<'_>,
+) -> (
+    Framed<T, GossipsubCodec>,
+    Poll<Result<(), quick_protobuf_codec::Error>>,
+)
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let flushed = Sink::poll_flush(Pin::new(&mut stream), cx);
+    (stream, flushed)
 }
 
 // Gossip codec for the framing
