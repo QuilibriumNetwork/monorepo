@@ -1390,10 +1390,16 @@ fn log_window(window_end: u64, kind: SubmissionKind, t: &WindowTally, open_at_sh
                      last_refusal tells a refusal from no answer), \
                      messages not sent as GLOBAL refused them already, and the last refusal. A \
                      certificate's commit shows in its 'sector certificate committed' line; undelivered \
-                     above 0 means the engine handed one over too late (check what held up its proving)")
+                     above 0 means the engine handed one over too late (check what held up its proving); \
+                     accepted 0 with sent above 0, once the window ended, that no archive took any send, so \
+                     GLOBAL got none from this node (last_refusal tells the archives' refusal from no answer)")
             };
         }
-        if t.undelivered > 0 {
+        // Every send refused or unanswered until the window ended: the
+        // engine's sends again did not land either. An open window's sends
+        // go on after the restart.
+        let untaken = !open_at_shutdown && t.accepted == 0 && t.sent > 0;
+        if t.undelivered > 0 || untaken {
             capacity_line!(warn);
         } else {
             capacity_line!(info);
@@ -2712,7 +2718,9 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 );
             }
         }
-        // A message sent again has its own lines, and warns if it fails.
+        // A message sent again warns elsewhere if it fails: one the retry
+        // queue holds when it gives up, a capacity message the engine sends
+        // again in its epoch's window line if no send of it was taken.
         if archive_count == 0 && !publish_bs && !resent {
             if let Some(attempts) = quil_engine::bounded_warn::due(
                 "no archives discovered AND BlossomSub publish",
