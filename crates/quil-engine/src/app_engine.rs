@@ -12074,6 +12074,13 @@ impl AppConsensusEngine {
             .cw_storage_base
             .as_ref()
             .map(|base| base.join("cw-app-consensus").join(&partition));
+        // One vote ledger per filter beside its journals, across sessions: a
+        // seat moved to another core's or worker's store finds none there.
+        // Named here: the host's default sits beside one session's journal,
+        // which would start each new session cold.
+        let vote_ledger = cw_app_storage_dir
+            .as_ref()
+            .map(|dir| dir.with_extension("vote-ledger"));
         // Each session journals apart: its ID binds members, generation and
         // genesis, so there is no earlier descriptor to reconcile or retire.
         // Generation zero keeps the legacy journal: the same namespace, epoch and
@@ -12515,6 +12522,7 @@ impl AppConsensusEngine {
             30, // leader_timeout_secs (localnet default)
             transport,
             cw_app_storage_dir,
+            vote_ledger,
             requests_root_check,
             self.data_ready.clone(),
             session_host,

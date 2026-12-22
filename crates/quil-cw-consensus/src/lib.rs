@@ -51,6 +51,8 @@ pub mod adapters;
 pub mod engine_host;
 mod journal_context;
 mod nullify_receiver;
+/// Whether a seat signs at once when started, or passes the cold-start gate.
+pub mod vote_ledger;
 
 /// Channel-backed commonware-p2p `Sender`/`Receiver` bridging simplex's 3
 /// channels onto the node's `:8340` transport.

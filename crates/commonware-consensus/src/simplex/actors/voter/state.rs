@@ -132,6 +132,12 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<
     fallback_capped_turns: usize,
     // QUILIBRIUM: proposals refused since the last summary (`rejections.rs`).
     rejections: super::rejections::Rejections,
+    // QUILIBRIUM: the highest view we hold a certificate of, and a cold
+    // seat's gate (actors/cold.rs); `cold_wakeup` marks a timeout deadline
+    // that was the gate's check, not the round's.
+    certified: View,
+    cold: Option<crate::simplex::actors::cold::Gate>,
+    cold_wakeup: bool,
 
     current_view: Gauge,
     tracked_views: Gauge,
@@ -170,6 +176,9 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
             fallback_gap: None,
             fallback_capped_turns: 0,
             rejections: Default::default(),
+            certified: GENESIS_VIEW,
+            cold: None,
+            cold_wakeup: false,
             current_view,
             tracked_views,
             timeouts,
@@ -312,9 +321,64 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
         (self.view_span(view), self.last_finalized)
     }
 
+    /// QUILIBRIUM: gate this seat's votes as a cold start (actors/cold.rs).
+    pub(crate) fn set_cold(&mut self, gate: crate::simplex::actors::cold::Gate) {
+        self.cold = Some(gate);
+    }
+
+    /// QUILIBRIUM: whether the cold-start gate (if any) lets us sign in
+    /// `view`; checked before a round marks the vote as sent, so a refused
+    /// vote is built again once the gate allows it.
+    fn cold_allows(&mut self, view: View, nullify: bool) -> bool {
+        let certified = self.certified;
+        self.cold
+            .as_mut()
+            .is_none_or(|gate| gate.allows(certified, view, nullify))
+    }
+
+    /// QUILIBRIUM: we hold a certificate of `view`; `durable` for a
+    /// nullification or finalization, which the journal syncs in the
+    /// iteration that appends it (the cold gate settles on one above its
+    /// bound, see [Self::settle_cold]).
+    fn raise_certified(&mut self, view: View, durable: bool) {
+        self.certified = self.certified.max(view);
+        if durable {
+            if let Some(gate) = self.cold.as_mut() {
+                gate.durable_certificate(view);
+            }
+        }
+    }
+
+    /// QUILIBRIUM: the journal synced this iteration's appends: a released
+    /// cold gate with a certificate above its bound settles (actors/cold.rs).
+    pub(crate) fn settle_cold(&mut self) {
+        if let Some(gate) = self.cold.as_mut() {
+            gate.settle();
+        }
+    }
+
+    /// QUILIBRIUM: whether the last deadline from
+    /// [Self::next_timeout_deadline] was the cold gate's check, which times
+    /// out no view.
+    pub const fn cold_wakeup(&self) -> bool {
+        self.cold_wakeup
+    }
+
     /// Returns the deadline for the next timeout (leader, certification, or retry).
+    ///
+    /// QUILIBRIUM: while a cold gate is closed, its next check instead.
     pub fn next_timeout_deadline(&mut self) -> SystemTime {
         let now = self.context.current();
+        let certified = self.certified;
+        let view = self.view;
+        let check = self
+            .cold
+            .as_mut()
+            .and_then(|gate| gate.next_check(now, certified, view));
+        self.cold_wakeup = check.is_some();
+        if let Some(check) = check {
+            return check;
+        }
         let timeout_retry = self.timeout_retry;
         let round = self.create_round(self.view);
         round.next_timeout_deadline(now, timeout_retry)
@@ -326,7 +390,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
     /// nullify emission for `view`. Returns `None` if `view` is not the current view or if we
     /// have already broadcast a finalize vote for this view.
     pub fn construct_nullify(&mut self, view: View) -> Option<(bool, Nullify<S>)> {
-        if view != self.view {
+        if view != self.view || !self.cold_allows(view, true) {
             return None;
         }
         let is_retry = self.create_round(view).construct_nullify()?;
@@ -382,6 +446,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
         notarization: Notarization<S, D>,
     ) -> (bool, Option<S::PublicKey>) {
         let view = notarization.view();
+        self.raise_certified(view, false);
         // Do not advance to the next view until the certification passes
         self.set_leader(view.next(), Some(&notarization.certificate));
         let result = self.create_round(view).add_notarization(notarization);
@@ -400,6 +465,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
     /// the other considers invalid with no way to resolve the conflict).
     pub fn add_nullification(&mut self, nullification: Nullification<S>) -> bool {
         let view = nullification.view();
+        self.raise_certified(view, true);
         self.enter_view(view.next());
         self.set_leader(view.next(), Some(&nullification.certificate));
 
@@ -420,6 +486,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
         finalization: Finalization<S, D>,
     ) -> (bool, Option<S::PublicKey>) {
         let view = finalization.view();
+        self.raise_certified(view, true);
         if view > self.last_finalized {
             self.last_finalized = view;
 
@@ -443,6 +510,9 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
 
     /// Construct a notarize vote for this view when we're ready to sign.
     pub fn construct_notarize(&mut self, view: View) -> Option<Notarize<S, D>> {
+        if !self.cold_allows(view, false) {
+            return None;
+        }
         let candidate = self
             .views
             .get_mut(&view)
@@ -455,6 +525,9 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
 
     /// Construct a finalize vote if the round provides a candidate.
     pub fn construct_finalize(&mut self, view: View) -> Option<Finalize<S, D>> {
+        if !self.cold_allows(view, false) {
+            return None;
+        }
         let candidate = self
             .views
             .get_mut(&view)
@@ -556,7 +629,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: Diges
     pub fn try_propose(&mut self) -> Option<Context<D, S::PublicKey>> {
         // Perform fast checks before lookback
         let view = self.view;
-        if view == GENESIS_VIEW {
+        if view == GENESIS_VIEW || !self.cold_allows(view, false) {
             return None;
         }
         if !self

@@ -14,7 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use commonware_consensus::simplex::{
-    elector::RoundRobin, CertificateFanout, Config, Engine, Floor, ForwardingPolicy,
+    elector::RoundRobin, CertificateFanout, ColdStart, Config, Engine, Floor, ForwardingPolicy,
+    OnColdRelease, OnColdSettle,
 };
 use commonware_consensus::types::{Epoch, View, ViewDelta};
 use commonware_cryptography::Sha256;
@@ -68,6 +69,19 @@ pub struct GlobalEngineParams {
     /// application shard's gossip), set by [`Self::with_relaying_transport`];
     /// see [`Self::certificate_fanout`].
     relaying_transport: bool,
+    /// The seat's journal may lack votes it signed ([`Self::with_cold_start`]).
+    cold_start: Option<Option<OnColdRelease>>,
+    /// [`Self::cold_window`] if set ([`Self::with_cold_window`]).
+    cold_window: Option<Duration>,
+    /// The seat's vote ledger file: unset, beside a given journal
+    /// directory; `Some(None)`, none ([`Self::without_vote_ledger`]).
+    vote_ledger: Option<Option<std::path::PathBuf>>,
+    /// Clears the ledger's cold mark once the gate settles (set as the
+    /// ledger opens Cold).
+    cold_settle: Option<OnColdSettle>,
+    /// The release bound of a cold start this generation settled (set as
+    /// the ledger opens Fresh with one kept).
+    kept_cold: Option<u64>,
 }
 
 /// Which certified parents a leader can build on, in view numbers: the
@@ -126,6 +140,11 @@ impl GlobalEngineParams {
             thread_tag: None,
             late_finalizes: None,
             relaying_transport: false,
+            cold_start: None,
+            cold_window: None,
+            vote_ledger: None,
+            cold_settle: None,
+            kept_cold: None,
         }
     }
 
@@ -146,6 +165,46 @@ impl GlobalEngineParams {
     pub fn certificate_fanout(&self) -> Option<CertificateFanout> {
         self.relaying_transport
             .then(|| CertificateFanout::from_fetch_timeout(self.fetch_timeout))
+    }
+
+    /// The seat's journal may lack votes it signed (it moved hosts, or its
+    /// journal was lost or rolled back; [`crate::vote_ledger`] reads Cold):
+    /// it signs no vote for [`Self::cold_window`], then only above the views
+    /// other members' votes show. `on_release` observes where it released.
+    pub fn with_cold_start(mut self, on_release: Option<OnColdRelease>) -> Self {
+        self.cold_start = Some(on_release);
+        self
+    }
+
+    /// Keep the seat's vote ledger at `path`, beside its journals on the
+    /// same store, and start it through the cold-start gate unless the
+    /// ledger reads Fresh for [`Self::epoch`] (the session generation;
+    /// [`crate::vote_ledger::LedgerFile`]). Unset, a host given a journal
+    /// directory keeps it at [`vote_ledger_beside`] that directory.
+    pub fn with_vote_ledger(mut self, path: std::path::PathBuf) -> Self {
+        self.vote_ledger = Some(Some(path));
+        self
+    }
+
+    /// Keep no vote ledger: the seat starts without the cold-start gate
+    /// unless [`Self::with_cold_start`] sets it. For tests of other parts.
+    pub fn without_vote_ledger(mut self) -> Self {
+        self.vote_ledger = Some(None);
+        self
+    }
+
+    /// How long a cold seat signs nothing: every running member sends its
+    /// current vote within it (a view's certification wait, its retry, and
+    /// a fetch of the certificate that moves the member on).
+    pub fn cold_window(&self) -> Duration {
+        self.cold_window
+            .unwrap_or(self.certification_timeout + self.timeout_retry + self.fetch_timeout)
+    }
+
+    /// Override [`Self::cold_window`], as with production timeouts.
+    pub fn with_cold_window(mut self, window: Duration) -> Self {
+        self.cold_window = Some(window);
+        self
     }
 
     /// Override the leader timeout (seconds). Certification timeout is kept at
@@ -227,6 +286,11 @@ where
         .with_late_finalizes(params.late_finalizes.clone());
     let parent_fallback = params.parent_fallback.clone();
     let certificate_fanout = params.certificate_fanout();
+    let cold_start = params.cold_start.clone().map(|on_release| ColdStart {
+        window: params.cold_window(),
+        on_release,
+        on_settle: params.cold_settle.clone(),
+    });
 
     let cfg = Config {
         scheme,
@@ -262,6 +326,11 @@ where
         forwarding: ForwardingPolicy::Disabled,
     };
     let engine = Engine::new(context.child("engine"), cfg);
+    let engine = match (cold_start, params.kept_cold) {
+        (Some(cold), _) => engine.with_cold_start(cold),
+        (None, Some(bound)) => engine.with_kept_cold_start(View::new(bound)),
+        (None, None) => engine,
+    };
     match parent_fallback {
         Some(fallback) => engine.with_parent_fallback(Arc::new(EngineParentFallback(fallback))),
         None => engine,
@@ -395,15 +464,17 @@ pub const STOP_POLL: Duration = Duration::from_millis(250);
 pub const TEST_HANG: Duration = Duration::from_secs(120);
 
 /// Run until the engine ends (its outcome) or `shutdown` is set (`None`),
-/// reading the flag every [`STOP_POLL`].
+/// reading the flag every [`STOP_POLL`] and calling `beat` as often.
 async fn until_stopped<H: std::future::Future + Unpin>(
     handle: &mut H,
     shutdown: &AtomicBool,
+    beat: &mut (dyn FnMut() + Send),
 ) -> Option<H::Output> {
     loop {
         if shutdown.load(Ordering::Acquire) {
             return None;
         }
+        beat();
         tokio::select! {
             outcome = &mut *handle => return Some(outcome),
             _ = tokio::time::sleep(STOP_POLL) => {}
@@ -534,6 +605,8 @@ where
     let (s1, r1) = (ch1.sender, ch1.receiver);
     let (s2, r2) = (ch2.sender, ch2.receiver);
 
+    let mut params = params;
+    let mut ledger = open_vote_ledger(&mut params, storage_directory.as_deref());
     let shutdown = shutdown.unwrap_or_default();
     let registration = hosts.register(&shutdown);
     let thread_tag = params.thread_tag.clone();
@@ -585,7 +658,15 @@ where
             // in this runtime); on set, fall through and drop the engine
             // handle to stop this instance. The owner sets it, or
             // `stop_hosts` when the process stops.
-            let stopped = until_stopped(&mut handle, &shutdown).await;
+            let mut beat = || {
+                if let Some(ledger) = ledger.as_mut() {
+                    ledger.beat();
+                }
+            };
+            let stopped = until_stopped(&mut handle, &shutdown, &mut beat).await;
+            if let Some(ledger) = ledger.as_mut() {
+                ledger.stopped();
+            }
             if let Some(outcome) = stopped {
                 // The owner may ask for a stop while the engine is already
                 // returning: closing its inputs also ends the engine.
@@ -615,6 +696,143 @@ where
         outbound: out_rx,
         thread,
     }
+}
+
+/// A running seat's vote ledger: synced every half window, and as it stops;
+/// its cold mark cleared once the gate settles.
+struct RunningLedger {
+    file: crate::vote_ledger::LedgerFile,
+    partition: String,
+    /// The last sync failed (logged once, until one succeeds).
+    failing: bool,
+    /// The cold gate settled at this release bound and the ledger still
+    /// marks the seat cold.
+    settled: Arc<Mutex<Option<u64>>>,
+}
+
+impl RunningLedger {
+    fn beat(&mut self) {
+        self.write(false);
+    }
+
+    fn stopped(&mut self) {
+        self.write(true);
+    }
+
+    /// Clears the cold mark if the gate settled since, else syncs (`always`,
+    /// or once due).
+    fn write(&mut self, always: bool) {
+        let now = crate::vote_ledger::BootTime::now();
+        let bound = self
+            .settled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let synced = if let Some(bound) = bound {
+            let settled = self.file.settle(now, bound);
+            if settled.is_ok() {
+                tracing::info!(partition = %self.partition, ledger = %self.file.path().display(),
+                    bound, "vote ledger: the cold start settled, so a restart from this journal \
+                     votes at once, except at or below the bound");
+            } else {
+                // Retried at the next beat; until then a restart starts cold.
+                self.settled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(bound);
+            }
+            settled
+        } else if always {
+            self.file.sync(now)
+        } else {
+            self.file.beat(now)
+        };
+        self.logged(synced);
+    }
+
+    fn logged(&mut self, synced: std::io::Result<()>) {
+        match (synced, self.failing) {
+            (Err(error), false) => {
+                self.failing = true;
+                tracing::warn!(partition = %self.partition, ledger = %self.file.path().display(),
+                    %error, "vote ledger sync failed: a restart of this seat will start cold \
+                    (no vote for the cold window); check the store's disk");
+            }
+            (Ok(()), true) => {
+                self.failing = false;
+                tracing::info!(partition = %self.partition, ledger = %self.file.path().display(),
+                    "vote ledger sync recovered");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where a host keeps the vote ledger of the journal in `directory`: beside
+/// it on the same store, so the ledger moves with its journal.
+pub fn vote_ledger_beside(directory: &std::path::Path) -> std::path::PathBuf {
+    directory.with_extension("vote-ledger")
+}
+
+/// Reads the seat's vote ledger (beside its journal unless `params` names
+/// one or none: [`GlobalEngineParams::with_vote_ledger`]), starts the seat
+/// through the cold-start gate unless it reads Fresh, and logs the start.
+fn open_vote_ledger(
+    params: &mut GlobalEngineParams,
+    journal: Option<&std::path::Path>,
+) -> Option<RunningLedger> {
+    use crate::vote_ledger::{BootTime, LedgerFile, Reason, Start};
+    let path = match &params.vote_ledger {
+        Some(path) => path.clone()?,
+        None => match journal {
+            Some(journal) => vote_ledger_beside(journal),
+            None => {
+                tracing::info!(partition = %params.partition, generation = params.epoch,
+                    "seat has no journal store: its votes do not survive a restart, so it \
+                     keeps no vote ledger and signs at once");
+                return None;
+            }
+        },
+    };
+    let window = params.cold_window();
+    let (start, reason, file) = match journal {
+        Some(journal) => LedgerFile::open(&path, journal, params.epoch, BootTime::now(), window),
+        None => (Start::Cold, Reason::NoJournal, None),
+    };
+    match start {
+        Start::Fresh => {
+            let kept = file.as_ref().and_then(|file| file.kept());
+            tracing::info!(partition = %params.partition, generation = params.epoch,
+                reason = reason.text(), ledger = %path.display(), kept_bound = kept,
+                "seat starts voting at once: its journal holds every vote it signed (above a \
+                 kept bound, if any: a cold start of it settled there)");
+            params.kept_cold = kept;
+        }
+        Start::Cold => {
+            tracing::info!(partition = %params.partition, generation = params.epoch,
+                reason = reason.text(), ledger = %path.display(),
+                window_ms = window.as_millis() as u64,
+                "seat starts cold: its journal may lack votes it signed, so it signs no vote \
+                 for the window, then only above the views other members' votes show; \
+                 expected wait: the window");
+            if params.cold_start.is_none() {
+                params.cold_start = Some(None);
+            }
+        }
+    }
+    let settled = Arc::new(Mutex::new(None));
+    if start == Start::Cold && file.is_some() {
+        let flag = settled.clone();
+        params.cold_settle = Some(Arc::new(move |_: View, bound: View| {
+            *flag.lock().unwrap_or_else(PoisonError::into_inner) = Some(bound.get());
+        }));
+    }
+    file.map(|file| RunningLedger {
+        file,
+        partition: params.partition.clone(),
+        failing: false,
+        settled,
+    })
 }
 
 /// Runtime blob header: magic, runtime version, blob version.
@@ -839,7 +1057,8 @@ mod host_registry_tests {
         let (tx, reports) = mpsc::channel();
         let probe = Arc::new(TagProbe(Mutex::new(tx)));
         let mut params =
-            GlobalEngineParams::new("tag", 1, crate::adapters::digest_from_identity([0; 32]));
+            GlobalEngineParams::new("tag", 1, crate::adapters::digest_from_identity([0; 32]))
+                .without_vote_ledger();
         params.thread_tag = Some(Arc::new(|| TAGGED.with(|tagged| tagged.set(true))));
         let handle = spawn_host_in(
             hosts,
@@ -917,7 +1136,8 @@ mod host_registry_tests {
                 "registry",
                 1,
                 crate::adapters::digest_from_identity([0; 32]),
-            ),
+            )
+            .without_vote_ledger(),
             Some(directory.0.clone()),
             None,
         );
@@ -968,7 +1188,8 @@ mod host_registry_tests {
         });
         let started = tokio::time::Instant::now();
         let mut engine = std::future::pending::<()>();
-        let stopped = tokio::time::timeout(HANG, until_stopped(&mut engine, &shutdown)).await;
+        let stopped =
+            tokio::time::timeout(HANG, until_stopped(&mut engine, &shutdown, &mut || {})).await;
         assert_eq!(stopped, Ok(None), "the host never read its stop flag");
         let read = started.elapsed().saturating_sub(stop_at);
         assert!(

@@ -6354,6 +6354,7 @@ dependencies = [
  "futures",
  "governor",
  "hex 0.4.3",
+ "libc",
  "quil-crypto",
  "quil-types",
  "rand 0.8.5",
