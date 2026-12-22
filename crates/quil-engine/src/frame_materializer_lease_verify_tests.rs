@@ -376,3 +376,6 @@ mod gate_tests;
 
 #[path = "frame_materializer_lease_refused_tests.rs"]
 mod refused_tests;
+
+#[path = "frame_materializer_lease_unit_tests.rs"]
+mod unit_tests;

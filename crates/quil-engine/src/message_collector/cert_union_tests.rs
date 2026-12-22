@@ -554,6 +554,28 @@ fn sca_a_bundle_of_one_shards_frames_and_other_requests_is_taken_apart() {
     }
 }
 
+/// T15 (iii): a header that is its bundle's only request is held as it came,
+/// not taken apart, also beside an empty entry, which is no request.
+#[test]
+fn sca_a_lone_header_is_not_taken_apart() {
+    for empty_entry in [false, true] {
+        let (shard, mc, _, _) = one_shard(true);
+        let mut lone =
+            CanonicalMessageBundle::from_canonical_bytes(&shard.copy(&[0, 1, 2, 3, 4])).unwrap();
+        if empty_entry {
+            lone.requests.push(None);
+        }
+        let raw = lone.to_canonical_bytes().unwrap();
+        assert_eq!(submit(&mc, raw.clone()), SubmitOutcome::Accepted);
+        assert_eq!(
+            mc.union.log.lock().unwrap().counts.bundles_split,
+            0,
+            "LONE HEADER SPLIT: empty entry {empty_entry}"
+        );
+        assert_eq!(mc.collect_for_rank(RANK), vec![raw]);
+    }
+}
+
 /// A forged frame ends a bundle: nothing after it costs a verification, and the
 /// real frames come in on their own.
 #[test]
