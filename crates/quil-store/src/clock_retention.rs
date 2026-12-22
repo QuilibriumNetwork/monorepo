@@ -673,7 +673,8 @@ mod tests {
     /// store keeps bodies (from the boundary up, or everywhere without one)
     /// by every writer: whole-frame reads and the head do not see it, header
     /// reads do, and the whole frame replaces it. Below the boundary it is
-    /// the frame's record. A frame with no requests is whole as it is.
+    /// the frame's record. A frame with no requests is whole as it is. The
+    /// store calls say when they kept no more than the header.
     #[test]
     fn a_header_without_its_kept_body_is_kept_apart() {
         let dir = tempfile::tempdir().unwrap();
@@ -683,7 +684,11 @@ mod tests {
         }
         let apart = |s: &RocksClockStore, n: u64| s.header_apart_key(n).unwrap().is_some();
 
-        s.put_global_frame(&bare(12), None).unwrap();
+        let header_only = |stored| matches!(stored, Err(crate::StoreFrameError::HeaderOnly));
+        assert!(
+            header_only(s.put_global_frame(&bare(12), None)),
+            "header_only_put_reported_as_stored"
+        );
         assert!(s.get_global_frame(12).is_err(), "no boundary: kept apart");
         assert_eq!(
             s.get_global_frame_header(12).unwrap(),
@@ -721,13 +726,16 @@ mod tests {
             s.prune_global_frame_requests(6).unwrap().retained_from,
             Some(7)
         );
-        s.fill_global_frame(&bare(8)).unwrap();
+        assert!(
+            header_only(s.fill_global_frame(&bare(8))),
+            "header_only_fill_reported_as_stored"
+        );
         assert!(s.get_global_frame(8).is_err(), "above the boundary: apart");
         assert_eq!(
             s.get_global_frame_header(8).unwrap(),
             bare(8).header.unwrap()
         );
-        s.put_global_frame(&bare(9), None).unwrap();
+        assert!(header_only(s.put_global_frame(&bare(9), None)));
         assert_eq!(
             s.get_global_frame(9).unwrap(),
             committed(9),

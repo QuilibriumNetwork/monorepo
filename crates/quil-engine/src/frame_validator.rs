@@ -619,7 +619,9 @@ impl FramePipeline {
         }
 
         // 4. Store
-        self.clock_store.put_global_frame(&frame, None)?;
+        self.clock_store
+            .put_global_frame(&frame, None)
+            .map_err(quil_store::StoreFrameError::into_failure)?;
 
         info!(frame = frame_number, "stored frame");
         Ok(frame_number)

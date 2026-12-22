@@ -549,7 +549,7 @@ impl HistoricalCommittees {
                 if n >= head {
                     break;
                 }
-                self.clock_store.put_global_frame(&frame, None)?;
+                quil_store::header_is_enough(self.clock_store.put_global_frame(&frame, None))?;
                 kept += 1;
             }
             self.anchor_warnings.lock().unwrap().recovered(number);

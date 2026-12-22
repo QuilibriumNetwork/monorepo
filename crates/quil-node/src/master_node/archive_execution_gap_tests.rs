@@ -14,9 +14,9 @@ use quil_types::proto::global::{
 use super::{
     archive_gap_window, backfill_awaited_records, backfill_execution_gaps,
     canonical_atomic_attempts, executed_record_gaps, execution_record_gaps,
-    fh_r1_tests::{frame_carrying, single, Rig},
-    gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill, RecordWait,
-    UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK,
+    fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
+    gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill, run_state_jump,
+    RecordWait, UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK, STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -77,6 +77,43 @@ impl quil_rpc::FrameLookup for WrongPeer {
         let mut wrong = frame(number);
         wrong.header.as_mut().unwrap().output[9] ^= 1;
         Ok(wrong)
+    }
+}
+
+/// Frame `number` whole, its header committing to its requests.
+fn committed(number: u64) -> GlobalFrame {
+    let mut frame = frame(number);
+    let header = frame.header.as_mut().unwrap();
+    header.requests_root = vec![7; 64];
+    header.prover_tree_commitment = vec![0; 32];
+    frame.requests = vec![quil_types::proto::global::MessageBundle {
+        timestamp: 1,
+        ..Default::default()
+    }];
+    frame
+}
+
+/// The same frame without the requests its header commits to.
+fn bare(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    frame.requests.clear();
+    frame
+}
+
+/// The head of a [`Shaped`] peer: far enough above an empty store to jump to.
+const SHAPED_HEAD: u64 = 5_000;
+
+/// A peer archive that serves `0`'s frame at every height, and the count of
+/// those it served.
+struct Shaped(fn(u64) -> GlobalFrame, Arc<AtomicUsize>);
+
+impl quil_rpc::FrameLookup for Shaped {
+    fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+        self.get_frame(SHAPED_HEAD)
+    }
+    fn get_frame(&self, number: u64) -> Result<GlobalFrame, String> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok((self.0)(number))
     }
 }
 
@@ -1076,4 +1113,138 @@ async fn a_parked_anchor_that_does_not_read_stops_nothing() {
         matches!(held, Ok(false)),
         "parked_anchor_stops_the_node: {held:?}"
     );
+}
+
+/// A pool of peers serving `shapes`, asked in that order, and what each served.
+async fn shaped_pool(
+    shapes: &[fn(u64) -> GlobalFrame],
+) -> (Arc<quil_rpc::ArchiveEndpointPool>, Vec<Arc<AtomicUsize>>) {
+    let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
+        std::time::Duration::from_secs(60),
+    ));
+    let mut served = Vec::new();
+    for shape in shapes {
+        let count = Arc::new(AtomicUsize::new(0));
+        pool.add(serve(Shaped(*shape, count.clone())).await).await;
+        served.push(count);
+    }
+    (pool, served)
+}
+
+// A frame that arrives without the requests its header commits to is no
+// record: the hole stays, and the next peer is asked for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_without_its_requests_is_asked_of_another_peer() {
+    let mut archive = Archive::new(40, (1..10).chain(20..=60));
+    let (pool, served) = shaped_pool(&[bare, committed]).await;
+    archive.pool = pool;
+    archive.awaited_pass(12, &mut None).await;
+    assert!(served[0].load(Ordering::SeqCst) > 0, "setup: not asked");
+    for number in 12..20 {
+        assert_eq!(
+            archive.clock.get_global_frame(number).ok(),
+            Some(committed(number)),
+            "header_only_record_counted_as_filled at {number}"
+        );
+    }
+}
+
+// Every peer serves the frame without its requests: the pass ends after its
+// rounds, one line says why, and the hole waits for a later pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_every_peer_serves_without_its_requests_ends_the_pass() {
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    let mut archive = Archive::new(40, (1..10).chain(20..=60));
+    let (pool, served) = shaped_pool(&[bare, bare]).await;
+    archive.pool = pool;
+    let mut unserved = None;
+    archive.awaited_pass(12, &mut unserved).await;
+    let asked: usize = served.iter().map(|n| n.load(Ordering::SeqCst)).sum();
+    assert_eq!(asked, 4, "bare_record_rounds: one ask of the top hole each");
+    assert!((10..20).all(|n| !archive.holds(n)));
+    let left = unserved.as_ref().expect("the record is unserved");
+    assert_eq!((left.frame, left.wait), (19, 2 * RUNTIME_GAP_CHECK));
+    let lines = logs.lines_with("record-only backfill: store failed; retrying");
+    assert_eq!(lines.len(), 1, "bare_record_lines: {lines:?}");
+    assert!(lines[0].contains("without the requests"), "{lines:?}");
+
+    // Asked for again only once its wait is over.
+    archive.awaited_pass(12, &mut unserved).await;
+    let again: usize = served.iter().map(|n| n.load(Ordering::SeqCst)).sum();
+    assert_eq!(again, asked, "asked_early");
+}
+
+/// A regular node's state jump on an empty store from `pool`: the store and
+/// the frame it jumped to.
+async fn state_jump(
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    retry: bool,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+    let jumped = run_state_jump(
+        pool,
+        quil_p2p::generate_falcon_signing_key(),
+        clock.clone(),
+        Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+        Arc::new(quil_store::RocksShardsStore::new(db.inner())),
+        Arc::new(|_: &GlobalFrame| true),
+        Arc::new(quil_execution::SharedProverRegistry::new()),
+        open_crdt(&db),
+        false,
+        false,
+        retry,
+        cancel,
+    )
+    .await;
+    (clock, jumped)
+}
+
+// The cursor may only pass a head whose record is held: a head without its
+// requests is no record, so the jump takes the next peer's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_takes_a_whole_head_from_another_peer() {
+    let (pool, served) = shaped_pool(&[bare, committed]).await;
+    let (clock, jumped) = state_jump(pool, false, Default::default()).await;
+    assert!(served[0].load(Ordering::SeqCst) > 0, "setup: not asked");
+    assert_eq!(jumped, Some(SHAPED_HEAD));
+    assert_eq!(
+        clock.get_global_frame(SHAPED_HEAD).ok(),
+        Some(committed(SHAPED_HEAD)),
+        "jumped_to_a_head_without_its_requests"
+    );
+}
+
+// With no other peer the jump does not complete: the cursor stays, one line
+// says why however many passes follow, and each waits out the backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_keeps_the_cursor_while_no_peer_serves_a_whole_head() {
+    const PASSES: usize = 3;
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    let (pool, served) = shaped_pool(&[bare]).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (asked, stop) = (served[0].clone(), cancel.clone());
+    let started = std::time::Instant::now();
+    tokio::spawn(async move {
+        while asked.load(Ordering::SeqCst) < PASSES {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+    });
+    let (clock, jumped) = state_jump(pool, true, cancel).await;
+    assert_eq!(
+        (jumped, clock.get_global_materialized_cursor()),
+        (None, None),
+        "cursor_advanced_past_a_head_without_its_requests"
+    );
+    assert!(
+        started.elapsed() >= STATE_JUMP_RETRY_BACKOFF * (PASSES as u32 - 1),
+        "state_jump_spins: {PASSES} passes in {:?}",
+        started.elapsed()
+    );
+    let lines = logs.lines_with("state-jump: peer head arrived without the requests");
+    assert_eq!(lines.len(), 1, "state_jump_says_why_once: {lines:?}");
 }

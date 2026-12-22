@@ -240,7 +240,7 @@ fn state_frame(
 }
 
 /// The state `db` holds.
-fn open_crdt(db: &Arc<quil_store::RocksDb>) -> Arc<quil_hypergraph::HypergraphCrdt> {
+pub(super) fn open_crdt(db: &Arc<quil_store::RocksDb>) -> Arc<quil_hypergraph::HypergraphCrdt> {
     let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
         Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
         Arc::new(quil_tries::ShaInclusionProver),
