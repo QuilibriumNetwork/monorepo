@@ -1357,9 +1357,6 @@ impl FrameMaterializer {
                     routed.push((address, bytes));
                 }
             }
-            if LEADER_TRIAL.with(std::cell::Cell::get) {
-                note_leader_trial(&self.execution_manager, frame_number, &routed);
-            }
             self.execution_manager
                 .preverify_global_bundles(frame_number, &routed);
         }
@@ -3855,55 +3852,6 @@ fn bundle_deploy_base_domain(bundle: &quil_types::proto::global::MessageBundle) 
         }
     }
     None
-}
-
-thread_local! {
-    /// Set while this thread runs a GLOBAL leader's proposal trial, under
-    /// the execution lease ([`leader_trial`]).
-    static LEADER_TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Leader trials that met a confidential proof this node had not verified,
-/// since this process started.
-pub static LEADER_TRIAL_UNCACHED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Marks this thread's GLOBAL proposal trial until dropped.
-#[must_use]
-pub(crate) struct LeaderTrial(bool);
-
-impl Drop for LeaderTrial {
-    fn drop(&mut self) {
-        LEADER_TRIAL.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Mark this thread's GLOBAL proposal trial: one that verifies a proof
-/// warns ([`note_leader_trial`]).
-pub(crate) fn leader_trial() -> LeaderTrial {
-    LeaderTrial(LEADER_TRIAL.with(|cell| cell.replace(true)))
-}
-
-/// Backstop of the leader's selection: a proposal trial about to verify a
-/// confidential proof under the lease (its verdict left the cache after
-/// selection) warns and counts.
-fn note_leader_trial(
-    exec: &Arc<quil_execution::ExecutionEngineManager>,
-    frame_number: u64,
-    routed: &[(Vec<u8>, Vec<u8>)],
-) {
-    use quil_execution::manager::{ConfidentialStanding, ExecutingFrame};
-    let standing = exec.confidential_standing_for(ExecutingFrame::Global(frame_number), routed);
-    if let ConfidentialStanding::Uncached(operations) = standing {
-        let total = LEADER_TRIAL_UNCACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        tracing::warn!(
-            frame = frame_number,
-            operations = operations.len(),
-            total,
-            check = "no action if rare: a verdict left the cache between selection and trial; report repeats",
-            "GLOBAL leader trial verified an uncached proof under the lease"
-        );
-    }
 }
 
 /// The venue GLOBAL frame `frame_number` executes collected message `raw`

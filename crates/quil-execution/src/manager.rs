@@ -331,9 +331,14 @@ pub struct CachedOnlyScope {
 pub enum ConfidentialStanding {
     /// It carries none the token suite verifies.
     Clear,
-    /// Every one is cached accepted, or execution refuses it before its
-    /// proof: executing it verifies nothing.
+    /// Every one has its verdict here, none rejected: executing it verifies
+    /// nothing, whatever state it executes on.
     Cached,
+    /// None is uncached for current state, but one without a verdict here is
+    /// refused by that state before its proof (its application not deployed
+    /// here included): executing it now verifies nothing, but after an
+    /// operation that lifts the refusal, in the same frame too, it verifies.
+    Refused,
     /// One is cached as rejected: no frame executes it on any node of this
     /// policy.
     Rejected,
@@ -864,9 +869,20 @@ impl ExecutionEngineManager {
                 })
                 .cloned()
                 .collect();
+            // An application without an engine here may be a token an earlier
+            // operation of the same frame deploys.
+            let undeployed = bundles.iter().any(|(address, bytes)| {
+                address.len() >= 32
+                    && self.select_engine(address).is_err()
+                    && Self::confidential_operation_count(address, bytes) > 0
+            });
             let operations = TokenExecutionEngine::confidential_operations(&routed);
             if operations.is_empty() {
-                return ConfidentialStanding::Clear;
+                return if undeployed {
+                    ConfidentialStanding::Refused
+                } else {
+                    ConfidentialStanding::Clear
+                };
             }
             let policy = match self.engines.read() {
                 Ok(engines) => engines
@@ -891,10 +907,16 @@ impl ExecutionEngineManager {
             };
             let uncached =
                 TokenExecutionEngine::unverified_operation_estimates(&policy, &routed, &refused);
-            if uncached.is_empty() {
-                ConfidentialStanding::Cached
-            } else {
+            if !uncached.is_empty() {
                 ConfidentialStanding::Uncached(uncached)
+            } else if undeployed
+                || operations
+                    .iter()
+                    .any(|(address, bytes, tp)| !policy.verdict_cached(address, bytes, *tp))
+            {
+                ConfidentialStanding::Refused
+            } else {
+                ConfidentialStanding::Cached
             }
         }
         #[cfg(not(feature = "native-proof"))]
@@ -1435,7 +1457,9 @@ impl ExecutionEngineManager {
     /// from GLOBAL state alone (`commit_apply::refused_before_proof`), as
     /// the venue does before the proof. A frame reading a store that gains
     /// what refused it (a source still syncing, a root an earlier operation
-    /// of the frame publishes) verifies it when it executes, as before.
+    /// of the frame publishes) verifies it when it executes: what this
+    /// refuses has no verdict, and a leader holds it
+    /// ([`ConfidentialStanding::Refused`]).
     #[cfg(feature = "native-proof")]
     fn proof_refused(
         &self,

@@ -3,8 +3,9 @@
 //! it in the frame lifts the refusal, and its sender chooses what comes
 //! before it.
 use super::*;
-use crate::global_proof_lane::GlobalProofLane;
-use crate::leader_provider::ConfidentialGate;
+use crate::global_proof_lane::{GlobalProofLane, LaneVerdict};
+use crate::leader_provider::{ConfidentialGate, REFUSED_HERE};
+use quil_execution::manager::NOT_VERIFIED_HERE_YET;
 use quil_execution::token_intrinsic::{config, constants, conversions, materialize};
 use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
 
@@ -236,6 +237,127 @@ fn a_mint_on_a_token_not_deployed_yet_is_held() {
     );
 }
 
+/// An honest pair rides in two frames: once a frame deployed the token, the
+/// mint held until then is offered to the lane, verified there and carried.
+#[test]
+fn a_held_mint_is_verified_and_rides_once_its_token_is_deployed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    let pair = Pair::new();
+    let rig = pair.rig(held_worker(dir.path()));
+    let lane = GlobalProofLane::new(1, false);
+    let [deploy, mint] = pair.bundles(&rig);
+    let mint = canonical(&mint);
+    assert_eq!(
+        gate(&rig, &lane, &mint),
+        ConfidentialGate::Hold(REFUSED_HERE),
+        "held under its own reason before the deployment"
+    );
+    let mut frame = state_frame(&rig.source, 1, 41, rig.genesis);
+    frame.requests.push(deploy);
+    body_root(&mut frame);
+    assert_eq!(rig.source.materialize(&frame).unwrap().processed, 1);
+    assert_eq!(
+        gate(&rig, &lane, &mint),
+        ConfidentialGate::Hold(NOT_VERIFIED_HERE_YET),
+        "NEVER VERIFIED: state stopped refusing the mint and it is not uncached"
+    );
+    assert!(
+        lane.pending(&crate::admission_verify::digest(&mint)),
+        "NEVER VERIFIED: the mint was not offered to the lane"
+    );
+    assert!(lane.run_one(), "the lane verified it");
+    assert!(dir.path().join("started").exists(), "the worker was asked");
+    // Progress: its settlement margin passes.
+    let begun = Instant::now();
+    while gate(&rig, &lane, &mint) != ConfidentialGate::Proceed {
+        assert!(
+            begun.elapsed() < PROGRESS_LIMIT,
+            "NEVER RIDES: a verified mint on a deployed token stays held"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Liveness: a leader whose mempool holds only operations it may not carry,
+/// one refused by state and one unverified, still proposes.
+#[test]
+fn a_leader_holding_only_refused_and_unverified_operations_proposes() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = Pair::new();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let fixture =
+        token_fixture_seeded(signer.public_key(), Some(held_worker(dir.path())), |crdt| {
+            legacy_coin(Some(crdt));
+            pair.mint.seed(crdt);
+        });
+    let rig = Rig::over(signer, fixture);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let genesis = rig.clock.get_global_clock_frame(0).unwrap();
+    let root: [u8; 32] = genesis
+        .header
+        .unwrap()
+        .prover_tree_commitment
+        .try_into()
+        .unwrap();
+    let mint = pair.mint.bundle(&rig.source.hypergraph, root);
+    assert!(rig.collector.add_message(1, canonical(&mint)));
+    assert!(rig.collector.add_message(1, raw(shield())));
+    let (_, proposed) = propose(&rig, &parent, dir.path());
+    assert_eq!(
+        proposed.map(|messages| messages.len()),
+        Ok(0),
+        "NO PROPOSAL: the leader must propose without what it holds"
+    );
+    assert!(
+        !dir.path().join("started").exists(),
+        "the worker was asked during the proposal"
+    );
+}
+
+/// The proposal's own trial verifies nothing either: a message whose
+/// verdict is gone by then is left out, wherever it stands, and the rest
+/// rides.
+#[test]
+fn a_proposal_trial_leaves_out_what_it_cannot_verify() {
+    for unverified_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Pair::new();
+        let signer = Arc::new(quil_crypto::FalconSigner::generate());
+        let fixture =
+            token_fixture_seeded(signer.public_key(), Some(held_worker(dir.path())), |crdt| {
+                legacy_coin(Some(crdt));
+                pair.deploy.seed(crdt);
+                pair.mint.seed(crdt);
+            });
+        let rig = Rig::over(signer, fixture);
+        let parent = rig.deploy();
+        rig.put(&parent);
+        let deploy = canonical(&pair.bundles(&rig)[0]);
+        let unverified = raw(shield());
+        rig.leader.carry_ungated(&unverified);
+        let messages = if unverified_first {
+            [unverified, deploy.clone()]
+        } else {
+            [deploy.clone(), unverified]
+        };
+        for message in messages {
+            assert!(rig.collector.add_message(1, message));
+        }
+        let (_, proposed) = propose(&rig, &parent, dir.path());
+        assert!(
+            !dir.path().join("started").exists(),
+            "TRIAL VERIFIED UNDER THE LEASE: the worker was asked (unverified first: {unverified_first})"
+        );
+        assert!(
+            proposed.as_ref() == Ok(&vec![deploy]),
+            "TRIAL KEPT THE WRONG MESSAGES: {:?} carried (unverified first: {unverified_first})",
+            proposed.map(|messages| messages.len())
+        );
+    }
+}
+
 /// The gate: an operation of a deployed application that state refuses
 /// before its proof (a shield of a coin not held here) is held, not carried
 /// as if its verdict were cached.
@@ -255,8 +377,48 @@ fn a_shield_of_a_coin_not_held_here_is_held() {
         matches!(gated, ConfidentialGate::Hold(_)),
         "REFUSED RODE: the leader carried an unverified proof state refuses for now: {gated:?}"
     );
+    let digest = crate::admission_verify::digest(&message);
     assert!(
-        !lane.pending(&crate::admission_verify::digest(&message)),
+        !lane.pending(&digest),
         "nothing is queued while state refuses it"
     );
+    legacy_coin(Some(&rig.source.hypergraph));
+    assert_eq!(
+        gate(&rig, &lane, &message),
+        ConfidentialGate::Hold(NOT_VERIFIED_HERE_YET),
+        "state holds the coin now: the proof is unverified, not refused"
+    );
+    assert!(lane.pending(&digest), "it goes to the lane as any other");
+}
+
+/// A turn that finds state refusing the operation is no verdict: nothing is
+/// accepted, and it verifies once state stops refusing it.
+#[test]
+fn a_turn_on_an_operation_state_refuses_settles_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let worker = held_worker(dir.path());
+    let rig = Rig::over(
+        signer.clone(),
+        token_fixture_seeded(signer.public_key(), Some(worker), |_| {}),
+    );
+    let message = raw(shield());
+    let (operations, job) = crate::global_proof_lane::verification_job(
+        &rig.source.execution_manager,
+        &APPLICATION,
+        &message,
+        2,
+    )
+    .unwrap();
+    assert_eq!(operations, 1);
+    assert_eq!(
+        job(),
+        LaneVerdict::Refused,
+        "REFUSAL ACCEPTED: the lane took a refusal by state for a verdict"
+    );
+    assert!(!dir.path().join("started").exists(), "nothing was verified");
+    legacy_coin(Some(&rig.source.hypergraph));
+    assert_eq!(job(), LaneVerdict::Accepted);
+    assert!(dir.path().join("started").exists(), "the worker judged it");
 }

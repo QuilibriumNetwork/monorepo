@@ -108,6 +108,10 @@ struct RejectedMessages {
     /// ([`GlobalLeaderProvider::hold_unverifiable`]).
     #[cfg(test)]
     staged: std::collections::HashMap<[u8; 32], Option<String>>,
+    /// Messages a test carries past the confidential gate
+    /// ([`GlobalLeaderProvider::carry_ungated`]).
+    #[cfg(test)]
+    ungated: std::collections::HashSet<[u8; 32]>,
 }
 
 /// GLOBAL frames a seal copy's refusal stands while the sources of the seals
@@ -219,6 +223,11 @@ pub(crate) const NO_VERIFIER: &str = "no confidential proof verifier on this arc
 /// Held-message bucket: the proof worker failed this message's proofs
 /// [`crate::global_proof_lane::MAX_FAILURES`] times.
 pub(crate) const RELEASED_HERE: &str = "confidential proof released here";
+/// Held-message bucket: current state refuses this message's confidential
+/// operation before its proof. Once state stops, the proof lane verifies it;
+/// until then it is held as long as the mempool keeps any message.
+pub(crate) const REFUSED_HERE: &str =
+    "confidential operation refused by current state before its proof";
 
 /// What a leader does with a GLOBAL message's confidential proofs
 /// ([`GlobalLeaderProvider::confidential_gate`]).
@@ -968,6 +977,14 @@ impl GlobalLeaderProvider {
         self.rejected.lock().unwrap().staged.insert(hash, staged);
     }
 
+    /// Carry `raw` past the confidential gate, as one whose verdict leaves
+    /// the cache after the gate read it.
+    #[cfg(test)]
+    pub(crate) fn carry_ungated(&self, raw: &[u8]) {
+        let hash = <[u8; 32]>::from(Sha256::digest(raw));
+        self.rejected.lock().unwrap().ungated.insert(hash);
+    }
+
     /// How many messages were dropped on a remembered refusal.
     #[cfg(test)]
     pub(crate) fn refusals_reused(&self) -> usize {
@@ -1184,6 +1201,16 @@ impl GlobalLeaderProvider {
         frame_number: u64,
         raw: &[u8],
     ) -> ConfidentialGate {
+        #[cfg(test)]
+        if self
+            .rejected
+            .lock()
+            .unwrap()
+            .ungated
+            .contains(&<[u8; 32]>::from(Sha256::digest(raw)))
+        {
+            return ConfidentialGate::Proceed;
+        }
         self.confidential_gate_with(self.proof_lane.as_ref(), validator, frame_number, raw)
     }
 
@@ -1213,6 +1240,8 @@ impl GlobalLeaderProvider {
             ConfidentialStanding::Clear => ConfidentialGate::Proceed,
             ConfidentialStanding::NoVerifier => ConfidentialGate::Hold(NO_VERIFIER),
             ConfidentialStanding::Rejected => ConfidentialGate::Refuse,
+            // A message before it in the frame could lift the refusal.
+            ConfidentialStanding::Refused => ConfidentialGate::Hold(REFUSED_HERE),
             _ if lane.is_some_and(|lane| lane.released(&digest)) => {
                 ConfidentialGate::Hold(RELEASED_HERE)
             }

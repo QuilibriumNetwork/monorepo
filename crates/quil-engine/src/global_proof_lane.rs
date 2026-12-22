@@ -85,6 +85,9 @@ pub enum LaneVerdict {
     Failed,
     /// No worker slot came free.
     Busy,
+    /// Current state refuses it before its proof: nothing was verified, and
+    /// it is offered again once state stops refusing it.
+    Refused,
 }
 
 pub type LaneJob = Arc<dyn Fn() -> LaneVerdict + Send + Sync>;
@@ -184,6 +187,8 @@ pub struct LaneStats {
     pub accepted: usize,
     pub rejected: usize,
     pub failed: usize,
+    /// Turns that ended with current state refusing the operation.
+    pub refused_by_state: usize,
     /// Turns that found no worker slot (requeued).
     pub busy: usize,
     /// Entries whose busy wait ended with a verdict.
@@ -604,6 +609,10 @@ impl GlobalProofLane {
                     }
                 }
             }
+            LaneVerdict::Refused => {
+                state.window.refused_by_state += 1;
+                state.turned.remove(&digest);
+            }
             LaneVerdict::Failed | LaneVerdict::Busy => {
                 let failures = if verdict == LaneVerdict::Failed {
                     state.window.failed += 1;
@@ -906,6 +915,7 @@ impl GlobalProofLane {
             accepted = w.accepted,
             rejected = w.rejected,
             failed = w.failed,
+            refused_by_state = w.refused_by_state,
             busy = w.busy,
             busy_ended = w.busy_ended,
             busy_wait_max_secs = w.busy_wait_max_secs,
@@ -973,6 +983,7 @@ pub fn verification_job(
         match exec.confidential_standing_for(executing, &pair) {
             ConfidentialStanding::Clear | ConfidentialStanding::Cached => LaneVerdict::Accepted,
             ConfidentialStanding::Rejected => LaneVerdict::Rejected,
+            ConfidentialStanding::Refused => LaneVerdict::Refused,
             ConfidentialStanding::Uncached(_) if counts.busy > 0 => LaneVerdict::Busy,
             ConfidentialStanding::Uncached(_) | ConfidentialStanding::NoVerifier => {
                 LaneVerdict::Failed
@@ -1018,7 +1029,11 @@ pub fn offer_arrival(
         ConfidentialStanding::Uncached(_) => {
             offer_message(global(), exec, &address, raw, frame, sender)
         }
-        _ => None,
+        ConfidentialStanding::Clear
+        | ConfidentialStanding::Cached
+        | ConfidentialStanding::Refused
+        | ConfidentialStanding::Rejected
+        | ConfidentialStanding::NoVerifier => None,
     }
 }
 

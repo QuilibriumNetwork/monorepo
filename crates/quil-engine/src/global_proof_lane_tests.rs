@@ -209,6 +209,41 @@ fn three_worker_failures_release_a_digest() {
     assert_eq!(count.load(Ordering::SeqCst), 3);
 }
 
+/// A turn that ends with state refusing the operation judged nothing: the
+/// digest is not held or retained, its prover is not demoted, and it queues
+/// again when offered. Fails with "REFUSAL SPENT ITS TURN" when it does not.
+#[test]
+fn a_turn_refused_by_state_can_be_offered_again() {
+    let lane = GlobalProofLane::new(3, false);
+    let raw = b"a GLOBAL bundle state refuses for now".to_vec();
+    let d = digest(&raw);
+    let count = Arc::new(AtomicUsize::new(0));
+    let offer = |verdict| {
+        lane.offer(
+            d,
+            raw.len(),
+            1,
+            counting(&count, verdict),
+            Sender::Prover(vec![7; 32]),
+        )
+    };
+    assert_eq!(offer(LaneVerdict::Refused), Offered::Queued);
+    assert!(lane.run_one());
+    assert!(!lane.held(&d), "a refusal by state is not an acceptance");
+    assert!(!lane.retains(&raw), "it stays no longer than any message");
+    let stats = lane.stats();
+    assert_eq!((stats.refused_by_state, stats.accepted), (1, 0));
+    assert_eq!((stats.failed, stats.demoted), (0, 0));
+    assert_eq!(
+        offer(LaneVerdict::Accepted),
+        Offered::Queued,
+        "REFUSAL SPENT ITS TURN: it cannot be verified once state stops refusing it"
+    );
+    assert!(lane.run_one());
+    assert!(lane.held(&d));
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
 /// T5: a verdict settled T after its first offer here rides only once 2T
 /// passed. Fails with "RODE EARLY" when the margin is dropped.
 #[test]
