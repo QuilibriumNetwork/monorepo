@@ -223,6 +223,19 @@ fn cursor(crdt: &quil_hypergraph::HypergraphCrdt, filter: &[u8]) -> Option<u64> 
 /// The child a leader over the branch would build, with the deterministic
 /// output the proposal validator recomputes (zero GLOBAL anchor).
 fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardFrame {
+    child_with(rig, prepared, parent, RANK + 1, 0, &[])
+}
+
+/// [`child_of`] at `rank`, anchored at `global_frame_number` and carrying
+/// `requests`.
+fn child_with(
+    rig: &Rig,
+    prepared: &PrivateAppParent,
+    parent: Digest,
+    rank: u64,
+    global_frame_number: u64,
+    requests: &[quil_types::proto::global::MessageBundle],
+) -> AppShardFrame {
     let crdt = &prepared.crdt;
     let zero = vec![0u8; if crdt.has_forest() { 32 } else { 64 }];
     let state_roots = [
@@ -241,8 +254,12 @@ fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardF
         }
     })
     .collect();
+    let canonical: Vec<Vec<u8>> = requests
+        .iter()
+        .map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).unwrap())
+        .collect();
     let requests_root = compute_requests_root(
-        &[],
+        &canonical,
         &rig.filter,
         prepared.frame_number + 1,
         Some(prepared.manager.as_ref()),
@@ -256,8 +273,9 @@ fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardF
     let mut header = FrameHeader {
         address: rig.filter.clone(),
         frame_number: number,
-        rank: RANK + 1,
+        rank,
         parent_selector: parent.as_ref().to_vec(),
+        global_frame_number,
         requests_root,
         state_roots,
         fee_total: materialized_fee_total(outflows, clock, &rig.filter, number - 1)
@@ -288,6 +306,7 @@ fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardF
     );
     AppShardFrame {
         header: Some(header),
+        requests: requests.to_vec(),
         ..Default::default()
     }
 }
@@ -2790,3 +2809,6 @@ fn a_stopping_host_ends_a_running_private_execution() {
         "the execution ended as stopped: {ended:?}"
     );
 }
+
+#[path = "app_parent_wide_tests.rs"]
+mod wide;

@@ -1,7 +1,11 @@
 //! Explicit token-suite policy for token-engine integration.
 //! There is no default policy and no fallback to the old confidential suite.
 use super::{custom_mint, state::SnapshotLimits};
+use crate::verification_scope::{
+    pinned_verdict, residual_error, ResidualOperation, VerificationScope,
+};
 use crate::{domains, hypergraph_state::HypergraphState, token_engine::*};
+use quil_forest::{execution_clock, HoldDenied};
 use quil_lattice_ct::confidential::relation::backend::{
     worker_client::{ClientError, WorkerVerifier},
     worker_process::WorkerError,
@@ -1156,7 +1160,12 @@ fn verdict_key(
     hash.finalize().into()
 }
 
+/// The verdict a pin keeps ([`VerdictPin`](crate::verification_scope::VerdictPin)),
+/// else the cached one.
 fn cached_verdict(key: &[u8; 32]) -> Option<bool> {
+    if let Some(accepted) = pinned_verdict(key) {
+        return Some(accepted);
+    }
     let cache = VERDICTS.lock().ok()?;
     let verdicts = cache.as_ref()?;
     if verdicts.accepted.keys.contains(key) {
@@ -1186,17 +1195,38 @@ fn record_verdict(key: [u8; 32], accepted: bool) {
 /// materializations and pre-passes often verify one operation at the same
 /// moment; each would take its own worker slot, and those left waiting give
 /// up as `Busy` and fail their frames. The first verifies; the rest wait for
-/// its verdict.
-static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>> =
-    std::sync::Mutex::new(None);
+/// its verdict. Each key maps to its verification's deadline, which a waiter
+/// holds its own view to.
+static IN_FLIGHT: std::sync::Mutex<
+    Option<std::collections::HashMap<[u8; 32], std::time::Instant>>,
+> = std::sync::Mutex::new(None);
 static IN_FLIGHT_DONE: std::sync::Condvar = std::sync::Condvar::new();
 /// Callers waiting for another's verification of a key (tests).
 #[cfg(test)]
 static IN_FLIGHT_WAITERS: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
 
-/// The cached verdict for `key`, or `verify`'s, run by one caller at a time.
-/// A caller that finds it running waits, and runs it itself only if that
-/// attempt produced no verdict (a busy worker, say).
+/// Why a caller has no verdict.
+#[derive(Debug, PartialEq, Eq)]
+enum NoVerdict<E> {
+    /// The verification would outlast what the caller's view may be held for
+    /// ([`VerificationScope`]); it was not run, or not waited for.
+    Denied(HoldDenied),
+    Failed(E),
+}
+
+/// [`verdict_admitted`] of a caller without a view and a bound of no matter.
+#[cfg(test)]
+fn verdict_once_from<E>(
+    key: [u8; 32],
+    verify: impl FnOnce() -> std::result::Result<bool, E>,
+) -> std::result::Result<(bool, VerdictSource), E> {
+    verdict_admitted(key, std::time::Duration::ZERO, verify).map_err(|error| match error {
+        NoVerdict::Failed(error) => error,
+        NoVerdict::Denied(denied) => panic!("a hold without a view: {denied:?}"),
+    })
+}
+
+#[cfg(test)]
 fn verdict_once<E>(
     key: [u8; 32],
     verify: impl FnOnce() -> std::result::Result<bool, E>,
@@ -1204,7 +1234,23 @@ fn verdict_once<E>(
     verdict_once_from(key, verify).map(|(accepted, _)| accepted)
 }
 
-/// Where [`verdict_once_from`] found a verdict.
+/// Hold the calling thread's captured view, if it executes on one, until
+/// `deadline`.
+fn hold_view<E>(
+    deadline: std::time::Instant,
+) -> std::result::Result<Option<quil_forest::ViewHold>, NoVerdict<E>> {
+    VerificationScope::current().map_or(Ok(None), |scope| {
+        scope.hold(deadline).map_err(NoVerdict::Denied)
+    })
+}
+
+fn keep_verdict(key: [u8; 32], accepted: bool, computed: bool) {
+    if let Some(scope) = VerificationScope::current() {
+        scope.keep(key, accepted, computed);
+    }
+}
+
+/// Where [`verdict_admitted`] found a verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VerdictSource {
     /// Cached when this caller looked.
@@ -1216,11 +1262,16 @@ enum VerdictSource {
     Verified,
 }
 
-/// [`verdict_once`], and where the verdict came from.
-fn verdict_once_from<E>(
+/// The cached verdict for `key`, or `verify`'s, run by one caller at a time,
+/// and where it came from. A caller that finds it running waits, and runs it
+/// itself only if that attempt produced no verdict (a busy worker, say).
+/// `verify` ends within `timeout` of starting. A caller on a captured view
+/// holds it to the end of the verification it runs or waits for, or gives up.
+fn verdict_admitted<E>(
     key: [u8; 32],
+    timeout: std::time::Duration,
     verify: impl FnOnce() -> std::result::Result<bool, E>,
-) -> std::result::Result<(bool, VerdictSource), E> {
+) -> std::result::Result<(bool, VerdictSource), NoVerdict<E>> {
     struct Claim([u8; 32]);
     impl Drop for Claim {
         fn drop(&mut self) {
@@ -1232,7 +1283,7 @@ fn verdict_once_from<E>(
             IN_FLIGHT_DONE.notify_all();
         }
     }
-    let claim = {
+    let (claim, deadline) = {
         let mut flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited = false;
         loop {
@@ -1242,11 +1293,19 @@ fn verdict_once_from<E>(
                 } else {
                     VerdictSource::Cached
                 };
+                keep_verdict(key, accepted, false);
                 return Ok((accepted, source));
             }
-            if flight.get_or_insert_with(Default::default).insert(key) {
-                break Claim(key);
-            }
+            let running = match flight.get_or_insert_default().entry(key) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    let deadline = execution_clock() + timeout;
+                    vacant.insert(deadline);
+                    break (Claim(key), deadline);
+                }
+                std::collections::hash_map::Entry::Occupied(running) => *running.get(),
+            };
+            // Every wait asks again: the next claimer has its own deadline.
+            let _held = hold_view(running)?;
             waited = true;
             #[cfg(test)]
             IN_FLIGHT_WAITERS.lock().unwrap().push(key);
@@ -1262,8 +1321,10 @@ fn verdict_once_from<E>(
             }
         }
     };
-    let accepted = verify()?;
+    let _held = hold_view(deadline)?;
+    let accepted = verify().map_err(NoVerdict::Failed)?;
     record_verdict(key, accepted);
+    keep_verdict(key, accepted, true);
     drop(claim);
     Ok((accepted, VerdictSource::Verified))
 }
@@ -1460,63 +1521,122 @@ pub(crate) fn verify_in_worker(
     limits: CompileLimits,
     budget: NativeBudget,
 ) -> Result<()> {
-    let key = verdict_key(network, application, bytes, limits, budget);
-    let accepted = verdict_once(key, || {
-        worker_verdict(worker, network, application, bytes, limits, budget)
-    })
-    .map_err(|error| QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}")))?;
-    if !accepted {
-        return Err(invalid("invalid amount proof"));
-    }
-    Ok(())
-}
-
-/// One worker verification; the wall time of an accepted one is recorded.
-/// Only accepted verdicts teach the estimates: a rejected operation may stop
-/// at any point of its verification (a decoding failure ends it in
-/// milliseconds), so its time says nothing of what a valid operation of its
-/// size takes, and a few such samples priced a class verifying for minutes
-/// as fitting the frame budget.
-fn worker_verdict(
-    worker: &WorkerVerifier,
-    network: &[u8; 32],
-    application: &[u8; 32],
-    bytes: &[u8],
-    limits: CompileLimits,
-    budget: NativeBudget,
-) -> std::result::Result<bool, ClientError> {
-    worker_verdict_above(
-        VERIFY_TIMEOUT_FLOOR,
+    let request = VerdictRequest {
         worker,
         network,
         application,
         bytes,
         limits,
         budget,
-    )
+    };
+    let (accepted, _) = request.verdict().map_err(|error| match error {
+        NoVerdict::Denied(_) => residual_error(1),
+        NoVerdict::Failed(error) => {
+            QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}"))
+        }
+    })?;
+    if !accepted {
+        return Err(invalid("invalid amount proof"));
+    }
+    Ok(())
 }
 
-/// [`worker_verdict`] whose deadline is at least `floor`. A timeout is local
-/// unavailability like a busy worker, never a verdict: the queue retries it, up
-/// to its failure bound, and the next attempt gets the whole configured
-/// deadline, so at worst this takes what a fixed deadline took.
-fn worker_verdict_above(
-    floor: std::time::Duration,
-    worker: &WorkerVerifier,
-    network: &[u8; 32],
-    application: &[u8; 32],
-    bytes: &[u8],
+/// Everything one worker verification depends on.
+#[derive(Clone, Copy)]
+struct VerdictRequest<'a> {
+    worker: &'a WorkerVerifier,
+    network: &'a [u8; 32],
+    application: &'a [u8; 32],
+    bytes: &'a [u8],
     limits: CompileLimits,
     budget: NativeBudget,
+}
+
+impl VerdictRequest<'_> {
+    fn key(&self) -> [u8; 32] {
+        verdict_key(
+            self.network,
+            self.application,
+            self.bytes,
+            self.limits,
+            self.budget,
+        )
+    }
+
+    /// The deadline this node gives it now, at least `floor` for a measured
+    /// size class. A timeout is local unavailability like a busy worker, never
+    /// a verdict: the queue retries it, up to its failure bound, and the next
+    /// attempt gets the whole configured deadline, so at worst this takes what
+    /// a fixed deadline took.
+    fn timeout(&self, floor: std::time::Duration) -> std::time::Duration {
+        verify_timeout(
+            VERIFY_CLASS_EWMA_MICROS[verify_class(self.bytes.len())]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            floor,
+            self.worker.wall_timeout(),
+            timed_out_before(&self.key()),
+        )
+    }
+
+    /// Its verdict, cached or verified. One that would outlast what the
+    /// caller's view may be held for is left to the view's owner.
+    fn verdict(&self) -> std::result::Result<(bool, VerdictSource), NoVerdict<ClientError>> {
+        let timeout = self.timeout(VERIFY_TIMEOUT_FLOOR);
+        let verdict = verdict_admitted(self.key(), timeout, || worker_verdict(self, timeout));
+        if let Err(NoVerdict::Denied(denied)) = &verdict {
+            self.leave(*denied);
+        }
+        verdict
+    }
+
+    fn leave(&self, denied: HoldDenied) {
+        let Some(scope) = VerificationScope::current() else {
+            return;
+        };
+        let (worker, bytes) = (self.worker.clone(), self.bytes.to_vec());
+        let (network, application) = (*self.network, *self.application);
+        let (limits, budget) = (self.limits, self.budget);
+        scope.leave(
+            ResidualOperation {
+                key: self.key(),
+                lanes: self.worker.concurrency(),
+                verify: Box::new(move || {
+                    VerdictRequest {
+                        worker: &worker,
+                        network: &network,
+                        application: &application,
+                        bytes: &bytes,
+                        limits,
+                        budget,
+                    }
+                    .verdict()
+                    .is_ok()
+                }),
+            },
+            denied,
+        );
+    }
+}
+
+/// One worker verification within `timeout`; the wall time of an accepted one
+/// is recorded. Only accepted verdicts teach the estimates: a rejected
+/// operation may stop at any point of its verification (a decoding failure
+/// ends it in milliseconds), so its time says nothing of what a valid
+/// operation of its size takes, and a few such samples priced a class
+/// verifying for minutes as fitting the frame budget.
+fn worker_verdict(
+    request: &VerdictRequest<'_>,
+    timeout: std::time::Duration,
 ) -> std::result::Result<bool, ClientError> {
-    let key = verdict_key(network, application, bytes, limits, budget);
-    let timeout = verify_timeout(
-        VERIFY_CLASS_EWMA_MICROS[verify_class(bytes.len())]
-            .load(std::sync::atomic::Ordering::Relaxed),
-        floor,
-        worker.wall_timeout(),
-        timed_out_before(&key),
-    );
+    let VerdictRequest {
+        worker,
+        network,
+        application,
+        bytes,
+        limits,
+        budget,
+    } = *request;
+    let key = request.key();
     let start = std::time::Instant::now();
     let outcome = watched_verification(application, bytes.len(), || {
         worker.verify_within(
@@ -1559,6 +1679,10 @@ mod estimate_tests;
 #[cfg(test)]
 #[path = "dispatch_timeout_tests.rs"]
 mod timeout_tests;
+
+#[cfg(test)]
+#[path = "dispatch_hold_tests.rs"]
+mod hold_tests;
 
 /// What [`TokenPolicy::preverify`] made of one operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1674,29 +1798,77 @@ impl TokenPolicy {
             limits,
             self.native_budget,
         );
-        if cached_verdict(&key).is_some() {
+        if let Some(accepted) = cached_verdict(&key) {
+            keep_verdict(key, accepted, false);
             return Preverified::Cached;
         }
         // Dispatch refuses it before native work: nothing to verify.
         if self.preflight(address, bytes, tp).is_err() {
             return Preverified::NotApplicable;
         }
-        match verdict_once_from(key, || {
-            worker_verdict(
-                worker,
-                &self.network,
-                &application,
-                bytes,
-                limits,
-                self.native_budget,
-            )
-        }) {
+        let request = VerdictRequest {
+            worker,
+            network: &self.network,
+            application: &application,
+            bytes,
+            limits,
+            budget: self.native_budget,
+        };
+        match request.verdict() {
             Ok((_, VerdictSource::Cached)) => Preverified::Cached,
             Ok((_, VerdictSource::Joined)) => Preverified::Joined,
             Ok((_, VerdictSource::Verified)) => Preverified::Verified,
-            Err(ClientError::Busy) => Preverified::Busy,
+            Err(NoVerdict::Failed(ClientError::Busy)) => Preverified::Busy,
             Err(_) => Preverified::Unavailable,
         }
+    }
+
+    /// Whether verifying `operations`, `lanes` at once, fits what the calling
+    /// thread's captured view may still be held for. If not, all of them that
+    /// a worker would verify are left to the view's owner. Always fits
+    /// without a view.
+    pub(crate) fn admit_together(
+        &self,
+        worker: &WorkerVerifier,
+        operations: &[(Vec<u8>, Vec<u8>, u32)],
+        lanes: usize,
+    ) -> bool {
+        let Some(scope) = VerificationScope::current().filter(|scope| scope.is_under_view()) else {
+            return true;
+        };
+        let shapes: Vec<_> = operations
+            .iter()
+            .filter(|(address, bytes, tp)| !self.verdict_cached(address, bytes, *tp))
+            .filter_map(|(address, bytes, tp)| {
+                let (application, limits) = self.worker_request_shape(address, *tp)?;
+                Some((application, bytes, limits))
+            })
+            .collect();
+        let requests: Vec<_> = shapes
+            .iter()
+            .map(|(application, bytes, limits)| VerdictRequest {
+                worker,
+                network: &self.network,
+                application,
+                bytes: bytes.as_slice(),
+                limits: *limits,
+                budget: self.native_budget,
+            })
+            .collect();
+        let distinct: std::collections::HashSet<_> =
+            requests.iter().map(VerdictRequest::key).collect();
+        let longest = requests
+            .iter()
+            .map(|request| request.timeout(VERIFY_TIMEOUT_FLOOR))
+            .max()
+            .unwrap_or_default();
+        if scope.fits(distinct.len(), lanes, longest) {
+            return true;
+        }
+        for request in &requests {
+            request.leave(HoldDenied::Window);
+        }
+        false
     }
 }
 

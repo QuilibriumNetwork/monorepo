@@ -44,6 +44,8 @@ pub mod token_engine;
 pub mod token_intrinsic;
 pub mod traversal_proof;
 pub mod turtle;
+#[cfg_attr(not(feature = "native-proof"), allow(dead_code))] // Its worker side is unused there.
+pub mod verification_scope;
 
 #[cfg(test)]
 mod shard_frame_conflict_tests;

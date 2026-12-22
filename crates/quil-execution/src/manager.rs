@@ -809,6 +809,23 @@ impl ExecutionEngineManager {
         None
     }
 
+    /// How long one proof verification of this manager's worker may run;
+    /// `None` without a worker.
+    pub fn token_wall_timeout(&self) -> Option<std::time::Duration> {
+        #[cfg(feature = "native-proof")]
+        {
+            let engines = self.engines.read().ok()?;
+            let (_, worker) = engines
+                .get("token")
+                .and_then(|e| e.as_any())
+                .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
+                .and_then(TokenExecutionEngine::token_verifier)?;
+            Some(worker.wall_timeout())
+        }
+        #[cfg(not(feature = "native-proof"))]
+        None
+    }
+
     /// Whether verifying one confidential operation of `operation_bytes`
     /// bytes is known to take at most `budget_secs` on this node: its size
     /// class was measured and fits. Always without the native prover.

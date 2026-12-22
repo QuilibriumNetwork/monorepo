@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Result};
 
 use crate::store_io::RestoreOnDrop;
+use crate::view_life::{ExecutionView, ReleaseView, ViewLife};
 
 #[cfg(test)]
 #[path = "overlay_publication_tests.rs"]
@@ -126,10 +127,11 @@ pub enum OverlayMutation {
 /// until it is released, so both how many are held and for how long are
 /// bounded. Descendant forks share their family's view and count once.
 ///
-/// A view older than the age limit is released: by its own next read, or by
-/// the sweep each new capture runs, which also covers a branch its owner holds
-/// but no longer uses. Every later read of that branch fails and marks it
-/// failed, so it can never publish.
+/// A view unused for longer than the age limit is released: by its own next
+/// read, or by the sweep each new capture runs, which also covers a branch its
+/// owner holds but no longer uses. What counts as use is in
+/// [`ExecutionView`](crate::ExecutionView). Every later read of that branch
+/// fails and marks it failed, so it can never publish.
 pub struct ExecutionViewAdmission {
     active: AtomicUsize,
     max_views: AtomicUsize,
@@ -199,7 +201,7 @@ impl ExecutionViewAdmission {
         Duration::from_millis(self.max_age_ms.load(Ordering::Acquire))
     }
 
-    /// Release every held view older than the age limit; returns how many.
+    /// Release every held view unused past the age limit; returns how many.
     /// Also drops the idle iterators parked on every held view.
     pub fn release_expired(&self) -> usize {
         let views: Vec<Arc<PinnedSnapshot>> = {
@@ -213,7 +215,7 @@ impl ExecutionViewAdmission {
         let max_age = self.max_age();
         views
             .iter()
-            .filter(|view| view.captured.elapsed() > max_age && view.release())
+            .filter(|view| view.life.expired(max_age) && view.release())
             .count()
     }
 
@@ -234,7 +236,7 @@ struct PinnedSnapshot {
     // Emptied before the snapshot is released (see `release`).
     iterators: Mutex<Vec<ParkedIterator>>,
     snapshot: Mutex<Option<rocksdb::SnapshotWithThreadMode<'static, rocksdb::DB>>>,
-    captured: Instant,
+    life: Arc<ViewLife>,
     admission: Arc<ExecutionViewAdmission>,
     _db: crate::CoordinatedDb,
     sequence: u64,
@@ -347,7 +349,7 @@ impl PinnedSnapshot {
         let view = Arc::new(Self {
             iterators: Mutex::new(Vec::new()),
             snapshot: Mutex::new(Some(snapshot)),
-            captured: Instant::now(),
+            life: ViewLife::new(db.path().to_path_buf()),
             admission: admission.clone(),
             _db: db,
             sequence,
@@ -386,18 +388,19 @@ impl PinnedSnapshot {
             .none_above(lower, last, key)
     }
 
-    /// The pinned view for one read, released first if it outlived its age.
+    /// The pinned view for one read, released first if it expired unused.
     fn view(&self) -> Result<HeldView<'_>> {
         let held = self
             .snapshot
             .lock()
             .map_err(|_| anyhow::anyhow!("execution view lock poisoned"))?;
         ensure!(held.is_some(), "execution view expired and was released");
-        if self.captured.elapsed() > self.admission.max_age() {
+        if self.life.expired(self.admission.max_age()) {
             drop(held);
             self.release();
             bail!("execution view expired and was released");
         }
+        self.life.used();
         Ok(held)
     }
 
@@ -506,6 +509,19 @@ impl Drop for PinnedSnapshot {
     }
 }
 
+impl ReleaseView for PinnedSnapshot {
+    fn release_view(&self) -> bool {
+        self.release()
+    }
+
+    fn view_held(&self) -> bool {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+}
+
 /// The least key above every key that starts with `prefix`; `None` when
 /// `prefix` is empty or all 0xff.
 fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -600,11 +616,13 @@ impl Delta {
             .checked_sub(old_size)
             .and_then(|n| n.checked_add(size))
             .ok_or_else(|| anyhow::anyhow!("overlay delta size overflow"))?;
-        ensure!(bytes <= limits.max_delta_bytes, "overlay delta byte limit");
-        ensure!(
+        within(bytes <= limits.max_delta_bytes, || {
+            "overlay delta byte limit".into()
+        })?;
+        within(
             self.entries() + usize::from(old.is_none()) <= limits.max_delta_entries,
-            "overlay delta entry limit"
-        );
+            || "overlay delta entry limit".into(),
+        )?;
         self.points.insert(key.to_vec(), value.map(Arc::from));
         self.bytes = bytes;
         Ok(())
@@ -652,14 +670,36 @@ impl Delta {
             lower.len().saturating_add(upper.len()) <= limits.max_record_bytes,
             "overlay record byte limit"
         );
-        ensure!(bytes <= limits.max_delta_bytes, "overlay delta byte limit");
-        ensure!(
-            self.entries() < limits.max_delta_entries,
-            "overlay delta entry limit"
-        );
+        within(bytes <= limits.max_delta_bytes, || {
+            "overlay delta byte limit".into()
+        })?;
+        within(self.entries() < limits.max_delta_entries, || {
+            "overlay delta entry limit".into()
+        })?;
         self.ranges.insert(lower, upper);
         self.bytes = bytes;
         Ok(())
+    }
+}
+
+/// A branch's work reached one of its totals ([`OverlayLimits`]'s delta and
+/// read bounds), not a bound on a single record, range or cursor.
+#[derive(Debug)]
+struct OverTotal(String);
+
+impl std::fmt::Display for OverTotal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverTotal {}
+
+fn within(fits: bool, refusal: impl FnOnce() -> String) -> Result<()> {
+    if fits {
+        Ok(())
+    } else {
+        Err(OverTotal(refusal()).into())
     }
 }
 
@@ -667,18 +707,28 @@ impl Delta {
 struct ReadBudget {
     operations: u64,
     bytes: u64,
+    /// Whether a total refused a read or write of this branch or one forked
+    /// from it ([`ExecutionOverlay::over_total`]).
+    over_total: Arc<AtomicBool>,
 }
 
 impl ReadBudget {
     fn operation(&mut self, limits: OverlayLimits) -> Result<()> {
-        ensure!(
-            self.operations < limits.max_read_operations,
-            "overlay read operation limit: {} reads allowed, {} bytes read",
-            limits.max_read_operations,
-            self.bytes
-        );
+        self.total(self.operations < limits.max_read_operations, || {
+            format!(
+                "overlay read operation limit: {} reads allowed, {} bytes read",
+                limits.max_read_operations, self.bytes
+            )
+        })?;
         self.operations += 1;
         Ok(())
+    }
+
+    fn total(&self, fits: bool, refusal: impl FnOnce() -> String) -> Result<()> {
+        if !fits {
+            self.over_total.store(true, Ordering::Release);
+        }
+        within(fits, refusal)
     }
 
     fn record(&mut self, key: &[u8], value: &[u8], limits: OverlayLimits) -> Result<()> {
@@ -691,13 +741,12 @@ impl ReadBudget {
             .bytes
             .checked_add(size as u64)
             .ok_or_else(|| anyhow::anyhow!("overlay read size overflow"))?;
-        ensure!(
-            bytes <= limits.max_read_bytes,
-            "overlay read byte limit: {} bytes allowed, {} read in {} reads",
-            limits.max_read_bytes,
-            bytes,
-            self.operations
-        );
+        self.total(bytes <= limits.max_read_bytes, || {
+            format!(
+                "overlay read byte limit: {} bytes allowed, {} read in {} reads",
+                limits.max_read_bytes, bytes, self.operations
+            )
+        })?;
         self.bytes = bytes;
         Ok(())
     }
@@ -936,7 +985,10 @@ impl ExecutionOverlay {
             inner.delta.entries() <= limits.max_delta_entries,
             "inherited overlay delta entry limit"
         );
-        let mut reads = ReadBudget::default();
+        let mut reads = ReadBudget {
+            over_total: inner.reads.over_total.clone(),
+            ..ReadBudget::default()
+        };
         for (key, value) in &inner.delta.points {
             reads.operation(limits)?;
             ensure!(
@@ -1009,6 +1061,23 @@ impl ExecutionOverlay {
 
     pub fn limits(&self) -> OverlayLimits {
         self.limits
+    }
+
+    /// Whether this branch, or one forked from it, was refused at one of its
+    /// delta or read totals: the same work fits under larger ones.
+    pub fn over_total(&self) -> bool {
+        self.lock_cleanup().reads.over_total.load(Ordering::Acquire)
+    }
+
+    /// The captured view this branch's family reads; `None` once closed.
+    pub fn view(&self) -> Option<ExecutionView> {
+        let inner = self.lock_cleanup();
+        let base = inner.base.as_ref()?;
+        let snapshot: Weak<PinnedSnapshot> = Arc::downgrade(base);
+        Some(ExecutionView {
+            life: base.life.clone(),
+            snapshot,
+        })
     }
 
     /// Check source-store capabilities without reading execution records.
@@ -1358,24 +1427,32 @@ impl ExecutionOverlay {
                     }
                 })
             });
+        if let Some(base) = &inner.base {
+            base.life.used();
+        }
         let mut candidate = (*inner.delta).clone();
         // Marking before a failed mutation is harmless: failure closes the
         // branch to publication, and extra marks only add conflicts.
         for mutation in mutations {
-            match mutation {
+            let staged = match mutation {
                 OverlayMutation::Put(k, v) => {
                     inner.touched.mark_key(k);
-                    candidate.point(k, Some(v), self.limits)?
+                    candidate.point(k, Some(v), self.limits)
                 }
                 OverlayMutation::Delete(k) => {
                     inner.touched.mark_key(k);
-                    candidate.point(k, None, self.limits)?
+                    candidate.point(k, None, self.limits)
                 }
                 OverlayMutation::DeleteRange(a, b) => {
                     inner.touched.mark_range(a, b);
-                    candidate.delete_range(a, b, self.limits)?
+                    candidate.delete_range(a, b, self.limits)
                 }
-            }
+            };
+            staged.inspect_err(|error| {
+                if error.is::<OverTotal>() {
+                    inner.reads.over_total.store(true, Ordering::Release);
+                }
+            })?;
         }
         inner.delta = Arc::new(candidate);
         inner.projection_reset = reset.or(inner.projection_reset);

@@ -12,6 +12,13 @@ use crate::cw_app_seams::{app_frame_digest, decode_app_frame, AppRequestsRootChe
 use quil_cw_consensus::adapters::{digest_from_identity, BlockStore, Digest};
 use quil_types::proto::global::AppShardFrame;
 
+use crate::private_wide::{HostSlot, WideSlots};
+use quil_execution::verification_scope::{VerdictPin, VerificationScope};
+use quil_forest::{execution_clock, ExecutionView};
+
+#[path = "app_parent_reaper.rs"]
+mod reaper;
+
 /// Unfinalized frames above the materialized tip one private execution may
 /// cover.
 const MAX_PRIVATE_CHAIN: usize = 8;
@@ -68,8 +75,94 @@ fn unavailable(message: impl Into<String>) -> QuilError {
     QuilError::ExecutionUnavailable(message.into())
 }
 
+/// What executing one coin delivery, and one frame, adds to a branch.
+const DELIVERY_DELTA_BYTES: usize = 34_400;
+const FRAME_DELTA_BYTES: usize = 480_000;
+/// A chain expected to add more than this executes under [`wide_branch_limits`]:
+/// half a single frame's limit, as the expectation counts deliveries only.
+const NARROW_DELTA_BYTES: usize = 32 << 20;
+
+/// Delta bytes a test bounds one frame by, and the expected delta above which
+/// it has a chain execute under wide limits; 0 for the real ones. For tests
+/// that run in a process of their own (nextest).
+#[cfg(test)]
+static TEST_FRAME_DELTA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_NARROW_DELTA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn narrow_delta_bytes() -> usize {
+    #[cfg(test)]
+    {
+        let bytes = TEST_NARROW_DELTA.load(std::sync::atomic::Ordering::SeqCst);
+        if bytes > 0 {
+            return bytes;
+        }
+    }
+    NARROW_DELTA_BYTES
+}
+
+/// Where a private execution stands, for the tests that act there.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The chain is walked; its proofs are verified next.
+    Proofs,
+    /// The view is captured next.
+    Capture,
+    /// The chain's frame at this offset executes next.
+    Frame(usize),
+    /// The view is released; the operations left are verified next.
+    Residual,
+}
+
+/// What a test does at each [`Step`].
+#[cfg(test)]
+type AtStep = Arc<dyn Fn(Step) + Send + Sync>;
+
+/// How long proof verifications may hold a chain's view in all, for a node
+/// without a proof worker to size it by.
+const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(3_600);
+
+/// The limits for `frames` unfinalized frames executed as one branch: what
+/// the frames' work adds up to is bounded per frame, the rest as for one.
+fn wide_branch_limits(frames: usize) -> quil_execution::ExecutionBranchLimits {
+    let mut limits = private_branch_limits();
+    let overlay = &mut limits.state.overlay;
+    let frames = frames.clamp(1, MAX_PRIVATE_CHAIN);
+    overlay.max_delta_bytes *= frames;
+    overlay.max_delta_entries *= frames;
+    overlay.max_read_bytes *= frames as u64;
+    overlay.max_read_operations *= frames as u64;
+    limits
+}
+
+/// Whether one frame's work, between two looks at its branch, is within what
+/// a branch of that frame alone may do.
+fn within_one_frame(before: &quil_forest::OverlayStats, after: &quil_forest::OverlayStats) -> bool {
+    let limits = private_branch_limits().state.overlay;
+    after.delta_bytes.saturating_sub(before.delta_bytes) <= limits.max_delta_bytes
+        && after.delta_entries.saturating_sub(before.delta_entries) <= limits.max_delta_entries
+        && after.read_bytes.saturating_sub(before.read_bytes) <= limits.max_read_bytes
+        && after.read_operations.saturating_sub(before.read_operations)
+            <= limits.max_read_operations
+}
+
+/// Coin deliveries in canonical bundles.
+fn bundle_deliveries(bundles: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    use quil_execution::message_envelope::CanonicalMessageBundle;
+    use quil_execution::token_intrinsic::constants::TYPE_COIN_DELIVERY;
+    bundles
+        .iter()
+        .filter_map(|(_, bytes)| CanonicalMessageBundle::from_canonical_bytes(bytes).ok())
+        .flat_map(|bundle| bundle.requests)
+        .flatten()
+        .filter(|request| request.inner_type_prefix == TYPE_COIN_DELIVERY)
+        .count()
+}
+
 pub(crate) fn private_branch_limits() -> quil_execution::ExecutionBranchLimits {
-    quil_execution::ExecutionBranchLimits {
+    #[allow(unused_mut)] // A test bounds it lower.
+    let mut limits = quil_execution::ExecutionBranchLimits {
         state: quil_hypergraph::ExecutionForkLimits {
             overlay: quil_forest::OverlayLimits {
                 max_delta_bytes: 64 << 20,
@@ -90,7 +183,15 @@ pub(crate) fn private_branch_limits() -> quil_execution::ExecutionBranchLimits {
             max_cache_bytes: 128 << 20,
         },
         max_summary_rebuilds: 10_000,
+    };
+    #[cfg(test)]
+    {
+        let bytes = TEST_FRAME_DELTA.load(std::sync::atomic::Ordering::SeqCst);
+        if bytes > 0 {
+            limits.state.overlay.max_delta_bytes = bytes;
+        }
     }
+    limits
 }
 
 /// One executed, unpublished parent. Holding it pins the branch's read view;
@@ -117,6 +218,59 @@ pub struct PrivateAppParent {
     /// Voter checks of a child against the parent's post-state.
     pub(crate) check: AppRequestsRootCheck,
     _branch: quil_execution::ExecutionBranch,
+    /// The view `_branch` reads, for whoever decides how long it is kept.
+    held_view: ExecutionView,
+    /// The host slot of a branch executed under wide limits, until another
+    /// execution of the same executor takes it over.
+    host_slot: std::sync::Mutex<Option<HostSlot>>,
+    installed: std::time::Instant,
+    last_used: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// One call's private execution, over the rounds it takes.
+struct Attempt {
+    parent: Digest,
+    view: u64,
+    generation: u64,
+    started: std::time::Instant,
+    /// Verdicts of the chain's proofs, kept while it is prepared.
+    pin: Arc<VerdictPin>,
+    /// Why a branch under a single frame's limits refused the chain: it runs
+    /// once more, under wide ones.
+    refused: Option<QuilError>,
+    slot_wait: Duration,
+    spills: usize,
+    spilled_operations: usize,
+}
+
+/// A chain read and checked, ready to execute.
+struct Walked {
+    tip: Tip,
+    /// Oldest first, the selected parent last.
+    chain: Vec<AppShardFrame>,
+    bodies: Vec<ChainBody>,
+    /// The selected parent's header.
+    header: quil_types::proto::global::FrameHeader,
+    deliveries: usize,
+}
+
+impl Walked {
+    /// What executing the chain is expected to add to its branch.
+    fn expected_delta(&self) -> usize {
+        self.deliveries
+            .saturating_mul(DELIVERY_DELTA_BYTES)
+            .saturating_add(self.chain.len().saturating_mul(FRAME_DELTA_BYTES))
+    }
+}
+
+/// How one execution of a chain ended.
+enum Ran {
+    Done(Arc<PrivateAppParent>),
+    /// Verifications of proofs whose sources the chain itself creates did not
+    /// fit in the time the view may be held. The view is released.
+    Residual(Arc<VerificationScope>),
+    /// Refused at a total the wide limits raise.
+    OverTotal(QuilError),
 }
 
 /// The materialized tip a parent must extend.
@@ -148,7 +302,12 @@ pub struct AppParentExecutor {
     /// The last executed parent, which serves the leader and every vote. Held
     /// only to look at it, empty it or install a result, never while
     /// executing.
-    prepared: std::sync::Mutex<Option<Arc<PrivateAppParent>>>,
+    prepared: reaper::Prepared,
+    /// The view the running execution holds, watched as `prepared` is.
+    viewing: reaper::RunningNow,
+    /// The host slots a test uses instead of the process's.
+    #[cfg(test)]
+    wide_slots: std::sync::Mutex<Option<Arc<WideSlots>>>,
     /// Whether a private execution runs: one at a time. Another parent asked
     /// for meanwhile is refused with [`QuilError::PrivateExecutionBusy`]
     /// instead of waiting.
@@ -166,6 +325,9 @@ pub struct AppParentExecutor {
     /// Run after a parent was found not prepared, before it is executed.
     #[cfg(test)]
     before_execution: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Run at each [`Step`].
+    #[cfg(test)]
+    at_step: std::sync::Mutex<Option<AtStep>>,
     /// See [`Self::extendable`].
     verdicts: std::sync::Mutex<std::collections::VecDeque<((u64, Digest, u64), Option<Refused>)>>,
     /// The tip as last read by a proposal or vote; [`Self::extendable`] runs
@@ -259,7 +421,10 @@ impl AppParentExecutor {
             leader,
             session_base,
             blocks: std::sync::OnceLock::new(),
-            prepared: std::sync::Mutex::new(None),
+            prepared: Arc::default(),
+            viewing: Arc::default(),
+            #[cfg(test)]
+            wide_slots: std::sync::Mutex::new(None),
             executing: std::sync::atomic::AtomicBool::new(false),
             running: std::sync::Mutex::new(None),
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -267,6 +432,8 @@ impl AppParentExecutor {
             stop: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_execution: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            at_step: std::sync::Mutex::new(None),
             verdicts: std::sync::Mutex::new(std::collections::VecDeque::new()),
             tip_hint: std::sync::Mutex::new(None),
             core_id: 0,
@@ -352,17 +519,15 @@ impl AppParentExecutor {
 
     /// The prepared result, if it is `parent` over the tip `tip`.
     fn held(&self, parent: Digest, parent_view: u64, tip: &Tip) -> Option<Arc<PrivateAppParent>> {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|existing| {
-                existing.digest == parent
-                    && existing.view == parent_view
-                    && existing.base == tip.cursor
-                    && existing._branch.overlay().ensure_readable().is_ok()
-            })
-            .cloned()
+        let prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        let held = prepared.as_ref().filter(|existing| {
+            existing.digest == parent
+                && existing.view == parent_view
+                && existing.base == tip.cursor
+                && existing._branch.overlay().ensure_readable().is_ok()
+        })?;
+        *held.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Some(execution_clock());
+        Some(held.clone())
     }
 
     /// Become the one private execution, or say which one runs.
@@ -530,19 +695,235 @@ impl AppParentExecutor {
             }
         }
         let _executing = self.begin_execution(parent, parent_view)?;
-        let started = std::time::Instant::now();
+        let mut attempt = Attempt {
+            parent,
+            view: parent_view,
+            generation,
+            started: std::time::Instant::now(),
+            pin: VerdictPin::new(),
+            refused: None,
+            slot_wait: Duration::ZERO,
+            spills: 0,
+            spilled_operations: 0,
+        };
+        // Another round follows only the tip's advance, new verdicts, or, once,
+        // a refusal that wide limits lift.
+        loop {
+            if let Some(prepared) = self.execute_round(&mut attempt)? {
+                return Ok(prepared);
+            }
+        }
+    }
+
+    /// Execute the attempt's chain as it stands above the tip now; `None`: it
+    /// takes another round.
+    fn execute_round(&self, attempt: &mut Attempt) -> Result<Option<Arc<PrivateAppParent>>> {
         // Another call may have executed this parent, and ended, since it was
         // found not prepared.
         let tip = self.tip()?;
-        if let Some(held) = self.held(parent, parent_view, &tip) {
-            return Ok(held);
+        if let Some(held) = self.held(attempt.parent, attempt.view, &tip) {
+            return Ok(Some(held));
         }
-        self.ensure_wanted(generation)?;
+        self.ensure_wanted(attempt.generation)?;
+        let walked = self.walk(attempt, tip)?;
+        #[cfg(test)]
+        self.step(Step::Proofs);
+        self.verify_before_view(attempt, &walked);
+        self.ensure_wanted(attempt.generation)?;
+        let wide = attempt.refused.is_some() || walked.expected_delta() > narrow_delta_bytes();
+        let slot = if wide { self.host_slot(attempt)? } else { None };
+        // The proofs and the slot may have taken hours.
+        if self.tip()?.cursor != walked.tip.cursor {
+            return Ok(None);
+        }
+        // Drop any stale branch before capturing another, but only now: a
+        // proposal on a parent that cannot be executed keeps the one in use.
+        let stale = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(stale);
+        let slot = slot.filter(|_| self.slots().is_some_and(|slots| slots.memory_admits()));
+        if slot.is_none() {
+            if let Some(refused) = attempt.refused.take() {
+                return Err(refused);
+            }
+        }
+        #[cfg(test)]
+        self.step(Step::Capture);
+        match self.execute_chain(attempt, walked, wide, slot)? {
+            Ran::Done(prepared) => Ok(Some(prepared)),
+            Ran::OverTotal(refused) => {
+                attempt.refused = Some(refused);
+                Ok(None)
+            }
+            Ran::Residual(scope) => {
+                #[cfg(test)]
+                self.step(Step::Residual);
+                let generation = attempt.generation;
+                let done = scope.verify_residual(&|| self.stopped(generation));
+                attempt.spills += 1;
+                attempt.spilled_operations += done.verified;
+                self.ensure_wanted(generation)?;
+                info!(
+                    core_id = self.core_id,
+                    filter = %hex::encode(&self.filter),
+                    view = attempt.view,
+                    operations = done.operations,
+                    verified = done.verified,
+                    "verified proofs of an unfinalized chain without holding its view"
+                );
+                if done.verified == 0 {
+                    return Err(unavailable(
+                        quil_execution::token_intrinsic::PROOF_WORKER_BUSY,
+                    ));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn step(&self, step: Step) {
+        let hook = self.at_step.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(step);
+        }
+    }
+
+    fn slots(&self) -> Option<Arc<WideSlots>> {
+        #[cfg(test)]
+        {
+            let slots = self.wide_slots.lock().unwrap().clone();
+            if slots.is_some() {
+                return slots;
+            }
+        }
+        WideSlots::process()
+    }
+
+    /// A slot for a wide execution: the one of this executor's own kept
+    /// branch, which this execution replaces, else a free one. `None` once
+    /// none came free in time.
+    fn host_slot(&self, attempt: &mut Attempt) -> Result<Option<HostSlot>> {
+        let own = {
+            let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = prepared.as_ref().and_then(|kept| {
+                kept.host_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            });
+            slot.map(|slot| (slot, prepared.take()))
+        };
+        if let Some((slot, _replaced)) = own {
+            return Ok(Some(slot));
+        }
+        let Some(slots) = self.slots() else {
+            return Ok(None);
+        };
+        let generation = attempt.generation;
+        let acquired = slots.acquire(&|| self.ensure_wanted(generation))?;
+        attempt.slot_wait += acquired.waited;
+        Ok(acquired.slot)
+    }
+
+    fn hold_window(&self) -> Duration {
+        self.exec
+            .token_wall_timeout()
+            .map_or(DEFAULT_HOLD_WINDOW, |wall| wall * 2)
+    }
+
+    /// The bundles of `frame`, as execution verifies them.
+    fn canonical_bundles(&self, frame: &AppShardFrame) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let address = self.app_address.get(..32).unwrap_or(&self.app_address);
+        frame
+            .requests
+            .iter()
+            .filter_map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).ok())
+            .map(|bytes| (address.to_vec(), bytes))
+            .collect()
+    }
+
+    /// Verify the chain's proofs before any view of the store is captured:
+    /// they may take hours. Left for execution are those whose source only
+    /// the chain itself creates, and those the worker refused twice.
+    fn verify_before_view(&self, attempt: &Attempt, walked: &Walked) {
+        use quil_execution::ExecutionEngineManager as Manager;
+        type Unverified = (u64, u64, Vec<(Vec<u8>, Vec<u8>)>);
+        let mut frames: Vec<Unverified> = Vec::new();
+        let mut operations = 0;
+        for frame in &walked.chain {
+            let bundles = self.canonical_bundles(frame);
+            let found = Manager::confidential_operation_sizes(&bundles).len();
+            if let (Some(header), true) = (frame.header.as_ref(), found > 0) {
+                operations += found;
+                frames.push((header.frame_number, header.global_frame_number, bundles));
+            }
+        }
+        if frames.is_empty() {
+            return;
+        }
+        let number = walked.header.frame_number;
+        let unwanted = || {
+            self.stopped(attempt.generation)
+                || self.materialized.load(std::sync::atomic::Ordering::SeqCst) >= number
+        };
+        let started = std::time::Instant::now();
+        info!(
+            core_id = self.core_id,
+            filter = %hex::encode(&self.filter),
+            frame = number,
+            frames = walked.chain.len(),
+            operations,
+            "verifying an unfinalized chain's proofs before executing it"
+        );
+        let scope = VerificationScope::before_view(&attempt.pin);
+        let _entered = scope.enter();
+        for retry in [false, true] {
+            frames.retain(|(at, anchor, bundles)| {
+                if unwanted() {
+                    return false;
+                }
+                let counts = self.exec.preverify_app_frame_bundles(
+                    (*anchor != 0).then_some(*anchor),
+                    bundles,
+                    Some(&unwanted),
+                );
+                let left = counts.busy + counts.unavailable;
+                if retry && left > 0 {
+                    info!(
+                        core_id = self.core_id,
+                        filter = %hex::encode(&self.filter),
+                        frame = at,
+                        busy = counts.busy,
+                        unavailable = counts.unavailable,
+                        "proofs of an unfinalized frame are left for its execution"
+                    );
+                }
+                left > 0
+            });
+        }
+        info!(
+            core_id = self.core_id,
+            filter = %hex::encode(&self.filter),
+            frame = number,
+            operations,
+            verified = scope.verified(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "verified an unfinalized chain's proofs before executing it"
+        );
+    }
+
+    /// The selected parent and its unfinalized ancestors above `tip`, checked
+    /// as far as they can be without executing them.
+    fn walk(&self, attempt: &Attempt, tip: Tip) -> Result<Walked> {
+        let (parent, parent_view, generation) = (attempt.parent, attempt.view, attempt.generation);
         if tip.digest == parent.0 {
             return Err(unavailable("selected parent is the materialized tip"));
         }
-        let first = tip
-            .cursor
+        tip.cursor
             .checked_add(1)
             .ok_or_else(|| unavailable("application frame number exhausted"))?;
         // A finalized frame is written to the clock before it executes; its
@@ -586,12 +967,11 @@ impl AppParentExecutor {
         };
         let walked = self.unfinalized_chain(&tip, parent, parent_view, &check);
         self.ensure_wanted(generation)?;
-        let (mut chain, mut chain_bodies) = walked?;
+        let (chain, bodies) = walked?;
         let header = chain
             .last()
             .and_then(|frame| frame.header.clone())
             .ok_or_else(|| unavailable("selected parent has no header"))?;
-        let number = header.frame_number;
         // Every GLOBAL frame a frame's reward citations name is held before
         // it executes, as for canonical execution, but only once its requests
         // root passed: above the tip's child the walked body may be another
@@ -599,19 +979,73 @@ impl AppParentExecutor {
         // the leader's body beside it is tried. The walk checked the tip's
         // child's root.
         self.hold_cited_frames(&chain[0], &header)?;
+        let deliveries = chain
+            .iter()
+            .map(|frame| bundle_deliveries(&self.canonical_bundles(frame)))
+            .sum();
+        Ok(Walked {
+            tip,
+            chain,
+            bodies,
+            header,
+            deliveries,
+        })
+    }
 
-        // Drop any stale branch before capturing another, but only now: a
-        // proposal on a parent that cannot be executed keeps the one in use.
-        *self.prepared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Execute `walked` in a new private branch and keep the result, under
+    /// the limits `slot` admits. Every handle on the branch, and the slot, is
+    /// released when this returns anything but the result.
+    fn execute_chain(
+        &self,
+        attempt: &Attempt,
+        walked: Walked,
+        wide: bool,
+        slot: Option<HostSlot>,
+    ) -> Result<Ran> {
+        let generation = attempt.generation;
+        let expected_delta = walked.expected_delta();
+        let Walked {
+            tip,
+            mut chain,
+            bodies: mut chain_bodies,
+            header,
+            deliveries,
+        } = walked;
+        let (first, number) = (tip.cursor + 1, header.frame_number);
+        let limits = if slot.is_some() {
+            wide_branch_limits(chain.len())
+        } else {
+            private_branch_limits()
+        };
+        // Why a chain that wants wide limits has a single frame's.
+        let fallback = if wide && slot.is_none() {
+            "base_limits"
+        } else {
+            "none"
+        };
+        if wide {
+            info!(
+                core_id = self.core_id,
+                filter = %hex::encode(&self.filter),
+                frame = number,
+                frames = chain.len(),
+                deliveries,
+                expected_delta,
+                slot_wait_ms = attempt.slot_wait.as_millis() as u64,
+                fallback,
+                "executing a long or large unfinalized chain privately"
+            );
+        }
+        let executing = std::time::Instant::now();
         let branch = match (
             self.global_anchor_store.backing_store_identity(),
             self.exec.crdt().backing_store_identity(),
         ) {
-            (Some(anchor), Some(own)) if anchor == own => self
-                .exec
-                .capture_execution_branch(private_branch_limits())?,
+            (Some(anchor), Some(own)) if anchor == own => {
+                self.exec.capture_execution_branch(limits)?
+            }
             _ => self.exec.capture_anchored_execution_branch(
-                private_branch_limits(),
+                limits,
                 self.global_anchor_store.clone(),
                 header.global_frame_number,
             )?,
@@ -624,9 +1058,156 @@ impl AppParentExecutor {
             .map_err(|_| unavailable("frame outflows poisoned"))?
             .clone();
         let outflows: Arc<FrameOutflows> = Arc::new(std::sync::Mutex::new(copy));
+        let overlay = branch.overlay().clone();
+        let held_view = overlay
+            .view()
+            .ok_or_else(|| unavailable("the captured view was released"))?;
+        let window = self.hold_window();
+        let scope = VerificationScope::under_view(&attempt.pin, held_view.clone(), window);
+        let progress = held_view.progress();
+        let viewing = Arc::new(reaper::RunningView {
+            view: held_view.clone(),
+            scope: scope.clone(),
+            frame: number,
+            frames: chain.len(),
+            executed: Default::default(),
+            overran: Default::default(),
+            long_held: Default::default(),
+        });
+        *self.viewing.lock().unwrap_or_else(|e| e.into_inner()) = Some(viewing.clone());
+        let watched = reaper::WatchedView(self.viewing.clone());
+        self.watch();
+        let executed = {
+            let _entered = scope.enter();
+            self.execute_frames(
+                generation,
+                &mut chain,
+                &mut chain_bodies,
+                first,
+                &header,
+                &branch,
+                &outflows,
+                &viewing.executed,
+            )
+        };
+        drop(watched);
+        if scope.residual() > 0 {
+            return Ok(Ran::Residual(scope));
+        }
+        let processed = match executed {
+            Ok(processed) => processed,
+            Err(error) if !wide && overlay.over_total() => return Ok(Ran::OverTotal(error)),
+            Err(error) => return Err(error),
+        };
+        end_cited_wait(self.core_id, &self.filter, number, CITED_PRIVATE_PARENT);
+        let crdt = manager.crdt();
+        let check = build_requests_root_check(
+            manager.clone(),
+            self.inclusion_prover.clone(),
+            crdt.clone(),
+            self.app_address.clone(),
+            Arc::new(std::sync::atomic::AtomicU64::new(number)),
+            outflows.clone(),
+            clock.clone(),
+            self.filter.clone(),
+            self.leader.shard_drain.clone(),
+            None,
+        );
+        info!(
+            core_id = self.core_id,
+            filter = %hex::encode(&self.filter),
+            frame = number,
+            view = attempt.view,
+            base = tip.cursor,
+            frames = chain.len(),
+            processed,
+            deliveries,
+            expected_delta,
+            delta = overlay.stats().delta_bytes,
+            wide = slot.is_some(),
+            fallback,
+            slot_wait_ms = attempt.slot_wait.as_millis() as u64,
+            spills = attempt.spills,
+            spill_ops = attempt.spilled_operations,
+            window_used_s = window
+                .saturating_sub(held_view.hold_window_left(window))
+                .as_secs(),
+            exec_ms = executing.elapsed().as_millis() as u64,
+            elapsed_ms = attempt.started.elapsed().as_millis() as u64,
+            "executed unfinalized selected app parent privately"
+        );
+        let frame = chain
+            .last()
+            .expect("a chain holds the selected parent")
+            .clone();
+        let result = Arc::new(PrivateAppParent {
+            frame,
+            digest: attempt.parent,
+            view: attempt.view,
+            base: tip.cursor,
+            frame_number: number,
+            request_free_below: chain[..chain.len() - 1]
+                .iter()
+                .map(|frame| frame.requests.is_empty())
+                .collect(),
+            chain_bodies,
+            clock,
+            crdt,
+            manager,
+            outflows,
+            check,
+            _branch: branch,
+            held_view,
+            host_slot: std::sync::Mutex::new(slot),
+            installed: execution_clock(),
+            last_used: std::sync::Mutex::new(None),
+        });
+        // From here the branch ages: its votes' reads do not renew it.
+        drop(progress);
+        // Under the lock `clear` and `retire_through` take, so neither can
+        // pass between the checks and the install.
+        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_wanted(generation)?;
+        if result.base >= self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            *prepared = Some(result.clone());
+        }
+        drop(prepared);
+        self.watch();
+        Ok(Ran::Done(result))
+    }
+
+    /// Have the views this executor holds looked at from now on.
+    fn watch(&self) {
+        reaper::watch(
+            &self.prepared,
+            &self.viewing,
+            self.slots(),
+            self.core_id,
+            &self.filter,
+        );
+    }
+
+    /// Execute the chain's frames in `branch`, oldest first; how many bundles
+    /// they processed.
+    #[allow(clippy::too_many_arguments)] // One loop's state, borrowed by its one caller.
+    fn execute_frames(
+        &self,
+        generation: u64,
+        chain: &mut [AppShardFrame],
+        chain_bodies: &mut [ChainBody],
+        first: u64,
+        parent: &quil_types::proto::global::FrameHeader,
+        branch: &quil_execution::ExecutionBranch,
+        outflows: &Arc<FrameOutflows>,
+        executed: &std::sync::atomic::AtomicUsize,
+    ) -> Result<usize> {
+        let clock: Arc<dyn ClockStore> = branch.clock_store().clone();
+        let manager = branch.manager().clone();
         let mut processed = 0;
         for offset in 0..chain.len() {
             let at = first + offset as u64;
+            #[cfg(test)]
+            self.step(Step::Frame(offset));
             self.ensure_wanted(generation)?;
             if offset > 0 {
                 let check = build_requests_root_check(
@@ -656,8 +1237,9 @@ impl AppParentExecutor {
                     chain[offset] = alternate;
                     chain_bodies[offset].2 = bytes;
                 }
-                self.hold_cited_frames(&chain[offset], &header)?;
+                self.hold_cited_frames(&chain[offset], parent)?;
             }
+            let before = branch.overlay().stats();
             let frame = &chain[offset];
             let header = frame.header.as_ref().expect("checked above");
             let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?.to_vec();
@@ -686,69 +1268,18 @@ impl AppParentExecutor {
             let digest = quil_execution::token_intrinsic::accumulator_header::report_digest(
                 &materialized.accumulator_report,
             );
-            update_outflow(&outflows, at, |outflow| {
+            update_outflow(outflows, at, |outflow| {
                 outflow.fee_total = Some(materialized.fee_total);
                 outflow.settlements = Some(materialized.settlements);
                 outflow.spends = Some(materialized.spends);
                 outflow.accumulator = Some(digest);
             });
+            if !within_one_frame(&before, &branch.overlay().stats()) {
+                return Err(unavailable("private frame over the per-frame limit"));
+            }
+            executed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        end_cited_wait(self.core_id, &self.filter, number, CITED_PRIVATE_PARENT);
-        let crdt = manager.crdt();
-        let check = build_requests_root_check(
-            manager.clone(),
-            self.inclusion_prover.clone(),
-            crdt.clone(),
-            self.app_address.clone(),
-            Arc::new(std::sync::atomic::AtomicU64::new(number)),
-            outflows.clone(),
-            clock.clone(),
-            self.filter.clone(),
-            self.leader.shard_drain.clone(),
-            None,
-        );
-        info!(
-            core_id = self.core_id,
-            filter = %hex::encode(&self.filter),
-            frame = number,
-            view = parent_view,
-            base = tip.cursor,
-            frames = chain.len(),
-            processed,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "executed unfinalized selected app parent privately"
-        );
-        let frame = chain
-            .last()
-            .expect("a chain holds the selected parent")
-            .clone();
-        let result = Arc::new(PrivateAppParent {
-            frame,
-            digest: parent,
-            view: parent_view,
-            base: tip.cursor,
-            frame_number: number,
-            request_free_below: chain[..chain.len() - 1]
-                .iter()
-                .map(|frame| frame.requests.is_empty())
-                .collect(),
-            chain_bodies,
-            clock,
-            crdt,
-            manager,
-            outflows,
-            check,
-            _branch: branch,
-        });
-        // Under the lock `clear` and `retire_through` take, so neither can
-        // pass between the checks and the install.
-        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_wanted(generation)?;
-        if result.base >= self.retired.load(std::sync::atomic::Ordering::Acquire) {
-            *prepared = Some(result.clone());
-        }
-        drop(prepared);
-        Ok(result)
+        Ok(processed)
     }
 
     /// Whether this member holds every GLOBAL frame the reward citations of

@@ -18144,6 +18144,7 @@ pub(crate) fn materialize_app_shard_requests_until(
     {
         let _step = StepTimer::start(&mut steps.preverify, probe::Section::AppFramePreverify);
         execution_manager.preverify_app_frame_bundles(anchor, &canonical, Some(stopped));
+        quil_execution::verification_scope::ensure_no_residual()?;
     }
     if preverify_start.elapsed() > std::time::Duration::from_secs(1) {
         info!(
