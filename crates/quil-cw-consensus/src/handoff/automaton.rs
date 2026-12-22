@@ -140,12 +140,25 @@ pub const PARENT_UNAVAILABLE: &str = "parent unavailable";
 /// privately. The wait lasts as long as the view and refuses nothing.
 pub const PARENT_BUSY: &str = "private execution of another parent running";
 
-/// The reason a read failed with `error`: [`PARENT_BUSY`], or `otherwise`.
-fn unread(error: &QuilError, otherwise: &'static str) -> &'static str {
+/// Why a turn or vote waits after this member's private execution of the
+/// parent was stopped, by a stopping host or a discarded history: it says
+/// nothing about the parent. Waits as on [`PARENT_BUSY`].
+pub const EXECUTION_STOPPED: &str = "private execution of the parent stopped";
+
+/// Why a private execution that failed with `error` is to be waited for;
+/// `None`: the failure is about the parent.
+pub fn execution_wait(error: &QuilError) -> Option<&'static str> {
     match error {
-        QuilError::PrivateExecutionBusy(_) => PARENT_BUSY,
-        _ => otherwise,
+        QuilError::PrivateExecutionBusy(_) => Some(PARENT_BUSY),
+        QuilError::StorageWorkStopped(_) => Some(EXECUTION_STOPPED),
+        _ => None,
     }
+}
+
+/// The reason a read failed with `error`: an [`execution_wait`], or
+/// `otherwise`.
+fn unread(error: &QuilError, otherwise: &'static str) -> &'static str {
+    execution_wait(error).unwrap_or(otherwise)
 }
 
 /// A vote's complete check.
@@ -442,10 +455,16 @@ impl HandoffProposer {
         (seal.digest() == context.parent.0).then_some(seal)
     }
 
-    /// Note that `step` waits for another private execution, and wait. A
-    /// turn's wait is not counted toward [`PARENT_WAITS`].
-    fn wait_busy(&self, step: Step, context: ProposalContext, detail: String) -> Deferral {
-        self.note(step, context, PARENT_BUSY, detail.clone());
+    /// Note that `step` waits for a private execution, and wait. A turn's
+    /// wait is not counted toward [`PARENT_WAITS`].
+    fn wait_busy(
+        &self,
+        step: Step,
+        context: ProposalContext,
+        reason: &'static str,
+        detail: String,
+    ) -> Deferral {
+        self.note(step, context, reason, detail.clone());
         Deferral::busy(detail)
     }
 
@@ -459,7 +478,9 @@ impl HandoffProposer {
                 *self.parent_waits.lock().unwrap() = (context.view, 0);
                 Ok(Some((digest_from_identity(seal.digest()), seal.encode())))
             }
-            Err((PARENT_BUSY, detail)) => Err(self.wait_busy(Step::Propose, context, detail)),
+            Err((reason @ (PARENT_BUSY | EXECUTION_STOPPED), detail)) => {
+                Err(self.wait_busy(Step::Propose, context, reason, detail))
+            }
             Err((reason, detail)) => {
                 self.decline(context, reason, detail);
                 Ok(None)
@@ -477,8 +498,8 @@ impl HandoffProposer {
     ) -> Checked {
         let expected = match self.reseal(context, parent, true) {
             Ok(seal) => seal,
-            Err((PARENT_BUSY, detail)) => {
-                return Checked::Deferred(self.wait_busy(Step::Verify, context, detail));
+            Err((reason @ (PARENT_BUSY | EXECUTION_STOPPED), detail)) => {
+                return Checked::Deferred(self.wait_busy(Step::Verify, context, reason, detail));
             }
             Err((reason, detail)) => {
                 self.note(Step::Verify, context, reason, detail);
@@ -772,8 +793,8 @@ impl GlobalProposer for HandoffProposer {
                 }
                 // Before both the `behind` probe and the count of waits: this
                 // member is about to be able to read the parent.
-                if reason == PARENT_BUSY {
-                    return Err(self.wait_busy(Step::Propose, context, detail));
+                if matches!(reason, PARENT_BUSY | EXECUTION_STOPPED) {
+                    return Err(self.wait_busy(Step::Propose, context, reason, detail));
                 }
                 if let Some(behind) = self.behind.as_ref().and_then(|probe| probe()) {
                     if let Some(liveness) = self.liveness.as_ref() {
@@ -921,8 +942,13 @@ impl HandoffProposer {
                 if let Some(sealed) = self.recognised_seal(context) {
                     return self.verify_reseal(context, &sealed, digest, &bytes);
                 }
-                if reason == PARENT_BUSY {
-                    return Checked::Deferred(self.wait_busy(Step::Verify, context, detail));
+                if matches!(reason, PARENT_BUSY | EXECUTION_STOPPED) {
+                    return Checked::Deferred(self.wait_busy(
+                        Step::Verify,
+                        context,
+                        reason,
+                        detail,
+                    ));
                 }
                 self.note(Step::Verify, context, reason, detail);
                 return if reason == PARENT_UNAVAILABLE {

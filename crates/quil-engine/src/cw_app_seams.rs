@@ -28,7 +28,7 @@ use quil_cw_consensus::adapters::{
     GlobalProposer, Liveness, ProposalContext, Recipients, Step,
 };
 use quil_cw_consensus::falcon_base::FalconPublicKey;
-use quil_cw_consensus::handoff::automaton::{HandoffProposer, ParentReader};
+use quil_cw_consensus::handoff::automaton::{execution_wait, HandoffProposer, ParentReader};
 use quil_cw_consensus::handoff::{Seal, Session};
 
 use quil_consensus::leader_provider::LeaderProvider;
@@ -1030,10 +1030,10 @@ impl GlobalProposer for AppSeamProposer {
                     .map(|leader| (parent, leader))
             }) {
             Ok(prepared) => prepared,
-            Err(error @ QuilError::PrivateExecutionBusy(_)) => {
-                return Err(self.wait_busy(Step::Propose, context.view, &error));
-            }
             Err(error) => {
+                if let Some(reason) = execution_wait(&error) {
+                    return Err(self.wait_busy(Step::Propose, context.view, reason, &error));
+                }
                 tracing::debug!(view = context.view, %error, "cw app propose: selected parent not executable privately");
                 self.note(
                     Step::Propose,
@@ -1126,20 +1126,22 @@ impl GlobalProposer for AppSeamProposer {
 }
 
 impl AppSeamProposer {
-    /// Note that `step` waits for another private execution, and wait.
-    fn wait_busy(&self, step: Step, view: u64, error: &QuilError) -> Deferral {
+    /// Note that `step` waits for a private execution, and why, and wait.
+    fn wait_busy(
+        &self,
+        step: Step,
+        view: u64,
+        reason: &'static str,
+        error: &QuilError,
+    ) -> Deferral {
         let detail = error.to_string();
-        self.note(
-            step,
-            view,
-            quil_cw_consensus::handoff::automaton::PARENT_BUSY,
-            detail.clone(),
-        );
+        self.note(step, view, reason, detail.clone());
         Deferral::busy(detail)
     }
 
     /// The vote's check, against the selected parent's own post-state;
-    /// deferred while another parent's private execution runs.
+    /// deferred while another parent's private execution runs, and when this
+    /// one was stopped.
     fn check_vote(
         &self,
         context: ProposalContext,
@@ -1168,12 +1170,12 @@ impl AppSeamProposer {
                     digest,
                     bytes,
                 ),
-                // Before the canonical check, which would refuse for lack of
-                // the parent.
-                Err(error @ QuilError::PrivateExecutionBusy(_)) => {
-                    return Err(self.wait_busy(Step::Verify, context.view, &error));
-                }
                 Err(error) => {
+                    // Before the canonical check, which would refuse for lack
+                    // of the parent.
+                    if let Some(reason) = execution_wait(&error) {
+                        return Err(self.wait_busy(Step::Verify, context.view, reason, &error));
+                    }
                     tracing::debug!(view = context.view, %error, "cw app verify: selected parent not executable privately");
                     // The canonical check then fails for lack of the parent;
                     // the private failure is the reason.

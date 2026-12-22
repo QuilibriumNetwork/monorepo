@@ -12399,9 +12399,12 @@ impl AppConsensusEngine {
                             .prepare(context.parent, context.parent_view)
                             .and_then(|parent| source.read_private(context, &parent))
                             .inspect_err(|error| {
-                                // Another parent's execution runs: the
-                                // consensus step says so and asks again.
-                                if matches!(error, QuilError::PrivateExecutionBusy(_)) {
+                                // Another parent's execution runs, or this
+                                // one was stopped: the consensus step says so
+                                // and asks again.
+                                if quil_cw_consensus::handoff::automaton::execution_wait(error)
+                                    .is_some()
+                                {
                                     return;
                                 }
                                 // The consensus automaton discards this error, so

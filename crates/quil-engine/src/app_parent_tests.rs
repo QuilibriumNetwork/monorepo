@@ -2592,6 +2592,88 @@ fn a_vote_waits_for_the_running_execution_of_its_parent() {
     );
 }
 
+/// A vote whose own private execution a stopping host ends is not decided: a
+/// refusal would be journaled as this member's nullify. It then waits, and
+/// ends with the engine that asked for it.
+#[test]
+fn a_vote_whose_execution_was_stopped_is_deferred_until_its_engine_ends() {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{deterministic, Clock as _, Runner as _, Supervisor as _};
+    use quil_cw_consensus::adapters::{Deferral, GlobalProposer as _, ProposalContext};
+    const FRAMES: u64 = 3;
+    let rig = rig();
+    let selected = *linked_frames(&rig, FRAMES).last().unwrap();
+    let voted = offer(&rig, &sibling(&parent(&rig, 0).0, 8));
+    let view = RANK + FRAMES;
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(gate.clone());
+    let led = leader(&rig, rig.clock.clone());
+    let parents = Arc::new(executor_full(
+        &rig,
+        rig.clock.clone(),
+        gate.validation(),
+        Arc::new(|_: &AppShardFrame| Ok(())),
+        led.clone(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    parents.bind_stop(stop.clone());
+    let proposer = Arc::new(seam(&rig, led, parents, Arc::new(Sent::default())));
+    let vote = std::thread::spawn({
+        let proposer = proposer.clone();
+        let context = ProposalContext {
+            epoch: 0,
+            view,
+            parent_view: view - 1,
+            parent: selected,
+            leader: None,
+        };
+        move || proposer.verify_or_defer(context, voted, None)
+    });
+    gate.wait_entered();
+    stop.store(true, Ordering::Release);
+    gate.open();
+    let answer = vote.join().unwrap();
+    assert!(
+        matches!(
+            answer,
+            Err(Deferral {
+                until_view_end: true,
+                ..
+            })
+        ),
+        "a vote whose execution was stopped is decided: {answer:?}"
+    );
+
+    // Virtual time: each look below takes a real millisecond at least.
+    deterministic::Runner::timed(Duration::from_secs(86_400)).start(|context| async move {
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            proposer.clone(),
+            rig.blocks.clone(),
+        );
+        let idle = Arc::strong_count(&proposer);
+        let vote = automaton
+            .verify(asked(view, view - 1, selected), voted)
+            .await;
+        context.sleep(EXECUTION).await;
+        assert!(
+            Arc::strong_count(&proposer) > idle,
+            "the vote was given up while its engine waits for it"
+        );
+        // The engine is aborted, and what it waited for dropped.
+        drop(vote);
+        let patience = std::time::Instant::now() + quil_cw_consensus::engine_host::TEST_HANG;
+        while Arc::strong_count(&proposer) > idle {
+            assert!(
+                std::time::Instant::now() < patience,
+                "the vote's wait outlives its engine"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            context.sleep(Duration::from_millis(250)).await;
+        }
+    });
+}
+
 /// A plain leader whose parent waits for another parent's execution keeps its
 /// turn past its patience, and proposes once its own parent executed.
 #[test]

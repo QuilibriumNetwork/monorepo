@@ -1538,11 +1538,18 @@ impl GlobalProposer for SharedExecutor {
 
 /// Refuses while `running`, then reads `parent`.
 fn read_once_free(running: Running, parent: AuthorizedParent) -> ParentReader {
+    read_after(running, QuilError::PrivateExecutionBusy, parent)
+}
+
+/// Fails with `error` while `running`, then reads `parent`.
+fn read_after(
+    running: Running,
+    error: fn(String) -> QuilError,
+    parent: AuthorizedParent,
+) -> ParentReader {
     Arc::new(move |_| {
         if running() {
-            return Err(QuilError::PrivateExecutionBusy(
-                "frame 7 of another parent".into(),
-            ));
+            return Err(error("frame 7 of another parent".into()));
         }
         Ok(parent.clone())
     })
@@ -1709,6 +1716,33 @@ fn a_vote_whose_private_parent_waits_for_another_execution_is_given() {
         )
         .unwrap()
         .with_private_reader(Some(read_once_free(running, parent)))
+    });
+    assert_voted_once_free(vote, digest);
+}
+
+/// So is one whose parent's private execution was stopped: that says nothing
+/// about the parent.
+#[test]
+fn a_vote_whose_parents_execution_was_stopped_is_not_refused() {
+    let (session, _) = session();
+    let parent = genesis(&session);
+    let above = (0, Digest(parent.checkpoint.digest));
+    let (digest, bytes) = DataProposer.propose(1, above.1).unwrap();
+    let vote = step_behind_an_execution(1, above, Some((digest, bytes)), |running| {
+        HandoffProposer::new(
+            Arc::new(SharedExecutor {
+                running: running.clone(),
+                executes: false,
+            }),
+            session.clone(),
+            reader(Arc::new(Mutex::new(None))),
+        )
+        .unwrap()
+        .with_private_reader(Some(read_after(
+            running,
+            QuilError::StorageWorkStopped,
+            parent,
+        )))
     });
     assert_voted_once_free(vote, digest);
 }
