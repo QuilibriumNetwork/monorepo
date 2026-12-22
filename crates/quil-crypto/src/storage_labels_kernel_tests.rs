@@ -813,3 +813,85 @@ fn columns_not_taken_when_the_kernel_goes_off_are_computed_again() {
         "RELEASED-AGAIN: a lane that had its column digests was labelled again"
     );
 }
+
+/// A leaf alone has its last layer taken, its caller long with it, so the
+/// worker waits to hand over its column digests. The kernel goes off then:
+/// they were folded with it, so the leaf is labelled again, told to restart.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_leaf_alone_whose_kernel_goes_off_before_its_columns_are_taken_is_labelled_again() {
+    static QUEUE: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+    const WORKER: &str = "leaf-alone";
+    let Some(kernel @ Kernel::Avx2(token)) = unchecked() else {
+        return;
+    };
+    let expected = generic(0);
+    let (requests, members) = requests(kernel, 0..1);
+    let [(held, receiver)] = members.try_into().ok().expect("one lane");
+    let (restarts, waited) = std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name(WORKER.into())
+            .spawn_scoped(scope, || run(&QUEUE, requests))
+            .expect("worker");
+        let (mut layers, restarts, waited) = (Vec::new(), Cell::new(0), Cell::new(None));
+        let labels = receive(
+            nodes(0),
+            LAYERS,
+            receiver,
+            &held.attempt,
+            &mut |step| {
+                match step {
+                    Step::Layer(index, _) if index + 1 == LAYERS && waited.get().is_none() => {
+                        waited.set(Some(waiting(WORKER)));
+                        token.turn_off("another batch");
+                    }
+                    Step::Restart => restarts.set(restarts.get() + 1),
+                    Step::Layer(..) => {}
+                }
+                push(step, &mut layers);
+            },
+            &|| false,
+        );
+        let (_, columns) = labels.expect("labels");
+        assert!((layers, columns) == expected, "the leaf's labels");
+        worker.join().unwrap();
+        (restarts.get(), waited.get())
+    });
+    assert!(waited == Some(true), "the worker never waited to send");
+    assert!(
+        restarts == 1,
+        "OFF-ALONE: column digests folded before the kernel went off were handed over \
+         (restarts {restarts})"
+    );
+}
+
+/// Whether the thread named `name` is seen asleep twice running, at most a
+/// minute on: a worker past its last fold sleeps only to hand over.
+#[cfg(target_os = "linux")]
+fn waiting(name: &str) -> bool {
+    let asleep = || {
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return false;
+        };
+        tasks.flatten().any(|task| {
+            let path = task.path();
+            let named = std::fs::read_to_string(path.join("comm"))
+                .is_ok_and(|comm| comm.trim_end() == name);
+            named
+                && std::fs::read_to_string(path.join("stat")).is_ok_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('S'))
+                })
+        })
+    };
+    let started = std::time::Instant::now();
+    let mut seen = 0;
+    while started.elapsed() < Duration::from_secs(60) {
+        seen = if asleep() { seen + 1 } else { 0 };
+        if seen == 2 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
