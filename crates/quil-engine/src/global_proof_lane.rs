@@ -804,6 +804,12 @@ impl GlobalProofLane {
             .map(|s| (s.queued, s.settled))
     }
 
+    /// When pending `digest` was first offered (tests of the margin).
+    #[cfg(test)]
+    pub(crate) fn offered_of(&self, digest: &[u8; 32]) -> Option<Instant> {
+        self.lock().entries.get(digest).map(|e| e.offered)
+    }
+
     /// Hold `digest` as accepted at `since` (tests of the held set).
     #[cfg(test)]
     pub(crate) fn hold_at(&self, digest: [u8; 32], class: Class, bytes: usize, since: Instant) {

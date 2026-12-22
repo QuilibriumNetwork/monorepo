@@ -458,3 +458,100 @@ fn a_busy_turn_is_counted_and_its_wait_ends_at_a_verdict() {
     assert_eq!(lane.stats().busy, 2, "T15: no busy turn added");
     assert!(!lane.released(&x), "T15: busy turns are no failures");
 }
+
+/// T16: an O digest evicted by other offers and offered again keeps its
+/// first offer, so a verdict another path caches meanwhile keeps its full
+/// margin. Fails with "MARGIN RESTARTED" when the offer again restarts it.
+#[test]
+fn an_evicted_digest_offered_again_keeps_its_first_offer() {
+    let lane = GlobalProofLane::new(16, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    let x = key(60_000);
+    let offer_x = || {
+        lane.offer(
+            x,
+            10,
+            1,
+            counting(&count, LaneVerdict::Accepted),
+            Sender::Other,
+        )
+    };
+    assert_eq!(offer_x(), Offered::Queued, "T16 SETUP: queued");
+    let first = lane.offered_of(&x).expect("T16 SETUP: pending");
+    let mut offers: u16 = 0;
+    while lane.pending(&x) && offers < 20_000 {
+        flood(&lane, offers, 1);
+        offers += 1;
+    }
+    assert!(
+        !lane.pending(&x),
+        "T16 SETUP: evicted within {offers} offers"
+    );
+    assert_eq!(offer_x(), Offered::Queued, "T16 SETUP: queued again");
+    assert_eq!(
+        lane.offered_of(&x),
+        Some(first),
+        "MARGIN RESTARTED: an evicted digest offered again lost its first offer"
+    );
+    let at = Instant::now() + Duration::from_secs(10);
+    assert_eq!(lane.settlement(&x, at), Settlement::Unsettled, "T16: held");
+    assert_eq!(
+        lane.stamp_of(&x).map(|(queued, _)| queued),
+        Some(first),
+        "MARGIN RESTARTED: a verdict cached elsewhere is stamped from its offer again"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0, "T16: never verified here");
+}
+
+/// T17: busy waits that end, at any verdict, log no line per entry; the
+/// summary carries their count, longest wait and most busy turns. Fails
+/// with "PER-ENTRY LINE" when each logs its own line.
+#[test]
+fn ended_busy_waits_log_only_in_the_summary() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _guard = logs.install();
+    let lane = GlobalProofLane::new(17, false);
+    let entries = 8u16;
+    for n in 0..entries {
+        let turns = Arc::new(AtomicUsize::new(0));
+        let busy_then_rejected: LaneJob = Arc::new(move || {
+            if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+                LaneVerdict::Busy
+            } else {
+                LaneVerdict::Rejected
+            }
+        });
+        lane.offer(key(n), 10, 1, busy_then_rejected, Sender::Other);
+    }
+    let mut ran = 0;
+    while ran < 100 && lane.run_one() {
+        ran += 1;
+    }
+    assert_eq!(
+        ran,
+        2 * entries as usize,
+        "T17 SETUP: a busy turn, then a verdict each"
+    );
+    assert_eq!(
+        lane.stats().busy_ended,
+        entries as usize,
+        "T17: every ended wait counted"
+    );
+    assert_eq!(
+        logs.lines_with("busy wait ended"),
+        Vec::<String>::new(),
+        "PER-ENTRY LINE: an ended busy wait logged its own line"
+    );
+    {
+        let mut state = lane.lock();
+        lane.summarize(&mut state, Instant::now() + SUMMARY_INTERVAL * 2);
+    }
+    let summary = logs.lines_with("GLOBAL proof lane summary");
+    assert_eq!(summary.len(), 1, "T17: one summary");
+    for field in ["busy_ended=8", "busy_turns_max=1", "busy_wait_max_secs="] {
+        assert!(
+            summary[0].contains(field),
+            "T17: the summary carries {field}"
+        );
+    }
+}
