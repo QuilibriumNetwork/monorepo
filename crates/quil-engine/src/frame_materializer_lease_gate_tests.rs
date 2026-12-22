@@ -161,7 +161,9 @@ fn the_leader_routes_a_message_as_the_materializer_does() {
 /// T9, a member's arm: on the thread whose proposal over the ancestor gave
 /// up (its proofs queued), a vote over the same ancestor verifies them as
 /// every member does: the cached-only scope covered the proposal's call
-/// only.
+/// only. The queued proofs' job reads the source's engines for a moment as
+/// it starts, and a vote capturing them just then ends as busy: it is asked
+/// again, as the consensus adapter asks a deferred vote.
 #[test]
 fn a_vote_after_a_proposal_gave_up_verifies_the_ancestor() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,15 +173,27 @@ fn a_vote_after_a_proposal_gave_up_verifies_the_ancestor() {
     let misses = ANCESTRY_MISSES.load(Ordering::Relaxed);
     let (proposed_tx, proposed) = std::sync::mpsc::channel();
     let (voted_tx, voted) = std::sync::mpsc::channel();
-    let held = std::thread::scope(|scope| {
+    let (ended, busy) = std::thread::scope(|scope| {
         let executor = &executor;
         scope.spawn(move || {
             let proposal = executor.prepare(context, 1, blocks, verifier, true);
             let missed = proposal.err().is_some_and(|e| is_not_verified_here_yet(&e));
             let leaked = quil_execution::token_intrinsic::dispatch::executing_cached_only();
             let _ = proposed_tx.send((missed, leaked));
-            let vote = executor.prepare(context, 1, blocks, verifier, false);
-            let _ = voted_tx.send(vote.is_ok());
+            let begun = Instant::now();
+            let vote = loop {
+                match executor.prepare(context, 1, blocks, verifier, false) {
+                    Err(error)
+                        if quil_execution::source_busy(&error)
+                            && begun.elapsed() < PROGRESS_LIMIT =>
+                    {
+                        eprintln!("T9: the vote is asked again: {error:#}");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    vote => break vote.map(|_| ()).map_err(|error| format!("{error:#}")),
+                }
+            };
+            let _ = voted_tx.send(vote);
         });
         let Ok((missed, leaked)) = proposed.recv_timeout(PROGRESS_LIMIT) else {
             std::fs::write(dir.path().join("release"), b"").unwrap();
@@ -188,38 +202,38 @@ fn a_vote_after_a_proposal_gave_up_verifies_the_ancestor() {
         // Progress: the worker is asked, or the vote ends first. A vote
         // that verifies waits on the held worker until released.
         let begun = Instant::now();
-        let held = missed
-            && !leaked
-            && loop {
-                if dir.path().join("started").exists() {
-                    break match voted.recv_timeout(RETURN_WITHIN) {
-                        Ok(_) => false,
-                        Err(_) => executor.busy(),
-                    };
-                }
-                if voted.try_recv().is_ok() {
-                    break false;
-                }
-                assert!(
-                    begun.elapsed() < PROGRESS_LIMIT,
-                    "the vote neither reached the worker nor ended"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            };
+        let ended = loop {
+            if !missed || leaked {
+                break None;
+            }
+            if dir.path().join("started").exists() {
+                break voted.recv_timeout(RETURN_WITHIN).ok();
+            }
+            if let Ok(vote) = voted.try_recv() {
+                break Some(vote);
+            }
+            assert!(
+                begun.elapsed() < PROGRESS_LIMIT,
+                "the vote neither reached the worker nor ended"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let busy = executor.busy();
         std::fs::write(dir.path().join("release"), b"").unwrap();
         assert!(missed, "T9: the proposal gave up as not verified here yet");
         assert!(
             !leaked,
             "CACHED-ONLY LEAKED TO A VOTE: the scope outlived the proposal's call"
         );
-        held
+        (ended, busy)
     });
     assert!(
         ANCESTRY_MISSES.load(Ordering::Relaxed) > misses,
         "T9: the ancestor's proofs were queued"
     );
     assert!(
-        held,
-        "CACHED-ONLY LEAKED TO A VOTE: a vote over the ancestor did not verify its proof"
+        ended.is_none() && busy,
+        "CACHED-ONLY LEAKED TO A VOTE: a vote over the ancestor did not verify its proof: \
+         it ended as {ended:?}, the lease held: {busy}"
     );
 }
