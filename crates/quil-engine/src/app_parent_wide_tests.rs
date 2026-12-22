@@ -657,6 +657,78 @@ fn a_quiet_shards_branch_is_released() {
     assert!(!keeps_branch(&executor), "kept on a full volume");
 }
 
+/// A kept branch past its age limit serves nobody: the call that finds it
+/// executes the parent again.
+#[test]
+fn a_kept_branch_past_its_age_is_executed_again_by_the_same_call() {
+    ExecutionViewAdmission::process().set_policy(4, secs(600));
+    let rig = rig();
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    let executor = plain(&rig);
+    let kept = executor.prepare(digest, RANK).unwrap();
+    advance_execution_clock(secs(601));
+    let again = executor
+        .prepare(digest, RANK)
+        .expect("a call that finds an expired branch executes");
+    assert!(!Arc::ptr_eq(&kept, &again), "an expired branch was used");
+    assert_eq!(cursor(&again.crdt, &rig.filter), Some(1));
+}
+
+/// A branch executed over one tip is no answer over the next: the parent is
+/// checked against what canonical state became, as a new executor checks it.
+#[test]
+fn a_kept_branch_is_not_used_over_another_tip() {
+    let prepared_again = |diverged: bool| {
+        let rig = rig();
+        let (first, below) = parent(&rig, 0);
+        offer(&rig, &first);
+        let canonical = canonical_check(&rig);
+        let checked = || -> AppRequestsRootCheck {
+            let canonical = canonical.clone();
+            // The fixture's first frame states no roots.
+            Arc::new(move |frame: &AppShardFrame| {
+                match frame.header.as_ref().unwrap().frame_number {
+                    1 => Ok(()),
+                    _ => canonical(frame),
+                }
+            })
+        };
+        let kept = executor(&rig, rig.clock.clone(), true, checked());
+        let prepared = kept.prepare(below, RANK).unwrap();
+        let selected = offer(&rig, &child_of(&rig, &prepared, below));
+        let outflows = prepared.outflows.lock().unwrap().clone();
+        drop(prepared);
+        assert_eq!(kept.prepare(selected, RANK + 1).unwrap().base, 0);
+        *rig.outflows.lock().unwrap() = outflows;
+        if diverged {
+            // One vertex the private execution of the first frame never saw.
+            let mut tree = quil_tries::VectorCommitmentTree::new();
+            tree.insert(&[0], &[1], &[], &1.into()).unwrap();
+            let tree = quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap();
+            let address = [3; 32];
+            write_coins(&rig, &[LegacyCoin { address, tree }]);
+        }
+        materialize(&rig, &first);
+        let base = |executor: &AppParentExecutor| {
+            let prepared = executor.prepare(selected, RANK + 1);
+            prepared
+                .map(|parent| parent.base)
+                .map_err(|error| error.to_string())
+        };
+        let new = executor(&rig, rig.clock.clone(), true, checked());
+        (base(&kept), base(&new))
+    };
+    let (kept, new) = prepared_again(false);
+    assert_eq!((kept, new), (Ok(1), Ok(1)), "the base of each answer");
+    let (kept, new) = prepared_again(true);
+    assert!(
+        new.is_err(),
+        "the state below the parent is the one it states"
+    );
+    assert_eq!(kept, new, "a branch over the tip before was used");
+}
+
 #[test]
 fn a_running_execution_gives_its_view_up_on_a_full_volume() {
     let chain = delivery_chain(&[1, 1], FILLER);
@@ -927,16 +999,22 @@ fn proofs_are_verified_before_a_view_is_held() {
     let shields = shields(3, &[80]);
     shields.write_coins();
     let dir = shields.dir.path().to_path_buf();
-    let seen = Arc::new(Mutex::new((usize::MAX, 0)));
-    let at_capture = seen.clone();
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let seen = captures.clone();
     at_steps(&shields.executor, move |step| {
         if step == Step::Capture {
             let views = ExecutionViewAdmission::process().active();
-            *at_capture.lock().unwrap() = (views, runs(&dir));
+            seen.lock().unwrap().push((views, runs(&dir)));
         }
     });
     shields.prepare().unwrap();
-    assert_eq!(*seen.lock().unwrap(), (0, 3), "views and proofs by then");
+    // Every capture counts: a second one follows proofs verified between
+    // them, and would hide what the first one was taken without.
+    assert_eq!(
+        *captures.lock().unwrap(),
+        [(0, 3)],
+        "views held and proofs verified at each capture"
+    );
     assert_eq!(shields.runs(), 3, "a proof was verified twice");
 }
 

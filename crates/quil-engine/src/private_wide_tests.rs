@@ -50,7 +50,8 @@ fn other_process() {
     let slots = WideSlots::new(PathBuf::from(dir), 1, 1);
     let held: Box<dyn std::any::Any> = match std::env::var(ROLE).unwrap().as_str() {
         "holder" => Box::new(slots.try_slot().unwrap().expect("the slot is free")),
-        "waiter" => Box::new(slots.announce().unwrap().expect("nobody probes")),
+        // Whether anyone sees it is for the other process to say.
+        "waiter" => Box::new(slots.announce().unwrap()),
         role => panic!("no role {role}"),
     };
     println!("child-ready");
