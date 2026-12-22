@@ -188,6 +188,9 @@ pub struct LaneStats {
     pub busy: usize,
     /// Entries whose busy wait ended with a verdict.
     pub busy_ended: usize,
+    /// The longest of those waits, and the most busy turns one took.
+    pub busy_wait_max_secs: u64,
+    pub busy_turns_max: u32,
     pub released: usize,
     pub evicted_o: usize,
     pub refused_full: usize,
@@ -218,6 +221,10 @@ struct State {
     turned_order: VecDeque<[u8; 32]>,
     stamps: HashMap<[u8; 32], Stamp>,
     stamp_order: VecDeque<[u8; 32]>,
+    /// Evicted O digests → their first offer here, so one offered again
+    /// keeps its margin's start ([`SETTLE_ENTRIES`] newest evictions).
+    first_offers: HashMap<[u8; 32], Instant>,
+    first_offer_order: VecDeque<[u8; 32]>,
     held: HashMap<[u8; 32], HeldEntry>,
     held_order: VecDeque<[u8; 32]>,
     held_bytes: usize,
@@ -254,6 +261,8 @@ impl GlobalProofLane {
                 turned_order: VecDeque::new(),
                 stamps: HashMap::new(),
                 stamp_order: VecDeque::new(),
+                first_offers: HashMap::new(),
+                first_offer_order: VecDeque::new(),
                 held: HashMap::new(),
                 held_order: VecDeque::new(),
                 held_bytes: 0,
@@ -341,9 +350,13 @@ impl GlobalProofLane {
             let evicted = state.others.swap_remove(at);
             if let Some(entry) = state.entries.remove(&evicted) {
                 state.bytes -= entry.bytes;
+                Self::remember_offer(&mut state, evicted, entry.offered);
             }
             state.window.evicted_o += 1;
         }
+        // An evicted digest offered again keeps its first offer: a verdict
+        // another path caches meanwhile rides only after its full margin.
+        let offered = state.first_offers.get(&digest).copied().unwrap_or(now);
         let provers = match &sender {
             Sender::Prover(prover) => vec![prover.clone()],
             Sender::Other => Vec::new(),
@@ -357,7 +370,7 @@ impl GlobalProofLane {
                 job,
                 provers,
                 verifying: false,
-                offered: now,
+                offered,
                 busy: 0,
                 busy_since: None,
             },
@@ -436,6 +449,27 @@ impl GlobalProofLane {
             while state.stamp_order.len() > SETTLE_ENTRIES {
                 if let Some(oldest) = state.stamp_order.pop_front() {
                     state.stamps.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Remember evicted `digest`'s first offer, the earliest seen.
+    fn remember_offer(state: &mut State, digest: [u8; 32], offered: Instant) {
+        use std::collections::hash_map::Entry as Slot;
+        match state.first_offers.entry(digest) {
+            Slot::Occupied(mut first) => {
+                if offered < *first.get() {
+                    first.insert(offered);
+                }
+            }
+            Slot::Vacant(slot) => {
+                slot.insert(offered);
+                state.first_offer_order.push_back(digest);
+                while state.first_offer_order.len() > SETTLE_ENTRIES {
+                    if let Some(oldest) = state.first_offer_order.pop_front() {
+                        state.first_offers.remove(&oldest);
+                    }
                 }
             }
         }
@@ -532,15 +566,14 @@ impl GlobalProofLane {
             entry.busy = entry.busy.saturating_add(1);
             entry.busy_since.get_or_insert(now);
         } else if let Some(since) = entry.busy_since.take() {
-            state.window.busy_ended += 1;
-            info!(
-                submission = %hex::encode(&digest[..8]),
-                operations,
-                busy_turns = entry.busy,
-                wait_secs = now.saturating_duration_since(since).as_secs(),
-                verdict = ?verdict,
-                "GLOBAL proof lane busy wait ended: a worker slot came free for it"
-            );
+            // Counted for the summary only: a line per entry floods under
+            // garbage offered while the worker is busy.
+            let w = &mut state.window;
+            w.busy_ended += 1;
+            w.busy_wait_max_secs = w
+                .busy_wait_max_secs
+                .max(now.saturating_duration_since(since).as_secs());
+            w.busy_turns_max = w.busy_turns_max.max(entry.busy);
             entry.busy = 0;
         }
         match verdict {
@@ -759,7 +792,9 @@ impl GlobalProofLane {
 
     /// The settlement of `digest`, whose verdict this node's cache holds
     /// accepted, at `now`. A pending digest whose verdict another path
-    /// cached is stamped settled now, from its first offer here. Otherwise
+    /// cached (a GLOBAL frame carrying it, executed or warmed up here) is
+    /// stamped settled now, from its first offer here, kept across
+    /// eviction for the [`SETTLE_ENTRIES`] newest evicted digests. Otherwise
     /// without a stamp it rides: it was cached before any offer here, or
     /// [`SETTLE_ENTRIES`] newer verdicts passed.
     pub fn settlement(&self, digest: &[u8; 32], now: Instant) -> Settlement {
@@ -872,6 +907,8 @@ impl GlobalProofLane {
             failed = w.failed,
             busy = w.busy,
             busy_ended = w.busy_ended,
+            busy_wait_max_secs = w.busy_wait_max_secs,
+            busy_turns_max = w.busy_turns_max,
             released = w.released,
             evicted_o = w.evicted_o,
             refused_full = w.refused_full,
