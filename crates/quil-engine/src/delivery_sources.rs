@@ -157,6 +157,21 @@ struct Fetched {
     withheld: usize,
 }
 
+impl Fetched {
+    /// Whether an operation first needed at `place` can be held: there is
+    /// room once every later one is dropped. One that overshot the cap leaves
+    /// none to those after it, however many later ones could go.
+    fn has_room(&self, place: Place) -> bool {
+        let later: usize = self
+            .operations
+            .values()
+            .filter(|held| held.place > place)
+            .map(|held| held.operation.1.len())
+            .sum();
+        self.bytes - later < self.cap
+    }
+}
+
 /// The operations taken from fetched source frames, shared with the shard's
 /// leader. An operation's id is the hash of its bytes, so it is kept; nothing
 /// vouches for the rest of its frame, so that is not.
@@ -246,20 +261,21 @@ impl FetchedOperations {
         fetched.bytes = bytes;
     }
 
-    /// Whether an operation first needed at `place` can be held: there is
-    /// room, or a later one's to take.
+    /// [`Fetched::has_room`].
     fn has_room(&self, place: Place) -> bool {
-        let fetched = self.lock();
-        fetched.bytes < fetched.cap || fetched.operations.values().any(|held| held.place > place)
+        self.lock().has_room(place)
     }
 
     /// Hold an operation, dropping later ones, latest first, to make room;
-    /// not held when there is none to make.
+    /// not held, and none dropped, when that makes none.
     fn insert(&self, needed: Needed, held: Held) {
         let mut fetched = self.lock();
         // The same id is the same bytes.
         if let Some(same) = fetched.operations.get_mut(&needed) {
             *same = held;
+            return;
+        }
+        if !fetched.has_room(held.place) {
             return;
         }
         while fetched.bytes >= fetched.cap {
@@ -1649,6 +1665,57 @@ mod tests {
             "a listed delivery waits for one left out of the listing"
         );
         assert_eq!(sources.operations.lock().bytes, 16);
+    }
+
+    /// The earliest operation overshot the cap: the next one of its frame has
+    /// no room even in place of the latest, so the latest stays, and the
+    /// frame is not fetched for it again.
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_without_room_displaces_none() {
+        let (_directory, _db, clock) = clock();
+        let large = [eight_bytes(5), [5; 8], [5; 8]].concat();
+        let (next_one, latest) = (eight_bytes(6), eight_bytes(8));
+        let needs = |number: u64, block, op: &[u8]| item((SOURCE.to_vec(), number), block, 0, op);
+        let next = [(305, 0), (306, 0), (308, 0)];
+        let asked = Asked::default();
+        let frames = serving(
+            &asked,
+            vec![
+                frame_with(&SOURCE, 5, &[&large, &next_one]),
+                frame_with(&SOURCE, 8, &[&latest]),
+            ],
+        );
+        let mut sources = DeliverySources::default();
+        sources.operations.lock().cap = 16;
+        let later = listing(&[needs(8, 308, &latest)], &next);
+        read(&mut sources, &later, &frames, delivering(), &clock).await;
+        let all = listing(
+            &[
+                needs(5, 305, &large),
+                needs(5, 306, &next_one),
+                needs(8, 308, &latest),
+            ],
+            &next,
+        );
+        read(&mut sources, &all, &frames, delivering(), &clock).await;
+        assert!(fetched(&sources, 5, &large), "setup: the large one is held");
+        assert!(
+            !fetched(&sources, 5, &next_one),
+            "setup: the next one has no room"
+        );
+        assert!(
+            fetched(&sources, 8, &latest),
+            "an operation was dropped for one that is not held"
+        );
+        assert_eq!(sources.operations.lock().bytes, 32);
+        for _ in 0..6 {
+            read(&mut sources, &all, &frames, delivering(), &clock).await;
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [8, 5],
+            "a source is fetched again for an operation without room"
+        );
     }
 
     /// A full holder says so once, with its size and what waits, and once
