@@ -528,6 +528,42 @@ async fn a_frame_held_before_a_fence_rewind_is_dropped_with_the_chain_past_it() 
     );
 }
 
+/// A seated member whose head is a frame of a session GLOBAL ended at its
+/// base, the frame after the checkpoint no longer held: its consensus start
+/// records a re-anchor and waits for it.
+#[tokio::test]
+async fn a_start_over_a_foreign_head_without_the_first_frame_owes_a_reanchor() {
+    for sealed in [true, false] {
+        let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+        let mut ended = crate::app_handoff::successor_tests::ended_at_base(sealed);
+        ended.head_alone(Some(2));
+        let (mut engine, _base) = engine_on(
+            Arc::new(quil_store::RocksClockStore::new(ended._clock_db.inner())),
+            ended.filter.clone(),
+            Some(ended.global.clone()),
+            Some(ended.shard.clone()),
+            6,
+        );
+        let refused = engine
+            .start_consensus_cw(Box::new(ended.signers.remove(0)))
+            .await
+            .err()
+            .map(|error| error.to_string());
+        let marker = crate::app_handoff::read_reanchor_marker(&ended.clock, &ended.filter).unwrap();
+        assert_eq!(
+            marker.map(|marker| (marker.generation, marker.fence, marker.from_cursor)),
+            Some((3, 3, 5)),
+            "the start owes a re-anchor, sealed {sealed}; it was refused with {refused:?}"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_some_and(|error| error.contains(REANCHOR_IN_PROGRESS)),
+            "sealed {sealed}: {refused:?}"
+        );
+    }
+}
+
 /// A member at a fence whose clock store kept the fenced session's frames
 /// past it drops them at a consensus start, and with them the frames it
 /// held for their GLOBAL frame and buffered.
