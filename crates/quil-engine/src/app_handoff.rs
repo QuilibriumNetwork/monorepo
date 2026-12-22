@@ -1299,6 +1299,17 @@ pub fn ended_frames_floor(
     clock: &dyn ClockStore,
     filter: &[u8],
 ) -> Result<Option<u64>> {
+    ended_frames_floor_held(global, clock, filter, &mut HeldOwnChain::default())
+}
+
+/// [`ended_frames_floor`], reusing and recording in `held` the session's own
+/// chain: walking [`MAX_OWN_CHAIN_FRAMES`] frames takes seconds.
+pub fn ended_frames_floor_held(
+    global: Option<&Arc<HypergraphCrdt>>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+    held: &mut HeldOwnChain,
+) -> Result<Option<u64>> {
     let txn = clock.new_transaction(false)?;
     let cursor = txn.get(&quil_store::encoding::consensus_materialized_cursor_key(
         filter,
@@ -1331,11 +1342,11 @@ pub fn ended_frames_floor(
         let tip = executed.as_ref();
         // At or past the executed tip, the frame there, which no prune
         // deletes, tells broken frames apart.
-        let broken = || -> Result<bool> {
+        let mut broken = || -> Result<bool> {
             Ok(tip.is_some_and(|tip| cursor < tip.frame)
                 && handoff::is_fenced(&view, &source.id()?)?
                 && matches!(
-                    own_session_chain(clock, &session, &checkpoint, cursor)?,
+                    own_session_chain_held(clock, &session, &checkpoint, cursor, held)?,
                     OwnChain::Broken(_)
                 ))
         };

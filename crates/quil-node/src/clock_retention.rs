@@ -49,9 +49,10 @@
 //!   `n` (default 64, at least 16; `off` also disables it) published
 //!   generations.
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use quil_engine::app_handoff::{ended_frames_floor_held, HeldOwnChain};
 use quil_forest::storage_health::DamageWatch;
 use tracing::{info, warn};
 
@@ -453,7 +454,10 @@ fn journal_hold(core_id: u32, base: Option<std::path::PathBuf>) -> HeldFloors {
 /// materialized cursor are held from the cursor until it reaches the latest,
 /// whatever session runs: the catch-up replays from there. `global` gives
 /// the GLOBAL state to judge a shard by, `None` for one not to judge; a
-/// shard it cannot judge keeps all its frames.
+/// shard it cannot judge keeps all its frames. A session's own chain, once
+/// walked, is not walked again while its head stays: the pass reads the hold
+/// before it takes the deletion barrier, and the check under the barrier,
+/// which every pin waits for, reuses that walk.
 fn ended_hold(
     clock: &Arc<quil_store::RocksClockStore>,
     global: impl Fn(&[u8]) -> Option<Option<Arc<quil_hypergraph::HypergraphCrdt>>>
@@ -463,13 +467,21 @@ fn ended_hold(
 ) -> HeldFloors {
     // The pruner's hold does not keep a closing store open.
     let clock = Arc::downgrade(clock);
+    let walked: Mutex<HashMap<Vec<u8>, HeldOwnChain>> = Mutex::default();
     Arc::new(move |filter| {
         let global = global(filter)?;
         let Some(clock) = clock.upgrade() else {
             return Some(0);
         };
-        quil_engine::app_handoff::ended_frames_floor(global.as_ref(), clock.as_ref(), filter)
-            .unwrap_or(Some(0))
+        let walked = || walked.lock().unwrap_or_else(|e| e.into_inner());
+        let before = walked().get(filter).copied().unwrap_or_default();
+        let mut chain = before;
+        let floor = ended_frames_floor_held(global.as_ref(), clock.as_ref(), filter, &mut chain)
+            .unwrap_or(Some(0));
+        if chain != before {
+            walked().insert(filter.to_vec(), chain);
+        }
+        floor
     })
 }
 
@@ -3487,6 +3499,44 @@ mod unserved_tests {
                 "own_past_a_fence, store {store}: {taken:?}"
             );
         }
+    }
+
+    /// The check of a deletion runs while every pin waits, so it does not
+    /// walk again the chain the pass walked before it. Frame 5 breaks the
+    /// chain in between, which only another walk sees.
+    #[test]
+    fn a_chain_walked_before_a_deletion_is_not_walked_again() {
+        let left = left_past_a_fence(6, |head, fenced| {
+            [
+                (0x74, head.genesis, fenced + 1),
+                (0x75, digest(0x74), fenced + 1),
+                (0x76, digest(0x75), fenced + 1),
+            ]
+        });
+        let hold = || {
+            let global = left.global.clone();
+            ended_hold(&left.clock, move |_| Some(Some(global.clone())))
+        };
+        let pass = hold();
+        assert_eq!(pass(&left.filter), None, "the session's own frames");
+        let mut frame = left
+            .clock
+            .get_shard_clock_frame(&left.filter, 5, false)
+            .unwrap();
+        frame.header.as_mut().unwrap().parent_selector = vec![0x99; 32];
+        let selector = [0x15; 32];
+        let txn = left.clock.new_transaction(false).unwrap();
+        left.clock
+            .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+            .unwrap();
+        txn.commit().unwrap();
+        let txn = left.clock.new_transaction(false).unwrap();
+        left.clock
+            .commit_shard_clock_frame(&left.filter, 5, &selector, txn.as_ref(), false)
+            .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(hold()(&left.filter), Some(3), "a walk sees the break");
+        assert_eq!(pass(&left.filter), None, "chain_walked_again");
     }
 
     /// Without the frames past the checkpoint, only a payload eviction of
