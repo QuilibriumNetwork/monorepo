@@ -30,7 +30,7 @@ const MAX_GRANT_SECS: u64 = 365 * 86_400;
 /// listed. A changed text is a new level, never an edit of this one.
 const SHARED: &str =
     "It gets, per request: this node's release, build fingerprint and source commit, GLOBAL head \
-frame, worker count, store write state and store and disk read times; its stores' and storage \
+frame, executed GLOBAL frame, worker count, store write state and store and disk read times; its stores' and storage \
 labels' disk size, free space and size on disk, and how often labels were refused disk \
 space at a snapshot since it started; its machine's Mac model and CPU vendor as numbers, core \
 counts and how often its CPU throttled for heat (no name, serial number, hostname or UUID); its \
@@ -84,6 +84,20 @@ blocker, frames, committee generation, recovery state and failure counts, and wh
 changed.\n\
 It gets no log text, addresses or keys, and no condition about this node's rewards or \
 addresses.\n",
+    "It gets, per request: this node's release, build fingerprint and source commit, GLOBAL head \
+frame, executed GLOBAL frame, worker count, store write state and store and disk read times; its \
+stores' and storage labels' disk size, free space and size on disk, and how often labels were \
+refused disk space at a snapshot since it started; its machine's Mac model and CPU vendor as \
+numbers, core counts and how often its CPU throttled for heat (no name, serial number, hostname \
+or UUID); its health conditions \
+(kind, severity, scope, start, counts, the shard filters, frames and worker cores affected, \
+a slow store fsync time, the GLOBAL frames an expected wait ends at, and for GLOBAL's progress \
+its head, its recent frame rate and how many GLOBAL provers this node hears); and per worker \
+its core ID, worker build (release and source commit), public shard filter, allocation, phase, \
+blocker, frames, committee generation, recovery state and failure counts, and when these last \
+changed.\n\
+It gets no log text, addresses or keys, and no condition about this node's rewards or \
+addresses.\n",
 ];
 
 /// The field groups each consent level adds to the one before, as its
@@ -99,6 +113,7 @@ const ADDED_AT: [&[&str]; HEALTH_REPORT_CONSENT as usize + 1] = [
         "source commit",
     ],
     &["worker build"],
+    &["executed GLOBAL frame"],
 ];
 
 /// What a grant at consent `level` does not get: the groups each later
@@ -476,8 +491,9 @@ mod tests {
              QmEnded  ended 2027-01-15 07:59:59Z\n  \
              QmLeft  until 2027-01-17 08:00:00Z (2 d left)\n  \
              QmHand  no end; shares no health conditions, disk space, machine, source \
-             commit or worker build until allowed again\n  \
-             QmFirst  no end; shares no worker build until allowed again\n\
+             commit, worker build or executed GLOBAL frame until allowed again\n  \
+             QmFirst  no end; shares no worker build or executed GLOBAL frame until allowed \
+             again\n\
              Log requests: off.\n  \
              QmLogs  no end; edit the config to change\n",
             "LIST-EARLIER-CONSENT: each grant's state and earlier consent"
@@ -560,6 +576,7 @@ mod tests {
                 "machine",
                 "build_commit",
                 "build_dirty",
+                "last_executed_global_frame",
                 // The grant's level and the levels the node knows: what
                 // the peer was withheld, no data of this node's.
                 "consent_level",
@@ -759,6 +776,7 @@ mod tests {
             machine: share(level_of("machine")).then(Machine::default),
             build_commit: share(level_of("source commit")).then(|| vec![16]),
             build_dirty: share(level_of("source commit")),
+            last_executed_global_frame: share(level_of("executed GLOBAL frame")).then_some(20),
             // Never withheld: they say what was.
             consent_level: Some(1),
             consent_levels: 2,

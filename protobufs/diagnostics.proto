@@ -250,6 +250,9 @@ message HealthReport {
   // The highest consent level this node knows: a field first shared at a
   // higher one is absent because the node predates it.
   uint32 consent_levels = 19;
+  // The last GLOBAL frame this node's GLOBAL executor executed; absent on a
+  // node that executes none itself (a regular node) or predates the field.
+  optional uint64 last_executed_global_frame = 20;
 }
 
 // The machine a node runs on, read once per process: its model and CPU

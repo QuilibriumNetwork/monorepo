@@ -1,5 +1,6 @@
 //! How an archive executes GLOBAL frames while its execution trails the head
-//! by more than the voting window, and how it reports the catch-up.
+//! by more than the voting window, and how it reports the catch-up and, at
+//! any lag, its execution ([`ExecutionSummary`]).
 //!
 //! An atomic attempt captures a branch, executes the frame privately and
 //! commits only if no other write landed since the capture. While an archive
@@ -17,7 +18,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::frame_materializer::CanonicalAttempt;
 
@@ -321,6 +322,268 @@ pub fn log(event: &CatchUpEvent) {
     }
 }
 
+/// Least time between two GLOBAL execution summaries.
+pub const SUMMARY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// How long execution must trail the head beyond [`CATCH_UP_WINDOW`] before
+/// it is warned: about 30 frames, so a brief stall around an epoch boundary
+/// is not.
+pub const LAG_WARN_AFTER: Duration = Duration::from_secs(300);
+
+/// How a GLOBAL frame was executed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionPath {
+    /// Published by the consensus finalization pipeline with its execution.
+    Finalized,
+    /// The canonical record, executed atomically.
+    Atomic,
+    /// The canonical record, executed in place after its atomic attempts
+    /// published nothing.
+    Fallback,
+    /// The canonical record, executed in place with no atomic attempt.
+    InPlace,
+    /// Already executed and published; replayed, not executed again.
+    Replayed,
+}
+
+/// Frames executed by each [`ExecutionPath`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathCounts {
+    pub finalized: u64,
+    pub atomic: u64,
+    pub fallback: u64,
+    pub in_place: u64,
+    pub replayed: u64,
+}
+
+/// One interval of GLOBAL execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SummaryReport {
+    /// The last executed frame and the head, at the interval's end.
+    pub executed: u64,
+    pub head: u64,
+    /// Frames executed, and frames the head advanced, in the interval.
+    pub frames: u64,
+    pub head_frames: u64,
+    pub secs: u64,
+    /// The largest lag observed in the interval.
+    pub max_lag: u64,
+    pub paths: PathCounts,
+    /// Execution has trailed the head beyond the window for
+    /// [`LAG_WARN_AFTER`] or more and is not back yet.
+    pub lagging: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryEvent {
+    /// At most once per interval.
+    Summary(SummaryReport),
+    /// Execution has trailed the head beyond the window for `secs`.
+    LagStarted {
+        executed: u64,
+        head: u64,
+        lag: u64,
+        secs: u64,
+    },
+    /// The lag is back to [`CATCH_UP_END_LAG`] after `secs` beyond it.
+    LagEnded {
+        executed: u64,
+        head: u64,
+        lag: u64,
+        secs: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct IntervalStart {
+    at: Instant,
+    executed: u64,
+    head: u64,
+}
+
+/// GLOBAL execution's operator lines: a summary per interval, whatever the
+/// lag, and a warning while execution trails the head beyond the window for
+/// [`LAG_WARN_AFTER`], with its end. The clock is the caller's.
+pub struct ExecutionSummary {
+    interval: Duration,
+    lag_after: Duration,
+    start: Option<IntervalStart>,
+    paths: PathCounts,
+    max_lag: u64,
+    /// Since when the lag has been beyond the window, and whether that was
+    /// warned.
+    behind_since: Option<Instant>,
+    warned: bool,
+}
+
+impl Default for ExecutionSummary {
+    fn default() -> Self {
+        Self::with_intervals(SUMMARY_INTERVAL, LAG_WARN_AFTER)
+    }
+}
+
+impl ExecutionSummary {
+    pub fn with_intervals(interval: Duration, lag_after: Duration) -> Self {
+        Self {
+            interval,
+            lag_after,
+            start: None,
+            paths: PathCounts::default(),
+            max_lag: 0,
+            behind_since: None,
+            warned: false,
+        }
+    }
+
+    /// A frame executed by `path`.
+    pub fn record(&mut self, path: ExecutionPath) {
+        let count = match path {
+            ExecutionPath::Finalized => &mut self.paths.finalized,
+            ExecutionPath::Atomic => &mut self.paths.atomic,
+            ExecutionPath::Fallback => &mut self.paths.fallback,
+            ExecutionPath::InPlace => &mut self.paths.in_place,
+            ExecutionPath::Replayed => &mut self.paths.replayed,
+        };
+        *count += 1;
+    }
+
+    /// Frames executed by each path since the last summary.
+    pub fn paths(&self) -> PathCounts {
+        self.paths
+    }
+
+    /// Execution at `executed` with the head at `head` at `now`: the events
+    /// to log, the lag's before the summary.
+    pub fn observe(&mut self, now: Instant, executed: u64, head: u64) -> Vec<SummaryEvent> {
+        let mut events = Vec::new();
+        let lag = head.saturating_sub(executed);
+        // The catch-up's bounds: beyond the window this archive cannot vote
+        // or propose; back within half of it, a lag hovering at the window
+        // does not start and end warnings back and forth.
+        if lag > CATCH_UP_WINDOW {
+            let since = *self.behind_since.get_or_insert(now);
+            let behind = now.saturating_duration_since(since);
+            if !self.warned && behind >= self.lag_after {
+                self.warned = true;
+                events.push(SummaryEvent::LagStarted {
+                    executed,
+                    head,
+                    lag,
+                    secs: behind.as_secs(),
+                });
+            }
+        } else if lag <= CATCH_UP_END_LAG {
+            if let Some(since) = self.behind_since.take() {
+                if std::mem::take(&mut self.warned) {
+                    events.push(SummaryEvent::LagEnded {
+                        executed,
+                        head,
+                        lag,
+                        secs: now.saturating_duration_since(since).as_secs(),
+                    });
+                }
+            }
+        }
+        let Some(start) = self.start else {
+            self.start = Some(IntervalStart {
+                at: now,
+                executed,
+                head,
+            });
+            self.max_lag = lag;
+            return events;
+        };
+        self.max_lag = self.max_lag.max(lag);
+        let elapsed = now.saturating_duration_since(start.at);
+        if elapsed < self.interval {
+            return events;
+        }
+        events.push(SummaryEvent::Summary(SummaryReport {
+            executed,
+            head,
+            frames: executed.saturating_sub(start.executed),
+            head_frames: head.saturating_sub(start.head),
+            secs: elapsed.as_secs(),
+            max_lag: self.max_lag,
+            paths: std::mem::take(&mut self.paths),
+            lagging: self.warned,
+        }));
+        self.start = Some(IntervalStart {
+            at: now,
+            executed,
+            head,
+        });
+        self.max_lag = lag;
+        events
+    }
+
+    /// [`Self::observe`], logging the events.
+    pub fn observe_and_log(&mut self, now: Instant, executed: u64, head: u64) {
+        for event in self.observe(now, executed, head) {
+            log_summary(&event);
+        }
+    }
+}
+
+/// One line per event: the summary is a `warn!` while the lag is warned.
+pub fn log_summary(event: &SummaryEvent) {
+    match *event {
+        SummaryEvent::Summary(r) if r.lagging => warn!(
+            scope = "local",
+            executed = r.executed,
+            head = r.head,
+            lag = r.head.saturating_sub(r.executed),
+            max_lag = r.max_lag,
+            window = CATCH_UP_WINDOW,
+            frames = r.frames,
+            head_frames = r.head_frames,
+            secs = r.secs,
+            finalized = r.paths.finalized,
+            atomic = r.paths.atomic,
+            fallback = r.paths.fallback,
+            in_place = r.paths.in_place,
+            replayed = r.paths.replayed,
+            "GLOBAL execution summary: execution still trails the head beyond the window; \
+             this archive cannot vote or propose until the lag is back to half of it"
+        ),
+        SummaryEvent::Summary(r) => info!(
+            scope = "local",
+            executed = r.executed,
+            head = r.head,
+            lag = r.head.saturating_sub(r.executed),
+            max_lag = r.max_lag,
+            frames = r.frames,
+            head_frames = r.head_frames,
+            secs = r.secs,
+            finalized = r.paths.finalized,
+            atomic = r.paths.atomic,
+            fallback = r.paths.fallback,
+            in_place = r.paths.in_place,
+            replayed = r.paths.replayed,
+            "GLOBAL execution summary"
+        ),
+        SummaryEvent::LagStarted { executed, head, lag, secs } => warn!(
+            scope = "local",
+            executed,
+            head,
+            lag,
+            secs,
+            window = CATCH_UP_WINDOW,
+            action = "check the 'GLOBAL catch-up progress' lines for the execution rate and ingest waits",
+            "GLOBAL execution trails the head beyond the window: this archive cannot vote or propose; \
+             'GLOBAL execution lag ended' follows once it is back"
+        ),
+        SummaryEvent::LagEnded { executed, head, lag, secs } => info!(
+            scope = "local",
+            executed,
+            head,
+            lag,
+            secs,
+            "GLOBAL execution lag ended: execution is back within half the window"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +753,128 @@ mod tests {
             progress.observe(at(200), 1_110, 1_112, counts(2, 3, 1)),
             None
         );
+    }
+
+    #[test]
+    fn the_summary_counts_each_path_once_per_interval() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut summary = ExecutionSummary::default();
+        assert_eq!(summary.observe(at(0), 1_000, 1_002), vec![]);
+        for path in [
+            ExecutionPath::Finalized,
+            ExecutionPath::Atomic,
+            ExecutionPath::Atomic,
+            ExecutionPath::Fallback,
+            ExecutionPath::InPlace,
+            ExecutionPath::InPlace,
+            ExecutionPath::InPlace,
+            ExecutionPath::Replayed,
+        ] {
+            summary.record(path);
+        }
+        assert_eq!(
+            summary.observe(at(299), 1_007, 1_009),
+            vec![],
+            "no line within the interval"
+        );
+        assert_eq!(
+            summary.observe(at(300), 1_008, 1_012),
+            vec![SummaryEvent::Summary(SummaryReport {
+                executed: 1_008,
+                head: 1_012,
+                frames: 8,
+                head_frames: 10,
+                secs: 300,
+                max_lag: 4,
+                paths: PathCounts {
+                    finalized: 1,
+                    atomic: 2,
+                    fallback: 1,
+                    in_place: 3,
+                    replayed: 1,
+                },
+                lagging: false,
+            })],
+            "the interval's summary counts each path"
+        );
+        // The next interval starts empty at that line, from its lag.
+        summary.record(ExecutionPath::Fallback);
+        let events = summary.observe(at(600), 1_009, 1_010);
+        let [SummaryEvent::Summary(report)] = events.as_slice() else {
+            panic!("one summary per interval: {events:?}");
+        };
+        assert_eq!(
+            (report.frames, report.max_lag, report.paths),
+            (
+                1,
+                4,
+                PathCounts {
+                    fallback: 1,
+                    ..PathCounts::default()
+                }
+            )
+        );
+    }
+
+    /// A lag beyond the window warns once it has lasted the stated duration,
+    /// the summaries warn while it lasts, and its end is one line once the
+    /// lag is back to half the window.
+    #[test]
+    fn a_lag_beyond_the_window_warns_after_its_duration_and_logs_its_end() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut summary =
+            ExecutionSummary::with_intervals(Duration::from_secs(600), Duration::from_secs(120));
+        let behind = 1_000 + CATCH_UP_WINDOW + 1;
+        assert_eq!(summary.observe(at(0), 1_000, behind), vec![]);
+        // Back within the window before the duration: no warning.
+        assert_eq!(
+            summary.observe(at(60), 1_010, 1_010 + CATCH_UP_END_LAG),
+            vec![]
+        );
+        assert_eq!(summary.observe(at(100), 1_010, behind + 10), vec![]);
+        assert_eq!(summary.observe(at(219), 1_010, behind + 20), vec![]);
+        assert_eq!(
+            summary.observe(at(220), 1_010, behind + 20),
+            vec![SummaryEvent::LagStarted {
+                executed: 1_010,
+                head: behind + 20,
+                lag: behind + 10 - 1_000,
+                secs: 120,
+            }]
+        );
+        assert_eq!(
+            summary.observe(at(300), 1_020, behind + 30),
+            vec![],
+            "warned once"
+        );
+        // Within the window but above half of it: still lagging.
+        let events = summary.observe(at(600), 1_100, 1_100 + CATCH_UP_WINDOW);
+        let [SummaryEvent::Summary(report)] = events.as_slice() else {
+            panic!("the interval's summary: {events:?}");
+        };
+        assert!(report.lagging, "the summary warns while the lag lasts");
+        assert_eq!(
+            summary.observe(at(700), 1_200, 1_200 + CATCH_UP_END_LAG),
+            vec![SummaryEvent::LagEnded {
+                executed: 1_200,
+                head: 1_200 + CATCH_UP_END_LAG,
+                lag: CATCH_UP_END_LAG,
+                secs: 600,
+            }],
+            "the lag's end is logged"
+        );
+        assert_eq!(
+            summary.observe(at(800), 1_210, 1_210),
+            vec![],
+            "one end line"
+        );
+        let events = summary.observe(at(1_200), 1_260, 1_260);
+        let [SummaryEvent::Summary(report)] = events.as_slice() else {
+            panic!("the next summary: {events:?}");
+        };
+        assert!(!report.lagging, "the summary is back to info");
     }
 
     #[test]
