@@ -197,10 +197,12 @@ async fn send_all(tx: &mut SendStream<Bytes>, mut data: Bytes) -> bool {
 }
 
 /// Waits for an answer to a call the server refuses unread, so the
-/// server has read the connection up to it.
+/// server has read the connection up to it. The server may answer and
+/// close the stream before the body goes out (`InactiveStreamId`): that
+/// is the refusal arriving early, and the answer is what counts.
 async fn probe(client: &SendRequest<Bytes>) {
     let (answer, mut tx) = open(client, PROBE).await;
-    tx.send_data(prefix(0), true).unwrap();
+    let _ = tx.send_data(prefix(0), true);
     answer.await.unwrap();
 }
 
