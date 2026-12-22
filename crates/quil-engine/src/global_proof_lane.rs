@@ -221,8 +221,8 @@ struct State {
     turned_order: VecDeque<[u8; 32]>,
     stamps: HashMap<[u8; 32], Stamp>,
     stamp_order: VecDeque<[u8; 32]>,
-    /// Evicted O digests → their first offer here, so one offered again
-    /// keeps its margin's start ([`SETTLE_ENTRIES`] newest evictions).
+    /// Evicted O digests → their first offer here: their margin's start,
+    /// offered again or not ([`SETTLE_ENTRIES`] newest evictions).
     first_offers: HashMap<[u8; 32], Instant>,
     first_offer_order: VecDeque<[u8; 32]>,
     held: HashMap<[u8; 32], HeldEntry>,
@@ -791,16 +791,17 @@ impl GlobalProofLane {
     }
 
     /// The settlement of `digest`, whose verdict this node's cache holds
-    /// accepted, at `now`. A pending digest whose verdict another path
-    /// cached (a GLOBAL frame carrying it, executed or warmed up here) is
-    /// stamped settled now, from its first offer here, kept across
-    /// eviction for the [`SETTLE_ENTRIES`] newest evicted digests. Otherwise
-    /// without a stamp it rides: it was cached before any offer here, or
-    /// [`SETTLE_ENTRIES`] newer verdicts passed.
+    /// accepted, at `now`. A pending or evicted digest whose verdict
+    /// another path cached (a GLOBAL frame carrying it, executed or warmed
+    /// up here) is stamped settled now, from its first offer here. Without
+    /// a stamp, an entry or a remembered first offer it rides: it was
+    /// cached before any offer here, or [`SETTLE_ENTRIES`] newer verdicts
+    /// or evictions passed.
     pub fn settlement(&self, digest: &[u8; 32], now: Instant) -> Settlement {
         let mut state = self.lock();
         if !state.stamps.contains_key(digest) {
-            let Some(queued) = state.entries.get(digest).map(|e| e.offered) else {
+            let pending = state.entries.get(digest).map(|e| e.offered);
+            let Some(queued) = pending.or_else(|| state.first_offers.get(digest).copied()) else {
                 return Settlement::Settled;
             };
             let stamp = Stamp {
