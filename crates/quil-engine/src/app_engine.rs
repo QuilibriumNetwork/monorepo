@@ -8874,21 +8874,6 @@ impl AppConsensusEngine {
         );
     }
 
-    /// Start the app shard consensus loop. Runs on the worker thread's
-    /// tokio runtime and processes messages until cancelled.
-    ///
-    /// Lifecycle:
-    /// 1. Initialize from latest shard frame in clock store
-    /// 2. Start HotStuff event loop for this shard
-    /// 3. Enter message processing loop
-    /// 4. Process inbound messages (consensus/prover/frame/dispatch)
-    /// 5. Process consensus events (finalization/equivocation/rank changes)
-    /// Fetch and store the certified frames holding the bytes of everything
-    /// committed to this shard that it has not delivered yet. On a
-    /// whole-application shard every
-    /// source is a frame this node already has and nothing is fetched; on a
-    /// split one the sources are other shards' frames, which only an archive
-    /// holds. A frame that does not arrive simply leaves the delivery waiting.
     /// Re-request the covered shard's data bootstrap while propose/vote is
     /// gated on it.
     ///
@@ -8922,7 +8907,12 @@ impl AppConsensusEngine {
     }
 
     /// Start a sweep for the frames this shard's pending deliveries read
-    /// their bytes from and this node lacks. Waits for neither the store nor
+    /// their bytes from and this node lacks. It stores no fetched frame: only
+    /// the operations those deliveries need are kept, in memory. On a
+    /// whole-application shard every source is a frame this node already has
+    /// and nothing is fetched; on a split one the sources are other shards'
+    /// frames, which only an archive holds. A frame that does not arrive
+    /// leaves the delivery waiting. Waits for neither the store nor
     /// the network: the sweep's reads and fetches run beside the select loop
     /// ([`crate::delivery_sources`]).
     fn fetch_delivery_sources(&mut self) {
@@ -8968,6 +8958,15 @@ impl AppConsensusEngine {
             .sweep(&self.filter, collect, fetch, delivers);
     }
 
+    /// Start the app shard consensus loop. Runs on the worker thread's
+    /// tokio runtime and processes messages until cancelled.
+    ///
+    /// Lifecycle:
+    /// 1. Initialize from latest shard frame in clock store
+    /// 2. Start HotStuff event loop for this shard
+    /// 3. Enter message processing loop
+    /// 4. Process inbound messages (consensus/prover/frame/dispatch)
+    /// 5. Process consensus events (finalization/equivocation/rank changes)
     pub async fn run(
         mut self,
         // A FACTORY (not a single signer) so the passive-mode retry below can
@@ -36477,3 +36476,7 @@ mod anchor_wait_tests;
 #[cfg(test)]
 #[path = "app_engine_moved_delivery_tests.rs"]
 mod moved_delivery_tests;
+
+#[cfg(test)]
+#[path = "app_engine_started_leader_tests.rs"]
+mod started_leader_tests;
