@@ -29,6 +29,12 @@ pub enum QuilError {
     #[error("execution unavailable: {0}")]
     StorageSnapshotPending(String),
 
+    /// A private execution of another parent runs, and only one runs at a
+    /// time. It says nothing about the parent asked for: asked again once that
+    /// one ended, this node answers. Named while that execution runs.
+    #[error("private execution busy: {0}")]
+    PrivateExecutionBusy(String),
+
     /// Storage work done ahead of when it is needed stopped before its end
     /// when told to, keeping what it did: to give its memory back to more
     /// urgent work, or as its caller stops. Not a failure: it goes on from
@@ -176,6 +182,7 @@ impl QuilError {
                 | Self::Io(_)
                 | Self::ExecutionUnavailable(_)
                 | Self::StorageSnapshotPending(_)
+                | Self::PrivateExecutionBusy(_)
                 | Self::StorageWorkStopped(_)
                 | Self::StorageWaiting(_)
         )

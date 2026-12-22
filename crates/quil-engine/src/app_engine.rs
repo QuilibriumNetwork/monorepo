@@ -12399,6 +12399,11 @@ impl AppConsensusEngine {
                             .prepare(context.parent, context.parent_view)
                             .and_then(|parent| source.read_private(context, &parent))
                             .inspect_err(|error| {
+                                // Another parent's execution runs: the
+                                // consensus step says so and asks again.
+                                if matches!(error, QuilError::PrivateExecutionBusy(_)) {
+                                    return;
+                                }
                                 // The consensus automaton discards this error, so
                                 // it is the only trace of why an unfinalized
                                 // parent was not used; at most twice a minute.
@@ -18065,6 +18070,42 @@ pub(crate) fn materialize_app_shard_requests(
     app_address: &[u8],
     global_frame_number: u64,
 ) -> Result<MaterializedAppFrame> {
+    materialize_app_shard_requests_until(
+        execution_manager,
+        requests,
+        frame_number,
+        difficulty,
+        world_size,
+        fee_multiplier_vote,
+        app_address,
+        global_frame_number,
+        &|| false,
+    )
+}
+
+/// [`materialize_app_shard_requests`] of a frame executed privately: once
+/// `stopped` returns true it ends before its next proof or bundle with
+/// [`QuilError::StorageWorkStopped`], committing nothing.
+#[allow(clippy::too_many_arguments)] // The frame's own fields, as above.
+pub(crate) fn materialize_app_shard_requests_until(
+    execution_manager: &quil_execution::ExecutionEngineManager,
+    requests: &[quil_types::proto::global::MessageBundle],
+    frame_number: u64,
+    difficulty: u32,
+    world_size: u64,
+    fee_multiplier_vote: u64,
+    app_address: &[u8],
+    global_frame_number: u64,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<MaterializedAppFrame> {
+    let ensure_wanted = || {
+        if stopped() {
+            return Err(QuilError::StorageWorkStopped(format!(
+                "executing app frame {frame_number}"
+            )));
+        }
+        Ok(())
+    };
     let addr: &[u8] = if app_address.len() >= 32 {
         &app_address[..32]
     } else {
@@ -18102,7 +18143,7 @@ pub(crate) fn materialize_app_shard_requests(
     let preverify_start = std::time::Instant::now();
     {
         let _step = StepTimer::start(&mut steps.preverify, probe::Section::AppFramePreverify);
-        execution_manager.preverify_app_frame_bundles(anchor, &canonical);
+        execution_manager.preverify_app_frame_bundles(anchor, &canonical, Some(stopped));
     }
     if preverify_start.elapsed() > std::time::Duration::from_secs(1) {
         info!(
@@ -18130,6 +18171,7 @@ pub(crate) fn materialize_app_shard_requests(
     let mut spends: Vec<Vec<u8>> = Vec::new();
     let executing = crate::replay_split::ThreadStepTimer::start();
     for (index, bundle) in requests.iter().enumerate() {
+        ensure_wanted()?;
         // Named while it is priced and executed: the watchdog of a frame
         // that does not finish names the bundle and its operations.
         let _bundle = probe::detail(format_args!(
@@ -18315,6 +18357,7 @@ pub(crate) fn materialize_app_shard_requests(
     }
 
     steps.execute_thread = executing.end();
+    ensure_wanted()?;
     settlements.sort();
     let committing = crate::replay_split::ThreadStepTimer::start();
     let commit = StepTimer::start(&mut steps.commit, probe::Section::AppFrameCommit);

@@ -531,7 +531,7 @@ impl GlobalProposer for BusyVerifier {
         _: quil_cw_consensus::adapters::ProposalContext,
         _: Sha256Digest,
         bytes: Option<Vec<u8>>,
-    ) -> Result<bool, Duration> {
+    ) -> Result<bool, quil_cw_consensus::adapters::Deferral> {
         use std::sync::atomic::Ordering;
         assert_eq!(
             bytes.as_deref(),
@@ -541,7 +541,7 @@ impl GlobalProposer for BusyVerifier {
         self.asked.fetch_add(1, Ordering::AcqRel);
         if self.busy_for.load(Ordering::Acquire) > 0 {
             self.busy_for.fetch_sub(1, Ordering::AcqRel);
-            return Err(Duration::from_millis(200));
+            return Err(Duration::from_millis(200).into());
         }
         Ok(self.answer)
     }
@@ -704,12 +704,23 @@ fn a_behind_give_up_says_where_its_wait_went() {
     assert_eq!(
         given.longest,
         TurnWait {
-            total: Duration::from_millis(2_250),
+            total: given.longest.total,
             pacing: Duration::from_secs(2),
             retries: Duration::from_millis(250),
             attempts: 2,
         },
         "the give-up says where its wait went"
+    );
+    // The rest is the attempts themselves: each runs as a task of its own,
+    // which the test's clock counts in milliseconds.
+    let rest = given
+        .longest
+        .total
+        .checked_sub(Duration::from_millis(2_250));
+    assert!(
+        rest.is_some_and(|rest| rest < Duration::from_millis(50)),
+        "the give-up is timed from the ask: {:?}",
+        given.longest
     );
 }
 
@@ -985,6 +996,155 @@ fn a_members_body_deferred_on_its_anchor_does_not_keep_the_leaders_unchecked() {
             .map(|(bytes, _)| String::from_utf8_lossy(bytes).into_owned())
     );
     assert_eq!(held, Some((b"leader body".to_vec(), true)));
+}
+
+/// Defers every check while another private execution runs, by the virtual
+/// clock; accepts only the leader's body.
+struct BehindExecutions {
+    clock: deterministic::Context,
+    began: std::time::SystemTime,
+    /// When each execution ends, from `began`. A check finding one ended
+    /// finds the next, if any, already running.
+    ends: Vec<Duration>,
+    running: std::sync::atomic::AtomicUsize,
+    /// The bodies checked, in order.
+    checked: std::sync::Mutex<Vec<String>>,
+    ran_out: std::sync::atomic::AtomicU32,
+}
+impl BehindExecutions {
+    fn new(clock: deterministic::Context, ends: &[u64]) -> Arc<Self> {
+        use commonware_runtime::Clock as _;
+        Arc::new(Self {
+            began: clock.current(),
+            clock,
+            ends: ends.iter().map(|s| Duration::from_secs(*s)).collect(),
+            running: 0.into(),
+            checked: Default::default(),
+            ran_out: 0.into(),
+        })
+    }
+    fn executing(&self) -> bool {
+        use commonware_runtime::Clock as _;
+        let now = self.clock.current().duration_since(self.began).unwrap();
+        now < self.ends[self.running.load(std::sync::atomic::Ordering::SeqCst)]
+    }
+}
+impl GlobalProposer for BehindExecutions {
+    fn propose(&self, _view: u64, _parent: Sha256Digest) -> Option<(Sha256Digest, Vec<u8>)> {
+        None
+    }
+    fn verify(&self, _: u64, _: Sha256Digest, _: Sha256Digest, _: Option<Vec<u8>>) -> bool {
+        unreachable!("the adapter checks through verify_or_defer")
+    }
+    fn verify_or_defer(
+        &self,
+        _: quil_cw_consensus::adapters::ProposalContext,
+        _: Sha256Digest,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<bool, quil_cw_consensus::adapters::Deferral> {
+        use std::sync::atomic::Ordering;
+        let body = String::from_utf8(bytes.unwrap()).unwrap();
+        let accepted = body == "leader body";
+        self.checked.lock().unwrap().push(body);
+        if !self.executing() && self.running.load(Ordering::SeqCst) + 1 < self.ends.len() {
+            self.running.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.executing() {
+            return Err(quil_cw_consensus::adapters::Deferral::busy("frame 7"));
+        }
+        Ok(accepted)
+    }
+    fn still_deferred(&self, _: quil_cw_consensus::adapters::ProposalContext) -> bool {
+        self.executing()
+    }
+    fn verify_patience_ran_out(
+        &self,
+        _: quil_cw_consensus::adapters::ProposalContext,
+        _: Duration,
+    ) {
+        self.ran_out
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One vote while private executions end at `ends` seconds. A member's body
+/// is held from the start when `member`, and the leader's comes 300 ms later;
+/// otherwise the leader's is held from the start. Returns the verdict, the
+/// bodies checked, and how often the vote's patience ran out.
+fn vote_behind_executions(ends: &[u64], member: bool) -> (Option<bool>, Vec<String>, u32) {
+    use commonware_consensus::{simplex::types::Context, Automaton as _};
+    use commonware_runtime::Clock as _;
+    let leader = FalconPrivateKey::random(commonware_utils::test_rng()).public_key();
+    deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        let store = BlockStore::new();
+        let payload = Sha256Digest([15; 32]);
+        let deliver = {
+            let (store, leader) = (store.clone(), leader.clone());
+            move || {
+                store.put_from(
+                    payload,
+                    b"leader body".to_vec(),
+                    AsRef::<[u8]>::as_ref(&leader),
+                )
+            }
+        };
+        if member {
+            store.put_from(payload, b"member body".to_vec(), b"member");
+        } else {
+            deliver();
+        }
+        let proposer = BehindExecutions::new(context.child("clock"), ends);
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            proposer.clone(),
+            store,
+        );
+        let pending = automaton
+            .verify(
+                Context {
+                    round: Round::new(Epoch::new(1), View::new(5)),
+                    leader,
+                    parent: (View::new(4), Sha256Digest([1; 32])),
+                },
+                payload,
+            )
+            .await;
+        if member {
+            context.sleep(Duration::from_millis(300)).await;
+            deliver();
+        }
+        let verdict = pending.await.ok();
+        let checked = proposer.checked.lock().unwrap().clone();
+        let ran_out = proposer.ran_out.load(std::sync::atomic::Ordering::SeqCst);
+        (verdict, checked, ran_out)
+    })
+}
+
+/// A vote waiting for other private executions outlasts its patience, and is
+/// asked again only when one of them ended: two executions over 25 s cost
+/// three checks, each a thread, not one every poll.
+#[test]
+fn a_vote_behind_private_executions_is_checked_once_per_execution() {
+    let (verdict, checked, ran_out) = vote_behind_executions(&[10, 25], false);
+    assert_eq!(
+        checked.len(),
+        3,
+        "checks while two private executions ran and ended"
+    );
+    assert_eq!((verdict, ran_out), (Some(true), 0));
+}
+
+/// A member's body waiting for a private execution leaves its place to the
+/// leader's as soon as that arrives, not once the execution ended.
+#[test]
+fn a_members_body_behind_a_private_execution_yields_to_the_leaders() {
+    let (verdict, checked, ran_out) = vote_behind_executions(&[25], true);
+    assert_eq!(
+        checked,
+        ["member body", "leader body", "leader body"],
+        "the leader's body was not the next checked"
+    );
+    assert_eq!((verdict, ran_out), (Some(true), 0));
 }
 
 /// Another member relaying the leader's exact body before the leader's own

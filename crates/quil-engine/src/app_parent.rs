@@ -145,8 +145,27 @@ pub struct AppParentExecutor {
     /// A committee session's virtual genesis: `(base frame, identity)`.
     session_base: Option<(u64, [u8; 32])>,
     blocks: std::sync::OnceLock<BlockStore>,
-    // One execution at a time; the result serves the leader and every vote.
+    /// The last executed parent, which serves the leader and every vote. Held
+    /// only to look at it, empty it or install a result, never while
+    /// executing.
     prepared: std::sync::Mutex<Option<Arc<PrivateAppParent>>>,
+    /// Whether a private execution runs: one at a time. Another parent asked
+    /// for meanwhile is refused with [`QuilError::PrivateExecutionBusy`]
+    /// instead of waiting.
+    executing: std::sync::atomic::AtomicBool,
+    /// What `executing` runs, for that refusal's text.
+    running: std::sync::Mutex<Option<Running>>,
+    /// Raised by [`Self::clear`], under `prepared`: an execution started
+    /// before it stops and installs nothing.
+    generation: std::sync::atomic::AtomicU64,
+    /// Highest materialized height retired since the last [`Self::clear`],
+    /// under `prepared`: a result based below it is not installed.
+    retired: std::sync::atomic::AtomicU64,
+    /// The consensus host's stop flag ([`Self::bind_stop`]).
+    stop: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    /// Run after a parent was found not prepared, before it is executed.
+    #[cfg(test)]
+    before_execution: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// See [`Self::extendable`].
     verdicts: std::sync::Mutex<std::collections::VecDeque<((u64, Digest, u64), Option<Refused>)>>,
     /// The tip as last read by a proposal or vote; [`Self::extendable`] runs
@@ -163,6 +182,37 @@ pub struct AppParentExecutor {
         tokio::runtime::Handle,
     )>,
     cited_fetch: Arc<std::sync::Mutex<CitedParentFetch>>,
+}
+
+/// The private execution in progress.
+struct Running {
+    parent: Digest,
+    view: u64,
+    since: std::time::Instant,
+}
+
+impl std::fmt::Display for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "executing parent {} of view {} for {} s",
+            hex::encode(&self.parent.0[..8]),
+            self.view,
+            self.since.elapsed().as_secs()
+        )
+    }
+}
+
+/// Holds [`AppParentExecutor::executing`] until dropped, by a panic too.
+struct Executing<'a>(&'a AppParentExecutor);
+
+impl Drop for Executing<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0
+            .executing
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// The background fetch of the GLOBAL frames a selected parent's chain cites.
@@ -210,6 +260,13 @@ impl AppParentExecutor {
             session_base,
             blocks: std::sync::OnceLock::new(),
             prepared: std::sync::Mutex::new(None),
+            executing: std::sync::atomic::AtomicBool::new(false),
+            running: std::sync::Mutex::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            retired: std::sync::atomic::AtomicU64::new(0),
+            stop: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            before_execution: std::sync::Mutex::new(None),
             verdicts: std::sync::Mutex::new(std::collections::VecDeque::new()),
             tip_hint: std::sync::Mutex::new(None),
             core_id: 0,
@@ -242,20 +299,95 @@ impl AppParentExecutor {
         let _ = self.blocks.set(blocks);
     }
 
-    /// Drop any prepared parent: the frame history it extends was discarded.
+    /// The consensus host's stop flag: once set, a running execution ends
+    /// within one of its steps, so the host's calls end and it can stop.
+    pub(crate) fn bind_stop(&self, stop: Arc<std::sync::atomic::AtomicBool>) {
+        let _ = self.stop.set(stop);
+    }
+
+    /// Whether a private execution runs now, so that another parent would be
+    /// refused as busy. Never waits.
+    pub(crate) fn is_executing(&self) -> bool {
+        self.executing.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Drop any prepared parent and stop a running execution: the frame
+    /// history it extends was discarded.
     pub(crate) fn clear(&self) {
-        if let Ok(mut prepared) = self.prepared.lock() {
-            *prepared = None;
-        }
+        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.retired.store(0, std::sync::atomic::Ordering::Release);
+        *prepared = None;
     }
 
     /// Release a prepared parent that canonical materialization has reached.
     pub(crate) fn retire_through(&self, materialized: u64) {
-        if let Ok(mut prepared) = self.prepared.lock() {
-            if prepared.as_ref().is_some_and(|p| p.base < materialized) {
-                *prepared = None;
-            }
+        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        self.retired
+            .fetch_max(materialized, std::sync::atomic::Ordering::AcqRel);
+        if prepared.as_ref().is_some_and(|p| p.base < materialized) {
+            *prepared = None;
         }
+    }
+
+    /// Whether an execution started at `generation` is no longer wanted: the
+    /// host stops, or [`Self::clear`] ran since.
+    fn stopped(&self, generation: u64) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+            || self
+                .stop
+                .get()
+                .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn ensure_wanted(&self, generation: u64) -> Result<()> {
+        if self.stopped(generation) {
+            return Err(QuilError::StorageWorkStopped(
+                "executing an unfinalized app parent".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The prepared result, if it is `parent` over the tip `tip`.
+    fn held(&self, parent: Digest, parent_view: u64, tip: &Tip) -> Option<Arc<PrivateAppParent>> {
+        self.prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|existing| {
+                existing.digest == parent
+                    && existing.view == parent_view
+                    && existing.base == tip.cursor
+                    && existing._branch.overlay().ensure_readable().is_ok()
+            })
+            .cloned()
+    }
+
+    /// Become the one private execution, or say which one runs.
+    fn begin_execution(&self, parent: Digest, view: u64) -> Result<Executing<'_>> {
+        use std::sync::atomic::Ordering;
+        if self
+            .executing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            return Err(QuilError::PrivateExecutionBusy(
+                running.as_ref().map_or_else(
+                    || "another parent's execution starts or ends".into(),
+                    Running::to_string,
+                ),
+            ));
+        }
+        let executing = Executing(self);
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running {
+            parent,
+            view,
+            since: std::time::Instant::now(),
+        });
+        Ok(executing)
     }
 
     fn tip(&self) -> Result<Tip> {
@@ -378,26 +510,34 @@ impl AppParentExecutor {
     /// must link by parent selector, rise in view and pass the proposal
     /// checks: the first against canonical state, each later one against the
     /// private branch its predecessors built.
+    ///
+    /// Never waits for another execution: while one runs, a parent not
+    /// prepared is refused with [`QuilError::PrivateExecutionBusy`].
     pub(crate) fn prepare(
         &self,
         parent: Digest,
         parent_view: u64,
     ) -> Result<Arc<PrivateAppParent>> {
-        let mut prepared = self
-            .prepared
-            .lock()
-            .map_err(|_| unavailable("private parent cache poisoned"))?;
-        let started = std::time::Instant::now();
-        let tip = self.tip()?;
-        if let Some(existing) = prepared.as_ref() {
-            if existing.digest == parent
-                && existing.view == parent_view
-                && existing.base == tip.cursor
-                && existing._branch.overlay().ensure_readable().is_ok()
-            {
-                return Ok(existing.clone());
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(held) = self.held(parent, parent_view, &self.tip()?) {
+            return Ok(held);
+        }
+        #[cfg(test)]
+        {
+            let hook = self.before_execution.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
             }
         }
+        let _executing = self.begin_execution(parent, parent_view)?;
+        let started = std::time::Instant::now();
+        // Another call may have executed this parent, and ended, since it was
+        // found not prepared.
+        let tip = self.tip()?;
+        if let Some(held) = self.held(parent, parent_view, &tip) {
+            return Ok(held);
+        }
+        self.ensure_wanted(generation)?;
         if tip.digest == parent.0 {
             return Err(unavailable("selected parent is the materialized tip"));
         }
@@ -431,6 +571,7 @@ impl AppParentExecutor {
         // digest; its requests root is checked against the state it extends,
         // which for all but the first is the branch below.
         let check = |frame: &AppShardFrame, tip_child: bool| -> Result<()> {
+            self.ensure_wanted(generation)?;
             if !(self.validate)(frame)? {
                 return Err(unavailable("selected parent fails proposal validation"));
             }
@@ -443,8 +584,9 @@ impl AppParentExecutor {
             }
             Ok(())
         };
-        let (mut chain, mut chain_bodies) =
-            self.unfinalized_chain(&tip, parent, parent_view, &check)?;
+        let walked = self.unfinalized_chain(&tip, parent, parent_view, &check);
+        self.ensure_wanted(generation)?;
+        let (mut chain, mut chain_bodies) = walked?;
         let header = chain
             .last()
             .and_then(|frame| frame.header.clone())
@@ -460,7 +602,7 @@ impl AppParentExecutor {
 
         // Drop any stale branch before capturing another, but only now: a
         // proposal on a parent that cannot be executed keeps the one in use.
-        *prepared = None;
+        *self.prepared.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let branch = match (
             self.global_anchor_store.backing_store_identity(),
             self.exec.crdt().backing_store_identity(),
@@ -485,6 +627,7 @@ impl AppParentExecutor {
         let mut processed = 0;
         for offset in 0..chain.len() {
             let at = first + offset as u64;
+            self.ensure_wanted(generation)?;
             if offset > 0 {
                 let check = build_requests_root_check(
                     manager.clone(),
@@ -528,7 +671,7 @@ impl AppParentExecutor {
                 self.global_anchor_store.as_ref(),
                 header.global_frame_number,
             )?;
-            let materialized = materialize_app_shard_requests(
+            let materialized = materialize_app_shard_requests_until(
                 manager.as_ref(),
                 &frame.requests,
                 at,
@@ -537,6 +680,7 @@ impl AppParentExecutor {
                 header.fee_multiplier_vote,
                 &self.app_address,
                 header.global_frame_number,
+                &|| self.stopped(generation),
             )?;
             processed += materialized.processed;
             let digest = quil_execution::token_intrinsic::accumulator_header::report_digest(
@@ -596,7 +740,14 @@ impl AppParentExecutor {
             check,
             _branch: branch,
         });
-        *prepared = Some(result.clone());
+        // Under the lock `clear` and `retire_through` take, so neither can
+        // pass between the checks and the install.
+        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_wanted(generation)?;
+        if result.base >= self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            *prepared = Some(result.clone());
+        }
+        drop(prepared);
         Ok(result)
     }
 

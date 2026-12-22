@@ -788,7 +788,8 @@ impl TokenExecutionEngine {
 
     /// [`Self::preverify_bundles`] with `policy` and `worker`, paced by
     /// `pacing`: at most its parallelism at once, each operation counted
-    /// into its progress, and none started while its pause holds. An
+    /// into its progress, and none started while its pause holds or once its
+    /// stop does. An
     /// operation `refused(address, bytes, type)` is not verified (it counts
     /// in `operations` only): execution refuses it before its proof.
     #[cfg(feature = "native-proof")]
@@ -835,10 +836,14 @@ impl TokenExecutionEngine {
                 std::thread::Builder::new()
                     .name(format!("preverify-{lane}"))
                     .spawn_scoped(scope, || loop {
+                        let stopped = || pacing.stop.is_some_and(|stop| stop());
                         if let Some(pause) = pacing.pause {
-                            while pause() {
+                            while pause() && !stopped() {
                                 std::thread::sleep(std::time::Duration::from_millis(50));
                             }
+                        }
+                        if stopped() {
+                            break;
                         }
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some((address, bytes, tp)) = operations.get(index) else {
