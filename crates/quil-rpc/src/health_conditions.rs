@@ -2523,7 +2523,7 @@ pub fn log_transition(transition: &Transition) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const T0: u64 = 1_800_000_000_000;
@@ -3352,7 +3352,7 @@ mod tests {
 
     /// The lines `f` logs on this thread, each as its fields by name, with
     /// its `message` and `level`.
-    fn logged(f: impl FnOnce()) -> Vec<BTreeMap<String, String>> {
+    pub(crate) fn logged(f: impl FnOnce()) -> Vec<BTreeMap<String, String>> {
         use std::sync::Mutex;
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
