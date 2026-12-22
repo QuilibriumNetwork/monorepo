@@ -316,7 +316,11 @@ pub(crate) struct ShardMeshCheck {
 #[derive(Default)]
 struct MeshBudgets {
     publishers: PublisherBudgets,
-    log: BudgetLog,
+    /// Refusals of new submissions over a budget: a flood.
+    flood: BudgetLog,
+    /// Refusals of reordered and stale ones past their allowances, which
+    /// leave the publisher's new ones taken.
+    behind: BudgetLog,
 }
 
 impl ShardMeshCheck {
@@ -342,17 +346,23 @@ impl ShardMeshCheck {
         else {
             return verdict;
         };
-        let mut state = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
         match state
             .publishers
             .admit(now, publisher, bitmask, seqno, data.len())
         {
             Ok(()) => {
-                state.log.taken(now);
+                state.flood.taken(now);
+                state.behind.taken(now);
                 quil_p2p::ValidationResult::Accept
             }
-            Err(number) => {
-                state.log.refused(now, publisher, bitmask, number);
+            Err(refusal) => {
+                let log = match refusal.number {
+                    Number::New => &mut state.flood,
+                    Number::Reordered | Number::Stale => &mut state.behind,
+                };
+                log.refused(now, publisher, bitmask, refusal);
                 quil_p2p::ValidationResult::Ignore
             }
         }
@@ -496,7 +506,7 @@ impl PublisherBudgets {
         bitmask: &[u8],
         seqno: Option<u64>,
         len: usize,
-    ) -> Result<(), Number> {
+    ) -> Result<(), Refusal> {
         let key = (*publisher, bitmask.to_vec());
         if !self.windows.contains_key(&key) && self.windows.len() >= MAX_PUBLISHERS {
             if self
@@ -527,6 +537,7 @@ impl PublisherBudgets {
             window.reordered = Allowance::default();
             window.stale = Allowance::default();
         }
+        let highest = window.numbers.highest;
         let number = window.numbers.record(seqno);
         let bytes = window.fresh.bytes + window.reordered.bytes + window.stale.bytes;
         let taken = match number {
@@ -545,9 +556,25 @@ impl PublisherBudgets {
         if taken {
             Ok(())
         } else {
-            Err(number)
+            Err(Refusal {
+                number,
+                seqno,
+                highest,
+                len,
+            })
         }
     }
+}
+
+/// A submission [`PublisherBudgets::admit`] refused, for the log: its
+/// number's kind, its number and bytes, and the highest number seen of its
+/// publisher on its topic before it.
+#[derive(Clone, Copy, Debug)]
+struct Refusal {
+    number: Number,
+    seqno: Option<u64>,
+    highest: Option<u64>,
+    len: usize,
 }
 
 /// The sequence numbers of one publisher's submissions on one topic this
@@ -748,14 +775,23 @@ struct BudgetLog {
 
 const BUDGET_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
+// The stale refusal line names these values in its text.
+const _: () = assert!(STALE_BYTES == 64 << 10 && SEEN_SPAN == 2048);
+
+/// A sequence number for the log, `none` if absent.
+fn number_text(number: Option<u64>) -> String {
+    number.map_or_else(|| "none".to_owned(), |n| n.to_string())
+}
+
 impl BudgetLog {
     fn refused(
         &mut self,
         now: std::time::Instant,
         publisher: &quil_p2p::PeerId,
         bitmask: &[u8],
-        number: Number,
+        refusal: Refusal,
     ) {
+        let number = refusal.number;
         self.unreported[number as usize] += 1;
         self.total[number as usize] += 1;
         self.refused = Some(now);
@@ -769,20 +805,47 @@ impl BudgetLog {
         self.logged = Some(now);
         let [new, reordered, stale] = std::mem::take(&mut self.unreported);
         let (allowance, max_messages, max_bytes) = number.allowance();
-        warn!(
+        let for_secs = now.saturating_duration_since(began).as_secs();
+        let (len, seqno, highest) = (
+            refusal.len,
+            number_text(refusal.seqno),
+            number_text(refusal.highest),
+        );
+        if number == Number::New {
+            warn!(
+                scope = "network",
+                action = "wait",
+                publisher = %publisher,
+                topic = %hex::encode(bitmask),
+                allowance,
+                ignored_new = new,
+                for_secs,
+                max_messages,
+                max_bytes,
+                window_secs = PUBLISHER_WINDOW.as_secs(),
+                len,
+                seqno = %seqno,
+                highest = %highest,
+                "gossip mesh: ignoring a publisher's new shard submissions over its budget, so its flood neither fills this node's mempool nor is relayed; ignored_new counts them since the previous line, publisher, topic, len, seqno and highest (the highest number seen before it) name the latest. Nothing to do: other publishers' submissions are still taken and relayed. Ends a minute after the last one"
+            );
+            return;
+        }
+        info!(
             scope = "network",
-            action = "wait",
+            action = "none",
             publisher = %publisher,
             topic = %hex::encode(bitmask),
             allowance,
-            ignored_new = new,
             ignored_reordered = reordered,
             ignored_stale = stale,
-            for_secs = now.saturating_duration_since(began).as_secs(),
+            for_secs,
             max_messages,
             max_bytes,
             window_secs = PUBLISHER_WINDOW.as_secs(),
-            "gossip mesh: ignoring a publisher's shard submissions over its budget (new ones) or its reorder or stale allowance (numbered below its newest), so its flood neither fills this node's mempool nor is relayed; ignored_* count them by kind since the previous line, publisher, topic and allowance with its caps name the latest. Nothing to do: other publishers' submissions are still taken and relayed. Ends a minute after the last one"
+            len,
+            seqno = %seqno,
+            highest = %highest,
+            "gossip mesh: ignoring a publisher's shard submissions numbered below its newest past its reorder or stale allowance; its new submissions are still taken and relayed. A stale one (seqno none, already seen, or over 2048 below highest) is likely a replayed message or one from a sibling process signing with the same identity; one larger than max_bytes (64 KiB for stale) is refused on its own. ignored_* count them by kind since the previous line; publisher, topic, allowance with its caps, len, seqno and highest (the highest number seen before it) name the latest. Nothing to do. Ends a minute after the last one"
         );
     }
 
@@ -794,13 +857,22 @@ impl BudgetLog {
             return;
         }
         let [new, reordered, stale] = self.total;
-        info!(
-            ignored_new = new,
-            ignored_reordered = reordered,
-            ignored_stale = stale,
-            lasted_secs = refused.saturating_duration_since(began).as_secs(),
-            "gossip mesh: taking every publisher's shard submissions within its budget and allowances again"
-        );
+        let lasted_secs = refused.saturating_duration_since(began).as_secs();
+        // A flood's stretch counts new ones only, the other's none.
+        if new > 0 {
+            info!(
+                ignored_new = new,
+                lasted_secs,
+                "gossip mesh: taking every publisher's new shard submissions within its budget again"
+            );
+        } else {
+            info!(
+                ignored_reordered = reordered,
+                ignored_stale = stale,
+                lasted_secs,
+                "gossip mesh: taking every publisher's shard submissions numbered below its newest within its reorder and stale allowances again"
+            );
+        }
         *self = Self::default();
     }
 }
@@ -1478,10 +1550,153 @@ mod tests {
             caps.map(|c| c as usize),
             "each allowance takes its own count"
         );
-        let ignored = check.state.lock().unwrap().log.total;
+        let state = check.state.lock().unwrap();
+        let ignored = [0, 1, 2].map(|k| state.flood.total[k] + state.behind.total[k]);
         assert!(
             ignored == [1, 2, 3],
             "IGNORED SUBMISSIONS NOT COUNTED BY ALLOWANCE: new, reordered and stale ignored {ignored:?}, not [1, 2, 3]"
+        );
+    }
+
+    /// This module's lines at `level` (` WARN `, ` INFO `) holding `text`.
+    fn mesh_lines(
+        capture: &crate::util::log_capture::Capture,
+        level: &str,
+        text: &str,
+    ) -> Vec<String> {
+        let mut lines = capture.lines_with(level);
+        lines.retain(|line| line.contains("networking") && line.contains(text));
+        lines
+    }
+
+    /// A publisher's new submissions past its budget are a flood: the mesh
+    /// warns once for the stretch, with the flood text, and logs no stale
+    /// refusal for them.
+    #[test]
+    fn new_submissions_over_the_budget_warn_as_a_flood() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let publisher = quil_p2p::PeerId::random();
+        let at = std::time::Instant::now();
+        let base = 1u64 << 40;
+        let taken = (0..=PUBLISHER_MESSAGES + 1)
+            .filter(|n| {
+                let seqno = Some(base + u64::from(*n));
+                check.verdict_at(at, Some(&publisher), seqno, &topic, &submission(*n)) == Accept
+            })
+            .count();
+        let flood = mesh_lines(&capture, " WARN ", "over its budget");
+        let behind = mesh_lines(&capture, "", "below its newest");
+        let latest = format!("seqno={}", base + u64::from(PUBLISHER_MESSAGES));
+        assert!(
+            taken == PUBLISHER_MESSAGES as usize
+                && flood.len() == 1
+                && flood[0].contains(&latest)
+                && behind.is_empty(),
+            "A FLOOD OF NEW SUBMISSIONS NOT WARNED AS ONE: {taken} taken, flood warns {flood:?}, stale lines {behind:?}"
+        );
+    }
+
+    /// One stale submission over the stale allowance's bytes is refused on
+    /// its own and is no flood: the mesh logs it at info, not warn, with
+    /// its bytes, its number and the highest seen, and takes the
+    /// publisher's next new one.
+    #[test]
+    fn one_stale_submission_over_its_bytes_logs_at_info_with_its_number() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let publisher = quil_p2p::PeerId::random();
+        let at = std::time::Instant::now();
+        let base = 1u64 << 40;
+        let deliver = |seqno: u64, data: &[u8]| {
+            check.verdict_at(at, Some(&publisher), Some(seqno), &topic, data) == Accept
+        };
+        let first = deliver(base, &submission(0));
+        let len = STALE_BYTES + 1;
+        let stale = deliver(base, &submission_of(1, len));
+        let next = deliver(base + 1, &submission(2));
+        let warns = mesh_lines(&capture, " WARN ", "gossip mesh");
+        let infos = mesh_lines(&capture, " INFO ", "below its newest");
+        let fields = [
+            "allowance=\"stale\"".to_owned(),
+            "ignored_stale=1".to_owned(),
+            format!("len={len}"),
+            format!("seqno={base}"),
+            format!("highest={base}"),
+        ];
+        assert!(
+            first
+                && !stale
+                && next
+                && warns.is_empty()
+                && infos.len() == 1
+                && fields.iter().all(|f| infos[0].contains(f.as_str())),
+            "ONE STALE SUBMISSION NOT LOGGED AT INFO WITH ITS NUMBER: taken {first}, {stale}, {next}; warns {warns:?}; info lines {infos:?}, wanted {fields:?}"
+        );
+    }
+
+    /// A flood just after a stale refusal warns at once, and each stretch
+    /// ends on its own: the stale one's end, while the flood lasts, does not
+    /// read as the flood's.
+    #[test]
+    fn a_stale_stretch_neither_delays_a_floods_warn_nor_ends_it() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let publisher = quil_p2p::PeerId::random();
+        let start = std::time::Instant::now();
+        let base = 1u64 << 40;
+        let deliver = |secs: u64, seqno: u64, data: &[u8]| {
+            let at = start + Duration::from_secs(secs);
+            check.verdict_at(at, Some(&publisher), Some(seqno), &topic, data) == Accept
+        };
+        // New submissions at `secs`, one past the budget: how many are taken.
+        let mut newest = base;
+        let mut flood = |secs: u64| {
+            (0..=PUBLISHER_MESSAGES)
+                .filter(|n| {
+                    newest += 1;
+                    deliver(secs, newest, &submission(*n))
+                })
+                .count()
+        };
+        let first = deliver(0, base, &submission(0));
+        let stale = deliver(0, base, &submission_of(1, STALE_BYTES + 1));
+        let stale_lines = mesh_lines(&capture, " INFO ", "below its newest").len();
+
+        let mut taken = vec![flood(30)];
+        let warns = mesh_lines(&capture, " WARN ", "over its budget");
+        assert!(
+            first && !stale && stale_lines == 1 && warns.len() == 1,
+            "A STALE REFUSAL DELAYED A FLOOD'S WARN: taken {first}, {stale}; stale lines {stale_lines}; flood warns 30 s later {warns:?}"
+        );
+
+        // The flood goes on past the stale stretch's end.
+        taken.extend([flood(50), flood(61)]);
+        let ends = mesh_lines(&capture, "", " again");
+        assert!(
+            taken == [PUBLISHER_MESSAGES as usize; 3]
+                && ends.len() == 1
+                && ends[0].contains("numbered below its newest")
+                && ends[0].contains("ignored_stale=1")
+                && !ends[0].contains("ignored_new"),
+            "A STALE STRETCH'S END NOT ITS OWN DURING A FLOOD: taken {taken:?}, ends {ends:?}"
+        );
+
+        let after = deliver(121, base + (1 << 20), &submission(0));
+        let ends = mesh_lines(&capture, "", " again");
+        assert!(
+            after
+                && ends.len() == 2
+                && ends[1].contains("new shard submissions within its budget")
+                && ends[1].contains("ignored_new=3")
+                && !ends[1].contains("ignored_stale"),
+            "A FLOOD'S END NOT ITS OWN: taken {after}, ends {ends:?}"
         );
     }
 
