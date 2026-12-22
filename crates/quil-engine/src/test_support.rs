@@ -1087,6 +1087,82 @@ pub fn global_frame_finalized_at(
     }
 }
 
+/// What a worker's shard engine did with a shard it took up again
+/// ([`take_up_shard`]).
+#[derive(Debug)]
+pub struct TakenUp {
+    /// Whether the start rewound the shard, or why it was refused.
+    pub started: std::result::Result<bool, String>,
+    /// The cursor the start left.
+    pub cursor: u64,
+    /// The start recorded a re-anchor: the next shard sync installs the
+    /// shard's state at a frame GLOBAL committed.
+    pub reanchors: bool,
+    /// Why the recovery installs a checkpoint over the lineage, if it does.
+    pub installs: Option<&'static str>,
+    /// The frame the replay of the network's next frame reached, or its
+    /// refusal.
+    pub replayed: std::result::Result<u64, String>,
+}
+
+/// Starts a worker's shard engine for `filter` over the stores of `manager`
+/// and `clock`, as after a new pin, and replays the frame `network` returns
+/// for the one after the cursor it restored: a frame without requests whose
+/// certificate counts as valid.
+pub async fn take_up_shard<F>(
+    filter: Vec<u8>,
+    manager: std::sync::Arc<quil_execution::ExecutionEngineManager>,
+    clock: std::sync::Arc<dyn quil_types::store::ClockStore>,
+    global: std::sync::Arc<quil_hypergraph::HypergraphCrdt>,
+    network: F,
+) -> TakenUp
+where
+    F: FnOnce(u64) -> quil_types::proto::global::AppShardFrame,
+{
+    use std::sync::Arc;
+    let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+    let private = [7; 57];
+    let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+    let deps = crate::app_engine::AppEngineDeps {
+        delivery_frame_source: None,
+        clock_store: clock,
+        global_anchor_store: None,
+        global_hypergraph: Some(global),
+        prover_registry: Arc::new(TestProverRegistry::new()),
+        frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        message_collector: Arc::new(crate::message_collector::MessageCollector::new()),
+        fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+        local_prover_address: vec![1; 32],
+        local_bls_pubkey: vec![],
+        bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
+        reward_greedy: false,
+        min_active_provers_for_propose: 1,
+        coverage_publish: None,
+        hypergraph: Some(manager.crdt()),
+        storage_source_hypergraph: None,
+        topology: None,
+        execution_engine: Some(manager),
+        inclusion_prover: Some(Arc::new(quil_types::crypto::NoopInclusionProver)),
+        kv_db: None,
+        db_config: Default::default(),
+        unified_cutover_hook: None,
+    };
+    let (engine, _handle) = crate::app_engine::AppConsensusEngine::new(1, filter, deps, events);
+    engine.take_up(network).await
+}
+
+/// The forest confinement of a payload eviction, once a worker bound to
+/// `keep` has left the other shards of its store: the shards whose subtree
+/// it dropped, each recorded for a later start.
+pub fn confine_to_shards(
+    crdt: &quil_hypergraph::HypergraphCrdt,
+    keep: &[Vec<u8>],
+) -> quil_types::error::Result<Vec<Vec<u8>>> {
+    let lineages = crate::worker_payload_eviction::lineage_drop_records(crdt)?;
+    let confined = crdt.confine_forest_recording(keep, 4096, &lineages, &|| true)?;
+    Ok(confined.dropped_lineages)
+}
+
 /// Starts an archive state sync of `global`'s GLOBAL tree and installs
 /// only its first chunk on a node that then kept no committed view from
 /// before it, as after a restart: until the last one is in, the committed

@@ -1229,6 +1229,102 @@ fn holds_executed_tip(
             == Some(tip.digest)
 }
 
+/// The session of `looked_through` whose frames a member running `session`
+/// holds from `checkpoint` to its head `cursor`, with GLOBAL's executed tip
+/// of `session`: `first`, its frame after the checkpoint, names that
+/// session's genesis. `None` when it names none, or the executed tip
+/// vouches for the head ([`holds_executed_tip`]).
+fn held_ended_session<'a>(
+    view: &CommittedView,
+    clock: &dyn ClockStore,
+    session: &Session,
+    checkpoint: &Checkpoint,
+    looked_through: &'a [Session],
+    first: &quil_types::proto::global::FrameHeader,
+    cursor: u64,
+) -> Result<Option<(&'a Session, Option<Checkpoint>)>> {
+    let Some(ended) = looked_through
+        .iter()
+        .find(|ended| first.parent_selector == ended.genesis)
+    else {
+        return Ok(None);
+    };
+    let executed = handoff::session_tip(view, &session.id()?)?;
+    let vouched = executed
+        .as_ref()
+        .is_some_and(|tip| holds_executed_tip(clock, session, checkpoint, tip, cursor));
+    Ok((!vouched).then_some((ended, executed)))
+}
+
+/// The lowest frame a later start of `filter`'s current session needs to
+/// rewind the frames an engine left in `clock`'s store: the checkpoint that
+/// session starts from, when the frames past it to the materialized cursor
+/// are of a session GLOBAL ended at its base without executing it
+/// ([`held_ended_session`]). [`fence_rewind`] reads the frame at the
+/// checkpoint and each past it to the cursor, and deletes those past it;
+/// without them the start sees nothing to rewind, votes on nothing over
+/// that state and links no archive frame to it.
+///
+/// `None` when no engine materialized the shard in this store, or its frames
+/// past the checkpoint are not such a session's. It ends with that start,
+/// and once GLOBAL has a later session based past those frames: then no
+/// start rewinds them. An error when that cannot be read, or no `global`
+/// is there to read it.
+pub fn ended_frames_floor(
+    global: Option<&Arc<HypergraphCrdt>>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+) -> Result<Option<u64>> {
+    let txn = clock.new_transaction(false)?;
+    let cursor = txn.get(&quil_store::encoding::consensus_materialized_cursor_key(
+        filter,
+    ));
+    let _ = txn.abort();
+    let Some(cursor) = cursor? else {
+        return Ok(None);
+    };
+    let cursor = <[u8; 8]>::try_from(cursor.as_slice())
+        .map(u64::from_be_bytes)
+        .map_err(|_| QuilError::Store("malformed materialized cursor".into()))?;
+    let global =
+        global.ok_or_else(|| QuilError::ExecutionUnavailable("no GLOBAL state to read".into()))?;
+    let view = CommittedView::capture(global)?;
+    let Some(session) = handoff::head(&view, filter)? else {
+        return Ok(None);
+    };
+    let EffectiveOrigins {
+        origins,
+        looked_through,
+        ..
+    } = effective_origins(&view, &session)?;
+    let mut floor = None;
+    for (source, checkpoint) in origins {
+        if looked_through.is_empty() || source.filter != filter || cursor <= checkpoint.frame {
+            continue;
+        }
+        let first = match clock.get_shard_clock_frame(filter, checkpoint.frame + 1, false) {
+            Ok(frame) => frame.header,
+            Err(QuilError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let Some(first) = first else { continue };
+        if held_ended_session(
+            &view,
+            clock,
+            &session,
+            &checkpoint,
+            &looked_through,
+            &first,
+            cursor,
+        )?
+        .is_some()
+        {
+            floor = Some(floor.map_or(checkpoint.frame, |low: u64| low.min(checkpoint.frame)));
+        }
+    }
+    Ok(floor)
+}
+
 /// [`fence_rewind`] of a member holding, past `checkpoint`, the frames of a
 /// session [`effective_origins`] looked through to it (`looked_through`).
 /// GLOBAL ended that session at its base, this checkpoint, having executed
@@ -1264,19 +1360,18 @@ fn rewind_looked_through(
     let Some(first) = header(checkpoint.frame + 1) else {
         return Ok(None);
     };
-    let Some(ended) = looked_through
-        .iter()
-        .find(|ended| first.parent_selector == ended.genesis)
+    let Some((ended, executed)) = held_ended_session(
+        view,
+        clock,
+        session,
+        checkpoint,
+        looked_through,
+        &first,
+        cursor,
+    )?
     else {
         return Ok(None);
     };
-    let executed = handoff::session_tip(view, &session.id()?)?;
-    if executed
-        .as_ref()
-        .is_some_and(|tip| holds_executed_tip(clock, session, checkpoint, tip, cursor))
-    {
-        return Ok(None);
-    }
     let tip = executed.as_ref().map(|tip| tip.frame);
     let refuse = |detail: String| {
         fence_refusal(
@@ -3233,7 +3328,10 @@ pub(crate) mod successor_tests {
     use quil_types::crypto::Signer as _;
 
     pub(crate) fn crdt() -> Arc<HypergraphCrdt> {
-        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        crdt_on(&quil_store::RocksDb::open_in_memory().unwrap())
+    }
+
+    fn crdt_on(db: &quil_store::RocksDb) -> Arc<HypergraphCrdt> {
         let crdt = Arc::new(HypergraphCrdt::new(
             Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
             Arc::new(quil_hypergraph::testing::StubProver),
@@ -6330,7 +6428,8 @@ pub(crate) mod successor_tests {
         let clock_db = quil_store::RocksDb::open_in_memory().unwrap();
         let clock = quil_store::RocksClockStore::new(clock_db.inner());
         let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&filter);
-        let shard = crdt();
+        // One database for the shard's state and frames, as a worker's.
+        let shard = crdt_on(&clock_db);
         shard.set_unified_tree(true);
         let mut history = handoff::history::start(&source).unwrap();
         for frame in 1..=3 {
@@ -6727,6 +6826,81 @@ pub(crate) mod successor_tests {
             fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor).unwrap();
         assert!(matches!(outcome, FenceRewind::Rewound(3)), "{outcome:?}");
         ended.assert_rewound();
+    }
+
+    // The frames a later start rewinds are held from the checkpoint it
+    // rewinds to, sealed or fenced, through every session ended there; the
+    // running session's own, and those of a shard no engine materialized
+    // here, are not. Unread GLOBAL state or frames are an error, never
+    // "nothing held".
+    #[test]
+    fn frames_of_a_session_ended_at_its_base_are_held_until_a_start_rewinds_them() {
+        for (sealed, runs) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+            let ended = ended_at_base_runs(sealed, runs);
+            let floor =
+                || ended_frames_floor(Some(&ended.global), &ended.clock, &ended.filter).unwrap();
+            assert_eq!(floor(), None, "nothing past the checkpoint");
+            ended.frames(ended.all_ended.last().unwrap().genesis, |_| {});
+            assert_eq!(floor(), Some(3), "sealed {sealed}, runs {runs}");
+            assert!(ended_frames_floor(None, &ended.clock, &ended.filter).is_err());
+            let elsewhere = ended_frames_floor(None, &ended.clock, &[9; 32]).unwrap();
+            assert_eq!(elsewhere, None, "never materialized here");
+            let outcome =
+                fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor).unwrap();
+            assert!(matches!(outcome, FenceRewind::Rewound(3)), "{outcome:?}");
+            assert_eq!(floor(), None, "the start ended the hold");
+
+            let own = ended_at_base_runs(sealed, runs);
+            own.frames(own.successor.genesis, |_| {});
+            let floor = ended_frames_floor(Some(&own.global), &own.clock, &own.filter).unwrap();
+            assert_eq!(floor, None, "the running session's own frames");
+        }
+    }
+
+    // The hold ends without a start once GLOBAL has a session based past the
+    // ended session's frames: no start rewinds them from there.
+    #[test]
+    fn frames_of_a_session_ended_at_its_base_are_not_held_past_a_later_checkpoint() {
+        let ended = ended_at_base(true);
+        ended.ended_frames();
+        let floor =
+            || ended_frames_floor(Some(&ended.global), &ended.clock, &ended.filter).unwrap();
+        let tip = Checkpoint {
+            frame: 7,
+            view: 20,
+            digest: [0x77; 32],
+            state_roots: [[3; 32]; 4],
+            history_root: [0; 32],
+        };
+        let running = ended.successor.id().unwrap();
+        let mut frame = ended.frame + 1;
+        handoff::record_session_tip(&ended.state, frame, &running, &tip).unwrap();
+        commit(&ended.global, &ended.state, frame);
+        assert_eq!(floor(), Some(3), "while the session runs on");
+        frame += 1;
+        handoff::schedule(
+            &ended.state,
+            frame,
+            vec![ended.filter.clone()],
+            vec![DesiredCommittee {
+                filter: ended.filter.clone(),
+                members: ended.successor.members.clone(),
+            }],
+        )
+        .unwrap();
+        commit(&ended.global, &ended.state, frame);
+        frame = schedule::fence_due_frame(frame);
+        let filters = [ended.filter.clone()];
+        assert_eq!(
+            schedule::fence_stalled_sources(&ended.state, frame, &filters, None).unwrap(),
+            1
+        );
+        commit(&ended.global, &ended.state, frame);
+        let head = handoff::head(&ended.state, &ended.filter).unwrap().unwrap();
+        assert_eq!((head.generation, head.base_frame), (4, 7));
+        assert_eq!(floor(), None);
+        let outcome = fence_rewind(&ended.global, &ended.shard, &ended.clock, &head).unwrap();
+        assert!(!matches!(outcome, FenceRewind::Rewound(_)), "{outcome:?}");
     }
 
     // A member that no longer holds the checkpoint's state is named as one
