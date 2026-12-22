@@ -763,6 +763,15 @@ impl GlobalProofLane {
         Self::stamp(&mut state, digest, Stamp { queued, settled });
     }
 
+    /// `digest`'s stamp: first offered, settled (tests of the margin).
+    #[cfg(test)]
+    pub(crate) fn stamp_of(&self, digest: &[u8; 32]) -> Option<(Instant, Option<Instant>)> {
+        self.lock()
+            .stamps
+            .get(digest)
+            .map(|s| (s.queued, s.settled))
+    }
+
     /// Hold `digest` as accepted at `since` (tests of the held set).
     #[cfg(test)]
     pub(crate) fn hold_at(&self, digest: [u8; 32], class: Class, bytes: usize, since: Instant) {

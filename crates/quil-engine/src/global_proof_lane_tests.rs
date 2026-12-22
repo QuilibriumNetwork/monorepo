@@ -313,3 +313,111 @@ fn a_held_message_survives_the_retention_window_until_carried() {
     );
     assert_eq!(lane.stats().held_carried, 1, "T6: the carry is counted");
 }
+
+/// Offer `count` distinct digests from `first` as an unverified sender.
+fn flood(lane: &Arc<GlobalProofLane>, first: u16, count: usize) {
+    let never = Arc::new(AtomicUsize::new(0));
+    for n in 0..count as u16 {
+        lane.offer(
+            key(first + n),
+            10,
+            1,
+            counting(&never, LaneVerdict::Rejected),
+            Sender::Other,
+        );
+    }
+}
+
+/// T13: `SETTLE_ENTRIES` + 1 unverified offers, before and after a
+/// prover's message is accepted, neither cut its settlement margin nor
+/// leave it turned once its cached verdict is gone. Fails with "MARGIN
+/// LOST" when its stamp starts at its verdict, and "TURNED AFTER FLOOD"
+/// when the offers evict its stamp.
+#[test]
+fn a_verdict_keeps_its_margin_after_settle_entries_other_offers() {
+    let lane = GlobalProofLane::new(13, false);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let x = key(60_000);
+    let offered = lane.offer(
+        x,
+        10,
+        1,
+        job(&ran, x, LaneVerdict::Accepted),
+        Sender::Prover(b"prover".to_vec()),
+    );
+    assert_eq!(offered, Offered::Queued, "T13 SETUP: queued");
+    let after_offer = Instant::now();
+    flood(&lane, 0, SETTLE_ENTRIES + 1);
+    assert!(lane.run_one(), "T13 SETUP: a turn ran");
+    assert_eq!(
+        ran.lock().unwrap().as_slice(),
+        &[x],
+        "T13 SETUP: the prover's message took the first turn"
+    );
+    assert!(lane.held(&x), "T13 SETUP: accepted and held");
+    let (queued, settled) = lane
+        .stamp_of(&x)
+        .expect("T13: an accepted verdict is stamped");
+    let settled = settled.expect("T13: stamped settled at its verdict");
+    assert!(
+        queued <= after_offer,
+        "MARGIN LOST: its stamp starts {:?} after its first offer, at its verdict",
+        queued.saturating_duration_since(after_offer)
+    );
+    let t = settled.saturating_duration_since(queued);
+    assert!(t > Duration::ZERO, "T13 SETUP: the flood took time");
+    assert_eq!(
+        lane.settlement(&x, settled + t - Duration::from_nanos(1)),
+        Settlement::Unsettled,
+        "MARGIN LOST: it rode before twice its verification time"
+    );
+    assert_eq!(
+        lane.settlement(&x, queued + t * 2),
+        Settlement::Settled,
+        "T13: rides at twice its verification time"
+    );
+    flood(&lane, 10_000, SETTLE_ENTRIES + 1);
+    assert_eq!(
+        lane.stamp_of(&x).map(|(q, _)| q),
+        Some(queued),
+        "TURNED AFTER FLOOD: unverified offers evicted an accepted verdict's stamp"
+    );
+    assert_eq!(
+        lane.offer(
+            x,
+            10,
+            1,
+            job(&ran, x, LaneVerdict::Accepted),
+            Sender::Prover(b"prover".to_vec())
+        ),
+        Offered::Queued,
+        "TURNED AFTER FLOOD: an accepted digest offered again after its verdict left the cache"
+    );
+}
+
+/// T14: a pending digest whose verdict another path cached keeps the
+/// margin of its first offer here. Fails with "PENDING RODE" when it rides
+/// at once.
+#[test]
+fn a_pending_verdict_cached_elsewhere_keeps_its_margin() {
+    let lane = GlobalProofLane::new(14, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    let x = key(7);
+    lane.offer(
+        x,
+        10,
+        1,
+        counting(&count, LaneVerdict::Accepted),
+        Sender::Other,
+    );
+    let after_offer = Instant::now();
+    let at = after_offer + Duration::from_secs(10);
+    assert_eq!(
+        lane.settlement(&x, at),
+        Settlement::Unsettled,
+        "PENDING RODE: a pending digest's cached verdict rode at once"
+    );
+    let (queued, settled) = lane.stamp_of(&x).expect("T14: stamped at its verdict");
+    assert!(queued <= after_offer, "T14: from its first offer");
+    assert_eq!(settled, Some(at), "T14: settled when first seen cached");
+}
