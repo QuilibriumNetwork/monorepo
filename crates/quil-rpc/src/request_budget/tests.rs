@@ -169,6 +169,209 @@ fn one_network_holding_whole_messages_does_not_refuse_other_strangers() {
     assert_eq!(budget.charged(), 0);
 }
 
+/// A refusal begins a class's refusing, logged once; a minute without one
+/// ends it.
+#[test]
+fn refusing_begins_at_a_refusal_and_ends_after_a_quiet_minute() {
+    let budget = budget(BudgetConfig::default());
+    let refusing = || budget.state.lock().classes[Class::Other.index()].refusing;
+    let read = stranger(&budget, [5, 5, 5], 2).unwrap();
+    assert!(read.charge(ONE_MESSAGE, POOL[SMALL] + POOL[LARGE]).is_err());
+    assert!(refusing(), "REFUSING: a refusal did not begin it");
+    budget.tick(1_800_000_000).expect("a line for the refusal");
+    assert!(refusing(), "REFUSING: it ended in the minute it refused");
+    assert_eq!(budget.tick(1_800_000_060), None, "a quiet minute logged");
+    assert!(!refusing(), "REFUSING: it did not end after a quiet minute");
+}
+
+/// The cut index as a scan of the requests rebuilds it: per lane the
+/// holders with a request that can be cut, each holder's such requests,
+/// and what its others hold.
+type Index = (
+    [BTreeSet<(usize, Key)>; 2],
+    HashMap<Key, [BTreeSet<(usize, u64)>; 2]>,
+    HashMap<Key, [usize; 2]>,
+);
+
+fn scanned_index(state: &State, class: Class) -> Index {
+    let mut cuttable: HashMap<Key, [BTreeSet<(usize, u64)>; 2]> = HashMap::new();
+    let mut pinned: HashMap<Key, [usize; 2]> = HashMap::new();
+    for (&id, request) in &state.requests {
+        if request.class != class || request.ended {
+            continue;
+        }
+        for lane in [SMALL, LARGE] {
+            let charged = request.in_lane(lane);
+            if charged == 0 {
+                continue;
+            }
+            if request.preemptible {
+                cuttable.entry(request.key.clone()).or_default()[lane].insert((charged, id));
+            } else {
+                pinned.entry(request.key.clone()).or_default()[lane] += charged;
+            }
+        }
+    }
+    let holders = &state.classes[class.index()].holders;
+    let mut by_holding: [BTreeSet<(usize, Key)>; 2] = Default::default();
+    for (key, sets) in &cuttable {
+        for lane in [SMALL, LARGE] {
+            if !sets[lane].is_empty() {
+                by_holding[lane].insert((holders[key][lane], key.clone()));
+            }
+        }
+    }
+    (by_holding, cuttable, pinned)
+}
+
+/// The old victim: a scan of every request.
+fn victim_by_scan(
+    state: &State,
+    class: Class,
+    lane: usize,
+    key: &Key,
+    amount: usize,
+) -> Option<u64> {
+    let mine = state.holding(class, key, lane) + amount;
+    let mut largest: HashMap<&Key, (u64, usize)> = HashMap::new();
+    for (&id, request) in &state.requests {
+        let charged = request.in_lane(lane);
+        if request.class != class
+            || request.ended
+            || !request.preemptible
+            || charged == 0
+            || request.key == *key
+        {
+            continue;
+        }
+        let entry = largest.entry(&request.key).or_insert((id, 0));
+        if charged > entry.1 {
+            *entry = (id, charged);
+        }
+    }
+    largest
+        .into_iter()
+        .map(|(holder, (id, _))| (state.holding(class, holder, lane), id))
+        .filter(|&(holding, _)| holding > mine)
+        .max()
+        .map(|(_, id)| id)
+}
+
+/// Requests of four networks and two provers are admitted, charged,
+/// handed over and dropped at random, overfilling the lanes: after each
+/// step the cut index equals a scan, no holder pins more than its share,
+/// and the victim it picks is one a scan of every request would pick.
+#[test]
+fn the_cut_index_matches_a_scan() {
+    let budget = budget(enforced());
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let mut live: Vec<Arc<Ticket>> = Vec::new();
+    let mut cuts = 0;
+    for step in 0..3000 {
+        let identity: &[u8] = [b"prover-a", b"prover-b", b"stranger"][next(3)];
+        let standing = budget.standing(identity);
+        let net = IpAddr::from([10, next(4) as u8, 0, 1]);
+        if let Ok(ticket) = budget.admit(
+            standing,
+            READ,
+            Some(identity),
+            Some(net),
+            [2, 3, 37][next(3)],
+        ) {
+            live.push(ticket);
+        }
+        if !live.is_empty() {
+            let at = next(live.len());
+            let declared = [100, ONE_MESSAGE, SUBMISSION][next(3)];
+            let _ = live[at].charge(declared, next(declared.min(1 << 20)) + 1);
+            if next(2) == 0 {
+                live[at].message_complete();
+            }
+            if next(5) == 0 {
+                live.swap_remove(next(live.len()));
+            }
+        }
+        cuts = live
+            .iter()
+            .filter(|ticket| ticket.preempted())
+            .count()
+            .max(cuts);
+        let state = budget.state.lock();
+        for class in [Class::Other, Class::Prover] {
+            let class_state = &state.classes[class.index()];
+            let (by_holding, cuttable, pinned) = scanned_index(&state, class);
+            assert_eq!(
+                class_state.by_holding, by_holding,
+                "INDEX: step {step}: the holders' order differs from a scan"
+            );
+            assert_eq!(
+                class_state.cuttable, cuttable,
+                "INDEX: step {step}: the requests that can be cut differ from a scan"
+            );
+            assert_eq!(
+                class_state.pinned, pinned,
+                "INDEX: step {step}: what cannot be cut differs from a scan"
+            );
+            assert!(
+                pinned
+                    .values()
+                    .all(|held| held[SMALL] <= PINNED[SMALL] && held[LARGE] <= PINNED[LARGE]),
+                "PIN: step {step}: a holder pins more than its share"
+            );
+            for key in class_state.holders.keys() {
+                for lane in [SMALL, LARGE] {
+                    let amount = FLOOR << next(8);
+                    let picked = |id: Option<u64>| {
+                        id.map(|id| {
+                            let request = &state.requests[&id];
+                            (
+                                state.holding(class, &request.key, lane),
+                                request.in_lane(lane),
+                            )
+                        })
+                    };
+                    let indexed = state.victim(class, lane, key, amount);
+                    assert_eq!(
+                        picked(indexed).map(|(holding, _)| holding),
+                        picked(victim_by_scan(&state, class, lane, key, amount))
+                            .map(|(holding, _)| holding),
+                        "INDEX: step {step}: the victim's holder differs from a scan's"
+                    );
+                    if let Some(id) = indexed {
+                        let holder = &state.requests[&id].key;
+                        assert_eq!(
+                            picked(indexed).map(|(_, charged)| charged),
+                            cuttable[holder][lane].last().map(|&(charged, _)| charged),
+                            "INDEX: step {step}: the victim is not its holder's largest"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        cuts > 0,
+        "INDEX: no request was cut, so the lanes never filled"
+    );
+    drop(live);
+    assert_eq!(budget.charged(), 0, "RELEASE: bytes stayed charged");
+    let state = budget.state.lock();
+    for class in &state.classes {
+        assert!(
+            class.by_holding.iter().all(BTreeSet::is_empty)
+                && class.cuttable.is_empty()
+                && class.pinned.is_empty(),
+            "INDEX: entries stayed after every request ended"
+        );
+    }
+}
+
 /// Observed classes take what they would be refused, and count it.
 #[test]
 fn observed_classes_count_what_they_would_refuse() {

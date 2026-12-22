@@ -5,8 +5,9 @@
 //! gathers the rest before the handler runs, so a caller that declares
 //! large messages and sends little of each holds memory it never sent.
 //! [`BudgetedBody`] stands between the connection and tonic: it holds the
-//! prefix back, copies what arrives into blocks of at most 64 KiB, and
-//! hands tonic the prefix and the blocks once the message is whole. Each
+//! prefix back, copies what arrives into blocks of at most 64 KiB, filling
+//! each before the next whatever the frames' sizes, and hands tonic the
+//! prefix and the blocks once the message is whole. Each
 //! received byte is charged, times its method's decode weight, to a lane
 //! of the caller's class; a request also holds a floor for tonic's codec
 //! buffer and its stream state.
@@ -20,7 +21,10 @@
 //!
 //! The node's own identity is exempt. A full pooled lane cuts the largest
 //! request of the holder that holds most, if it holds more than the
-//! caller would, or refuses the caller with `ResourceExhausted`. Committee
+//! caller would, or refuses the caller with `ResourceExhausted`. A request
+//! that has handed tonic a message is cut only while its holder's handed
+//! requests hold more than an eighth of a pooled lane: a stream may idle
+//! between messages, so one holder cannot pin a lane full. Committee
 //! and Prover enforce only when configured; otherwise they count what
 //! they would refuse and refuse nothing. A message not whole by
 //! [`submit_deadline`] of its length plus 15 s ends with
@@ -30,7 +34,7 @@
 // (the Body impl's Error); boxing it would only be unboxed again.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::IpAddr;
@@ -40,7 +44,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::task::AtomicWaker;
 use hyper::body::{Body, Frame};
 use parking_lot::Mutex;
@@ -59,6 +63,9 @@ const MIB: usize = 1 << 20;
 pub const FLOOR: usize = 16 * KIB;
 /// The most one copied block holds.
 const BLOCK: usize = 64 * KIB;
+/// A block's first capacity; it doubles as bytes arrive, so a block holds
+/// at most twice what it received, plus this.
+const TAIL_MIN: usize = 64;
 /// The largest committee control message (a vote, a certificate): its
 /// small lane takes messages up to here.
 const CONTROL: usize = MIB;
@@ -73,6 +80,9 @@ const LARGE: usize = 1;
 /// The pooled lanes of Prover and Other, and the Committee shares.
 const POOL: [usize; 2] = [256 * MIB, 32 * SUBMISSION];
 const SHARE: [usize; 2] = [8 * MIB, 6 * SUBMISSION];
+/// What one holder's requests that handed tonic a message may hold in a
+/// pooled lane and still never be cut.
+const PINNED: [usize; 2] = [POOL[SMALL] / 8, POOL[LARGE] / 8];
 
 const SUBMIT_GLOBAL_CONSENSUS: &str =
     "/quilibrium.node.global.pb.GlobalService/SubmitGlobalConsensus";
@@ -230,7 +240,11 @@ struct Request {
     retained: [usize; 2],
     /// The message still arriving.
     gathering: [usize; 2],
-    /// Until its first message is handed over: after that tonic holds it.
+    /// A message was handed over: tonic holds it, and a cut ends the
+    /// request only while its body is still open.
+    handed: bool,
+    /// Until a message is handed over, and after while its holder's
+    /// handed requests hold more than [`PINNED`].
     preemptible: bool,
     /// Cut or refused: it holds nothing and is charged nothing more.
     ended: bool,
@@ -271,6 +285,15 @@ struct Stats {
 struct ClassState {
     used: [usize; 2],
     holders: HashMap<Key, [usize; 2]>,
+    /// Per lane, the holders with a request that can be cut, by what they
+    /// hold there.
+    by_holding: [BTreeSet<(usize, Key)>; 2],
+    /// Per holder and lane, its requests that can be cut, by their charge.
+    cuttable: HashMap<Key, [BTreeSet<(usize, u64)>; 2]>,
+    /// Per holder, what its requests that cannot be cut hold, per lane.
+    pinned: HashMap<Key, [usize; 2]>,
+    /// A refusal began it; a minute without one ends it.
+    refusing: bool,
     heavy_live: usize,
     stats: Stats,
 }
@@ -298,7 +321,81 @@ impl State {
         used + amount <= class.sizes()[lane]
     }
 
+    /// Takes request `id` and its holder out of the cut index, before a
+    /// change to what it holds.
+    fn unindex(&mut self, id: u64) -> Option<(Class, Key)> {
+        let request = self.requests.get(&id)?;
+        let (class, key) = (request.class, request.key.clone());
+        let charged = [request.in_lane(SMALL), request.in_lane(LARGE)];
+        let pinned = !request.preemptible;
+        let state = &mut self.classes[class.index()];
+        let held = state.holders.get(&key).copied().unwrap_or_default();
+        for lane in [SMALL, LARGE] {
+            state.by_holding[lane].remove(&(held[lane], key.clone()));
+        }
+        if pinned {
+            if let Some(total) = state.pinned.get_mut(&key) {
+                for lane in [SMALL, LARGE] {
+                    total[lane] -= charged[lane];
+                }
+                if *total == [0, 0] {
+                    state.pinned.remove(&key);
+                }
+            }
+        } else if let Some(sets) = state.cuttable.get_mut(&key) {
+            for lane in [SMALL, LARGE] {
+                sets[lane].remove(&(charged[lane], id));
+            }
+            if sets.iter().all(BTreeSet::is_empty) {
+                state.cuttable.remove(&key);
+            }
+        }
+        Some((class, key))
+    }
+
+    /// Puts request `id` and its holder `key` back in the cut index after
+    /// a change, deciding whether the request can be cut.
+    fn index(&mut self, class: Class, key: &Key, id: u64) {
+        let state = &mut self.classes[class.index()];
+        if let Some(request) = self.requests.get_mut(&id).filter(|request| !request.ended) {
+            let charged = [request.in_lane(SMALL), request.in_lane(LARGE)];
+            let total = state.pinned.get(key).copied().unwrap_or_default();
+            let over = (0..2).any(|lane| total[lane] + charged[lane] > PINNED[lane]);
+            request.preemptible = !request.handed || (class != Class::Committee && over);
+            if request.preemptible {
+                let sets = state.cuttable.entry(key.clone()).or_default();
+                for lane in [SMALL, LARGE] {
+                    if charged[lane] > 0 {
+                        sets[lane].insert((charged[lane], id));
+                    }
+                }
+                if sets.iter().all(BTreeSet::is_empty) {
+                    state.cuttable.remove(key);
+                }
+            } else if charged != [0, 0] {
+                let total = state.pinned.entry(key.clone()).or_default();
+                for lane in [SMALL, LARGE] {
+                    total[lane] += charged[lane];
+                }
+            }
+        }
+        let held = state.holders.get(key).copied().unwrap_or_default();
+        if let Some(sets) = state.cuttable.get(key) {
+            for lane in [SMALL, LARGE] {
+                if !sets[lane].is_empty() {
+                    state.by_holding[lane].insert((held[lane], key.clone()));
+                }
+            }
+        }
+    }
+
     fn apply(&mut self, id: u64, lane: usize, amount: usize, floor: bool) {
+        let (class, key) = self.unindex(id).expect("a live request");
+        self.add(id, lane, amount, floor);
+        self.index(class, &key, id);
+    }
+
+    fn add(&mut self, id: u64, lane: usize, amount: usize, floor: bool) {
         let request = self.requests.get_mut(&id).expect("a live request");
         if floor {
             request.floor += amount;
@@ -354,10 +451,10 @@ impl State {
     }
 
     fn release_all(&mut self, id: u64) {
-        let Some(request) = self.requests.get_mut(&id) else {
+        let Some((class, key)) = self.unindex(id) else {
             return;
         };
-        let (class, key) = (request.class, request.key.clone());
+        let request = self.requests.get_mut(&id).expect("a live request");
         let held = std::mem::take(&mut request.held);
         let floor = std::mem::take(&mut request.floor);
         request.retained = [0, 0];
@@ -366,35 +463,22 @@ impl State {
             self.release(class, &key, lane, held[lane]);
         }
         self.release(class, &key, SMALL, floor);
+        self.index(class, &key, id);
     }
 
     /// The request to cut so `key` can take `amount` in `lane`: the
-    /// largest uncut one of the holder that holds most, if it holds more
-    /// than `key` would.
+    /// largest one that can be cut of the holder that holds most, if it
+    /// holds more than `key` would. It reads the index, so a refusal under
+    /// the shared lock costs a few ordered lookups, not a scan.
     fn victim(&self, class: Class, lane: usize, key: &Key, amount: usize) -> Option<u64> {
         let mine = self.holding(class, key, lane) + amount;
-        let mut largest: HashMap<&Key, (u64, usize)> = HashMap::new();
-        for (&id, request) in &self.requests {
-            let charged = request.in_lane(lane);
-            if request.class != class
-                || request.ended
-                || !request.preemptible
-                || charged == 0
-                || request.key == *key
-            {
-                continue;
-            }
-            let entry = largest.entry(&request.key).or_insert((id, 0));
-            if charged > entry.1 {
-                *entry = (id, charged);
-            }
-        }
-        largest
-            .into_iter()
-            .map(|(holder, (id, _))| (self.holding(class, holder, lane), id))
-            .filter(|&(holding, _)| holding > mine)
-            .max()
-            .map(|(_, id)| id)
+        let state = &self.classes[class.index()];
+        let (_, holder) = state.by_holding[lane]
+            .iter()
+            .rev()
+            .take_while(|(holding, _)| *holding > mine)
+            .find(|(_, holder)| holder != key)?;
+        state.cuttable.get(holder)?[lane].last().map(|&(_, id)| id)
     }
 
     fn cut(&mut self, id: u64) {
@@ -514,6 +598,7 @@ impl PeerBudget {
                     held: [0, 0],
                     retained: [0, 0],
                     gathering: [0, 0],
+                    handed: false,
                     preemptible: true,
                     ended: false,
                     observed: false,
@@ -583,23 +668,51 @@ impl PeerBudget {
             Class::Committee => state.holding(class, &key, lane),
             _ => state.classes[class.index()].used[lane],
         };
-        let stats = &mut state.classes[class.index()].stats;
+        let class_state = &mut state.classes[class.index()];
+        let stats = &mut class_state.stats;
         stats.refused += 1;
         stats.event = true;
         if used < class.sizes()[lane] / 4 * 3 {
             stats.refused_below_3q += 1;
         }
+        // A refusal starts one: logged once, ended at the next quiet minute.
+        let began = (!std::mem::replace(&mut class_state.refusing, true)).then(|| {
+            let top = class_state
+                .holders
+                .iter()
+                .max_by_key(|(_, held)| held[lane])
+                .map(|(holder, held)| (show(class, holder), held[lane]));
+            (show(class, &key), top)
+        });
         state.release_all(id);
         state.requests.get_mut(&id).expect("a live request").ended = true;
+        drop(state);
+        if let Some((caller, top)) = began {
+            let (top, top_holds) = top.unwrap_or_else(|| ("none".into(), 0));
+            warn!(
+                class = class.name(),
+                lane = if lane == SMALL { "small" } else { "large" },
+                used,
+                size = class.sizes()[lane],
+                asked = amount,
+                caller = %caller,
+                top_holder = %top,
+                top_holds,
+                "peer listener request bytes: refusing callers of this class: the ask does not \
+                 fit the lane and no holder holding more has a request to cut; check the top \
+                 holder; an info line marks the end"
+            );
+        }
         Err(Status::resource_exhausted(REFUSED))
     }
 
     fn message_complete(&self, id: u64) {
         let mut state = self.state.lock();
-        let Some(request) = state.requests.get_mut(&id) else {
+        let Some((class, key)) = state.unindex(id) else {
             return;
         };
-        request.preemptible = false;
+        let request = state.requests.get_mut(&id).expect("a live request");
+        request.handed = true;
         let mut excess = [0; 2];
         for lane in [SMALL, LARGE] {
             excess[lane] = request.retained[lane].min(request.gathering[lane]);
@@ -607,10 +720,10 @@ impl PeerBudget {
             request.gathering[lane] = 0;
             request.held[lane] -= excess[lane];
         }
-        let (class, key) = (request.class, request.key.clone());
         for lane in [SMALL, LARGE] {
             state.release(class, &key, lane, excess[lane]);
         }
+        state.index(class, &key, id);
     }
 
     fn deadline_passed(&self, id: u64) {
@@ -638,8 +751,19 @@ impl PeerBudget {
         let window = unix_secs / 600;
         let mut state = self.state.lock();
         let began = *state.window.get_or_insert(window);
+        // A class that refused nothing since the last line stops refusing.
+        let mut ended = Vec::new();
+        for class in Class::ALL {
+            let class_state = &mut state.classes[class.index()];
+            if class_state.refusing && class_state.stats.refused == 0 {
+                class_state.refusing = false;
+                ended.push(class.name());
+            }
+        }
         let event = state.classes.iter().any(|class| class.stats.event);
         if window == began && !event {
+            drop(state);
+            log_ended(&ended);
             return None;
         }
         let mut parts = Vec::new();
@@ -678,6 +802,7 @@ impl PeerBudget {
         }
         state.window = Some(window);
         drop(state);
+        log_ended(&ended);
         let window = window_start(began * 600);
         info!(
             window = %window,
@@ -815,6 +940,17 @@ impl PeerBudget {
     }
 }
 
+/// The end of each class's refusing.
+fn log_ended(classes: &[&str]) {
+    for &class in classes {
+        info!(
+            class,
+            "peer listener request bytes: stopped refusing callers of this class: none refused \
+             for a minute"
+        );
+    }
+}
+
 /// The stated bound with every class enforced, for a committee of 5.
 const FULL_BOUND: usize = 2200 * MIB;
 
@@ -926,6 +1062,8 @@ pub struct BudgetedBody {
     declared: usize,
     remaining: usize,
     blocks: Vec<Bytes>,
+    /// The block being filled.
+    tail: BytesMut,
     ready: VecDeque<Bytes>,
     started: Option<tokio::time::Instant>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -946,6 +1084,7 @@ impl BudgetedBody {
             declared: 0,
             remaining: 0,
             blocks: Vec::new(),
+            tail: BytesMut::new(),
             ready: VecDeque::new(),
             started: None,
             deadline: None,
@@ -1002,11 +1141,18 @@ impl BudgetedBody {
                 }
                 continue;
             }
-            let piece = data.split_to(self.remaining.min(data.len()));
+            let mut piece = data.split_to(self.remaining.min(data.len()));
             self.ticket.charge(self.declared, piece.len())?;
-            self.blocks
-                .extend(piece.chunks(BLOCK).map(Bytes::copy_from_slice));
             self.remaining -= piece.len();
+            while !piece.is_empty() {
+                let take = (BLOCK - self.tail.len()).min(piece.len());
+                self.reserve(take, piece.len());
+                self.tail.extend_from_slice(&piece[..take]);
+                piece.advance(take);
+                if self.tail.len() == BLOCK {
+                    self.end_block();
+                }
+            }
             if self.remaining == 0 {
                 self.complete();
             }
@@ -1014,9 +1160,37 @@ impl BudgetedBody {
         Ok(())
     }
 
+    /// Room in the tail for `take` more bytes, `coming` of this frame's
+    /// still to copy: doubling, so many small frames copy each byte a few
+    /// times and hold at most twice what they sent, never past a block or
+    /// the message's end.
+    fn reserve(&mut self, take: usize, coming: usize) {
+        let needed = self.tail.len() + take;
+        if needed <= self.tail.capacity() {
+            return;
+        }
+        // `needed` never passes the ceiling: `take` fits the block and
+        // comes from this frame.
+        let ceiling = BLOCK.min(self.tail.len() + coming + self.remaining);
+        let capacity = (2 * self.tail.capacity())
+            .max(TAIL_MIN)
+            .min(ceiling)
+            .max(needed);
+        let mut grown = BytesMut::with_capacity(capacity);
+        grown.extend_from_slice(&self.tail);
+        self.tail = grown;
+    }
+
+    fn end_block(&mut self) {
+        if !self.tail.is_empty() {
+            self.blocks.push(std::mem::take(&mut self.tail).freeze());
+        }
+    }
+
     /// The whole message to tonic: the prefix in a frame of its own, so
     /// tonic reserves the length into an empty buffer, then the blocks.
     fn complete(&mut self) {
+        self.end_block();
         self.ready.push_back(Bytes::copy_from_slice(&self.header));
         self.ready.extend(self.blocks.drain(..));
         self.header_len = 0;
@@ -1031,6 +1205,7 @@ impl BudgetedBody {
             self.ready
                 .push_back(Bytes::copy_from_slice(&self.header[..self.header_len]));
         }
+        self.end_block();
         self.ready.extend(self.blocks.drain(..));
         self.header_len = 0;
         self.deadline = None;
@@ -1039,6 +1214,7 @@ impl BudgetedBody {
     fn fail(&mut self, status: Status) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         self.failed = true;
         self.blocks.clear();
+        self.tail = BytesMut::new();
         self.ready.clear();
         Poll::Ready(Some(Err(status)))
     }
