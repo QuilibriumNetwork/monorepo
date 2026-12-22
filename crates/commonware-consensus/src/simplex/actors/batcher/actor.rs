@@ -6,7 +6,9 @@ use crate::{
         interesting,
         metrics::{Inbound, Peer, TimeoutReason},
         scheme::Scheme,
-        types::{encoded_certificate_round, Activity, Certificate, Proposal, Vote},
+        types::{
+            encoded_certificate_round, Activity, Attributable as _, Certificate, Proposal, Vote,
+        },
         Plan,
     },
     types::{Epoch, Participant, Round as Rnd, View, ViewDelta},
@@ -74,6 +76,12 @@ where
     // QUILIBRIUM: senders of each held certificate, read by the voter
     // (fanout.rs); `None` outside an engine.
     copies: Option<Arc<crate::simplex::actors::fanout::Copies>>,
+    // QUILIBRIUM: while a cold seat's gate is closed, the views each member
+    // was heard voting in (cold.rs).
+    tap: Option<Arc<crate::simplex::actors::cold::Tap>>,
+    // QUILIBRIUM: by participant, whether the tap found a vote of theirs
+    // forged; it verifies none of theirs again.
+    forged: Vec<bool>,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
 
@@ -155,6 +163,8 @@ where
                 verify_latency: histogram::Timed::new(verify_latency),
                 recover_latency: histogram::Timed::new(recover_latency),
                 copies: None,
+                tap: None,
+                forged: vec![false; participant_count],
             },
             Mailbox::new(sender),
         )
@@ -167,6 +177,53 @@ where
         self.discards.partition = partition.to_string();
         self.repeats.partition = partition.to_string();
         self.races.partition = partition.to_string();
+    }
+
+    /// QUILIBRIUM: record verified votes into `tap` while a cold seat's
+    /// gate is closed (cold.rs).
+    pub(crate) fn set_tap(&mut self, tap: Arc<crate::simplex::actors::cold::Tap>) {
+        self.tap = Some(tap);
+    }
+
+    /// QUILIBRIUM: records a vote's signer and view for the cold gate while
+    /// it is closed, whatever the view: a lagging seat must hear views far
+    /// ahead of its own (cold.rs). Each `(signer, view)` is verified once,
+    /// and only from its signer (the round blocks any other sender). Returns
+    /// false for a vote whose signature fails: its sender, the signer, is
+    /// blocked, and the tap verifies no vote of that member again (each
+    /// later one goes on to the round as if the gate were closed), so a
+    /// forger costs one verification, not one per copy.
+    fn tap_vote(&mut self, sender: &S::PublicKey, vote: &Vote<S, D>) -> bool {
+        let Some(tap) = self.tap.clone() else {
+            return true;
+        };
+        if !tap.is_open() {
+            return true;
+        }
+        let (signer, view) = match vote {
+            Vote::Notarize(vote) => (vote.signer(), vote.view()),
+            Vote::Nullify(vote) => (vote.signer(), vote.view()),
+            Vote::Finalize(vote) => (vote.signer(), vote.view()),
+        };
+        let member = usize::from(signer);
+        if self.scheme.participants().index(sender) != Some(signer)
+            || self.forged.get(member).is_none_or(|forged| *forged)
+            || tap.has(signer, view)
+        {
+            return true;
+        }
+        let rng = self.context.as_mut();
+        let verified = match vote {
+            Vote::Notarize(vote) => vote.verify(rng, &*self.scheme, &self.strategy),
+            Vote::Nullify(vote) => vote.verify::<_, D>(rng, &*self.scheme, &self.strategy),
+            Vote::Finalize(vote) => vote.verify(rng, &*self.scheme, &self.strategy),
+        };
+        if verified {
+            tap.record(signer, view);
+        } else {
+            self.forged[member] = true;
+        }
+        verified
     }
 
     /// QUILIBRIUM: record the sender of every certificate copy this member
@@ -623,6 +680,14 @@ where
                     }
                     #[allow(clippy::disallowed_methods)]
                     self.blocker.block(sender);
+                    continue;
+                }
+
+                // QUILIBRIUM: the cold gate hears every view (cold.rs); a
+                // vote it found forged blocks its signer.
+                if !self.tap_vote(&sender, &message) {
+                    let view = message.view();
+                    commonware_p2p::block!(self.blocker, sender, %view, "invalid vote signature");
                     continue;
                 }
 

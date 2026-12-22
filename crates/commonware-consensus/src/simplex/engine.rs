@@ -1,11 +1,12 @@
 use super::{
-    actors::{batcher, fanout, resolver, voter},
+    actors::{batcher, cold, fanout, resolver, voter},
     config::Config,
     elector::Config as Elector,
     types::{Activity, Context},
 };
 use crate::{
     simplex::{scheme::Scheme, Plan},
+    types::View,
     CertifiableAutomaton, Relay, Reporter,
 };
 use commonware_cryptography::Digest;
@@ -41,6 +42,9 @@ pub struct Engine<
 
     resolver: resolver::Actor<E, S, B, D, T>,
     resolver_mailbox: resolver::Mailbox<S, D>,
+
+    // QUILIBRIUM: the committee size, for the cold-start gate.
+    members: usize,
 }
 
 impl<
@@ -145,6 +149,8 @@ impl<
 
             resolver,
             resolver_mailbox,
+
+            members: fanout_participants as usize,
         }
     }
 
@@ -152,6 +158,29 @@ impl<
     /// the application cannot extend ([`ParentFallback`](super::ParentFallback)).
     pub fn with_parent_fallback(mut self, fallback: Arc<dyn super::ParentFallback<D>>) -> Self {
         self.voter.set_parent_fallback(fallback);
+        self
+    }
+
+    /// QUILIBRIUM: this seat's journal may lack votes it signed (it moved,
+    /// or its journal was lost or rolled back): it signs no vote for
+    /// `cold.window` and then only above the views other members' votes
+    /// show (actors/cold.rs). The host decides; a seat without it starts as
+    /// before.
+    pub fn with_cold_start(mut self, cold: super::ColdStart) -> Self {
+        let tap = Arc::new(cold::Tap::opened());
+        self.batcher.set_tap(tap.clone());
+        self.voter.set_cold(cold, tap, self.members);
+        self
+    }
+
+    /// QUILIBRIUM: this seat's journal holds a cold start that settled at
+    /// release bound `bound` (the host kept it): the seat votes at once but
+    /// signs nothing at or below `bound` (a nullify only at it), where its
+    /// previous host may have voted and the journal may hold certificates
+    /// without its vote (actors/cold.rs). Ignored beside
+    /// [Self::with_cold_start].
+    pub fn with_kept_cold_start(mut self, bound: View) -> Self {
+        self.voter.set_kept_cold(bound);
         self
     }
 

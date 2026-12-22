@@ -2421,6 +2421,9 @@ pub fn activate_global_consensus_cw(
                     finalizer.clone(),
                     store.clone(),
                     {
+                        // The vote ledger is the host's, beside the journal:
+                        // a restored, copied or wiped store starts the seat
+                        // cold.
                         let mut params = GlobalEngineParams::new("global", epoch, genesis_digest)
                             .with_leader_timeout_secs(leader_timeout_secs);
                         params.liveness = Some(liveness.clone());

@@ -353,6 +353,11 @@ cfg_if::cfg_if! {
         mod actors;
         // QUILIBRIUM: f+1 certificate broadcasters (`Config::certificate_fanout`).
         pub use actors::fanout::Timing as CertificateFanout;
+        // QUILIBRIUM: the cold-start gate (`Engine::with_cold_start`).
+        pub use actors::cold::{
+            ColdStart, OnRelease as OnColdRelease, OnSettle as OnColdSettle,
+            Release as ColdRelease,
+        };
         pub mod config;
         pub use config::{Config, Floor, ForwardingPolicy, ParentFallback};
         mod engine;

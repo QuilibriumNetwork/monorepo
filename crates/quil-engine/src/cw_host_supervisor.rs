@@ -536,7 +536,8 @@ mod tests {
                         Arc::new(Sink),
                         finalizer.clone(),
                         store.clone(),
-                        GlobalEngineParams::new("journal", 17, digest_from_identity([0; 32])),
+                        GlobalEngineParams::new("journal", 17, digest_from_identity([0; 32]))
+                            .without_vote_ledger(),
                         Some(path.clone()),
                         Some(shutdown),
                     )

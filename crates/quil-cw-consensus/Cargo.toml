@@ -32,6 +32,8 @@ bytes = "1"
 quil-crypto = { path = "../quil-crypto" }
 quil-types = { path = "../quil-types" }
 rand = "0.8"
+# CLOCK_BOOTTIME for the vote ledger's age (vote_ledger::BootTime).
+libc = "0.2"
 
 [dev-dependencies]
 commonware-storage = "=2026.7.0"

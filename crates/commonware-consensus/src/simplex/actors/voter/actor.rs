@@ -7,6 +7,7 @@ use crate::{
     simplex::{
         actors::{
             batcher,
+            cold::{Gate, Tap},
             fanout::{Copies, Fanout, Kind, Summary, Timing},
             resolver,
         },
@@ -17,7 +18,7 @@ use crate::{
             Activity, Artifact, Certificate, Context, Finalization, Finalize, Notarization,
             Notarize, Nullification, Nullify, Proposal, Vote,
         },
-        Floor, ParentFallback, Plan,
+        ColdStart, Floor, ParentFallback, Plan,
     },
     types::{Round as Rnd, View},
     CertifiableAutomaton, Relay, Reporter, Viewable, LATENCY,
@@ -176,6 +177,12 @@ pub struct Actor<
     // QUILIBRIUM: f+1 certificate broadcasters (fanout.rs); `None` sends
     // every certificate at once, as upstream.
     fanout: Option<Fanout<Certificate<S, D>>>,
+
+    // QUILIBRIUM: the cold-start gate's settings, the vote tap it reads and
+    // the committee size, armed after replay (cold.rs).
+    cold: Option<(ColdStart, Arc<Tap>, usize)>,
+    // QUILIBRIUM: the release bound of a cold start this journal settled.
+    kept_cold: Option<View>,
 }
 
 impl<
@@ -254,6 +261,8 @@ impl<
                 fanout_tracked,
 
                 fanout: None,
+                cold: None,
+                kept_cold: None,
             },
             mailbox,
         )
@@ -471,6 +480,19 @@ impl<
                       committee; silent_skipped counts members not heard voting, ranked last",
             "certificate fan-out (notarization/nullification/finalization)"
         );
+    }
+
+    /// QUILIBRIUM: gate this seat's votes after replay (cold.rs); `tap` is
+    /// shared with the batcher, which records the votes
+    /// it verifies while the gate is closed.
+    pub fn set_cold(&mut self, cold: ColdStart, tap: Arc<Tap>, members: usize) {
+        self.cold = Some((cold, tap, members));
+    }
+
+    /// QUILIBRIUM: this journal's cold start settled at `bound`; refuse
+    /// votes at or below it after replay (cold.rs, `Gate::settled`).
+    pub fn set_kept_cold(&mut self, bound: View) {
+        self.kept_cold = Some(bound);
     }
 
     /// QUILIBRIUM: see [`State::set_parent_fallback`].
@@ -1203,6 +1225,21 @@ impl<
         .await;
         self.journal = Some(journal);
 
+        // QUILIBRIUM: the host found no proof this journal holds every vote
+        // the seat signed (a move, a lost or rolled back journal); gate its
+        // votes from here (cold.rs).
+        // A journal whose cold start settled keeps refusing at its bound.
+        if let Some((cold, tap, members)) = self.cold.take() {
+            let partition = self.partition.clone();
+            let gate = Gate::new(&cold, tap, replay_floor, members, partition);
+            self.state.set_cold(gate);
+        } else if let Some(bound) = self.kept_cold.take() {
+            let partition = self.partition.clone();
+            let tap = Arc::new(Tap::default());
+            let gate = Gate::settled(tap, bound, replay_floor, partition);
+            self.state.set_cold(gate);
+        }
+
         // Log current view after recovery
         let end = self.context.current();
         let elapsed = end.duration_since(start).unwrap_or_default();
@@ -1306,15 +1343,19 @@ impl<
                 debug!("context shutdown, stopping voter");
             },
             _ = self.context.sleep_until(timeout) => {
-                // Process the timeout (the constructed nullify is staged for the broadcast phase)
-                let current_view = self.state.current_view();
-                let span = info_span!(
-                    parent: self.state.view_span(current_view),
-                    "simplex.voter.timeout",
-                    epoch = self.state.epoch().traced(),
-                    view = current_view.traced()
-                );
-                nullify = self.timeout(&mut batcher).instrument(span).await;
+                // QUILIBRIUM: the cold gate's check times out no view; the
+                // broadcast phase builds what the gate now allows.
+                if !self.state.cold_wakeup() {
+                    // Process the timeout (the constructed nullify is staged for the broadcast phase)
+                    let current_view = self.state.current_view();
+                    let span = info_span!(
+                        parent: self.state.view_span(current_view),
+                        "simplex.voter.timeout",
+                        epoch = self.state.epoch().traced(),
+                        view = current_view.traced()
+                    );
+                    nullify = self.timeout(&mut batcher).instrument(span).await;
+                }
                 view = self.state.current_view();
             },
             // QUILIBRIUM: deferred certificates fall due (fanout.rs). After
@@ -1402,6 +1443,9 @@ impl<
                     // but a notarization is durable by the end of the
                     // iteration that appended it (see [must_sync]).
                     self.sync_journal(view).await;
+                    // QUILIBRIUM: a certificate above a released cold gate's
+                    // bound is durable now (actors/cold.rs).
+                    self.state.settle_cold();
 
                     // Broadcast everything we built (and report it to the application).
                     self.notify(

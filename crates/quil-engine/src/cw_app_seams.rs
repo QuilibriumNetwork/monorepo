@@ -2925,6 +2925,11 @@ pub fn activate_app_consensus_cw(
     // Persistent per-shard simplex-journal dir. `Some(dir)` resumes across
     // restarts; `None` uses the runtime default (ephemeral random temp).
     storage_directory: Option<std::path::PathBuf>,
+    // This seat's vote ledger, one per filter beside its journals on the same
+    // store: unless it reads Fresh, the seat starts through the cold-start
+    // gate ([`GlobalEngineParams::with_vote_ledger`]). `None`: the host's
+    // default, beside `storage_directory` if any.
+    vote_ledger: Option<std::path::PathBuf>,
     // Body-root cross-check for the verify path; see
     // [`AppRequestsRootCheck`]. `None` disables proposal production and voting.
     requests_root_check: Option<AppRequestsRootCheck>,
@@ -3086,6 +3091,9 @@ pub fn activate_app_consensus_cw(
     params.liveness = session.as_ref().map(|host| host.liveness.clone());
     params.thread_tag = reporting.thread_tag;
     params.late_finalizes = late_finalizes;
+    if let Some(ledger) = vote_ledger {
+        params = params.with_vote_ledger(ledger);
+    }
     // A leader skips nullified notarized parents too deep to execute privately.
     params.parent_fallback = private_parents
         .map(|parents| parents as Arc<dyn quil_cw_consensus::engine_host::ParentFallback>);
