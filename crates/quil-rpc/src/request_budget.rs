@@ -22,11 +22,18 @@
 //! The node's own identity is exempt. A full pooled lane cuts the largest
 //! request of the holder that holds most, if it holds more than the
 //! caller would, or refuses the caller with `ResourceExhausted`. A request
-//! that has handed tonic a message is cut only while its holder's handed
-//! requests hold more than an eighth of a pooled lane: a stream may idle
-//! between messages, so one holder cannot pin a lane full. Committee
-//! and Prover enforce only when configured; otherwise they count what
-//! they would refuse and refuse nothing. A message not whole by
+//! that has handed tonic a message is cut only while such requests hold
+//! more of the lane than an eighth for its holder, or than half for all
+//! holders: a stream may idle between messages for ever, so neither one
+//! holder nor many can pin a lane full. A request whose body has ended is
+//! never cut: nothing would stop its handler, which keeps the message. It
+//! counts in both shares, so past them only such requests stay, and each
+//! ends with its handler, at the listener's request timeout at the latest.
+//! A Committee share needs neither cap: it is no pool, so what a member
+//! pins there refuses that member alone.
+//!
+//! Committee and Prover enforce only when configured; otherwise they count
+//! what they would refuse and refuse nothing. A message not whole by
 //! [`submit_deadline`] of its length plus 15 s ends with
 //! `DeadlineExceeded`, which no sender's own deadline is shorter than.
 
@@ -83,6 +90,15 @@ const SHARE: [usize; 2] = [8 * MIB, 6 * SUBMISSION];
 /// What one holder's requests that handed tonic a message may hold in a
 /// pooled lane and still never be cut.
 const PINNED: [usize; 2] = [POOL[SMALL] / 8, POOL[LARGE] / 8];
+/// The same for all holders together: four at their own share, and half
+/// the lane stays open to callers holding less.
+const PINNED_ALL: [usize; 2] = [POOL[SMALL] / 2, POOL[LARGE] / 2];
+
+/// Requests that can be cut: those that handed no message over yet, and
+/// those that did, whose body is still open, which can be cut only past
+/// [`PINNED`] or [`PINNED_ALL`].
+const ARRIVING: usize = 0;
+const IDLE: usize = 1;
 
 const SUBMIT_GLOBAL_CONSENSUS: &str =
     "/quilibrium.node.global.pb.GlobalService/SubmitGlobalConsensus";
@@ -243,9 +259,9 @@ struct Request {
     /// A message was handed over: tonic holds it, and a cut ends the
     /// request only while its body is still open.
     handed: bool,
-    /// Until a message is handed over, and after while its holder's
-    /// handed requests hold more than [`PINNED`].
-    preemptible: bool,
+    /// Its body ended or was dropped: nothing polls it, so a cut would
+    /// free the charge while the handler keeps the message.
+    closed: bool,
     /// Cut or refused: it holds nothing and is charged nothing more.
     ended: bool,
     /// Its would-refuse or would-preempt is counted.
@@ -257,6 +273,30 @@ impl Request {
     fn in_lane(&self, lane: usize) -> usize {
         self.held[lane] + if lane == SMALL { self.floor } else { 0 }
     }
+
+    /// Which requests that can be cut it is among; none once its body
+    /// closed.
+    fn cuttable(&self) -> Option<usize> {
+        match (self.closed, self.handed) {
+            (true, _) => None,
+            (false, false) => Some(ARRIVING),
+            (false, true) => Some(IDLE),
+        }
+    }
+
+    /// It counts toward [`PINNED`] and [`PINNED_ALL`].
+    fn pins(&self) -> bool {
+        self.handed || self.closed
+    }
+}
+
+/// Requests that can be cut, in the order they would be.
+#[derive(Debug, Default, PartialEq)]
+struct Cuttable {
+    /// Per lane, the holders with such a request, by all they hold there.
+    by_holding: [BTreeSet<(usize, Key)>; 2],
+    /// Per holder and lane, its such requests, by their charge.
+    requests: HashMap<Key, [BTreeSet<(usize, u64)>; 2]>,
 }
 
 #[derive(Default)]
@@ -285,13 +325,13 @@ struct Stats {
 struct ClassState {
     used: [usize; 2],
     holders: HashMap<Key, [usize; 2]>,
-    /// Per lane, the holders with a request that can be cut, by what they
-    /// hold there.
-    by_holding: [BTreeSet<(usize, Key)>; 2],
-    /// Per holder and lane, its requests that can be cut, by their charge.
-    cuttable: HashMap<Key, [BTreeSet<(usize, u64)>; 2]>,
-    /// Per holder, what its requests that cannot be cut hold, per lane.
+    /// The [`ARRIVING`] and the [`IDLE`] requests.
+    cuttable: [Cuttable; 2],
+    /// Per holder and lane, what its requests that handed a message over or
+    /// whose body closed hold.
     pinned: HashMap<Key, [usize; 2]>,
+    /// The sum of `pinned`.
+    pinned_all: [usize; 2],
     /// A refusal began it; a minute without one ends it.
     refusing: bool,
     heavy_live: usize,
@@ -327,63 +367,69 @@ impl State {
         let request = self.requests.get(&id)?;
         let (class, key) = (request.class, request.key.clone());
         let charged = [request.in_lane(SMALL), request.in_lane(LARGE)];
-        let pinned = !request.preemptible;
+        let (pins, kind) = (request.pins(), request.cuttable());
         let state = &mut self.classes[class.index()];
         let held = state.holders.get(&key).copied().unwrap_or_default();
-        for lane in [SMALL, LARGE] {
-            state.by_holding[lane].remove(&(held[lane], key.clone()));
-        }
-        if pinned {
-            if let Some(total) = state.pinned.get_mut(&key) {
-                for lane in [SMALL, LARGE] {
-                    total[lane] -= charged[lane];
-                }
-                if *total == [0, 0] {
-                    state.pinned.remove(&key);
-                }
-            }
-        } else if let Some(sets) = state.cuttable.get_mut(&key) {
+        for cuttable in &mut state.cuttable {
             for lane in [SMALL, LARGE] {
-                sets[lane].remove(&(charged[lane], id));
+                cuttable.by_holding[lane].remove(&(held[lane], key.clone()));
             }
-            if sets.iter().all(BTreeSet::is_empty) {
-                state.cuttable.remove(&key);
+        }
+        if pins && charged != [0, 0] {
+            let total = state.pinned.get_mut(&key).expect("a pinning holder");
+            for lane in [SMALL, LARGE] {
+                total[lane] -= charged[lane];
+                state.pinned_all[lane] -= charged[lane];
+            }
+            if *total == [0, 0] {
+                state.pinned.remove(&key);
+            }
+        }
+        if let Some(cuttable) = kind.map(|kind| &mut state.cuttable[kind]) {
+            if let Some(sets) = cuttable.requests.get_mut(&key) {
+                for lane in [SMALL, LARGE] {
+                    sets[lane].remove(&(charged[lane], id));
+                }
+                if sets.iter().all(BTreeSet::is_empty) {
+                    cuttable.requests.remove(&key);
+                }
             }
         }
         Some((class, key))
     }
 
     /// Puts request `id` and its holder `key` back in the cut index after
-    /// a change, deciding whether the request can be cut.
+    /// a change.
     fn index(&mut self, class: Class, key: &Key, id: u64) {
         let state = &mut self.classes[class.index()];
-        if let Some(request) = self.requests.get_mut(&id).filter(|request| !request.ended) {
+        if let Some(request) = self.requests.get(&id) {
             let charged = [request.in_lane(SMALL), request.in_lane(LARGE)];
-            let total = state.pinned.get(key).copied().unwrap_or_default();
-            let over = (0..2).any(|lane| total[lane] + charged[lane] > PINNED[lane]);
-            request.preemptible = !request.handed || (class != Class::Committee && over);
-            if request.preemptible {
-                let sets = state.cuttable.entry(key.clone()).or_default();
+            if request.pins() && charged != [0, 0] {
+                let total = state.pinned.entry(key.clone()).or_default();
+                for lane in [SMALL, LARGE] {
+                    total[lane] += charged[lane];
+                    state.pinned_all[lane] += charged[lane];
+                }
+            }
+            if let Some(kind) = request.cuttable().filter(|_| charged != [0, 0]) {
+                let sets = state.cuttable[kind]
+                    .requests
+                    .entry(key.clone())
+                    .or_default();
                 for lane in [SMALL, LARGE] {
                     if charged[lane] > 0 {
                         sets[lane].insert((charged[lane], id));
                     }
                 }
-                if sets.iter().all(BTreeSet::is_empty) {
-                    state.cuttable.remove(key);
-                }
-            } else if charged != [0, 0] {
-                let total = state.pinned.entry(key.clone()).or_default();
-                for lane in [SMALL, LARGE] {
-                    total[lane] += charged[lane];
-                }
             }
         }
         let held = state.holders.get(key).copied().unwrap_or_default();
-        if let Some(sets) = state.cuttable.get(key) {
-            for lane in [SMALL, LARGE] {
-                if !sets[lane].is_empty() {
-                    state.by_holding[lane].insert((held[lane], key.clone()));
+        for cuttable in &mut state.cuttable {
+            if let Some(sets) = cuttable.requests.get(key) {
+                for lane in [SMALL, LARGE] {
+                    if !sets[lane].is_empty() {
+                        cuttable.by_holding[lane].insert((held[lane], key.clone()));
+                    }
                 }
             }
         }
@@ -469,16 +515,32 @@ impl State {
     /// The request to cut so `key` can take `amount` in `lane`: the
     /// largest one that can be cut of the holder that holds most, if it
     /// holds more than `key` would. It reads the index, so a refusal under
-    /// the shared lock costs a few ordered lookups, not a scan.
+    /// the shared lock costs a few ordered lookups, not a scan: whether an
+    /// [`IDLE`] request can be cut is decided here, from what its holder
+    /// and all holders pin now, and at most eight holders of a lane that is
+    /// not overfilled hold more than [`PINNED`].
     fn victim(&self, class: Class, lane: usize, key: &Key, amount: usize) -> Option<u64> {
         let mine = self.holding(class, key, lane) + amount;
         let state = &self.classes[class.index()];
-        let (_, holder) = state.by_holding[lane]
+        let largest = |kind: usize, holder: &Key| {
+            let sets = state.cuttable[kind].requests.get(holder)?;
+            sets[lane].last().copied()
+        };
+        let arriving = state.cuttable[ARRIVING].by_holding[lane]
             .iter()
             .rev()
             .take_while(|(holding, _)| *holding > mine)
-            .find(|(_, holder)| holder != key)?;
-        state.cuttable.get(holder)?[lane].last().map(|&(_, id)| id)
+            .find(|(_, holder)| holder != key)
+            .and_then(|(holding, holder)| Some((*holding, holder, largest(ARRIVING, holder)?)));
+        let all_over = state.pinned_all[lane] > PINNED_ALL[lane];
+        let over = |held: usize| all_over || held > PINNED[lane];
+        let idle = state.cuttable[IDLE].by_holding[lane]
+            .iter()
+            .rev()
+            .take_while(|(holding, _)| *holding > mine && over(*holding))
+            .find(|(_, holder)| holder != key && over(state.pinned[holder][lane]))
+            .and_then(|(holding, holder)| Some((*holding, holder, largest(IDLE, holder)?)));
+        arriving.max(idle).map(|(_, _, (_, id))| id)
     }
 
     fn cut(&mut self, id: u64) {
@@ -599,7 +661,7 @@ impl PeerBudget {
                     retained: [0, 0],
                     gathering: [0, 0],
                     handed: false,
-                    preemptible: true,
+                    closed: false,
                     ended: false,
                     observed: false,
                     cut: cut.clone(),
@@ -724,6 +786,19 @@ impl PeerBudget {
             state.release(class, &key, lane, excess[lane]);
         }
         state.index(class, &key, id);
+    }
+
+    /// The request is never cut from now on; false if it was already cut
+    /// or refused.
+    fn body_closed(&self, id: u64) -> bool {
+        let mut state = self.state.lock();
+        if state.requests.get(&id).is_none_or(|request| request.ended) {
+            return false;
+        }
+        let (class, key) = state.unindex(id).expect("a live request");
+        state.requests.get_mut(&id).expect("a live request").closed = true;
+        state.index(class, &key, id);
+        true
     }
 
     fn deadline_passed(&self, id: u64) {
@@ -1013,6 +1088,12 @@ impl Ticket {
         self.budget.message_complete(self.id);
     }
 
+    /// The body ended or was dropped; false if the request was cut or
+    /// refused before.
+    fn body_closed(&self) -> bool {
+        self.budget.body_closed(self.id)
+    }
+
     /// Cut for another caller.
     pub fn preempted(&self) -> bool {
         self.cut.preempted.load(Ordering::Acquire)
@@ -1070,6 +1151,16 @@ pub struct BudgetedBody {
     trailers: Option<http::HeaderMap>,
     ended: bool,
     failed: bool,
+    /// The budget was told that this body ended.
+    closed: bool,
+}
+
+impl Drop for BudgetedBody {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.ticket.body_closed();
+        }
+    }
 }
 
 impl BudgetedBody {
@@ -1091,6 +1182,7 @@ impl BudgetedBody {
             trailers: None,
             ended: false,
             failed: false,
+            closed: false,
         }
     }
 
@@ -1211,8 +1303,25 @@ impl BudgetedBody {
         self.deadline = None;
     }
 
+    /// The body ended, `trailers` its last frame. A cut that came first
+    /// fails it, so tonic drops the message whose charge the cut freed.
+    fn end(&mut self, trailers: Option<http::HeaderMap>) -> Result<(), Status> {
+        self.closed = true;
+        if !self.ticket.body_closed() {
+            return Err(Status::resource_exhausted(PREEMPTED));
+        }
+        self.flush();
+        self.trailers = trailers;
+        self.ended = true;
+        Ok(())
+    }
+
     fn fail(&mut self, status: Status) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         self.failed = true;
+        // Nothing of it is read again, so a cut would stop nothing.
+        if !std::mem::replace(&mut self.closed, true) {
+            self.ticket.body_closed();
+        }
         self.blocks.clear();
         self.tail = BytesMut::new();
         self.ready.clear();
@@ -1260,8 +1369,9 @@ impl Body for BudgetedBody {
             }
             match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
                 None => {
-                    this.flush();
-                    this.ended = true;
+                    if let Err(status) = this.end(None) {
+                        return this.fail(status);
+                    }
                 }
                 Some(Err(status)) => return this.fail(status),
                 Some(Ok(frame)) => match frame.into_data() {
@@ -1271,9 +1381,9 @@ impl Body for BudgetedBody {
                         }
                     }
                     Err(frame) => {
-                        this.flush();
-                        this.trailers = frame.into_trailers().ok();
-                        this.ended = true;
+                        if let Err(status) = this.end(frame.into_trailers().ok()) {
+                            return this.fail(status);
+                        }
                     }
                 },
             }
