@@ -9,7 +9,7 @@
 //! with allocated bytes and purges every arena once the gap passes
 //! [`gap_bound`].
 
-use crate::mem_stats::{fmt_mb, JemallocStats};
+use crate::mem_stats::{fmt_mb, mb_field, HostMemory, JemallocStats};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -21,8 +21,26 @@ pub const GAP_FLOOR: u64 = 512 << 20;
 /// (partly used pages, metadata) is nothing a purge returns.
 pub const MIN_PURGEABLE: u64 = 64 << 20;
 
-/// A purge this slow is a warning.
+/// A purge up to this long is never slow.
 pub const SLOW_PURGE: Duration = Duration::from_secs(1);
+
+/// Past [`SLOW_PURGE`], a purge returning fewer bytes a second than this
+/// is slow for its size. From 185 purges of over 1 s on one archive:
+/// the median returned 2.6 GiB/s (4 GiB in 1.3 s), 179 returned
+/// 768 MiB/s or more and the other 6 at most 425 MiB/s. The bound lies
+/// in that gap.
+pub const SLOW_RATE: u64 = 512 << 20;
+
+/// Whether a purge was slow for the bytes it returned: longer than
+/// [`SLOW_PURGE`] and under [`SLOW_RATE`]. `returned` is the fall in
+/// resident bytes, net of what other threads touched meanwhile; `None`
+/// (unread) counts as nothing returned.
+pub fn slow_for_size(elapsed: Duration, returned: Option<u64>) -> bool {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    elapsed > SLOW_PURGE
+        && u128::from(returned.unwrap_or(0)) * NANOS_PER_SEC
+            < u128::from(SLOW_RATE) * elapsed.as_nanos()
+}
 
 /// The gap between resident and allocated bytes past which the tick
 /// purges: a quarter of the live heap, at least [`GAP_FLOOR`].
@@ -87,15 +105,17 @@ fn mb_or_unknown(bytes: Option<u64>) -> String {
     bytes.map(fmt_mb).unwrap_or_else(|| "?".to_string())
 }
 
-/// Logs one line for a purge: `info!`, or `warn!` when it failed or
-/// took longer than [`SLOW_PURGE`].
-pub fn log(p: &Purge) {
+/// Logs one line for a purge: `info!`, or `warn!` when it failed or was
+/// [`slow_for_size`]. `host` is the host's memory as the tick that
+/// started the purge read it; its figures are omitted when unread.
+pub fn log(p: &Purge, host: Option<HostMemory>) {
     let b = &p.before;
     let a = p.after.as_ref();
     let resident_after_mb = mb_or_unknown(a.map(|a| a.resident));
     let allocated_after_mb = mb_or_unknown(a.map(|a| a.allocated));
     let dirty_after_mb = mb_or_unknown(a.map(|a| a.dirty));
-    let returned_mb = mb_or_unknown(a.map(|a| b.resident.saturating_sub(a.resident)));
+    let returned = a.map(|a| b.resident.saturating_sub(a.resident));
+    let returned_mb = mb_or_unknown(returned);
     let duration_ms = p.elapsed.as_millis() as u64;
     if !p.ok {
         warn!(
@@ -107,7 +127,7 @@ pub fn log(p: &Purge) {
              so freed pages stay resident until each arena's own decay. \
              Report it with this node's OS and build"
         );
-    } else if p.elapsed > SLOW_PURGE {
+    } else if slow_for_size(p.elapsed, returned) {
         warn!(
             resident_before_mb = %fmt_mb(b.resident),
             resident_after_mb = %resident_after_mb,
@@ -118,9 +138,13 @@ pub fn log(p: &Purge) {
             returned_mb = %returned_mb,
             bound_mb = %fmt_mb(gap_bound(b.allocated)),
             duration_ms,
-            "jemalloc purge overran 1 s returning freed pages to the OS; \
-             a host short of memory slows it: check host_swap_used_mb in \
-             the memory snapshot line"
+            host_mem_available_mb = mb_field(host.map(|h| h.available_bytes)),
+            host_swap_used_mb = mb_field(host.map(|h| h.swap_used_bytes)),
+            host_swap_total_mb = mb_field(host.map(|h| h.swap_total_bytes)),
+            "jemalloc purge slow for its size: it took over 1 s and returned \
+             freed pages to the OS at under 512 MiB/s, so the kernel is short \
+             of memory or busy. Check the host's memory (the host_ figures, \
+             read just before the purge), then its CPU load"
         );
     } else {
         info!(
@@ -144,8 +168,9 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Starts a purge on a blocking thread when `tick` calls for one and
 /// none runs, so the caller's task and the locks it holds never wait on
-/// it. Returns whether it started one.
-pub fn spawn_if_due(tick: JemallocStats) -> bool {
+/// it. `host` is the same tick's host memory, for the purge's line.
+/// Returns whether it started one.
+pub fn spawn_if_due(tick: JemallocStats, host: Option<HostMemory>) -> bool {
     if !should_purge(&tick) || RUNNING.swap(true, Ordering::AcqRel) {
         return false;
     }
@@ -158,7 +183,7 @@ pub fn spawn_if_due(tick: JemallocStats) -> bool {
         }
         let _done = Done;
         let before = crate::mem_stats::jemalloc_stats().unwrap_or(tick);
-        log(&purge(before));
+        log(&purge(before), host);
     });
     true
 }
@@ -254,31 +279,78 @@ mod tests {
         drop(kept);
     }
 
-    fn outcome(elapsed: Duration) -> Purge {
+    /// A purge from 9 GiB resident that returned `returned` bytes.
+    fn outcome(elapsed: Duration, returned: u64) -> Purge {
         Purge {
             before: sample(6 * GIB, 9 * GIB, 5 * GIB / 2),
-            after: Some(sample(6 * GIB, 6 * GIB + 614 * MIB, 0)),
+            after: Some(sample(6 * GIB, 9 * GIB - returned, 0)),
             elapsed,
             ok: true,
         }
     }
 
-    fn purge_line(p: &Purge) -> String {
+    const HOST: HostMemory = HostMemory {
+        total_bytes: 64 * GIB,
+        available_bytes: 3 * GIB,
+        swap_total_bytes: 8 * GIB,
+        swap_used_bytes: 5 * GIB,
+    };
+
+    fn purge_line(p: &Purge, host: Option<HostMemory>) -> String {
         let capture = crate::util::log_capture::Capture::default();
         {
             let _guard = capture.install();
-            log(p);
+            log(p, host);
         }
         let lines = capture.lines_with("jemalloc purge");
         assert_eq!(lines.len(), 1, "one_line: {lines:?}");
         lines[0].clone()
     }
 
+    /// Up to 1 s no purge is slow, whatever it returned; past it, one
+    /// that returned nothing is.
+    #[test]
+    fn a_purge_within_one_second_is_never_slow() {
+        assert!(!slow_for_size(SLOW_PURGE, Some(0)), "at_one_second_slow");
+        assert!(
+            slow_for_size(SLOW_PURGE + Duration::from_nanos(1), Some(0)),
+            "past_one_second_not_slow"
+        );
+    }
+
+    /// Past 1 s the rate decides: at the bound a purge is not slow, one
+    /// byte under it is, and a longer purge must return more.
+    #[test]
+    fn past_one_second_the_rate_decides() {
+        let two = Duration::from_secs(2);
+        assert!(!slow_for_size(two, Some(2 * SLOW_RATE)), "at_rate_slow");
+        assert!(
+            slow_for_size(two, Some(2 * SLOW_RATE - 1)),
+            "under_rate_not_slow"
+        );
+        // The archive's median and longest purges, and the fastest of
+        // its 6 slow ones.
+        let ms = Duration::from_millis;
+        assert!(!slow_for_size(ms(1315), Some(4059 * MIB)), "median_slow");
+        assert!(!slow_for_size(ms(3318), Some(5540 * MIB)), "longest_slow");
+        assert!(slow_for_size(ms(1196), Some(508 * MIB)), "small_not_slow");
+    }
+
+    /// A long purge whose result could not be read counts as slow.
+    #[test]
+    fn a_long_purge_with_no_reading_after_it_is_slow() {
+        assert!(
+            slow_for_size(Duration::from_millis(1500), None),
+            "unread_not_slow"
+        );
+    }
+
     /// The line carries the action, resident and allocated before and
     /// after, the bytes returned and the duration.
     #[test]
     fn a_purge_logs_its_before_after_returned_and_duration() {
-        let line = purge_line(&outcome(Duration::from_millis(120)));
+        let short = Duration::from_millis(120);
+        let line = purge_line(&outcome(short, 2458 * MIB), Some(HOST));
         assert!(line.contains(" INFO "), "not_info: {line}");
         assert!(
             line.contains("returned freed pages"),
@@ -302,18 +374,32 @@ mod tests {
         );
     }
 
-    /// A purge over 1 s is a warning with the same fields.
+    /// A purge over 1 s that returned gigabytes is no warning; one that
+    /// returned little is, with the host's memory beside its figures.
     #[test]
-    fn a_purge_over_one_second_warns() {
-        let line = purge_line(&outcome(Duration::from_millis(1500)));
+    fn only_a_purge_slow_for_its_size_warns() {
+        let long = Duration::from_millis(1500);
+        let line = purge_line(&outcome(long, 2458 * MIB), Some(HOST));
+        assert!(line.contains(" INFO "), "fast_for_size_warned: {line}");
+
+        let line = purge_line(&outcome(long, 100 * MIB), Some(HOST));
+        assert!(line.contains(" WARN "), "slow_not_warned: {line}");
+        for field in [
+            "duration_ms=1500",
+            "returned_mb=100.0",
+            "host_mem_available_mb=3072.0",
+            "host_swap_used_mb=5120.0",
+            "host_swap_total_mb=8192.0",
+        ] {
+            assert!(line.contains(field), "field_missing {field}: {line}");
+        }
+
+        // Host memory that could not be read is omitted, never 0.
+        let line = purge_line(&outcome(long, 100 * MIB), None);
         assert!(line.contains(" WARN "), "slow_not_warned: {line}");
         assert!(
-            line.contains("duration_ms=1500"),
-            "duration_missing: {line}"
-        );
-        assert!(
-            line.contains("returned_mb=2458.0"),
-            "returned_missing: {line}"
+            !line.contains("host_mem_available_mb="),
+            "unread_host_shown: {line}"
         );
     }
 }

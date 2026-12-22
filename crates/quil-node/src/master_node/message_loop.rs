@@ -2904,7 +2904,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                         );
                         // Freed pages an idle arena keeps resident: purged
                         // on a blocking thread past the bound.
-                        crate::jemalloc_purge::spawn_if_due(j);
+                        crate::jemalloc_purge::spawn_if_due(j, host_mem);
                         // Localize the leak BY ALLOCATION SIZE: the dominant
                         // size class says small-objects-leak vs big-buffers-leak
                         // and the exact byte size to cross-reference. Sampled
