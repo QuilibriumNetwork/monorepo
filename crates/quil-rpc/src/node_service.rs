@@ -19,6 +19,8 @@ use quil_types::proto::node::node_service_server::NodeService;
 use quil_types::proto::{global, node};
 use quil_types::store::ClockStore;
 
+use crate::request_budget;
+
 fn coin_witness_status(error: quil_types::error::QuilError) -> Status {
     use quil_types::error::QuilError;
     match error {
@@ -935,7 +937,7 @@ impl NodeRpcServer {
             return Ok(None);
         };
         let permit = coin_read_permit(&COIN_SCAN_WORKERS, "legacy coin").await?;
-        tokio::task::spawn_blocking(move || {
+        request_budget::spawn_blocking(move || {
             let _permit = permit;
             provider.legacy_coins(&domain, &owner, after.as_ref())
         })
@@ -1297,7 +1299,7 @@ impl NodeService for NodeRpcServer {
                 .ok_or_else(|| Status::unavailable("coin witness provider not available"))?
                 .clone();
             let permit = coin_read_permit(&COIN_WITNESS_WORKERS, "coin witness").await?;
-            tokio::task::spawn_blocking(move || {
+            request_budget::spawn_blocking(move || {
                 let _permit = permit;
                 provider.coin_witnesses(&domain, &addresses)
             })
@@ -1394,7 +1396,7 @@ impl NodeService for NodeRpcServer {
                 .ok_or_else(|| Status::unavailable("coin provider not available"))?
                 .clone();
             let permit = coin_read_permit(&COIN_SCAN_WORKERS, "coin scan").await?;
-            tokio::task::spawn_blocking(move || {
+            request_budget::spawn_blocking(move || {
                 let _permit = permit;
                 gather_scan_page(entries, snapshot_id, after, |id, after| {
                     provider.escrow_page(&domain, id, after)
@@ -1497,7 +1499,7 @@ impl NodeService for NodeRpcServer {
                 .ok_or_else(|| Status::unavailable("coin provider not available"))?
                 .clone();
             let permit = coin_read_permit(&COIN_SCAN_WORKERS, "coin scan").await?;
-            tokio::task::spawn_blocking(move || {
+            request_budget::spawn_blocking(move || {
                 let _permit = permit;
                 gather_scan_page(entries, snapshot_id, after, |id, after| {
                     provider.coin_page(&domain, id, after)
@@ -1627,7 +1629,7 @@ impl NodeService for NodeRpcServer {
                 .clone();
             let cursor = req.cursor.clone();
             let permit = coin_read_permit(&COIN_SCAN_WORKERS, "coin changes").await?;
-            tokio::task::spawn_blocking(move || {
+            request_budget::spawn_blocking(move || {
                 let _permit = permit;
                 provider.coin_changes(&domain, &cursor, entries)
             })
@@ -1713,7 +1715,7 @@ impl NodeService for NodeRpcServer {
             .ok_or_else(|| Status::unavailable("coin witness provider not available"))?
             .clone();
         let witness =
-            tokio::task::spawn_blocking(move || provider.mint_authorization_witness(&receipt))
+            request_budget::spawn_blocking(move || provider.mint_authorization_witness(&receipt))
                 .await
                 .map_err(|_| Status::internal("mint authorization witness worker failed"))?
                 .map_err(|e| {
@@ -1762,7 +1764,7 @@ impl NodeService for NodeRpcServer {
             "mint authorization status",
         )
         .await?;
-        let status = tokio::task::spawn_blocking(move || {
+        let status = request_budget::spawn_blocking(move || {
             let _permit = permit;
             provider.mint_authorization_status(&receipt)
         })
@@ -1810,7 +1812,7 @@ impl NodeService for NodeRpcServer {
             "retro seniority",
         )
         .await?;
-        let parts = tokio::task::spawn_blocking(move || {
+        let parts = request_budget::spawn_blocking(move || {
             let _permit = permit;
             keys.iter()
                 .map(|key| {
@@ -2143,7 +2145,8 @@ impl NodeService for NodeRpcServer {
         let permit = TOKEN_FEE_WORKERS
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("fee quote workers busy"))?;
-        let response = tokio::task::spawn_blocking(move || {
+        #[allow(clippy::result_large_err)] // the RPC answers this Status by value
+        let response = request_budget::spawn_blocking(move || {
             let _permit = permit;
             let snapshot = provider(application, req.global_venue).map_err(coin_witness_status)?;
             if req.global_venue && (!snapshot.global_execution || snapshot.fee_multiplier_vote != 1)

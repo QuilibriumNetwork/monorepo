@@ -474,6 +474,14 @@ mod tests {
                 .encoded_len(),
             ),
             (
+                "GlobalService/GetAppShards",
+                global::GetAppShardsRequest {
+                    shard_key: vec![1; crate::global_service::MAX_SHARD_KEY_BYTES],
+                    prefix: vec![u32::MAX; crate::global_service::MAX_SHARD_PREFIX_LEVELS],
+                }
+                .encoded_len(),
+            ),
+            (
                 "AppShardService/GetShardCoinWitnesses",
                 global::GetShardCoinWitnessesRequest {
                     domain: vec![1; 32],

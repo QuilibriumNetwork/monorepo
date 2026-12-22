@@ -435,6 +435,7 @@ impl InboxGuard {
             state.admitted_during_prune = 0;
         }
         let guard = Arc::clone(self);
+        // Holds no request message.
         drop(tokio::task::spawn_blocking(move || guard.prune_pass()));
     }
 

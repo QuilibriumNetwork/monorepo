@@ -8053,7 +8053,7 @@ fn peer_submit_handler(
                 };
                 let collector = submit_mc.clone();
                 let sender = auth.clone();
-                tokio::task::spawn_blocking(move || {
+                quil_rpc::request_budget::spawn_blocking(move || {
                     let _permit = permit;
                     // Only this node and active provers may have a frame
                     // held before it can be verified.
@@ -8289,6 +8289,22 @@ mod submit_sender_tests {
         );
         let other = admit_peer_submit(&mc, RANK, precommit(9, 253), Provenance::Prover, &b);
         admitted_beside("NodeService", &[("a peer", other), ("this node", local(9))]);
+    }
+
+    /// Work the handler starts holds its request's charge.
+    #[test]
+    fn the_submit_handler_starts_no_uncharged_work() {
+        let source = include_str!("grpc.rs");
+        let start = source.find("\nfn peer_submit_handler(").unwrap();
+        let handler = &source[start..];
+        let handler = &handler[..handler.find("\n}\n").unwrap()];
+        assert!(handler.contains("quil_rpc::request_budget::spawn_blocking("));
+        for bare in ["tokio::spawn(", "task::spawn", "thread::spawn("] {
+            assert!(
+                !handler.contains(bare),
+                "UNCHARGED: {bare} in the submit handler"
+            );
+        }
     }
 
     struct NoFrames;

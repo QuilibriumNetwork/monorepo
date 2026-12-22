@@ -10,6 +10,15 @@ use quil_types::proto::global;
 use quil_types::proto::global::global_service_server::GlobalService;
 use quil_types::store::ShardsStore;
 
+use crate::request_budget;
+
+/// The longest shard key a peer asks `GetAppShards` for: this node's own
+/// callers send 35 bytes, and older nodes their whole filter.
+pub(crate) const MAX_SHARD_KEY_BYTES: usize =
+    quil_execution::global_intrinsic::prover_ops::MAX_FILTER_LEN;
+/// The longest shard prefix, as [`quil_forest::bit_path_to_prefix`] builds
+/// it: a sentinel, then one level for each bit of a 32-byte address.
+pub(crate) const MAX_SHARD_PREFIX_LEVELS: usize = 1 + 256;
 /// Channel capacity for the global-messages broadcast. Slow
 /// subscribers get `Lagged` errors (which the stream wrapper
 /// surfaces but doesn't drop the connection), matching Go's
@@ -389,7 +398,7 @@ impl FrameReadBound {
                 _ => return Err(self.busy()),
             },
         };
-        Ok(tokio::task::spawn_blocking(move || {
+        Ok(request_budget::spawn_blocking(move || {
             let _held = (admitted, slot);
             read()
         }))
@@ -989,7 +998,7 @@ pub(crate) async fn bounded_read<T: Send + 'static>(
             }
         }
     };
-    tokio::task::spawn_blocking(move || {
+    request_budget::spawn_blocking(move || {
         let _permit = permit;
         let _peer_slot = peer_slot;
         read()
@@ -1285,7 +1294,7 @@ impl GlobalRpcServer {
     /// same is served by `get_frame`, which refuses both.
     async fn own_worker_anchor(&self, frame_number: u64) -> Result<global::GlobalFrame, Status> {
         let frames = self.frames.clone();
-        let held = tokio::task::spawn_blocking(move || frames.get_anchor_frame(frame_number))
+        let held = request_budget::spawn_blocking(move || frames.get_anchor_frame(frame_number))
             .await
             .map_err(|e| Status::internal(format!("get_global_frame task panicked: {e}")))?
             .map_err(|e| Status::unavailable(format!("frame {frame_number} unreadable: {e}")))?;
@@ -1470,7 +1479,7 @@ impl GlobalService for GlobalRpcServer {
             let frames = self.frames.clone();
             let read = move || frames.get_frame_header(frame_number);
             let task = if own {
-                tokio::task::spawn_blocking(read)
+                request_budget::spawn_blocking(read)
             } else if frame_number != 0 {
                 let held = HeaderReadSlot::take(peer).map_err(|s| *s)?;
                 HEAD_READS
@@ -1504,7 +1513,7 @@ impl GlobalService for GlobalRpcServer {
             let frames = self.frames.clone();
             let read = move || frames.get_frame_header(0);
             let task = if own {
-                tokio::task::spawn_blocking(read)
+                request_budget::spawn_blocking(read)
             } else {
                 HEAD_READS.spawn(read).await?
             };
@@ -1548,7 +1557,7 @@ impl GlobalService for GlobalRpcServer {
         // head read fails passes over the archive for a minute. This node's
         // own workers take neither: they must not wait behind peers.
         let task = if own {
-            tokio::task::spawn_blocking(read)
+            request_budget::spawn_blocking(read)
         } else if frame_number != 0 {
             self.frame_reads.spawn(read).await?
         } else {
@@ -1590,7 +1599,7 @@ impl GlobalService for GlobalRpcServer {
         let frame_number = req.frame_number;
         let read = move || frames.get_global_proposal(frame_number);
         let task = if own {
-            tokio::task::spawn_blocking(read)
+            request_budget::spawn_blocking(read)
         } else {
             self.frame_reads.spawn(read).await?
         };
@@ -1623,6 +1632,12 @@ impl GlobalService for GlobalRpcServer {
         };
         let app_shards = self.app_shards.clone();
         let req = request.into_inner();
+        // Checked before the detached read copies and keeps them.
+        if req.shard_key.len() > MAX_SHARD_KEY_BYTES || req.prefix.len() > MAX_SHARD_PREFIX_LEVELS {
+            return Err(Status::invalid_argument(
+                "shard key or prefix longer than any shard's",
+            ));
+        }
         let include_shard_key = req.shard_key.len() != 35;
         let key = (req.shard_key, req.prefix);
         let topologies = self.app_shard_topologies.clone();
@@ -1630,7 +1645,7 @@ impl GlobalService for GlobalRpcServer {
         // Detached so a caller that gives up still leaves its read behind: the
         // blocking work cannot be cancelled, and the next caller must not
         // start a second copy of it.
-        let task = tokio::spawn(async move {
+        let task = request_budget::spawn(async move {
             let started = std::time::Instant::now();
             // Where a slow call's time went: waiting for the shared rows,
             // reading them (None: kept from this frame), waiting for a blocking
@@ -1653,7 +1668,7 @@ impl GlobalService for GlobalRpcServer {
                         let read_started = std::time::Instant::now();
                         let (store, (shard_key, prefix)) = (shards_store, key.clone());
                         let rows = Arc::new(
-                            tokio::task::spawn_blocking(move || {
+                            request_budget::spawn_blocking(move || {
                                 read_shard_topology(store.as_ref(), &shard_key, &prefix)
                             })
                             .await
@@ -1676,7 +1691,7 @@ impl GlobalService for GlobalRpcServer {
             // would report `size=0` and `build_proposal_descriptors` would
             // filter it out → no ProposeJoin.
             let shard_reads_started = std::time::Instant::now();
-            let (info, shard_reads, sections) = tokio::task::spawn_blocking(move || {
+            let (info, shard_reads, sections) = request_budget::spawn_blocking(move || {
                 let started = std::time::Instant::now();
                 let sections = quil_execution::step_timing::collect();
                 let info: Vec<global::AppShardInfo> = topology
@@ -1769,7 +1784,7 @@ impl GlobalService for GlobalRpcServer {
         // work → offload to the blocking pool so it doesn't hold an async
         // worker on the dedicated peer-gRPC runtime.
         let global_shards = self.global_shards.clone();
-        let (size, commitment) = tokio::task::spawn_blocking(move || match &global_shards {
+        let (size, commitment) = request_budget::spawn_blocking(move || match &global_shards {
             Some(p) => {
                 let entries = p(&l1, &l2);
                 let mut total = num_bigint::BigInt::from(0u64);

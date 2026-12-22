@@ -947,3 +947,144 @@ fn source_groups() {
     assert_eq!(group(Some(mapped)), group(Some(v4)));
     assert_eq!(show(Class::Other, &group(None)), "unknown");
 }
+
+/// Waits until nothing is charged to `budget`.
+async fn settled(budget: &PeerBudget) -> bool {
+    let settled = async {
+        while budget.charged() != 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let limit = Duration::from_secs(60);
+    tokio::time::timeout(limit, settled).await.is_ok()
+}
+
+/// The response future of a request from a stranger, whose handler is `work`.
+fn handled<F: Future + Send + 'static>(
+    budget: &Arc<PeerBudget>,
+    work: F,
+) -> Held<futures::future::BoxFuture<'static, F::Output>> {
+    let ticket = stranger(budget, [1, 0, 0], 2).unwrap();
+    Held::new(Box::pin(work), Some(ticket))
+}
+
+/// Work that a cancelled handler leaves behind keeps the charge until it
+/// ends: a blocking read, a task, and a read which that task starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_left_by_a_cancelled_handler_keeps_the_charge() {
+    for what in ["read", "task", "read of a task"] {
+        let budget = budget(BudgetConfig::default());
+        let (started, mut running) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let read = move |started: tokio::sync::mpsc::UnboundedSender<()>| {
+            let _ = started.send(());
+            let _ = held.recv();
+        };
+        let over = started.clone();
+        let mut call = handled(&budget, async move {
+            match what {
+                "read" => {
+                    let _ = spawn_blocking(move || read(started)).await;
+                }
+                "task" => {
+                    let task = async move {
+                        let _ = started.send(());
+                        let _ = ended.await;
+                    };
+                    let _ = spawn(task).await;
+                }
+                _ => {
+                    // Detached: only the read is left once the task ends.
+                    let task = async move { drop(spawn_blocking(move || read(started))) };
+                    let _ = spawn(task).await;
+                    let _ = over.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        for _ in 0..if what == "read of a task" { 2 } else { 1 } {
+            tokio::select! {
+                _ = &mut call => panic!("the handler ended"),
+                _ = running.recv() => {}
+            }
+        }
+        let before = budget.charged();
+        assert!(before > 0);
+        drop(call);
+        assert_eq!(
+            budget.charged(),
+            before,
+            "LEFT_BEHIND: the charge went before the {what}"
+        );
+        drop((release, end));
+        assert!(
+            settled(&budget).await,
+            "LEFT_BEHIND: the charge outlived the {what}"
+        );
+    }
+}
+
+/// Work that panics or is aborted releases its request's charge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_that_panics_or_is_aborted_releases_the_charge() {
+    use futures::future::lazy;
+    fn panics() {
+        panic!("expected")
+    }
+    let budget = budget(BudgetConfig::default());
+    let read = handled(&budget, lazy(|_| spawn_blocking(panics))).await;
+    assert!(read.await.unwrap_err().is_panic());
+    assert_eq!(budget.charged(), 0, "RELEASED: a read's panic kept it");
+
+    let task = handled(&budget, lazy(|_| spawn(async { panics() }))).await;
+    assert!(task.await.unwrap_err().is_panic());
+    assert_eq!(budget.charged(), 0, "RELEASED: a task's panic kept it");
+
+    let task = handled(&budget, lazy(|_| spawn(std::future::pending::<()>()))).await;
+    assert!(budget.charged() > 0, "RELEASED: the task held no charge");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(budget.charged(), 0, "RELEASED: an abort kept it");
+}
+
+/// Every task or thread that a service of the peer listener starts holds its
+/// request's charge, or is marked as holding no request message.
+#[test]
+fn the_peer_services_start_no_uncharged_work() {
+    let services = [
+        ("global", include_str!("../global_service.rs")),
+        ("node", include_str!("../node_service.rs")),
+        ("stub", include_str!("../stub_services.rs")),
+        ("dispatch", include_str!("../dispatch_service.rs")),
+        ("onion", include_str!("../onion_service.rs")),
+        ("mixnet", include_str!("../mixnet_service.rs")),
+        ("pubsub", include_str!("../pubsub_proxy.rs")),
+    ];
+    let mut marked = 0;
+    for (service, source) in services {
+        let (mut before, mut test) = ("", false);
+        for line in source.lines() {
+            // A test item at the top level, up to its closing line.
+            test |= line == "#[cfg(test)]";
+            if test {
+                let top = !line.starts_with(' ');
+                test = !(top && (line.starts_with('}') || line.ends_with(';')));
+                continue;
+            }
+            let line = line.trim();
+            let bare = ["tokio::spawn(", "task::spawn", "thread::spawn("]
+                .iter()
+                .any(|call| line.contains(call));
+            if bare && !line.starts_with("//") {
+                assert_eq!(
+                    before, "// Holds no request message.",
+                    "UNCHARGED: {service}: {line}"
+                );
+                marked += 1;
+            }
+            before = line;
+        }
+    }
+    assert_eq!(marked, 2, "UNCHARGED: the marked calls");
+}

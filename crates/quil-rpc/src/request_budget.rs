@@ -27,7 +27,10 @@
 //! holders: a stream may idle between messages for ever, so neither one
 //! holder nor many can pin a lane full. A request whose body has ended is
 //! never cut: nothing would stop its handler, which keeps the message, and
-//! may wait with it until the listener's request timeout. It counts in both
+//! may wait with it until the listener's request timeout. Nor would a cancel
+//! stop work the handler gave a task or thread of its own: such work starts
+//! through [`spawn`] or [`spawn_blocking`], which hold the request's charge
+//! until it ends. A request whose body has ended counts in both
 //! shares, and is refused as its body ends, before its handler runs, if its
 //! holder's such requests would hold more than a third of what all of them
 //! leave of the lane. So one holder has at most a quarter of a lane under
@@ -101,8 +104,8 @@ const PINNED_ALL: [usize; 2] = [POOL[SMALL] / 2, POOL[LARGE] / 2];
 /// What one holder's requests whose bodies ended may hold of a pooled lane:
 /// one part in this many of what all such requests leave of it. At 3 a
 /// caller may have two of the largest submissions verified at once while
-/// two others are, and full submissions take eight holders to fill the
-/// large lane.
+/// two others are. The large lane fills with full submissions alone from
+/// eight holders, and with a mix of sizes from seven.
 const CLOSED_PART: usize = 3;
 
 /// Requests that can be cut: those that handed no message over yet, and
@@ -271,7 +274,8 @@ struct Request {
     /// request only while its body is still open.
     handed: bool,
     /// Its body ended or was dropped: nothing polls it, so a cut would
-    /// free the charge while the handler keeps the message.
+    /// free the charge while the handler, or work it started, keeps the
+    /// message.
     closed: bool,
     /// Cut or refused: it holds nothing and is charged nothing more.
     ended: bool,
@@ -1148,8 +1152,9 @@ fn window_start(unix_secs: u64) -> String {
     )
 }
 
-/// One admitted request's charge, released when the last holder (its body
-/// and its response future) drops it.
+/// One admitted request's charge, released when the last holder (its body,
+/// its response future and the work its handler started through [`spawn`] or
+/// [`spawn_blocking`]) drops it.
 pub struct Ticket {
     budget: Arc<PeerBudget>,
     id: u64,
@@ -1495,7 +1500,38 @@ impl Body for BudgetedBody {
     }
 }
 
-/// A response future holding its request's charge until it resolves.
+tokio::task_local! {
+    /// The charge of the request being handled: set while its response
+    /// future is polled, and in the work started from there.
+    static CHARGE: Option<Arc<Ticket>>;
+}
+
+fn current_charge() -> Option<Arc<Ticket>> {
+    CHARGE.try_with(Clone::clone).ok().flatten()
+}
+
+/// `tokio::spawn` for a handler of the peer listener: the task may outlive
+/// its request, and holds the request's charge until it ends, panics or is
+/// aborted. What it starts through these functions holds it too.
+pub fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(CHARGE.scope(current_charge(), work))
+}
+
+/// [`spawn`] for `tokio::task::spawn_blocking`, whose work runs on when its
+/// caller is gone.
+pub fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let charge = current_charge();
+    tokio::task::spawn_blocking(move || CHARGE.sync_scope(charge, work))
+}
+
+/// A response future holding its request's charge until it resolves, and
+/// lending it to the work its handler starts.
 pub struct Held<F> {
     inner: F,
     ticket: Option<Arc<Ticket>>,
@@ -1512,7 +1548,8 @@ impl<F: Future + Unpin> Future for Held<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
-        let out = ready!(Pin::new(&mut this.inner).poll(cx));
+        let inner = Pin::new(&mut this.inner);
+        let out = ready!(CHARGE.sync_scope(this.ticket.clone(), || inner.poll(cx)));
         this.ticket = None;
         Poll::Ready(out)
     }
