@@ -269,6 +269,7 @@ fn import_in(
             target.display()
         );
     }
+    check_copy(source, &target)?;
     quil_config::create_private_dir_all(&target)?;
     copy_dir(source, &target)?;
 
@@ -285,6 +286,51 @@ fn import_in(
             target.display()
         ))
     }
+}
+
+/// Refuse what [`copy_dir`] would stop at, before it copies the first file:
+/// a file or link already in `to` where one is copied, or a source file that
+/// cannot be read. A refused import so leaves nothing behind that a retry
+/// would take for a config.
+fn check_copy(from: &Path, to: &Path) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let is_dir = entry.file_type()?.is_dir();
+        let taken = match std::fs::symlink_metadata(&dst) {
+            // A directory, or a link to one, is copied into.
+            Ok(_) => !(is_dir && dst.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("look at {}", dst.display())),
+        };
+        if taken {
+            anyhow::bail!(
+                "{} already exists and would be overwritten: nothing was imported. Choose \
+                 another name, or move it away first",
+                dst.display()
+            );
+        }
+        if is_dir {
+            check_copy(&src, &dst)?;
+        } else {
+            check_source(&src)
+                .with_context(|| format!("read {}: nothing was imported", src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Fail unless `path`, a link followed, is a regular file this user can
+/// read. Its type is read first: opening a FIFO waits for a writer.
+fn check_source(path: &Path) -> std::io::Result<()> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the source is not a regular file",
+        ));
+    }
+    std::fs::File::open(path).map(drop)
 }
 
 /// Recursively copy a directory tree. It holds private keys: directories
@@ -811,6 +857,57 @@ mod tests {
             std::fs::write(&elsewhere, "other").unwrap();
             assert!(copy_new_file(&source.path().join("keys.yml"), &link).is_err());
             assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "other");
+        }
+
+        /// An import refused for a file already in its target, or for a source
+        /// file it cannot copy, leaves the target as it was, so a retry gets
+        /// the same answer, and works once the cause is gone. Whichever file
+        /// is read first, one of the two clashes is met after another file.
+        #[test]
+        fn a_refused_import_copies_nothing() {
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            node_config(source.path());
+            for name in ["one", "two"] {
+                std::fs::write(source.path().join(name), "source").unwrap();
+            }
+            let names = |dir: &Path| -> Vec<_> {
+                std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect()
+            };
+            let import = |name: &str| import_under(home.path(), name, source.path());
+            for clash in ["one", "two"] {
+                let target = configs(home.path()).join(clash);
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join(clash), "target").unwrap();
+
+                let refused = format!("{:#}", import(clash).unwrap_err());
+
+                println!("REACH import refused");
+                assert_eq!(names(&target), [clash], "PARTIAL-IMPORT: {refused}");
+                let named = target.join(clash).display().to_string();
+                assert!(refused.contains(&named), "{refused}");
+                assert_eq!(format!("{:#}", import(clash).unwrap_err()), refused);
+                assert_eq!(
+                    std::fs::read_to_string(target.join(clash)).unwrap(),
+                    "target"
+                );
+
+                std::fs::remove_file(target.join(clash)).unwrap();
+                import(clash).unwrap();
+                assert_eq!(names(&target).len(), names(source.path()).len());
+            }
+
+            let gone = source.path().join("gone");
+            std::os::unix::fs::symlink("nothing", &gone).unwrap();
+            let refused = format!("{:#}", import("new").unwrap_err());
+            assert!(refused.contains(&gone.display().to_string()), "{refused}");
+            assert!(
+                !configs(home.path()).join("new").exists(),
+                "PARTIAL-IMPORT: {refused}"
+            );
         }
 
         /// An import copies the whole tree, each file with its contents and
