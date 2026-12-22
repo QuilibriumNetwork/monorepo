@@ -6041,6 +6041,62 @@ mod tests {
         );
     }
 
+    /// The node's line at a hold's end counts the parts handed to it that it
+    /// dropped, each of which a cluster worker counts as handed. The count
+    /// outlives the settlement being taken again while held, takes in no
+    /// check made before a part is prepared, and starts anew with the next
+    /// hold.
+    #[test]
+    fn a_holds_end_counts_the_parts_handed_to_the_node_and_dropped() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
+        let epoch = 1500;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let progress = progress_at(from, from);
+        let seats = settlements_of(64, &[(1, epoch)]);
+        let member = seats[0].member;
+        let hand = || deliver(SeatMessage::Part(seats[0].clone()), Arc::new(|_| {}));
+        let gathering = || settlement_gathers().lock().unwrap().contains_key(&member);
+        let released = || logs.lines_with("storage settlement goes again");
+        made_and_answered(seats.clone(), ArchiveAnswer::Taken);
+        for frames in [10, 20, 30] {
+            progress.0.store(from + frames, Ordering::SeqCst);
+            hand();
+        }
+        assert!(!gathering(), "premise: all three parts dropped");
+        progress.1.store(from + 30, Ordering::SeqCst);
+        hand();
+        assert!(gathering(), "premise: the part goes once released");
+        let first = released();
+        eprintln!("REACH held-handoffs-dropped {first:?}");
+        assert_eq!(first.len(), 1, "premise: one line at the hold's end");
+        assert!(
+            first[0].contains("dropped=3"),
+            "DROPPED-COUNT: the hold's end does not count the 3 parts dropped: {first:?}"
+        );
+
+        let taken = || {
+            note_archive_answer(
+                &member,
+                &[(vec![1], epoch, false, true)],
+                ArchiveAnswer::Taken,
+            )
+        };
+        taken();
+        progress.0.store(from + 40, Ordering::SeqCst);
+        hand();
+        taken();
+        assert!(settlement_held(&member, &[1], epoch), "premise: held still");
+        progress.1.store(from + 50, Ordering::SeqCst);
+        assert!(!settlement_held(&member, &[1], epoch), "premise: released");
+        let both = released();
+        assert_eq!(both.len(), 2, "premise: a line at the second hold's end");
+        assert!(
+            both[1].contains("dropped=1"),
+            "DROPPED-RETAKEN: the second hold's end does not count its one part dropped: {both:?}"
+        );
+    }
+
     /// Committed GLOBAL state showing `member`'s settlements of `epoch` on
     /// `shards` settled at `at`.
     fn settled_in_view(member: [u8; 32], shards: &'static [u8], epoch: u64, at: u64) {
