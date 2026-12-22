@@ -169,6 +169,170 @@ fn one_network_holding_whole_messages_does_not_refuse_other_strangers() {
     assert_eq!(budget.charged(), 0);
 }
 
+/// A stream of `net` that handed over an empty message and stays open.
+fn idle(budget: &Arc<PeerBudget>, net: [u8; 3]) -> Arc<Ticket> {
+    let stream = stranger(budget, net, 3).expect("room for an idle stream");
+    stream.message_complete();
+    stream
+}
+
+/// Fills Other's small lane with networks that each hold one floor, no
+/// more than a newcomer would, so none of them is cut for it.
+fn fill_small_lane(budget: &Arc<PeerBudget>) -> Vec<Arc<Ticket>> {
+    let free = POOL[SMALL] - budget.charged_in(Class::Other)[SMALL];
+    (0..free / FLOOR)
+        .map(|i| {
+            let net = [100, (i >> 8) as u8, i as u8];
+            stranger(budget, net, 3).unwrap()
+        })
+        .collect()
+}
+
+fn cut_among(tickets: &[Arc<Ticket>]) -> usize {
+    tickets.iter().filter(|ticket| ticket.preempted()).count()
+}
+
+/// Eight networks' idle streams, each network at the most it may pin, fill
+/// Other's small lane: a ninth network's stranger is still admitted.
+#[test]
+fn eight_networks_holding_whole_messages_do_not_refuse_another_stranger() {
+    let budget = budget(BudgetConfig::default());
+    let mut held = Vec::new();
+    for net in 1..=8 {
+        for _ in 0..PINNED[SMALL] / FLOOR {
+            held.push(idle(&budget, [net, net, net]));
+        }
+    }
+    assert_eq!(
+        budget.charged_in(Class::Other),
+        [POOL[SMALL], 0],
+        "PIN: the eight networks do not fill the small lane"
+    );
+    let ninth = stranger(&budget, [9, 9, 9], 3);
+    assert!(
+        ninth.is_ok(),
+        "PIN: eight networks' whole messages refused a ninth network's stranger"
+    );
+    assert_eq!(cut_among(&held), 1, "PIN: not one stream was cut");
+    drop((held, ninth));
+    assert_eq!(budget.charged(), 0);
+}
+
+/// One network's idle streams hold more than it may pin, and all idle
+/// streams less than half the lane: a newcomer to the full lane cuts one.
+#[test]
+fn a_network_over_its_share_is_cut_while_all_pin_under_half_the_lane() {
+    let budget = budget(BudgetConfig::default());
+    let held: Vec<_> = (0..POOL[SMALL] / 4 / FLOOR)
+        .map(|_| idle(&budget, [1, 1, 1]))
+        .collect();
+    let others = fill_small_lane(&budget);
+    let newcomer = stranger(&budget, [3, 3, 3], 3);
+    assert!(
+        newcomer.is_ok(),
+        "SHARE: a network over its share refused a newcomer"
+    );
+    assert_eq!(cut_among(&held), 1, "SHARE: not one of its streams was cut");
+    assert_eq!(cut_among(&others), 0, "SHARE: a smaller network was cut");
+}
+
+/// A network whose idle streams went over what it may pin, and back under
+/// as some ended, is not cut.
+#[test]
+fn a_network_back_under_its_share_is_not_cut() {
+    let budget = budget(BudgetConfig::default());
+    let mut held: Vec<_> = (0..PINNED[SMALL] / FLOOR + 10)
+        .map(|_| idle(&budget, [1, 1, 1]))
+        .collect();
+    held.drain(..20);
+    let _others = fill_small_lane(&budget);
+    let newcomer = stranger(&budget, [3, 3, 3], 3);
+    assert_eq!(
+        cut_among(&held),
+        0,
+        "SHARE: a network back under its share was cut"
+    );
+    assert!(newcomer.is_err(), "SHARE: the lane was not full");
+}
+
+/// One network's requests past what it may pin, their bodies read to the
+/// end or dropped: their handlers keep the messages, so none is cut for a
+/// newcomer, who is admitted once one of them ends.
+#[tokio::test]
+async fn a_request_whose_body_ended_keeps_its_charge() {
+    let budget = budget(BudgetConfig::default());
+    let (mut read, mut dropped, mut bodies) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..POOL[SMALL] / 4 / FLOOR {
+        let ticket = stranger(&budget, [1, 1, 1], 3).unwrap();
+        let sent = VecDeque::from([Bytes::from(message(0, &[]))]);
+        let inner = tonic::body::boxed(Frames(sent));
+        let mut body = BudgetedBody::new(inner, ticket.clone(), SUBMISSION);
+        let prefix = next_frame(&mut body).await;
+        assert!(matches!(prefix, Some(Ok(_))), "ENDED: no message");
+        if i % 2 == 0 {
+            assert!(next_frame(&mut body).await.is_none(), "ENDED: no end");
+            bodies.push(body);
+            read.push(ticket);
+        } else {
+            dropped.push(ticket);
+        }
+    }
+    let _others = fill_small_lane(&budget);
+    let newcomer = stranger(&budget, [3, 3, 3], 3);
+    assert_eq!(
+        cut_among(&read),
+        0,
+        "ENDED: a request read to its end was cut"
+    );
+    assert_eq!(
+        cut_among(&dropped),
+        0,
+        "ENDED: a request whose body was dropped was cut"
+    );
+    assert!(newcomer.is_err(), "ENDED: the lane was not full");
+    assert_eq!(
+        budget.charged_in(Class::Other),
+        [POOL[SMALL], 0],
+        "ENDED: a charge was freed while its handler ran"
+    );
+    dropped.pop();
+    assert!(
+        stranger(&budget, [3, 3, 3], 3).is_ok(),
+        "ENDED: a request's end freed no room"
+    );
+}
+
+/// A body that ends just after its request was cut.
+struct CutAtEnd(Arc<Ticket>);
+
+impl Body for CutAtEnd {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        self.0.budget.state.lock().cut(self.0.id);
+        Poll::Ready(None)
+    }
+}
+
+/// A cut frees the charge, so tonic must not take the body's end that
+/// raced it for a whole request and keep the message.
+#[tokio::test]
+async fn a_cut_just_before_the_bodys_end_fails_the_request() {
+    let budget = budget(BudgetConfig::default());
+    let ticket = idle(&budget, [1, 1, 1]);
+    let inner = tonic::body::boxed(CutAtEnd(ticket.clone()));
+    let mut body = BudgetedBody::new(inner, ticket, SUBMISSION);
+    let end = next_frame(&mut body).await;
+    assert!(
+        matches!(&end, Some(Err(status)) if status.code() == tonic::Code::ResourceExhausted),
+        "RACE: a cut request's body ended as whole"
+    );
+}
+
 /// A refusal begins a class's refusing, logged once; a minute without one
 /// ends it.
 #[test]
@@ -499,10 +663,13 @@ fn message(declared: usize, payload: &[u8]) -> Vec<u8> {
     message
 }
 
+async fn next_frame(body: &mut BudgetedBody) -> Option<Result<Frame<Bytes>, Status>> {
+    futures::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+}
+
 async fn frames_of(mut body: BudgetedBody) -> Vec<Bytes> {
     let mut frames = Vec::new();
-    while let Some(frame) = futures::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
-    {
+    while let Some(frame) = next_frame(&mut body).await {
         frames.push(frame.unwrap().into_data().unwrap());
     }
     frames
