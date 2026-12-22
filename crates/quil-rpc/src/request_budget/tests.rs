@@ -257,7 +257,9 @@ fn a_network_back_under_its_share_is_not_cut() {
 
 /// One network's requests past what it may pin, their bodies read to the
 /// end or dropped: their handlers keep the messages, so none is cut for a
-/// newcomer, who is admitted once one of them ends.
+/// newcomer, who is admitted once one of them ends. They hold a quarter of
+/// the lane, the most one network's may; the newcomer is refused for the
+/// 12,288 networks that fill the rest and hold no more than it asks.
 #[tokio::test]
 async fn a_request_whose_body_ended_keeps_its_charge() {
     let budget = budget(BudgetConfig::default());
@@ -299,6 +301,177 @@ async fn a_request_whose_body_ended_keeps_its_charge() {
     assert!(
         stranger(&budget, [3, 3, 3], 3).is_ok(),
         "ENDED: a request's end freed no room"
+    );
+}
+
+/// The request `ticket` with a message of `bytes` read to its body's end,
+/// so its handler runs while the ticket lives; or why it was refused.
+async fn read_to_end(ticket: Arc<Ticket>, bytes: usize) -> Result<Arc<Ticket>, Status> {
+    ticket.charge(bytes, bytes)?;
+    ticket.message_complete();
+    let inner = tonic::body::boxed(Frames(VecDeque::new()));
+    let mut body = BudgetedBody::new(inner, ticket.clone(), SUBMISSION);
+    match next_frame(&mut body).await {
+        Some(Err(status)) => Err(status),
+        _ => Ok(ticket),
+    }
+}
+
+async fn ended(
+    budget: &Arc<PeerBudget>,
+    net: [u8; 3],
+    weight: usize,
+    bytes: usize,
+) -> Result<Arc<Ticket>, Status> {
+    read_to_end(stranger(budget, net, weight)?, bytes).await
+}
+
+/// All the requests of `net` that are taken, until one is refused.
+async fn ended_until_refused(
+    budget: &Arc<PeerBudget>,
+    net: [u8; 3],
+    weight: usize,
+    bytes: usize,
+) -> Vec<Arc<Ticket>> {
+    let mut held = Vec::new();
+    while let Ok(ticket) = ended(budget, net, weight, bytes).await {
+        held.push(ticket);
+    }
+    held
+}
+
+/// A join as a new prover sends it.
+const JOIN: usize = 32 * KIB;
+
+/// One network sends all it can of requests whose handlers wait with their
+/// messages, large ones and then the least: another network's join is taken.
+#[tokio::test]
+async fn one_networks_waiting_reads_do_not_refuse_another_networks_join() {
+    let budget = budget(BudgetConfig::default());
+    let reads = ended_until_refused(&budget, [1, 1, 1], 37, 62 * KIB).await;
+    let floors = ended_until_refused(&budget, [1, 1, 1], 3, 0).await;
+    let join = ended(&budget, [2, 2, 2], 3, JOIN).await;
+    assert!(
+        join.is_ok(),
+        "CLOSED: one network's waiting reads refused another network's join"
+    );
+    assert_eq!(
+        cut_among(&reads) + cut_among(&floors),
+        0,
+        "CLOSED: a request with a handler was cut"
+    );
+    drop((reads, floors, join));
+    assert_eq!(budget.charged(), 0);
+}
+
+/// The same in the large lane, of submissions waiting for their check.
+#[tokio::test]
+async fn one_networks_waiting_submissions_do_not_refuse_another_networks() {
+    let budget = budget(BudgetConfig::default());
+    let held = ended_until_refused(&budget, [1, 1, 1], 3, SUBMISSION).await;
+    let other = ended(&budget, [2, 2, 2], 3, SUBMISSION).await;
+    assert!(
+        other.is_ok(),
+        "CLOSED: one network's waiting submissions refused another network's"
+    );
+    drop((held, other));
+    assert_eq!(budget.charged(), 0);
+}
+
+/// A lockout by requests with handlers takes at least fifteen networks in
+/// the small lane, with the heaviest reads and then the least requests, and
+/// eight in the large one.
+#[tokio::test]
+async fn a_lockout_by_waiting_requests_takes_many_networks() {
+    let budget = budget(BudgetConfig::default());
+    let mut held = Vec::new();
+    for net in 1..=14 {
+        held.push(ended_until_refused(&budget, [net, 0, 0], 49, 64 * KIB).await);
+        held.push(ended_until_refused(&budget, [net, 0, 0], 3, 0).await);
+    }
+    assert!(
+        ended(&budget, [99, 0, 0], 3, JOIN).await.is_ok(),
+        "LOCKOUT: fourteen networks' waiting reads refused another's join"
+    );
+    drop(held);
+    let mut held = Vec::new();
+    for net in 1..=7 {
+        held.push(ended_until_refused(&budget, [net, 0, 0], 3, SUBMISSION).await);
+    }
+    assert!(
+        ended(&budget, [99, 0, 0], 3, SUBMISSION).await.is_ok(),
+        "LOCKOUT: seven networks' waiting submissions refused another's"
+    );
+}
+
+/// An honest caller's two largest submissions at once are both taken while
+/// two other networks' are being checked; a third waits for one of them.
+#[tokio::test]
+async fn an_honest_callers_two_submissions_at_once_are_taken() {
+    let budget = budget(BudgetConfig::default());
+    let mut others = Vec::new();
+    for net in 1..=2 {
+        others.push(ended(&budget, [net, 0, 0], 3, SUBMISSION).await.unwrap());
+    }
+    let first = ended(&budget, [3, 3, 3], 3, SUBMISSION).await;
+    let second = ended(&budget, [3, 3, 3], 3, SUBMISSION).await;
+    assert!(
+        first.is_ok() && second.is_ok(),
+        "HONEST: one of two submissions at once was refused"
+    );
+    let third = ended(&budget, [3, 3, 3], 3, SUBMISSION).await;
+    assert!(
+        matches!(&third, Err(status) if status.code() == tonic::Code::ResourceExhausted),
+        "HONEST: a third submission at once was taken"
+    );
+    drop(second);
+    assert!(
+        ended(&budget, [3, 3, 3], 3, SUBMISSION).await.is_ok(),
+        "HONEST: a submission was refused after another ended"
+    );
+}
+
+/// Requests still arriving fill the lane, and give way to a caller holding
+/// less: they take nothing from its share, so its joins are all taken.
+#[tokio::test]
+async fn arriving_requests_do_not_shrink_an_honest_callers_share() {
+    let budget = budget(BudgetConfig::default());
+    let arriving: Vec<_> = (0..POOL[SMALL] / FLOOR)
+        .map(|_| stranger(&budget, [1, 1, 1], 3).unwrap())
+        .collect();
+    let mut joins = Vec::new();
+    for _ in 0..8 {
+        let join = ended(&budget, [2, 2, 2], 3, JOIN).await;
+        assert!(
+            join.is_ok(),
+            "ARRIVING: a network's arriving requests refused another's joins"
+        );
+        joins.push(join);
+    }
+    assert!(cut_among(&arriving) > 0, "ARRIVING: the lane was not full");
+}
+
+/// Prover is only observed: a prover's submissions past its share are
+/// taken, and counted once each.
+#[tokio::test]
+async fn an_observed_provers_waiting_submissions_are_counted() {
+    let budget = budget(BudgetConfig::default());
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let proof = peer(&budget, b"prover-1", SUBMIT_MESSAGE).unwrap();
+        let proof = read_to_end(proof, 3 * SUBMISSION / 2).await;
+        assert!(
+            proof.is_ok(),
+            "OBSERVE: an observed prover's waiting submission was refused"
+        );
+        held.push(proof);
+    }
+    let line = budget.tick(1_800_000_000).expect("a line for the events");
+    let start = line.find("prover[").unwrap();
+    let part = line[start..].split(']').next().unwrap();
+    assert!(
+        part.contains(" would_refuse=2") && part.contains(" refused=0"),
+        "OBSERVE: {part}"
     );
 }
 

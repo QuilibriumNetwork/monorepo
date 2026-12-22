@@ -1574,6 +1574,106 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
+    /// Holds every slot an inbox read runs on.
+    fn take_read_slots(server: &DispatchRpcServer) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&server.guard.reads)
+            .try_acquire_many_owned(4)
+            .unwrap()
+    }
+
+    type InboxRead = tokio::task::JoinHandle<Result<Response<InboxMessageResponse>, Status>>;
+
+    /// An inbox read of `peer_id`, begun.
+    fn read_by(server: &Arc<DispatchRpcServer>, peer_id: quil_p2p::PeerId) -> InboxRead {
+        let server = Arc::clone(server);
+        let mut request = Request::new(InboxMessageRequest {
+            filter: vec![1, 2, 3],
+            ..Default::default()
+        });
+        request.extensions_mut().insert(AuthenticatedPeer {
+            peer_id,
+            falcon_public_key: Vec::new(),
+        });
+        tokio::spawn(async move { server.get_inbox_messages(request).await })
+    }
+
+    /// Runs what is spawned until all of it waits.
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// `read` was refused as busy within `secs` of the paused clock.
+    async fn refused_within(secs: u64, read: InboxRead) -> bool {
+        let read = tokio::time::timeout(Duration::from_secs(secs), read).await;
+        matches!(read, Ok(Ok(Err(status))) if status.code() == tonic::Code::ResourceExhausted)
+    }
+
+    /// With every slot busy, 64 reads wait and one more is refused at once,
+    /// so waiting requests hold a bounded part of the listener's memory;
+    /// once the slots free, the reads that waited and later ones are served.
+    #[tokio::test(start_paused = true)]
+    async fn inbox_reads_past_the_queue_are_refused_and_later_ones_served() {
+        let server = Arc::new(test_server(None));
+        let slots = take_read_slots(&server);
+        let waiting: Vec<_> = (0..64)
+            .map(|_| read_by(&server, quil_p2p::PeerId::random()))
+            .collect();
+        settle().await;
+        let past = read_by(&server, quil_p2p::PeerId::random());
+        assert!(
+            refused_within(1, past).await,
+            "INBOX_QUEUE: a read past the queue was not refused at once"
+        );
+        drop(slots);
+        for read in waiting {
+            assert!(
+                read.await.unwrap().is_ok(),
+                "INBOX_QUEUE: a waiting read was not served once a slot freed"
+            );
+        }
+        let later = read_by(&server, quil_p2p::PeerId::random());
+        assert!(
+            later.await.unwrap().is_ok(),
+            "INBOX_QUEUE: a later read was not served"
+        );
+    }
+
+    /// A read that gets no slot is refused after a short wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_inbox_read_is_refused_in_time() {
+        let server = Arc::new(test_server(None));
+        let _slots = take_read_slots(&server);
+        let read = read_by(&server, quil_p2p::PeerId::random());
+        assert!(
+            refused_within(10, read).await,
+            "INBOX_WAIT: a read still waited for a slot after 10 s"
+        );
+    }
+
+    /// One peer's reads take at most 8 places; another peer's still waits
+    /// for a slot and is served.
+    #[tokio::test(start_paused = true)]
+    async fn one_peers_inbox_reads_take_a_bounded_share() {
+        let server = Arc::new(test_server(None));
+        let slots = take_read_slots(&server);
+        let peer = quil_p2p::PeerId::random();
+        let _own: Vec<_> = (0..8).map(|_| read_by(&server, peer)).collect();
+        settle().await;
+        assert!(
+            refused_within(1, read_by(&server, peer)).await,
+            "INBOX_SHARE: a peer's ninth read was not refused at once"
+        );
+        let other = read_by(&server, quil_p2p::PeerId::random());
+        settle().await;
+        drop(slots);
+        assert!(
+            other.await.unwrap().is_ok(),
+            "INBOX_SHARE: another peer's read was refused"
+        );
+    }
+
     /// Rejections are summarised at most once per interval, the first one
     /// at once.
     #[test]
