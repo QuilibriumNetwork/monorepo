@@ -504,13 +504,8 @@ fn write_backup(
             format!("{name}.bak.{n}")
         });
         match new_private_file(&backup) {
-            Ok(mut file) => {
-                file.write_all(contents.as_bytes())
-                    .and_then(|()| file.sync_all())
-                    .and_then(|()| std::fs::set_permissions(&backup, permissions.clone()))
-                    .with_context(|| {
-                        format!("write backup {}; nothing changed", backup.display())
-                    })?;
+            Ok(file) => {
+                fill_backup(file, &backup, contents, permissions)?;
                 return Ok(backup);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -525,6 +520,21 @@ fn write_backup(
         "no free backup name beside {}; nothing changed",
         path.display()
     )
+}
+
+/// Write `contents` to `file`, the new backup at `path`, and give it
+/// `permissions`: through the open file, as another file or a link may have
+/// taken its place at `path`.
+fn fill_backup(
+    mut file: std::fs::File,
+    path: &Path,
+    contents: &str,
+    permissions: &std::fs::Permissions,
+) -> anyhow::Result<()> {
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| file.set_permissions(permissions.clone()))
+        .with_context(|| format!("write backup {}; nothing changed", path.display()))
 }
 
 /// Replace the existing file `path` through [`quil_config::atomic_write`]
@@ -822,6 +832,32 @@ mod tests {
         );
         let entries = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(entries, 2, "config.yml and its backup only");
+    }
+
+    /// A new backup swapped for a link before it gets its mode: the file the
+    /// link names keeps its own, and the backup gets it.
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_swapped_for_a_link_leaves_its_target_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "other").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let backup = dir.path().join("config.yml.bak");
+        let file = new_private_file(&backup).unwrap();
+        let moved = dir.path().join("moved");
+        std::fs::rename(&backup, &moved).unwrap();
+        std::os::unix::fs::symlink(&target, &backup).unwrap();
+
+        let permissions = std::fs::Permissions::from_mode(0o400);
+        fill_backup(file, &backup, RETIRED, &permissions).unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&target), 0o644, "link_target_changed");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "other");
+        assert_eq!(mode(&moved), 0o400);
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), RETIRED);
     }
 
     /// A dry run and a refused config leave the file byte-identical and

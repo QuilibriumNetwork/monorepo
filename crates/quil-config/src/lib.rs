@@ -7,6 +7,8 @@ mod explorer;
 mod health_report_edit;
 mod keys;
 mod logger;
+#[cfg(unix)]
+mod make_dir;
 mod p2p;
 mod private_files;
 mod proof_worker;
@@ -24,6 +26,8 @@ pub use explorer::*;
 pub use health_report_edit::*;
 pub use keys::*;
 pub use logger::*;
+#[cfg(unix)]
+pub use make_dir::*;
 pub use p2p::*;
 pub use private_files::*;
 pub use proof_worker::*;

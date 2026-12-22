@@ -7,14 +7,19 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
+use crate::MakeDirError;
+
 /// Create `dir` and its missing parents, a new directory accessible by its
 /// owner only (mode 0700). An existing directory keeps its mode and owner.
 /// A directory it creates while running as root in another user's
-/// directory is given that directory's owner ([`new_entry_owner`]), so
-/// `sudo qclient` on the node directory of the user the node runs as
-/// leaves a directory that user can still write. Each new directory is
-/// made in the one before it, opened without following a link, so a link
-/// planted on the way after the first one it creates is not followed.
+/// directory is created as that directory's owner ([`new_entry_owner`]),
+/// so `sudo qclient` on the node directory of the user the node runs as
+/// leaves a directory that user can still write. A root run that may not
+/// act as that owner creates it as its own, with one warning. No owner or
+/// mode is changed afterwards. Each new directory is made in the one before
+/// it, opened without following a link, so a link planted on the way after
+/// the first one it creates is not followed.
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -27,10 +32,20 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
 }
 
 /// [`create_private_dir_all`] on Unix: the missing names below the deepest
-/// existing directory on `dir`, each made with `mkdirat` in the directory
-/// opened before it.
+/// existing directory on `dir`, each made in the directory opened before it.
 #[cfg(unix)]
 fn create_private_dirs(dir: &Path) -> io::Result<()> {
+    create_private_dirs_as(dir, &new_entry_owner)
+}
+
+/// [`create_private_dirs`], each directory made as what `owner_in` returns
+/// for the metadata of the existing directory above them (`None`: as this
+/// process).
+#[cfg(unix)]
+fn create_private_dirs_as(
+    dir: &Path,
+    owner_in: &dyn Fn(&std::fs::Metadata) -> Option<(u32, u32)>,
+) -> io::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let mut missing = Vec::new();
@@ -90,40 +105,71 @@ fn create_private_dirs(dir: &Path) -> io::Result<()> {
     // Links to the existing directory on the way are followed, as before.
     let mut at = open_dir(None, &c_name(base.as_os_str().as_bytes())?, true)?;
     let mut made_path = base.to_path_buf();
+    // One owner for all: a directory swapped in on the way has no say.
+    let mut owner = owner_in(&at.metadata()?);
     for name in missing.into_iter().rev() {
         made_path.push(name);
-        let name = c_name(name.as_bytes())?;
-        let owner = new_entry_owner(&at.metadata()?);
-        // SAFETY: `at` is an open directory and `name` NUL-terminated.
-        let made = unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), 0o700) } == 0;
-        if !made {
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(e);
+        let c_name = c_name(name.as_bytes())?;
+        let make_own = || {
+            // SAFETY: `at` is an open directory and `c_name` NUL-terminated.
+            match unsafe { libc::mkdirat(at.as_raw_fd(), c_name.as_ptr(), 0o700) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
             }
-        }
-        let next = open_dir(Some(&at), &name, false)?;
-        if made {
-            if let Some((uid, gid)) = owner {
-                give_new_entry_owner(&next, &made_path, (uid, gid), NO_REPLACE).map_err(|e| {
+        };
+        let made = match owner {
+            None => make_own(),
+            Some((uid, gid)) => match make_private_dir_as(&at, name, &made_path, (uid, gid)) {
+                Err(MakeDirError::Owner(e)) if owner_refused(&e) => {
+                    owner = None;
+                    make_own().inspect(|()| {
+                        warn_owner_refused(&made_path, (uid, gid), NO_REPLACE, &e);
+                    })
+                }
+                made => made.map_err(|e| {
+                    let e = io::Error::from(e);
                     io::Error::new(
                         e.kind(),
                         format!(
-                            "give the new directory {} its parent's owner (uid {uid} gid \
+                            "create the new directory {} as its parent's owner (uid {uid} gid \
                              {gid}): {e}",
-                            dir.display()
+                            made_path.display()
                         ),
                     )
-                })?;
+                }),
+            },
+        };
+        match made {
+            Ok(()) => {
+                #[cfg(test)]
+                tests::after_dir_made(&made_path);
             }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-        at = next;
+        at = open_dir(Some(&at), &c_name, false)?;
     }
     Ok(())
 }
 
+/// Create the directory `name`, mode 0700, in the open directory `at` as
+/// the user and group `owner`; `path` is its path.
+#[cfg(unix)]
+// `path` is read by the test hook only.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn make_private_dir_as(
+    at: &File,
+    name: &std::ffi::OsStr,
+    path: &Path,
+    owner: (u32, u32),
+) -> Result<(), MakeDirError> {
+    #[cfg(test)]
+    tests::before_owner_given(path).map_err(MakeDirError::Owner)?;
+    crate::make_dir_as(at, name, 0o700, Some(owner))
+}
+
 /// The owner and group a new file or directory in a directory with the
-/// metadata `dir` is given: the directory's, when this runs as root and
+/// metadata `dir` gets: the directory's, when this runs as root and
 /// the directory is another user's (a root run on the node directory of
 /// the user the node runs as would otherwise leave entries that user
 /// cannot open or replace), else `None`: the creator's, as the system
@@ -147,11 +193,33 @@ const NO_REPLACE: &str = "that user may be refused replacing it";
 const NO_APPEND: &str =
     "that user cannot append to it, so a qclient run as that user records no action in it";
 
-/// Give `entry`, just created at `path` in another user's directory,
-/// that owner (`uid`, `gid`; [`new_entry_owner`]). A root run that may not
-/// (no CAP_CHOWN, or an owner its user namespace does not map) leaves the
-/// entry its own, as earlier releases did, and warns with `effect`, what
-/// that user is then refused: the write goes ahead.
+/// Whether `error` says that this process may not give or take an owner:
+/// it has no right to, or its user namespace does not map that owner.
+#[cfg(unix)]
+fn owner_refused(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EPERM | libc::EINVAL))
+}
+
+/// Warn that the new entry at `path` in another user's directory stays this
+/// user's, with `effect`, what that user is then refused.
+#[cfg(unix)]
+fn warn_owner_refused(path: &Path, (uid, gid): (u32, u32), effect: &str, error: &io::Error) {
+    tracing::warn!(
+        path = %path.display(),
+        uid,
+        gid,
+        error = %error,
+        "created this in another user's directory but may not make it that user's (no right to, \
+         or that user is not mapped here); it stays this user's, so {effect}: chown it to \
+         uid:gid, or run as that user"
+    );
+}
+
+/// Give the file `entry`, just created at `path` in another user's
+/// directory, that owner (`uid`, `gid`; [`new_entry_owner`]), through its
+/// descriptor. A root run that may not ([`owner_refused`]) leaves the entry
+/// its own, as earlier releases did, and warns with `effect`: the write goes
+/// ahead.
 #[cfg(unix)]
 fn give_new_entry_owner(
     entry: &File,
@@ -160,16 +228,8 @@ fn give_new_entry_owner(
     effect: &str,
 ) -> io::Result<()> {
     match set_owner(entry, path, (uid, gid)) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) => {
-            tracing::warn!(
-                path = %path.display(),
-                uid,
-                gid,
-                error = %e,
-                "created this in another user's directory but may not give it that user's owner \
-                 (no right to change owners, or that owner is not mapped here); it stays this \
-                 user's, so {effect}: chown it to uid:gid, or run as that user"
-            );
+        Err(e) if owner_refused(&e) => {
+            warn_owner_refused(path, (uid, gid), effect, &e);
             Ok(())
         }
         result => result,
@@ -558,15 +618,30 @@ mod tests {
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     type OwnerHook = Box<dyn FnMut(&Path) -> io::Result<()>>;
+    type MadeHook = Box<dyn FnMut(&Path)>;
 
     thread_local! {
         /// Runs where a private create gives a new file its directory's
-        /// owner, just before it does; an error it returns fails that.
+        /// owner, or creates a directory as that owner, just before it does;
+        /// an error it returns fails that.
         static OWNER_HOOK: std::cell::RefCell<Option<OwnerHook>> =
+            const { std::cell::RefCell::new(None) };
+        /// Runs once a private directory is created, before it is opened.
+        static MADE_HOOK: std::cell::RefCell<Option<MadeHook>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    /// The point where a private create of `path` gives the new file its
+    /// The point where the new directory `path` exists and is not yet open
+    /// ([`MADE_HOOK`]).
+    pub(super) fn after_dir_made(path: &Path) {
+        MADE_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+
+    /// The point where a private create gives the new entry at `path` its
     /// directory's owner, just before it does ([`OWNER_HOOK`]).
     pub(super) fn before_owner_given(path: &Path) -> io::Result<()> {
         OWNER_HOOK.with(|hook| match hook.borrow_mut().as_mut() {
@@ -990,6 +1065,142 @@ mod tests {
             std::fs::symlink_metadata(&lock_path).is_err(),
             "no lock is left"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// This process's user and group.
+    fn my_ids() -> (u32, u32) {
+        // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    /// The directory `node` in `dir`, and the owner new directories in it
+    /// get: run as root, another user's by the rule itself; else this
+    /// user's own, so that the same code runs without root.
+    fn node_dir(dir: &Path) -> (PathBuf, (u32, u32)) {
+        let node = dir.join("node");
+        std::fs::create_dir(&node).unwrap();
+        if my_ids().0 != 0 {
+            return (node, my_ids());
+        }
+        println!("REACH root-owner make-dir");
+        std::os::unix::fs::chown(&node, Some(NOBODY), Some(NOBODY)).unwrap();
+        let given = new_entry_owner(&std::fs::metadata(&node).unwrap());
+        assert_eq!(given, Some((NOBODY, NOBODY)));
+        (node, (NOBODY, NOBODY))
+    }
+
+    /// New directories in another user's directory are that user's and
+    /// accessible by that user only. The switch to another user is shown
+    /// when run as root only.
+    #[test]
+    fn new_private_dirs_are_made_as_the_owner() {
+        let dir = tempdir("made-as");
+        let (node, ids) = node_dir(&dir);
+        let nested = node.join("store").join("keys");
+        create_private_dirs_as(&nested, &|_| Some(ids)).unwrap();
+        for made in [node.join("store"), nested] {
+            assert_eq!(owner(&made), ids, "{}", made.display());
+            assert_eq!(mode(&made), 0o700, "not_private: {}", made.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new directory swapped for another before it is opened: that one
+    /// keeps its owner and mode, as no owner is given to a directory that is
+    /// already there. Run as root it is root's in another user's directory;
+    /// else every owner is this user's, and the attempt itself is caught.
+    #[test]
+    fn a_directory_swapped_for_a_new_one_keeps_its_owner() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let dir = tempdir("swapped");
+        let (node, ids) = node_dir(&dir);
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        set_mode(&other, 0o750);
+        let before = (owner(&other), mode(&other));
+        let store = node.join("store");
+
+        let swapped = Rc::new(Cell::new(false));
+        MADE_HOOK.with(|hook| {
+            let swapped = swapped.clone();
+            *hook.borrow_mut() = Some(Box::new(move |made: &Path| {
+                std::fs::remove_dir(made).unwrap();
+                std::fs::rename(&other, made).unwrap();
+                swapped.set(true);
+            }));
+        });
+        let changed = Rc::new(Cell::new(false));
+        OWNER_HOOK.with(|hook| {
+            let changed = changed.clone();
+            *hook.borrow_mut() = Some(Box::new(move |at: &Path| {
+                changed.set(changed.get() || at.exists());
+                Ok(())
+            }));
+        });
+        let result = create_private_dirs_as(&store, &|_| Some(ids));
+        MADE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        OWNER_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(swapped.get(), "premise: the new directory was swapped");
+        let after = (owner(&store), mode(&store));
+        assert!(
+            after == before && !changed.get(),
+            "swapped_dir_changed: {before:?} to {after:?}, {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Counts the warnings of the thread it is the default of.
+    struct Warnings(std::sync::Arc<AtomicU64>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Where this process may not act as the owner of the directory above,
+    /// new directories are made as its own, private, with one warning.
+    /// Without root the system refuses the switch to another user; run as
+    /// root the refusal is injected.
+    #[test]
+    fn dirs_are_made_with_a_warning_when_the_owner_is_refused() {
+        let dir = tempdir("dir-refused");
+        if my_ids().0 == 0 {
+            OWNER_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|_: &Path| {
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                }))
+            });
+        }
+        let nested = dir.join("store").join("keys");
+        let warned = std::sync::Arc::new(AtomicU64::new(0));
+        let result = tracing::subscriber::with_default(Warnings(warned.clone()), || {
+            create_private_dirs_as(&nested, &|_| Some((NOBODY, NOBODY)))
+        });
+        OWNER_HOOK.with(|hook| *hook.borrow_mut() = None);
+        if let Err(e) = result {
+            panic!("refused_owner_blocks: {e}");
+        }
+        for made in [dir.join("store"), nested] {
+            assert_eq!(owner(&made).0, my_ids().0, "{}", made.display());
+            assert_eq!(mode(&made), 0o700, "{}", made.display());
+        }
+        assert_eq!(warned.load(Ordering::SeqCst), 1, "refused_owner_warnings");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
