@@ -18,8 +18,10 @@ const RETURN_WITHIN: Duration = Duration::from_secs(60);
 /// Far past anything the proposal takes before it reaches the worker.
 const PROGRESS_LIMIT: Duration = Duration::from_secs(600);
 
+/// The network the fixture is priced on: unlike mainnet, one whose frame 0 a
+/// settlement claim may cite.
 fn network() -> [u8; 32] {
-    quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(0).network
+    quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(1).network
 }
 
 fn owner_public() -> Vec<u8> {
@@ -133,6 +135,18 @@ fn token_fixture(key: &[u8], worker: WorkerVerifier) -> Fixture {
 /// [`token_fixture`], with no proof worker when `worker` is `None`: an
 /// archive that verifies no confidential proof.
 fn token_fixture_with(key: &[u8], worker: Option<WorkerVerifier>) -> Fixture {
+    token_fixture_seeded(key, worker, |crdt| {
+        legacy_coin(Some(crdt));
+    })
+}
+
+/// [`token_fixture_with`], its genesis holding what `seed` writes in place
+/// of the owner's legacy coin.
+fn token_fixture_seeded(
+    key: &[u8],
+    worker: Option<WorkerVerifier>,
+    seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
+) -> Fixture {
     let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
     let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
@@ -148,7 +162,7 @@ fn token_fixture_with(key: &[u8], worker: Option<WorkerVerifier>) -> Fixture {
     crdt.set_unified_tree(true);
     crdt.warm_sizes(&[]).unwrap();
     crate::genesis::seed_active_prover_on_filter(&crdt, key, 1000, 0, &[]).unwrap();
-    legacy_coin(Some(&crdt));
+    seed(&crdt);
     let stubs = quil_execution::testing::NoopExecutionCrypto::new();
     let manager = quil_execution::ExecutionEngineManager::new_with_shards(
         prover,
@@ -165,7 +179,7 @@ fn token_fixture_with(key: &[u8], worker: Option<WorkerVerifier>) -> Fixture {
     let manager = Arc::new(match worker {
         Some(worker) => manager
             .with_token_worker(
-                quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(0),
+                quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(1),
                 worker,
             )
             .unwrap(),
@@ -359,3 +373,6 @@ fn a_proposal_over_an_unverified_ancestor_does_not_hold_the_lease() {
 
 #[path = "frame_materializer_lease_gate_tests.rs"]
 mod gate_tests;
+
+#[path = "frame_materializer_lease_refused_tests.rs"]
+mod refused_tests;
