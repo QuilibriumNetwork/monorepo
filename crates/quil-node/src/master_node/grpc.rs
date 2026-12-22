@@ -4994,6 +4994,29 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     || peer_is_active_prover(&sr, pr.as_ref(), peer)
             })
         };
+        // What callers' unfinished requests hold on the listener, by class
+        // (quil_rpc::request_budget).
+        let committee_size = config.engine.consensus_committee_peer_ids.len();
+        let peer_budget = {
+            let committee = super::consensus_intake::committee_members(
+                &config.engine.consensus_committee_peer_ids,
+                Default::default(),
+            );
+            let intake = consensus_intake.clone();
+            let (sr, pr) = (signer_registry.clone(), prover_registry.clone());
+            let classify: quil_rpc::request_budget::Classifier =
+                Arc::new(move |peer: &[u8]| quil_rpc::request_budget::Standing {
+                    member: committee(peer) || intake.is_member(peer),
+                    prover: peer_is_active_prover(&sr, pr.as_ref(), peer),
+                });
+            Arc::new(quil_rpc::request_budget::PeerBudget::new(
+                quil_rpc::request_budget::BudgetConfig {
+                    enforce_committee: config.p2p.stream_enforce_committee_budget,
+                    enforce_prover: config.p2p.stream_enforce_prover_budget,
+                },
+                classify,
+            ))
+        };
         sup.spawn("peer-grpc-server", move |peer_grpc_token| async move {
             // The peer-facing gRPC server (:8340) runs on its OWN dedicated
             // multi-threaded runtime. The main runtime carries consensus,
@@ -5039,6 +5062,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 both_families = crate::util::stream_listener::takes_both_families(bound),
                 "peer gRPC listener bound"
             );
+            peer_budget.log_start(committee_size);
+            let budget_summary = peer_budget.clone();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    every.tick().await;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_secs());
+                    budget_summary.tick(now);
+                }
+            });
             // Post-quantum :8340 transport: each connection runs a sntrup761
             // PQNoise handshake (replacing Ed448-mTLS) that authenticates the
             // peer's identity by its signature over the channel-binding hash.
@@ -5100,6 +5136,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     let tx = conn_tx.clone();
                     let pq_seed = pq_seed.clone();
                     let (limiter, privileged_peer) = (limiter.clone(), privileged_peer.clone());
+                    let budget = peer_budget.clone();
                     crate::rpc_metrics::inc_connection_accepted();
                     // Handshake runs on the dedicated tls-handshake runtime
                     // (see `tls_handshake_rt`), NOT on the peer-gRPC workers —
@@ -5141,7 +5178,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                             }
                             return;
                         }
-                        let pq = pq.with_slot(slot);
+                        let pq = pq.with_slot(slot).with_budget(budget);
                         // Hand off to tonic. The backlog is unbounded, so this
                         // never blocks and never sheds a completed handshake;
                         // `send` only errors if the receiver (tonic serve loop)

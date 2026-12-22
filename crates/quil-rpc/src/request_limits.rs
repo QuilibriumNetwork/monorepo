@@ -22,6 +22,7 @@ use tonic::server::NamedService;
 use tonic::Status;
 
 use crate::peer_auth_middleware::AuthenticatedPeer;
+use crate::request_budget::{self, BudgetedBody, Held};
 
 /// A request of fixed fields, keys, cursors or filters. The largest is a
 /// batch of [`MAX_FOREST_BATCH_KEYS`](crate::global_service::MAX_FOREST_BATCH_KEYS)
@@ -29,10 +30,28 @@ use crate::peer_auth_middleware::AuthenticatedPeer;
 const SMALL: usize = 64 << 10;
 /// A request carrying one message of up to 64 KiB: an inbox message or an
 /// onion cell.
-const ONE_MESSAGE: usize = 128 << 10;
+pub(crate) const ONE_MESSAGE: usize = 128 << 10;
 /// A submission of the largest gossip message or GLOBAL block, 16 MiB each,
 /// and its bitmask.
-const SUBMISSION: usize = quil_p2p::protocol::MAX_MESSAGE_SIZE + (64 << 10);
+pub(crate) const SUBMISSION: usize = quil_p2p::protocol::MAX_MESSAGE_SIZE + (64 << 10);
+
+// Decode weights: the most a method's request holds, its wire bytes and its
+// decoded form together, per wire byte. tonic's buffer is one; prost's
+// decoded copy the rest. A repeated field grows its `Vec` by doubling, and
+// holds the old and the new array while it moves: 1.5 times twice the
+// element per entry, whose least wire form is 2 bytes (1 for a packed
+// number). Measured by `every_methods_weight_covers_what_its_requests_take_in_decode`.
+/// No repeated field: the buffer and, at decode's peak, two copies of a
+/// `bytes` field (measured: 3.0 per byte at 16 MiB).
+const PLAIN: usize = 3;
+/// `repeated uint32`, packed: 4-byte elements at 1 wire byte each.
+const PACKED_U32: usize = 13;
+/// `repeated bytes` or `string`: 24-byte elements at 2 wire bytes each.
+const REPEATED_BYTES: usize = 37;
+/// A repeated message of 32 bytes (bytes and a number) at 2 wire bytes.
+const REPEATED_KEY: usize = 49;
+/// The weight of a method the table misses: at least every listed one.
+pub const UNLISTED_WEIGHT: usize = REPEATED_KEY;
 
 /// tonic's limit for a service that sets none.
 pub const TONIC_DEFAULT: usize = 4 << 20;
@@ -51,8 +70,8 @@ pub(crate) const NOT_OWN_PROVER_MESSAGE: &str =
 /// What a caller other than the node itself may send to a method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Strangers {
-    /// A message of at most this many bytes.
-    UpTo(usize),
+    /// A message of at most this many bytes, charged at this decode weight.
+    UpTo(usize, usize),
     /// Nothing: refused with this text, as the handler refuses them.
     Refused(&'static str),
 }
@@ -60,33 +79,33 @@ enum Strangers {
 use Strangers::{Refused, UpTo};
 
 /// Every method of the services behind [`Limited`]. One missing here takes
-/// [`SMALL`], and fails a test.
+/// [`SMALL`] at [`UNLISTED_WEIGHT`], and fails a test.
 const METHODS: &[(&str, &[(&str, Strangers)])] = &[
     (
         "quilibrium.node.global.pb.GlobalService",
         &[
-            ("GetGlobalFrame", UpTo(SMALL)),
-            ("GetGlobalProposal", UpTo(SMALL)),
-            ("GetAppShards", UpTo(SMALL)),
-            ("GetGlobalShards", UpTo(SMALL)),
-            ("GetLockedAddresses", UpTo(SMALL)),
+            ("GetGlobalFrame", UpTo(SMALL, PLAIN)),
+            ("GetGlobalProposal", UpTo(SMALL, PLAIN)),
+            ("GetAppShards", UpTo(SMALL, PACKED_U32)),
+            ("GetGlobalShards", UpTo(SMALL, PLAIN)),
+            ("GetLockedAddresses", UpTo(SMALL, PLAIN)),
             ("GetWorkerInfo", Refused(NOT_A_WORKER)),
             ("StreamGlobalMessages", Refused(NOT_A_WORKER)),
-            ("SubmitGlobalMessage", UpTo(SUBMISSION)),
-            ("SubmitGlobalConsensus", UpTo(SUBMISSION)),
-            ("GetForestNode", UpTo(SMALL)),
-            ("GetForestValue", UpTo(SMALL)),
-            ("GetForestHead", UpTo(SMALL)),
-            ("GetForestPreimage", UpTo(SMALL)),
-            ("GetVertexBlob", UpTo(SMALL)),
-            ("GetForestNodes", UpTo(SMALL)),
-            ("GetForestValues", UpTo(SMALL)),
-            ("GetVertexBlobs", UpTo(SMALL)),
-            ("GetForestLeaves", UpTo(SMALL)),
-            ("GetGlobalVertexProof", UpTo(SMALL)),
+            ("SubmitGlobalMessage", UpTo(SUBMISSION, PLAIN)),
+            ("SubmitGlobalConsensus", UpTo(SUBMISSION, PLAIN)),
+            ("GetForestNode", UpTo(SMALL, PLAIN)),
+            ("GetForestValue", UpTo(SMALL, PLAIN)),
+            ("GetForestHead", UpTo(SMALL, PLAIN)),
+            ("GetForestPreimage", UpTo(SMALL, PLAIN)),
+            ("GetVertexBlob", UpTo(SMALL, PLAIN)),
+            ("GetForestNodes", UpTo(SMALL, REPEATED_BYTES)),
+            ("GetForestValues", UpTo(SMALL, REPEATED_KEY)),
+            ("GetVertexBlobs", UpTo(SMALL, REPEATED_KEY)),
+            ("GetForestLeaves", UpTo(SMALL, PLAIN)),
+            ("GetGlobalVertexProof", UpTo(SMALL, PLAIN)),
             ("GetArchiveEndpoints", Refused(NOT_A_WORKER)),
-            ("ResolveRoot", UpTo(SMALL)),
-            ("GetAppManifest", UpTo(SMALL)),
+            ("ResolveRoot", UpTo(SMALL, PLAIN)),
+            ("GetAppManifest", UpTo(SMALL, PLAIN)),
             ("SendShardConsensusDirect", Refused(NOT_OWN_CONSENSUS)),
             ("SubmitWorkerProverMessage", Refused(NOT_OWN_PROVER_MESSAGE)),
             ("GetHistoricalCommittees", Refused(NOT_OWN_COMMITTEES)),
@@ -95,85 +114,89 @@ const METHODS: &[(&str, &[(&str, Strangers)])] = &[
     (
         "quilibrium.node.global.pb.AppShardService",
         &[
-            ("GetAppShardFrame", UpTo(SMALL)),
-            ("GetAppShardProposal", UpTo(SMALL)),
-            ("ListShardCoins", UpTo(SMALL)),
-            ("ListShardCoinChanges", UpTo(SMALL)),
-            ("ListShardLegacyCoins", UpTo(SMALL)),
-            ("GetShardCoinWitnesses", UpTo(SMALL)),
-            ("ListShardEscrows", UpTo(SMALL)),
-            ("GetShardVertex", UpTo(SMALL)),
-            ("GetShardOutgoingHistory", UpTo(SMALL)),
+            ("GetAppShardFrame", UpTo(SMALL, PLAIN)),
+            ("GetAppShardProposal", UpTo(SMALL, PLAIN)),
+            ("ListShardCoins", UpTo(SMALL, PLAIN)),
+            // A cursor of up to 64 KiB, `MAX_COIN_CHANGE_CURSOR_BYTES`.
+            ("ListShardCoinChanges", UpTo(ONE_MESSAGE, PLAIN)),
+            ("ListShardLegacyCoins", UpTo(SMALL, PLAIN)),
+            ("GetShardCoinWitnesses", UpTo(SMALL, REPEATED_BYTES)),
+            ("ListShardEscrows", UpTo(SMALL, PLAIN)),
+            ("GetShardVertex", UpTo(SMALL, PLAIN)),
+            ("GetShardOutgoingHistory", UpTo(SMALL, PLAIN)),
         ],
     ),
     (
         "quilibrium.node.global.pb.OnionService",
-        &[("Connect", UpTo(ONE_MESSAGE))],
+        &[("Connect", UpTo(ONE_MESSAGE, PLAIN))],
     ),
     (
         // Not implemented: every call is refused whatever it carries.
         "quilibrium.node.global.pb.MixnetService",
-        &[("PutMessage", UpTo(SMALL)), ("RoundStream", UpTo(SMALL))],
+        &[
+            ("PutMessage", UpTo(SMALL, REPEATED_KEY)),
+            ("RoundStream", UpTo(SMALL, PLAIN)),
+        ],
     ),
     (
         "quilibrium.node.global.pb.KeyRegistryService",
         &[
-            ("GetKeyRegistry", UpTo(SMALL)),
-            ("GetKeyRegistryByProver", UpTo(SMALL)),
-            ("PutIdentityKey", UpTo(SMALL)),
-            ("PutProvingKey", UpTo(SMALL)),
-            ("PutCrossSignature", UpTo(SMALL)),
-            ("PutSignedKey", UpTo(SMALL)),
-            ("GetIdentityKey", UpTo(SMALL)),
-            ("GetProvingKey", UpTo(SMALL)),
-            ("GetSignedKey", UpTo(SMALL)),
-            ("GetSignedKeysByParent", UpTo(SMALL)),
-            ("RangeProvingKeys", UpTo(SMALL)),
-            ("RangeIdentityKeys", UpTo(SMALL)),
-            ("RangeSignedKeys", UpTo(SMALL)),
+            ("GetKeyRegistry", UpTo(SMALL, PLAIN)),
+            ("GetKeyRegistryByProver", UpTo(SMALL, PLAIN)),
+            ("PutIdentityKey", UpTo(SMALL, PLAIN)),
+            ("PutProvingKey", UpTo(SMALL, PLAIN)),
+            ("PutCrossSignature", UpTo(SMALL, PLAIN)),
+            ("PutSignedKey", UpTo(SMALL, PLAIN)),
+            ("GetIdentityKey", UpTo(SMALL, PLAIN)),
+            ("GetProvingKey", UpTo(SMALL, PLAIN)),
+            ("GetSignedKey", UpTo(SMALL, PLAIN)),
+            ("GetSignedKeysByParent", UpTo(SMALL, PLAIN)),
+            ("RangeProvingKeys", UpTo(SMALL, PLAIN)),
+            ("RangeIdentityKeys", UpTo(SMALL, PLAIN)),
+            ("RangeSignedKeys", UpTo(SMALL, PLAIN)),
         ],
     ),
     (
         "quilibrium.node.global.pb.DispatchService",
         &[
-            ("PutInboxMessage", UpTo(ONE_MESSAGE)),
-            ("GetInboxMessages", UpTo(SMALL)),
-            ("PutHub", UpTo(SMALL)),
-            ("GetHub", UpTo(SMALL)),
-            ("Sync", UpTo(SMALL)),
+            ("PutInboxMessage", UpTo(ONE_MESSAGE, PLAIN)),
+            ("GetInboxMessages", UpTo(SMALL, PLAIN)),
+            ("PutHub", UpTo(SMALL, PLAIN)),
+            ("GetHub", UpTo(SMALL, PLAIN)),
+            ("Sync", UpTo(SMALL, REPEATED_BYTES)),
         ],
     ),
     (
         "quilibrium.node.node.pb.ConnectivityService",
-        &[("TestConnectivity", UpTo(SMALL))],
+        &[("TestConnectivity", UpTo(SMALL, REPEATED_BYTES))],
     ),
     (
         "quilibrium.node.proxy.pb.PubSubProxy",
         &[
             ("PublishToBitmask", Refused(NOT_THE_PROXY_OWNER)),
-            ("Publish", UpTo(SMALL)),
+            ("Publish", UpTo(SMALL, PLAIN)),
             ("Subscribe", Refused(NOT_THE_PROXY_OWNER)),
             ("Unsubscribe", Refused(NOT_THE_PROXY_OWNER)),
             ("ValidatorStream", Refused(NOT_THE_PROXY_OWNER)),
-            ("GetPeerID", UpTo(SMALL)),
-            ("GetPeerstoreCount", UpTo(SMALL)),
-            ("GetNetworkPeersCount", UpTo(SMALL)),
-            ("GetRandomPeer", UpTo(SMALL)),
-            ("GetMultiaddrOfPeer", UpTo(SMALL)),
-            ("GetMultiaddrOfPeerStream", UpTo(SMALL)),
-            ("GetOwnMultiaddrs", UpTo(SMALL)),
-            ("GetNetworkInfo", UpTo(SMALL)),
-            ("GetPeerScore", UpTo(SMALL)),
+            ("GetPeerID", UpTo(SMALL, PLAIN)),
+            ("GetPeerstoreCount", UpTo(SMALL, PLAIN)),
+            ("GetNetworkPeersCount", UpTo(SMALL, PLAIN)),
+            ("GetRandomPeer", UpTo(SMALL, PLAIN)),
+            ("GetMultiaddrOfPeer", UpTo(SMALL, PLAIN)),
+            ("GetMultiaddrOfPeerStream", UpTo(SMALL, PLAIN)),
+            ("GetOwnMultiaddrs", UpTo(SMALL, PLAIN)),
+            ("GetNetworkInfo", UpTo(SMALL, PLAIN)),
+            ("GetPeerScore", UpTo(SMALL, PLAIN)),
             ("SetPeerScore", Refused(NOT_THE_PROXY_OWNER)),
             ("AddPeerScore", Refused(NOT_THE_PROXY_OWNER)),
             ("Reconnect", Refused(NOT_THE_PROXY_OWNER)),
             ("Bootstrap", Refused(NOT_THE_PROXY_OWNER)),
             ("DiscoverPeers", Refused(NOT_THE_PROXY_OWNER)),
-            ("IsPeerConnected", UpTo(SMALL)),
-            ("GetNetwork", UpTo(SMALL)),
-            ("Reachability", UpTo(SMALL)),
+            ("IsPeerConnected", UpTo(SMALL, PLAIN)),
+            ("GetNetwork", UpTo(SMALL, PLAIN)),
+            ("Reachability", UpTo(SMALL, PLAIN)),
             ("SignMessage", Refused(NOT_THE_PROXY_OWNER)),
-            ("GetPublicKey", UpTo(SMALL)),
+            ("GetPublicKey", UpTo(SMALL, PLAIN)),
         ],
     ),
 ];
@@ -192,10 +215,42 @@ fn limit_for(path: &str, own: bool, own_limit: usize) -> Result<usize, &'static 
     if own {
         return Ok(own_limit);
     }
-    match listed(path).unwrap_or(UpTo(SMALL)) {
-        UpTo(limit) => Ok(limit),
+    match listed(path).unwrap_or(UpTo(SMALL, UNLISTED_WEIGHT)) {
+        UpTo(limit, _) => Ok(limit),
         Refused(reason) => Err(reason),
     }
+}
+
+/// The decode weight a stranger's request to `path` is charged at.
+pub fn weight_for(path: &str) -> usize {
+    match listed(path) {
+        Some(UpTo(_, weight)) => weight,
+        Some(Refused(_)) | None => UNLISTED_WEIGHT,
+    }
+}
+
+/// `/service/Method`, its limit and its weight, of every method a stranger
+/// may send.
+pub fn stranger_limits() -> impl Iterator<Item = (String, usize, usize)> {
+    METHODS.iter().flat_map(|(service, methods)| {
+        methods
+            .iter()
+            .filter_map(move |(method, strangers)| match strangers {
+                UpTo(limit, weight) => Some((format!("/{service}/{method}"), *limit, *weight)),
+                Refused(_) => None,
+            })
+    })
+}
+
+/// A short hash of every limit and weight, which the start line names.
+pub fn weights_digest() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (path, limit, weight) in stranger_limits() {
+        hash.update(format!("{path} {limit} {weight}\n"));
+    }
+    hash.update(format!("unlisted {SMALL} {UNLISTED_WEIGHT}\n"));
+    hex::encode(&hash.finalize()[..6])
 }
 
 /// A generated gRPC server whose limit on each request follows its method and
@@ -239,26 +294,43 @@ impl<S> Limited<S> {
     }
 }
 
-impl<S, B> Service<http::Request<B>> for Limited<S>
+impl<S> Service<http::Request<BoxBody>> for Limited<S>
 where
-    S: Service<http::Request<B>, Response = http::Response<BoxBody>> + Clone,
+    S: Service<http::Request<BoxBody>, Response = http::Response<BoxBody>> + Clone,
+    S::Future: Unpin,
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = Either<Ready<Result<S::Response, S::Error>>, S::Future>;
+    type Future = Either<Ready<Result<S::Response, S::Error>>, Held<S::Future>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+    /// A stranger's request is charged to the listener's request bytes
+    /// as its body arrives (see [`crate::request_budget`]).
+    fn call(&mut self, request: http::Request<BoxBody>) -> Self::Future {
         let own = self.is_own(request.extensions());
-        match limit_for(request.uri().path(), own, self.own_limit) {
-            Ok(limit) => Either::Right((self.with_limit)(self.inner.clone(), limit).call(request)),
+        let path = request.uri().path().to_owned();
+        let limit = match limit_for(&path, own, self.own_limit) {
+            Ok(limit) => limit,
             Err(reason) => {
                 let refusal = Status::permission_denied(reason);
-                Either::Left(ready(Ok(refusal.into_http())))
+                return Either::Left(ready(Ok(refusal.into_http())));
             }
+        };
+        let mut service = (self.with_limit)(self.inner.clone(), limit);
+        if own {
+            return Either::Right(Held::new(service.call(request), None));
+        }
+        match request_budget::admit(&request, &path, weight_for(&path)) {
+            Ok(ticket) => {
+                let held = ticket.clone();
+                let request =
+                    request.map(|body| tonic::body::boxed(BudgetedBody::new(body, held, limit)));
+                Either::Right(Held::new(service.call(request), Some(ticket)))
+            }
+            Err(refusal) => Either::Left(ready(Ok(refusal.into_http()))),
         }
     }
 }
@@ -335,7 +407,23 @@ mod tests {
             let limit = limit_for(path, false, 64 << 20).unwrap();
             assert_eq!(limit, SMALL, "UNLISTED: {path}");
             assert_eq!(limit_for(path, true, 64 << 20).unwrap(), 64 << 20);
+            assert_eq!(weight_for(path), UNLISTED_WEIGHT, "UNLISTED weight: {path}");
         }
+    }
+
+    /// A method the table misses is charged no less than any listed one,
+    /// whatever its fields.
+    #[test]
+    fn the_unlisted_weight_is_the_heaviest() {
+        let heaviest = stranger_limits()
+            .map(|(_, _, weight)| weight)
+            .max()
+            .unwrap();
+        assert!(
+            UNLISTED_WEIGHT >= heaviest,
+            "UNLISTED weight {UNLISTED_WEIGHT} under the listed {heaviest}"
+        );
+        assert!(stranger_limits().all(|(_, _, weight)| weight >= PLAIN));
     }
 
     /// The largest request each kind of method is sent, at field sizes no
@@ -390,6 +478,15 @@ mod tests {
                 global::GetShardCoinWitnessesRequest {
                     domain: vec![1; 32],
                     addresses: vec![vec![1; 32]; 4],
+                }
+                .encoded_len(),
+            ),
+            (
+                "AppShardService/ListShardCoinChanges",
+                global::ListShardCoinChangesRequest {
+                    domain: vec![1; 32],
+                    cursor: vec![1; quil_types::store::MAX_COIN_CHANGE_CURSOR_BYTES],
+                    max_coins: u32::MAX,
                 }
                 .encoded_len(),
             ),

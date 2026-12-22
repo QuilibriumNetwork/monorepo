@@ -18,7 +18,9 @@
 //! `FuturesAsyncReadCompatExt::compat` for tonic.
 
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use quil_p2p::{pq_upgrade, Keypair, PeerId, PqOutput};
@@ -26,6 +28,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tonic::transport::server::Connected;
+
+use crate::request_budget::{PeerBudget, StandingCache};
 
 /// A secured `:8340` stream: tokio I/O over the sntrup761 PQNoise AEAD session.
 pub type PqTokioStream = Compat<PqOutput<Compat<TcpStream>>>;
@@ -37,6 +41,13 @@ pub type PqTokioStream = Compat<PqOutput<Compat<TcpStream>>>;
 #[derive(Clone, Debug)]
 pub struct PqConnectInfo {
     pub peer_id: PeerId,
+    /// The address the connection came from.
+    pub source: Option<IpAddr>,
+    /// The listener's request bytes; a connection with none charges the
+    /// process default, which takes every caller for a stranger.
+    pub budget: Option<Arc<PeerBudget>>,
+    /// The caller's standing, shared by the connection's requests.
+    pub standing: Arc<StandingCache>,
 }
 
 /// Server-side secured stream: the PQNoise tokio stream plus the verified peer
@@ -45,6 +56,9 @@ pub struct PqConnectInfo {
 pub struct PqServerStream {
     inner: PqTokioStream,
     peer_id: PeerId,
+    source: Option<IpAddr>,
+    budget: Option<Arc<PeerBudget>>,
+    standing: Arc<StandingCache>,
     /// The connection's place under the listener's caps, released with it.
     _slot: Option<crate::connection_limits::ConnectionSlot>,
 }
@@ -59,6 +73,12 @@ impl PqServerStream {
         self._slot = Some(slot);
         self
     }
+
+    /// Charge the connection's requests to `budget`.
+    pub fn with_budget(mut self, budget: Arc<PeerBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
 }
 
 impl Connected for PqServerStream {
@@ -66,6 +86,9 @@ impl Connected for PqServerStream {
     fn connect_info(&self) -> Self::ConnectInfo {
         PqConnectInfo {
             peer_id: self.peer_id,
+            source: self.source,
+            budget: self.budget.clone(),
+            standing: self.standing.clone(),
         }
     }
 }
@@ -134,6 +157,7 @@ pub async fn pq_server_handshake(
     falcon_signing_key: &[u8],
 ) -> io::Result<PqServerStream> {
     let _ = tcp.set_nodelay(true);
+    let source = tcp.peer_addr().ok().map(|addr| addr.ip());
     let kp = keypair_from_falcon(falcon_signing_key)?;
     let (peer_id, pq) = pq_upgrade(kp, tcp.compat(), /* initiator */ false)
         .await
@@ -141,6 +165,9 @@ pub async fn pq_server_handshake(
     Ok(PqServerStream {
         inner: pq.compat(),
         peer_id,
+        source,
+        budget: None,
+        standing: Arc::default(),
         _slot: None,
     })
 }

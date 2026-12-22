@@ -1,0 +1,1136 @@
+//! What the peer listener holds for requests whose messages are still
+//! arriving, and for how long.
+//!
+//! tonic reserves a message's declared length at its 5-byte prefix and
+//! gathers the rest before the handler runs, so a caller that declares
+//! large messages and sends little of each holds memory it never sent.
+//! [`BudgetedBody`] stands between the connection and tonic: it holds the
+//! prefix back, copies what arrives into blocks of at most 64 KiB, and
+//! hands tonic the prefix and the blocks once the message is whole. Each
+//! received byte is charged, times its method's decode weight, to a lane
+//! of the caller's class; a request also holds a floor for tonic's codec
+//! buffer and its stream state.
+//!
+//! Classes, from the handshake identity and the method:
+//! - Committee: `SubmitGlobalConsensus` from a committee member, charged
+//!   to that member's own share and never cut for another caller.
+//! - Prover: any other method from a committee member, and any method
+//!   from an active prover, pooled by identity.
+//! - Other: everyone else, pooled by source network (IPv4 /24, IPv6 /48).
+//!
+//! The node's own identity is exempt. A full pooled lane cuts the largest
+//! request of the holder that holds most, if it holds more than the
+//! caller would, or refuses the caller with `ResourceExhausted`. Committee
+//! and Prover enforce only when configured; otherwise they count what
+//! they would refuse and refuse nothing. A message not whole by
+//! [`submit_deadline`] of its length plus 15 s ends with
+//! `DeadlineExceeded`, which no sender's own deadline is shorter than.
+
+// Refusals are tonic's Status, handed by value to tonic's body decoder
+// (the Body impl's Error); boxing it would only be unboxed again.
+#![allow(clippy::result_large_err)]
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{ready, Context, Poll};
+use std::time::Duration;
+
+use bytes::{Buf, Bytes};
+use futures::task::AtomicWaker;
+use hyper::body::{Body, Frame};
+use parking_lot::Mutex;
+use tonic::body::BoxBody;
+use tonic::Status;
+use tracing::{info, warn};
+
+use crate::archive_client::{submit_deadline, REQUEST_TIMEOUT};
+use crate::request_limits::{ONE_MESSAGE, SUBMISSION};
+
+const KIB: usize = 1 << 10;
+const MIB: usize = 1 << 20;
+
+/// Charged at weight 1 to the small lane when a request arrives: tonic's
+/// 8 KiB codec buffer and the h2 stream's state.
+pub const FLOOR: usize = 16 * KIB;
+/// The most one copied block holds.
+const BLOCK: usize = 64 * KIB;
+/// The largest committee control message (a vote, a certificate): its
+/// small lane takes messages up to here.
+const CONTROL: usize = MIB;
+/// A method weighing this much or more is a heavy read (Other only).
+const HEAVY: usize = 20;
+/// What a sender's own deadline adds to [`submit_deadline`].
+const GRACE: Duration = REQUEST_TIMEOUT;
+
+const SMALL: usize = 0;
+const LARGE: usize = 1;
+
+/// The pooled lanes of Prover and Other, and the Committee shares.
+const POOL: [usize; 2] = [256 * MIB, 32 * SUBMISSION];
+const SHARE: [usize; 2] = [8 * MIB, 6 * SUBMISSION];
+
+const SUBMIT_GLOBAL_CONSENSUS: &str =
+    "/quilibrium.node.global.pb.GlobalService/SubmitGlobalConsensus";
+
+/// Who a request is charged to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Class {
+    Committee,
+    Prover,
+    Other,
+}
+
+impl Class {
+    const ALL: [Class; 3] = [Class::Other, Class::Prover, Class::Committee];
+
+    fn index(self) -> usize {
+        match self {
+            Class::Other => 0,
+            Class::Prover => 1,
+            Class::Committee => 2,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Class::Other => "other",
+            Class::Prover => "prover",
+            Class::Committee => "committee",
+        }
+    }
+
+    /// The largest message its small lane takes.
+    fn small_up_to(self) -> usize {
+        match self {
+            Class::Committee => CONTROL,
+            _ => ONE_MESSAGE,
+        }
+    }
+
+    /// Its lanes' sizes: a pool, or each identity's share.
+    fn sizes(self) -> [usize; 2] {
+        match self {
+            Class::Committee => SHARE,
+            _ => POOL,
+        }
+    }
+}
+
+/// What a caller's identity is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// A member of the GLOBAL consensus committee.
+    pub member: bool,
+    /// An active prover.
+    pub prover: bool,
+}
+
+/// Tells an identity's standing.
+pub type Classifier = Arc<dyn Fn(&[u8]) -> Standing + Send + Sync>;
+
+/// The class a request to `path` from a caller of `standing` is charged
+/// to: a member's consensus deliveries alone are Committee.
+fn class_of(standing: Standing, path: &str) -> Class {
+    if standing.member && path == SUBMIT_GLOBAL_CONSENSUS {
+        Class::Committee
+    } else if standing.member || standing.prover {
+        Class::Prover
+    } else {
+        Class::Other
+    }
+}
+
+/// Which classes refuse; Other always does.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BudgetConfig {
+    pub enforce_committee: bool,
+    pub enforce_prover: bool,
+}
+
+/// A caller's standing, looked up at most once a minute per connection.
+#[derive(Debug, Default)]
+pub struct StandingCache(Mutex<Option<(Standing, std::time::Instant)>>);
+
+const STANDING_TTL: Duration = Duration::from_secs(60);
+
+impl StandingCache {
+    fn get(&self, look_up: impl FnOnce() -> Standing) -> Standing {
+        let mut cached = self.0.lock();
+        match *cached {
+            Some((standing, at)) if at.elapsed() < STANDING_TTL => standing,
+            _ => {
+                let standing = look_up();
+                *cached = Some((standing, std::time::Instant::now()));
+                standing
+            }
+        }
+    }
+}
+
+/// An identity, or a source network: `[4, a, b, c]` for an IPv4 /24,
+/// `[6, six bytes]` for an IPv6 /48, `[0]` unknown.
+type Key = Arc<[u8]>;
+
+fn group(source: Option<IpAddr>) -> Key {
+    let v4 = |ip: std::net::Ipv4Addr| {
+        let [a, b, c, _] = ip.octets();
+        Arc::from(&[4, a, b, c][..])
+    };
+    match source {
+        Some(IpAddr::V4(ip)) => v4(ip),
+        Some(IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => v4(ip),
+            None => {
+                let mut key = vec![6];
+                key.extend_from_slice(&ip.octets()[..6]);
+                Arc::from(key)
+            }
+        },
+        None => Arc::from(&[0][..]),
+    }
+}
+
+/// A key as an operator reads it.
+fn show(class: Class, key: &[u8]) -> String {
+    if class != Class::Other {
+        return quil_p2p::PeerId::from_bytes(key)
+            .map(|peer| peer.to_string())
+            .unwrap_or_else(|_| hex::encode(key));
+    }
+    match key {
+        [4, a, b, c] => format!("{a}.{b}.{c}.0/24"),
+        [6, rest @ ..] if rest.len() == 6 => {
+            let word = |i: usize| u16::from_be_bytes([rest[i], rest[i + 1]]);
+            format!("{:x}:{:x}:{:x}::/48", word(0), word(2), word(4))
+        }
+        _ => "unknown".into(),
+    }
+}
+
+/// Set when a request is cut for another caller.
+#[derive(Default)]
+struct Cut {
+    preempted: AtomicBool,
+    waker: AtomicWaker,
+}
+
+struct Request {
+    class: Class,
+    key: Key,
+    heavy: bool,
+    floor: usize,
+    /// Charged per lane: `retained` plus `gathering`.
+    held: [usize; 2],
+    /// The largest message handed over, which tonic's buffer keeps.
+    retained: [usize; 2],
+    /// The message still arriving.
+    gathering: [usize; 2],
+    /// Until its first message is handed over: after that tonic holds it.
+    preemptible: bool,
+    /// Cut or refused: it holds nothing and is charged nothing more.
+    ended: bool,
+    /// Its would-refuse or would-preempt is counted.
+    observed: bool,
+    cut: Arc<Cut>,
+}
+
+impl Request {
+    fn in_lane(&self, lane: usize) -> usize {
+        self.held[lane] + if lane == SMALL { self.floor } else { 0 }
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    lane_peak: [usize; 2],
+    holders_peak: usize,
+    holder_peak: usize,
+    top_holder: Option<Key>,
+    /// Prover: each identity's peak.
+    holder_peaks: HashMap<Key, usize>,
+    refused: u64,
+    preempted: u64,
+    would_refuse: u64,
+    would_preempt: u64,
+    deadlines: u64,
+    /// Other: refusals while the lane was below 3/4, which honest
+    /// saturation never makes.
+    refused_below_3q: u64,
+    /// Other: heavy reads live when the small lane peaked.
+    heavy_at_peak: usize,
+    /// A refusal, cut, would-refuse or lane above 3/4 since the last line.
+    event: bool,
+}
+
+#[derive(Default)]
+struct ClassState {
+    used: [usize; 2],
+    holders: HashMap<Key, [usize; 2]>,
+    heavy_live: usize,
+    stats: Stats,
+}
+
+#[derive(Default)]
+struct State {
+    classes: [ClassState; 3],
+    requests: HashMap<u64, Request>,
+    next_id: u64,
+    /// The ten-minute window the counts began in.
+    window: Option<u64>,
+}
+
+impl State {
+    fn holding(&self, class: Class, key: &Key, lane: usize) -> usize {
+        let holders = &self.classes[class.index()].holders;
+        holders.get(key).map_or(0, |held| held[lane])
+    }
+
+    fn room(&self, class: Class, key: &Key, lane: usize, amount: usize) -> bool {
+        let used = match class {
+            Class::Committee => self.holding(class, key, lane),
+            _ => self.classes[class.index()].used[lane],
+        };
+        used + amount <= class.sizes()[lane]
+    }
+
+    fn apply(&mut self, id: u64, lane: usize, amount: usize, floor: bool) {
+        let request = self.requests.get_mut(&id).expect("a live request");
+        if floor {
+            request.floor += amount;
+        } else {
+            request.held[lane] += amount;
+            request.gathering[lane] += amount;
+        }
+        let (class, key) = (request.class, request.key.clone());
+        let size = class.sizes()[lane];
+        let state = &mut self.classes[class.index()];
+        state.used[lane] += amount;
+        let held = state.holders.entry(key.clone()).or_default();
+        held[lane] += amount;
+        let (in_lane, total) = (held[lane], held[SMALL] + held[LARGE]);
+        // A pool's fill, or for Committee the fullest identity's share.
+        let filled = match class {
+            Class::Committee => in_lane,
+            _ => state.used[lane],
+        };
+        let stats = &mut state.stats;
+        if filled > stats.lane_peak[lane] {
+            stats.lane_peak[lane] = filled;
+            if lane == SMALL {
+                stats.heavy_at_peak = state.heavy_live;
+            }
+        }
+        stats.holders_peak = stats.holders_peak.max(state.holders.len());
+        if total > stats.holder_peak {
+            stats.holder_peak = total;
+            stats.top_holder = Some(key.clone());
+        }
+        if class == Class::Prover {
+            let peak = stats.holder_peaks.entry(key).or_default();
+            *peak = (*peak).max(total);
+        }
+        if filled > size / 4 * 3 {
+            stats.event = true;
+        }
+    }
+
+    fn release(&mut self, class: Class, key: &Key, lane: usize, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        let state = &mut self.classes[class.index()];
+        state.used[lane] -= amount;
+        if let Some(held) = state.holders.get_mut(key) {
+            held[lane] -= amount;
+            if *held == [0, 0] {
+                state.holders.remove(key);
+            }
+        }
+    }
+
+    fn release_all(&mut self, id: u64) {
+        let Some(request) = self.requests.get_mut(&id) else {
+            return;
+        };
+        let (class, key) = (request.class, request.key.clone());
+        let held = std::mem::take(&mut request.held);
+        let floor = std::mem::take(&mut request.floor);
+        request.retained = [0, 0];
+        request.gathering = [0, 0];
+        for lane in [SMALL, LARGE] {
+            self.release(class, &key, lane, held[lane]);
+        }
+        self.release(class, &key, SMALL, floor);
+    }
+
+    /// The request to cut so `key` can take `amount` in `lane`: the
+    /// largest uncut one of the holder that holds most, if it holds more
+    /// than `key` would.
+    fn victim(&self, class: Class, lane: usize, key: &Key, amount: usize) -> Option<u64> {
+        let mine = self.holding(class, key, lane) + amount;
+        let mut largest: HashMap<&Key, (u64, usize)> = HashMap::new();
+        for (&id, request) in &self.requests {
+            let charged = request.in_lane(lane);
+            if request.class != class
+                || request.ended
+                || !request.preemptible
+                || charged == 0
+                || request.key == *key
+            {
+                continue;
+            }
+            let entry = largest.entry(&request.key).or_insert((id, 0));
+            if charged > entry.1 {
+                *entry = (id, charged);
+            }
+        }
+        largest
+            .into_iter()
+            .map(|(holder, (id, _))| (self.holding(class, holder, lane), id))
+            .filter(|&(holding, _)| holding > mine)
+            .max()
+            .map(|(_, id)| id)
+    }
+
+    fn cut(&mut self, id: u64) {
+        self.release_all(id);
+        let request = self.requests.get_mut(&id).expect("a live request");
+        request.ended = true;
+        let (class, cut) = (request.class, request.cut.clone());
+        let stats = &mut self.classes[class.index()].stats;
+        stats.preempted += 1;
+        stats.event = true;
+        cut.preempted.store(true, Ordering::Release);
+        cut.waker.wake();
+    }
+}
+
+/// The peer listener's request bytes: one per listener.
+pub struct PeerBudget {
+    config: BudgetConfig,
+    classify: Classifier,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for PeerBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerBudget")
+            .field("config", &self.config)
+            .field("charged", &self.charged())
+            .finish()
+    }
+}
+
+const REFUSED: &str = "peer listener request bytes: this caller's class is full; retry later";
+const PREEMPTED: &str = "peer listener request bytes: cut for a caller holding less; retry later";
+
+impl PeerBudget {
+    pub fn new(config: BudgetConfig, classify: Classifier) -> Self {
+        Self {
+            config,
+            classify,
+            state: Mutex::default(),
+        }
+    }
+
+    /// The budget of a server whose connections carry none: every caller a
+    /// stranger.
+    pub fn process_default() -> Arc<PeerBudget> {
+        static DEFAULT: OnceLock<Arc<PeerBudget>> = OnceLock::new();
+        DEFAULT
+            .get_or_init(|| {
+                Arc::new(PeerBudget::new(
+                    BudgetConfig::default(),
+                    Arc::new(|_: &[u8]| Standing::default()),
+                ))
+            })
+            .clone()
+    }
+
+    pub fn standing(&self, identity: &[u8]) -> Standing {
+        (self.classify)(identity)
+    }
+
+    fn enforced(&self, class: Class) -> bool {
+        match class {
+            Class::Other => true,
+            Class::Prover => self.config.enforce_prover,
+            Class::Committee => self.config.enforce_committee,
+        }
+    }
+
+    /// Every byte charged now, in all classes.
+    pub fn charged(&self) -> usize {
+        let state = self.state.lock();
+        state
+            .classes
+            .iter()
+            .map(|class| class.used[SMALL] + class.used[LARGE])
+            .sum()
+    }
+
+    /// What `class` holds now, per lane.
+    #[cfg(test)]
+    fn charged_in(&self, class: Class) -> [usize; 2] {
+        self.state.lock().classes[class.index()].used
+    }
+
+    /// A request of a caller of `standing` to `path`, whose method weighs
+    /// `weight`, with its floor charged; or its refusal.
+    pub fn admit(
+        self: &Arc<Self>,
+        standing: Standing,
+        path: &str,
+        identity: Option<&[u8]>,
+        source: Option<IpAddr>,
+        weight: usize,
+    ) -> Result<Arc<Ticket>, Status> {
+        let class = class_of(standing, path);
+        let key = match (class, identity) {
+            (Class::Other, _) | (_, None) => group(source),
+            (_, Some(identity)) => Arc::from(identity),
+        };
+        let heavy = weight >= HEAVY;
+        let cut = Arc::new(Cut::default());
+        let id = {
+            let mut state = self.state.lock();
+            let id = state.next_id;
+            state.next_id += 1;
+            if heavy {
+                state.classes[class.index()].heavy_live += 1;
+            }
+            state.requests.insert(
+                id,
+                Request {
+                    class,
+                    key,
+                    heavy,
+                    floor: 0,
+                    held: [0, 0],
+                    retained: [0, 0],
+                    gathering: [0, 0],
+                    preemptible: true,
+                    ended: false,
+                    observed: false,
+                    cut: cut.clone(),
+                },
+            );
+            id
+        };
+        let ticket = Arc::new(Ticket {
+            budget: self.clone(),
+            id,
+            weight,
+            small_up_to: class.small_up_to(),
+            cut,
+        });
+        self.charge(id, SMALL, FLOOR, true)?;
+        Ok(ticket)
+    }
+
+    fn charge(&self, id: u64, lane: usize, amount: usize, floor: bool) -> Result<(), Status> {
+        let mut state = self.state.lock();
+        let Some(request) = state.requests.get(&id) else {
+            return Err(Status::resource_exhausted(PREEMPTED));
+        };
+        if request.ended {
+            return Err(Status::resource_exhausted(PREEMPTED));
+        }
+        let (class, key) = (request.class, request.key.clone());
+        // A small message may take room in the large lane, never the reverse.
+        let lanes: &[usize] = if floor || lane == LARGE {
+            &[lane]
+        } else {
+            &[SMALL, LARGE]
+        };
+        for &into in lanes {
+            if state.room(class, &key, into, amount) {
+                state.apply(id, into, amount, floor);
+                return Ok(());
+            }
+        }
+        if !self.enforced(class) {
+            let request = state.requests.get_mut(&id).expect("a live request");
+            if !std::mem::replace(&mut request.observed, true) {
+                let would_cut =
+                    class != Class::Committee && state.victim(class, lane, &key, amount).is_some();
+                let stats = &mut state.classes[class.index()].stats;
+                if would_cut {
+                    stats.would_preempt += 1;
+                } else {
+                    stats.would_refuse += 1;
+                }
+                stats.event = true;
+            }
+            state.apply(id, lane, amount, floor);
+            return Ok(());
+        }
+        if class != Class::Committee {
+            while let Some(victim) = state.victim(class, lane, &key, amount) {
+                state.cut(victim);
+                if state.room(class, &key, lane, amount) {
+                    state.apply(id, lane, amount, floor);
+                    return Ok(());
+                }
+            }
+        }
+        let used = match class {
+            Class::Committee => state.holding(class, &key, lane),
+            _ => state.classes[class.index()].used[lane],
+        };
+        let stats = &mut state.classes[class.index()].stats;
+        stats.refused += 1;
+        stats.event = true;
+        if used < class.sizes()[lane] / 4 * 3 {
+            stats.refused_below_3q += 1;
+        }
+        state.release_all(id);
+        state.requests.get_mut(&id).expect("a live request").ended = true;
+        Err(Status::resource_exhausted(REFUSED))
+    }
+
+    fn message_complete(&self, id: u64) {
+        let mut state = self.state.lock();
+        let Some(request) = state.requests.get_mut(&id) else {
+            return;
+        };
+        request.preemptible = false;
+        let mut excess = [0; 2];
+        for lane in [SMALL, LARGE] {
+            excess[lane] = request.retained[lane].min(request.gathering[lane]);
+            request.retained[lane] = request.retained[lane].max(request.gathering[lane]);
+            request.gathering[lane] = 0;
+            request.held[lane] -= excess[lane];
+        }
+        let (class, key) = (request.class, request.key.clone());
+        for lane in [SMALL, LARGE] {
+            state.release(class, &key, lane, excess[lane]);
+        }
+    }
+
+    fn deadline_passed(&self, id: u64) {
+        let mut state = self.state.lock();
+        if let Some(class) = state.requests.get(&id).map(|request| request.class) {
+            let stats = &mut state.classes[class.index()].stats;
+            stats.deadlines += 1;
+            stats.event = true;
+        }
+    }
+
+    fn end(&self, id: u64) {
+        let mut state = self.state.lock();
+        state.release_all(id);
+        if let Some(request) = state.requests.remove(&id) {
+            if request.heavy {
+                state.classes[request.class.index()].heavy_live -= 1;
+            }
+        }
+    }
+
+    /// Once a minute: the summary line, every ten minutes and every minute
+    /// something happened, which it also logs.
+    pub fn tick(&self, unix_secs: u64) -> Option<String> {
+        let window = unix_secs / 600;
+        let mut state = self.state.lock();
+        let began = *state.window.get_or_insert(window);
+        let event = state.classes.iter().any(|class| class.stats.event);
+        if window == began && !event {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut refusing = Vec::new();
+        for class in Class::ALL {
+            let enforced = self.enforced(class);
+            let part = self.part(&state.classes[class.index()], class, enforced);
+            if enforced && class != Class::Other && state.classes[class.index()].stats.refused > 0 {
+                refusing.push(class.name());
+            }
+            parts.push(part);
+        }
+        // The next line starts from what is held now.
+        for (class, state) in Class::ALL.into_iter().zip(&mut state.classes) {
+            let stats = &mut state.stats;
+            *stats = Stats {
+                holders_peak: state.holders.len(),
+                heavy_at_peak: state.heavy_live,
+                ..Stats::default()
+            };
+            for (key, held) in &state.holders {
+                let total = held[SMALL] + held[LARGE];
+                if total > stats.holder_peak {
+                    stats.holder_peak = total;
+                    stats.top_holder = Some(key.clone());
+                }
+                if class == Class::Committee {
+                    for lane in [SMALL, LARGE] {
+                        stats.lane_peak[lane] = stats.lane_peak[lane].max(held[lane]);
+                    }
+                }
+            }
+            if class != Class::Committee {
+                stats.lane_peak = state.used;
+            }
+        }
+        state.window = Some(window);
+        drop(state);
+        let window = window_start(began * 600);
+        info!(
+            window = %window,
+            other = %parts[0],
+            prover = %parts[1],
+            committee = %parts[2],
+            "peer listener request bytes"
+        );
+        for class in refusing {
+            warn!(
+                window = %window,
+                class,
+                "peer listener refused requests of an enforced class: callers of this \
+                 class hold its budget; check the top holder in the summary line"
+            );
+        }
+        Some(format!(
+            "peer listener request bytes window={window} other[{}] prover[{}] committee[{}]",
+            parts[0], parts[1], parts[2]
+        ))
+    }
+
+    fn part(&self, state: &ClassState, class: Class, enforced: bool) -> String {
+        let stats = &state.stats;
+        let sizes = class.sizes();
+        let mut part = format!(
+            "mode={} small={}/{} large={}/{}{} holders={} holder_peak={} top={} refused={} \
+             preempted={} would_refuse={} would_preempt={} deadlines={}",
+            if enforced { "enforce" } else { "observe" },
+            stats.lane_peak[SMALL],
+            sizes[SMALL],
+            stats.lane_peak[LARGE],
+            sizes[LARGE],
+            if class == Class::Committee {
+                " per_identity"
+            } else {
+                ""
+            },
+            stats.holders_peak,
+            stats.holder_peak,
+            stats
+                .top_holder
+                .as_deref()
+                .map_or("none".into(), |key| show(class, key)),
+            stats.refused,
+            stats.preempted,
+            stats.would_refuse,
+            stats.would_preempt,
+            stats.deadlines,
+        );
+        match class {
+            Class::Other => {
+                let _ = write!(
+                    part,
+                    " heavy_at_peak={} refused_below_3q={}",
+                    stats.heavy_at_peak, stats.refused_below_3q
+                );
+            }
+            Class::Prover => {
+                let mut peaks: Vec<usize> = stats.holder_peaks.values().copied().collect();
+                peaks.sort_unstable();
+                let p99 = match peaks.len() {
+                    0 => 0,
+                    n => peaks[(n * 99).div_ceil(100) - 1],
+                };
+                let _ = write!(
+                    part,
+                    " holder_p99={p99} holder_max={}",
+                    peaks.last().copied().unwrap_or(0)
+                );
+            }
+            Class::Committee => {}
+        }
+        part
+    }
+
+    /// The start line: classes, modes, sizes, the weights, and the most
+    /// the listener holds before decode.
+    pub fn log_start(&self, committee: usize) {
+        let mode = |class| {
+            if self.enforced(class) {
+                "enforce"
+            } else {
+                "observe"
+            }
+        };
+        let bound = self.bound(committee);
+        let full = Self::full_bound(committee);
+        info!(
+            other = mode(Class::Other),
+            prover = mode(Class::Prover),
+            committee = mode(Class::Committee),
+            pool_small = POOL[SMALL],
+            pool_large = POOL[LARGE],
+            share_small = SHARE[SMALL],
+            share_large = SHARE[LARGE],
+            floor = FLOOR,
+            weights = %crate::request_limits::weights_digest(),
+            committee_members = committee,
+            bound_bytes = bound,
+            full_enforcement_bound_bytes = full,
+            "peer listener request bytes: classes and lanes"
+        );
+        if full > FULL_BOUND {
+            warn!(
+                full_enforcement_bound_bytes = full,
+                stated = FULL_BOUND,
+                committee_members = committee,
+                "peer listener request bytes: with every class enforced the listener could \
+                 hold more than its stated bound; check the committee size"
+            );
+        }
+    }
+
+    /// What one pooled class holds at most: its lanes and one message over
+    /// each.
+    fn pooled_bound() -> usize {
+        POOL[SMALL] + POOL[LARGE] + 2 * SUBMISSION + HEAVY * ONE_MESSAGE + FLOOR
+    }
+
+    /// What the enforced classes hold at most before decode.
+    pub fn bound(&self, committee: usize) -> usize {
+        let mut bound = Self::pooled_bound();
+        if self.config.enforce_prover {
+            bound += Self::pooled_bound();
+        }
+        if self.config.enforce_committee {
+            bound += committee * (SHARE[SMALL] + SHARE[LARGE]);
+        }
+        bound
+    }
+
+    fn full_bound(committee: usize) -> usize {
+        2 * Self::pooled_bound() + committee * (SHARE[SMALL] + SHARE[LARGE])
+    }
+}
+
+/// The stated bound with every class enforced, for a committee of 5.
+const FULL_BOUND: usize = 2200 * MIB;
+
+/// `unix_secs` as `YYYY-MM-DDTHH:MM:SSZ`.
+fn window_start(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs = unix_secs % 86_400;
+    // Civil from days (H. Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// One admitted request's charge, released when the last holder (its body
+/// and its response future) drops it.
+pub struct Ticket {
+    budget: Arc<PeerBudget>,
+    id: u64,
+    weight: usize,
+    small_up_to: usize,
+    cut: Arc<Cut>,
+}
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ticket")
+            .field("id", &self.id)
+            .field("weight", &self.weight)
+            .field("preempted", &self.preempted())
+            .finish()
+    }
+}
+
+impl Ticket {
+    /// Charge `bytes` received of a message declared `declared` long.
+    pub fn charge(&self, declared: usize, bytes: usize) -> Result<(), Status> {
+        let lane = if declared <= self.small_up_to {
+            SMALL
+        } else {
+            LARGE
+        };
+        self.budget
+            .charge(self.id, lane, self.weight * bytes, false)
+    }
+
+    /// The message is handed to tonic.
+    pub fn message_complete(&self) {
+        self.budget.message_complete(self.id);
+    }
+
+    /// Cut for another caller.
+    pub fn preempted(&self) -> bool {
+        self.cut.preempted.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.budget.end(self.id);
+    }
+}
+
+/// The admitted request to `path` with its floor charged, or its refusal.
+pub(crate) fn admit<B>(
+    request: &http::Request<B>,
+    path: &str,
+    weight: usize,
+) -> Result<Arc<Ticket>, Status> {
+    let extensions = request.extensions();
+    let connection = extensions.get::<crate::pqnoise_channel::PqConnectInfo>();
+    let budget = connection
+        .and_then(|connection| connection.budget.clone())
+        .unwrap_or_else(PeerBudget::process_default);
+    let identity = extensions
+        .get::<crate::peer_auth_middleware::AuthenticatedPeer>()
+        .map(|peer| peer.peer_id.to_bytes());
+    let standing = match (&identity, connection) {
+        (Some(identity), Some(connection)) => connection.standing.get(|| budget.standing(identity)),
+        (Some(identity), None) => budget.standing(identity),
+        (None, _) => Standing::default(),
+    };
+    let source = connection.and_then(|connection| connection.source);
+    budget.admit(standing, path, identity.as_deref(), source, weight)
+}
+
+/// A request body whose messages reach tonic only once whole, charged as
+/// they arrive (see the module docs).
+pub struct BudgetedBody {
+    inner: BoxBody,
+    ticket: Arc<Ticket>,
+    /// The method's limit: a longer message passes unread to tonic, which
+    /// refuses it at the prefix.
+    limit: usize,
+    passthrough: bool,
+    header: [u8; 5],
+    header_len: usize,
+    declared: usize,
+    remaining: usize,
+    blocks: Vec<Bytes>,
+    ready: VecDeque<Bytes>,
+    started: Option<tokio::time::Instant>,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    trailers: Option<http::HeaderMap>,
+    ended: bool,
+    failed: bool,
+}
+
+impl BudgetedBody {
+    pub fn new(inner: BoxBody, ticket: Arc<Ticket>, limit: usize) -> Self {
+        Self {
+            inner,
+            ticket,
+            limit,
+            passthrough: false,
+            header: [0; 5],
+            header_len: 0,
+            declared: 0,
+            remaining: 0,
+            blocks: Vec::new(),
+            ready: VecDeque::new(),
+            started: None,
+            deadline: None,
+            trailers: None,
+            ended: false,
+            failed: false,
+        }
+    }
+
+    /// The deadline of the message begun first, `declared` long.
+    fn arm(&mut self, declared: usize) {
+        let started = *self.started.get_or_insert_with(tokio::time::Instant::now);
+        let at = started + submit_deadline(declared) + GRACE;
+        match &mut self.deadline {
+            Some(deadline) => deadline.as_mut().reset(at),
+            None => self.deadline = Some(Box::pin(tokio::time::sleep_until(at))),
+        }
+    }
+
+    fn absorb(&mut self, mut data: Bytes) -> Result<(), Status> {
+        while !data.is_empty() {
+            if self.passthrough {
+                self.ready.push_back(data);
+                return Ok(());
+            }
+            if self.header_len < 5 {
+                if self.header_len == 0 {
+                    self.arm(0);
+                }
+                let take = (5 - self.header_len).min(data.len());
+                self.header[self.header_len..self.header_len + take].copy_from_slice(&data[..take]);
+                data.advance(take);
+                self.header_len += take;
+                if self.header_len == 5 {
+                    let declared = u32::from_be_bytes([
+                        self.header[1],
+                        self.header[2],
+                        self.header[3],
+                        self.header[4],
+                    ]) as usize;
+                    if declared > self.limit {
+                        // tonic refuses it at the prefix, `OutOfRange`.
+                        self.passthrough = true;
+                        self.deadline = None;
+                        self.ready.push_back(Bytes::copy_from_slice(&self.header));
+                        continue;
+                    }
+                    self.declared = declared;
+                    self.remaining = declared;
+                    self.arm(declared);
+                    if declared == 0 {
+                        self.complete();
+                    }
+                }
+                continue;
+            }
+            let piece = data.split_to(self.remaining.min(data.len()));
+            self.ticket.charge(self.declared, piece.len())?;
+            self.blocks
+                .extend(piece.chunks(BLOCK).map(Bytes::copy_from_slice));
+            self.remaining -= piece.len();
+            if self.remaining == 0 {
+                self.complete();
+            }
+        }
+        Ok(())
+    }
+
+    /// The whole message to tonic: the prefix in a frame of its own, so
+    /// tonic reserves the length into an empty buffer, then the blocks.
+    fn complete(&mut self) {
+        self.ready.push_back(Bytes::copy_from_slice(&self.header));
+        self.ready.extend(self.blocks.drain(..));
+        self.header_len = 0;
+        self.started = None;
+        self.deadline = None;
+        self.ticket.message_complete();
+    }
+
+    /// What arrived of an unfinished message, for tonic to report.
+    fn flush(&mut self) {
+        if self.header_len > 0 {
+            self.ready
+                .push_back(Bytes::copy_from_slice(&self.header[..self.header_len]));
+        }
+        self.ready.extend(self.blocks.drain(..));
+        self.header_len = 0;
+        self.deadline = None;
+    }
+
+    fn fail(&mut self, status: Status) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        self.failed = true;
+        self.blocks.clear();
+        self.ready.clear();
+        Poll::Ready(Some(Err(status)))
+    }
+}
+
+impl Body for BudgetedBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        let this = self.get_mut();
+        loop {
+            if this.failed {
+                return Poll::Ready(None);
+            }
+            if let Some(block) = this.ready.pop_front() {
+                return Poll::Ready(Some(Ok(Frame::data(block))));
+            }
+            if this.ended {
+                return Poll::Ready(
+                    this.trailers
+                        .take()
+                        .map(|trailers| Ok(Frame::trailers(trailers))),
+                );
+            }
+            if this.passthrough {
+                return Pin::new(&mut this.inner).poll_frame(cx);
+            }
+            this.ticket.cut.waker.register(cx.waker());
+            if this.ticket.preempted() {
+                return this.fail(Status::resource_exhausted(PREEMPTED));
+            }
+            if let Some(deadline) = &mut this.deadline {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    this.ticket.budget.deadline_passed(this.ticket.id);
+                    return this.fail(Status::deadline_exceeded(
+                        "peer listener: the message did not arrive by its deadline",
+                    ));
+                }
+            }
+            match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                None => {
+                    this.flush();
+                    this.ended = true;
+                }
+                Some(Err(status)) => return this.fail(status),
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => {
+                        if let Err(status) = this.absorb(data) {
+                            return this.fail(status);
+                        }
+                    }
+                    Err(frame) => {
+                        this.flush();
+                        this.trailers = frame.into_trailers().ok();
+                        this.ended = true;
+                    }
+                },
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.failed || (self.ended && self.ready.is_empty() && self.trailers.is_none())
+    }
+}
+
+/// A response future holding its request's charge until it resolves.
+pub struct Held<F> {
+    inner: F,
+    ticket: Option<Arc<Ticket>>,
+}
+
+impl<F> Held<F> {
+    pub(crate) fn new(inner: F, ticket: Option<Arc<Ticket>>) -> Self {
+        Self { inner, ticket }
+    }
+}
+
+impl<F: Future + Unpin> Future for Held<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.get_mut();
+        let out = ready!(Pin::new(&mut this.inner).poll(cx));
+        this.ticket = None;
+        Poll::Ready(out)
+    }
+}
+
+#[cfg(test)]
+mod tests;

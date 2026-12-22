@@ -94,6 +94,17 @@ pub struct P2PConfig {
     /// sources are not capped per address.
     #[serde(default)]
     pub stream_max_connections_per_source: usize,
+    /// Refuse a committee member's consensus deliveries to the peer gRPC
+    /// listener once its own share of request bytes is full. Off (the
+    /// default), the listener counts what it would refuse and refuses
+    /// nothing.
+    #[serde(default)]
+    pub stream_enforce_committee_budget: bool,
+    /// Refuse or cut active provers' requests to the peer gRPC listener
+    /// once their pooled request bytes are full. Off (the default), the
+    /// listener counts what it would refuse and refuses nothing.
+    #[serde(default)]
+    pub stream_enforce_prover_budget: bool,
 }
 
 fn default_stream_listen() -> String {
@@ -138,6 +149,8 @@ impl std::fmt::Debug for P2PConfig {
             disable_onion_routing,
             stream_max_connections,
             stream_max_connections_per_source,
+            stream_enforce_committee_budget,
+            stream_enforce_prover_budget,
         } = self;
         let peer_priv_key = if peer_priv_key.is_empty() {
             "unset"
@@ -175,6 +188,11 @@ impl std::fmt::Debug for P2PConfig {
                 "stream_max_connections_per_source",
                 stream_max_connections_per_source,
             )
+            .field(
+                "stream_enforce_committee_budget",
+                stream_enforce_committee_budget,
+            )
+            .field("stream_enforce_prover_budget", stream_enforce_prover_budget)
             .finish()
     }
 }

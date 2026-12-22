@@ -330,6 +330,11 @@ pub(crate) struct ConsensusIntake {
 }
 
 impl ConsensusIntake {
+    /// Whether `peer` is a committee member.
+    pub(crate) fn is_member(&self, peer: &[u8]) -> bool {
+        (self.is_member)(peer)
+    }
+
     /// `is_member` tells a committee member's identity from another caller's.
     pub(crate) fn new(
         is_member: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
