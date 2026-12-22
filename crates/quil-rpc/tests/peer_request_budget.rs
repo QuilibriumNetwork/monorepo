@@ -20,7 +20,8 @@ use quil_rpc::pqnoise_channel::{
     peer_server, pq_client_handshake, pq_server_handshake, PEER_CONNECTION_WINDOW,
     PEER_STREAM_WINDOW,
 };
-use quil_rpc::request_limits::{Limited, TONIC_DEFAULT};
+use quil_rpc::request_budget::FLOOR;
+use quil_rpc::request_limits::{weight_for, Limited, TONIC_DEFAULT};
 use quil_rpc::{FrameLookup, GlobalRpcServer};
 use quil_types::proto::global::{self, onion_service_server::OnionServiceServer};
 use tonic::service::interceptor::InterceptedService;
@@ -312,6 +313,39 @@ async fn stalled_submissions_hold_what_they_sent() {
     assert!(
         growth <= most as isize,
         "HOLD: 8 one-byte submissions grew the heap {growth} bytes, over {most}"
+    );
+}
+
+/// A submission sent one byte per frame: the server holds no more than
+/// the budget charges for it, which the bound counts on. What it held is
+/// what the server frees when the call is cancelled, so the h2 buffers
+/// the connection keeps are not counted. h2 ends a connection that
+/// leaves some hundred tiny frames unread (`too_many_data_frames`), so
+/// the frames go in batches far under that, a probe's answer between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strangers_one_byte_frames_hold_no_more_than_the_bound() {
+    const FRAMES: usize = 20_000;
+    const BATCH: usize = 20;
+    let _alone = ALONE.lock().await;
+    let client = connect(counted_server()).await;
+    probe(&client).await;
+    let (answer, mut tx) = open(&client, SUBMIT).await;
+    tx.send_data(prefix(16 * MIB), false).unwrap();
+    for _ in 0..FRAMES / BATCH {
+        for _ in 0..BATCH {
+            tx.send_data(Bytes::from_static(&[0x5a]), false).unwrap();
+        }
+        probe(&client).await;
+    }
+    let holding = settled_heap().await;
+    drop((answer, tx));
+    probe(&client).await;
+    let held = holding - settled_heap().await;
+    let charged = FLOOR + weight_for(SUBMIT) * FRAMES;
+    println!("MEASURE {FRAMES} one-byte frames: the call held {held} bytes, {charged} charged");
+    assert!(
+        held <= charged as isize,
+        "BOUND: one-byte frames held {held} bytes of heap, over the {charged} charged"
     );
 }
 

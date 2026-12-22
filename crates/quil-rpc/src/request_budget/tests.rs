@@ -129,6 +129,46 @@ fn a_full_lane_cuts_the_largest_holder_first() {
     assert_eq!(budget.charged(), 0);
 }
 
+/// One network's streams each hand over a whole message and stay open
+/// (an onion `Connect` may idle for its life) until they fill Other's
+/// small lane: another network's stranger is still admitted, and the
+/// network's first stream is not cut.
+#[test]
+fn one_network_holding_whole_messages_does_not_refuse_other_strangers() {
+    let budget = budget(BudgetConfig::default());
+    let mut held = Vec::new();
+    for _ in 0..=POOL[SMALL] / FLOOR {
+        let Ok(stream) = stranger(&budget, [1, 1, 1], 3) else {
+            break;
+        };
+        if stream.charge(100, 100).is_err() {
+            break;
+        }
+        stream.message_complete();
+        held.push(stream);
+    }
+    assert!(
+        budget.charged_in(Class::Other)[SMALL] + FLOOR > POOL[SMALL],
+        "PIN: the network's streams did not fill the small lane"
+    );
+    let other = stranger(&budget, [2, 2, 2], 3);
+    assert!(
+        other.is_ok(),
+        "PIN: one network's whole messages refused another network's stranger"
+    );
+    let other = other.unwrap();
+    assert!(
+        other.charge(100, 100).is_ok(),
+        "PIN: the other network's message was refused"
+    );
+    assert!(
+        !held[0].preempted(),
+        "PIN: the network's first stream was cut"
+    );
+    drop((held, other));
+    assert_eq!(budget.charged(), 0);
+}
+
 /// Observed classes take what they would be refused, and count it.
 #[test]
 fn observed_classes_count_what_they_would_refuse() {
