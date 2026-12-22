@@ -68,6 +68,7 @@ const WRITES: &[&str] = &[
     ".truncate(true)",
     "set_len(",
     "libc::openat(",
+    "libc::renameat(",
 ];
 
 /// `(source file, function, call, why)` for each write in [`SCANNED`]
@@ -81,15 +82,21 @@ const OTHER_WRITES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "quil-config/src/private_files.rs",
-        "atomic_write",
-        "rename(",
+        "rename_in",
+        "libc::renameat(",
         "the atomic replacement itself",
     ),
     (
         "quil-config/src/private_files.rs",
-        "write_new_file",
+        "atomic_write",
+        "rename(",
+        "the atomic replacement itself, off Unix",
+    ),
+    (
+        "quil-config/src/private_files.rs",
+        "atomic_write",
         "OpenOptions::new(",
-        "the atomic replacement's new temporary file",
+        "the atomic replacement's new temporary file, off Unix",
     ),
     (
         "quil-client/src/release_source.rs",
@@ -173,7 +180,7 @@ const OTHER_WRITES: &[(&str, &str, &str, &str)] = &[
         "quil-config/src/private_files.rs",
         "open_at",
         "libc::openat(",
-        "opens a directory or a file to restrict, or creates a new file, never replaced",
+        "opens a directory, a file to restrict, a lock or a log, or creates a new file",
     ),
     (
         "quil-client/src/system.rs",

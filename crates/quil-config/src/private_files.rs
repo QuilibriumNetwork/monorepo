@@ -146,25 +146,114 @@ fn c_name(name: &[u8]) -> io::Result<std::ffi::CString> {
 #[cfg(unix)]
 fn open_dir(at: Option<&File>, name: &std::ffi::CStr, follow: bool) -> io::Result<File> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | if follow { 0 } else { libc::O_NOFOLLOW };
-    open_at(at, name, flags)
+    open_at(at, name, flags, 0)
 }
 
 /// Open `name` in the open directory `at` (`None`: the working directory)
-/// with `flags`, closed on exec; a file it creates has mode 0600 less the
+/// with `flags`, closed on exec; a file it creates has `mode` less the
 /// umask.
 #[cfg(unix)]
-fn open_at(at: Option<&File>, name: &std::ffi::CStr, flags: libc::c_int) -> io::Result<File> {
+fn open_at(
+    at: Option<&File>,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    const MODE: libc::c_uint = 0o600;
     let at = at.map_or(libc::AT_FDCWD, |fd| fd.as_raw_fd());
     // SAFETY: `name` is NUL-terminated and outlives the call, and the mode
     // is passed for the flags that read it.
-    let fd = unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_CLOEXEC, MODE) };
+    let fd = unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_CLOEXEC, mode) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `fd` was just opened and is owned by nothing else.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Open the directory holding `path`, links to it followed, and return it
+/// with the name of `path` in it. Every step of a write goes through this one
+/// handle: a user who may rename the directory could otherwise put another
+/// one in its place between two steps, and have a root run create, give away
+/// or replace a file there.
+#[cfg(unix)]
+fn open_parent(path: &Path) -> io::Result<(File, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let no_name = || io::Error::new(io::ErrorKind::InvalidInput, "the path names no file");
+    let name = c_name(path.file_name().ok_or_else(no_name)?.as_bytes())?;
+    let parent = c_name(parent_dir(path).as_os_str().as_bytes())?;
+    Ok((open_dir(None, &parent, true)?, name))
+}
+
+/// The result of a system call that returns 0 when it succeeded.
+#[cfg(unix)]
+fn succeeded(result: libc::c_int) -> io::Result<()> {
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The metadata of `name` in the open directory `dir`, a link's own.
+#[cfg(unix)]
+fn stat_in(dir: &File, name: &std::ffi::CStr) -> io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: `dir` is open, `name` NUL-terminated and `stat` valid for the
+    // write.
+    succeeded(unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    // SAFETY: the call succeeded, so it filled `stat`.
+    Ok(unsafe { stat.assume_init() })
+}
+
+/// The metadata of the open `file`, to compare with [`stat_in`]'s.
+#[cfg(unix)]
+fn stat_of(file: &File) -> io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: `file` is open and `stat` valid for the write.
+    succeeded(unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) })?;
+    // SAFETY: the call succeeded, so it filled `stat`.
+    Ok(unsafe { stat.assume_init() })
+}
+
+/// Whether `stat` is of a file of the type `kind` (`S_IFLNK`, ...).
+#[cfg(unix)]
+fn is_type(stat: &libc::stat, kind: libc::mode_t) -> bool {
+    stat.st_mode & libc::S_IFMT == kind
+}
+
+/// Rename `from` over `to`, both in the open directory `dir`.
+#[cfg(unix)]
+fn rename_in(dir: &File, from: &std::ffi::CStr, to: &std::ffi::CStr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let dir = dir.as_raw_fd();
+    // SAFETY: `dir` is open and both names NUL-terminated for the call.
+    succeeded(unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) })
+}
+
+/// Link `from` to the new name `to`, both in the open directory `dir`.
+#[cfg(unix)]
+fn link_in(dir: &File, from: &std::ffi::CStr, to: &std::ffi::CStr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let dir = dir.as_raw_fd();
+    // SAFETY: `dir` is open and both names NUL-terminated for the call.
+    succeeded(unsafe { libc::linkat(dir, from.as_ptr(), dir, to.as_ptr(), 0) })
+}
+
+/// Remove the file `name` in the open directory `dir`.
+#[cfg(unix)]
+fn unlink_in(dir: &File, name: &std::ffi::CStr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `dir` is open and `name` NUL-terminated for the call.
+    succeeded(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) })
 }
 
 /// Create the file at `path`, which must not exist, for writing, readable
@@ -177,13 +266,9 @@ fn open_at(at: Option<&File>, name: &std::ffi::CStr, flags: libc::c_int) -> io::
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let no_name = || io::Error::new(io::ErrorKind::InvalidInput, "the path names no file");
-        let name = path.file_name().ok_or_else(no_name)?;
-        let parent = c_name(parent_dir(path).as_os_str().as_bytes())?;
-        let dir = open_dir(None, &parent, true)?;
+        let (dir, name) = open_parent(path)?;
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-        let file = open_at(Some(&dir), &c_name(name.as_bytes())?, flags)?;
+        let file = open_at(Some(&dir), &name, flags, 0o600)?;
         if let Some(owner) = new_entry_owner(&dir.metadata()?) {
             give_new_entry_owner(&file, path, owner, NO_REPLACE)?;
         }
@@ -298,12 +383,6 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// The metadata of the directory holding `path`.
-#[cfg(unix)]
-fn parent_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
-    std::fs::metadata(parent_dir(path))
-}
-
 /// Replace `path` with `contents` readable by its owner only (mode 0600,
 /// or an existing file's narrower mode) through [`atomic_write`]: a failure
 /// at any step leaves the previous file whole.
@@ -323,7 +402,9 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// is left as it was. A symbolic link at `path` is followed, so its target
 /// is replaced and the link kept, when root, the user this runs as or the
 /// owner of what it names owns it; so is a link to a directory on the way
-/// (`check_links`). On failure the temporary file is removed.
+/// (`check_links`). The directory is opened once, for its owner and for
+/// every step in it, so one swapped in on the way has no say. On failure the
+/// temporary file is removed.
 pub fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     check_links(path)?;
@@ -331,19 +412,59 @@ pub fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
         Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)?,
         _ => path.to_path_buf(),
     };
-    let existing = match std::fs::metadata(&target) {
-        Ok(meta) => Some(meta),
+    #[cfg(unix)]
+    {
+        replace_in_its_dir(&target, contents, mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        let tmp = target.with_file_name(temporary_name(&target));
+        let mut options = std::fs::OpenOptions::new();
+        let written = options
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(contents)?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, &target));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+}
+
+/// [`atomic_write`] to `target`, its links resolved, every step in the
+/// directory opened first.
+#[cfg(unix)]
+fn replace_in_its_dir(target: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    let (dir, name) = open_parent(target)?;
+    let existing = match stat_in(&dir, &name) {
+        Ok(stat) if is_type(&stat, libc::S_IFLNK) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a link took its place, which is not followed; nothing was written",
+            ))
+        }
+        Ok(stat) => Some(stat),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let tmp = temporary_path(&target);
-    let written = write_new_file(&tmp, &target, contents, mode, existing.as_ref())
-        .and_then(|()| std::fs::rename(&tmp, &target));
+    let tmp = c_name(temporary_name(target).as_bytes())?;
+    #[cfg(test)]
+    tests::after_dir_opened();
+    let written = write_new_file(&dir, &tmp, target, contents, mode, existing.as_ref())
+        .and_then(|()| rename_in(&dir, &tmp, &name));
     if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = unlink_in(&dir, &tmp);
         return Err(e);
     }
-    sync_parent_dir(&target);
+    // So the rename survives a crash. Best effort: some file systems refuse
+    // it.
+    let _ = dir.sync_all();
     Ok(())
 }
 
@@ -393,83 +514,71 @@ fn check_links(path: &Path) -> io::Result<()> {
 }
 
 /// A name in `target`'s directory no other writer uses: `.<name>.<pid>.<n>.tmp`.
-fn temporary_path(target: &Path) -> PathBuf {
+fn temporary_name(target: &Path) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    target.with_file_name(format!(
+    format!(
         ".{name}.{}.{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
+    )
 }
 
-/// Create `tmp` (it must not exist), write `contents` and flush them,
-/// with the owner and mode [`atomic_write`] gives `target`, which has the
-/// metadata `existing` unless it is new.
+/// Create `tmp` (it must not exist) in the open directory `dir`, write
+/// `contents` and flush them, with the owner and mode [`atomic_write`] gives
+/// `target`, the path of the file to replace, which has the metadata
+/// `existing` unless it is new.
+#[cfg(unix)]
 fn write_new_file(
-    tmp: &Path,
+    dir: &File,
+    tmp: &std::ffi::CStr,
     target: &Path,
     contents: &[u8],
     mode: u32,
-    existing: Option<&std::fs::Metadata>,
+    existing: Option<&libc::stat>,
 ) -> io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
-    }
-    let mut file = options.open(tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        match existing {
-            Some(existing) => {
-                let kept = existing.permissions().mode() & mode & 0o7777;
-                keep_owner(&file, target, existing, kept)?;
-                file.set_permissions(std::fs::Permissions::from_mode(kept))?;
-            }
-            None => {
-                if let Some((uid, gid)) = new_entry_owner(&parent_metadata(target)?) {
-                    give_new_entry_owner(&file, target, (uid, gid), NO_REPLACE).map_err(|e| {
-                        io::Error::new(
-                            e.kind(),
-                            format!(
-                                "give the new file {} its directory's owner (uid {uid} gid \
-                                 {gid}): {e}; nothing was written",
-                                target.display()
-                            ),
-                        )
-                    })?;
-                }
+    use std::os::unix::fs::PermissionsExt;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let mut file = open_at(Some(dir), tmp, flags, mode)?;
+    match existing {
+        Some(existing) => {
+            // A mode has 16 bits on macOS.
+            #[allow(clippy::useless_conversion)]
+            let kept = u32::from(existing.st_mode) & mode & 0o7777;
+            keep_owner(&file, target, (existing.st_uid, existing.st_gid), kept)?;
+            file.set_permissions(std::fs::Permissions::from_mode(kept))?;
+        }
+        None => {
+            if let Some((uid, gid)) = new_entry_owner(&dir.metadata()?) {
+                give_new_entry_owner(&file, target, (uid, gid), NO_REPLACE).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "give the new file {} its directory's owner (uid {uid} gid \
+                             {gid}): {e}; nothing was written",
+                            target.display()
+                        ),
+                    )
+                })?;
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = (target, mode, existing);
     file.write_all(contents)?;
     file.sync_all()
 }
 
-/// Give `file`, the replacement of `target`, the owner and group of
-/// `existing` (`target`'s metadata), so that a root run leaves another
-/// user's file theirs. Without the right to, a file of another user is
-/// refused rather than taken over; only a group that `kept` (the new
-/// mode) gives no access may stay ours.
+/// Give `file`, the replacement of `target`, the owner and group `target`
+/// has (`uid`, `gid`), so that a root run leaves another user's file
+/// theirs. Without the right to, a file of another user is refused rather
+/// than taken over; only a group that `kept` (the new mode) gives no access
+/// may stay ours.
 #[cfg(unix)]
-fn keep_owner(
-    file: &File,
-    target: &Path,
-    existing: &std::fs::Metadata,
-    kept: u32,
-) -> io::Result<()> {
+fn keep_owner(file: &File, target: &Path, (uid, gid): (u32, u32), kept: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let ours = file.metadata()?;
-    let (uid, gid) = (existing.uid(), existing.gid());
     if (ours.uid(), ours.gid()) == (uid, gid) {
         return Ok(());
     }
@@ -499,21 +608,6 @@ fn keep_owner(
             ),
         )),
     }
-}
-
-/// Flush the directory holding `path` to disk, so a rename into it
-/// survives a crash. Best effort: some file systems refuse it.
-pub fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// Restrict an existing regular file that group or others can access to
@@ -560,7 +654,7 @@ fn restrict_unfollowed(path: &Path) -> io::Result<Option<u32>> {
     use std::os::unix::fs::PermissionsExt;
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let name = c_name(path.as_os_str().as_bytes())?;
-    let file = open_at(None, &name, flags).map_err(|e| match e.raw_os_error() {
+    let file = open_at(None, &name, flags, 0).map_err(|e| match e.raw_os_error() {
         Some(libc::ELOOP) => io::Error::new(
             io::ErrorKind::PermissionDenied,
             "a link took its place, which is not followed; no mode was changed",
@@ -589,9 +683,10 @@ pub enum PrivateCreate {
 /// one naming nothing yet, gets a refusal, and nothing is created or
 /// opened where it points. A FIFO or other special file there is refused
 /// without waiting on it, and so is a file swapped in while it was
-/// opened. Links to the directory on the way are followed. A file it
-/// creates while running as root in another user's directory is given
-/// that directory's owner and group ([`new_entry_owner`]) before it
+/// opened. Links to the directory on the way are followed; it is opened
+/// once, for its owner and for every step in it, so one swapped in on the
+/// way has no say. A file it creates while running as root in another
+/// user's directory is given that directory's owner and group ([`new_entry_owner`]) before it
 /// appears at `path`, so `sudo qclient` on the node directory of the user
 /// the node runs as leaves a lock or log that user can always open (the
 /// rule [`atomic_write`] applies to the files it replaces). A root run
@@ -600,40 +695,46 @@ pub enum PrivateCreate {
 /// removed. The file closes on exec. Errors name no path; the caller names
 /// the file.
 pub fn open_private_create(path: &Path, how: PrivateCreate) -> io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    match how {
-        PrivateCreate::Append => options.append(true),
-        PrivateCreate::Lock => options.write(true),
-    };
-    options.truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let (dir, name) = open_parent(path)?;
+        let append = match how {
+            PrivateCreate::Append => libc::O_APPEND,
+            PrivateCreate::Lock => 0,
+        };
+        let flags = libc::O_WRONLY | append | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        #[cfg(test)]
+        tests::after_dir_opened();
         // A file created while running as root in another user's
         // directory is given that owner under a name of its own first,
         // then linked into place; see `create_owned`. A link in its place
         // fails either create.
-        let created = match new_entry_owner(&parent_metadata(path)?) {
-            None => options.clone().create_new(true).open(path),
-            Some(owner) => create_owned(path, &options, how, owner),
+        let created = match new_entry_owner(&dir.metadata()?) {
+            None => {
+                let create = flags | libc::O_CREAT | libc::O_EXCL;
+                open_at(Some(&dir), &name, create, 0o600)
+            }
+            Some(owner) => create_owned(&dir, &name, path, flags, how, owner),
         };
         let file = match created {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => options.open(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                open_at(Some(&dir), &name, flags, 0)
+            }
             created => created,
         };
-        let file = file.map_err(|e| match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => io::Error::new(
+        let file = file.map_err(|e| match stat_in(&dir, &name) {
+            Ok(stat) if is_type(&stat, libc::S_IFLNK) => io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "a link stands in its place, which is not followed; nothing was created",
             ),
             _ => e,
         })?;
-        let opened = file.metadata()?;
-        let named = std::fs::symlink_metadata(path)?;
-        if !opened.is_file() || opened.dev() != named.dev() || opened.ino() != named.ino() {
+        let opened = stat_of(&file)?;
+        let named = stat_in(&dir, &name)?;
+        if !is_type(&opened, libc::S_IFREG)
+            || opened.st_dev != named.st_dev
+            || opened.st_ino != named.st_ino
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a regular file, or replaced while it was opened",
@@ -643,27 +744,35 @@ pub fn open_private_create(path: &Path, how: PrivateCreate) -> io::Result<File> 
     }
     #[cfg(not(unix))]
     {
-        options.create(true).open(path)
+        let mut options = std::fs::OpenOptions::new();
+        match how {
+            PrivateCreate::Append => options.append(true),
+            PrivateCreate::Lock => options.write(true),
+        };
+        options.truncate(false).create(true).open(path)
     }
 }
 
-/// Create the file at `path` (it must not exist), opened with `options`
-/// for `how`, owned by `uid` and `gid`: it is created under a temporary
-/// name in the same directory, given that owner and only then linked into
-/// place, so no other process ever finds it there with another owner (a
-/// node process opening a lock a root run is creating would be refused),
-/// and a failure removes only the temporary name, never a file another
-/// process may already have opened and locked. An entry already at `path`
-/// fails it with `AlreadyExists`.
+/// Create the file `name` (it must not exist) in the open directory `dir`,
+/// opened with `flags` for `how`, owned by `uid` and `gid`; `path` is its
+/// path. It is created under a temporary name in that directory, given that
+/// owner and only then linked into place, so no other process ever finds it
+/// there with another owner (a node process opening a lock a root run is
+/// creating would be refused), and a failure removes only the temporary
+/// name, never a file another process may already have opened and locked. An
+/// entry already at `name` fails it with `AlreadyExists`.
 #[cfg(unix)]
 fn create_owned(
+    dir: &File,
+    name: &std::ffi::CStr,
     path: &Path,
-    options: &std::fs::OpenOptions,
+    flags: libc::c_int,
     how: PrivateCreate,
     (uid, gid): (u32, u32),
 ) -> io::Result<File> {
-    let tmp = temporary_path(path);
-    let file = options.clone().create_new(true).open(&tmp)?;
+    let tmp = c_name(temporary_name(path).as_bytes())?;
+    let create = flags | libc::O_CREAT | libc::O_EXCL;
+    let file = open_at(Some(dir), &tmp, create, 0o600)?;
     // A log a root run may not give its owner stays root's and is written,
     // as a file or directory is ([`give_new_entry_owner`]); a lock is
     // refused without its owner: the node user could not open a lock of
@@ -682,9 +791,9 @@ fn create_owned(
                 ),
             )
         })?;
-        std::fs::hard_link(&tmp, path)
+        link_in(dir, &tmp, name)
     })();
-    let _ = std::fs::remove_file(&tmp);
+    let _ = unlink_in(dir, &tmp);
     placed.map(|()| file)
 }
 
@@ -709,6 +818,10 @@ mod tests {
         /// Runs once a private directory is created, before it is opened.
         static MADE_HOOK: std::cell::RefCell<Option<MadeHook>> =
             const { std::cell::RefCell::new(None) };
+        /// Runs once a write has opened the directory it writes in, before
+        /// its first step there.
+        static OPENED_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// The point where the new directory `path` exists and is not yet open
@@ -728,6 +841,15 @@ mod tests {
             Some(hook) => hook(path),
             None => Ok(()),
         })
+    }
+
+    /// The point where a write has opened its directory ([`OPENED_HOOK`]).
+    pub(super) fn after_dir_opened() {
+        OPENED_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
     }
 
     fn tempdir(name: &str) -> PathBuf {
@@ -1230,6 +1352,97 @@ mod tests {
             "swapped_dir_changed: {before:?} to {after:?}, {result:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run `write` on `keys.yml`, holding `before` if any, in a directory of
+    /// the node user that is swapped for a link to another one as soon as the
+    /// write has opened it. The other directory must stay empty, and the
+    /// opened one hold `after` alone, the node user's. Run as root, that is
+    /// another user; else this one.
+    fn write_in_a_swapped_dir(
+        what: &str,
+        before: Option<&[u8]>,
+        after: &[u8],
+        write: impl Fn(&Path) -> io::Result<()>,
+    ) {
+        let dir = tempdir("swapped-parent");
+        let (node, ids) = node_dir(&dir);
+        let path = node.join("keys.yml");
+        if let Some(before) = before {
+            std::fs::write(&path, before).unwrap();
+            std::os::unix::fs::chown(&path, Some(ids.0), Some(ids.1)).unwrap();
+        }
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let moved = dir.join("moved");
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        OPENED_HOOK.with(|hook| {
+            let (swapped, other, moved) = (swapped.clone(), other.clone(), moved.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&node, &moved).unwrap();
+                std::os::unix::fs::symlink(&other, &node).unwrap();
+                swapped.set(true);
+            }));
+        });
+        let result = write(&path);
+        OPENED_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(swapped.get(), "premise: the directory was swapped");
+        println!("REACH swapped-parent {what}");
+        let names = |dir: &Path| -> Vec<_> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect()
+        };
+        let strays: Vec<_> = names(&other)
+            .into_iter()
+            .map(|name| (owner(&other.join(&name)), name))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "SWAPPED-DIR-WRITTEN: {what} went to the directory swapped in: {strays:?}, {result:?}"
+        );
+        result.unwrap_or_else(|e| panic!("{what} in the directory it opened: {e}"));
+        assert_eq!(names(&moved), ["keys.yml"], "{what}");
+        let written = moved.join("keys.yml");
+        assert_eq!(std::fs::read(&written).unwrap(), after, "{what}");
+        assert_eq!(owner(&written), ids, "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A replaced or new file stays in the directory the write opened, also
+    /// when another one takes that directory's place on the way.
+    #[test]
+    fn an_atomic_write_stays_in_the_directory_it_opened() {
+        let write = |path: &Path| write_private_file(path, b"new");
+        write_in_a_swapped_dir("a new file", None, b"new", write);
+        write_in_a_swapped_dir("a replaced file", Some(b"old"), b"new", write);
+    }
+
+    /// So does a lock or log a private create makes, or opens.
+    #[test]
+    fn a_private_create_stays_in_the_directory_it_opened() {
+        let lock = |path: &Path| open_private_create(path, PrivateCreate::Lock).map(drop);
+        write_in_a_swapped_dir("a lock", None, b"", lock);
+        let log = |path: &Path| open_private_create(path, PrivateCreate::Append)?.write_all(b"new");
+        write_in_a_swapped_dir("a new log", None, b"new", log);
+        write_in_a_swapped_dir("a log", Some(b"old "), b"old new", log);
+    }
+
+    /// And so does one created for the directory's owner, as a root run
+    /// does; any user may do it for itself.
+    #[test]
+    fn a_file_created_for_its_owner_stays_in_the_directory_opened() {
+        use std::os::unix::fs::MetadataExt;
+        write_in_a_swapped_dir("an owned lock", None, b"", |path| {
+            let (dir, name) = open_parent(path)?;
+            after_dir_opened();
+            let meta = dir.metadata()?;
+            let ids = (meta.uid(), meta.gid());
+            let flags = libc::O_WRONLY | libc::O_NOFOLLOW;
+            create_owned(&dir, &name, path, flags, PrivateCreate::Lock, ids).map(drop)
+        });
     }
 
     /// Counts the warnings of the thread it is the default of.
