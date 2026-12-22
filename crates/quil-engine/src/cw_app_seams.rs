@@ -1526,6 +1526,39 @@ impl AppSeamProposer {
             );
             return false;
         }
+        let moved = match self.validator.delivery_into_moved_block_now(&frame) {
+            Ok(None) => None,
+            Ok(Some(block)) => Some(format!("block {block}")),
+            Err(error) => Some(format!("orphan record unreadable: {error}")),
+        };
+        if let Some(detail) = moved {
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: delivers into a moved block",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    anchor = header.global_frame_number,
+                    %detail,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report \
+                              this line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: it delivers into a block whose outputs GLOBAL \
+                     moved to other blocks"
+                );
+            }
+            self.note(
+                Step::Verify,
+                view,
+                "frame delivers into a moved block",
+                format!("frame {}, {detail}", header.frame_number),
+            );
+            return false;
+        }
         if app_frame_digest(&frame) != Some(digest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: its block does not match the proposed digest",

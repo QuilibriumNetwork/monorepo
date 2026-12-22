@@ -1299,6 +1299,54 @@ impl BlsAppFrameValidator {
             .map(|rule| (latest, rule))
     }
 
+    /// The block a delivery in `frame` delivers into when that block's orphan
+    /// record, in this node's GLOBAL state ([`Self::with_handoff_authority`]),
+    /// is moved: GLOBAL gave its outputs fresh records in the blocks their
+    /// addresses select, so a delivery citing the old record places a coin
+    /// those records deliver again, and the builder lists no such delivery
+    /// (`quil_execution::token_intrinsic::delivery::pending_census`).
+    /// Execution proves the delivery at the root it cites, which its leader
+    /// picks, so only a voter judges it by GLOBAL state now. `Ok(None)` when
+    /// no delivery does, or without GLOBAL state; `Err` when the record
+    /// cannot be read, which refuses too.
+    pub fn delivery_into_moved_block_now(&self, frame: &AppShardFrame) -> Result<Option<u64>> {
+        use quil_execution::message_envelope::CanonicalMessageBundle;
+        use quil_execution::token_intrinsic::{constants::TYPE_COIN_DELIVERY, global_commit};
+        let Some(crdt) = self.handoff_authority.as_ref() else {
+            return Ok(None);
+        };
+        let Some(application) = frame
+            .header
+            .as_ref()
+            .and_then(|header| <[u8; 32]>::try_from(header.address.get(..32)?).ok())
+        else {
+            return Ok(None);
+        };
+        let mut global = None;
+        for bundle in &frame.requests {
+            let Ok(bytes) = crate::consensus_wire::app_bundle_to_canonical_bytes(bundle) else {
+                continue;
+            };
+            let Ok(bundle) = CanonicalMessageBundle::from_canonical_bytes(&bytes) else {
+                continue;
+            };
+            for request in bundle.requests.iter().flatten() {
+                if request.inner_type_prefix != TYPE_COIN_DELIVERY {
+                    continue;
+                }
+                let state = global.get_or_insert_with(|| {
+                    quil_execution::hypergraph_state::HypergraphState::new(crdt.clone())
+                });
+                if let Some(block) =
+                    global_commit::moved_delivery_block(state, &application, &request.inner_bytes)?
+                {
+                    return Ok(Some(block));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The GLOBAL frame `frame` is anchored to, when this node's clock does
     /// not hold it, with the latest GLOBAL frame it does hold (`None`: none
     /// or no clock). `None` when the anchor is held or the frame has none.

@@ -1123,6 +1123,39 @@ pub fn orphan(
     }))
 }
 
+/// The application and block a delivery (`0x051A` operation bytes, either
+/// envelope) names, read from its fixed header: type, envelope, network,
+/// application, cited frame, root, block (`delivery::CoinDelivery`). `None`
+/// for other bytes.
+pub fn delivery_target(bytes: &[u8]) -> Option<([u8; 32], u64)> {
+    if bytes.get(..4)? != super::constants::TYPE_COIN_DELIVERY.to_be_bytes() {
+        return None;
+    }
+    let application = bytes.get(44..76)?.try_into().ok()?;
+    let block = u64::from_be_bytes(bytes.get(116..124)?.try_into().ok()?);
+    Some((application, block))
+}
+
+/// The block the delivery `bytes` names when it is a delivery for
+/// `application` into a block whose orphan record in `state` is moved: its
+/// records there name deliveries of other blocks now, and the builder lists
+/// none of them (`delivery::pending_census`). `None` otherwise.
+pub fn moved_delivery_block(
+    state: &HypergraphState,
+    application: &[u8; 32],
+    bytes: &[u8],
+) -> Result<Option<u64>> {
+    let Some((named, block)) = delivery_target(bytes) else {
+        return Ok(None);
+    };
+    if &named != application {
+        return Ok(None);
+    }
+    Ok(orphan(state, application, block)?
+        .is_some_and(|orphan| orphan.moved)
+        .then_some(block))
+}
+
 fn write_orphan(
     state: &HypergraphState,
     frame: u64,
