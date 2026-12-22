@@ -288,7 +288,8 @@ fn import_in(
 }
 
 /// Recursively copy a directory tree. It holds private keys: directories
-/// this creates are accessible by their owner only.
+/// this creates are accessible by their owner only. No file already in `to`
+/// is replaced, and no link in a file's place is followed.
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
     quil_config::create_private_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -298,10 +299,33 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> 
         if entry.file_type()?.is_dir() {
             copy_dir(&src, &dst)?;
         } else {
-            std::fs::copy(&src, &dst)?;
+            copy_new_file(&src, &dst).with_context(|| {
+                format!(
+                    "copy {} to {}, which must not exist yet",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
         }
     }
     Ok(())
+}
+
+/// Copy the file `from` (a link is followed) to the new file `to`, with its
+/// mode. In a root run `to` gets its directory's owner. Owner and mode are
+/// set through the open file, the mode last, so nobody else reads it before.
+fn copy_new_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the source is not a regular file",
+        ));
+    }
+    let mut file = quil_config::create_private_file(to)?;
+    std::io::copy(&mut source, &mut file)?;
+    file.set_permissions(metadata.permissions())
 }
 
 /// List config dirs under `~/.quilibrium/configs` that have config+keys.
@@ -763,6 +787,68 @@ mod tests {
                 "node config import overwrote the keystore of an existing config"
             );
             assert!(outcome.is_err());
+        }
+
+        /// A link in the target directory, naming nothing yet or another
+        /// file, is not followed: the import stops at it.
+        #[test]
+        fn import_writes_through_no_link_in_its_target() {
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            node_config(source.path());
+            let elsewhere = home.path().join("elsewhere");
+            let target = configs(home.path()).join("new");
+            std::fs::create_dir_all(&target).unwrap();
+            let link = target.join("keys.yml");
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+            let outcome = import_under(home.path(), "new", source.path());
+
+            assert!(!elsewhere.exists(), "import_followed_a_link");
+            let error = format!("{:#}", outcome.unwrap_err());
+            assert!(error.contains(&link.display().to_string()), "{error}");
+
+            std::fs::write(&elsewhere, "other").unwrap();
+            assert!(copy_new_file(&source.path().join("keys.yml"), &link).is_err());
+            assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "other");
+        }
+
+        /// An import copies the whole tree, each file with its contents and
+        /// mode, a linked source file as the file it names.
+        #[test]
+        fn import_copies_files_with_their_modes() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            node_config(source.path());
+            std::fs::create_dir(source.path().join("sub")).unwrap();
+            for (name, mode) in [("sub/open", 0o644), ("sub/closed", 0o400)] {
+                let path = source.path().join(name);
+                std::fs::write(&path, name).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            std::os::unix::fs::symlink("open", source.path().join("sub/linked")).unwrap();
+
+            import_under(home.path(), "new", source.path()).unwrap();
+
+            let target = configs(home.path()).join("new");
+            for (name, mode) in [
+                ("config.yml", 0o600),
+                ("keys.yml", 0o600),
+                ("sub/open", 0o644),
+                ("sub/closed", 0o400),
+                ("sub/linked", 0o644),
+            ] {
+                let copy = target.join(name);
+                let kind = std::fs::symlink_metadata(&copy).unwrap();
+                assert!(kind.is_file(), "{name}");
+                assert_eq!(kind.permissions().mode() & 0o7777, mode, "{name}");
+                assert_eq!(
+                    std::fs::read(&copy).unwrap(),
+                    std::fs::read(source.path().join(name)).unwrap(),
+                    "{name}"
+                );
+            }
         }
 
         #[test]

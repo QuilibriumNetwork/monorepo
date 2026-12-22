@@ -67,6 +67,7 @@ const WRITES: &[&str] = &[
     ".append(true)",
     ".truncate(true)",
     "set_len(",
+    "libc::openat(",
 ];
 
 /// `(source file, function, call, why)` for each write in [`SCANNED`]
@@ -169,10 +170,16 @@ const OTHER_WRITES: &[(&str, &str, &str, &str)] = &[
         "a new config backup, never replaced",
     ),
     (
-        "quil-client/src/commands/node/nodeconfig.rs",
-        "copy_dir",
-        "fs::copy(",
-        "an imported config into a new directory",
+        "quil-config/src/private_files.rs",
+        "open_at",
+        "libc::openat(",
+        "opens a directory or a file to restrict, or creates a new file, never replaced",
+    ),
+    (
+        "quil-client/src/system.rs",
+        "open_dir_at",
+        "libc::openat(",
+        "the service directories, opened to read",
     ),
     (
         "quil-client/src/release.rs",
@@ -248,12 +255,6 @@ const LINKED_CREATES: &[(&str, &str, &str, &str)] = &[
         "run",
         "fs::write(",
         "a new staging directory beside the output path the operator names",
-    ),
-    (
-        "quil-client/src/commands/node/nodeconfig.rs",
-        "copy_dir",
-        "fs::copy(",
-        "an import into the directory the operator names",
     ),
 ];
 

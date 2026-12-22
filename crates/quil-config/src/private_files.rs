@@ -46,7 +46,7 @@ fn create_private_dirs_as(
     dir: &Path,
     owner_in: &dyn Fn(&std::fs::Metadata) -> Option<(u32, u32)>,
 ) -> io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     let mut missing = Vec::new();
     let mut base = dir;
@@ -84,24 +84,6 @@ fn create_private_dirs_as(
             )),
         };
     }
-    let open_dir = |at: Option<&File>, name: &std::ffi::CStr, follow: bool| {
-        let flags = libc::O_RDONLY
-            | libc::O_DIRECTORY
-            | libc::O_CLOEXEC
-            | if follow { 0 } else { libc::O_NOFOLLOW };
-        let at = at.map_or(libc::AT_FDCWD, |fd| fd.as_raw_fd());
-        // SAFETY: `name` is NUL-terminated and outlives the call.
-        let fd = unsafe { libc::openat(at, name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` was just opened and is owned by nothing else.
-        Ok(unsafe { File::from_raw_fd(fd) })
-    };
-    let c_name = |name: &[u8]| {
-        std::ffi::CString::new(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the path"))
-    };
     // Links to the existing directory on the way are followed, as before.
     let mut at = open_dir(None, &c_name(base.as_os_str().as_bytes())?, true)?;
     let mut made_path = base.to_path_buf();
@@ -150,6 +132,67 @@ fn create_private_dirs_as(
         at = open_dir(Some(&at), &c_name, false)?;
     }
     Ok(())
+}
+
+/// `name` for a system call.
+#[cfg(unix)]
+fn c_name(name: &[u8]) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the path"))
+}
+
+/// Open the directory `name` in the open directory `at` (`None`: the
+/// working directory). A link in its place is followed only with `follow`.
+#[cfg(unix)]
+fn open_dir(at: Option<&File>, name: &std::ffi::CStr, follow: bool) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | if follow { 0 } else { libc::O_NOFOLLOW };
+    open_at(at, name, flags)
+}
+
+/// Open `name` in the open directory `at` (`None`: the working directory)
+/// with `flags`, closed on exec; a file it creates has mode 0600 less the
+/// umask.
+#[cfg(unix)]
+fn open_at(at: Option<&File>, name: &std::ffi::CStr, flags: libc::c_int) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const MODE: libc::c_uint = 0o600;
+    let at = at.map_or(libc::AT_FDCWD, |fd| fd.as_raw_fd());
+    // SAFETY: `name` is NUL-terminated and outlives the call, and the mode
+    // is passed for the flags that read it.
+    let fd = unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_CLOEXEC, MODE) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Create the file at `path`, which must not exist, for writing, readable
+/// by its owner only (mode 0600 less the umask). Anything in its place, a
+/// link too, fails it with `AlreadyExists`, and nothing is created or
+/// opened where a link points. A root run gives it the owner of the
+/// directory it is in ([`new_entry_owner`]), or leaves it its own with one
+/// warning where it may not. That directory is opened once, for its owner
+/// and for the create, so one swapped in between has no say.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let no_name = || io::Error::new(io::ErrorKind::InvalidInput, "the path names no file");
+        let name = path.file_name().ok_or_else(no_name)?;
+        let parent = c_name(parent_dir(path).as_os_str().as_bytes())?;
+        let dir = open_dir(None, &parent, true)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+        let file = open_at(Some(&dir), &c_name(name.as_bytes())?, flags)?;
+        if let Some(owner) = new_entry_owner(&dir.metadata()?) {
+            give_new_entry_owner(&file, path, owner, NO_REPLACE)?;
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        File::create_new(path)
+    }
 }
 
 /// Create the directory `name`, mode 0700, in the open directory `at` as
@@ -246,13 +289,19 @@ fn set_owner(file: &File, path: &Path, (uid, gid): (u32, u32)) -> io::Result<()>
     std::os::unix::fs::fchown(file, Some(uid), Some(gid))
 }
 
+/// The directory holding `path`.
+#[cfg(unix)]
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
 /// The metadata of the directory holding `path`.
 #[cfg(unix)]
 fn parent_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => std::fs::metadata(dir),
-        _ => std::fs::metadata("."),
-    }
+    std::fs::metadata(parent_dir(path))
 }
 
 /// Replace `path` with `contents` readable by its owner only (mode 0600,
@@ -470,28 +519,59 @@ pub fn sync_parent_dir(path: &Path) {
 /// Restrict an existing regular file that group or others can access to
 /// its owner (mode 0600). Returns the mode it had when it changed it, and
 /// `None` when the file is missing, not a regular file or already private,
-/// and on systems without Unix permissions.
+/// and on systems without Unix permissions. A link at `path` is followed,
+/// so the private file an operator links there is restricted and the link
+/// kept. The mode is set through the open file, which this user must be
+/// able to read, so a link that takes the file's place on the way is not
+/// followed.
 pub fn restrict_private_file(path: &Path) -> io::Result<Option<u32>> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let mode = metadata.permissions().mode() & 0o7777;
-        if !metadata.is_file() || mode & 0o077 == 0 {
+        if mode_open_to_others(&metadata).is_none() {
             return Ok(None);
         }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(Some(mode))
+        restrict_unfollowed(&std::fs::canonicalize(path)?)
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         Ok(None)
     }
+}
+
+/// The mode of a regular file that group or others can access.
+#[cfg(unix)]
+fn mode_open_to_others(metadata: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = metadata.permissions().mode() & 0o7777;
+    (metadata.is_file() && mode & 0o077 != 0).then_some(mode)
+}
+
+/// [`restrict_private_file`] for the file at `path` itself: a link there
+/// is refused.
+#[cfg(unix)]
+fn restrict_unfollowed(path: &Path) -> io::Result<Option<u32>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let name = c_name(path.as_os_str().as_bytes())?;
+    let file = open_at(None, &name, flags).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a link took its place, which is not followed; no mode was changed",
+        ),
+        _ => e,
+    })?;
+    let Some(mode) = mode_open_to_others(&file.metadata()?) else {
+        return Ok(None);
+    };
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(Some(mode))
 }
 
 /// What [`open_private_create`] opens its file for.
@@ -1412,6 +1492,86 @@ mod tests {
         set_mode(&dir, 0o755);
         assert_eq!(restrict_private_file(&dir).unwrap(), None, "a directory");
         assert_eq!(mode(&dir), 0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link that took the place of the file to restrict: the file it
+    /// names keeps its mode.
+    #[test]
+    fn a_link_in_place_of_a_file_to_restrict_is_not_followed() {
+        let dir = tempdir("restrict-swapped");
+        let other = dir.join("other");
+        std::fs::write(&other, b"x").unwrap();
+        set_mode(&other, 0o644);
+        let path = dir.join("config.yml");
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+
+        let result = restrict_unfollowed(&path);
+
+        assert_eq!(mode(&other), 0o644, "restricted_through_a_link");
+        let error = result.expect_err("a link is refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A private file an operator links into the config directory is
+    /// restricted where it is, and the link is kept.
+    #[test]
+    fn a_linked_private_file_is_restricted_and_stays_linked() {
+        let dir = tempdir("restrict-linked");
+        let real = dir.join("real.yml");
+        std::fs::write(&real, b"x").unwrap();
+        set_mode(&real, 0o644);
+        let path = dir.join("config.yml");
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+
+        assert_eq!(restrict_private_file(&path).unwrap(), Some(0o644));
+
+        assert_eq!(mode(&real), 0o600);
+        assert_eq!(std::fs::read_link(&path).unwrap(), real);
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new private file is owner-only and replaces nothing: a file in its
+    /// place is kept, and a link naming nothing yet creates nothing.
+    #[test]
+    fn a_new_private_file_takes_no_place_already_taken() {
+        let dir = tempdir("create-new");
+        let path = dir.join("keys.yml");
+        create_private_file(&path)
+            .unwrap()
+            .write_all(b"one")
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let taken = create_private_file(&path).unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+
+        let elsewhere = dir.join("elsewhere");
+        let link = dir.join("config.yml");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let linked = create_private_file(&link).unwrap_err();
+        assert_eq!(linked.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!elsewhere.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run as root, a new private file in another user's directory is that
+    /// user's.
+    #[test]
+    fn a_new_private_file_of_roots_gets_its_directorys_owner() {
+        let dir = tempdir("create-new-owner");
+        if !running_as_root(&dir) {
+            println!("skipped: only root can give a file another owner");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::os::unix::fs::chown(&dir, Some(NOBODY), Some(NOBODY)).unwrap();
+        let path = dir.join("keys.yml");
+        drop(create_private_file(&path).unwrap());
+        assert_eq!(owner(&path), (NOBODY, NOBODY));
+        assert_eq!(mode(&path), 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
