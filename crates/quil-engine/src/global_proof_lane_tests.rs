@@ -328,6 +328,16 @@ fn flood(lane: &Arc<GlobalProofLane>, first: u16, count: usize) {
     }
 }
 
+/// Offer distinct digests until they evict pending O digest `x`.
+fn flood_out(lane: &Arc<GlobalProofLane>, x: &[u8; 32]) {
+    let mut offers: u16 = 0;
+    while lane.pending(x) && offers < 20_000 {
+        flood(lane, offers, 1);
+        offers += 1;
+    }
+    assert!(!lane.pending(x), "SETUP: evicted within {offers} offers");
+}
+
 /// T13: `SETTLE_ENTRIES` + 1 unverified offers, before and after a
 /// prover's message is accepted, neither cut its settlement margin nor
 /// leave it turned once its cached verdict is gone. Fails with "MARGIN
@@ -478,15 +488,7 @@ fn an_evicted_digest_offered_again_keeps_its_first_offer() {
     };
     assert_eq!(offer_x(), Offered::Queued, "T16 SETUP: queued");
     let first = lane.offered_of(&x).expect("T16 SETUP: pending");
-    let mut offers: u16 = 0;
-    while lane.pending(&x) && offers < 20_000 {
-        flood(&lane, offers, 1);
-        offers += 1;
-    }
-    assert!(
-        !lane.pending(&x),
-        "T16 SETUP: evicted within {offers} offers"
-    );
+    flood_out(&lane, &x);
     assert_eq!(offer_x(), Offered::Queued, "T16 SETUP: queued again");
     assert_eq!(
         lane.offered_of(&x),
@@ -501,6 +503,49 @@ fn an_evicted_digest_offered_again_keeps_its_first_offer() {
         "MARGIN RESTARTED: a verdict cached elsewhere is stamped from its offer again"
     );
     assert_eq!(count.load(Ordering::SeqCst), 0, "T16: never verified here");
+}
+
+/// T18: an O digest evicted by other offers and not offered again keeps
+/// the margin of its first offer when another path caches its verdict.
+/// Fails with "EVICTED RODE" when it rides at once.
+#[test]
+fn an_evicted_digest_not_offered_again_keeps_its_margin() {
+    let lane = GlobalProofLane::new(18, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    let x = key(60_000);
+    let offered = lane.offer(
+        x,
+        10,
+        1,
+        counting(&count, LaneVerdict::Accepted),
+        Sender::Other,
+    );
+    assert_eq!(offered, Offered::Queued, "T18 SETUP: queued");
+    let first = lane.offered_of(&x).expect("T18 SETUP: pending");
+    flood_out(&lane, &x);
+    let at = Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        lane.settlement(&x, at),
+        Settlement::Unsettled,
+        "EVICTED RODE: an evicted digest's cached verdict rode at once"
+    );
+    assert_eq!(
+        lane.stamp_of(&x),
+        Some((first, Some(at))),
+        "T18: stamped from its first offer, settled when first seen cached"
+    );
+    let rides = first + at.saturating_duration_since(first) * SETTLE_MARGIN;
+    assert_eq!(
+        lane.settlement(&x, rides - Duration::from_nanos(1)),
+        Settlement::Unsettled,
+        "EVICTED RODE: it rode inside its margin"
+    );
+    assert_eq!(
+        lane.settlement(&x, rides),
+        Settlement::Settled,
+        "T18: rides once its margin passed"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0, "T18: never verified here");
 }
 
 /// T17: busy waits that end, at any verdict, log no line per entry; the
