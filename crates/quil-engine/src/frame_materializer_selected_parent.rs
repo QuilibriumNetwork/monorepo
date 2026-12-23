@@ -1355,6 +1355,12 @@ impl GlobalParentExecutor {
         self
     }
 
+    /// Halve the aim of this executor's next proposals `halvings` times.
+    #[cfg(test)]
+    pub(crate) fn halve_trims(&self, halvings: u32) {
+        self.trim_halvings.store(halvings, Ordering::Relaxed);
+    }
+
     /// Have executing an ancestor report `parts` of its frame as applied,
     /// besides what its execution applied.
     #[cfg(test)]

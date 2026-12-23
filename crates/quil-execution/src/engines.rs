@@ -3811,6 +3811,61 @@ mod tests {
         }
     }
 
+    /// A leader's trial stops a bundle in its second step. The step takes that
+    /// for its own refusal and the bundle goes on, but nothing of it may stay:
+    /// the proposal leaves the bundle out.
+    #[test]
+    fn a_bundle_stopped_in_a_later_step_commits_none_of_its_steps() {
+        use crate::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
+        use quil_hypergraph::trial_limit::{TrialBudget, TrialLimit, TrialStop};
+        use quil_hypergraph::{testing::MemStore, HypergraphCrdt, Location};
+        use std::time::Duration;
+        let crdt = Arc::new(HypergraphCrdt::new(
+            Arc::new(MemStore::new()),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let second = Duration::from_secs(1);
+        let limit = Arc::new(TrialLimit::new(
+            TrialBudget {
+                bytes: 1 << 20,
+                writes: 1,
+                summed_bytes: 1 << 20,
+                summed_writes: 1,
+                write_bytes: 0,
+                time: second,
+                late: second,
+                end: second,
+            },
+            Arc::new(|| Duration::ZERO),
+        ));
+        crdt.limit_trial(limit.clone());
+        let state = HypergraphState::new(crdt.clone());
+        let va = vertex_adds_discriminator().unwrap();
+        limit.begin_message().unwrap();
+        state
+            .set(&[7; 32], &[8; 32], &va, 1, b"first step".to_vec())
+            .unwrap();
+        let checkpoint = state.changeset_len();
+        let stopped = state
+            .set(&[7; 32], &[9; 32], &va, 1, b"second step".to_vec())
+            .unwrap_err();
+        finish_global_step(&state, checkpoint, 1, &[], 0, stopped)
+            .expect("the step takes the stop for its own refusal");
+        let published = publish_execution_changes(Some(&state), 0);
+        eprintln!("REACH stopped bundle published {published:?}");
+        assert_eq!(limit.messages()[0].stop, Some(TrialStop::Writes));
+        assert!(
+            published.is_err_and(|error| !error.is_execution_unavailable()),
+            "STOPPED-COMMIT: the earlier steps of a stopped bundle were let stay"
+        );
+        assert_eq!(state.changeset_len(), 0);
+        let first = Location {
+            app_address: [7; 32],
+            data_address: [8; 32],
+        };
+        assert_eq!(crdt.get_vertex_data_checked(&first).unwrap(), None);
+    }
+
     /// Records the messages of the info events it sees.
     #[derive(Clone, Default)]
     struct InfoLines(Arc<std::sync::Mutex<Vec<String>>>);
