@@ -166,7 +166,8 @@ pub struct GlobalObservation {
     /// none, `u64::MAX` when the network sets no frame.
     pub shields_from: Option<(u64, u64)>,
     /// Whether a GLOBAL state sync has installed some of its chunks but not
-    /// the last; `None` when that could not be read.
+    /// the last; `None` when that could not be read, which leaves the
+    /// latest read standing for [`OBSERVATION_GAP_MS`].
     pub sync_installing: Option<bool>,
 }
 
@@ -628,6 +629,10 @@ pub struct HealthRegistry {
     committed_seen_ms: u64,
     global: GlobalObservation,
     global_seen_ms: u64,
+    /// The latest readable [`GlobalObservation::sync_installing`] and when
+    /// it was read.
+    sync_installing: bool,
+    sync_seen_ms: u64,
     global_head: Option<GlobalTrack>,
     allocations: Vec<AllocationObservation>,
     allocations_seen_ms: u64,
@@ -900,6 +905,16 @@ impl HealthRegistry {
 
     /// Record this node's GLOBAL position and settings.
     pub fn observe_global(&mut self, global: GlobalObservation, now_ms: u64) {
+        if let Some(installing) = global.sync_installing {
+            // Nothing tells whether an install read before a gap is this
+            // one, so its pending start does not date it.
+            if fresh_at(self.sync_seen_ms, now_ms) == 0 {
+                self.unraised_since
+                    .remove(&(ConditionKind::GlobalStateSyncInstalling as i32));
+            }
+            self.sync_installing = installing;
+            self.sync_seen_ms = now_ms;
+        }
         self.global = global;
         self.global_seen_ms = now_ms;
     }
@@ -935,14 +950,15 @@ impl HealthRegistry {
                 ..Default::default()
             };
 
+        // By its latest read while that is fresh: a failed read tells
+        // nothing of the install.
         let kind = ConditionKind::GlobalStateSyncInstalling;
-        let installing = g.sync_installing == Some(true);
         let sync = judged(
             kind,
-            observed(g.sync_installing.is_some()),
+            fresh_at(self.sync_seen_ms, now_ms),
             true,
             0,
-            installing.then(|| wait(0, 0, kind)),
+            self.sync_installing.then(|| wait(0, 0, kind)),
         );
 
         let kind = ConditionKind::ProverOpsWaitForEpoch;
@@ -1856,6 +1872,7 @@ impl HealthRegistry {
             mut shards,
             affected,
             tracked,
+            observed_unix_ms,
             threshold,
             wait,
             global,
@@ -1875,8 +1892,8 @@ impl HealthRegistry {
             affected + shards.len() as u32
         };
         if affected == 0 {
-            // Only an observed end resets a pending start: an unreadable
-            // sample tells nothing.
+            // An observed end resets a pending start; without observations
+            // the next read does (`observe_global`).
             if tracked > 0 {
                 self.unraised_since.remove(&key);
             }
@@ -1956,14 +1973,16 @@ impl HealthRegistry {
             return None;
         }
         // A routine wait is raised only once it overruns, dated from its
-        // start.
-        let since_ms = if RAISED_ON_OVERRUN.contains(&kind) {
-            *self.unraised_since.entry(key).or_insert(now_ms)
+        // start and counted up to its latest observation: past that it may
+        // have ended.
+        let (since_ms, until_ms) = if RAISED_ON_OVERRUN.contains(&kind) {
+            let since_ms = *self.unraised_since.entry(key).or_insert(now_ms);
+            (since_ms, observed_unix_ms)
         } else {
-            now_ms
+            (now_ms, now_ms)
         };
         let overran =
-            expected_ms(kind).is_some_and(|expected| now_ms.saturating_sub(since_ms) >= expected);
+            expected_ms(kind).is_some_and(|expected| until_ms.saturating_sub(since_ms) >= expected);
         if RAISED_ON_OVERRUN.contains(&kind) {
             if !overran {
                 return None;
@@ -3503,8 +3522,9 @@ pub(crate) mod tests {
     }
 
     /// An unreadable sync state tells nothing of the install: only an
-    /// observed end resets its pending start, so an install read between
-    /// failed reads is still raised once it overran, dated from its start.
+    /// observed end or a gap in the reads resets its pending start, so an
+    /// install read between failed reads is still raised once it overran,
+    /// dated from its start.
     #[test]
     fn an_unreadable_sync_sample_keeps_the_install_start() {
         let kind = ConditionKind::GlobalStateSyncInstalling;
