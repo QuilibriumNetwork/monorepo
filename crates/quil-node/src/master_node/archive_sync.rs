@@ -2271,11 +2271,30 @@ async fn run_state_jump(
             }
             let mut client = match quil_rpc::ArchiveClient::connect_mtls(&addr, &seed).await {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(e) if e.is_own_endpoint() => {
+                    pool.mark_own(&addr).await;
+                    continue;
+                }
+                Err(e) => {
+                    pool.note_unanswered(&addr, Some(&e));
+                    continue;
+                }
             };
             let head = match client.get_global_frame(0).await {
-                Ok(f) => f,
-                Err(_) => continue,
+                Ok(f) => {
+                    pool.note_answered(&addr);
+                    f
+                }
+                Err(quil_rpc::ArchiveClientError::Rpc(s))
+                    if s.message().contains("not currently syncable") =>
+                {
+                    pool.note_answered(&addr);
+                    continue;
+                }
+                Err(e) => {
+                    pool.note_unanswered(&addr, Some(&e));
+                    continue;
+                }
             };
             let hdr = match head.header.as_ref() {
                 Some(h) => h.clone(),
