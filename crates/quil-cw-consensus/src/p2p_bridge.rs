@@ -14,6 +14,7 @@
 //! So the mTLS transport, committee endpoint map, and connection reuse stay in
 //! the node (DirectGlobalConsensusPublisher); this is just the trait shim.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -127,6 +128,16 @@ impl<P: PublicKey> CheckedSender for ChannelCheckedSender<P> {
 #[derive(Debug)]
 pub struct ChannelReceiver<P> {
     rx: mpsc::UnboundedReceiver<Message<P>>,
+    channel: u64,
+    watch: Option<Arc<InputsWatch>>,
+}
+
+impl<P> ChannelReceiver<P> {
+    /// Report this channel's close through `watch` ([`InputsWatch`]).
+    pub(crate) fn watched(mut self, watch: Arc<InputsWatch>) -> Self {
+        self.watch = Some(watch);
+        self
+    }
 }
 
 impl<P: PublicKey> Receiver for ChannelReceiver<P> {
@@ -134,7 +145,50 @@ impl<P: PublicKey> Receiver for ChannelReceiver<P> {
     type PublicKey = P;
 
     async fn recv(&mut self) -> Result<Message<P>, Self::Error> {
-        self.rx.recv().await.ok_or(Closed)
+        let message = self.rx.recv().await;
+        if message.is_none() {
+            if let Some(watch) = &self.watch {
+                watch.closed(self.channel);
+            }
+        }
+        message.ok_or(Closed)
+    }
+}
+
+/// How a consensus host's input channels tell a requested stop from an
+/// unexpected close. Their owner closes them only after setting the host's
+/// stop flag, so a close then is routine and logged nowhere (the engine's
+/// resolver logs its own `receiver closed`, which the node's log outputs
+/// drop). A close without that request is the owner's defect: the engine
+/// stops on it, so it is warned once per host, naming the engine.
+#[derive(Debug)]
+pub(crate) struct InputsWatch {
+    stop: Arc<AtomicBool>,
+    partition: String,
+    reported: AtomicBool,
+}
+
+impl InputsWatch {
+    pub(crate) fn new(stop: Arc<AtomicBool>, partition: String) -> Arc<Self> {
+        Arc::new(Self {
+            stop,
+            partition,
+            reported: AtomicBool::new(false),
+        })
+    }
+
+    fn closed(&self, channel: u64) {
+        if self.stop.load(Ordering::Acquire) || self.reported.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        tracing::warn!(
+            partition = %self.partition,
+            channel,
+            scope = "local",
+            action = "report",
+            "consensus engine's inputs closed without a stop request, so the engine stops; \
+             its owner must stop it before dropping its inputs: report this line"
+        );
     }
 }
 
@@ -161,7 +215,11 @@ pub fn build_channel<P: PublicKey>(
             out,
             echo: None,
         },
-        receiver: ChannelReceiver { rx },
+        receiver: ChannelReceiver {
+            rx,
+            channel,
+            watch: None,
+        },
         inbound_tx,
     }
 }
@@ -278,5 +336,83 @@ mod tests {
         let (from, buf) = futures::executor::block_on(ch.receiver.recv()).expect("recv");
         assert_eq!(from, me);
         assert_eq!(buf.as_ref(), b"nullify");
+    }
+
+    /// Warnings and errors logged on this thread while `f` runs.
+    fn alarms(f: impl FnOnce()) -> String {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let output = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::WARN)
+            .with(output);
+        tracing::subscriber::with_default(subscriber, f);
+        let text = lines.0.lock().unwrap().clone();
+        String::from_utf8(text).unwrap()
+    }
+
+    /// A host's three input channels, watched as a host watches them,
+    /// closed by their owner with the stop flag at `stop`: what each
+    /// receiver then logs.
+    fn close_inputs(stop: bool) -> String {
+        let watch = InputsWatch::new(Arc::new(AtomicBool::new(stop)), "app-00".to_string());
+        let peers: Arc<[FalconPublicKey]> = Arc::from(vec![pk()]);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let mut receivers: Vec<_> = (0..3)
+            .map(|channel| {
+                let P2pChannel {
+                    receiver,
+                    inbound_tx,
+                    ..
+                } = build_channel(channel, peers.clone(), out_tx.clone());
+                drop(inbound_tx);
+                receiver.watched(watch.clone())
+            })
+            .collect();
+        alarms(|| {
+            for receiver in &mut receivers {
+                assert!(futures::executor::block_on(receiver.recv()).is_err());
+            }
+        })
+    }
+
+    /// The owner closes a host's inputs once it has asked the host to
+    /// stop: that close is routine and logs no warning or error.
+    #[test]
+    fn inputs_closed_on_a_requested_stop_log_no_alarm() {
+        let text = close_inputs(true);
+        assert!(text.is_empty(), "a requested stop logged an alarm: {text}");
+    }
+
+    /// Inputs closed without a stop request stop the engine: one warning,
+    /// whichever channel sees it first, naming the engine and the action.
+    #[test]
+    fn inputs_closed_without_a_stop_warn_once_with_scope_and_action() {
+        let text = close_inputs(false);
+        assert_eq!(text.lines().count(), 1, "one warning per host: {text}");
+        for wanted in [
+            "WARN",
+            "without a stop request",
+            "app-00",
+            "scope",
+            "local",
+            "action",
+            "report",
+        ] {
+            assert!(text.contains(wanted), "no {wanted:?} in {text}");
+        }
     }
 }

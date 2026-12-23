@@ -45,6 +45,8 @@ futures = "0.3"
 hex = "0.4"
 # Paused time (`start_paused`) for the host's stop-poll test.
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+# Captures the input channels' close warning (p2p_bridge tests).
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [lints]
 workspace = true
