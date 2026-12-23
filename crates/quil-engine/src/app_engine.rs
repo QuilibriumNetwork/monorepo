@@ -4673,21 +4673,24 @@ impl StorageEpochCheck {
         };
         // How the seal of the epoch just begun ended, once per seat: at once
         // when sealed, else once the view has had time to show a late seal
-        // (`seal_report::CONCLUDE_HOLD`).
+        // (`seal_report::conclude_hold`).
         if hash_storage_proofs_at(current) {
             let now = std::time::Instant::now();
             let ended = slot(current);
-            let view = ended.as_ref().map(|slot| crate::seal_report::SlotView {
-                sealed_at: slot.sealed_at,
-                has_leaves: !slot.leaves.is_empty(),
-                registered_at: slot.registered_at,
-            });
+            let view_of =
+                |slot: &quil_types::consensus::StorageSeatSlot| crate::seal_report::SlotView {
+                    sealed_at: slot.sealed_at,
+                    has_leaves: !slot.leaves.is_empty(),
+                    registered_at: slot.registered_at,
+                };
+            let view = ended.as_ref().map(view_of);
             if crate::seal_report::due(shard, current, global_frame_number, view.as_ref(), now) {
                 crate::seal_report::conclude(
                     shard,
                     current,
                     global_frame_number,
                     view,
+                    slot(seal_epoch).as_ref().map(view_of),
                     own_seat,
                     ended.as_ref().is_some_and(|slot| {
                         crate::storage_epoch_batch::seal_unprovable(
@@ -26043,6 +26046,53 @@ mod tests {
             "a seat still unsealed when the hold ends is concluded"
         );
         println!("seal-report reached: app engine concluded at the hold's end");
+    }
+
+    /// The engine's own seat, with no registration for the epoch, is said
+    /// to earn nothing in it, once; registered for the next epoch, it can
+    /// earn there though this one's line comes past the renewal's grace.
+    #[tokio::test]
+    async fn a_seat_that_earns_nothing_is_said_with_the_next_epoch_it_can_earn_in() {
+        use quil_types::consensus::{self as rules, epoch_start_frame, StorageSeatSlot};
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        rules::set_hash_storage_proof_epoch_for_thread(Some(0));
+        rules::set_sealed_storage_epoch_for_thread(Some(0));
+        rules::set_seal_gate_recovery_epoch_for_thread(Some(0));
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut engine, _handle, _events) = test_engine(registry.clone());
+        engine.coverage_publish = Some(Arc::new(|_: Vec<u8>| {}));
+        engine.kv_db = Some(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        engine.storage_epoch_check_inline = true;
+        let late = crate::app_shard_metadata::renewal_grace_frame(8) + 1;
+        registry.set_storage_seat_slot(
+            &[1; 32],
+            &engine.filter,
+            StorageSeatSlot {
+                epoch: 8,
+                leaves: vec![vec![0]],
+                registered_at: epoch_start_frame(7) + 20,
+                sealed_at: Some(epoch_start_frame(7) + 30),
+                frames: 0,
+                accumulator: [0; 32],
+                chained: Vec::new(),
+                open: true,
+            },
+        );
+        receive_global_frame(&mut engine, late);
+        skew_seal_clock(crate::seal_report::CONCLUDE_HOLD);
+        receive_global_frame(&mut engine, late + 1);
+        receive_global_frame(&mut engine, late + 2);
+        let lines = seal_lines(&logs);
+        rules::set_seal_gate_recovery_epoch_for_thread(None);
+        rules::set_sealed_storage_epoch_for_thread(None);
+        rules::set_hash_storage_proof_epoch_for_thread(None);
+        assert_eq!(lines.len(), 1, "one line: {lines:?}");
+        assert!(
+            lines[0].contains("earns_nothing=\"not registered\"")
+                && lines[0].contains("next_epoch=8 "),
+            "next_registration_not_read: {}",
+            lines[0]
+        );
     }
 
     /// GLOBAL frames past an epoch's first, received at once as from a

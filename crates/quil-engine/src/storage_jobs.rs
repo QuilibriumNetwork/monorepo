@@ -2051,7 +2051,6 @@ struct Look {
 struct SealWait<'a> {
     seal: &'a SealName,
     bytes: u64,
-    noted: Instant,
     /// [`State::looks_taken`] when last noted: later looks are new.
     seen: u64,
     /// The [`binding_limit`] it has waited under since it was last noted.
@@ -2071,7 +2070,6 @@ impl<'a> SealWait<'a> {
         let mut wait = Self {
             seal,
             bytes,
-            noted: Instant::now(),
             seen: entered,
             limit,
         };
@@ -2080,8 +2078,8 @@ impl<'a> SealWait<'a> {
         wait
     }
 
-    /// It waited on: the time since its last note, and the latest look
-    /// taken since, whoever took it, by whether it found the reservations
+    /// It waited on: the latest look taken since its last note, whoever
+    /// took it, by whether it found the reservations
     /// held plus this one over the jobs' share. Looks it shares with
     /// earlier notes do not count again.
     fn look(&mut self, state: &State) {
@@ -2094,16 +2092,14 @@ impl<'a> SealWait<'a> {
         self.note(crate::seal_report::WaitNote::Looked(over));
     }
 
-    fn note(&mut self, note: crate::seal_report::WaitNote) {
-        let now = Instant::now();
+    fn note(&self, note: crate::seal_report::WaitNote) {
         crate::seal_report::note_memory_wait(
             &self.seal.filter,
             self.seal.epoch,
             note,
             self.limit,
-            now.saturating_duration_since(self.noted),
+            Instant::now(),
         );
-        self.noted = now;
     }
 }
 
@@ -2683,8 +2679,12 @@ impl Admission {
             // The verifier's wait ends on time, not only at its next
             // reservation.
             self.verifier_wait_lapsed(&mut state, Instant::now());
+            // Another waiter's pass may have granted this one: the look that
+            // did is no look it waited on.
             if let Some(wait) = &mut seal_wait {
-                wait.look(&state);
+                if !state.granted.contains(&ticket) {
+                    wait.look(&state);
+                }
             }
             if gone {
                 self.leave(state, ticket, urgency, bytes, started);
@@ -5585,6 +5585,41 @@ mod tests {
             );
         }
         println!("seal-share reached");
+    }
+
+    /// Two seals wait side by side for one job's memory. Its end lets the
+    /// pass of whichever wakes first grant both, so the other wakes granted:
+    /// the look that granted it is not one it waited on within the share.
+    #[test]
+    fn the_look_that_grants_a_waiting_seal_is_not_counted() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        // A share of 6 GiB: 5 held plus 2 asked exceed it, 2 and 2 fit it.
+        let (admission, _memory) = admission(3, 8 * GIB);
+        let holder = hold(admission, 5 * GIB);
+        assert!(granted(&holder), "the job holds its memory");
+        let filters = [[0x53u8, 0x01], [0x53, 0x02]];
+        let waiters = filters.map(|filter| {
+            let logs = logs.clone();
+            std::thread::spawn(move || {
+                let _logging = logs.install();
+                let _seal = name_seal(&filter, 9);
+                drop(admission.reserve(2 * GIB));
+            })
+        });
+        until_waiting(admission, 2);
+        drop(holder.release);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        for filter in filters {
+            let wait = crate::seal_report::memory_wait(&filter, 9).unwrap();
+            assert_eq!((wait.waits, wait.open), (1, 0), "{wait:?}");
+            assert!(
+                wait.within_share_looks == 0 && wait.over_share_looks > 0,
+                "granting_look_counted: {wait:?}"
+            );
+        }
+        println!("seal-grant reached");
     }
 
     /// Before persistent storage holds, a host of many slots and ample

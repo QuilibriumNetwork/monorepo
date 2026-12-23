@@ -10,18 +10,20 @@
 //! ([`note_disk_short`]); the engines note the GLOBAL frames that
 //! show this process is live ([`note_live`], [`note_head`]) and the
 //! seat's engine concludes the epoch once ([`due`], [`conclude`]): at
-//! once for a sealed registration, else [`CONCLUDE_HOLD`] after this
+//! once for a sealed registration, else [`conclude_hold`] after this
 //! process first checked a frame past the epoch's first, re-reading the
 //! slot on each frame checked, as a seal sent late in the window reaches
 //! this node's view only with a later registry pull. Notes live in the
 //! process: one started after the seal's send window opened says so
-//! instead of guessing.
+//! instead of guessing. A held seat that earns nothing in the epoch
+//! ([`Seat::earns_in`]) is warned of on the same line ([`Loss`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use quil_execution::global_intrinsic::storage_seat::{Seat, SeatSlot};
 use tracing::{info, warn};
 
 /// Why a registration did not seal.
@@ -132,8 +134,8 @@ impl Reason {
             }
             Reason::MemoryWait => {
                 "the 'storage job waits to start' lines naming this seal_epoch and filter: the \
-                 seal's job waited memory_wait_secs to start (summed over its reservations, side \
-                 by side ones each; memory_waits_open those still waiting), all but \
+                 seal's job waited memory_wait_secs to start (reservations waiting side by side \
+                 count once; memory_waits_open those still waiting), all but \
                  job_slot_wait_secs of it for memory, and sent no seal in its window; \
                  memory_over_share_looks counts looks at this host's memory at \
                  which the jobs' reservations plus the request exceeded the jobs' share, \
@@ -142,13 +144,32 @@ impl Reason {
             }
             Reason::SlotWait => {
                 "the 'storage job waits to start' lines naming this seal_epoch and filter: the \
-                 seal's job waited memory_wait_secs to start (summed over its reservations, side \
-                 by side ones each; memory_waits_open those still waiting), job_slot_wait_secs of \
+                 seal's job waited memory_wait_secs to start (reservations waiting side by side \
+                 count once; memory_waits_open those still waiting), job_slot_wait_secs of \
                  it with every storage job slot in use, and sent no seal in its window; if it \
                  repeats, check the CPUs the node may use (a slot each, less the \
                  master's) and its other storage jobs"
             }
             Reason::Other => "the 'storage seal part not prepared' warnings for the error",
+        }
+    }
+
+    /// Whether the next registration can seal without the operator doing
+    /// anything, so [`Self::check`] matters only if it repeats.
+    fn waits(self) -> bool {
+        match self {
+            Reason::CertificationPending
+            | Reason::SlotsOccupied
+            | Reason::LabelNotRetained
+            | Reason::SealedLate
+            | Reason::Restarted => true,
+            Reason::DiskShort
+            | Reason::NotRegistered
+            | Reason::WindowClosed
+            | Reason::Undelivered
+            | Reason::MemoryWait
+            | Reason::SlotWait
+            | Reason::Other => false,
         }
     }
 }
@@ -212,6 +233,66 @@ impl SlotView {
 /// 600 s never concludes that epoch, as the engines ask only the current
 /// epoch, so no line is written for it.
 pub const CONCLUDE_HOLD: Duration = Duration::from_secs(600);
+
+/// [`CONCLUDE_HOLD`], or half an epoch at the network's frame interval if
+/// that is shorter: a local network's epoch can end within the full hold,
+/// and no line would ever say that its seat went unsealed.
+pub fn conclude_hold() -> Duration {
+    let millis = quil_types::consensus::epoch_length_frames()
+        .saturating_mul(quil_types::consensus::ideal_frame_time_ms());
+    CONCLUDE_HOLD.min(Duration::from_millis(millis / 2))
+}
+
+/// Why a held seat earns nothing in an epoch, and when it can again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loss {
+    pub why: &'static str,
+    /// The first epoch it can still earn in.
+    pub next_epoch: u64,
+}
+
+impl Loss {
+    /// The loss of the seat on `filter` in `epoch`, read at GLOBAL `frame`
+    /// from GLOBAL's registrations for it (`slot`) and for the epoch after
+    /// (`next`); `None` when the seat earns there, as every seat does until
+    /// the rule is active ([`Seat::earns_in`]).
+    fn of(
+        filter: &[u8],
+        epoch: u64,
+        frame: u64,
+        slot: Option<&SlotView>,
+        next: Option<&SlotView>,
+    ) -> Option<Self> {
+        use crate::app_shard_metadata::renewal_grace_frame;
+        let registered = slot.filter(|slot| slot.has_leaves);
+        let mut seat = Seat::new([0; 32], filter.to_vec());
+        // The rule reads whether there are leaves, not which.
+        seat.slots.extend(registered.map(|slot| SeatSlot {
+            epoch,
+            leaves: vec![Vec::new()],
+            registered_at: slot.registered_at,
+            sealed_at: slot.sealed_at,
+            ..Default::default()
+        }));
+        if seat.earns_in(epoch) {
+            return None;
+        }
+        let why = match registered {
+            None => "not registered",
+            Some(slot) if slot.registered_at > renewal_grace_frame(epoch) => "registered late",
+            Some(slot) if slot.sealed_at.is_some() => "sealed late",
+            Some(_) => "not sealed",
+        };
+        // Past the grace, a seat not yet registered for the next epoch
+        // renews without a registration.
+        let next_open =
+            next.is_some_and(|slot| slot.has_leaves) || frame <= renewal_grace_frame(epoch + 1);
+        Some(Self {
+            why,
+            next_epoch: epoch + if next_open { 1 } else { 2 },
+        })
+    }
+}
 
 /// The most of a refusal's error a line carries.
 const ERROR_CHARS: usize = 200;
@@ -326,18 +407,21 @@ pub struct MemoryWait {
     pub waits: u32,
     /// Waits begun and not yet granted or left.
     pub open: u32,
-    /// Summed over its reservations, side by side ones each.
+    /// The time any of its reservations waited: side by side ones count
+    /// once.
     pub waited: Duration,
     /// Of [`Self::waited`], with every job slot held; the rest waited for
     /// memory, or behind a job that did (`storage_jobs::binding_limit`).
     pub slot_waited: Duration,
     /// Whether every job slot was held when last noted.
     pub slots_bound: bool,
+    /// When last noted: [`Self::waited`] counts up to it.
+    noted: Option<Instant>,
     pub within_share_looks: u64,
     pub over_share_looks: u64,
 }
 
-/// The least wait for memory, summed, that names memory as why a seal was
+/// The least time waited for memory that names memory as why a seal was
 /// not attempted ([`Reason::MemoryWait`]): one GLOBAL frame (18.9 s
 /// measured, as [`CONCLUDE_HOLD`]) rounded up to the admission's looks
 /// (`storage_jobs::RECHECK`, 5 s). A shorter wait put the seal's send off
@@ -420,18 +504,26 @@ impl Notes {
         self.published.insert((filter.to_vec(), epoch));
     }
 
-    /// The seal job for `filter`'s registration of `epoch` waited
-    /// `waited` more under `limit` (`storage_jobs::binding_limit`), as
-    /// `note` says ([`MemoryWait`]).
+    /// A reservation of the seal job for `filter`'s registration of `epoch`
+    /// waits under `limit` (`storage_jobs::binding_limit`) at `now`, as
+    /// `note` says ([`MemoryWait`]). The time since the job's last note
+    /// counts, once, if any of its reservations waited through it.
     pub fn note_memory_wait(
         &mut self,
         filter: &[u8],
         epoch: u64,
         note: WaitNote,
         limit: &'static str,
-        waited: Duration,
+        now: Instant,
     ) {
         let wait = self.memory.entry((filter.to_vec(), epoch)).or_default();
+        // Side by side reservations read their clocks before the lock.
+        let last = wait.noted.map_or(now, |last| last.max(now));
+        let waited = match wait.noted {
+            Some(noted) if wait.open > 0 => last.saturating_duration_since(noted),
+            _ => Duration::ZERO,
+        };
+        wait.noted = Some(last);
         wait.waited = wait.waited.saturating_add(waited);
         wait.slots_bound = limit == crate::storage_jobs::JOB_SLOTS;
         if wait.slots_bound {
@@ -476,7 +568,7 @@ impl Notes {
 
     /// Whether `filter`'s seat in `epoch` concludes at GLOBAL `frame`,
     /// checked at `now`: not yet concluded, and its registration `slot`
-    /// sealed in this node's view or the hold over: [`CONCLUDE_HOLD`]
+    /// sealed in this node's view or the hold over: [`conclude_hold`]
     /// since this process first checked a frame past `window_end`, the
     /// epoch's first frame, on any path. That first check is noted here;
     /// a frame at or before `window_end` starts no hold.
@@ -498,7 +590,7 @@ impl Notes {
         let held_out = self
             .past_end
             .get(&epoch)
-            .is_some_and(|since| now.saturating_duration_since(*since) >= CONCLUDE_HOLD);
+            .is_some_and(|since| now.saturating_duration_since(*since) >= conclude_hold());
         !self.concluded.contains(&(filter.to_vec(), epoch)) && (SlotView::sealed(slot) || held_out)
     }
 
@@ -623,16 +715,16 @@ pub enum WaitNote {
     Ended,
 }
 
-/// The seal job for `filter`'s registration of `epoch` waited for memory
-/// ([`Notes::note_memory_wait`]).
+/// A reservation of the seal job for `filter`'s registration of `epoch`
+/// waits for memory at `now` ([`Notes::note_memory_wait`]).
 pub fn note_memory_wait(
     filter: &[u8],
     epoch: u64,
     note: WaitNote,
     limit: &'static str,
-    waited: Duration,
+    now: Instant,
 ) {
-    notes().note_memory_wait(filter, epoch, note, limit, waited);
+    notes().note_memory_wait(filter, epoch, note, limit, now);
 }
 
 /// The memory waits noted for `filter`'s seal of `epoch`, not yet
@@ -681,12 +773,16 @@ fn skewed(now: Instant) -> Instant {
 
 /// Log, once per seat and epoch, how the seat's seal for `epoch` ended,
 /// when due at GLOBAL `frame` and `now`. A seal for `epoch` is sent while
-/// its previous epoch runs.
+/// its previous epoch runs. A held seat that earns nothing in `epoch` is
+/// warned of with its [`Loss`]; `next` is its registration for the epoch
+/// after.
+#[allow(clippy::too_many_arguments)] // each a distinct input of the one line
 pub fn conclude(
     filter: &[u8],
     epoch: u64,
     frame: u64,
     slot: Option<SlotView>,
+    next: Option<SlotView>,
     held: bool,
     unprovable: bool,
     now: Instant,
@@ -702,7 +798,20 @@ pub fn conclude(
         line.outcome.name(),
         line.reason.map_or("none", Reason::name),
     );
-    if line.warns() {
+    let loss = Loss::of(filter, epoch, frame, slot.as_ref(), next.as_ref()).filter(|_| line.held);
+    if let Some(loss) = loss {
+        let operator = if line.reason.is_some_and(Reason::waits) {
+            "wait"
+        } else {
+            "act"
+        };
+        warn!(epoch, outcome, reason, earns_nothing = loss.why, next_epoch = loss.next_epoch, operator, seal = %line,
+            "storage seal: a held seat begins its epoch without a timely sealed registration, so it earns \
+             nothing in `epoch`, for the reason `earns_nothing` gives (registered late: GLOBAL recorded the \
+             registration after the renewal's grace; sealed late: the seal landed after the epoch began); \
+             `next_epoch` is the first it can earn in. operator=act: check what the line names now; \
+             operator=wait: the next registration can seal by itself, check only if this repeats");
+    } else if line.warns() {
         warn!(epoch, outcome, reason, seal = %line,
             "storage seal: a held seat begins its epoch without a timely sealed registration, so its frames \
              commit no openings root and it forgoes the epoch's storage reward; check what the line names");
@@ -990,32 +1099,19 @@ mod tests {
     fn a_seal_that_waited_for_memory_names_the_wait() {
         use WaitNote::{Began, Ended, Looked};
         let mut notes = watching(550);
-        notes.note_memory_wait(&[0xab], 7, Began, "memory", Duration::ZERO);
-        notes.note_memory_wait(
-            &[0xab],
-            7,
-            Looked(Some(false)),
-            "memory",
-            Duration::from_secs(5),
-        );
-        notes.note_memory_wait(
-            &[0xab],
-            7,
-            Looked(Some(true)),
-            "memory",
-            Duration::from_secs(5),
-        );
-        notes.note_memory_wait(&[0xab], 7, Ended, "memory", Duration::ZERO);
-        notes.note_memory_wait(&[0xab], 7, Began, "memory", Duration::ZERO);
-        notes.note_memory_wait(
-            &[0xab],
-            7,
-            Looked(Some(true)),
-            "memory",
-            Duration::from_secs(10),
-        );
-        notes.note_memory_wait(&[0xab], 7, Looked(None), "memory", Duration::from_secs(5));
-        notes.note_memory_wait(&[0xab], 7, Ended, "memory", Duration::ZERO);
+        // The 100 s between the two waits count for neither.
+        for (note, secs) in [
+            (Began, 0),
+            (Looked(Some(false)), 5),
+            (Looked(Some(true)), 10),
+            (Ended, 10),
+            (Began, 110),
+            (Looked(Some(true)), 120),
+            (Looked(None), 125),
+            (Ended, 125),
+        ] {
+            notes.note_memory_wait(&[0xab], 7, note, "memory", at(secs));
+        }
         let line = notes.ended(&[0xab], Some(UNSEALED), true).unwrap();
         assert_eq!(
             (line.outcome, line.reason),
@@ -1039,15 +1135,15 @@ mod tests {
             line.check()
         );
         // Another epoch's wait is not this one's.
-        notes.note_memory_wait(&[0xcd], 8, Began, "memory", Duration::ZERO);
+        notes.note_memory_wait(&[0xcd], 8, Began, "memory", at(0));
         let line = notes.ended(&[0xcd], Some(UNSEALED), true).unwrap();
         assert_eq!(
             (line.reason, line.memory),
             (Some(Reason::Other), None),
             "{line}"
         );
-        notes.note_memory_wait(&[0xef], 7, Began, "memory", Duration::from_secs(3));
-        notes.note_memory_wait(&[0xef], 7, Looked(Some(true)), "memory", Duration::ZERO);
+        notes.note_memory_wait(&[0xef], 7, Began, "memory", at(0));
+        notes.note_memory_wait(&[0xef], 7, Looked(Some(true)), "memory", at(3));
         notes.note_refusal(&[0xef], 7, &window_closed(5));
         let line = notes.ended(&[0xef], Some(UNSEALED), true).unwrap();
         assert_eq!(
@@ -1066,15 +1162,9 @@ mod tests {
     fn a_short_ended_memory_wait_does_not_name_memory() {
         use WaitNote::{Began, Ended, Looked};
         let mut notes = watching(550);
-        notes.note_memory_wait(&[0xab], 7, Began, "memory", Duration::ZERO);
-        notes.note_memory_wait(
-            &[0xab],
-            7,
-            Looked(Some(true)),
-            "memory",
-            Duration::from_secs(5),
-        );
-        notes.note_memory_wait(&[0xab], 7, Ended, "memory", Duration::ZERO);
+        notes.note_memory_wait(&[0xab], 7, Began, "memory", at(0));
+        notes.note_memory_wait(&[0xab], 7, Looked(Some(true)), "memory", at(5));
+        notes.note_memory_wait(&[0xab], 7, Ended, "memory", at(5));
         let line = notes.ended(&[0xab], Some(UNSEALED), true).unwrap();
         assert_eq!(
             (line.outcome, line.reason, line.memory.map(|m| m.waited)),
@@ -1086,8 +1176,8 @@ mod tests {
             "short_wait_named_memory: {line}"
         );
         assert!(line.to_string().contains(" memory_wait_secs=5 "), "{line}");
-        notes.note_memory_wait(&[0xcd], 7, Began, "memory", Duration::ZERO);
-        notes.note_memory_wait(&[0xcd], 7, Looked(None), "memory", Duration::from_secs(1));
+        notes.note_memory_wait(&[0xcd], 7, Began, "memory", at(0));
+        notes.note_memory_wait(&[0xcd], 7, Looked(None), "memory", at(1));
         let line = notes.ended(&[0xcd], Some(UNSEALED), true).unwrap();
         assert_eq!(
             line.reason,
@@ -1097,18 +1187,158 @@ mod tests {
         assert!(line.to_string().contains(" memory_waits_open=1 "), "{line}");
     }
 
+    /// `secs` after [`t0`].
+    fn at(secs: u64) -> Instant {
+        t0() + Duration::from_secs(secs)
+    }
+
+    /// Four reservations of a seal's job wait 5 s each. Side by side they
+    /// put its send off by 5 s, which names no memory; in a row, by 20 s.
+    #[test]
+    fn side_by_side_waits_count_once() {
+        use WaitNote::{Began, Ended};
+        for (apart, waited, reason) in [(0, 5, Reason::Other), (5, 20, Reason::MemoryWait)] {
+            let mut notes = watching(550);
+            let mut steps: Vec<_> = (0..4)
+                .flat_map(|n| [(n * apart, Began), (n * apart + 5, Ended)])
+                .collect();
+            // In a row, one ends as the next begins.
+            steps.sort_by_key(|(secs, _)| *secs);
+            for (secs, note) in steps {
+                notes.note_memory_wait(&[0xab], 7, note, "memory", at(secs));
+            }
+            let line = notes.ended(&[0xab], Some(UNSEALED), true).unwrap();
+            assert_eq!(
+                (line.reason, line.memory.map(|m| (m.waits, m.waited))),
+                (Some(reason), Some((4, Duration::from_secs(waited)))),
+                "side_by_side_waits_summed: {apart} s apart: {line}"
+            );
+        }
+    }
+
+    /// The lines [`conclude`] logs for a held seat of epoch 7 registered
+    /// and sealed as `slot`, asked twice past the hold at `frame`, with the
+    /// rule active from epoch `rule`.
+    fn logged(filter: &[u8], slot: Option<SlotView>, frame: u64, rule: u64) -> Vec<String> {
+        use quil_types::consensus as rules;
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
+        rules::set_sealed_storage_epoch_for_thread(Some(0));
+        rules::set_seal_gate_recovery_epoch_for_thread(Some(rule));
+        due(filter, 7, frame, slot.as_ref(), t0());
+        for now in [hold_end(), hold_end() + MS] {
+            conclude(filter, 7, frame, slot, None, true, false, now);
+        }
+        rules::set_seal_gate_recovery_epoch_for_thread(None);
+        rules::set_sealed_storage_epoch_for_thread(None);
+        logs.lines_with("storage seal")
+    }
+
+    /// A held seat that earns nothing in its epoch is warned of once, with
+    /// why, the next epoch it can earn in and whether to act; one that
+    /// earns there is not, nor is any before the rule is active.
+    #[test]
+    fn a_held_seat_that_earns_nothing_says_why_once() {
+        use crate::app_shard_metadata::renewal_grace_frame;
+        let start = quil_types::consensus::epoch_start_frame(7);
+        let grace = renewal_grace_frame(7);
+        let slot = |registered_at, sealed_at| {
+            Some(SlotView {
+                sealed_at,
+                has_leaves: true,
+                registered_at,
+            })
+        };
+        let soon = start + 1;
+        let past_grace = renewal_grace_frame(8) + 1;
+        for (id, slot, frame, why, next, operator) in [
+            (1, slot(grace + 1, None), soon, "registered late", 8, "wait"),
+            (
+                2,
+                slot(grace + 1, Some(start)),
+                soon,
+                "registered late",
+                8,
+                "wait",
+            ),
+            (3, slot(grace, Some(start)), soon, "sealed late", 8, "wait"),
+            (4, slot(grace, None), past_grace, "not sealed", 9, "wait"),
+            (5, None, soon, "not registered", 8, "act"),
+        ] {
+            let lines = logged(&[0x71, id], slot, frame, 7);
+            assert_eq!(lines.len(), 1, "one_line_per_seat_and_epoch: {lines:?}");
+            let line = &lines[0];
+            for part in [
+                format!("earns_nothing=\"{why}\""),
+                format!("next_epoch={next} "),
+                format!("operator=\"{operator}\""),
+            ] {
+                assert!(line.contains(&part), "loss_not_said: {id}: {part}: {line}");
+            }
+        }
+        // Registered late, yet sealed in time: it earns.
+        for (id, registered_at) in [(6, grace), (7, grace + 1)] {
+            let lines = logged(&[0x71, id], slot(registered_at, Some(start - 1)), soon, 7);
+            assert!(
+                lines.iter().all(|line| !line.contains("earns_nothing")),
+                "timely_seal_said_lost: {lines:?}"
+            );
+        }
+        let lines = logged(&[0x71, 8], slot(grace + 1, None), soon, 8);
+        assert!(
+            lines.iter().all(|line| !line.contains("earns_nothing")),
+            "said_before_the_rule: {lines:?}"
+        );
+        println!("seal-loss reached");
+    }
+
+    /// A seat already registered for the epoch after can earn in it,
+    /// however late in this one its line comes.
+    #[test]
+    fn a_seat_registered_for_the_next_epoch_can_earn_in_it() {
+        use quil_types::consensus as rules;
+        rules::set_sealed_storage_epoch_for_thread(Some(0));
+        rules::set_seal_gate_recovery_epoch_for_thread(Some(0));
+        let late = crate::app_shard_metadata::renewal_grace_frame(8) + 1;
+        let next = [None, Some(&UNSEALED)]
+            .map(|next| Loss::of(&[0x72], 7, late, Some(&UNSEALED), next).map(|l| l.next_epoch));
+        rules::set_seal_gate_recovery_epoch_for_thread(None);
+        rules::set_sealed_storage_epoch_for_thread(None);
+        assert_eq!(next, [Some(9), Some(8)], "next_epoch_wrong");
+    }
+
+    /// A local network's short epoch is over before the full hold: its
+    /// unsealed seat is concluded half an epoch in. The mainnet epoch keeps
+    /// the full hold.
+    #[test]
+    fn a_short_epoch_ends_its_hold_within_it() {
+        use quil_types::consensus as rules;
+        assert_eq!(conclude_hold(), CONCLUDE_HOLD, "mainnet's hold");
+        rules::set_epoch_length_frames(60);
+        let half = Duration::from_millis(30 * rules::ideal_frame_time_ms());
+        let mut notes = watching(550);
+        let before = notes.due(&[0xab], 7, 700, PAST, None, t0() + half - MS);
+        let after = notes.due(&[0xab], 7, 700, PAST, None, t0() + half);
+        rules::set_epoch_length_frames(0);
+        assert!(
+            !before && after,
+            "short_epoch_never_concluded: {before} {after}"
+        );
+    }
+
     /// The one line of a seal never sent whose job waited, under each
     /// `(limit, secs)` in turn, and `ended` or not.
     fn waited(waits: &[(&'static str, u64)], ended: bool) -> SealLine {
         let mut notes = watching(550);
-        notes.note_memory_wait(&[0xab], 7, WaitNote::Began, waits[0].0, Duration::ZERO);
+        notes.note_memory_wait(&[0xab], 7, WaitNote::Began, waits[0].0, at(0));
+        let mut passed = 0;
         for (limit, secs) in waits {
-            let secs = Duration::from_secs(*secs);
-            notes.note_memory_wait(&[0xab], 7, WaitNote::Looked(None), limit, secs);
+            passed += secs;
+            notes.note_memory_wait(&[0xab], 7, WaitNote::Looked(None), limit, at(passed));
         }
         if ended {
             let last = waits[waits.len() - 1].0;
-            notes.note_memory_wait(&[0xab], 7, WaitNote::Ended, last, Duration::ZERO);
+            notes.note_memory_wait(&[0xab], 7, WaitNote::Ended, last, at(passed));
         }
         notes.ended(&[0xab], Some(UNSEALED), true).unwrap()
     }
