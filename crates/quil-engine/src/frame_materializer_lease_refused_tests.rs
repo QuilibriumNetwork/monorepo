@@ -422,3 +422,172 @@ fn a_turn_on_an_operation_state_refuses_settles_nothing() {
     assert_eq!(job(), LaneVerdict::Accepted);
     assert!(dir.path().join("started").exists(), "the worker judged it");
 }
+
+/// Frame 1 carrying `messages`.
+fn ancestor_of(rig: &Rig, messages: &[Vec<u8>]) -> GlobalFrame {
+    let mut frame = state_frame(&rig.source, 1, 41, rig.genesis);
+    for message in messages {
+        frame
+            .requests
+            .push(crate::consensus_wire::decode_message_bundle_at(message, Some(1)).unwrap());
+    }
+    body_root(&mut frame);
+    frame
+}
+
+/// Proposals over an unfinalized ancestor carrying `messages`, the last of
+/// which executes only after an earlier one: the first misses a verdict and
+/// queues them, and the one after the queue's turns no longer misses any.
+fn proposes_once_the_queue_ran(rig: &Rig, messages: &[Vec<u8>]) {
+    let ancestor = &ancestor_of(rig, messages);
+    rig.put(ancestor);
+    let executor = GlobalParentExecutor::new(
+        rig.source.clone(),
+        rig.leader.clone(),
+        0,
+        0,
+        rig.genesis,
+        GlobalParentLimits::default(),
+    );
+    let context = rig.context(ancestor);
+    // A queued proof reads the source's engines for a moment: a proposal
+    // that finds them taken is asked again, as consensus asks it.
+    let propose = || {
+        let begun = Instant::now();
+        loop {
+            match executor.prepare(context, 1, &rig.blocks, &rig.verifier, true) {
+                Err(error)
+                    if quil_execution::source_busy(&error) && begun.elapsed() < PROGRESS_LIMIT =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                ended => break ended.map(|_| ()),
+            }
+        }
+    };
+    let first = propose();
+    assert!(
+        first
+            .as_ref()
+            .is_err_and(quil_execution::manager::is_not_verified_here_yet),
+        "the first proposal misses the verdict: {first:?}"
+    );
+    let queue = crate::admission_verify::global();
+    for message in messages {
+        let digest = crate::admission_verify::digest(message);
+        let begun = Instant::now();
+        while queue.pending(&digest) {
+            assert!(begun.elapsed() < PROGRESS_LIMIT, "the queue never ran it");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let second = propose();
+    assert!(
+        second.is_ok(),
+        "ANCESTOR PROOF SKIPPED: the queue ran and the next proposal over the ancestor \
+         ended as {second:?}"
+    );
+}
+
+/// An unfinalized ancestor deploys a token and mints on it. The published
+/// state has no such token, yet the queued mint is verified.
+#[test]
+fn an_ancestor_mint_on_a_token_it_deploys_is_verified_by_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    let pair = Pair::new();
+    let rig = pair.rig(held_worker(dir.path()));
+    let messages = pair.bundles(&rig).map(|bundle| canonical(&bundle));
+    proposes_once_the_queue_ran(&rig, &messages);
+    assert!(dir.path().join("started").exists(), "the worker judged it");
+}
+
+/// A transfer on the root QUIL has once `shield` executed in frame 1, read
+/// from a node of its own that executed it.
+fn transfer_after(shield: &[u8]) -> Vec<u8> {
+    use quil_execution::{hypergraph_state::HypergraphState, token_intrinsic::global_accumulator};
+    use quil_lattice_ct::confidential::{
+        address::RecipientAddress,
+        coin_tree::{RootRecord, ROOT_RECORD_BYTES},
+        memo::create_output,
+        relation::membership::{RecipientSecret, IDENTITY_BYTES},
+        transfer::{parameter_context, Transfer, TransferStatement},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let fixture = token_fixture(signer.public_key(), held_worker(dir.path()));
+    let rig = Rig::over(signer, fixture);
+    let frame = ancestor_of(&rig, &[shield.to_vec()]);
+    assert_eq!(rig.source.materialize(&frame).unwrap().processed, 1);
+    let state = HypergraphState::new(rig.source.hypergraph.clone());
+    let history = global_accumulator::read_root_history(&state, &APPLICATION)
+        .unwrap()
+        .expect("the shield published a root");
+    let context = parameter_context(&network(), &APPLICATION);
+    // The history leads with its version (8 bytes), then the current root.
+    let current = RootRecord::decode(&history[8..8 + ROOT_RECORD_BYTES], &context).unwrap();
+    let recipient = RecipientSecret::from_seed(&context, &[0x43; 32]);
+    let address = RecipientAddress::new(&context, &recipient, &[7; 1158]).unwrap();
+    let mut proof = vec![0; 40];
+    proof[..8].copy_from_slice(b"QPF6\0\0\0\0");
+    Transfer {
+        statement: TransferStatement {
+            network: network(),
+            application: APPLICATION,
+            depth: current.depth,
+            root: current.root,
+            images: vec![[0x21; IDENTITY_BYTES]],
+            outputs: vec![create_output(&context, &address, 256).unwrap().output],
+            fee: FEE,
+        },
+        proof,
+    }
+    .encode()
+    .unwrap()
+}
+
+/// An unfinalized ancestor shields a coin and spends on the root that
+/// shield publishes. The published state does not hold the root, yet the
+/// queued spend is verified.
+#[test]
+fn an_ancestor_spend_on_a_root_it_publishes_is_verified_by_the_queue() {
+    let shield = raw(shield());
+    let spend = raw(transfer_after(&shield));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let fixture = token_fixture(signer.public_key(), held_worker(dir.path()));
+    let rig = Rig::over(signer, fixture);
+    proposes_once_the_queue_ran(&rig, &[shield, spend]);
+    assert!(dir.path().join("started").exists(), "the worker judged it");
+}
+
+/// The leader's gate offers a proof from the proposal's own branch, which
+/// is dropped before the lane's turn: the proof is verified all the same.
+/// On the closed branch a deployed token reads as not deployed, while a
+/// QUIL operation's failed reads refuse nothing.
+#[test]
+fn a_proof_offered_from_a_dropped_branch_is_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    let pair = Pair::new();
+    let rig = pair.rig(held_worker(dir.path()));
+    let lane = GlobalProofLane::new(1, false);
+    let [deploy, message] = pair.bundles(&rig).map(|bundle| canonical(&bundle));
+    let frame = ancestor_of(&rig, &[deploy]);
+    assert_eq!(rig.source.materialize(&frame).unwrap().processed, 1);
+    let branch = rig.source.capture_execution_branch(limits()).unwrap();
+    let manager = branch.execution().manager();
+    let gated = rig
+        .leader
+        .confidential_gate_with(Some(&lane), manager, 2, &message);
+    assert_eq!(gated, ConfidentialGate::Hold(NOT_VERIFIED_HERE_YET));
+    assert!(lane.pending(&crate::admission_verify::digest(&message)));
+    drop(branch);
+    assert!(lane.run_one(), "the lane took its turn");
+    assert!(
+        dir.path().join("started").exists(),
+        "DROPPED BRANCH: the lane judged the proof on a closed state and verified nothing"
+    );
+}
