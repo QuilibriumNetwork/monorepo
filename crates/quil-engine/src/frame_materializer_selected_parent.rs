@@ -229,12 +229,18 @@ impl WriteExcess {
         self.costs.iter().any(|cost| cost.stop.is_some())
     }
 
-    /// The trial executed the messages it did not refuse, in their order and
-    /// rolled back the rest, and that fits: a frame of exactly those needs
-    /// no trial of its own. Not when it executed none.
+    /// Whether the trial let the message at `at` end by itself, executed or
+    /// refused for its own reason, or did not reach it.
+    fn not_stopped(&self, at: usize) -> bool {
+        self.costs.get(at).is_none_or(|cost| cost.stop.is_none())
+    }
+
+    /// The trial ran the messages it did not stop, in their order and rolled
+    /// back the rest, and that fits: a frame of exactly those needs no trial
+    /// of its own. Not when it stopped them all.
     fn fits_as_executed(&self) -> bool {
         self.fits.is_some_and(|fits| fits >= 1.0)
-            && self.weights.iter().any(Option::is_some)
+            && self.costs.iter().any(|cost| cost.stop.is_none())
             && self
                 .costs
                 .iter()
@@ -264,13 +270,14 @@ impl WriteExcess {
     /// The messages to prove the frame again with, in its order, aiming for
     /// what fits halved `halvings` times. After a refused trial the message
     /// that met the cap is left out, or else the one that wrote most: one
-    /// record alone can pass a cap.
+    /// record alone can pass a cap. A message refused for its own reason is
+    /// kept where all that executed before it is: members then refuse it as
+    /// the trial did, and the frame consumes it.
     fn fitting(&self, halvings: u32) -> Vec<usize> {
-        let executed = |at: &usize| {
-            self.weights[*at].is_some() && self.costs.get(*at).is_none_or(|c| c.stop.is_none())
-        };
         if self.fits_as_executed() {
-            return (0..self.weights.len()).filter(executed).collect();
+            return (0..self.weights.len())
+                .filter(|&at| self.not_stopped(at))
+                .collect();
         }
         let share = self
             .fits
@@ -280,9 +287,52 @@ impl WriteExcess {
         let mut kept = fitting(&self.weights, share, left_out);
         // One the trial did not execute could cost the next what it has left.
         if self.stopped_any() {
-            kept.retain(executed);
+            kept.retain(|&at| self.weights[at].is_some() && self.not_stopped(at));
+        }
+        let first_left_out =
+            (0..self.weights.len()).find(|at| self.weights[*at].is_some() && !kept.contains(at));
+        if let Some(end) = first_left_out {
+            kept.extend((0..end).filter(|&at| self.weights[at].is_none() && self.not_stopped(at)));
+            kept.sort_unstable();
         }
         kept
+    }
+
+    /// The messages the trial ran to their end that `kept` leaves out, each
+    /// with the least to remember of its cost, or `None` for one that no
+    /// frame holds: measured, it passes the budget alone. One that passes it
+    /// with those executed before it is known not to fit beside as many
+    /// bytes, of the `budget` for all, whatever the estimates add up to; so
+    /// is any where the trial measured nothing, or this one's writes. It did
+    /// not lack time.
+    fn left_out(&self, kept: &[usize], budget: u64) -> Vec<(usize, Option<TrialMessage>)> {
+        let past = self.fits.is_none_or(|fits| fits < 1.0);
+        let executed = |at: usize| self.weights[at].is_some() && self.not_stopped(at);
+        let single = (0..self.costs.len()).filter(|&at| executed(at)).count() == 1;
+        let passes_beside = |at: usize| {
+            let through = self.weights[..=at].iter().flatten().sum::<u64>() as f64;
+            let total = self.weights.iter().flatten().sum::<u64>() as f64;
+            !executed(at) || self.fits.is_none_or(|fits| through > total * fits)
+        };
+        let mut before = 0u64;
+        let mut left_out = Vec::new();
+        for (at, cost) in self.costs.iter().enumerate() {
+            if self.not_stopped(at) && !kept.contains(&at) {
+                let alone = past && executed(at) && (single || self.is_past_budget_alone(at));
+                let mut least = TrialMessage {
+                    time: Duration::ZERO,
+                    ..*cost
+                };
+                if past && before > 0 && passes_beside(at) {
+                    least.bytes = least.bytes.max((budget + 1).saturating_sub(before));
+                }
+                left_out.push((at, (!alone).then_some(least)));
+            }
+            if executed(at) {
+                before = before.saturating_add(cost.bytes);
+            }
+        }
+        left_out
     }
 
     /// The message that met the refusing cap, or else wrote most.
@@ -291,17 +341,20 @@ impl WriteExcess {
             .or_else(|| (0..self.weights.len()).max_by_key(|&at| self.weights[at]))
     }
 
+    /// Whether the part of the writes measured for the message at `at` is
+    /// past the budget.
+    fn is_past_budget_alone(&self, at: usize) -> bool {
+        let total = self.weights.iter().flatten().sum::<u64>() as f64;
+        self.fits
+            .zip(self.weights[at])
+            .is_some_and(|(fits, weight)| weight as f64 > total * fits)
+    }
+
     /// Messages whose own part of the writes is past the budget.
     fn past_budget_alone(&self) -> usize {
-        let total = self.weights.iter().flatten().sum::<u64>() as f64;
-        self.fits.map_or(0, |fits| {
-            let budget = total * fits;
-            self.weights
-                .iter()
-                .flatten()
-                .filter(|&&w| w as f64 > budget)
-                .count()
-        })
+        (0..self.weights.len())
+            .filter(|&at| self.is_past_budget_alone(at))
+            .count()
     }
 }
 
@@ -440,7 +493,8 @@ pub struct GlobalParentExecutor {
     executed: std::sync::Mutex<Option<ExecutedAncestry>>,
     /// How often the aim of a trimmed proposal, and what a trial's messages
     /// may write together, is halved: once more after each proposal that did
-    /// not fit when trimmed; none once a proposal fits as collected.
+    /// not fit when trimmed; none once a proposal fits as collected, but for
+    /// large bundles that wait.
     trim_halvings: Arc<std::sync::atomic::AtomicU32>,
     /// What a trial of a proposal reads its time from.
     trial_clock: TrialClock,
@@ -770,33 +824,29 @@ impl PreparedGlobalParent {
                 self.trim_halvings
                     .store((halvings + 1).min(MAX_TRIM_HALVINGS), Ordering::Relaxed);
             }
-            for at in excess.overran_alone() {
-                let (raw, cost) = (&messages[at], excess.costs[at]);
-                leader.set_aside(raw);
-                if let Some(since_last) =
-                    crate::bounded_warn::due("GLOBAL message set aside", &[], &[])
-                {
-                    tracing::warn!(
-                        frame = header.frame_number + 1,
-                        rank = self.context.view,
-                        message_bytes = raw.len(),
-                        used_ms = cost.time.as_millis() as u64,
-                        estimated_delta_bytes = cost.bytes,
-                        stopped_for = ?cost.stop,
-                        kind = %crate::execution_summary::bundle_kind(raw),
-                        hash = %hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(raw)[..8]),
-                        since_last,
-                        check = match cost.stop {
-                            Some(TrialStop::Writes) => "no action: this node's proposals leave this message out until it ages out; no frame can hold its writes, so its sender must split it",
-                            _ => "this node's proposals leave this message out until it ages out, others may carry it; if it is small, this host stalled: check its load",
-                        },
-                        "GLOBAL message set aside: alone it costs more than one proposal may",
-                    );
-                }
+            let large = |at: usize| rides_last(frame.requests[at].requests.len());
+            // All else fits as collected: a large one that waits must not
+            // keep the budget it waits for halved.
+            if proof == 1
+                && fits_as_executed
+                && (0..carried).all(|at| excess.not_stopped(at) || large(at))
+            {
+                self.trim_halvings.store(0, Ordering::Relaxed);
             }
-            for at in excess.ran_out_of_room() {
-                if rides_last(frame.requests[at].requests.len()) {
-                    leader.note_least_cost(&messages[at], excess.costs[at]);
+            for at in excess.overran_alone() {
+                self.set_aside(leader, &messages[at], excess.costs[at]);
+            }
+            for at in excess.ran_out_of_room().filter(|&at| large(at)) {
+                leader.note_least_cost(&messages[at], excess.costs[at]);
+            }
+            // Executed for nothing: with nothing remembered, the next turn
+            // would execute them again.
+            let for_all = self.limits.branch.execution.state.overlay.max_delta_bytes as u64;
+            for (at, least) in excess.left_out(&kept, for_all) {
+                match least {
+                    _ if !large(at) => {}
+                    Some(least) => leader.note_least_cost(&messages[at], least),
+                    None => self.set_aside(leader, &messages[at], excess.costs[at]),
                 }
             }
             let heaviest = excess.heaviest().map(|at| &messages[at]);
@@ -829,6 +879,31 @@ impl PreparedGlobalParent {
         }
         self.check()?;
         Ok(state)
+    }
+
+    /// Leave `raw`, which cost a trial `cost`, out of this node's proposals.
+    fn set_aside(&self, leader: &GlobalLeaderProvider, raw: &[u8], cost: TrialMessage) {
+        leader.set_aside(raw);
+        let Some(since_last) = crate::bounded_warn::due("GLOBAL message set aside", &[], &[])
+        else {
+            return;
+        };
+        tracing::warn!(
+            frame = self.parent.header.as_ref().map_or(0, |h| h.frame_number + 1),
+            rank = self.context.view,
+            message_bytes = raw.len(),
+            used_ms = cost.time.as_millis() as u64,
+            estimated_delta_bytes = cost.bytes,
+            stopped_for = ?cost.stop,
+            kind = %crate::execution_summary::bundle_kind(raw),
+            hash = %hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(raw)[..8]),
+            since_last,
+            check = match cost.stop {
+                Some(TrialStop::Writes) | None => "no action: this node's proposals leave this message out until it ages out; no frame can hold its writes, so its sender must split it",
+                _ => "this node's proposals leave this message out until it ages out, others may carry it; if it is small, this host stalled: check its load",
+            },
+            "GLOBAL message set aside: alone it costs more than one proposal may",
+        );
     }
 
     /// The messages of `frame` that ride last, by position, and the least
@@ -2147,6 +2222,69 @@ mod trim_tests {
         assert!(excess.fits_as_executed());
         assert_eq!(excess.fitting(3), [1], "AS-EXECUTED: it was halved");
         assert_eq!(excess.overran_alone().collect::<Vec<_>>(), [0]);
+    }
+
+    /// Members meet it after the same messages as the trial did.
+    #[test]
+    fn a_refused_message_rides_where_all_executed_before_it_does() {
+        let turn = Some(TrialStop::Turn);
+        let excess = stopped(&[Some(1), None, None], &[None, None, turn], 1.5);
+        assert_eq!(excess.fitting(0), [0, 1], "REFUSED-AS-EXECUTED: left out");
+        let excess = stopped(&[None, None], &[None, turn], 1.5);
+        assert_eq!(excess.fitting(0), [0], "refused alone beside a stopped one");
+        let weights = [Some(1), None, Some(8), None, Some(1)];
+        let excess = stopped(&weights, &[None; 5], 0.5);
+        assert_eq!(
+            excess.fitting(0),
+            [0, 1, 4],
+            "REFUSED-BEFORE: the third can be why the fourth was refused"
+        );
+    }
+
+    #[test]
+    fn what_was_executed_and_left_out_is_remembered_by_what_it_needs() {
+        let costing = |mut excess: WriteExcess, bytes: &[u64]| {
+            for (cost, bytes) in excess.costs.iter_mut().zip(bytes) {
+                (cost.bytes, cost.time) = (*bytes, Duration::from_secs(1));
+            }
+            excess
+        };
+        let least = |excess: &WriteExcess, kept: &[usize]| {
+            let left_out = excess.left_out(kept, 100);
+            assert!(left_out.iter().flat_map(|l| l.1).all(|l| l.time.is_zero()));
+            let bytes = |l: &(usize, Option<TrialMessage>)| (l.0, l.1.map(|l| l.bytes));
+            left_out.iter().map(bytes).collect::<Vec<_>>()
+        };
+        let alone = costing(stopped(&[Some(9)], &[None], 0.9), &[50]);
+        assert_eq!(least(&alone, &[]), [(0, None)], "LEFT-ALONE: not past it");
+        let beside = costing(stopped(&[Some(5), Some(5)], &[None; 2], 0.9), &[40, 50]);
+        assert_eq!(
+            least(&beside, &[0]),
+            [(1, Some(61))],
+            "LEFT-BESIDE: it did not fit beside 40 of 100"
+        );
+        let both = costing(
+            stopped(&[Some(2), Some(4), Some(4)], &[None; 3], 0.8),
+            &[20, 40, 40],
+        );
+        assert_eq!(
+            least(&both, &[0]),
+            [(1, Some(40)), (2, Some(41))],
+            "LEFT-FIRST: only the later one passed it"
+        );
+        let heavy = costing(stopped(&[Some(1), Some(9)], &[None; 2], 0.5), &[10, 50]);
+        assert_eq!(least(&heavy, &[0]), [(1, None)], "past it by its part");
+        let refused = costing(stopped(&[Some(9), None], &[None; 2], 0.5), &[40, 7]);
+        assert_eq!(least(&refused, &[]), [(0, None), (1, Some(61))]);
+        let fits = costing(
+            stopped(&[Some(9), Some(1)], &[Some(TrialStop::Time), None], 1.5),
+            &[40, 7],
+        );
+        assert_eq!(
+            least(&fits, &[]),
+            [(1, Some(7))],
+            "LEFT-FITS: the trial did not measure it past the budget"
+        );
     }
 
     #[test]

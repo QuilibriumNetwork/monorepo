@@ -168,21 +168,21 @@ impl TrialLimit {
         })
     }
 
-    /// The current message's writes are about to stay: refuse them if they
-    /// do not fit beside those kept, which no write of one that rides last
-    /// was refused for. Its cost is then known whole. The clock is not read:
-    /// its last write was checked against it.
+    /// The current message's writes are about to stay: refuse them if it is
+    /// stopped, which one of its steps can have taken for its own refusal,
+    /// or if they do not fit beside those kept, which no write of one that
+    /// rides last was refused for. Its cost is then known whole. The clock
+    /// is not read: its last write was checked against it.
     pub(crate) fn admit_commit(&self) -> Result<()> {
         let mut progress = self.progress();
         if progress.done {
             return Ok(());
         }
         let kept = progress.kept;
-        match progress.messages.last_mut() {
-            Some(message) if self.crowded(kept, message) => {
+        if let Some(message) = progress.messages.last_mut() {
+            if self.crowded(kept, message) {
                 message.stop.get_or_insert(TrialStop::Turn);
             }
-            _ => return Ok(()),
         }
         refusal(&progress)
     }
@@ -416,6 +416,18 @@ mod tests {
         keep_one_of(&limit, 300);
         limit.finish();
         assert_eq!(stops(&limit), [None, None], "one that fits stays");
+    }
+
+    /// Alone in the trial, it is past nothing kept.
+    #[test]
+    fn a_stopped_message_never_commits() {
+        let (limit, _) = limit();
+        limit.begin_message().unwrap();
+        assert!(limit.admit_write([&[1], &[1], &[2]], 1000).is_err());
+        assert!(
+            limit.admit_commit().is_err(),
+            "STOPPED-STAYS: a stopped message's writes were let stay"
+        );
     }
 
     #[test]
