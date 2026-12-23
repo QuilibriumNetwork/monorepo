@@ -1510,8 +1510,8 @@ mod tests {
         assert!(read() > reads, "an anchor the run did not accept is read");
     }
 
-    /// Serves a chain of certified [`linked`] frames as headers, each padded
-    /// by the given number of bytes.
+    /// Serves a chain of certified [`linked`] frames as headers, the
+    /// certificate of each padded by the given number of bytes.
     struct PaddedArchive(usize);
     impl quil_rpc::global_service::FrameLookup for PaddedArchive {
         fn get_latest_frame(&self) -> std::result::Result<GlobalFrame, String> {
@@ -1522,7 +1522,8 @@ mod tests {
         }
         fn get_frame_header(&self, n: u64) -> std::result::Result<GlobalFrameHeader, String> {
             let mut header = linked(n, true).header.unwrap();
-            header.prover_tree_aux_roots = vec![vec![0; self.0]];
+            let certificate = header.public_key_signature_bls48581.as_mut().unwrap();
+            certificate.signature.resize(8 + self.0, 0);
             Ok(header)
         }
     }

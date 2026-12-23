@@ -6055,6 +6055,9 @@ pub enum FetchedFrames {
     /// makes it final. Unless preparing it found its certified descendant,
     /// this endpoint may have made it up: another may serve the shard's own.
     Held,
+    /// As [`Self::Held`], and a frame of the run above it was refused: this
+    /// endpoint's run cannot make the frame final, but another's may.
+    RunRefused,
 }
 
 /// Whether the gap fetch asks its next source for a frame after the copy one
@@ -6099,6 +6102,7 @@ pub fn admit_fetched(
     let mut outcome = FetchedFrames::Admitted;
     // The frame asked for, when only a frame after it can make it final.
     let mut uncertified = None;
+    let mut refused_above = false;
     for (index, frame) in frames.into_iter().enumerate() {
         let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
         if let Some(anchor) = verifier.missing_anchor(&frame) {
@@ -6111,6 +6115,7 @@ pub fn admit_fetched(
                 if index == 0 {
                     return FetchedFrames::Refused;
                 }
+                refused_above = true;
             }
             FrameCheck::Admit { certified } => {
                 lock().admit_verified(frame, certified);
@@ -6125,11 +6130,15 @@ pub fn admit_fetched(
                 }
             }
             FrameCheck::Refused if index == 0 => return FetchedFrames::Refused,
-            FrameCheck::Refused => {}
+            FrameCheck::Refused => refused_above = true,
         }
     }
     if uncertified.is_some_and(|number| !lock().recovered(address, number)) {
-        return FetchedFrames::Held;
+        return if refused_above {
+            FetchedFrames::RunRefused
+        } else {
+            FetchedFrames::Held
+        };
     }
     outcome
 }

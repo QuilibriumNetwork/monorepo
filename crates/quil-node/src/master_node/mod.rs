@@ -1926,6 +1926,13 @@ pub(crate) async fn start(
                                             and no certified frame that links to it"));
                                         continue;
                                     }
+                                    // Whatever preparing it found: another endpoint
+                                    // may serve the run whole.
+                                    Ok(FetchedFrames::RunRefused) => {
+                                        failures.push(format!("{source}: served a frame without a certificate, \
+                                            and a frame above it that failed verification"));
+                                        continue;
+                                    }
                                     Ok(FetchedFrames::Held) => {}
                                     Err(error) => tracing::warn!(filter = %hex::encode(&filter), frame = frame_number, %error,
                                         "app-shard gap fetch: admitting the recovered frames failed"),

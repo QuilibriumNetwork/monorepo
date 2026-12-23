@@ -53,10 +53,10 @@ pub enum ArchiveClientError {
     Tls(#[from] QuilTlsError),
     #[error("tls init error: {0}")]
     TlsInit(String),
-    /// A peer's answer to [`ArchiveClient::get_app_shard_frame`] was
-    /// refused before its frame was decoded: past
-    /// [`MAX_FETCHED_FRAME_BYTES`], or carrying more than a frame may
-    /// ([`quil_engine::frame_bound`]). Not a connection failure
+    /// The frame a peer answered [`ArchiveClient::get_app_shard_frame`] or a
+    /// GLOBAL frame fetch with was refused before it was decoded: a shard
+    /// frame past [`MAX_FETCHED_FRAME_BYTES`], or either carrying more than
+    /// it may ([`quil_engine::frame_bound`]). Not a connection failure
     /// ([`Self::is_connection_failure`]): the connection still works. A
     /// caller may still stop using a peer that sent one; the prover-tree
     /// syncer closes its connection to that archive.
@@ -74,9 +74,9 @@ pub enum ArchiveClientError {
 /// ceiling (`the_largest_honest_frame_is_fetched`).
 pub const MAX_FETCHED_FRAME_BYTES: usize = 2 * quil_p2p::protocol::MAX_MESSAGE_SIZE;
 
-/// The answer to `GetAppShardFrame` with its frame left encoded, so that
-/// the frame is counted ([`quil_engine::frame_bound::check_frame`]) before
-/// it is decoded; the unread proof is skipped. A frame sent in pieces is
+/// The answer to `GetAppShardFrame` or `GetGlobalFrame` with its frame left
+/// encoded, so that the frame is counted ([`quil_engine::frame_bound`])
+/// before it is decoded; the unread proof is skipped. A frame sent in pieces is
 /// taken from its last piece, which is what is counted.
 #[derive(Clone, PartialEq, prost::Message)]
 struct EncodedFrameAnswer {
@@ -1952,17 +1952,56 @@ impl ArchiveClient {
         &mut self,
         frame_number: u64,
     ) -> Result<GlobalFrame, ArchiveClientError> {
-        let resp = self
-            .inner
-            .get_global_frame(GetGlobalFrameRequest {
-                frame_number,
-                historical_anchor: false,
-                header_only: false,
-                if_newer_than: 0,
-            })
+        self.fetch_global_frame(GetGlobalFrameRequest {
+            frame_number,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// The GLOBAL frame `request` is answered with. One carrying more than a
+    /// GLOBAL frame may, or a header past what one takes
+    /// ([`quil_engine::frame_bound::check_fetched_global_frame`]), is refused
+    /// before it is decoded ([`ArchiveClientError::FrameRefused`]).
+    async fn fetch_global_frame(
+        &mut self,
+        request: GetGlobalFrameRequest,
+    ) -> Result<GlobalFrame, ArchiveClientError> {
+        const SERVICE: &str = "quilibrium.node.global.pb.GlobalService";
+        let mut frames = self
+            .frames
+            .clone()
+            .max_decoding_message_size(quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE);
+        frames
+            .ready()
+            .await
+            .map_err(|e| tonic::Status::unknown(format!("Service was not ready: {e}")))?;
+        let mut request = tonic::Request::new(request);
+        request
+            .extensions_mut()
+            .insert(tonic::GrpcMethod::new(SERVICE, "GetGlobalFrame"));
+        let path = http::uri::PathAndQuery::from_static(
+            "/quilibrium.node.global.pb.GlobalService/GetGlobalFrame",
+        );
+        let codec =
+            tonic::codec::ProstCodec::<GetGlobalFrameRequest, EncodedFrameAnswer>::default();
+        let frame = frames
+            .unary(request, path, codec)
             .await?
-            .into_inner();
-        resp.frame.ok_or(ArchiveClientError::MissingField("frame"))
+            .into_inner()
+            .frame
+            .ok_or(ArchiveClientError::MissingField("frame"))?;
+        quil_engine::frame_bound::admit_fetched_global_frame(&self.endpoint, &frame).map_err(
+            |refusal| {
+                ArchiveClientError::FrameRefused(format!(
+                    "a GLOBAL frame of {} bytes: {refusal}",
+                    frame.len()
+                ))
+            },
+        )?;
+        let frame = <GlobalFrame as prost::Message>::decode(frame.as_slice())
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        Ok(frame)
     }
 
     /// GLOBAL frame `frame_number` as its header alone, for a caller that
@@ -1974,19 +2013,13 @@ impl ArchiveClient {
         &mut self,
         frame_number: u64,
     ) -> Result<GlobalFrame, ArchiveClientError> {
-        let resp = self
-            .inner
-            .get_global_frame(GetGlobalFrameRequest {
+        let mut frame = self
+            .fetch_global_frame(GetGlobalFrameRequest {
                 frame_number,
-                historical_anchor: false,
                 header_only: true,
-                if_newer_than: 0,
+                ..Default::default()
             })
-            .await?
-            .into_inner();
-        let mut frame = resp
-            .frame
-            .ok_or(ArchiveClientError::MissingField("frame"))?;
+            .await?;
         frame.requests.clear();
         Ok(frame)
     }
@@ -2000,16 +2033,11 @@ impl ArchiveClient {
         &mut self,
         newer_than: u64,
     ) -> Result<GlobalFrame, ArchiveClientError> {
-        let resp = self
-            .inner
-            .get_global_frame(GetGlobalFrameRequest {
-                frame_number: 0,
-                if_newer_than: newer_than,
-                ..Default::default()
-            })
-            .await?
-            .into_inner();
-        resp.frame.ok_or(ArchiveClientError::MissingField("frame"))
+        self.fetch_global_frame(GetGlobalFrameRequest {
+            if_newer_than: newer_than,
+            ..Default::default()
+        })
+        .await
     }
 
     /// Historical GLOBAL frame `frame_number` from this worker's own master
@@ -2021,17 +2049,12 @@ impl ArchiveClient {
         &mut self,
         frame_number: u64,
     ) -> Result<GlobalFrame, ArchiveClientError> {
-        let resp = self
-            .inner
-            .get_global_frame(GetGlobalFrameRequest {
-                frame_number,
-                historical_anchor: true,
-                header_only: false,
-                if_newer_than: 0,
-            })
-            .await?
-            .into_inner();
-        resp.frame.ok_or(ArchiveClientError::MissingField("frame"))
+        self.fetch_global_frame(GetGlobalFrameRequest {
+            frame_number,
+            historical_anchor: true,
+            ..Default::default()
+        })
+        .await
     }
 
     /// Fetch the full proposal (state + parent QC + prior TC + vote) for
