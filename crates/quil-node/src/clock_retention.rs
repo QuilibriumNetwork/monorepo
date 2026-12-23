@@ -3339,6 +3339,7 @@ mod unserved_tests {
             manager,
             left.clock.clone(),
             left.global.clone(),
+            Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
             move |n| {
                 let roots = shard.capture_committed_shard(&filter).unwrap().roots;
                 let parent = if n == first {
