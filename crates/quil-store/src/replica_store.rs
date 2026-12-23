@@ -249,6 +249,17 @@ impl std::fmt::Debug for LoadedReplica {
     }
 }
 
+#[cfg(feature = "test-utils")]
+static CONVERSION_PROBE: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
+/// Call `probe` with the bytes of each replica an earlier build stored
+/// whole while this process holds it whole to convert it: what a test
+/// checks that conversion's memory against. The first probe set stays.
+#[cfg(feature = "test-utils")]
+pub fn on_whole_conversion(probe: fn(u64)) {
+    let _ = CONVERSION_PROBE.set(probe);
+}
+
 /// Replica bytes this process put into its stores: whole replicas
 /// ([`ReplicaStore::put`]) and the chunks of hash-proof leaves it wrote
 /// ([`ReplicaStore::put_hash`]), before the stores' own write-ahead log,
@@ -1906,6 +1917,20 @@ impl ReplicaStore {
         self.hash_leaf(epoch, leaf_id, true)
     }
 
+    /// Whether `leaf_id` at `epoch` is stored only as an earlier build
+    /// stored it, whole: [`Self::get_hash_leaf`] then reads that replica
+    /// whole to convert it. Read by key alone where the leaf has no chunked
+    /// record.
+    pub fn stored_whole(&self, epoch: u64, leaf_id: &[u8]) -> Result<bool> {
+        let legacy = replica_key(epoch, leaf_id);
+        let mut end = legacy.clone();
+        end.push(0);
+        if self.db.first_key_in(&legacy, &end)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.leaf_value(epoch, leaf_id)?.is_none())
+    }
+
     /// [`Self::get_hash_leaf`] for the proposal path, which never reads a
     /// whole replica nor waits: a leaf not stored chunked is looked up, and
     /// converted when an earlier build stored it whole, on a thread of its
@@ -2160,6 +2185,10 @@ impl ReplicaStore {
             };
             let bytes = value.len() as u64;
             note_loaded(bytes);
+            #[cfg(feature = "test-utils")]
+            if let Some(probe) = CONVERSION_PROBE.get() {
+                probe(bytes);
+            }
             converted = self
                 .write_hash(
                     epoch,

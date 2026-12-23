@@ -590,6 +590,35 @@ pub fn prepare_with_labels(
     if sealed.len() != seat.seals.len() || held.len() != seat.held.len() {
         return Err("a replica for every leaf of the claim".into());
     }
+    let opened = seat
+        .frames
+        .iter()
+        .map(|frame| {
+            frame_openings(member, seat.settle_epoch, &seat.held, held, &frame.rho_n)
+                .ok_or_else(|| "a held replica is not the registered one".to_string())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    prepare_with_opened(member, seat, sealed, labels, opened)
+}
+
+/// [`prepare_with_labels`] from each settled frame's openings made already
+/// (`opened[f]` for `seat.frames[f]`, as [`frame_openings`] or
+/// [`frame_openings_from`] give them): a settlement opens its held leaves
+/// where its queries fall, never holding their replicas whole.
+pub fn prepare_with_opened(
+    member: &[u8; 32],
+    seat: &SeatClaim,
+    sealed: &[&[u8]],
+    labels: &[Option<&dyn quil_crypto::storage_proof::LabelSource>],
+    opened: Vec<Vec<quil_storage_stark::seal::Opened>>,
+) -> std::result::Result<SeatWitness, String> {
+    let per_frame = seat.held.len() * quil_types::consensus::STORAGE_QUERIES_PER_LEAF as usize;
+    if sealed.len() != seat.seals.len()
+        || opened.len() != seat.frames.len()
+        || opened.iter().any(|values| values.len() != per_frame)
+    {
+        return Err("a replica for every leaf of the claim".into());
+    }
     let params = quil_crypto::sdr::SdrParams::default();
     let seals = seat
         .seals
@@ -622,22 +651,20 @@ pub fn prepare_with_labels(
                 )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut opened = Vec::new();
-    for frame in &seat.frames {
-        let values = frame_openings(member, seat.settle_epoch, &seat.held, held, &frame.rho_n)
-            .ok_or("a held replica is not the registered one")?;
+    let mut all = Vec::with_capacity(per_frame * seat.frames.len());
+    for (frame, values) in seat.frames.iter().zip(opened) {
         if openings_root(frame.frame_number, &values) != Some(frame.root) {
             return Err(format!(
                 "frame {} committed another root than these replicas open",
                 frame.frame_number
             ));
         }
-        opened.extend(values);
+        all.extend(values);
     }
     Ok(SeatWitness {
         certificates: Vec::new(),
         seals,
-        opened,
+        opened: all,
     })
 }
 
