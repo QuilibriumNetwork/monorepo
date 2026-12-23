@@ -723,6 +723,19 @@ pub trait ClockStore: Send + Sync {
         )?;
         txn.commit()
     }
+    /// Delete the application frame stored at `frame_number` of `filter`
+    /// for serving when its header's `output` is `output`: a copy found not
+    /// to be the frame the shard's chain carries there. Never the frame the
+    /// shard's latest index names, which only advances. Returns whether it
+    /// was deleted; a store that cannot delete one frame keeps it.
+    fn forget_served_shard_frame(
+        &self,
+        _filter: &[u8],
+        _frame_number: u64,
+        _output: &[u8],
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn set_latest_shard_clock_frame_number(&self, filter: &[u8], frame_number: u64) -> Result<()>;
     fn delete_shard_clock_frame_range(
         &self,

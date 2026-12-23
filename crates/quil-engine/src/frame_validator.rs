@@ -2124,7 +2124,8 @@ impl BlsAppFrameValidator {
 
     /// Whether `frame` is the frame GLOBAL committed for its shard at its
     /// number, by the digest of its output
-    /// ([`crate::app_handoff::committed_frame_digest_looked_through`]):
+    /// ([`crate::app_handoff::committed_or_sealed_digest`]), a sealed last
+    /// frame below a later session boundary included:
     /// GLOBAL verified that frame's certificate, or the seal that made it
     /// final, so it is authenticated without a certificate of its own.
     /// False without a handoff authority.
@@ -2136,13 +2137,9 @@ impl BlsAppFrameValidator {
         let Ok(digest) = quil_crypto::poseidon::hash_bytes_to_32(&header.output) else {
             return false;
         };
-        crate::app_handoff::committed_frame_digest_looked_through(
-            global,
-            &header.address,
-            header.frame_number,
-        )
-        .ok()
-        .flatten()
+        crate::app_handoff::committed_or_sealed_digest(global, &header.address, header.frame_number)
+            .ok()
+            .flatten()
             == Some(digest)
     }
 

@@ -401,6 +401,8 @@ impl ExecutionCapture<'_> {
                 exact_sizes: AtomicBool::new(source.exact_sizes.load(Ordering::Acquire)),
                 size_warm_lock: std::sync::Mutex::new(()),
                 snapshot_mgr: SnapshotManager::new(),
+                // A capture installs no GLOBAL sync plan.
+                global_sync_installs: Arc::new(AtomicU64::new(0)),
                 local_vertex_observer: RwLock::new(None),
                 local_vertex_key_observers: RwLock::new(Vec::new()),
                 execution_vertex_changes: match &source.execution_vertex_changes {

@@ -1571,6 +1571,8 @@ pub struct HypergraphCrdt {
     /// follow the store's database, which a CRDT never replaces. A branch
     /// forked from a CRDT keeping them reads them through its overlay.
     committed_rows: RwLock<Option<crate::committed_rows::KeptRows>>,
+    /// Chunks of GLOBAL sync plans committed ([`Self::global_sync_installs`]).
+    global_sync_installs: Arc<AtomicU64>,
 }
 
 /// READ-ONLY snapshot of where an app's forest leaves actually live — the
@@ -1723,7 +1725,24 @@ impl HypergraphCrdt {
             unified_tree: AtomicBool::new(false),
             sync_completions: std::sync::Mutex::new(HashMap::new()),
             committed_rows: RwLock::new(None),
+            global_sync_installs: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// How many chunks of GLOBAL sync plans this CRDT committed: each can
+    /// add, replace or remove GLOBAL records, which otherwise only grow
+    /// (session records among them). A reader that cached records compares
+    /// it before trusting them; the counter is shared, so it can be read
+    /// without the CRDT.
+    pub fn global_sync_installs(&self) -> Arc<AtomicU64> {
+        self.global_sync_installs.clone()
+    }
+
+    /// Count a GLOBAL sync install as [`Self::apply_sync_chunk`] does, for
+    /// tests that replace GLOBAL records without a sync plan.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn note_global_sync_install(&self) {
+        self.global_sync_installs.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Keep the prover shard's committed rows across frames
@@ -5288,6 +5307,11 @@ impl HypergraphCrdt {
                 .invalidate_coin_changes_in_transaction(txn.as_ref())?;
         }
         txn.commit()?;
+        // Any phase of a GLOBAL plan, whatever it binds: its leaves may
+        // replace records readers cached.
+        if plan.shard_id.starts_with(&[0xff; 32]) {
+            self.global_sync_installs.fetch_add(1, Ordering::AcqRel);
+        }
         self.invalidate_local_observer_after_sync(&app, plan.phase_idx);
         staged
             .publish_memory()

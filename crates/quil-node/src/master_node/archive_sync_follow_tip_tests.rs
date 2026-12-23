@@ -1283,12 +1283,12 @@ fn a_voter_counts_a_header_above_the_successors_first_frame() {
     );
 }
 
-/// Unscheduled, and below the follow executed tip frame, nothing reads a
-/// session's genesis as the frame before it, whether the header or a buffered
-/// copy names it: leader and voter decline, and sequenced ingest drops the
-/// frame it takes for another and waits, as on the release base.
+/// Unscheduled, and below the follow executed tip frame, a session's genesis
+/// names the frame its predecessor sealed too, whether the header or a buffered
+/// copy names it: leader and voter count the header, and sequenced ingest takes
+/// the frames below it, so no archive waits where another votes.
 #[test]
-fn below_the_frame_a_genesis_parent_names_no_frame() {
+fn below_the_frame_a_genesis_parent_names_the_sealed_frame() {
     let _recording = Recording::start();
     let claim = claim();
     let mut found = Vec::new();
@@ -1301,43 +1301,42 @@ fn below_the_frame_a_genesis_parent_names_no_frame() {
         let ready = (archive.rig.hook)(&archive.next(std::slice::from_ref(header))).unwrap();
         found.push((counted, ready, archive.rig.height()));
     }
+    let taken = |top| ((Some(top), Some(top)), true, top);
     assert_eq!(
         found,
-        [((None, None), false, 0); 3],
-        "below: a genesis parent must be read as the base reads it"
+        [taken(2), taken(3), taken(3)],
+        "below: leader, voter and ingest must read a genesis parent alike"
     );
 }
 
-/// A passed over frame dropped as another frame, while its successor's genesis
-/// was not read as it: from the follow executed tip frame on it is asked for
-/// again and accepted, and the shard moves through it.
+/// The successor's first frame, dropped for another one a GLOBAL frame carried
+/// before the follow executed tip frame: from that frame on, a header built on
+/// the dropped one has it taken back from memory, nobody asked for it, and the
+/// shard moves through it.
 #[test]
-fn a_passed_over_frame_dropped_before_is_asked_for_and_accepted() {
+fn a_frame_dropped_before_is_taken_back() {
     let _recording = Recording::start();
     let _follow = FollowTip::from(0);
     let claim = claim();
     let (mut archive, headers) = passed_over_below(&claim, 3);
     let carrying = archive.next(&headers[2..]);
+    let other = frame_of(&archive.rig, 2, [0x33; 32], true);
     set_frame(None);
-    assert!(!(archive.rig.hook)(&carrying).unwrap(), "setup: dropped");
+    let carried_other = archive.next(std::slice::from_ref(&other));
+    assert!(
+        !(archive.rig.hook)(&carried_other).unwrap(),
+        "setup: dropped"
+    );
     set_frame(Some(0));
     archive.execute(&carrying);
     let mut asked = archive.rig.gap_requests();
-    assert!(!archive.ready(), "dropped: the frame is waited for");
-    assert_eq!(
-        asked.try_recv().ok(),
-        Some((headers[0].address.clone(), 1)),
-        "dropped: the frame must be asked for again"
-    );
-    archive
-        .rig
-        .admit_body_of(&headers[0], vec![claim.body.clone()]);
     let ready = archive.ready();
     assert_eq!(
         (ready, archive.rig.height(), archive.shard_root().as_str()),
         (true, 3, ROOT),
-        "dropped: the genuine frame must be accepted and move the shard"
+        "dropped: the genuine frame must be taken back and move the shard"
     );
+    assert!(asked.try_recv().is_err(), "dropped: and nobody asked");
 }
 
 /// The end of a GLOBAL frame's wait is told once, with its duration, and only

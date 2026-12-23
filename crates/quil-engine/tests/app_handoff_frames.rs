@@ -4614,3 +4614,112 @@ fn a_bundle_carrying_fence_evidence_beside_a_held_frame_files_the_evidence() {
         "MIXED-DROPPED: the archive does not hold the evidence verified"
     );
 }
+
+/// No key signs twice: a session certifies frame 2, an archive buffers it,
+/// and GLOBAL, which executed frame 1 only, fences the session there. The
+/// successor, a committee of other keys, certifies its own frames 2 to 4.
+/// GLOBAL carries frame 4 while the archive lacks the successor's 2 and 3:
+/// the discarded frame 2 must not be applied, though it would be refused if
+/// it arrived now. The archive waits, and applies the successor's frames.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_certified_before_its_session_was_fenced_is_not_applied_after_it() {
+    use handoff::schedule::{fence_due_frame, fence_stalled_sources};
+    use quil_types::store::ClockStore as _;
+    let keys = keys();
+    let next_keys = self::keys();
+    let filter = vec![0x71; 32];
+    let source = session(&keys, filter.clone());
+    let desired = session(&next_keys, filter.clone());
+    assert!(
+        source
+            .members
+            .iter()
+            .all(|key| !desired.members.contains(key)),
+        "SETUP: no key may sit in both committees"
+    );
+    let mut everyone = source.clone();
+    everyone.members.extend(desired.members.clone());
+    let fixture = Fixture::new(&everyone);
+    let state = &fixture.state;
+    handoff::initialize(state, 2, &source).unwrap();
+    commit(state, 2);
+
+    // The session certifies frames 1 and 2; GLOBAL executes frame 1 only.
+    let old = voting_chain(&source, &keys, &[100, 100]);
+    let (gap_tx, _gap_rx) = tokio::sync::mpsc::channel(64);
+    let mut archive = fixture.archive().with_gap_fetch(gap_tx).sequenced();
+    let validator = fixture.validator();
+    for frame in &old {
+        assert!(validator.validate(frame).unwrap());
+        archive.ingest(&prost::Message::encode_to_vec(frame));
+    }
+    assert!(archive.materialize_through(&filter, 1).unwrap());
+    fixture
+        .intrinsic()
+        .invoke_step(3, &canonical(&old[0]).to_canonical_bytes().unwrap(), state)
+        .unwrap();
+    commit(state, 3);
+
+    // The session never seals, so GLOBAL fences it at frame 1.
+    handoff::schedule(
+        state,
+        4,
+        vec![filter.clone()],
+        vec![DesiredCommittee {
+            filter: filter.clone(),
+            members: desired.members,
+        }],
+    )
+    .unwrap();
+    commit(state, 4);
+    let due = fence_due_frame(4);
+    let filters = [filter.clone()];
+    assert_eq!(
+        fence_stalled_sources(state, due, &filters, None).unwrap(),
+        1
+    );
+    commit(state, due);
+    let successor = handoff::head(state, &filter).unwrap().unwrap();
+    assert_eq!((successor.generation, successor.base_frame), (2, 1));
+    assert!(
+        validator.validate(&old[1]).is_err(),
+        "SETUP: the discarded frame must be refused once the fence is in view"
+    );
+
+    let new = voting_chain(&successor, &next_keys, &[100, 100, 100]);
+    for frame in &new {
+        assert!(validator.validate(frame).unwrap());
+    }
+    let carried = HashMap::from([(4, new[2].header.clone().unwrap())]);
+    archive.ingest(&prost::Message::encode_to_vec(&new[2]));
+    let reached = archive
+        .materialize_through_vouched(&filter, 4, &carried, due + 1)
+        .unwrap();
+    eprintln!("LATE-FRAME: the walk ran with the fenced session's frame 2 buffered");
+    assert_eq!(
+        fixture.cursor(&filter),
+        1,
+        "LATE-FRAME: the archive applied the frame the fence discarded"
+    );
+    assert!(!reached);
+
+    for frame in [&new[1], &new[0]] {
+        assert_eq!(fixture.cursor(&filter), 1);
+        archive.ingest(&prost::Message::encode_to_vec(frame));
+        archive
+            .materialize_through_vouched(&filter, 4, &carried, due + 1)
+            .unwrap();
+    }
+    assert_eq!(fixture.cursor(&filter), 4, "the successor's frames apply");
+    assert_eq!(
+        fixture
+            .clock
+            .get_shard_clock_frame(&filter, 2, false)
+            .unwrap()
+            .header
+            .unwrap()
+            .output,
+        new[0].header.as_ref().unwrap().output,
+        "the archive serves the successor's frame 2"
+    );
+}

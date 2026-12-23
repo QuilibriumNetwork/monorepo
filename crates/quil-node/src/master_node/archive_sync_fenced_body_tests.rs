@@ -434,49 +434,77 @@ fn assert_serves(archive: &Shard, frame: &AppShardFrame, what: &str) {
     assert_eq!(served.requests, frame.requests, "{what}");
 }
 
+/// What a leader, and a voter, count as held for `frame`'s header.
+fn counted(archive: &Shard, frame: &AppShardFrame) -> (Option<u64>, Option<u64>) {
+    let held = lock_ingest(archive.rig.ingest.get().unwrap()).held_bodies();
+    let mut need =
+        quil_engine::leader_provider::ShardBodyNeed::for_vote(frame.header.as_ref().unwrap());
+    let voter = held.held_for_vote(&need);
+    need.vote = false;
+    (held.frames_held_for(&need), voter)
+}
+
 /// The devnet case (d5, 2026-12-19: a session fenced at 327 beside its header
-/// of 328). GLOBAL goes on while no peer gives the body, only the sequenced
-/// frame takes the discarded one's place, and a late member whose only source
-/// is this archive replays past the fence.
+/// of 328). GLOBAL goes on while no peer gives the body, this archive's vote
+/// and proposals included, only the sequenced frame takes the discarded one's
+/// place, and a late member whose only source is this archive replays past the
+/// fence. The body arrives after the next frame executed, or before.
 #[test]
 fn a_late_member_replays_past_a_fence_from_an_archive_that_took_the_discarded_frame() {
     with_settings(|| {
         let signer = quil_crypto::FalconSigner::generate();
-        let mut archive = Shard::new(rig(&signer), None);
-        let mut member = Shard::new(archive.rig.twin(), Some(archive.first.clone()));
-        let discarded = next(&archive, 2, Some(&first_of(&archive)), &[]);
-        let evidence = fence_below(&mut archive, &[&discarded]);
-        assert_eq!(member.publish(&[&evidence]), (1, 0));
+        for replaced_first in [false, true] {
+            let mut archive = Shard::new(rig(&signer), None);
+            let mut member = Shard::new(archive.rig.twin(), Some(archive.first.clone()));
+            let discarded = next(&archive, 2, Some(&first_of(&archive)), &[]);
+            let evidence = fence_below(&mut archive, &[&discarded]);
+            assert_eq!(member.publish(&[&evidence]), (1, 0));
 
-        let second = next(&archive, 2, None, &[]);
-        let third = next(&archive, 3, Some(&second), &[]);
-        assert_eq!(
-            archive.publish(&[second.header.as_ref().unwrap()]),
-            (1, 0),
-            "SETUP: GLOBAL sequences the successor's frame 2"
-        );
-        archive.execute(&[&third]);
-        let asked = [archive.asked(), archive.asked()];
-        archive.rig.admit_frame(discarded.clone());
-        let kept = archive.served(2);
-        archive.rig.admit_frame(second.clone());
-
-        for number in 2..=3 {
-            if let Err(refused) = member.replay_next_from(&archive) {
-                panic!("LATE MEMBER: frame {number} from its only source refused: {refused}");
+            let second = next(&archive, 2, None, &[]);
+            let third = next(&archive, 3, Some(&second), &[]);
+            assert_eq!(
+                archive.publish(&[second.header.as_ref().unwrap()]),
+                (1, 0),
+                "SETUP: GLOBAL sequences the successor's frame 2"
+            );
+            let mut votes = vec![counted(&archive, &third)];
+            archive.rig.admit_frame(third.clone());
+            votes.push(counted(&archive, &third));
+            if !replaced_first {
+                archive.execute(&[&third]);
             }
+            let asked = [archive.asked(), archive.asked()];
+            archive.rig.admit_frame(discarded.clone());
+            let kept = archive.served(2);
+            archive.rig.admit_frame(second.clone());
+            if replaced_first {
+                votes.push(counted(&archive, &third));
+                archive.execute(&[&third]);
+            }
+
+            for number in 2..=3 {
+                if let Err(refused) = member.replay_next_from(&archive) {
+                    panic!("LATE MEMBER: frame {number} from its only source refused: {refused}");
+                }
+            }
+            assert_eq!(member.rig.height(), 3);
+            assert_serves(&archive, &second, "the successor's frame 2");
+            assert_eq!(
+                asked,
+                [vec![2], vec![]],
+                "OWED BODY: asked for once, not at each pass"
+            );
+            assert_eq!(
+                kept.header, discarded.header,
+                "another body than the sequenced one is not stored in its place"
+            );
+            assert_eq!(
+                votes,
+                vec![(Some(1), Some(1)); votes.len()],
+                "NEXT FRAME: leader and voter, by its header alone, with its body, and (replaced \
+                 first: {replaced_first}) once the sequenced frame 2 is stored"
+            );
         }
-        assert_eq!(member.rig.height(), 3);
-        assert_serves(&archive, &second, "the successor's frame 2");
-        assert_eq!(
-            asked,
-            [vec![2], vec![]],
-            "OWED BODY: asked for once, not at each pass"
-        );
-        assert_eq!(
-            kept.header, discarded.header,
-            "another body than the sequenced one is not stored in its place"
-        );
     });
 }
 
