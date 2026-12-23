@@ -24,6 +24,7 @@ use std::{
     fmt, io,
     pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -42,6 +43,7 @@ use crate::{
     config::ValidationMode,
     handler::HandlerEvent,
     rpc_proto::proto,
+    stream_buffers::{HeldBuffer, StreamBufferBytes, STREAM_READ_SIZE},
     topic::TopicHash,
     types::{
         ControlAction, Graft, IDontWant, IHave, IWant, MessageId, PeerInfo, PeerKind, Prune,
@@ -272,6 +274,8 @@ pub struct ProtocolConfig {
     pub(crate) max_transmit_sizes: HashMap<TopicHash, usize>,
     /// QUILIBRIUM: entries whose signatures verified, shared by every stream.
     pub(crate) verified_signatures: Arc<VerifiedSignatures>,
+    /// QUILIBRIUM: bytes the buffers of every stream hold.
+    pub(crate) stream_buffers: Arc<StreamBufferBytes>,
 }
 
 impl Default for ProtocolConfig {
@@ -286,6 +290,7 @@ impl Default for ProtocolConfig {
             default_max_transmit_size: 65536,
             max_transmit_sizes: HashMap::new(),
             verified_signatures: Arc::default(),
+            stream_buffers: Arc::default(),
         }
     }
 }
@@ -341,7 +346,8 @@ where
                     self.validation_mode,
                     self.max_transmit_sizes,
                 )
-                .with_verified_signatures(self.verified_signatures),
+                .with_verified_signatures(self.verified_signatures)
+                .with_stream_buffers(self.stream_buffers),
             ),
             protocol_id.kind,
         )))
@@ -365,11 +371,63 @@ where
                     self.validation_mode,
                     self.max_transmit_sizes,
                 )
-                .with_verified_signatures(self.verified_signatures),
+                .with_verified_signatures(self.verified_signatures)
+                .with_stream_buffers(self.stream_buffers),
             ),
             protocol_id.kind,
         )))
     }
+}
+
+/// QUILIBRIUM: flushes an outbound stream and hands it back with the outcome. Once a message much
+/// smaller than the buffer is sent, the stream no longer holds the buffer, which `Framed` keeps
+/// and gives access to only in parts.
+pub(crate) fn poll_flush_outbound<T>(
+    mut stream: Framed<T, GossipsubCodec>,
+    cx: &mut Context<'_>,
+) -> (
+    Framed<T, GossipsubCodec>,
+    Poll<Result<(), quick_protobuf_codec::Error>>,
+)
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let flushed = Sink::poll_flush(Pin::new(&mut stream), cx);
+    if matches!(flushed, Poll::Ready(Ok(()))) {
+        let codec = stream.codec_mut();
+        if codec.write_buffer.outgrown_by(codec.encoded) {
+            let mut parts = stream.into_parts();
+            parts.codec.write_buffer.release(&mut parts.write_buffer);
+            stream = Framed::from_parts(parts);
+        }
+    }
+    (stream, flushed)
+}
+
+/// QUILIBRIUM: hands a stream back without the large buffers no message has used for `quiet`. A
+/// buffer with bytes in it belongs to a message in flight and stays.
+pub(crate) fn release_unused<T>(
+    stream: Framed<T, GossipsubCodec>,
+    quiet: Duration,
+) -> Framed<T, GossipsubCodec>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let codec = stream.codec();
+    if !codec.read_buffer.unused_for(quiet) && !codec.write_buffer.unused_for(quiet) {
+        return stream;
+    }
+    let mut parts = stream.into_parts();
+    let codec = &mut parts.codec;
+    for (held, buffer) in [
+        (&mut codec.read_buffer, &mut parts.read_buffer),
+        (&mut codec.write_buffer, &mut parts.write_buffer),
+    ] {
+        if held.unused_for(quiet) && buffer.is_empty() {
+            held.release(buffer);
+        }
+    }
+    Framed::from_parts(parts)
 }
 
 // Gossip codec for the framing
@@ -388,6 +446,12 @@ pub struct GossipsubCodec {
     invalid_signatures: InvalidSignatureBudget,
     /// QUILIBRIUM: entries whose signatures verified (see [`VerifiedSignatures`]).
     verified_signatures: Arc<VerifiedSignatures>,
+    /// QUILIBRIUM: the stream's buffer of bytes received and not yet decoded.
+    read_buffer: HeldBuffer,
+    /// QUILIBRIUM: the stream's buffer of bytes encoded and not yet sent.
+    write_buffer: HeldBuffer,
+    /// QUILIBRIUM: bytes to send when the last message was encoded.
+    encoded: usize,
 }
 
 impl GossipsubCodec {
@@ -404,7 +468,17 @@ impl GossipsubCodec {
             max_transmit_sizes,
             invalid_signatures: InvalidSignatureBudget::default(),
             verified_signatures: Arc::default(),
+            read_buffer: HeldBuffer::default(),
+            write_buffer: HeldBuffer::default(),
+            encoded: 0,
         }
+    }
+
+    /// QUILIBRIUM: counts the stream's buffers in `total`.
+    pub(crate) fn with_stream_buffers(mut self, total: Arc<StreamBufferBytes>) -> Self {
+        self.read_buffer = HeldBuffer::new(total.clone());
+        self.write_buffer = HeldBuffer::new(total);
+        self
     }
 
     /// QUILIBRIUM: shares `verified` with the other streams of a behaviour.
@@ -493,12 +567,21 @@ impl GossipsubCodec {
     }
 }
 
+/// QUILIBRIUM: the most bytes a frame's length prefix takes (a varint of 64 bits).
+const MAX_LENGTH_PREFIX: usize = 10;
+
 impl Encoder for GossipsubCodec {
     type Item<'a> = proto::RPC;
     type Error = quick_protobuf_codec::Error;
 
     fn encode(&mut self, item: Self::Item<'_>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        self.codec.encode(item, dst)
+        // QUILIBRIUM: room for the whole frame, length prefix included, at once. The codec
+        // grows the buffer field by field, and the fields after a large `data` doubled it.
+        dst.reserve(item.get_size() + MAX_LENGTH_PREFIX);
+        let encoded = self.codec.encode(item, dst);
+        self.write_buffer.grown(dst);
+        self.encoded = dst.len();
+        encoded
     }
 }
 
@@ -516,6 +599,7 @@ impl Decoder for GossipsubCodec {
             )
             .into());
         }
+        self.read_buffer.grown(src);
         // QUILIBRIUM: the frame is read here rather than by `quick_protobuf_codec`, so that
         // its entries are counted before any of them is decoded (`scan_rpc`). A frame over
         // the limits is consumed undecoded and reported, and the handler closes the stream.
@@ -532,11 +616,24 @@ impl Decoder for GossipsubCodec {
             )
             .into());
         }
-        if src.len() < prefix_len + frame_len {
+        let missing = (prefix_len + frame_len).saturating_sub(src.len());
+        if missing > 0 {
+            // QUILIBRIUM: once a quarter of a frame longer than one read has arrived, room for
+            // the rest of it at once, and for what the last read brings of the next one. Until
+            // then the buffer doubles, so a peer cannot have a large one reserved by announcing
+            // a length.
+            if frame_len > STREAM_READ_SIZE && src.len() >= frame_len / 4 {
+                src.reserve(missing + STREAM_READ_SIZE);
+                self.read_buffer.grown(src);
+            }
             return Ok(None);
         }
         src.advance(prefix_len);
         let frame = src.split_to(frame_len);
+        // QUILIBRIUM: a buffer much larger than the frame is given up.
+        if self.read_buffer.outgrown_by(frame_len) {
+            self.read_buffer.release(src);
+        }
         if let Err(rejection) = scan_rpc(&frame) {
             return Ok(Some(HandlerEvent::RpcRejected {
                 rejection,

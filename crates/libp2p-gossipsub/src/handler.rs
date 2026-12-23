@@ -36,9 +36,10 @@ use libp2p_swarm::{
 use web_time::Instant;
 
 use crate::{
-    protocol::{GossipsubCodec, ProtocolConfig, RpcRejection},
+    protocol::{poll_flush_outbound, release_unused, GossipsubCodec, ProtocolConfig, RpcRejection},
     rpc::Receiver,
     rpc_proto::proto,
+    stream_buffers::QUIET,
     types::{PeerKind, RawMessage, Rpc, RpcOut},
     ValidationError,
 };
@@ -288,8 +289,11 @@ impl EnabledHandler {
                         continue;
                     }
 
-                    self.outbound_substream =
-                        Some(OutboundSubstreamState::WaitingOutput(substream));
+                    // QUILIBRIUM: the connection's own traffic, pings included, polls the
+                    // handler, so a quiet stream needs no timer to release its buffer.
+                    self.outbound_substream = Some(OutboundSubstreamState::WaitingOutput(
+                        release_unused(substream, QUIET),
+                    ));
                     break;
                 }
                 Some(OutboundSubstreamState::PendingSend(mut substream, message)) => {
@@ -321,8 +325,9 @@ impl EnabledHandler {
                         }
                     }
                 }
-                Some(OutboundSubstreamState::PendingFlush(mut substream)) => {
-                    match Sink::poll_flush(Pin::new(&mut substream), cx) {
+                Some(OutboundSubstreamState::PendingFlush(substream)) => {
+                    let (substream, flushed) = poll_flush_outbound(substream, cx);
+                    match flushed {
                         Poll::Ready(Ok(())) => {
                             self.last_io_activity = Instant::now();
                             self.outbound_substream =
@@ -388,8 +393,9 @@ impl EnabledHandler {
                                 Some(InboundSubstreamState::Closing(substream));
                         }
                         Poll::Pending => {
-                            self.inbound_substream =
-                                Some(InboundSubstreamState::WaitingInput(substream));
+                            self.inbound_substream = Some(InboundSubstreamState::WaitingInput(
+                                release_unused(substream, QUIET),
+                            ));
                             break;
                         }
                     }

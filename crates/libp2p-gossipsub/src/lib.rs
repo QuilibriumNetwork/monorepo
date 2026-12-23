@@ -107,6 +107,9 @@ mod peer_score;
 mod protocol;
 mod rpc;
 mod rpc_proto;
+#[cfg(test)]
+mod stream_buffer_tests;
+mod stream_buffers;
 mod subscription_filter;
 mod time_cache;
 mod topic;
@@ -127,6 +130,7 @@ pub use self::{
         PeerScoreThresholds, TopicScoreParams,
     },
     protocol::{RejectedRpcStats, RpcEntry, RpcRejection},
+    stream_buffers::StreamBufferBytes,
     subscription_filter::{
         AllowAllSubscriptionFilter, CallbackSubscriptionFilter, CombinedSubscriptionFilters,
         MaxCountSubscriptionFilter, RegexSubscriptionFilter, TopicSubscriptionFilter,

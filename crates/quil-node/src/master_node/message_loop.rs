@@ -2830,6 +2830,11 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                         global_frame_cache = global_frames.frames,
                         global_frame_cache_mb = %crate::mem_stats::fmt_mb(global_frames.held_bytes as u64),
                         global_frame_cache_budget_mb = %crate::mem_stats::fmt_mb(global_frames.budget_bytes as u64),
+                        // Buffers of the gossip streams, both directions:
+                        // messages partly received or not yet taken by a peer.
+                        gossip_stream_buffers_mb = %crate::mem_stats::fmt_mb(
+                            p2p_for_recv.gossip_stream_buffer_bytes() as u64
+                        ),
                         // Pinned RocksDB views of live execution branches in
                         // this process; each retains superseded versions on disk.
                         execution_views_held = quil_forest::ExecutionViewAdmission::process().active(),

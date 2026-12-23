@@ -46,6 +46,12 @@ Regression tests: `protocol::tests` (`reproduces_ed448_signed_gossip_verified`, 
 
 Regression tests: `behaviour::tests` (`reproduces_graft_topics_recorded_without_subscription`, `grafts_for_topics_the_peer_did_not_subscribe_to_are_dropped`, `stalled_peer_connections_are_closed`) and `rpc::tests` (`reproduces_unbounded_queued_message_bytes`, `queued_message_bytes_are_released_on_receipt`).
 
+## Stream buffers after a large message
+
+`src/stream_buffers.rs`, `src/protocol.rs` (`GossipsubCodec`, `poll_flush_outbound`), `src/handler.rs`: `asynchronous_codec::Framed` keeps one buffer per direction for the life of the stream and never shrinks it, so upstream holds, for every peer, up to twice the largest message each stream ever carried. A buffer over 64 KiB is now given up at the first message that takes less than a quarter of it, or when the handler is polled after 10 seconds without a large one; what the last read brought of the next message moves to a small buffer. Large messages in a row reuse the buffer (a fresh one for each halved the throughput at 15 MiB), and so do small ones. An outgoing frame gets its buffer in one allocation of its size, and an incoming one once a quarter of it has arrived. A message the peer has not taken yet stays held, within the send queue's limits. `Behaviour::stream_buffer_bytes` counts what all streams hold, for the node's operator log.
+
+Regression tests: `stream_buffer_tests` and `stream_buffers::tests`.
+
 ## PRUNE backoffs for topics the node has not joined
 
 `src/behaviour.rs` (`handle_prune`): upstream stores the backoff a PRUNE asks for (up to an hour) for every topic it names, whether or not the node joined the topic, so one peer could fill the backoff storage without limit. A PRUNE for a topic outside the mesh is now ignored, as upstream fixed it in 0.50.1 (#6707, GHSA-vrx6-jcp8-vm7m). `handle_graft`: the PRUNEs that answer an explicit peer's GRAFT, each storing a backoff, now name only the joined topics. Regression tests: `behaviour::tests` (`reproduces_prune_backoff_for_unjoined_topics`, `explicit_peer_grafts_back_off_only_joined_topics`).
