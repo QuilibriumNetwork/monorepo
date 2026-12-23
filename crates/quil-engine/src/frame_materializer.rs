@@ -1270,13 +1270,15 @@ impl FrameMaterializer {
         // sequential loop below reuses it instead of re-verifying (BLS is
         // already short-circuited by the batch pre-pass).
         //
-        // Safe because FrameHeader validation reads only the prover
-        // registry CACHE — which is frozen at the start of the frame and
-        // refreshed via `refresh_from_store` only AFTER this loop — plus
-        // the header itself; it does NOT read the CRDT trees that
-        // `process_message` mutates mid-loop. So the result is identical
-        // whether computed up front in parallel or in sequence, and no
-        // `process_message` has run yet, so the concurrent
+        // The verdict is that of the state before the frame. Validation reads
+        // the prover registry cache, which is frozen for the frame, and also
+        // the shard's handoff records (session, tip, seal), which
+        // `process_message` writes in the loop below: a header whose session
+        // an earlier item of this frame authorizes is refused here, and would
+        // be accepted in sequence. So how many bundles are validated here is
+        // part of consensus: all of them when the frame carries two or more,
+        // while a lone one is validated in the loop.
+        // No `process_message` has run yet, so the concurrent
         // `validate_message` calls take only shared RwLock reads.
         let fh_validation: std::collections::HashMap<Vec<u8>, bool> = {
             let fh_bytes: Vec<Vec<u8>> = frame

@@ -1817,6 +1817,54 @@ fn committed_frame_digest_in(
     Ok(None)
 }
 
+/// What `genesis`, the parent `filter`'s frame `number` names, stands for when
+/// that frame opens a session: the digest of the frame GLOBAL closed the
+/// shard's session before it at, or `Some(None)` when its records name none (a
+/// shard's first session, a split's or merge's child). `None` when `genesis`
+/// opens no session of the shard at `number`.
+pub fn opened_over(
+    global: &Arc<HypergraphCrdt>,
+    filter: &[u8],
+    number: u64,
+    genesis: &[u8; 32],
+) -> Result<Option<Option<[u8; 32]>>> {
+    let Some(view) = committed_view(global)? else {
+        return Ok(None);
+    };
+    let Some(head) = handoff::head(&view, filter)? else {
+        return Ok(None);
+    };
+    let base = number.saturating_sub(1);
+    for generation in (1..=head.generation).rev() {
+        let Some(session) = handoff::session_at_generation(&view, filter, generation)? else {
+            continue;
+        };
+        // A successor's base is never below its predecessor's.
+        if session.base_frame < base {
+            break;
+        }
+        if session.base_frame != base || session.genesis != *genesis {
+            continue;
+        }
+        let origins = match effective_origins(&view, &session) {
+            Ok(effective) => effective.origins,
+            Err(QuilError::ExecutionUnavailable(_)) => handoff::origins(&view, &session.id()?)?,
+            Err(error) => return Err(error),
+        };
+        return Ok(Some(
+            origins
+                .into_iter()
+                .find(|(source, checkpoint)| {
+                    source.filter == filter
+                        && checkpoint.frame == base
+                        && checkpoint.frame != source.base_frame
+                })
+                .map(|(_, checkpoint)| checkpoint.digest),
+        ));
+    }
+    Ok(None)
+}
+
 /// The frame GLOBAL has executed `filter`'s current session through: its
 /// recorded tip, else its base (nothing executed yet). `None` without a
 /// session.

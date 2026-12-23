@@ -295,21 +295,26 @@ fn presence_exclusion_is_not_scheduled_by_default() {
     assert!(exclusion::require_claims_active(u64::MAX - 1).is_err());
 }
 
-/// Strict vouching is GLOBAL consensus and not scheduled on mainnet; a
-/// process that never fixed its network reads no setting.
+/// Following the executed tip changes what archives store and is not scheduled
+/// on mainnet; a process that never fixed its network reads no setting.
 #[test]
-fn strict_vouching_is_not_scheduled_by_default() {
-    assert_eq!(MAINNET_STRICT_VOUCH_FRAME, None);
-    assert_eq!(strict_vouch_frame_for(0, None), u64::MAX);
-    assert_eq!(strict_vouch_frame_for(0, Some("7")), u64::MAX);
-    assert_eq!(strict_vouch_frame_for(1, Some("7")), 7);
-    assert_eq!(strict_vouch_frame_for(1, Some("soon")), u64::MAX);
-    assert_eq!(strict_vouch_frame_for(1, None), u64::MAX);
-    set_strict_vouch_frame_for_thread(None);
+fn following_the_executed_tip_is_not_scheduled_by_default() {
+    assert_eq!(MAINNET_FOLLOW_EXECUTED_TIP_FRAME, None);
+    assert_eq!(follow_executed_tip_frame_for(0, None, 5), u64::MAX);
+    assert_eq!(follow_executed_tip_frame_for(0, Some("7"), 5), u64::MAX);
+    assert_eq!(follow_executed_tip_frame_for(1, Some("7"), 5), 7);
     assert_eq!(
-        strict_vouch_frame(),
+        follow_executed_tip_frame_for(1, Some("7"), 9),
+        9,
+        "never before the tip frames it reads are recorded"
+    );
+    assert_eq!(follow_executed_tip_frame_for(1, Some("soon"), 5), u64::MAX);
+    assert_eq!(follow_executed_tip_frame_for(1, None, 5), u64::MAX);
+    set_follow_executed_tip_frame_for_thread(None);
+    assert_eq!(
+        follow_executed_tip_frame(),
         u64::MAX,
-        "without init, the mainnet value"
+        "a process that never names its network does not start following"
     );
 }
 

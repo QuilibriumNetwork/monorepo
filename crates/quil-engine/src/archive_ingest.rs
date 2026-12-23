@@ -811,13 +811,13 @@ impl ArchiveAppShardIngest {
             prewarm: None,
             execution_manager,
             inclusion_prover,
+            held_bodies: HeldBodies::over(hypergraph.clone()),
             hypergraph,
             last_materialized: HashMap::new(),
             buffered: HashMap::new(),
             stored: HashMap::new(),
             stored_runs: HashMap::new(),
             held_run_end: HashMap::new(),
-            held_bodies: HeldBodies::default(),
             held: HashMap::new(),
             gap_requests: None,
             prefetch_requests: None,
@@ -3187,7 +3187,7 @@ impl ArchiveAppShardIngest {
             (HashMap::new(), None)
         } else {
             let last = self.materialized_height(address)?;
-            self.carried_chain(address, last, vouched, global_frame)
+            self.carried_chain(address, last, vouched, global_frame)?
         };
         let reached = loop {
             let last = self.materialized_height(address)?;
@@ -3445,14 +3445,21 @@ impl ArchiveAppShardIngest {
     /// number. A buffered copy of another identity is dropped and asked for
     /// again ([`Self::drop_sibling`]). Returns the identities, and the highest
     /// frame whose dropped copy left the frames below it unnamed.
+    ///
+    /// Once GLOBAL frames move shards through the headers they executed
+    /// (`follow_executed_tip_frame`), a session's first header brings the last
+    /// frame of the session before it, which no header may have brought: the
+    /// parent it names, the session's genesis, is read as the frame GLOBAL
+    /// closed that session at ([`crate::app_handoff::opened_over`]). `Err`
+    /// while GLOBAL's records cannot be read.
     fn carried_chain(
         &mut self,
         address: &[u8],
         last: u64,
         vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
         global_frame: Option<u64>,
-    ) -> (HashMap<u64, [u8; 32]>, Option<u64>) {
-        let headers: ChainHeaders = vouched
+    ) -> quil_types::error::Result<CarriedChain> {
+        let mut headers: ChainHeaders = vouched
             .iter()
             .filter(|(&number, header)| {
                 number > last && header.address == address && header.frame_number == number
@@ -3462,6 +3469,30 @@ impl ArchiveAppShardIngest {
                 (number, (frame_identity(header), parent))
             })
             .collect();
+        let follows = global_frame.is_some_and(|frame| {
+            frame > quil_execution::global_intrinsic::handoff::follow_executed_tip_frame()
+        });
+        if follows {
+            let numbers: Vec<u64> = headers.keys().copied().collect();
+            for number in numbers {
+                let below = number - 1;
+                let Some(&(identity, Some(parent))) = headers.get(&number) else {
+                    continue;
+                };
+                let linked = || {
+                    let copy = self.buffered.get(address)?.get(&below)?;
+                    copy.header.as_ref().and_then(frame_identity)
+                };
+                if below <= last || headers.contains_key(&below) || linked() == Some(parent) {
+                    continue;
+                }
+                if let Some(closed) =
+                    crate::app_handoff::opened_over(&self.hypergraph, address, number, &parent)?
+                {
+                    headers.insert(number, (identity, closed));
+                }
+            }
+        }
         let mut carried = HashMap::new();
         let mut broken = None;
         walk_carried_chain(last, &headers, |number, identity, has_header| {
@@ -3507,7 +3538,7 @@ impl ArchiveAppShardIngest {
             }
             copy
         });
-        (carried, broken)
+        Ok((carried, broken))
     }
 
     /// Drop the held copy of frame `number` of `address`, another frame than
@@ -4510,9 +4541,12 @@ fn body_digest(frame: &AppShardFrame) -> [u8; 32] {
 /// it materializes and the receive loop held while it verified each gossiped
 /// frame, and to carry no shard header at all when the wait ran out: on
 /// 2026-10-27 most proposals of every archive did.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct HeldBodies {
     inner: Arc<std::sync::Mutex<HeldBodiesInner>>,
+    /// GLOBAL state, whose records name the frame a session opened over
+    /// ([`Self::mismatch`]).
+    global: Arc<quil_hypergraph::HypergraphCrdt>,
 }
 
 #[derive(Default)]
@@ -4552,6 +4586,54 @@ struct HeldRun {
 }
 
 impl HeldBodies {
+    fn over(global: Arc<quil_hypergraph::HypergraphCrdt>) -> Self {
+        Self {
+            inner: Default::default(),
+            global,
+        }
+    }
+
+    /// [`other_copy_in`] for `need`, with its parent read as sequenced ingest
+    /// reads it: a session's first header names the session's genesis, which
+    /// stands for the frame GLOBAL closed the session before it at
+    /// ([`ArchiveAppShardIngest::carried_chain`]). Only once this archive has
+    /// executed the frame from which ingest does so; unreadable records leave
+    /// the mismatch, and the header is checked again later.
+    fn mismatch(&self, need: &ShardBodyNeed) -> Option<HeldMismatch> {
+        let check = |need: &ShardBodyNeed| {
+            let inner = self.lock();
+            let run = inner.runs.get(&need.address)?;
+            other_copy_in(run, inner.copies.get(&need.address), need)
+        };
+        let found = check(need)?;
+        let (HeldMismatch::Other(at) | HeldMismatch::Unknown(at)) = found;
+        let Some(parent) = need
+            .parent
+            .filter(|_| at.checked_add(1) == Some(need.frame_number))
+        else {
+            return Some(found);
+        };
+        let executed = self
+            .global
+            .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key());
+        let follow = quil_execution::global_intrinsic::handoff::follow_executed_tip_frame();
+        if !executed.is_ok_and(|executed| executed >= follow) {
+            return Some(found);
+        }
+        match crate::app_handoff::opened_over(
+            &self.global,
+            &need.address,
+            need.frame_number,
+            &parent,
+        ) {
+            Ok(Some(closed)) => check(&ShardBodyNeed {
+                parent: closed,
+                ..need.clone()
+            }),
+            _ => Some(found),
+        }
+    }
+
     /// The record, also after a holder panicked.
     fn lock(&self) -> std::sync::MutexGuard<'_, HeldBodiesInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -4627,13 +4709,12 @@ impl HeldBodies {
     /// that number voted, and a frame finalized that no archive could
     /// execute.
     pub fn held_for_vote(&self, need: &ShardBodyNeed) -> Option<u64> {
-        let inner = self.lock();
-        let run = inner.runs.get(&need.address)?;
+        let run = *self.lock().runs.get(&need.address)?;
         let through = need.frame_number;
         if !(through <= run.through || (need.empty && through == run.through + 1)) {
             return None;
         }
-        other_copy_in(run, inner.copies.get(&need.address), need)
+        self.mismatch(need)
             .is_none()
             .then(|| through.saturating_sub(run.cursor))
     }
@@ -4643,9 +4724,7 @@ impl HeldBodies {
     /// the parent the buffered chain names: the frames sequenced ingest
     /// would drop and wait for ([`ArchiveAppShardIngest::carried_chain`]).
     pub fn other_copy(&self, need: &ShardBodyNeed) -> Option<HeldMismatch> {
-        let inner = self.lock();
-        let run = inner.runs.get(&need.address)?;
-        other_copy_in(run, inner.copies.get(&need.address), need)
+        self.mismatch(need)
     }
 
     /// Remember the identity of `frame`, held at `number` of `address` above
@@ -4831,6 +4910,11 @@ fn bound_copies(copies: &mut BTreeMap<u64, HeldCopy>) {
 /// ([`walk_carried_chain`]), by frame number: the identity each names for
 /// its own frame and for its parent.
 type ChainHeaders = BTreeMap<u64, (Option<[u8; 32]>, Option<[u8; 32]>)>;
+
+/// What a walk found ([`ArchiveAppShardIngest::carried_chain`]): the identity
+/// of each frame, and the highest frame whose dropped copy left the frames
+/// below it unnamed.
+type CarriedChain = (HashMap<u64, [u8; 32]>, Option<u64>);
 
 /// A copy of a shard frame held where a walk down a carried chain looks
 /// ([`walk_carried_chain`]): its identity, its parent's, and whether it is
@@ -7188,7 +7272,9 @@ pub(crate) mod tests {
         assert_eq!(held.frames_held_for(&header_need(&header, false)), None);
         // Execution drops that copy.
         let vouched = HashMap::from([(named, header.clone())]);
-        ingest.carried_chain(&filter, cursor, &vouched, None);
+        ingest
+            .carried_chain(&filter, cursor, &vouched, None)
+            .unwrap();
         assert!(
             !ingest.buffered[&filter].contains_key(&(first + 1)),
             "sequenced ingest drops the copy the voter checked"
@@ -7888,7 +7974,7 @@ pub(crate) mod tests {
         while gaps.try_recv().is_ok() {}
         crate::inclusion_summary::roll_now();
         let vouched = HashMap::from([(2, frames[1].header.clone().unwrap())]);
-        ingest.carried_chain(&filter, 1, &vouched, None);
+        ingest.carried_chain(&filter, 1, &vouched, None).unwrap();
         assert_eq!(gaps.try_recv().unwrap(), (filter.clone(), 2));
         expect(
             "carried",
