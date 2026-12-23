@@ -2304,7 +2304,13 @@ pub enum ParentAnchor {
     /// No anchor is recorded for the parent: the session's first recorded
     /// header, one executed before its parent or after its successor, or a
     /// parent without an anchor.
-    Unrecorded,
+    Unrecorded {
+        /// The lowest GLOBAL frame the parent can be anchored at. A frame
+        /// anchors above its parent (the anchor floor its voters check), so
+        /// `g` frames above the highest executed header, the parent of the
+        /// next one is anchored at least `g` above that header. 0: not known.
+        parent_from: u64,
+    },
     /// GLOBAL executed this header before, or its frame is more than
     /// [`LATE_CREDIT_FRAMES`] below the highest one: its root was decided.
     Decided,
@@ -2352,17 +2358,22 @@ pub fn execute_anchor(
     if !first {
         return Ok(ParentAnchor::Decided);
     }
+    let unknown = ParentAnchor::Unrecorded { parent_from: 0 };
     let (parent, tip_anchor) = match recorded {
-        None => (ParentAnchor::Unrecorded, anchor),
-        Some((before, tip_anchor)) if header_frame < before.tip => {
-            (ParentAnchor::Unrecorded, tip_anchor)
+        Some((before, tip_anchor)) if header_frame < before.tip => (unknown, tip_anchor),
+        None | Some((_, 0)) => (unknown, anchor),
+        Some((before, tip_anchor)) => {
+            // The frames GLOBAL skipped between the two; the window decided
+            // a header at the tip already.
+            let skipped = header_frame.saturating_sub(before.tip).saturating_sub(1);
+            let parent = match skipped {
+                0 => ParentAnchor::Recorded(tip_anchor),
+                _ => ParentAnchor::Unrecorded {
+                    parent_from: tip_anchor.saturating_add(skipped),
+                },
+            };
+            (parent, anchor)
         }
-        Some((before, parent_anchor))
-            if before.tip.checked_add(1) == Some(header_frame) && parent_anchor > 0 =>
-        {
-            (ParentAnchor::Recorded(parent_anchor), anchor)
-        }
-        Some(_) => (ParentAnchor::Unrecorded, anchor),
     };
     let mut bytes = Vec::with_capacity(24);
     bytes.extend_from_slice(&window.tip.to_be_bytes());

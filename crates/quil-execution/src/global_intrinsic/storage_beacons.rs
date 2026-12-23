@@ -2,9 +2,11 @@
 //!
 //! From the named storage beacon epoch a frame's root is chained only at the
 //! beacon its parent fixes (`storage_seat::named_beacon`), and one whose
-//! parent has no recorded anchor (`handoff::ParentAnchor::Unrecorded`) by the
-//! check before the epoch. One summary per [`SUMMARY_INTERVAL`] counts both,
-//! while they occur. Logging only: no state is written.
+//! parent has no recorded anchor (`handoff::ParentAnchor::Unrecorded`) only
+//! at one a parent it can have fixes (`storage_seat::unrecorded_parent_beacons`).
+//! One summary per [`SUMMARY_INTERVAL`] counts the roots not chained by
+//! either rule and those chained without a parent record, while they occur.
+//! Logging only: no state is written.
 //!
 //! The same header seen again (executed on a tentative branch and then for
 //! real) is counted once.
@@ -27,16 +29,20 @@ const MAX_SHARDS: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Not chained: it answers for another beacon than the named one.
-    /// `past`: the frame's anchor is already past the named beacon, which its
-    /// voters would have refused, so no root of the frame could chain.
+    /// `past`: the frame's anchor is already past the named beacon, so no
+    /// root of the frame could chain.
     OtherBeacon { past: bool },
-    /// Checked as before the epoch: its parent's anchor is not recorded.
+    /// Not chained: its parent's anchor is not recorded, and no parent the
+    /// frame can have fixes its beacon.
+    NoParentBeacon,
+    /// Chained without a record of its parent's anchor.
     NoParent,
 }
 
 #[derive(Debug, Default)]
 struct Shard {
-    other: u64,
+    /// Not chained, by either rule.
+    refused: u64,
     no_parent: u64,
     last: Option<(u64, Verdict)>,
 }
@@ -48,6 +54,7 @@ pub struct Tracker {
     shards: BTreeMap<Vec<u8>, Shard>,
     other: u64,
     past: u64,
+    no_parent_beacon: u64,
     no_parent: u64,
 }
 
@@ -57,8 +64,9 @@ pub struct Report {
     pub interval_secs: u64,
     pub other_beacon: u64,
     pub anchor_past_beacon: u64,
+    pub no_parent_other_beacon: u64,
     pub no_parent_record: u64,
-    /// `<filter> <other> other beacon, <none> no parent (last frame <n>)`.
+    /// `<filter> <refused> not chained, <none> no parent (last frame <n>)`.
     pub by_shard: String,
     pub unlisted_shards: usize,
 }
@@ -75,16 +83,24 @@ impl Tracker {
             return;
         }
         self.since.get_or_insert(now);
-        let (other, past, no_parent) = match verdict {
-            Verdict::OtherBeacon { past } => (1, u64::from(past), 0),
-            Verdict::NoParent => (0, 0, 1),
+        let (refused, no_parent) = match verdict {
+            Verdict::OtherBeacon { past } => {
+                self.other += 1;
+                self.past += u64::from(past);
+                (1, 0)
+            }
+            Verdict::NoParentBeacon => {
+                self.no_parent_beacon += 1;
+                (1, 0)
+            }
+            Verdict::NoParent => {
+                self.no_parent += 1;
+                (0, 1)
+            }
         };
-        self.other += other;
-        self.past += past;
-        self.no_parent += no_parent;
         if self.shards.len() < MAX_SHARDS || self.shards.contains_key(filter) {
             let shard = self.shards.entry(filter.to_vec()).or_default();
-            shard.other += other;
+            shard.refused += refused;
             shard.no_parent += no_parent;
             shard.last = seen;
         }
@@ -100,8 +116,8 @@ impl Tracker {
         let interval = std::mem::take(self);
         let mut ranked: Vec<_> = interval.shards.iter().collect();
         ranked.sort_by(|a, b| {
-            (b.1.other, b.1.no_parent)
-                .cmp(&(a.1.other, a.1.no_parent))
+            (b.1.refused, b.1.no_parent)
+                .cmp(&(a.1.refused, a.1.no_parent))
                 .then_with(|| a.0.cmp(b.0))
         });
         let by_shard = ranked
@@ -109,9 +125,9 @@ impl Tracker {
             .take(LISTED_SHARDS)
             .map(|(filter, shard)| {
                 format!(
-                    "{} {} other beacon, {} no parent (last frame {})",
+                    "{} {} not chained, {} no parent (last frame {})",
                     hex::encode(filter),
-                    shard.other,
+                    shard.refused,
                     shard.no_parent,
                     shard.last.map_or(0, |(frame, _)| frame)
                 )
@@ -122,6 +138,7 @@ impl Tracker {
             interval_secs: elapsed.as_secs(),
             other_beacon: interval.other,
             anchor_past_beacon: interval.past,
+            no_parent_other_beacon: interval.no_parent_beacon,
             no_parent_record: interval.no_parent,
             by_shard,
             unlisted_shards: ranked.len().saturating_sub(LISTED_SHARDS),
@@ -154,22 +171,24 @@ pub fn flush_due(frame: u64) {
                 interval_secs = report.interval_secs,
                 other_beacon = report.other_beacon,
                 anchor_past_beacon = report.anchor_past_beacon,
+                no_parent_other_beacon = report.no_parent_other_beacon,
                 no_parent_record = report.no_parent_record,
                 by_shard = %report.by_shard,
                 unlisted_shards = report.unlisted_shards,
-                scope = "the shards' proposers, not this node",
+                scope = "the shards' committees, not this node",
                 action = $action,
                 "storage roots by beacon: roots not chained for a beacon other than the one \
-                 their parent frame fixes, and roots taken without a parent record",
+                 their parent frame fixes (without a parent record: than any its parent can \
+                 fix), and roots chained without a parent record",
             )
         };
     }
-    if report.other_beacon > 0 {
+    if report.other_beacon + report.no_parent_other_beacon > 0 {
         summary!(
             warn,
-            "a root not chained counts as a proposal its member missed: a shard listed repeatedly \
-             has proposers on a build before the named storage beacon epoch, or, for those with \
-             the anchor past the beacon, pauses between its frames"
+            "a root not chained counts as a proposal its member missed: updated voters refuse \
+             such a frame, so a shard listed repeatedly has a committee whose quorum runs a \
+             build before the named storage beacon epoch"
         );
     } else {
         summary!(
@@ -183,8 +202,9 @@ pub fn flush_due(frame: u64) {
 mod tests {
     use super::*;
 
-    /// One summary per interval with both counts, a header seen again counted
-    /// once; nothing before the interval ends or when nothing was counted.
+    /// One summary per interval with every count apart, a header seen again
+    /// counted once; nothing before the interval ends or when nothing was
+    /// counted.
     #[test]
     fn roots_are_summarized_once_per_interval() {
         let t0 = Instant::now();
@@ -196,6 +216,7 @@ mod tests {
             tracker.record(t0, &b, 7, Verdict::OtherBeacon { past: false });
         }
         tracker.record(t0, &b, 8, Verdict::OtherBeacon { past: true });
+        tracker.record(t0, &b, 10, Verdict::NoParentBeacon);
         assert_eq!(
             tracker.take_due(t0 + SUMMARY_INTERVAL - Duration::from_secs(1)),
             None
@@ -206,10 +227,11 @@ mod tests {
                 interval_secs: SUMMARY_INTERVAL.as_secs(),
                 other_beacon: 2,
                 anchor_past_beacon: 1,
+                no_parent_other_beacon: 1,
                 no_parent_record: 1,
                 by_shard: format!(
-                    "{} 2 other beacon, 0 no parent (last frame 8); \
-                     {} 0 other beacon, 1 no parent (last frame 1)",
+                    "{} 3 not chained, 0 no parent (last frame 10); \
+                     {} 0 not chained, 1 no parent (last frame 1)",
                     hex::encode(&b),
                     hex::encode(&a)
                 ),

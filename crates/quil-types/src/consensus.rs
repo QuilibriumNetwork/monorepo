@@ -1017,14 +1017,24 @@ mod late_header_credit_epoch_tests {
 /// by its parent: the parent's anchor plus
 /// `storage_seat::STORAGE_BEACON_LEAD`, the first GLOBAL head at which a
 /// successor may be proposed. GLOBAL then records each session's executed
-/// headers and their anchors, and chains a root only at that beacon; a
-/// proposer names it. Before it, a root may name any beacon from its frame's
-/// anchor on.
-/// Consensus-affecting for archives only (seats and the record are archive
-/// state; voters check the same as before): every archive must run a build
-/// carrying the epoch before it, and a proposer on an older build commits a
-/// root GLOBAL chains only when its head is that beacon. Not scheduled on
-/// mainnet; `QUIL_NAMED_STORAGE_BEACON_EPOCH` elsewhere, never by default.
+/// headers and their anchors, and chains a root only at that beacon, or, for
+/// a parent it has no record of, at one a possible parent fixes. A proposer
+/// names it, or commits no root when it is before the frame's anchor, and
+/// voters holding the parent refuse a frame whose root names another. Before
+/// it, a root may name any beacon from its frame's anchor on.
+///
+/// Precondition: measure each shard's pace before setting it. A shard whose
+/// next frame is proposed at a GLOBAL head 10 or more frames after its
+/// parent's anchor anchors past the named beacon, so it commits no root, and
+/// a shard that keeps that pace loses its roots and the rewards held for them.
+///
+/// Consensus-affecting for archives (seats and the record are archive state)
+/// and for shard committees: every archive and every regular node must run a
+/// build carrying the epoch before it. A proposer on an older build loses its
+/// view unless its GLOBAL head is that beacon, and a committee whose quorum
+/// runs older builds signs other beacons, which GLOBAL does not chain. Not
+/// scheduled on mainnet; `QUIL_NAMED_STORAGE_BEACON_EPOCH` elsewhere, never
+/// by default.
 pub const MAINNET_NAMED_STORAGE_BEACON_EPOCH: Option<u64> = None;
 
 static NAMED_STORAGE_BEACON_EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

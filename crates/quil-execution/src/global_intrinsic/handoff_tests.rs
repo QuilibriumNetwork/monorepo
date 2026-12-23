@@ -3749,11 +3749,12 @@ fn execute_anchor_names_the_parent_executed_last() {
     let (_, state) = make_state(&db);
     let id = [0x5b; 32];
     let execute = |frame: u64, anchor: u64| execute_anchor(&state, 3, &id, frame, anchor).unwrap();
-    assert_eq!(execute(1, 10), ParentAnchor::Unrecorded, "the first");
+    let unrecorded = |parent_from| ParentAnchor::Unrecorded { parent_from };
+    assert_eq!(execute(1, 10), unrecorded(0), "the first");
     assert_eq!(execute(2, 11), ParentAnchor::Recorded(10));
     assert_eq!(execute(2, 11), ParentAnchor::Decided, "decided_twice");
-    assert_eq!(execute(4, 13), ParentAnchor::Unrecorded, "after a gap");
-    assert_eq!(execute(3, 12), ParentAnchor::Unrecorded, "after frame 4");
+    assert_eq!(execute(4, 13), unrecorded(11 + 1), "after a gap");
+    assert_eq!(execute(3, 12), unrecorded(0), "after frame 4");
     assert_eq!(execute(3, 12), ParentAnchor::Decided, "decided_twice");
     assert_eq!(
         execute(5, 14),
@@ -3771,12 +3772,8 @@ fn execute_anchor_names_the_parent_executed_last() {
         ))
     );
     assert_eq!(execute(6, 0), ParentAnchor::Recorded(14));
-    assert_eq!(
-        execute(7, 15),
-        ParentAnchor::Unrecorded,
-        "a parent without an anchor"
-    );
-    execute(100, 90);
+    assert_eq!(execute(7, 15), unrecorded(0), "a parent without an anchor");
+    assert_eq!(execute(100, 120), unrecorded(15 + 92), "92 frames skipped");
     assert_eq!(
         execute(99 - LATE_CREDIT_FRAMES, 40),
         ParentAnchor::Decided,

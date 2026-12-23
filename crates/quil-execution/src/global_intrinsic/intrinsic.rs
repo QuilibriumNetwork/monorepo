@@ -4413,9 +4413,11 @@ impl GlobalIntrinsic {
     /// it (`storage_seat::decode_commitment`): its beacon frame must be at or
     /// after the frame's anchor and before `frame_number`, and for a frame
     /// anchored from the named storage beacon epoch on the one its `parent`
-    /// fixes (`storage_seat::named_beacon`), where GLOBAL recorded the
-    /// parent's anchor. `None` when the frame commits nothing GLOBAL can
-    /// chain; its proposer then published nothing in it.
+    /// fixes (`storage_seat::named_beacon`), or where GLOBAL did not record
+    /// the parent's anchor, one a parent it can have fixes
+    /// (`storage_seat::unrecorded_parent_beacons`). `None` when the frame
+    /// commits nothing GLOBAL can chain; its proposer then published nothing
+    /// in it.
     fn storage_commitment(
         &self,
         frame_number: u64,
@@ -4445,7 +4447,15 @@ impl GlobalIntrinsic {
                         return Ok(None);
                     }
                 }
-                ParentAnchor::Unrecorded => {
+                ParentAnchor::Unrecorded { parent_from } => {
+                    let possible = super::storage_seat::unrecorded_parent_beacons(
+                        op.global_frame_number,
+                        parent_from,
+                    );
+                    if !possible.contains(&beacon) {
+                        record(&op.address, op.frame_number, Verdict::NoParentBeacon);
+                        return Ok(None);
+                    }
                     record(&op.address, op.frame_number, Verdict::NoParent);
                 }
                 // Most replays earn no credit, and then chain nothing anyway.
@@ -7551,7 +7561,7 @@ fn record_executed_anchor(
                 op.global_frame_number,
             )
         }
-        _ => Ok(super::handoff::ParentAnchor::Unrecorded),
+        _ => Ok(super::handoff::ParentAnchor::Unrecorded { parent_from: 0 }),
     }
 }
 

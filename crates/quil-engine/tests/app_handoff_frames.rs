@@ -4871,16 +4871,25 @@ impl BeaconRig {
     }
 
     /// The beacon a proposer with the rig's GLOBAL frames names for a frame
-    /// anchored at `anchor`.
-    fn proposed_beacon(&self, anchor: u64, parent_anchor: Option<u64>) -> u64 {
+    /// anchored at `anchor`; `None`: it commits no root.
+    fn proposed_beacon(&self, anchor: u64, parent_anchor: u64) -> Option<u64> {
         quil_engine::app_engine::storage_beacon_frame(
             self.fixture.clock.as_ref(),
             anchor,
             &drain_global_output(anchor),
             parent_anchor,
         )
-        .0
+        .map(|(beacon, _)| beacon)
     }
+}
+
+/// A frame's storage commitment at `beacon`; `None`: the frame commits none.
+fn beacon_commitment(beacon: Option<u64>) -> Vec<u8> {
+    beacon
+        .map(|beacon| {
+            quil_execution::global_intrinsic::storage_seat::encode_commitment(&[0x11; 32], beacon)
+        })
+        .unwrap_or_default()
 }
 
 /// The certified frames of one session, each extending the last.
@@ -4919,6 +4928,17 @@ impl<'a> BeaconChain<'a> {
         beacon: u64,
         state_roots: Vec<Vec<u8>>,
     ) -> CanonicalHeader {
+        self.next_committing(member, anchor, beacon_commitment(Some(beacon)), state_roots)
+    }
+
+    /// [`Self::next_with_roots`] with the storage commitment `commitment`.
+    fn next_committing(
+        &mut self,
+        member: usize,
+        anchor: u64,
+        commitment: Vec<u8>,
+        state_roots: Vec<Vec<u8>>,
+    ) -> CanonicalHeader {
         let mut header = FrameHeader {
             address: self.session.filter.clone(),
             frame_number: self.number,
@@ -4930,11 +4950,7 @@ impl<'a> BeaconChain<'a> {
             parent_selector: self.parent.clone(),
             requests_root: vec![0; 32],
             state_roots,
-            storage_attestation_root:
-                quil_execution::global_intrinsic::storage_seat::encode_commitment(
-                    &[0x11; 32],
-                    beacon,
-                ),
+            storage_attestation_root: commitment,
             ..Default::default()
         };
         certify_anchored(
@@ -5050,9 +5066,9 @@ fn waiting_for_later_global_frames_gives_no_second_beacon() {
     );
 }
 
-/// A root whose parent GLOBAL has no anchor of is checked as before the
-/// epoch: a session's first frame, one whose parent GLOBAL never executed,
-/// and one executed after its successor all chain at a fresh beacon.
+/// A root whose parent GLOBAL has no anchor of still chains at the beacon its
+/// parent fixes: that of a session's first frame, of one whose parent GLOBAL
+/// never executed, and of one executed after its successor.
 #[test]
 fn a_root_without_a_parent_record_still_chains() {
     let keys = keys();
@@ -5065,7 +5081,7 @@ fn a_root_without_a_parent_record_still_chains() {
         [(1, 8)],
         "root_lost_without_parent: the session's first frame"
     );
-    let late = chain.next(1, 6, 10);
+    let late = chain.next(1, 6, 9);
     rig.execute(12, &chain.next(2, 7, 11));
     assert_eq!(
         rig.chained(&source, 2),
@@ -5075,12 +5091,221 @@ fn a_root_without_a_parent_record_still_chains() {
     rig.execute(13, &late);
     assert_eq!(
         rig.chained(&source, 1),
-        [(2, 10)],
+        [(2, 9)],
         "root_lost_without_parent: executed after its successor"
     );
     // The late header left the highest one's anchor recorded.
     rig.execute(14, &chain.next(3, 8, 12));
     assert_eq!(rig.chained(&source, 3), [(4, 12)]);
+}
+
+/// Where a frame of [`chains_unrecorded`] stands to the executed ones.
+#[derive(Clone, Copy, Debug)]
+enum Unrecorded {
+    /// The session's first header.
+    First,
+    /// This many frames after the first, anchored at 4, were never executed.
+    After(u64),
+    /// Its successor, anchored at 12, executed before it.
+    Late,
+}
+
+/// Whether GLOBAL chains the root for `beacon` of a frame anchored at
+/// `anchor` whose parent's anchor it has no record of.
+fn chains_unrecorded(
+    source: &Session,
+    keys: &[FalconPrivateKey],
+    place: Unrecorded,
+    (anchor, beacon): (u64, u64),
+) -> bool {
+    let mut rig = BeaconRig::new(source, &[], 0);
+    let mut chain = BeaconChain::new(source, keys);
+    if !matches!(place, Unrecorded::First) {
+        rig.execute(9, &chain.next(0, 4, 8));
+    }
+    if let Unrecorded::After(skipped) = place {
+        for number in 1..=skipped {
+            chain.next(0, 4 + number, 8 + number);
+        }
+    }
+    let number = chain.number;
+    let header = chain.next(3, anchor, beacon);
+    if matches!(place, Unrecorded::Late) {
+        rig.execute(16, &chain.next(2, 12, 15));
+    }
+    // The last GLOBAL frame that takes an anchor at 4.
+    rig.execute(17, &header);
+    let tip = handoff::session_tip(&rig.fixture.state, &source.id().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(tip.frame, chain.number - 1, "the frame executes either way");
+    match rig.chained(source, 3).as_slice() {
+        [] => false,
+        chained => {
+            assert_eq!(chained, [(number, beacon)]);
+            true
+        }
+    }
+}
+
+/// Without a record of the parent's anchor GLOBAL chains only a beacon a
+/// parent can fix. Each frame anchors above its parent, so the parent is
+/// anchored at most one below the frame, and after skipped frames at least as
+/// many above the last executed one as were skipped.
+#[test]
+fn a_root_without_a_parent_record_chains_only_at_a_beacon_its_parent_can_fix() {
+    let keys = keys();
+    let source = session(&keys, vec![0x7a; 32]);
+    for (place, anchor, chaining) in [
+        (Unrecorded::First, 4, 4..=8),
+        (Unrecorded::After(1), 9, 10..=13),
+        (Unrecorded::After(2), 9, 11..=13),
+        (Unrecorded::Late, 6, 6..=10),
+    ] {
+        let (lowest, highest) = (*chaining.start(), *chaining.end());
+        for beacon in [lowest, highest] {
+            assert!(
+                chains_unrecorded(&source, &keys, place, (anchor, beacon)),
+                "honest_root_lost: {place:?}, anchor {anchor}, beacon {beacon}"
+            );
+        }
+        for (side, beacon) in [("above", highest + 1), ("below", lowest - 1)] {
+            assert!(
+                !chains_unrecorded(&source, &keys, place, (anchor, beacon)),
+                "{side}_bound_chained: {place:?}, anchor {anchor}, beacon {beacon}"
+            );
+        }
+    }
+}
+
+/// A frame that commits no storage root costs its proposer that root alone:
+/// it executes, holds the same reward, counts as the same expected proposal,
+/// and leaves the next frame's beacon as it would with a root.
+#[test]
+fn a_frame_without_a_storage_root_loses_only_that_root() {
+    use quil_execution::global_intrinsic::storage_seat;
+    let keys = keys();
+    let source = session(&keys, vec![0x7b; 32]);
+    let id = source.id().unwrap();
+    let run = |beacon: Option<u64>| {
+        let mut rig = BeaconRig::new(&source, &[], 0);
+        rig.intrinsic = rig.fixture.intrinsic_with(Arc::new(FixedRewards));
+        let mut chain = BeaconChain::new(&source, &keys);
+        rig.execute(9, &chain.next(0, 4, 8));
+        let roots = vec![vec![0; 32]; 4];
+        rig.execute(
+            11,
+            &chain.next_committing(1, 6, beacon_commitment(beacon), roots),
+        );
+        rig.execute(12, &chain.next(2, 7, 11));
+        assert_eq!(
+            rig.chained(&source, 2),
+            [(3, 11)],
+            "next_root_lost: the frame before it commits {beacon:?}"
+        );
+        let slots: Vec<_> = (0..4)
+            .map(|member| {
+                let seat = storage_seat::read(
+                    &rig.fixture.state,
+                    &beacon_member(&source, member),
+                    &source.filter,
+                )
+                .unwrap()
+                .unwrap();
+                let slot = seat.slot(0).unwrap();
+                (
+                    slot.expected,
+                    slot.counted_through,
+                    slot.held_through,
+                    slot.pending.clone(),
+                )
+            })
+            .collect();
+        let tip = handoff::session_tip(&rig.fixture.state, &id)
+            .unwrap()
+            .unwrap();
+        (
+            rig.chained(&source, 1),
+            (
+                slots,
+                tip.frame,
+                handoff::executed_anchor(&rig.fixture.state, &id).unwrap(),
+            ),
+        )
+    };
+    let (named, with) = run(Some(9));
+    let (empty, without) = run(None);
+    eprintln!("REACH empty-root seats and tip: {with:?}");
+    assert_eq!((named, empty), (vec![(2, 9)], vec![]));
+    assert!(
+        with.0
+            .iter()
+            .filter(|seat| seat.0 > 0 && !seat.3.is_empty())
+            .count()
+            == 3,
+        "harness: the three signers must hold a reward"
+    );
+    assert_eq!(without, with, "empty_root_cost: more than the root is lost");
+}
+
+/// Proposers, voters and GLOBAL agree over a run of frames at an uneven
+/// GLOBAL pace, of which GLOBAL never executes one and then two in a row: a
+/// voter refuses no frame, and every root of an executed one chains. A pause
+/// longer than the beacon's lead costs the frame after it its root alone.
+#[test]
+fn proposers_voters_and_global_agree_over_skipped_frames_and_a_pause() {
+    use quil_execution::global_intrinsic::storage_seat;
+    let keys = keys();
+    let source = session(&keys, vec![0x7c; 32]);
+    let mut rig = BeaconRig::new(&source, &[], 0);
+    let mut chain = BeaconChain::new(&source, &keys);
+    let (mut parent, mut executed, mut unrooted) = (0, Vec::new(), Vec::new());
+    // Each proposer's GLOBAL head, and whether GLOBAL executes its frame.
+    let frames = [
+        (8u64, true),
+        (10, true),
+        (11, false),
+        (12, true),
+        (13, false),
+        (14, false),
+        (17, true),
+        (24, true),
+        (25, true),
+        (27, true),
+    ];
+    for (index, (head, executes)) in frames.into_iter().enumerate() {
+        let (number, anchor) = (index as u64 + 1, head - 4);
+        rig.advance(head);
+        let beacon = rig.proposed_beacon(anchor, parent);
+        let commitment = beacon_commitment(beacon);
+        assert!(
+            storage_seat::commitment_acceptable(&commitment, anchor)
+                && !storage_seat::names_other_beacon(&commitment, anchor, parent),
+            "view_lost: frame {number} at GLOBAL head {head}, beacon {beacon:?}, \
+             parent anchor {parent}"
+        );
+        let roots = vec![vec![0; 32]; 4];
+        let header = chain.next_committing(index % 4, anchor, commitment, roots);
+        if executes {
+            rig.execute(head + 1, &header);
+            executed.extend(beacon.map(|beacon| (number, beacon)));
+        }
+        if beacon.is_none() {
+            unrooted.push(number);
+        }
+        parent = anchor;
+    }
+    let mut chained: Vec<_> = (0..4)
+        .flat_map(|member| rig.chained(&source, member))
+        .collect();
+    chained.sort_unstable();
+    assert_eq!(chained, executed, "proposed_root_not_chained");
+    assert_eq!(unrooted, [8], "only the frame after the pause has no root");
+    assert_eq!(
+        rig.proposed_beacon(28, 27),
+        None,
+        "a proposer lacking the named beacon's frame commits no root"
+    );
 }
 
 /// GLOBAL executes a header whose storage root names another beacon than its
@@ -5186,7 +5411,11 @@ fn before_the_named_beacon_epoch_nothing_changes() {
             [(1, 8), (2, 10), (3, 7)],
             "rule_before_epoch: {epoch}"
         );
-        assert_eq!(rig.proposed_beacon(7, Some(6)), 11, "the freshest frame");
+        assert_eq!(
+            rig.proposed_beacon(7, 5),
+            Some(11),
+            "rule_before_epoch: the freshest frame, not the named 10"
+        );
         (
             staged,
             rig.fixture.state.crdt().total_size().to_string(),
@@ -5204,7 +5433,8 @@ fn before_the_named_beacon_epoch_nothing_changes() {
 
 /// The beacon a proposer names passes GLOBAL's check in every frame: at an
 /// uneven GLOBAL pace, in a closing session's last frame that only its seal
-/// brings, and in the first and second frames of the successor.
+/// brings, and in the first and second frames of the successor, the first of
+/// which has that last frame as its parent.
 #[test]
 fn the_beacon_a_proposer_names_chains_across_a_handoff() {
     let (keys, next_keys) = (keys(), self::keys());
@@ -5213,14 +5443,14 @@ fn the_beacon_a_proposer_names_chains_across_a_handoff() {
     let mut rig = BeaconRig::new(&source, &next_members, 0);
     let mut chain = BeaconChain::new(&source, &keys);
     // Each proposer's GLOBAL head; its frame executes one GLOBAL frame later.
-    let mut parent = None;
+    let mut parent = 0;
     let mut last = None;
     for (member, head) in [(0, 8u64), (1, 9), (2, 11), (3, 13)] {
         rig.advance(head);
         let anchor = head - 4;
-        let beacon = rig.proposed_beacon(anchor, parent);
+        let beacon = rig.proposed_beacon(anchor, parent).unwrap();
         let header = chain.next(member, anchor, beacon);
-        parent = Some(anchor);
+        parent = anchor;
         if member < 3 {
             rig.execute(head + 1, &header);
             assert_eq!(
@@ -5245,13 +5475,17 @@ fn the_beacon_a_proposer_names_chains_across_a_handoff() {
         .unwrap();
     assert_eq!((successor.generation, successor.base_frame), (2, 4));
     let mut chain = BeaconChain::new(&successor, &next_keys);
-    let mut parent = None;
     for (member, head) in [(0, 16u64), (1, 18)] {
         rig.advance(head);
         let anchor = head - 4;
-        let beacon = rig.proposed_beacon(anchor, parent);
+        let beacon = rig.proposed_beacon(anchor, parent).unwrap();
+        assert_eq!(
+            beacon,
+            quil_execution::global_intrinsic::storage_seat::named_beacon(parent),
+            "view_lost: the successor at GLOBAL head {head}"
+        );
         rig.execute(head + 1, &chain.next(member, anchor, beacon));
-        parent = Some(anchor);
+        parent = anchor;
         assert_eq!(
             rig.chained(&successor, member),
             [(member as u64 + 5, beacon)],

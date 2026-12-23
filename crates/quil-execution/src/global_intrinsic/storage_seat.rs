@@ -35,7 +35,8 @@
 //!
 //! Response window: a frame commits at the beacon of its proposer's freshest
 //! GLOBAL frame, or from the named storage beacon epoch at the one its parent
-//! fixes ([`named_beacon`]; `encode_commitment`), and its root counts as
+//! fixes ([`named_beacon`]; `encode_commitment`), or not at all when that one
+//! is before its anchor, and its root counts as
 //! published only if GLOBAL executed it within [`RESPONSE_WINDOW_MS`] of that
 //! frame, by the two frames' timestamps (`SeatSlot::response_times`). A member
 //! that keeps no replica must regenerate what a beacon chose inside that time,
@@ -125,6 +126,32 @@ pub fn named_beacon(parent_anchor: u64) -> u64 {
     parent_anchor.saturating_add(STORAGE_BEACON_LEAD)
 }
 
+/// Whether `bytes`, the `storage_attestation_root` of a frame anchored at
+/// GLOBAL frame `anchor`, answers for another beacon than the one its parent,
+/// anchored at `parent_anchor`, fixes: its voters then refuse the frame.
+/// Never before the named storage beacon epoch, for a parent without an
+/// anchor (0), or for bytes that are no commitment (an empty root commits
+/// nothing; `commitment_acceptable` judges the rest).
+pub fn names_other_beacon(bytes: &[u8], anchor: u64, parent_anchor: u64) -> bool {
+    parent_anchor > 0
+        && quil_types::consensus::named_storage_beacon_active(anchor)
+        && decode_commitment(bytes).is_some_and(|(_, beacon)| beacon != named_beacon(parent_anchor))
+}
+
+/// The beacons a frame anchored at `anchor` can answer for when GLOBAL holds
+/// no anchor of its parent: those of the parents it can have. Each frame
+/// anchors above its parent (the anchor floor its voters check), so the
+/// parent is anchored at most one below the frame, and at least at
+/// `parent_from`, what the frames GLOBAL skipped leave it
+/// (`handoff::ParentAnchor::Unrecorded`; 0: not known, no lower bound).
+pub fn unrecorded_parent_beacons(anchor: u64, parent_from: u64) -> std::ops::RangeInclusive<u64> {
+    let lowest = match parent_from {
+        0 => anchor,
+        from => named_beacon(from).max(anchor),
+    };
+    lowest..=named_beacon(anchor.saturating_sub(1))
+}
+
 /// A hash-epoch frame's `storage_attestation_root`: the openings root, then
 /// the GLOBAL frame whose beacon chose the openings (big-endian). That is the
 /// proposer's freshest GLOBAL frame, at or after the frame's anchor
@@ -164,10 +191,11 @@ pub enum Outcome {
 }
 
 /// Whether a hash-epoch frame anchored at GLOBAL frame `anchor` may carry
-/// `bytes` as its `storage_attestation_root`, as its voters check: nothing, or
-/// a commitment whose beacon frame is at or after the anchor (an honest
-/// proposer's freshest frame always is). Whether GLOBAL chains it is
-/// GLOBAL's to decide from its own frames.
+/// `bytes` as its `storage_attestation_root`, as its voters check without its
+/// parent: nothing, or a commitment whose beacon frame is at or after the
+/// anchor (an honest proposer's always is). A voter holding the parent also
+/// checks [`names_other_beacon`]. Whether GLOBAL chains it is GLOBAL's to
+/// decide from its own frames.
 pub fn commitment_acceptable(bytes: &[u8], anchor: u64) -> bool {
     bytes.is_empty() || decode_commitment(bytes).is_some_and(|(_, beacon)| beacon >= anchor)
 }
@@ -1214,6 +1242,51 @@ mod tests {
         let margin = crate::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
         assert_eq!(named_beacon(100), 100 + 1 + margin, "lead_not_lowest_head");
         assert_eq!(named_beacon(u64::MAX), u64::MAX);
+    }
+
+    /// Voters refuse a root for another beacon only from the epoch on, for a
+    /// commitment, and under a parent that has an anchor.
+    #[test]
+    fn only_a_root_for_another_beacon_is_refused_from_the_epoch() {
+        let set = quil_types::consensus::set_named_storage_beacon_epoch_for_thread;
+        let root = |beacon| encode_commitment(&[7; 32], beacon);
+        set(Some(0));
+        for beacon in [6, 8, 10] {
+            assert!(names_other_beacon(&root(beacon), 6, 4), "beacon {beacon}");
+        }
+        assert!(!names_other_beacon(&root(9), 6, 4), "the named one");
+        assert!(!names_other_beacon(&[], 6, 4), "no root");
+        assert!(!names_other_beacon(&[7; 32], 6, 4), "no commitment");
+        assert!(!names_other_beacon(&root(10), 6, 0), "no parent anchor");
+        for epoch in [1, u64::MAX] {
+            set(Some(epoch));
+            assert!(!names_other_beacon(&root(10), 6, 4), "epoch {epoch}");
+        }
+        set(None);
+    }
+
+    /// The bounds hold the beacon of every parent the anchor floor allows,
+    /// and no other from the frame's anchor on.
+    #[test]
+    fn an_unrecorded_parents_beacons_are_those_the_anchor_floor_allows() {
+        let margin = crate::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
+        assert_eq!(
+            unrecorded_parent_beacons(100, 0),
+            100..=100 + margin,
+            "upper_bound: an unknown parent is anchored below the frame"
+        );
+        for (tip, skipped, anchor) in [(50, 1, 52), (50, 1, 54), (50, 2, 60), (50, 3, 54)] {
+            let parents = tip + skipped..anchor;
+            let named: Vec<u64> = parents
+                .map(named_beacon)
+                .filter(|beacon| *beacon >= anchor)
+                .collect();
+            assert_eq!(
+                unrecorded_parent_beacons(anchor, tip + skipped).collect::<Vec<_>>(),
+                named,
+                "tip anchor {tip}, {skipped} skipped, anchor {anchor}"
+            );
+        }
     }
 
     #[test]
