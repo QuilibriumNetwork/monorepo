@@ -321,6 +321,10 @@ pub struct AppParentExecutor {
     /// The tip as last read by a proposal or vote; [`Self::extendable`] runs
     /// in the consensus loop and must not wait for the store's commit lock.
     tip_hint: std::sync::Mutex<Option<Tip>>,
+    /// Runs once, right after the next read of the tip: what another thread
+    /// may do then.
+    #[cfg(test)]
+    after_tip_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The worker this executor serves, for its log lines: they run outside
     /// the worker's span.
     core_id: u32,
@@ -424,6 +428,8 @@ impl AppParentExecutor {
             at_step: std::sync::Mutex::new(None),
             verdicts: std::sync::Mutex::new(std::collections::VecDeque::new()),
             tip_hint: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            after_tip_read: std::sync::Mutex::new(None),
             core_id: 0,
             cited_source: None,
             cited_fetch: Arc::new(std::sync::Mutex::new(CitedParentFetch::default())),
@@ -546,6 +552,10 @@ impl AppParentExecutor {
     fn tip(&self) -> Result<Tip> {
         let tip = self.read_tip()?;
         *self.tip_hint.lock().unwrap_or_else(|e| e.into_inner()) = Some(tip.clone());
+        #[cfg(test)]
+        if let Some(run) = self.after_tip_read.lock().unwrap().take() {
+            run();
+        }
         Ok(tip)
     }
 

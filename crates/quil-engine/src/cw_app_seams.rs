@@ -5869,6 +5869,7 @@ mod tests {
         );
         let liveness = Arc::new(Liveness::default());
         let proposer = proposer.with_liveness(Some(liveness.clone()));
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         let mut header = quil_types::proto::global::FrameHeader {
             address: filter,
             frame_number: 7,
@@ -5968,6 +5969,7 @@ mod tests {
         );
         let liveness = Arc::new(Liveness::default());
         let proposer = proposer.with_liveness(Some(liveness.clone()));
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         // A frame anchored at GLOBAL frame 5, valid but for its vote.
         let frame = |vote: u64| {
             let mut header = quil_types::proto::global::FrameHeader {
@@ -6105,6 +6107,7 @@ mod tests {
         );
         let liveness = Arc::new(Liveness::default());
         let proposer = proposer.with_liveness(Some(liveness.clone()));
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         // A free CodeExecute naming `domain`, as the shard's one bundle.
         let execute = |domain: [u8; 32]| {
             use quil_execution::message_envelope::{
@@ -6314,6 +6317,7 @@ mod tests {
         );
         let liveness = Arc::new(Liveness::default());
         let proposer = proposer.with_liveness(Some(liveness.clone()));
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         // A delivery into `block` at `seq`, as the shard's one bundle: an
         // escrow's, or with `coin` the coin envelope, whose header is the
         // same bar its version. The voter reads the header only; execution
@@ -6637,6 +6641,7 @@ mod tests {
         );
         let liveness = Arc::new(Liveness::default());
         let proposer = proposer.with_liveness(Some(liveness.clone()));
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         let bundle = |inner: Vec<u8>| {
             use quil_execution::message_envelope::{
                 CanonicalMessageBundle, CanonicalMessageRequest,
@@ -6840,6 +6845,10 @@ mod tests {
                     .unwrap_or_default()
             };
             let before = refusals();
+            // The parent is the frame below, whichever number is judged.
+            let number = frame.header.as_ref().unwrap().frame_number;
+            self.proposer
+                .note_frame(digest_from_identity([7; 32]), number - 1);
             let voted = self.proposer.verify(
                 43,
                 digest_from_identity([7; 32]),
@@ -7303,6 +7312,7 @@ mod tests {
         );
         let liveness = Arc::new(Liveness::default());
         let proposer = proposer.with_liveness(Some(liveness.clone()));
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         let mut header = quil_types::proto::global::FrameHeader {
             address: filter,
             frame_number: 7,
@@ -7405,6 +7415,7 @@ mod tests {
             Some(Arc::new(|_| Ok(()))),
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
         );
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         let proposal = |anchor: u64| {
             let frame = AppShardFrame {
                 header: Some(quil_types::proto::global::FrameHeader {

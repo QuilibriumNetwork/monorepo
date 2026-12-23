@@ -165,6 +165,18 @@ fn executor_full(
     parent_check: AppRequestsRootCheck,
     led: Arc<AppLeaderProvider>,
 ) -> AppParentExecutor {
+    executor_at_base(rig, anchor, validate, parent_check, led, None)
+}
+
+/// [`executor_full`] under a committee session's base frame and genesis.
+fn executor_at_base(
+    rig: &Rig,
+    anchor: Arc<dyn ClockStore>,
+    validate: ProposalValidation,
+    parent_check: AppRequestsRootCheck,
+    led: Arc<AppLeaderProvider>,
+    session_base: Option<(u64, [u8; 32])>,
+) -> AppParentExecutor {
     let executor = AppParentExecutor::new(
         rig.filter.clone(),
         rig.filter.clone(),
@@ -178,7 +190,7 @@ fn executor_full(
         parent_check,
         rig.materialized.clone(),
         led,
-        None,
+        session_base,
     );
     executor.bind_blocks(rig.blocks.clone());
     executor
@@ -3587,11 +3599,10 @@ fn a_stopping_host_ends_a_running_private_execution() {
     );
 }
 
-// A second frame at a number the parent already holds. While a parent is
-// finalized but not executed here, or its body is missing,
-// `AppParentExecutor::prepare` fails and the voter's fallback checks the
-// proposal against the canonical state, which is the parent's pre-state. These
-// tests pass while that stands: a fix turns every vote for `alternate` false.
+// A frame whose number does not follow the parent it names. The parent's
+// digest does not bind the number, so a voter takes the parent's own number
+// from its materialized tip or from the private execution of the parent, and
+// votes for no frame while it has neither.
 
 /// Shard frame 1 (executed), frame 2 (the selected parent) and proposals
 /// naming frame 2 as their parent in the next view.
@@ -3605,6 +3616,10 @@ struct CommittedNumber {
     wrong_root: AppShardFrame,
     /// The honest child, frame 3.
     child: AppShardFrame,
+    /// Numbered 4, over the honest child's state.
+    skipped: AppShardFrame,
+    /// Numbered 0, over the parent's state.
+    zero: AppShardFrame,
 }
 
 /// Finalize `frame` and execute it canonically as the engine does.
@@ -3656,20 +3671,35 @@ fn committed_number() -> CommittedNumber {
     header.state_roots[0] = vec![1; header.state_roots[0].len()];
     header.output = proposal_output(header);
     execute(&rig, &tip);
-    let over_parent = executor(&rig, rig.clock.clone(), true, canonical_check(&rig))
-        .prepare(parent_digest, RANK + 1)
-        .unwrap();
+    let parents = executor(&rig, rig.clock.clone(), true, canonical_check(&rig));
+    let over_parent = parents.prepare(parent_digest, RANK + 1).unwrap();
     let child = child_at(&rig, &over_parent, parent_digest, RANK + 2);
+    let mut zero = child.clone();
+    let header = zero.header.as_mut().unwrap();
+    header.frame_number = 0;
+    header.requests_root = compute_requests_root(
+        &[],
+        &rig.filter,
+        0,
+        Some(over_parent.manager.as_ref()),
+        Some(&quil_tries::ShaInclusionProver),
+        over_parent.crdt.has_forest(),
+    )
+    .unwrap();
+    header.output = proposal_output(header);
+    let over_child = parents.prepare(offer(&rig, &child), RANK + 2).unwrap();
+    let skipped = child_at(&rig, &over_child, parent_digest, RANK + 2);
     let number = |frame: &AppShardFrame| frame.header.as_ref().unwrap().frame_number;
     assert_eq!(
         [
             number(&tip),
             number(&parent),
             number(&alternate),
-            number(&child)
+            number(&child),
+            number(&skipped),
         ],
-        [1, 2, 2, 3],
-        "the alternate repeats its parent's number"
+        [1, 2, 2, 3, 4],
+        "the alternate repeats its parent's number and the skipped one passes the child's"
     );
     assert_ne!(app_frame_digest(&alternate).unwrap(), parent_digest);
     CommittedNumber {
@@ -3679,6 +3709,8 @@ fn committed_number() -> CommittedNumber {
         alternate,
         wrong_root,
         child,
+        skipped,
+        zero,
     }
 }
 
@@ -3690,6 +3722,16 @@ impl CommittedNumber {
         member
     }
 
+    fn context(&self, epoch: u64) -> quil_cw_consensus::adapters::ProposalContext {
+        quil_cw_consensus::adapters::ProposalContext {
+            epoch,
+            view: RANK + 2,
+            parent_view: RANK + 1,
+            parent: self.parent_digest,
+            leader: None,
+        }
+    }
+
     fn votes(
         &self,
         voter: &dyn quil_cw_consensus::adapters::GlobalProposer,
@@ -3697,16 +3739,27 @@ impl CommittedNumber {
         frame: &AppShardFrame,
     ) -> bool {
         voter.verify_with_context(
-            quil_cw_consensus::adapters::ProposalContext {
-                epoch,
-                view: RANK + 2,
-                parent_view: RANK + 1,
-                parent: self.parent_digest,
-                leader: None,
-            },
+            self.context(epoch),
             app_frame_digest(frame).unwrap(),
             Some(prost::Message::encode_to_vec(frame)),
         )
+    }
+
+    /// One ask of the adapter's verify loop: the vote, or `None` when the
+    /// voter waits and is asked again.
+    fn ask(
+        &self,
+        voter: &dyn quil_cw_consensus::adapters::GlobalProposer,
+        epoch: u64,
+        frame: &AppShardFrame,
+    ) -> Option<bool> {
+        voter
+            .verify_or_defer(
+                self.context(epoch),
+                app_frame_digest(frame).unwrap(),
+                Some(prost::Message::encode_to_vec(frame)),
+            )
+            .ok()
     }
 
     /// Why `parents` cannot execute the selected parent privately.
@@ -3743,10 +3796,11 @@ fn valid() -> ProposalValidation {
 
 const EXECUTING: &str = "canonical execution of the next frame is in progress";
 
-/// The parent is finalized and still executing: the voter votes for a second
-/// frame at the parent's own number.
+/// The parent is finalized and still executing: the voter votes for no second
+/// frame at the parent's own number, though the canonical state is that
+/// frame's pre-state too, and the honest child waits for the execution.
 #[test]
-fn a_voter_takes_a_second_frame_at_its_executing_parents_number() {
+fn a_second_frame_at_an_executing_parents_number_gets_no_vote() {
     let frames = committed_number();
     let member = frames.member();
     offer(&member, &frames.parent);
@@ -3756,21 +3810,30 @@ fn a_voter_takes_a_second_frame_at_its_executing_parents_number() {
     assert!(refusal.contains(EXECUTING), "{refusal}");
     assert!(!parents.is_canonical_parent(frames.parent_digest).unwrap());
     assert!(
-        frames.votes(&voter, 0, &frames.alternate),
-        "the voter refused the second frame 2"
+        !frames.votes(&voter, 0, &frames.alternate),
+        "voted for a second frame 2 while frame 2 executes"
     );
-    assert!(
-        !frames.votes(&voter, 0, &frames.wrong_root),
-        "the fallback does not judge the pre-state"
+    assert!(!frames.votes(&voter, 0, &frames.wrong_root));
+    assert_ne!(
+        frames.ask(&voter, 0, &frames.alternate),
+        Some(true),
+        "voted for a second frame 2 while frame 2 executes"
     );
+    assert_eq!(
+        frames.ask(&voter, 0, &frames.child),
+        None,
+        "the honest child waits for its executing parent"
+    );
+    execute(&member, &frames.parent);
+    assert_eq!(frames.ask(&voter, 0, &frames.child), Some(true));
+    assert_eq!(frames.ask(&voter, 0, &frames.alternate), Some(false));
 }
 
-/// In the same state the parent's honest child already gets no vote from the
-/// fallback, so refusing there loses none. A member that executed the parent
-/// privately before it finalized votes for the child, and refuses the second
-/// frame, without reaching the fallback.
+/// A member that executed the parent privately before it finalized votes for
+/// the child, and refuses the second frame, while the canonical execution
+/// runs; one that did not takes the child once it ends.
 #[test]
-fn an_executing_parents_honest_child_gets_no_vote_from_the_fallback() {
+fn an_executing_parents_honest_child_is_voted_for_over_either_execution() {
     let frames = committed_number();
     let member = frames.member();
     offer(&member, &frames.parent);
@@ -3780,10 +3843,7 @@ fn an_executing_parents_honest_child_gets_no_vote_from_the_fallback() {
     let (parents, voter) = voter_over(&member, valid());
     let refusal = frames.refusal(&parents);
     assert!(refusal.contains(EXECUTING), "{refusal}");
-    assert!(
-        !frames.votes(&voter, 0, &frames.child),
-        "the fallback voted for the honest child"
-    );
+    assert!(!frames.votes(&voter, 0, &frames.child));
     assert!(frames.votes(&early, 0, &frames.child));
     assert!(!frames.votes(&early, 0, &frames.alternate));
     // Once executed, the parent is the tip and the same voter takes the child.
@@ -3792,12 +3852,12 @@ fn an_executing_parents_honest_child_gets_no_vote_from_the_fallback() {
     assert!(!frames.votes(&voter, 0, &frames.alternate));
 }
 
-/// The one vote the fallback gives an honest child: the parent executes
-/// canonically while the voter prepares it, so `prepare` fails and the
-/// canonical check passes. Refusing whenever `prepare` fails would lose it;
-/// asking again whether the parent is the tip keeps it.
+/// The parent executes canonically while the voter prepares it, so the
+/// private execution fails. Asked again, the voter takes the honest child
+/// against the new tip; and while the engine's height still trails that tip
+/// the second frame is refused and the child waits.
 #[test]
-fn an_honest_child_is_voted_for_when_its_parent_executes_during_the_check() {
+fn an_honest_child_keeps_its_vote_when_its_parent_executes_during_the_check() {
     let frames = committed_number();
     let member = frames.member();
     offer(&member, &frames.parent);
@@ -3813,23 +3873,40 @@ fn an_honest_child_is_voted_for_when_its_parent_executes_during_the_check() {
     };
     let (parents, voter) = voter_over(&member, hook);
     assert!(!parents.is_canonical_parent(frames.parent_digest).unwrap());
-    let voted = frames.votes(&voter, 0, &frames.child);
+    let first = frames.ask(&voter, 0, &frames.child);
     assert!(ran.load(Ordering::SeqCst));
     assert!(
         parents.prepared.lock().unwrap().is_none(),
-        "the private execution failed, so the vote is the fallback's"
+        "the private execution failed"
     );
-    assert!(voted, "the fallback refused the honest child");
     assert!(parents.is_canonical_parent(frames.parent_digest).unwrap());
-    assert!(!frames.votes(&voter, 0, &frames.alternate));
+    assert_ne!(
+        first,
+        Some(false),
+        "refused the honest child of a parent that executed during the check"
+    );
+    member.materialized.store(1, Ordering::SeqCst);
+    assert_eq!(
+        frames.ask(&voter, 0, &frames.alternate),
+        Some(false),
+        "voted for a second frame 2 after frame 2 executed during the check"
+    );
+    assert_eq!(
+        frames.ask(&voter, 0, &frames.child),
+        None,
+        "the honest child waits for the engine's height"
+    );
+    member.materialized.store(2, Ordering::SeqCst);
+    assert_eq!(frames.ask(&voter, 0, &frames.child), Some(true));
+    assert_eq!(frames.ask(&voter, 0, &frames.alternate), Some(false));
 }
 
 /// Without the parent's body, the clock store gives the parent's number only
 /// once the parent is in it. Before that the store ends at frame 1 and the
 /// proposal names the parent by digest alone; the voter votes for the second
-/// frame in both states.
+/// frame in neither state.
 #[test]
-fn a_missing_parents_number_is_in_the_clock_store_only_once_finalized() {
+fn a_second_frame_under_a_missing_parent_gets_no_vote() {
     let frames = committed_number();
     let latest = |rig: &Rig| {
         let frame = rig.clock.get_latest_shard_clock_frame(&rig.filter).unwrap();
@@ -3847,14 +3924,193 @@ fn a_missing_parents_number_is_in_the_clock_store_only_once_finalized() {
     let (number, digest) = latest(&member);
     assert_eq!(number, 1);
     assert_ne!(digest, frames.parent_digest);
-    assert!(
-        frames.votes(&voter, 0, &frames.alternate),
-        "the voter refused the second frame 2 under a missing parent"
+    assert_eq!(
+        frames.ask(&voter, 0, &frames.alternate),
+        Some(false),
+        "voted for a second frame 2 under a missing parent"
     );
-    assert!(!frames.votes(&voter, 0, &frames.child));
+    assert_eq!(frames.ask(&voter, 0, &frames.child), Some(false));
     commit_canonical_parent(&member, &frames.parent);
     assert_eq!(latest(&member), (2, frames.parent_digest));
-    assert!(frames.votes(&voter, 0, &frames.alternate));
+    assert_ne!(
+        frames.ask(&voter, 0, &frames.alternate),
+        Some(true),
+        "voted for a second frame 2 under a finalized missing parent"
+    );
+    assert!(!frames.votes(&voter, 0, &frames.alternate));
+}
+
+/// A voter that cannot read its materialized tip knows neither its own height
+/// nor the parent's: it votes for neither frame, says so once however many
+/// proposals it refuses, and says when it reads the tip again.
+#[test]
+fn a_voter_with_an_unreadable_tip_votes_for_no_frame_and_says_so() {
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    let (parents, voter) = voter_over(&member, valid());
+    member
+        .clock
+        .delete_shard_clock_frame_range(&member.filter, 1, 2)
+        .unwrap();
+    assert!(
+        parents.is_canonical_parent(frames.parent_digest).is_err(),
+        "harness: the tip must be unreadable"
+    );
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let installed = logs.install();
+    for _ in 0..3 {
+        assert_eq!(
+            frames.ask(&voter, 0, &frames.alternate),
+            Some(false),
+            "voted for a second frame 2 with an unreadable tip"
+        );
+        assert_eq!(frames.ask(&voter, 0, &frames.child), Some(false));
+    }
+    let warned = logs.lines_with("materialized tip is unreadable");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    commit_canonical_parent(&member, &frames.tip);
+    assert_eq!(frames.ask(&voter, 0, &frames.child), Some(true));
+    assert_eq!(frames.ask(&voter, 0, &frames.alternate), Some(false));
+    let ended = logs.lines_with("materialized tip is readable again");
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    drop(installed);
+}
+
+/// Execution of the next frame may end between the read that finds the parent
+/// to be the tip and the checks. The parent's number is the one that read
+/// found: a frame numbered for the newer tip, over its state, is refused.
+#[test]
+fn a_frame_numbered_for_a_tip_that_moved_during_the_check_gets_no_vote() {
+    let frames = committed_number();
+    let member = frames.member();
+    execute(&member, &frames.parent);
+    let (parents, voter) = voter_over(&member, valid());
+    let ran = Arc::new(AtomicBool::new(false));
+    *parents.after_tip_read.lock().unwrap() = Some(Box::new({
+        let (member, child, ran) = (member.clone(), frames.child.clone(), ran.clone());
+        move || {
+            execute(&member, &child);
+            ran.store(true, Ordering::SeqCst);
+        }
+    }));
+    let vote = frames.ask(&voter, 0, &frames.skipped);
+    assert!(ran.load(Ordering::SeqCst));
+    assert_eq!(member.materialized.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        vote,
+        Some(false),
+        "voted for frame 4 naming frame 2 as its parent"
+    );
+}
+
+/// A committee session starts at a base frame under its own genesis digest.
+/// With the tip at the base, the session's first frame, base + 1, is voted
+/// for, and a frame at the base's own number is not.
+#[test]
+fn the_first_frame_above_a_session_base_is_voted_for() {
+    let base_digest = digest_from_identity([6; 32]);
+    let source = rig();
+    let (tip, tip_digest) = parent(&source, 0);
+    offer(&source, &tip);
+    let over_tip = executor(
+        &source,
+        source.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    )
+    .prepare(tip_digest, RANK)
+    .unwrap();
+    let first = child_at(&source, &over_tip, base_digest, RANK + 2);
+    let mut repeated = first.clone();
+    let header = repeated.header.as_mut().unwrap();
+    assert_eq!(header.frame_number, 2);
+    header.frame_number = 1;
+    header.output = proposal_output(header);
+
+    let member = rig();
+    execute(&member, &tip);
+    let led = leader(&member, member.clock.clone());
+    let parents = Arc::new(executor_at_base(
+        &member,
+        member.clock.clone(),
+        valid(),
+        canonical_check(&member),
+        led.clone(),
+        Some((1, [6; 32])),
+    ));
+    let voter = seam(&member, led, parents, Arc::new(Sent::default()));
+    let votes = |frame: &AppShardFrame| {
+        use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
+        voter.verify_with_context(
+            ProposalContext {
+                epoch: 1,
+                view: RANK + 2,
+                parent_view: 0,
+                parent: base_digest,
+                leader: None,
+            },
+            app_frame_digest(frame).unwrap(),
+            Some(prost::Message::encode_to_vec(frame)),
+        )
+    };
+    assert!(
+        votes(&first),
+        "refused the first frame above the session base"
+    );
+    assert!(!votes(&repeated));
+}
+
+/// A restarted member, its height read from the store as the engine reads it,
+/// votes for the honest child of its executed tip at once.
+#[test]
+fn a_restarted_voter_votes_for_the_child_of_its_executed_tip() {
+    let frames = committed_number();
+    let mut member = rig();
+    execute(&member, &frames.tip);
+    execute(&member, &frames.parent);
+    let height = member
+        .manager
+        .read_app_materialized_cursor(&member.filter)
+        .unwrap();
+    member.materialized = Arc::new(AtomicU64::new(height));
+    member.blocks = BlockStore::new();
+    let (_, voter) = voter_over(&member, valid());
+    assert_eq!(
+        frames.ask(&voter, 0, &frames.child),
+        Some(true),
+        "a restarted voter refused the honest child of its tip"
+    );
+    assert_eq!(frames.ask(&voter, 0, &frames.alternate), Some(false));
+}
+
+/// Frame number 0 follows no parent: it is refused over the materialized tip.
+#[test]
+fn frame_zero_over_the_executed_parent_gets_no_vote() {
+    let frames = committed_number();
+    let member = frames.member();
+    execute(&member, &frames.parent);
+    let (_, voter) = voter_over(&member, valid());
+    assert!(frames.votes(&voter, 0, &frames.child));
+    assert!(
+        !frames.votes(&voter, 0, &frames.zero),
+        "voted for frame 0 over the materialized tip"
+    );
+}
+
+/// Frame number 0 is refused over a private execution of the parent too.
+#[test]
+fn frame_zero_over_a_privately_executed_parent_gets_no_vote() {
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    let (parents, voter) = voter_over(&member, valid());
+    assert!(frames.votes(&voter, 0, &frames.child));
+    assert!(parents.prepared.lock().unwrap().is_some());
+    assert!(
+        !frames.votes(&voter, 0, &frames.zero),
+        "voted for frame 0 over a private execution"
+    );
 }
 
 /// `voter` under a committee session of `rig`'s shard, reading its parents as
@@ -3905,10 +4161,10 @@ fn session_voter(
 }
 
 /// Under a committee session the parent is read before the voter's check, by
-/// the same private execution, so the fallback is not reached: the second
-/// frame gets no vote while the parent executes or is missing.
+/// the same private execution: the second frame gets no vote while the parent
+/// executes or is missing.
 #[test]
-fn a_session_voter_refuses_before_the_fallback() {
+fn a_session_voter_refuses_without_the_parents_state() {
     let frames = committed_number();
     let host = |held: bool, committed: bool| {
         let member = frames.member();
@@ -3933,16 +4189,48 @@ fn a_session_voter_refuses_before_the_fallback() {
         );
         assert!(!frames.votes(&unable, 1, &frames.child));
     }
+    // Neither held nor finalized: nothing here will bring it.
+    assert_eq!(
+        frames.ask(&host(false, false), 1, &frames.child),
+        Some(false)
+    );
+}
+
+/// Under a committee session an honest child waits for its parent's canonical
+/// execution, and then for the engine's height, rather than losing the vote.
+#[test]
+fn a_session_vote_waits_while_its_parent_executes() {
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    commit_canonical_parent(&member, &frames.parent);
+    let (parents, inner) = voter_over(&member, valid());
+    let session = session_voter(&member, parents, inner);
+    assert_eq!(
+        frames.ask(&session, 1, &frames.child),
+        None,
+        "a session refused the honest child of an executing parent"
+    );
+    execute(&member, &frames.parent);
+    member.materialized.store(1, Ordering::SeqCst);
+    assert_eq!(
+        frames.ask(&session, 1, &frames.child),
+        None,
+        "a session refused the honest child while the engine's height trails"
+    );
+    assert_eq!(frames.ask(&session, 1, &frames.alternate), Some(false));
+    member.materialized.store(2, Ordering::SeqCst);
+    assert_eq!(frames.ask(&session, 1, &frames.child), Some(true));
+    assert_eq!(frames.ask(&session, 1, &frames.alternate), Some(false));
 }
 
 /// Execution commits the cursor before the engine advances its in-memory
 /// height. Between the two the parent reads as the canonical tip while the
-/// canonical check still counts from the frame below it, so a second frame at
-/// the parent's number is voted for outside the fallback, under a committee
-/// session too, when the parent changed no state. A fix of the fallback alone
-/// leaves both votes.
+/// canonical check still counts from the frame below it: neither frame gets a
+/// vote, on a plain host or under a committee session, until the height
+/// reaches the cursor.
 #[test]
-fn a_second_frame_is_voted_for_while_the_engines_height_trails_the_cursor() {
+fn no_frame_is_voted_for_while_the_engines_height_trails_the_cursor() {
     let frames = committed_number();
     let member = frames.member();
     offer(&member, &frames.parent);
@@ -3961,7 +4249,7 @@ fn a_second_frame_is_voted_for_while_the_engines_height_trails_the_cursor() {
         ]
     };
     // Plain host: alternate, child; session host: alternate, child.
-    assert_eq!(answers(1), [true, false, true, false], "height behind");
+    assert_eq!(answers(1), [false; 4], "height behind");
     assert_eq!(
         answers(2),
         [false, true, false, true],
