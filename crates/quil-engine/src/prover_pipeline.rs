@@ -5136,4 +5136,127 @@ mod tests {
         quil_forest::storage_health::release_store(role);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
+
+    /// The confirm wait line splits the pending seats by what they wait for:
+    /// one whose shard GLOBAL recorded a snapshot of waits for this node's
+    /// encode; one it recorded none of (its shard produces no frames) has
+    /// nothing to encode and renews at the grace frame, and is not told to
+    /// await an encode. A seat moving from one to the other is reported.
+    #[test]
+    fn the_confirm_wait_line_tells_unrecorded_snapshots_from_encoding_ones() {
+        use crate::provers::lifecycle::ProverLifecycle;
+        use std::sync::Arc;
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
+        let epoch = 2;
+        let frame = quil_types::consensus::storage_snapshot_frame(epoch) + 5;
+        let [recorded, unrecorded] = [0xF1u8, 0xF2].map(|b| vec![b; 32]);
+        let wm = Arc::new(crate::test_support::TestWorkerManager::new());
+        let allocator = Arc::new(crate::worker_allocator::WorkerAllocator::new(
+            wm.clone(),
+            Arc::new(crate::test_support::TestProverRegistry::new()),
+            vec![0xCD; 32],
+        ));
+        let lifecycle = Arc::new(ProverLifecycle::new(
+            vec![0xCD; 32],
+            allocator,
+            Arc::new(crate::halt_state::HaltState::new()),
+            crate::current_frame::CurrentFrame::new(),
+            crate::provers::proposer::Strategy::RewardGreedy,
+        ));
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        // The shards GLOBAL recorded a snapshot of.
+        let records = Arc::new(std::sync::Mutex::new(vec![recorded.clone()]));
+        let lookup = records.clone();
+        let pipeline = super::ProverPipeline {
+            lifecycle,
+            worker_manager: wm,
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            key_manager: Arc::new(crate::test_support::TestKeyManager::new(
+                Vec::new(),
+                Vec::new(),
+            )),
+            bls_pubkey: Vec::new(),
+            prover_address: [0xCD; 32],
+            multisig_ed448_seeds: Vec::new(),
+            delegate_address: Vec::new(),
+            transport: Arc::new(crate::test_support::TestProverMessageTransport::new()),
+            hypergraph: Some(crdt),
+            replica_store: Some(quil_store::replica_store::ReplicaStore::new(Arc::new(
+                quil_store::RocksDb::open_in_memory().unwrap(),
+            ))),
+            storage_for_filter: None,
+            remote_storage_confirm: None,
+            pending_shard_changes: None,
+            storage_snapshot: Some(Arc::new(move |shard: &[u8], epoch: u64| {
+                let held = lookup.lock().unwrap().iter().any(|held| held == shard);
+                held.then_some(quil_types::consensus::StorageSnapshotRoots {
+                    epoch,
+                    frame: 1,
+                    anchor: 1,
+                    roots: [[0x11; 32]; 4],
+                })
+            })),
+            local_message_collector: None,
+            current_frame: None,
+        };
+        // The line one confirm of `filters` logs.
+        let line = |filters: &[Vec<u8>]| {
+            let before = logs.lock().unwrap().len();
+            let prepared = pipeline.storage_confirm_leaf_roots(filters, frame).unwrap();
+            assert_eq!(left_out_filters(&prepared), filters, "each seat is pending");
+            pipeline.report_left_out_seats(frame, &prepared);
+            let logged = String::from_utf8(logs.lock().unwrap()[before..].to_vec()).unwrap();
+            logged
+                .lines()
+                .find(|line| line.contains("confirmation submits the seats whose storage snapshot"))
+                .expect("PENDING-SEATS-NOT-REPORTED")
+                .to_string()
+        };
+        const ENCODES: &str = "an expected wait while their snapshots encode";
+        const NOTHING: &str = "so there is nothing to encode";
+        let shown = |filter: &[u8]| format!("unrecorded_filters={} ", hex::encode(filter));
+
+        let none = line(std::slice::from_ref(&unrecorded));
+        assert!(
+            none.contains(NOTHING) && !none.contains(ENCODES),
+            "UNRECORDED-SEAT-TOLD-TO-AWAIT-ENCODE: {none}"
+        );
+        assert!(
+            none.contains(" unrecorded=1 ")
+                && none.contains(" not_started=0 ")
+                && none.contains(&shown(&unrecorded))
+                && none.contains("scope=\"network\""),
+            "{none}"
+        );
+
+        let encodes = line(std::slice::from_ref(&recorded));
+        assert!(
+            encodes.contains(ENCODES) && !encodes.contains(NOTHING),
+            "RECORDED-SEAT-TOLD-NOTHING-TO-ENCODE: {encodes}"
+        );
+        assert!(
+            encodes.contains(" unrecorded=0 ") && encodes.contains("scope=\"local\""),
+            "{encodes}"
+        );
+
+        let both = line(&[recorded.clone(), unrecorded.clone()]);
+        assert!(
+            both.contains(ENCODES) && both.contains(NOTHING) && both.contains(&shown(&unrecorded)),
+            "both cases, the unrecorded seat named: {both}"
+        );
+
+        // The same seats stay pending; GLOBAL records the second's snapshot.
+        records.lock().unwrap().push(unrecorded.clone());
+        let now = line(&[recorded, unrecorded]);
+        assert!(
+            now.contains(" unrecorded=0 ") && !now.contains(NOTHING),
+            "{now}"
+        );
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+    }
 }

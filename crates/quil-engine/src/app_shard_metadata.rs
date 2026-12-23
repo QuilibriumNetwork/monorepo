@@ -1019,6 +1019,50 @@ mod tests {
         assert_eq!(crate::storage_jobs::take_wait(&filter, epoch), None);
     }
 
+    /// A seat GLOBAL recorded no snapshot for by the grace frame (its shard
+    /// produces no frames) is told so, not to check CPU and disk load; one
+    /// whose recorded snapshot did not finish still is.
+    #[test]
+    fn a_renewal_without_a_recorded_snapshot_names_the_shard_not_load() {
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        let (member, epoch) = (vec![0x4A; 32], 77);
+        let (unrecorded, unfinished) = (vec![0x4B; 32], vec![0x4C; 32]);
+        let replicas = quil_store::replica_store::ReplicaStore::new(Arc::new(
+            quil_store::RocksDb::open_in_memory().unwrap(),
+        ));
+        for filter in [&unrecorded, &unfinished] {
+            snapshot_storage_confirm(
+                &make_crdt(),
+                &replicas,
+                std::slice::from_ref(filter),
+                &member,
+                epoch,
+                renewal_grace_frame(epoch),
+                &[(unfinished.clone(), Vec::new())],
+            )
+            .unwrap();
+        }
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let warned = |filter: &[u8]| {
+            logs.lines()
+                .find(|line| {
+                    line.contains("renewing a seat without") && line.contains(&hex::encode(filter))
+                })
+                .expect("the renewal without a registration was not warned")
+        };
+        let line = warned(&unrecorded);
+        assert!(
+            line.contains("GLOBAL recorded no storage snapshot")
+                && !line.contains("CPU and disk load"),
+            "UNRECORDED-RENEWAL-BLAMES-LOAD: {line}"
+        );
+        let line = warned(&unfinished);
+        assert!(
+            line.contains("did not finish") && line.contains("CPU and disk load"),
+            "UNFINISHED-RENEWAL-LOST-ITS-CAUSE: {line}"
+        );
+    }
+
     use quil_hypergraph::testing::{MemStore, StubProver};
     use quil_hypergraph::Location;
     use quil_types::crypto::InclusionProver;
