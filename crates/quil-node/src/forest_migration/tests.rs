@@ -115,8 +115,14 @@ fn five_frames(crdt: &HypergraphCrdt, app: [u8; 32], ids: &[u8]) {
                 _ => {}
             }
         }
-        crdt.commit(frame.into()).unwrap();
+        commit_frame(crdt, &app, frame.into());
     }
+}
+
+/// Commit `frame` of the shard `filter` as its engine does, with its cursor.
+fn commit_frame(crdt: &HypergraphCrdt, filter: &[u8], frame: u64) {
+    crdt.commit_with_frame_cursor(frame, &keys::consensus_materialized_cursor_key(filter))
+        .unwrap();
 }
 
 /// The store's rows under one-byte prefix `tag`, in key order.
@@ -214,9 +220,9 @@ fn native(frames: &[Frame]) -> Arc<HypergraphCrdt> {
     crdt
 }
 
-/// The same frames in a build without the persistent forest, which restarted
-/// before each frame in `restarts`.
-fn legacy_store(path: &Path, frames: &[Frame], restarts: &[u64]) {
+/// The same frames, of the shard `filter`, in a build without the persistent
+/// forest, which restarted before each frame in `restarts`.
+fn legacy_store(path: &Path, filter: &[u8], frames: &[Frame], restarts: &[u64]) {
     let db = open(path);
     let mut crdt = legacy(&db);
     for (frame, run) in (1..).zip(frames) {
@@ -224,7 +230,7 @@ fn legacy_store(path: &Path, frames: &[Frame], restarts: &[u64]) {
             crdt = legacy(&db);
         }
         run(&crdt);
-        crdt.commit(frame).unwrap();
+        commit_frame(&crdt, filter, frame);
     }
 }
 
@@ -299,7 +305,7 @@ fn a_removed_vertex_written_again_keeps_its_removed_size() {
     for (case, frames) in cases {
         println!("{case}");
         let dir = tempfile::tempdir().unwrap();
-        legacy_store(dir.path(), &frames, &[]);
+        legacy_store(dir.path(), &APP, &frames, &[]);
         migrate(dir.path()).unwrap();
         assert_votes(dir.path(), &native(&frames), APP, &[APP.to_vec()]);
     }
@@ -311,6 +317,7 @@ fn a_removed_size_no_row_holds_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     legacy_store(
         dir.path(),
+        &APP,
         &[
             |crdt| write(crdt, 8, 10),
             |crdt| {
@@ -338,7 +345,7 @@ fn a_store_restarted_before_every_frame_converts() {
         |crdt| write(crdt, 7, 12),
     ];
     let dir = tempfile::tempdir().unwrap();
-    legacy_store(dir.path(), &frames, &[2, 3]);
+    legacy_store(dir.path(), &APP, &frames, &[2, 3]);
     migrate(dir.path()).unwrap();
     assert_votes(dir.path(), &native(&frames), APP, &[APP.to_vec()]);
 }
@@ -365,7 +372,7 @@ fn a_store_whose_restarts_lost_the_order_is_refused_until_discarded() {
         ("a removal before a restart", removed, &[3][..]),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        legacy_store(dir.path(), frames, restarts);
+        legacy_store(dir.path(), &APP, frames, restarts);
         let cursor = keys::consensus_materialized_cursor_key(&APP);
         let vote = keys::consensus_state_key(&APP);
         {
@@ -419,7 +426,7 @@ fn a_store_whose_repeated_roots_hide_a_restart_is_refused() {
     ];
     for (case, frames) in [("a value", value), ("a removed size", size)] {
         let dir = tempfile::tempdir().unwrap();
-        legacy_store(dir.path(), frames, &[4]);
+        legacy_store(dir.path(), &APP, frames, &[4]);
         {
             let store = RocksHypergraphStore::new(open(dir.path()).inner());
             let history = store.root_history("vertex", "adds", &APP).unwrap();
@@ -427,6 +434,185 @@ fn a_store_whose_repeated_roots_hide_a_restart_is_refused() {
             assert_eq!(entries, [(4, 0), (5, 1), (6, 2)], "premise: {case}");
         }
         assert_refused(dir.path(), case);
+    }
+}
+
+/// The shard of the application that holds the addresses starting with `bit`.
+fn half(bit: u8) -> Vec<u8> {
+    [&APP[..], &[0, 1, bit << 7]].concat()
+}
+
+/// The half a frame is of, its number there, and its changes.
+type HalfFrame = (u8, u64, Frame);
+
+/// The frames of `runs`, in a build without the persistent forest that
+/// started before each run.
+fn legacy_halves(path: &Path, runs: &[&[HalfFrame]]) {
+    let db = open(path);
+    for run in runs {
+        let crdt = legacy(&db);
+        for (bit, frame, change) in *run {
+            change(&crdt);
+            commit_frame(&crdt, &half(*bit), *frame);
+        }
+    }
+}
+
+/// The `(frame, version)` of each root indexed for the vertices' `phase`.
+fn indexed(path: &Path, phase: &str) -> Vec<(u64, u64)> {
+    RocksHypergraphStore::new(open(path).inner())
+        .root_history("vertex", phase, &APP)
+        .unwrap()
+        .iter()
+        .map(|(frame, version, _)| (*frame, *version))
+        .collect()
+}
+
+/// The step a refusal names, on the refused store at `path`: its worker then
+/// starts, with the state of the shards at `cursors` to take again.
+fn assert_starts_once_discarded(path: &Path, cursors: &[(u8, u64)]) {
+    run_discard_worker_state(path).unwrap();
+    let db = open(path);
+    let worker = start(&db);
+    worker.set_unified_tree(true);
+    let clock = RocksClockStore::new(db.inner());
+    for (bit, cursor) in cursors {
+        roots(&worker, &half(*bit));
+        assert_eq!(
+            quil_engine::app_handoff::dropped_lineage(&worker, &clock, &half(*bit)).unwrap(),
+            Some(*cursor),
+            "the engine would not take the shard's state again"
+        );
+    }
+}
+
+/// The frames of a worker's first run: it leaves shard `0` for the one `then`,
+/// far behind, and comes back.
+fn away_and_back(then: u8) -> [HalfFrame; 4] {
+    [
+        (0, 99, |crdt| write(crdt, 7, 5)),
+        (0, 100, |crdt| write(crdt, 7, 5)),
+        (then, 10, |crdt| write(crdt, 0x87, 10)),
+        (0, 101, |crdt| write(crdt, 7, 5)),
+    ]
+}
+
+/// Each shard numbers its own frames, so a root of one can have a greater
+/// frame than a later root of another, and the versions still rise with the
+/// frames over the restart between them.
+#[test]
+fn a_store_of_two_shards_with_two_values_of_an_entry_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let later: &[HalfFrame] = &[(1, 11, |crdt| write(crdt, 0x87, 20))];
+    legacy_halves(dir.path(), &[&away_and_back(1), later]);
+    assert_eq!(
+        indexed(dir.path(), "adds"),
+        [(11, 0), (100, 1), (101, 3)],
+        "premise: the restart is hidden"
+    );
+    assert_refused(dir.path(), "a value");
+    assert_starts_once_discarded(dir.path(), &[(0, 101), (1, 11)]);
+}
+
+/// The same of a removal: the size it recorded last is not the one under the
+/// root with the greatest frame.
+#[test]
+fn a_store_of_two_shards_with_two_removals_of_an_entry_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_halves(
+        dir.path(),
+        &[
+            &[
+                (0, 99, |crdt| {
+                    write(crdt, 7, 5);
+                    write(crdt, 9, 5);
+                    remove(crdt, 9);
+                }),
+                (0, 100, |crdt| {
+                    write(crdt, 7, 5);
+                    remove(crdt, 9);
+                }),
+                (1, 10, |crdt| write(crdt, 0x87, 10)),
+                (1, 11, |crdt| remove(crdt, 0x87)),
+                (0, 101, |crdt| {
+                    write(crdt, 7, 5);
+                    remove(crdt, 9);
+                }),
+            ],
+            &[
+                (1, 12, |crdt| write(crdt, 0x87, 20)),
+                (1, 13, |crdt| remove(crdt, 0x87)),
+            ],
+        ],
+    );
+    for (phase, first) in [("adds", 12), ("removes", 13)] {
+        assert_eq!(
+            indexed(dir.path(), phase),
+            [(first, 0), (100, 1), (101, 3)],
+            "premise: the restart is hidden in the {phase}"
+        );
+    }
+    assert_refused(dir.path(), "a removed size");
+    assert_starts_once_discarded(dir.path(), &[(0, 101), (1, 13)]);
+}
+
+/// One shard whose engine moved its cursor back writes in the same order.
+#[test]
+fn a_store_whose_shard_went_back_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let later: &[HalfFrame] = &[(0, 11, |crdt| write(crdt, 0x87, 20))];
+    legacy_halves(dir.path(), &[&away_and_back(0), later]);
+    assert_refused(dir.path(), "a cursor moved back");
+    assert_starts_once_discarded(dir.path(), &[(0, 11)]);
+}
+
+/// The flag day removes every cursor and keeps the state, so the one cursor
+/// written since does not show that the worker served one shard.
+#[test]
+fn a_store_whose_cursors_were_discarded_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_halves(dir.path(), &[&away_and_back(1)]);
+    RocksClockStore::new(open(dir.path()).inner())
+        .discard_app_frame_history(HEAD)
+        .unwrap();
+    let later: &[HalfFrame] = &[(1, 11, |crdt| write(crdt, 0x87, 20)), (1, 200, |_| {})];
+    legacy_halves(dir.path(), &[later]);
+    assert_refused(dir.path(), "cursors discarded");
+    assert_starts_once_discarded(dir.path(), &[(1, 200)]);
+}
+
+/// GLOBAL's tree is of no shard and has no such cursor: its own numbers order
+/// its rows, whatever shards the worker served.
+#[test]
+fn a_store_of_two_shards_with_one_value_of_each_entry_converts() {
+    const GLOBAL: [u8; 32] = [0xff; 32];
+    let dir = tempfile::tempdir().unwrap();
+    legacy_halves(dir.path(), &[&away_and_back(1)]);
+    let frames: [Frame; 2] = [
+        |crdt| write_to(crdt, GLOBAL, 7, 10),
+        |crdt| write_to(crdt, GLOBAL, 7, 20),
+    ];
+    {
+        let crdt = legacy(&open(dir.path()));
+        for (frame, run) in (HEAD..).zip(frames) {
+            run(&crdt);
+            crdt.commit(frame).unwrap();
+        }
+    }
+    migrate(dir.path()).unwrap();
+    let expected = native(&[
+        |crdt| write(crdt, 7, 5),
+        |crdt| write(crdt, 0x87, 10),
+        frames[0],
+        frames[1],
+    ]);
+    let db = open(dir.path());
+    let worker = start(&db);
+    // One shard's part of the application's tree is read from the unified one.
+    worker.set_unified_tree(true);
+    expected.set_unified_tree(true);
+    for filter in [&half(0)[..], &half(1), &GLOBAL] {
+        assert_eq!(roots(&worker, filter), roots(&expected, filter));
     }
 }
 
@@ -457,7 +643,7 @@ fn legacy_coin_store(path: &Path, frames: &[Frame], restarts: &[u64]) {
             &quil_tries::serialize_go_tree(legacy_coin().root.as_ref()).unwrap(),
         )
         .unwrap();
-    legacy_store(path, frames, restarts);
+    legacy_store(path, &quil_filters()[0], frames, restarts);
 }
 
 /// The conversion of coins changes the tree the store's roots are of. That
