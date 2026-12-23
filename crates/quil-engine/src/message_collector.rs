@@ -10040,15 +10040,15 @@ mod tests {
     /// Past a relay's carried share its verified bundles leave after every
     /// unverified one, the oldest first among themselves. A bundle keeps its
     /// mark through a later carry that does not give it and through a
-    /// rebase; one that replays a proof a shorter bundle holds has none.
+    /// rebase; one that only replays proofs shorter bundles hold has none.
     #[test]
     fn verified_carried_bundles_leave_last_and_oldest_first() {
         let mc = MessageCollector::new();
         let held = hold_from_relays(&mc, 1, 1, CARRIED_MESSAGES_PER_RELAY);
-        // The four oldest: a replay of the next one's proof, then three
-        // bundles of a proof each.
+        // The four oldest: a replay of two of the next ones' proofs, then
+        // three bundles of a proof each.
         let proofs = [
-            vec![[1; 32], [2; 32]],
+            vec![[1; 32], [3; 32]],
             vec![[1; 32]],
             vec![[3; 32]],
             vec![[4; 32]],
@@ -10100,6 +10100,76 @@ mod tests {
             kept(),
             [false, false, true, true],
             "VERIFIED OUT OF ORDER: one verified bundle past the share"
+        );
+    }
+
+    /// Proofs are public once sent, so nine of them make 511 distinct
+    /// bundles for free. Those rank no more records than there are proofs,
+    /// with the lone copies among them or not.
+    #[test]
+    fn bundles_of_the_same_proofs_rank_no_more_records_than_proofs() {
+        const PROOFS: u8 = 9;
+        for shortest in [1, 2] {
+            let sets: Vec<Vec<[u8; 32]>> = (1u32..1 << PROOFS)
+                .filter(|set| set.count_ones() >= shortest)
+                .map(|set| {
+                    (0..PROOFS)
+                        .filter(|i| set >> i & 1 == 1)
+                        .map(|i| [i + 1; 32])
+                        .collect()
+                })
+                .collect();
+            let mc = MessageCollector::new();
+            let held = hold_from_relays(&mc, 1, 1, sets.len());
+            mc.carry_forward_proven(2, &held, &sets);
+            assert_eq!(mc.pending_count(2), held.len(), "CARRY SETUP: all carried");
+            let ranked = mc.buffers.read().unwrap()[&2].carried_verified().len();
+            assert!(
+                (1..=PROOFS as usize).contains(&ranked),
+                "REPLAYS RANKED: {ranked} of {} bundles of {PROOFS} proofs, the shortest of \
+                 {shortest}, rank as verified",
+                held.len()
+            );
+        }
+    }
+
+    /// A bundle whose every proof is its own leaves after those that add one
+    /// proof to others already ranked: such a chain costs its maker one
+    /// proof a bundle, while each bundle holds the bytes of all before it.
+    #[test]
+    fn a_chain_of_replayed_proofs_does_not_evict_a_lone_proof() {
+        let mib = 1usize << 20;
+        let per = SENDER_BYTES_PER_RANK / mib;
+        let mc = MessageCollector::new();
+        let mut held = Vec::new();
+        for rank in 1..=3u64 {
+            for i in 0..per as u32 {
+                let mut data = vec![0xce, rank as u8];
+                data.extend_from_slice(&i.to_be_bytes());
+                data.resize(mib, 0xce);
+                assert_eq!(
+                    mc.add_message_outcome_by(rank, data.clone(), Provenance::Prover, b"relay"),
+                    SubmitOutcome::Accepted,
+                    "CARRY SETUP: bundle {i} at rank {rank}"
+                );
+                held.push(data);
+            }
+        }
+        // The oldest holds a proof of its own, the next ones a chain.
+        let proofs: Vec<Vec<[u8; 32]>> = (0..held.len() as u8)
+            .map(|last| match last {
+                0 => vec![[0xff; 32]],
+                _ => (1..=last).map(|i| [i; 32]).collect(),
+            })
+            .collect();
+        mc.carry_forward_proven(4, &held, &proofs);
+        assert!(
+            mc.pending_count(4) < held.len(),
+            "CARRY SETUP: the relay's carried bytes evicted"
+        );
+        assert!(
+            mc.holds(&held[0]),
+            "LONE PROOF EVICTED by a chain of bundles that replay each other's proofs"
         );
     }
 

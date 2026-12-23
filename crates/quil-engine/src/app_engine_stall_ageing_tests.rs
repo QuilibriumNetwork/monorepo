@@ -606,3 +606,121 @@ async fn a_turn_keeps_the_stamp_of_a_bundle_it_leaves_out() {
         "HELD BUNDLE UNSTAMPED by a turn that left it out"
     );
 }
+
+/// A token deploy as anyone writes it, which the QUIL token's own shard
+/// refuses: it runs on the token base domain only.
+fn token_deploy() -> Vec<u8> {
+    use quil_execution::token_intrinsic::{TokenConfiguration, TokenDeploy};
+    use quil_types::crypto::Signer;
+    let config = TokenConfiguration {
+        behavior: 1,
+        units: vec![1],
+        name: b"stall".to_vec(),
+        symbol: b"STL".to_vec(),
+        owner_public_key: quil_crypto::FalconSigner::generate().public_key().to_vec(),
+        ..Default::default()
+    };
+    TokenDeploy {
+        config: config.to_canonical_bytes().unwrap(),
+        rdf_schema: Vec::new(),
+    }
+    .to_canonical_bytes()
+    .unwrap()
+}
+
+/// Deliver `older` then `newer` through one relay, both verified and
+/// carried, then a full carried share of newer unverified bundles, so that
+/// two of the 514 leave.
+fn overfill_share_after(rig: &mut Rig, older: &[u8], newer: &[u8]) {
+    let held = [older.to_vec(), newer.to_vec()];
+    deliver(rig, &held, b"relay");
+    verify_all(rig, &held);
+    turn(&rig.leader, 1);
+    assert!(
+        holds(rig, older) && holds(rig, newer),
+        "setup: both are carried"
+    );
+    let junk = routed_junk(&mut 1000, KNOWN_ROOT, 40, 512);
+    // Over two ranks: one takes 8 MiB of a relay's arrivals, about 350.
+    for (rank, sent) in (2..).zip(junk.chunks(256)) {
+        deliver(rig, sent, b"relay");
+        turn(&rig.leader, rank);
+    }
+    turn(&rig.leader, 4);
+    assert_eq!(
+        rig.collector.total_pending(),
+        512,
+        "setup: the relay's carried share evicted"
+    );
+}
+
+/// A shield's proof is public once sent, so anyone puts it in a bundle with
+/// a request that makes the bundle refused. Sent first, that bundle does not
+/// take the shield's place.
+#[tokio::test]
+async fn a_bundle_that_cannot_execute_does_not_evict_the_shield_it_copies() {
+    let mut rig = two_shard_rig();
+    let shield = formed_shield_with(&rig, 2, b"COPIED");
+    let copy = bundle(vec![shield.clone(), token_deploy()]);
+    let honest = bundle(vec![shield]);
+    overfill_share_after(&mut rig, &copy, &honest);
+    assert!(
+        holds(&rig, &honest),
+        "VERIFIED SHIELD EVICTED after an older bundle that cannot execute took its rank"
+    );
+}
+
+/// Only a bundle whose every request slot is an operation with an accepted
+/// proof earns a rank by its proofs.
+#[tokio::test]
+async fn a_slot_without_an_accepted_proof_ranks_no_bundle_as_verified() {
+    use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+    let rig = rig(half(false), Proofs::Accepting);
+    let exec = rig.engine.execution_engine.clone().unwrap();
+    let quil = quil_execution::domains::QUIL_TOKEN;
+    let transfer = junk_transfer(KNOWN_ROOT, 77, 48);
+    let proven = bundle(vec![transfer.clone()]);
+    verify_all(&rig, std::slice::from_ref(&proven));
+    assert_eq!(
+        exec.accepted_proofs(&quil, &proven).len(),
+        1,
+        "setup: the proof is accepted"
+    );
+    let request = CanonicalMessageRequest::wrap(transfer.clone()).unwrap();
+    let empty_slot = CanonicalMessageBundle {
+        requests: vec![Some(request), None],
+        timestamp: 0,
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    for (what, data) in [
+        ("a deploy", bundle(vec![transfer, token_deploy()])),
+        ("an empty slot", empty_slot),
+    ] {
+        assert!(
+            exec.accepted_proofs(&quil, &data).is_empty(),
+            "UNPROVEN SLOT RANKED AS VERIFIED: {what} beside an accepted proof"
+        );
+    }
+}
+
+/// An operation sent alone as well does not cost the bundle that holds it
+/// with another its rank: the bundle still has a proof of its own.
+#[tokio::test]
+async fn a_lone_copy_of_one_operation_does_not_evict_its_bundle() {
+    let mut rig = two_shard_rig();
+    // The first pair whose bundle and lone copy are both routed away.
+    let (pair, lone) = (0..)
+        .map(|n| {
+            let [a, b] = [2 * n, 2 * n + 1].map(|n| junk_transfer(KNOWN_ROOT, n, 56));
+            (bundle(vec![a.clone(), b]), bundle(vec![a]))
+        })
+        .find(|(pair, lone)| routed_away(pair) && routed_away(lone))
+        .unwrap();
+    overfill_share_after(&mut rig, &pair, &lone);
+    assert!(holds(&rig, &lone), "the lone copy ranks");
+    assert!(
+        holds(&rig, &pair),
+        "VERIFIED PAIR EVICTED after a lone copy of one of its operations"
+    );
+}
