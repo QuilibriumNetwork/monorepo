@@ -62,10 +62,6 @@ impl Span {
             },
         }
     }
-
-    fn holds(&self, other: &Self) -> bool {
-        self.join(other) == *self
-    }
 }
 
 /// One table file of the family.
@@ -170,12 +166,13 @@ fn table_files(db: &DB, name: Option<&str>) -> Result<Vec<TableFile>, String> {
         .collect())
 }
 
-/// One walk down the levels, as a compaction of a range takes them.
+/// One walk down the levels, taking at least what a compaction of a range
+/// takes: a wider view of a level never takes less.
 pub(crate) struct Pass<'a, T> {
     files: &'a [TableFile],
     /// The files of each level, by their first key.
     levels: Vec<Vec<usize>>,
-    /// The files a step took: its outputs replace them.
+    /// The files read.
     taken: HashSet<usize>,
     /// The range tombstones of the files taken.
     tombstones: Vec<Tombstone>,
@@ -226,23 +223,16 @@ impl<'a, T: Tables> Pass<'a, T> {
             let under = self.overlapping(next, &taken);
             let mut whole = self.hull(Some(taken), &under).expect("a span given");
             if !under.is_empty() {
-                // RocksDB adds this level's files that need no more of the
-                // next's, else those within what it already takes.
+                // RocksDB adds this level's files over that span where they
+                // need no more of the next's, else those within it. Which it
+                // does hangs on files this view may count and it does not,
+                // so take them all.
                 let more = self.overlapping(level, &whole);
-                let wider = self.hull(Some(whole.clone()), &more).expect("a span given");
-                if self.overlapping(next, &wider).len() == under.len() {
-                    self.take(&more)?;
-                    whole = wider;
-                    if let Some((outputs, _)) = &above {
-                        // As it may the outputs above that reach none.
-                        whole = whole.join(&self.up_to_neighbours(next, &whole).meet(outputs));
-                    }
-                } else {
-                    let within: Vec<_> = more
-                        .into_iter()
-                        .filter(|file| whole.holds(&self.files[*file].span))
-                        .collect();
-                    self.take(&within)?;
+                self.take(&more)?;
+                whole = self.hull(Some(whole), &more).expect("a span given");
+                if let Some((outputs, _)) = &above {
+                    // It may add the outputs above that reach none, too.
+                    whole = whole.join(&self.up_to_neighbours(next, &whole).meet(outputs));
                 }
             }
             self.take(&under)?;
@@ -282,18 +272,14 @@ impl<'a, T: Tables> Pass<'a, T> {
         })
     }
 
-    /// The files of `level` not yet taken that overlap `span`; at level 0
-    /// also those overlapping the span these widen it to, at another those
-    /// that go on with the last key of one of them.
+    /// The files of `level` that overlap `span`; at level 0 also those
+    /// overlapping the span these widen it to, at another those that go on
+    /// with the last key of one of them. Those taken before count too: the
+    /// step above may have left one in place, wider than any it put out.
     fn overlapping(&mut self, level: usize, span: &Span) -> Vec<usize> {
         let files = self.files;
-        let left: Vec<usize> = match self.levels.get(level) {
-            Some(level) => level
-                .iter()
-                .copied()
-                .filter(|file| !self.taken.contains(file))
-                .collect(),
-            None => return Vec::new(),
+        let Some(left) = self.levels.get(level).cloned() else {
+            return Vec::new();
         };
         if level == 0 {
             let mut span = span.clone();
