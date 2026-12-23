@@ -31,6 +31,18 @@ const WRITE_BATCH_SIZE: usize = 10_000;
 /// Progress reporting interval.
 const PROGRESS_INTERVAL: u64 = 500_000;
 
+/// Compact the imported database. The import has committed: a failure, whose
+/// cause the store's compaction has told, leaves it complete.
+fn compact_imported(db: &quil_forest::CoordinatedDb) {
+    if let Err(error) = db.compact_range::<&[u8], &[u8]>(None, None) {
+        warn!(
+            error = %quil_forest::storage_health::redact_paths(&error.to_string()),
+            "database compaction after the import failed: every entry is imported, and the \
+             database compacts them as it runs"
+        );
+    }
+}
+
 /// Result of an import operation.
 #[derive(Debug)]
 pub struct ImportResult {
@@ -188,8 +200,7 @@ pub fn import_database(
 
     // Compact the database after bulk import
     info!("compacting database after import...");
-    db.compact_range::<&[u8], &[u8]>(None, None)
-        .map_err(|e| QuilError::Store(e.to_string()))?;
+    compact_imported(db);
 
     info!(
         imported,
@@ -308,8 +319,7 @@ pub fn import_from_reader<R: Read>(
 
     // Skip checksum verification for streaming (can't re-read stdin)
     info!("compacting database after streaming import...");
-    db.compact_range::<&[u8], &[u8]>(None, None)
-        .map_err(|e| QuilError::Store(e.to_string()))?;
+    compact_imported(db);
 
     info!(
         imported,
@@ -494,6 +504,23 @@ mod tests {
         assert_eq!(db.get(b"aaa").unwrap(), Some(b"value1".to_vec()));
         assert_eq!(db.get(b"bbb").unwrap(), Some(b"value2".to_vec()));
         assert_eq!(db.get(b"ccc").unwrap(), Some(b"value3".to_vec()));
+    }
+
+    /// The compaction after an import meets a damaged block the store held
+    /// before it: the import, already written, still reports its entries.
+    #[test]
+    fn an_import_reports_its_entries_when_its_compaction_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let export_path = tmp.path().join("export.qmig");
+        write_export_file(&export_path, &[(b"aaa", b"value1"), (b"zzz", b"value2")]);
+        let db = quil_forest::table_damage::overlapped_store(&tmp.path().join("testdb"), true);
+
+        let result = import_database(&db, &export_path)
+            .expect("an import whose entries are written reports them");
+
+        assert_eq!(result.entries, 2);
+        assert_eq!(db.get(b"zzz").unwrap(), Some(b"value2".to_vec()));
+        db.put(b"probe", b"1").expect("the store still writes");
     }
 
     #[test]

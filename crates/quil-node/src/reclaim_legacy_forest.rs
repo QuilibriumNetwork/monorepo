@@ -115,10 +115,17 @@ pub fn run_reclaim_legacy_forest(
     let mut upper = quil_store::FOREST_NAMESPACE.to_vec();
     // FOREST_NAMESPACE is a single non-0xFF byte; exclusive upper = +1.
     *upper.last_mut().unwrap() += 1;
-    hg_store
+    match hg_store
         .raw_db()
-        .compact_range(Some(lower.as_slice()), Some(upper.as_slice()))?;
-    println!("compacted the forest namespace to release the tombstoned space.");
+        .compact_range(Some(lower.as_slice()), Some(upper.as_slice()))
+    {
+        Ok(()) => println!("compacted the forest namespace to release the tombstoned space."),
+        // The wipe has committed: the proof below still has to run.
+        Err(error) => println!(
+            "the legacy trees are wiped, but compacting the forest namespace failed, so their \
+             space is not freed yet: {error}"
+        ),
+    }
 
     // Safety proof: the unified app-phase root — the consensus-visible commitment —
     // must be byte-identical after the wipe. The legacy trees are a separate

@@ -1199,6 +1199,10 @@ pub struct ForestConfinement {
     /// The caller's condition to go on failed before the confinement
     /// finished; the rest waits for a later pass.
     pub stopped: bool,
+    /// The first compaction that failed or was withheld: its tree's records
+    /// are deleted, the space they held is not freed, and a later pass
+    /// sweeps and compacts that tree again.
+    pub compaction_failed: Option<String>,
 }
 
 /// A shard filter whose frame history a store keeps, and the writes that
@@ -5858,9 +5862,11 @@ impl HypergraphCrdt {
     /// commit at its next version dropping them, then their records at every
     /// version are deleted in sweeps of at most `scan_budget` node records,
     /// each under the forest and commit locks and only while the head still
-    /// reaches nothing outside the kept shards, and the tree is compacted.
-    /// Applications without a kept shard are untouched. A later assignment
-    /// syncs a dropped shard as it would on a fresh store.
+    /// reaches nothing outside the kept shards, and the tree is compacted; a
+    /// failed compaction stops nothing
+    /// ([`ForestConfinement::compaction_failed`]). Applications without a
+    /// kept shard are untouched. A later assignment syncs a dropped shard as
+    /// it would on a fresh store.
     pub fn confine_forest(
         &self,
         keep: &[Vec<u8>],
@@ -6055,13 +6061,19 @@ impl HypergraphCrdt {
                         break;
                     }
                 }
-                self.forest
+                let compacted = self
+                    .forest
                     .read()
                     .unwrap()
-                    .compact_shard_phase(&app, PHASES[phase_idx])
-                    .map_err(|e| {
-                        QuilError::Store(format!("compact phase {phase_idx} records: {e}"))
-                    })?;
+                    .compact_shard_phase(&app, PHASES[phase_idx]);
+                if let Err(e) = compacted {
+                    // The records are deleted: only their space is left, and
+                    // the marker has a later pass compact again.
+                    outcome
+                        .compaction_failed
+                        .get_or_insert_with(|| format!("compact phase {phase_idx} records: {e}"));
+                    continue;
+                }
                 let txn = self.store.new_transaction(false)?;
                 txn.delete(&marker)?;
                 txn.commit()?;

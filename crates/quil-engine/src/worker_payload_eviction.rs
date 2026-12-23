@@ -922,7 +922,7 @@ where
         }
     }
     match outcome {
-        Ok(Ok(o)) if o.commits > 0 || o.nodes > 0 => info!(
+        Ok(Ok(o)) if o.commits > 0 || o.nodes > 0 || o.compaction_failed.is_some() => info!(
             core_id,
             filter,
             commits = o.commits,
@@ -930,6 +930,7 @@ where
             retained_nodes = o.retained_nodes,
             stale_records = o.stale_records,
             key_ranges = o.key_ranges,
+            compaction_failed = o.compaction_failed.as_deref(),
             secs = started.elapsed().as_secs(),
             "worker forest outside served scopes removed"
         ),

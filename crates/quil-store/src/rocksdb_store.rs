@@ -507,16 +507,31 @@ fn moving_failed(error: String) -> QuilError {
 }
 
 /// Compact `[start, end)` of the default family while the chunks move
-/// ([`quil_forest::compact_range_checked`]).
-fn compact_moved(db: &rocksdb::DB, start: &[u8], end: &[u8]) -> Result<()> {
-    quil_forest::compact_range_checked(
+/// ([`quil_forest::compact_range_checked`]). False once one is skipped: the
+/// chunks moved stay moved and the store still writes, so the move goes on
+/// without compacting, taking the space of what it moves twice.
+fn compact_moved(db: &rocksdb::DB, path: &Path, start: &[u8], end: &[u8]) -> Result<bool> {
+    use quil_forest::RangeCompactionError::{Failed, Unread};
+    match quil_forest::compact_range_checked(
         db,
         None,
         Some(start),
         Some(end),
         &rocksdb::CompactOptions::default(),
-    )
-    .map_err(|error| moving_failed(error.to_string()))
+    ) {
+        Ok(()) => Ok(true),
+        Err(error @ Unread(_)) => {
+            tracing::warn!(
+                store = %path.display(),
+                error = %quil_forest::storage_health::redact_paths(&error.to_string()),
+                action = "check this node's disk; the space is freed by a later compaction",
+                "the replica chunks moved into their own column family still take their old \
+                 space too: the worker's store opens without compacting it"
+            );
+            Ok(false)
+        }
+        Err(error @ Failed(_)) => Err(moving_failed(error.to_string())),
+    }
 }
 
 fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
@@ -532,6 +547,7 @@ fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
     let mut from = start.to_vec();
     // Held from the first chunk found to the move's end.
     let mut moving = None;
+    let mut compacting = true;
     loop {
         let mut options = rocksdb::ReadOptions::default();
         options.set_iterate_upper_bound(end.to_vec());
@@ -582,8 +598,8 @@ fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
         keys += batch_keys;
         bytes += batch_bytes as u64;
         from = last;
-        if bytes - compacted_at >= MOVE_COMPACT_BYTES {
-            compact_moved(db, start, &from)?;
+        if compacting && bytes - compacted_at >= MOVE_COMPACT_BYTES {
+            compacting = compact_moved(db, path, start, &from)?;
             compacted_at = bytes;
         }
         if logged.elapsed() >= MOVE_PROGRESS {
@@ -601,7 +617,9 @@ fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
         // The moved chunks into blob files, so the write-ahead log holding
         // them can go.
         db.flush_cf(family).map_err(failed)?;
-        compact_moved(db, start, end)?;
+        if compacting {
+            compact_moved(db, path, start, end)?;
+        }
         tracing::info!(
             store = %path.display(),
             keys,
@@ -2185,6 +2203,51 @@ mod compaction_damage_tests {
             compacted.is_err() && quil_forest::storage_health::store_damaged(role),
             "the compaction reports the damaged block: {compacted:?}"
         );
+    }
+
+    /// An old worker store whose replica chunks share a table file with a
+    /// damaged block of another record opens: the chunks move into their
+    /// column family, and only the space they took is not freed.
+    #[test]
+    fn a_chunk_move_whose_compaction_is_skipped_still_opens_the_store() {
+        use crate::test_damage::{flip_in_table, noise};
+        let dir = tempfile::tempdir().unwrap();
+        let (start, _) = crate::replica_store::CHUNK_KEYS;
+        let chunk = |n: u8| [start, &[n]].concat();
+        // Just below the chunks: in their file, moved by nothing. A seek to
+        // the first chunk may read the block before it, so that one is sound.
+        let mut below = start.to_vec();
+        *below.last_mut().unwrap() -= 1;
+        let old = rocksdb::DB::open(&RocksDb::store_options(8 << 20), dir.path()).unwrap();
+        old.put([&below[..], &[0x01]].concat(), noise(77, 8_192))
+            .unwrap();
+        old.put([&below[..], &[0xff]].concat(), noise(78, 8_192))
+            .unwrap();
+        for n in 0..8 {
+            old.put(chunk(n), noise(u64::from(n) + 1, 16_384)).unwrap();
+        }
+        old.flush().unwrap();
+        drop(old);
+        flip_in_table(dir.path(), &noise(77, 8_192));
+
+        let store = RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers)
+            .expect("the store opens once its chunks are moved");
+
+        let db = store.inner();
+        let family = chunk_family(&db).expect("the chunks' column family");
+        for n in 0..8 {
+            assert_eq!(
+                db.get_cf(family, chunk(n)).unwrap(),
+                Some(noise(u64::from(n) + 1, 16_384)),
+                "chunk {n} moved"
+            );
+            assert_eq!(
+                db.get(chunk(n)).unwrap(),
+                None,
+                "chunk {n} left its old place"
+            );
+        }
+        db.put(b"probe", b"1").expect("the store writes");
     }
 }
 

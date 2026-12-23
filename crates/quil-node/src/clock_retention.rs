@@ -215,8 +215,9 @@ fn report_request_prune(
             return;
         }
     };
-    // Without a boundary the pass read no head and wrote nothing.
-    if pass.retained_from.is_some() {
+    // Without a boundary the pass read no head and wrote nothing; a failed
+    // compaction, which logged its cause, may have met the damage again.
+    if pass.retained_from.is_some() && pass.compaction_failed.is_none() {
         damage.succeeded(now);
     }
     if pass.withheld {
@@ -226,7 +227,8 @@ fn report_request_prune(
         // `deferred`: RocksDB's own compaction reclaims the space.
         info!(store = %label, frames = pass.frames,
             retained_from = pass.retained_from, dead_mib = pass.dead_bytes >> 20,
-            reclaim = if pass.compacted { "compacted" } else if pass.withheld { "withheld" } else { "deferred" },
+            reclaim = if pass.compacted { "compacted" } else if pass.withheld { "withheld" }
+                else if pass.compaction_failed.is_some() { "failed" } else { "deferred" },
             reclaim_at_mib = quil_store::RocksClockStore::REQUEST_RECLAIM_BYTES >> 20,
             secs = started.elapsed().as_secs(), "pruned GLOBAL request bodies");
     }
@@ -3040,6 +3042,16 @@ mod unserved_tests {
         assert!(
             storage_health::store_damaged(role),
             "a pass that read no head does not end the report"
+        );
+        let failed = report(Ok(quil_store::RequestPrune {
+            retained_from: Some(4),
+            frames: 1,
+            compaction_failed: Some("Corruption: bad block".into()),
+            ..Default::default()
+        }));
+        assert!(
+            failed.contains("reclaim=\"failed\"") && storage_health::store_damaged(role),
+            "nor does one whose compaction failed: {failed}"
         );
         let end = report(Ok(quil_store::RequestPrune {
             retained_from: Some(5),
