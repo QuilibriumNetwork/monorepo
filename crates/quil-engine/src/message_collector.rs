@@ -9518,7 +9518,7 @@ mod tests {
                         ..Default::default()
                     },
                 ],
-                proof: vec![member; budget / 2 + 1],
+                proof: vec![member; budget / 2],
             };
             let req = CanonicalMessageRequest {
                 inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
@@ -9566,6 +9566,34 @@ mod tests {
         }
         .to_canonical_bytes()
         .unwrap()
+    }
+
+    /// `seat` and the proof bytes that make `len` with it: what is over
+    /// `MAX_PROOF_LEN` is carried as committed frames of a settlement.
+    fn framed(
+        mut seat: quil_execution::global_intrinsic::storage_epoch_proof::SeatProof,
+        len: usize,
+    ) -> (
+        quil_execution::global_intrinsic::storage_epoch_proof::SeatProof,
+        usize,
+    ) {
+        use quil_execution::global_intrinsic::storage_epoch_proof::{
+            CommittedFrame, MAX_PROOF_LEN,
+        };
+        // A frame encodes as its number, beacon and root.
+        const FRAME: usize = 8 + 32 + 32;
+        let frames = len.saturating_sub(MAX_PROOF_LEN as usize).div_ceil(FRAME);
+        if frames == 0 {
+            return (seat, len);
+        }
+        let frame = CommittedFrame {
+            frame_number: 0,
+            rho_n: [0; 32],
+            root: [0; 32],
+        };
+        seat.settles = true;
+        seat.frames = vec![frame; frames];
+        (seat, len - frames * FRAME)
     }
 
     /// A persistent-sector capacity message for `member`'s sector `sector`: a
@@ -11087,15 +11115,17 @@ mod tests {
         };
         let mut member = [0u8; 32];
         member[..4].copy_from_slice(&id.to_be_bytes());
+        let seat = SeatProof {
+            shard_filter: member.to_vec(),
+            seals: true,
+            ..Default::default()
+        };
+        let (seat, len) = framed(seat, len);
         let mut proof = vec![0u8; len];
         proof[..4].copy_from_slice(&id.to_be_bytes());
         let proof = StorageEpochProof {
             member,
-            seats: vec![SeatProof {
-                shard_filter: member.to_vec(),
-                seals: true,
-                ..Default::default()
-            }],
+            seats: vec![seat],
             proof,
         };
         one_request(TYPE_STORAGE_EPOCH_PROOF, encoded(&proof))
@@ -11673,15 +11703,17 @@ mod tests {
         use quil_execution::global_intrinsic::storage_epoch_proof::{
             SeatProof, StorageEpochProof, TYPE_STORAGE_EPOCH_PROOF,
         };
+        let seat = SeatProof {
+            shard_filter: vec![shard; 32],
+            epoch,
+            seals,
+            settles: !seals,
+            ..Default::default()
+        };
+        let (seat, len) = framed(seat, len);
         let proof = StorageEpochProof {
             member: [member; 32],
-            seats: vec![SeatProof {
-                shard_filter: vec![shard; 32],
-                epoch,
-                seals,
-                settles: !seals,
-                ..Default::default()
-            }],
+            seats: vec![seat],
             proof: vec![tag; len],
         };
         one_request(TYPE_STORAGE_EPOCH_PROOF, encoded(&proof))
@@ -12443,7 +12475,7 @@ mod tests {
 
     /// A storage epoch proof of exactly `len` bytes, distinct for each `id`.
     fn epoch_proof_of_len(id: u32, len: usize) -> Vec<u8> {
-        let envelope = numbered_epoch_proof(0, len).len() - len;
+        let envelope = numbered_epoch_proof(0, 4).len() - 4;
         let proof = numbered_epoch_proof(id, len - envelope);
         assert_eq!(proof.len(), len);
         proof
