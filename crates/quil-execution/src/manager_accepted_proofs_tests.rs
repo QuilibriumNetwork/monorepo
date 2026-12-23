@@ -25,7 +25,8 @@ const CUSTOM: [u8; 32] = [0x42; 32];
 type Build = fn(u8, u8) -> Vec<u8>;
 
 /// Every operation type a worker verifies: its name, its application and
-/// whether it carries a signature.
+/// whether it carries a signature
+/// ([`every_confidential_type_is_in_the_table_of_types`]).
 const TYPES: [(&str, [u8; 32], bool, Build); 8] = [
     ("transfer", APPLICATION, false, |seed, _| {
         transfer(3, 4, seed)
@@ -248,4 +249,32 @@ fn copies_of_one_statement_count_as_one_accepted_proof() {
         2 * TYPES.len(),
         "TWO STATEMENTS COUNTED AS ONE PROOF"
     );
+}
+
+/// [`TYPES`] is kept by hand: a confidential type is in it, or is known to
+/// carry no proof for a worker, so a new one cannot miss the test above.
+#[test]
+fn every_confidential_type_is_in_the_table_of_types() {
+    use crate::token_intrinsic::{constants::TYPE_LATTICE_MINT_CLAIM, dispatch};
+    let in_table: std::collections::HashSet<u32> = TYPES
+        .iter()
+        .map(|(_, _, _, build)| u32::from_be_bytes(build(1, 1)[..4].try_into().unwrap()))
+        .collect();
+    let missing: Vec<String> = (0..=u16::MAX as u32)
+        .filter(|&tp| dispatch::is_confidential_type(tp) && !in_table.contains(&tp))
+        .filter(|&tp| tp != TYPE_LATTICE_MINT_CLAIM)
+        .map(|tp| format!("{tp:#06x}"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "CONFIDENTIAL TYPE NOT IN THE TABLE: {missing:?}"
+    );
+    for application in [APPLICATION, CUSTOM] {
+        assert!(
+            policy()
+                .worker_request_shape(&application, TYPE_LATTICE_MINT_CLAIM)
+                .is_none(),
+            "a mint claim carries a worker proof: it belongs in the table"
+        );
+    }
 }
