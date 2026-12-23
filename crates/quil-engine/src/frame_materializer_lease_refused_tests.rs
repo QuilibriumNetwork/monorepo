@@ -441,53 +441,74 @@ fn ancestor_of(rig: &Rig, messages: &[Vec<u8>]) -> GlobalFrame {
 fn proposes_once_the_queue_ran(rig: &Rig, messages: &[Vec<u8>]) {
     let ancestor = &ancestor_of(rig, messages);
     rig.put(ancestor);
-    let executor = GlobalParentExecutor::new(
-        rig.source.clone(),
-        rig.leader.clone(),
-        0,
-        0,
-        rig.genesis,
-        GlobalParentLimits::default(),
-    );
-    let context = rig.context(ancestor);
-    // A queued proof reads the source's engines for a moment: a proposal
-    // that finds them taken is asked again, as consensus asks it.
-    let propose = || {
-        let begun = Instant::now();
-        loop {
-            match executor.prepare(context, 1, &rig.blocks, &rig.verifier, true) {
-                Err(error)
-                    if quil_execution::source_busy(&error) && begun.elapsed() < PROGRESS_LIMIT =>
-                {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                ended => break ended.map(|_| ()),
-            }
-        }
-    };
-    let first = propose();
-    assert!(
-        first
-            .as_ref()
-            .is_err_and(quil_execution::manager::is_not_verified_here_yet),
-        "the first proposal misses the verdict: {first:?}"
-    );
-    let queue = crate::admission_verify::global();
-    for message in messages {
-        let digest = crate::admission_verify::digest(message);
-        let begun = Instant::now();
-        while queue.pending(&digest) {
-            assert!(begun.elapsed() < PROGRESS_LIMIT, "the queue never ran it");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    let second = propose();
+    let executor = executor(rig);
+    misses(rig, &executor, ancestor);
+    queue_ran();
+    let second = attempt(rig, &executor, ancestor);
     assert!(
         second.is_ok(),
         "ANCESTOR PROOF SKIPPED: the queue ran and the next proposal over the ancestor \
          ended as {second:?}"
     );
 }
+
+fn executor(rig: &Rig) -> GlobalParentExecutor {
+    GlobalParentExecutor::new(
+        rig.source.clone(),
+        rig.leader.clone(),
+        0,
+        0,
+        rig.genesis,
+        GlobalParentLimits::default(),
+    )
+}
+
+/// A proposal over the unfinalized `ancestor`, as far as its execution. A
+/// queued proof reads the source's engines for a moment: a proposal that
+/// finds them taken is asked again, as consensus asks it.
+fn attempt(
+    rig: &Rig,
+    executor: &GlobalParentExecutor,
+    ancestor: &GlobalFrame,
+) -> quil_types::error::Result<()> {
+    let number = ancestor.header.as_ref().unwrap().frame_number;
+    let context = rig.context(ancestor);
+    let begun = Instant::now();
+    loop {
+        match executor.prepare(context, number, &rig.blocks, &rig.verifier, true) {
+            Err(error)
+                if quil_execution::source_busy(&error) && begun.elapsed() < PROGRESS_LIMIT =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ended => break ended.map(|_| ()),
+        }
+    }
+}
+
+/// An [`attempt`] that misses a verdict.
+fn misses(rig: &Rig, executor: &GlobalParentExecutor, ancestor: &GlobalFrame) {
+    let missed = attempt(rig, executor, ancestor);
+    assert!(
+        missed
+            .as_ref()
+            .is_err_and(quil_execution::manager::is_not_verified_here_yet),
+        "the proposal misses the verdict: {missed:?}"
+    );
+}
+
+/// Wait until the process's queue verified all it holds.
+fn queue_ran() {
+    let queue = crate::admission_verify::global();
+    let begun = Instant::now();
+    while !matches!(queue.proof_load(), (0, _, 0)) {
+        assert!(begun.elapsed() < PROGRESS_LIMIT, "the queue never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[path = "frame_materializer_lease_missed_tests.rs"]
+mod missed_tests;
 
 /// An unfinalized ancestor deploys a token and mints on it. The published
 /// state has no such token, yet the queued mint is verified.

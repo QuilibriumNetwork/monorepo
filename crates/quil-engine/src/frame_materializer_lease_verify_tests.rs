@@ -31,6 +31,11 @@ fn owner_public() -> Vec<u8> {
 /// The owner's legacy coin: its address, also written into `crdt` when
 /// given.
 fn legacy_coin(crdt: Option<&Arc<quil_hypergraph::HypergraphCrdt>>) -> [u8; 32] {
+    legacy_coin_of(0x70, crdt)
+}
+
+/// [`legacy_coin`], another one of the owner's per `salt`.
+fn legacy_coin_of(salt: u8, crdt: Option<&Arc<quil_hypergraph::HypergraphCrdt>>) -> [u8; 32] {
     use quil_execution::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
     use quil_execution::token_intrinsic::{legacy_migration, materialize};
     let tree = legacy_migration::create_transparent_coin_tree(
@@ -39,7 +44,7 @@ fn legacy_coin(crdt: Option<&Arc<quil_hypergraph::HypergraphCrdt>>) -> [u8; 32] 
             amount: AMOUNT,
         },
         &legacy_migration::transparent_type_hash(&APPLICATION).unwrap(),
-        &[0x70; 32],
+        &[salt; 32],
     )
     .unwrap();
     let address = materialize::coin_content_address(&tree).unwrap();
@@ -63,6 +68,11 @@ fn legacy_coin(crdt: Option<&Arc<quil_hypergraph::HypergraphCrdt>>) -> [u8; 32] 
 /// A signed shield of the legacy coin carrying well-formed proof bytes:
 /// what anyone can send, and only the worker can judge.
 fn shield() -> Vec<u8> {
+    shield_of(0x70)
+}
+
+/// [`shield`] of the coin [`legacy_coin_of`] `salt`.
+fn shield_of(salt: u8) -> Vec<u8> {
     use quil_lattice_ct::confidential::{
         address::RecipientAddress,
         memo::create_output,
@@ -85,7 +95,7 @@ fn shield() -> Vec<u8> {
     let statement = ShieldStatement {
         network: network(),
         application: APPLICATION,
-        transparent_address: legacy_coin(None),
+        transparent_address: legacy_coin_of(salt, None),
         owner_public_key: public.clone().try_into().unwrap(),
         amount: AMOUNT,
         fee: FEE,
@@ -147,6 +157,18 @@ fn token_fixture_seeded(
     worker: Option<WorkerVerifier>,
     seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
 ) -> Fixture {
+    let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+    token_fixture_judged(key, worker, stubs.key_manager, seed)
+}
+
+/// [`token_fixture_seeded`], its engines checking signatures with
+/// `key_manager`.
+fn token_fixture_judged(
+    key: &[u8],
+    worker: Option<WorkerVerifier>,
+    key_manager: Arc<dyn quil_types::crypto::KeyManager>,
+    seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
+) -> Fixture {
     let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
     let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
@@ -166,7 +188,7 @@ fn token_fixture_seeded(
     let stubs = quil_execution::testing::NoopExecutionCrypto::new();
     let manager = quil_execution::ExecutionEngineManager::new_with_shards(
         prover,
-        stubs.key_manager,
+        key_manager,
         crdt.clone(),
         stubs.circuit_compiler,
         clock.clone(),
