@@ -890,6 +890,44 @@ impl RocksHypergraphStore {
         Ok(history)
     }
 
+    /// The cursor of the one shard of `app` this store ever served. `None` if
+    /// it served several, or if it cannot tell: each application frame a
+    /// worker commits writes its shard's cursor, which stays when the worker
+    /// leaves the shard, but the flag day that discards the application frames
+    /// discards every cursor and keeps the state.
+    ///
+    /// Two writers leave a root without a cursor: a seed from the GLOBAL state,
+    /// and the process workers of builds before 5f5467598, whose second shard
+    /// is not seen here.
+    pub fn sole_shard_cursor(&self, app: &[u8; 32]) -> Result<Option<u64>> {
+        let discarded = self
+            .db
+            .get(crate::encoding::app_history_discarded_key())
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        if discarded.is_some() {
+            return Ok(None);
+        }
+        // Every filter of a shard starts with its application's address.
+        let prefix = crate::encoding::consensus_materialized_cursor_key(app);
+        let mut sole = None;
+        for entry in self.db.iterator(rocksdb::IteratorMode::From(
+            &prefix,
+            rocksdb::Direction::Forward,
+        )) {
+            let (key, value) = entry.map_err(|e| QuilError::Store(e.to_string()))?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let Ok(cursor) = <[u8; 8]>::try_from(&value[..]) else {
+                return Ok(None);
+            };
+            if sole.replace(u64::from_be_bytes(cursor)).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(sole)
+    }
+
     /// Delete every row of application state, its forest and its indexes, and
     /// write `records`, at once. Frames, cursors and votes stay.
     pub fn discard_application_state(&self, records: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {

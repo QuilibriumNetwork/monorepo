@@ -4,6 +4,9 @@
 //! started. A tree the other members of the shard hold depends on that order
 //! twice: a vertex has its newest blob, and a removal records the size of the
 //! blob it removed, whatever was written after it.
+//!
+//! The frames its roots were committed at order the runs, but only within one
+//! shard: each shard of an application numbers its own frames.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,6 +18,9 @@ use quil_types::store::ShardKey;
 pub(crate) type RemovedSizes = HashMap<Vec<u8>, u64>;
 
 type Leaves = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The address of GLOBAL's own tree.
+const GLOBAL: [u8; 32] = [0xff; 32];
 
 /// The leaves of a removes tree: `vertices`, each recording its size.
 pub(crate) fn removal_leaves(
@@ -43,7 +49,8 @@ struct Commits {
 
 impl Commits {
     /// `None` if the versions do not rise with the frames, so the worker
-    /// restarted between them, or if a row up to `newest` has no commit.
+    /// restarted between them, if a row up to `newest` has no commit, or if the
+    /// root with the greatest frame may not be the newest.
     fn read(
         hg: &RocksHypergraphStore,
         set: &str,
@@ -54,10 +61,14 @@ impl Commits {
         let history = hg.root_history(set, phase, &shard.l2)?;
         let rising = history.windows(2).all(|pair| pair[0].1 < pair[1].1);
         Ok(match history.last() {
-            Some((_, last, root)) if rising && *last >= newest => Some(Self {
-                frames: history.iter().map(|(frame, v, _)| (*v, *frame)).collect(),
-                root: *root,
-            }),
+            Some((frame, last, root))
+                if rising && *last >= newest && is_newest(hg, shard, *frame)? =>
+            {
+                Some(Self {
+                    frames: history.iter().map(|(frame, v, _)| (*v, *frame)).collect(),
+                    root: *root,
+                })
+            }
             _ => None,
         })
     }
@@ -75,6 +86,18 @@ impl Commits {
             after.map_or(u64::MAX, |(_, frame)| *frame),
         )
     }
+}
+
+/// Whether the root of `shard`'s tree with the greatest frame, `greatest`, is
+/// the one committed last. Another shard of the application, or the same one
+/// after its cursor went back, commits newer roots at lower frames. GLOBAL's
+/// tree has one line of frames, and no shard's cursor.
+fn is_newest(hg: &RocksHypergraphStore, shard: &ShardKey, greatest: u64) -> anyhow::Result<bool> {
+    if shard.l2 == GLOBAL {
+        return Ok(true);
+    }
+    let cursor = hg.sole_shard_cursor(&shard.l2)?;
+    Ok(cursor.is_some_and(|cursor| greatest <= cursor))
 }
 
 fn refuse(set: &str, shard: &ShardKey, why: &str) -> anyhow::Error {
@@ -97,7 +120,8 @@ fn root_of(shard: &ShardKey, leaves: Leaves) -> anyhow::Result<[u8; 32]> {
 /// a store restarted between them an older blob can have the greater one. The
 /// frames of the roots do not always show the restart, since a root the tree
 /// returned to loses its older entry; the newest root does, since it is of the
-/// blobs the worker held last.
+/// blobs the worker held last. A store that may hold two shards' frames does
+/// not tell which root that is.
 pub(crate) fn check_adds(
     hg: &RocksHypergraphStore,
     set: &str,
@@ -136,7 +160,7 @@ pub(crate) fn check_adds(
     Err(refuse(
         set,
         shard,
-        "the worker restarted between two values of one entry",
+        "the worker restarted, or changed its shard, between two values of one entry",
     ))
 }
 
@@ -197,7 +221,7 @@ pub(crate) fn removed_sizes(
         refuse(
             set,
             shard,
-            "the worker restarted between a write and a removal",
+            "the worker restarted, or changed its shard, between a write and a removal",
         )
     };
     let removals =
