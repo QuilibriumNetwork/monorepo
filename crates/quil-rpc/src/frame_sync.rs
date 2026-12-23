@@ -2524,6 +2524,119 @@ mod forward_fill_tests {
         );
     }
 
+    /// What the poller logs over `secs` of paused time on a pool of
+    /// `endpoints`: `connects(endpoint, attempt)` says whether attempt number
+    /// `attempt` (from 1, over all endpoints) connects, to an archive serving
+    /// frames 1 to 5. With the lines, each attempt's endpoint.
+    fn polled_lines(
+        endpoints: &[&str],
+        secs: u64,
+        connects: impl Fn(&str, usize) -> bool + Send + Sync + 'static,
+    ) -> (Vec<BTreeMap<String, String>>, Vec<String>) {
+        let attempts: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let tried = attempts.clone();
+        let lines = crate::health_conditions::tests::logged(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let db = quil_store::RocksDb::open(tmp.path()).unwrap();
+                // No time out of the rotation: every tick tries an endpoint.
+                let pool = Arc::new(ArchiveEndpointPool::new(Duration::ZERO));
+                for endpoint in endpoints {
+                    pool.add(endpoint.to_string()).await;
+                }
+                let cancel = CancellationToken::new();
+                let poller = tokio::spawn(run_archive_poller_with_connector(
+                    pool,
+                    Arc::new(RocksClockStore::new(db.inner())),
+                    ArchivePollerConfig {
+                        forward_fill: true,
+                        ..Default::default()
+                    },
+                    Arc::new(|_: &RocksClockStore, _: &GlobalFrame| false),
+                    cancel.clone(),
+                    move |addr: String| {
+                        let attempt = {
+                            let mut tried = tried.lock().unwrap();
+                            tried.push(addr.clone());
+                            tried.len()
+                        };
+                        let answer = if connects(&addr, attempt) {
+                            Ok(FakeArchive::serving(1..=5))
+                        } else {
+                            Err(ArchiveClientError::Rpc(tonic::Status::unavailable(
+                                "connection refused",
+                            )))
+                        };
+                        async move { answer }
+                    },
+                ));
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                cancel.cancel();
+                poller.await.unwrap();
+            });
+        });
+        let attempts = attempts.lock().unwrap().clone();
+        (lines, attempts)
+    }
+
+    /// The places in `lines` of those whose message contains `text`.
+    fn places(lines: &[BTreeMap<String, String>], text: &str) -> Vec<usize> {
+        (0..lines.len())
+            .filter(|&i| lines[i].get("message").is_some_and(|m| m.contains(text)))
+            .collect()
+    }
+
+    /// A node that reaches no archive warns once, when the last of them has
+    /// failed, not at each retry, and says when one answers again.
+    #[test]
+    fn a_node_reaching_no_archive_warns_once_and_logs_the_end() {
+        const FAILING: usize = 10;
+        let (lines, attempts) = polled_lines(
+            &["192.0.2.1:8340", "192.0.2.2:8340", "192.0.2.3:8340"],
+            600,
+            |_, attempt| attempt > FAILING,
+        );
+        assert!(attempts.len() > FAILING, "setup: {} tries", attempts.len());
+        let warned = places(&lines, "no known archive answers this node");
+        assert_eq!(warned.len(), 1, "all_archives_unreachable_lines");
+        let warning = &lines[warned[0]];
+        assert_eq!(warning["level"], "WARN");
+        assert_eq!(warning["endpoints"], "3");
+        assert!(warning["error"].contains("connection refused"));
+        assert!(warning["action"].contains("firewall"));
+        assert_eq!(
+            places(&lines[..warned[0]], "blacklisted archive endpoint").len(),
+            3,
+            "warned_before_each_archive_failed"
+        );
+        let ended = places(&lines, "an archive answers this node again");
+        assert_eq!(ended.len(), 1, "archives_answer_again_lines");
+        assert!(ended[0] > warned[0]);
+        assert_eq!(lines[ended[0]]["level"], "INFO");
+    }
+
+    /// Archives that stay down while another answers are no such outage.
+    #[test]
+    fn a_node_reaching_one_archive_does_not_warn_of_all() {
+        let (lines, attempts) = polled_lines(
+            &["192.0.2.1:8340", "192.0.2.2:8340", "192.0.2.3:8340"],
+            600,
+            |addr, _| addr == "192.0.2.3:8340",
+        );
+        let down = |addr: &str| attempts.iter().filter(|a| *a == addr).count();
+        assert!(
+            down("192.0.2.1:8340") > 1 && down("192.0.2.2:8340") > 1,
+            "setup: {attempts:?}"
+        );
+        let warned = places(&lines, "no known archive answers this node");
+        assert!(warned.is_empty(), "warned_while_an_archive_answers");
+    }
+
     struct Rig {
         _tmp: tempfile::TempDir,
         store: Arc<RocksClockStore>,

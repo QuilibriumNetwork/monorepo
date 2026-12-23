@@ -1248,3 +1248,25 @@ async fn a_state_jump_keeps_the_cursor_while_no_peer_serves_a_whole_head() {
     let lines = logs.lines_with("state-jump: peer head arrived without the requests");
     assert_eq!(lines.len(), 1, "state_jump_says_why_once: {lines:?}");
 }
+
+// A node held at its start by a jump that reaches no archive says so: the
+// poller, which would, waits for the jump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_reaching_no_archive_warns_of_it() {
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
+        std::time::Duration::from_secs(60),
+    ));
+    // Loopback ports nothing listens on: both held at once, then closed.
+    let closed = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    for listener in &closed {
+        pool.add(listener.local_addr().unwrap().to_string()).await;
+    }
+    drop(closed);
+    let (_, jumped) = state_jump(pool, false, Default::default()).await;
+    assert_eq!(jumped, None);
+    let lines = logs.lines_with("no known archive answers this node");
+    assert_eq!(lines.len(), 1, "state_jump_unreachable_lines: {lines:?}");
+    assert!(lines[0].contains("endpoints=2"), "{lines:?}");
+}
