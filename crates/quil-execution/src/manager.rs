@@ -938,41 +938,91 @@ impl ExecutionEngineManager {
     pub fn verified_to_execute(&self, address: &[u8], bundle_bytes: &[u8]) -> bool {
         #[cfg(feature = "native-proof")]
         {
-            let Some(Ok(application)) = address.get(..32).map(<[u8; 32]>::try_from) else {
-                return false;
-            };
-            if !self
-                .select_engine(&application)
-                .is_ok_and(|name| name == "token")
-            {
-                return false;
-            }
-            let policy = match self.engines.read() {
-                Ok(engines) => engines
-                    .get("token")
-                    .and_then(|e| e.as_any())
-                    .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
-                    .and_then(TokenExecutionEngine::token_verifier)
-                    .map(|(policy, _)| policy),
-                Err(_) => None,
-            };
-            let Some(policy) = policy else {
-                return false;
-            };
-            let operations = TokenExecutionEngine::confidential_operations(&[(
-                application.to_vec(),
-                bundle_bytes.to_vec(),
-            )]);
-            !operations.is_empty()
-                && operations
-                    .iter()
-                    .all(|(address, bytes, tp)| policy.verdict_accepted(address, bytes, *tp))
+            self.bundle_operations(address, bundle_bytes)
+                .is_some_and(|(policy, operations)| {
+                    operations
+                        .iter()
+                        .all(|(address, bytes, tp)| policy.verdict_accepted(address, bytes, *tp))
+                })
         }
         #[cfg(not(feature = "native-proof"))]
         {
             let _ = (address, bundle_bytes);
             false
         }
+    }
+
+    /// The digest of each confidential operation of a canonical bundle when a
+    /// worker accepted the proof of every one on this node; empty otherwise,
+    /// also when one carries no worker proof. Unlike
+    /// [`Self::verified_to_execute`], a bundle earns this only by proofs,
+    /// which cost their maker, and the digests tell bundles that replay one
+    /// proof apart from bundles with a proof each.
+    pub fn accepted_proofs(&self, address: &[u8], bundle_bytes: &[u8]) -> Vec<[u8; 32]> {
+        #[cfg(feature = "native-proof")]
+        {
+            use sha3::{Digest, Sha3_256};
+            self.bundle_operations(address, bundle_bytes)
+                .filter(|(policy, operations)| {
+                    operations
+                        .iter()
+                        .all(|(address, bytes, tp)| policy.proof_accepted(address, bytes, *tp))
+                })
+                .map(|(_, operations)| {
+                    operations
+                        .iter()
+                        .map(|(_, bytes, tp)| {
+                            Sha3_256::new()
+                                .chain_update(tp.to_be_bytes())
+                                .chain_update(bytes)
+                                .finalize()
+                                .into()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (address, bundle_bytes);
+            Vec::new()
+        }
+    }
+
+    /// The confidential operations of a canonical bundle for the token
+    /// application at `address`, as (application, bytes, type), with the
+    /// policy that judges them. `None` for a bundle without any, another
+    /// engine's address, or no token policy.
+    #[cfg(feature = "native-proof")]
+    #[allow(clippy::type_complexity)] // the triple of `confidential_operations`
+    fn bundle_operations(
+        &self,
+        address: &[u8],
+        bundle_bytes: &[u8],
+    ) -> Option<(
+        crate::token_intrinsic::dispatch::TokenPolicy,
+        Vec<(Vec<u8>, Vec<u8>, u32)>,
+    )> {
+        let application: [u8; 32] = address.get(..32)?.try_into().ok()?;
+        if !self
+            .select_engine(&application)
+            .is_ok_and(|name| name == "token")
+        {
+            return None;
+        }
+        let (policy, _) = self
+            .engines
+            .read()
+            .ok()?
+            .get("token")
+            .and_then(|e| e.as_any())
+            .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
+            .and_then(TokenExecutionEngine::token_verifier)?;
+        let operations = TokenExecutionEngine::confidential_operations(&[(
+            application.to_vec(),
+            bundle_bytes.to_vec(),
+        )]);
+        (!operations.is_empty()).then_some((policy, operations))
     }
 
     /// The per-frame proof-verification budget in worker-seconds; `None`

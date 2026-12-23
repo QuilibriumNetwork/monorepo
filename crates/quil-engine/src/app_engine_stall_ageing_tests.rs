@@ -504,6 +504,51 @@ async fn replayed_proofs_do_not_evict_a_verified_shield() {
     );
 }
 
+/// Only a worker's accepted verdict ranks a bundle as verified. A mint claim
+/// carries no worker proof, so anyone writes any number that count as verified
+/// to execute.
+#[tokio::test]
+async fn a_claim_without_a_worker_proof_ranks_no_bundle_as_verified() {
+    use quil_lattice_ct::confidential::{mint_claim::MintClaim, transfer::Transfer};
+    let rig = rig(half(false), Proofs::Accepting);
+    let exec = rig.engine.execution_engine.clone().unwrap();
+    let quil = quil_execution::domains::QUIL_TOKEN;
+    let transfer = junk_transfer(KNOWN_ROOT, 0, 48);
+    let claim = MintClaim {
+        network: token_network(),
+        application: quil,
+        cited_global_frame: 1,
+        global_root: [6; 32],
+        receipt: [7; 32],
+        fee: 123,
+        outputs: Transfer::decode(&transfer, &token_network(), &quil)
+            .unwrap()
+            .statement
+            .outputs,
+        forest_proof: vec![1],
+    }
+    .encode()
+    .unwrap();
+    let proven = bundle(vec![transfer.clone()]);
+    assert!(
+        exec.accepted_proofs(&quil, &proven).is_empty(),
+        "a proof without its verdict"
+    );
+    verify_all(&rig, std::slice::from_ref(&proven));
+    assert_eq!(exec.accepted_proofs(&quil, &proven).len(), 1);
+    let claimed = bundle(vec![claim.clone()]);
+    assert!(
+        exec.verified_to_execute(&quil, &claimed),
+        "setup: a claim has nothing to verify"
+    );
+    for requests in [vec![claim.clone()], vec![transfer, claim]] {
+        assert!(
+            exec.accepted_proofs(&quil, &bundle(requests)).is_empty(),
+            "PROOFLESS CLAIM RANKED AS VERIFIED"
+        );
+    }
+}
+
 /// The stall bound runs from the arrival for as long as the mempool holds
 /// the shield: a turn at 5.9 h, the cleanup timer past 7 h and a turn after
 /// it do not restart it.

@@ -1146,7 +1146,7 @@ async fn reproduces_routing_stamps_outliving_the_mempool() {
     // old.
     let now = std::time::Instant::now();
     for n in 0..COUNT_CAP as u64 {
-        stamp_arrival(&rig.engine.routing_seen, &n.to_be_bytes(), now);
+        stamp_arrival(&rig.engine.routing_seen, &n.to_be_bytes(), now, &|_| false);
     }
     assert_eq!(
         stamped(&rig),

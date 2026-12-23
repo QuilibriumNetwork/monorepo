@@ -1022,45 +1022,60 @@ struct RoutingSeen {
     /// The materialized frame when a proposal first carried it through a
     /// stall ([`stall_carry_allowed`]).
     carried_from: Option<u64>,
+    /// The collector's key of the bundle
+    /// ([`crate::message_collector::message_key`]), to ask it whether the
+    /// bundle is still held.
+    message: [u8; 32],
 }
 
-/// How long an arrival stays stamped once no collection holds it; a carried
-/// one stays longer ([`stamp_kept`]).
+/// Whether the mempool holds the message of this collector key
+/// ([`MessageCollector::holds_key`]). Asked with the clock locked, so it must
+/// not take the clock.
+type HeldMessages<'a> = &'a dyn Fn(&[u8; 32]) -> bool;
+
+/// How long an arrival stays stamped once the mempool let its bundle go; a
+/// carried one stays longer ([`stamp_kept`]).
 const ROUTING_CLOCK_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Arrival stamps a new arrival finds a shard keeping at most: as many
 /// messages as its collector holds for one rank. Over it, expired stamps go
-/// first, then the oldest arrivals, down to three quarters of it. A leader's
-/// turn stamps its collected bundles without the cap, so the clock holds at
-/// most this plus one turn's bundles.
+/// first, then those [`prune_routing_clock`] orders first, down to three
+/// quarters of it. A leader's turn stamps its collected bundles without the
+/// cap, so the clock holds at most this plus one turn's bundles.
 const ROUTING_CLOCK_CAP: usize = 65_536;
 
 /// How long each collected bundle has waited since it reached this shard, and
 /// whether this is the first collection to hold it. A bundle without a stamped
 /// arrival starts waiting now; a bundle without confidential operations does
-/// not wait. Stamps that no collection holds expire as [`stamp_kept`] says.
+/// not wait. Other stamps expire as [`stamp_kept`] says: the mempool also
+/// holds bundles the turn left out. `message` gives the collector's key of
+/// the bundle at an index.
 fn routing_waits(
     clock: &RoutingClock,
     hashes: &[[u8; 32]],
     operations: &[usize],
     now: std::time::Instant,
+    message: impl Fn(usize) -> [u8; 32],
+    held: HeldMessages,
 ) -> (Vec<std::time::Duration>, Vec<bool>) {
     // Each stamp is looked up among the turn's bundles: in a set, built once
     // per turn, not by a scan of the list for every stamp.
-    let held: std::collections::HashSet<&[u8; 32]> = hashes.iter().collect();
+    let turn: std::collections::HashSet<&[u8; 32]> = hashes.iter().collect();
     let mut seen = clock.lock().unwrap_or_else(|e| e.into_inner());
-    seen.retain(|hash, entry| held.contains(hash) || stamp_kept(entry, now));
+    seen.retain(|hash, entry| turn.contains(hash) || stamp_kept(entry, now, held));
     hashes
         .iter()
         .zip(operations)
-        .map(|(hash, ops)| {
+        .enumerate()
+        .map(|(index, (hash, ops))| {
             if *ops == 0 {
                 return (std::time::Duration::ZERO, false);
             }
-            let entry = seen.entry(*hash).or_insert(RoutingSeen {
+            let entry = seen.entry(*hash).or_insert_with(|| RoutingSeen {
                 arrived: now,
                 logged: false,
                 carried_from: None,
+                message: message(index),
             });
             let first = !std::mem::replace(&mut entry.logged, true);
             (now.saturating_duration_since(entry.arrived), first)
@@ -1077,14 +1092,19 @@ fn routing_key(canonical: &[u8]) -> [u8; 32] {
 /// Stamp the arrival of `canonical` unless it is stamped already; true when
 /// this call stamped it. A full clock is pruned first
 /// ([`prune_routing_clock`]).
-fn stamp_arrival(clock: &RoutingClock, canonical: &[u8], now: std::time::Instant) -> bool {
+fn stamp_arrival(
+    clock: &RoutingClock,
+    canonical: &[u8],
+    now: std::time::Instant,
+    held: HeldMessages,
+) -> bool {
     let hash = routing_key(canonical);
     let mut seen = clock.lock().unwrap_or_else(|e| e.into_inner());
     if seen.contains_key(&hash) {
         return false;
     }
     if seen.len() >= ROUTING_CLOCK_CAP {
-        prune_routing_clock(&mut seen, now);
+        prune_routing_clock(&mut seen, now, held);
     }
     seen.insert(
         hash,
@@ -1092,37 +1112,52 @@ fn stamp_arrival(clock: &RoutingClock, canonical: &[u8], now: std::time::Instant
             arrived: now,
             logged: false,
             carried_from: None,
+            message: crate::message_collector::message_key(canonical),
         },
     );
     true
 }
 
-/// Whether a stamp stays: younger than [`ROUTING_CLOCK_TTL`], or one a
-/// proposal carried through a stall ([`stall_carry_allowed`]) until a TTL
-/// past [`STALL_CARRY_MAX`]. Dropped earlier, a carried bundle was stamped
-/// again on its next turn and its bounds restarted, so an hour-long stall
-/// carried it for good; kept, its ended carry lets it age out.
-fn stamp_kept(entry: &RoutingSeen, now: std::time::Instant) -> bool {
+/// Whether a stamp stays: younger than [`ROUTING_CLOCK_TTL`], of a bundle the
+/// mempool still holds, or one a proposal carried through a stall
+/// ([`stall_carry_allowed`]) until a TTL past [`STALL_CARRY_MAX`]. Dropped
+/// while the mempool holds it, a bundle was stamped again on its next turn
+/// and its bounds restarted, so a stall with a missed turn carried it for
+/// good; a carried one sent again after its carry ended would start over too.
+fn stamp_kept(entry: &RoutingSeen, now: std::time::Instant, held: HeldMessages) -> bool {
     let age = now.saturating_duration_since(entry.arrived);
     age < ROUTING_CLOCK_TTL
         || (entry.carried_from.is_some() && age < STALL_CARRY_MAX + ROUTING_CLOCK_TTL)
+        || held(&entry.message)
 }
 
 /// Drop the stamps [`stamp_kept`] does not keep and, while the clock still
-/// holds [`ROUTING_CLOCK_CAP`] or more, the oldest arrivals down to three
-/// quarters of the cap, carried ones last. Run on the engine's cleanup timer
-/// as well as when a stamp would exceed the cap: a collection prunes only on
-/// a leader's turn, and a shard whose members seldom lead kept every stamp.
-/// A bundle a collection still holds after its stamp went waits from that
-/// collection.
-fn prune_routing_clock(seen: &mut HashMap<[u8; 32], RoutingSeen>, now: std::time::Instant) {
-    seen.retain(|_, entry| stamp_kept(entry, now));
+/// holds [`ROUTING_CLOCK_CAP`] or more, others down to three quarters of the
+/// cap: first those of bundles the mempool let go, then those no proposal
+/// carried, the oldest arrivals first among each. Run on the engine's cleanup
+/// timer as well as when a stamp would exceed the cap: a collection prunes
+/// only on a leader's turn, and a shard whose members seldom lead kept every
+/// stamp. A bundle still held after the cap took its stamp waits from its
+/// next collection.
+fn prune_routing_clock(
+    seen: &mut HashMap<[u8; 32], RoutingSeen>,
+    now: std::time::Instant,
+    held: HeldMessages,
+) {
+    seen.retain(|_, entry| stamp_kept(entry, now, held));
     if seen.len() < ROUTING_CLOCK_CAP {
         return;
     }
-    let mut arrivals: Vec<([u8; 32], (bool, std::time::Instant))> = seen
+    let mut arrivals: Vec<([u8; 32], (bool, bool, std::time::Instant))> = seen
         .iter()
-        .map(|(hash, entry)| (*hash, (entry.carried_from.is_some(), entry.arrived)))
+        .map(|(hash, entry)| {
+            let order = (
+                held(&entry.message),
+                entry.carried_from.is_some(),
+                entry.arrived,
+            );
+            (*hash, order)
+        })
         .collect();
     arrivals.sort_unstable_by_key(|(_, order)| *order);
     let excess = seen.len() - ROUTING_CLOCK_CAP * 3 / 4;
@@ -2240,7 +2275,16 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 .map(|canon| quil_execution::ExecutionEngineManager::shield_source(canon))
                 .collect();
             let now = std::time::Instant::now();
-            let (waited, first_seen) = routing_waits(&self.routing_seen, &hashes, &operations, now);
+            // A private parent's collector is a copy, which may lack what the
+            // engine's holds: it expires no stamp.
+            let (waited, first_seen) = routing_waits(
+                &self.routing_seen,
+                &hashes,
+                &operations,
+                now,
+                |index| crate::message_collector::message_key(&canonical_requests[index]),
+                &|key| self.private_parent || self.mempool.holds_key(key),
+            );
             let keep = routed_selection(
                 &self.filter,
                 &shards,
@@ -2406,8 +2450,10 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                     .collect();
                 let carried: Vec<usize> = verified
                     .iter()
-                    .filter(|(_, hash)| {
-                        stall_carry_allowed(&self.routing_seen, hash, materialized, now)
+                    .filter(|(origin, hash)| {
+                        let message =
+                            || crate::message_collector::message_key(&raw_messages[*origin]);
+                        stall_carry_allowed(&self.routing_seen, hash, materialized, now, message)
                     })
                     .map(|(origin, _)| *origin)
                     .collect();
@@ -2530,9 +2576,10 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // One call, in collection order: each call puts its messages ahead of
         // those already at the rank, so a second would pass the first's.
         // Carried, they never age out between this shard's turns. Past the
-        // carried limits of a relay or of the rank the oldest leave the
-        // pool, and the collector logs how many
-        // (`MessageCollector::carry_forward`).
+        // carried limits of a relay or of the rank some leave the pool, those
+        // without a proof accepted here first, and the collector logs how
+        // many (`MessageCollector::carry_forward_proven`). Every hold's count:
+        // a shield routed or deferred waits beside junk as a stalled one does.
         if !held_back.is_empty() {
             held_back.sort_unstable();
             held_back.dedup();
@@ -2540,7 +2587,18 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 .iter()
                 .map(|index| raw_messages[*index].clone())
                 .collect();
-            self.mempool.carry_forward(rank, &held);
+            let proofs: Vec<Vec<[u8; 32]>> =
+                self.execution_engine
+                    .as_ref()
+                    .map_or_else(Vec::new, |manager| {
+                        held.iter()
+                            .map(|raw| {
+                                manager
+                                    .accepted_proofs(&self.app_address, &canonical_app_message(raw))
+                            })
+                            .collect()
+                    });
+            self.mempool.carry_forward_proven(rank, &held, &proofs);
         }
         // After the carries above, so what they filed again is not reported. A
         // private parent's collector is a copy: nothing leaves the mempool here.
@@ -14458,7 +14516,9 @@ impl AppConsensusEngine {
         // arrival's stamp, bytes no proposal decodes or a copy a full rank
         // refused, stayed while the mempool let it go.
         if collected && operations > 0 {
-            stamp_arrival(&self.routing_seen, &data, now);
+            stamp_arrival(&self.routing_seen, &data, now, &|key| {
+                self.message_collector.holds_key(key)
+            });
         }
         self.verify_on_arrival(&data, collected, now);
     }
@@ -15041,6 +15101,7 @@ impl AppConsensusEngine {
         prune_routing_clock(
             &mut self.routing_seen.lock().unwrap_or_else(|e| e.into_inner()),
             now,
+            &|key| self.message_collector.holds_key(key),
         );
         self.note_gossip_refusals_quiet();
         self.report_arrivals_left();
@@ -17779,18 +17840,21 @@ const STALL_CARRY_MAX: std::time::Duration = std::time::Duration::from_secs(6 * 
 const STALL_CARRY_NOTE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Whether a proposal carries bundle `hash`, verified to execute, forward to
-/// its rank. The rank buffers' caps still bound it.
+/// its rank. The rank buffers' caps still bound it. `message` gives the
+/// collector's key of the bundle.
 fn stall_carry_allowed(
     clock: &RoutingClock,
     hash: &[u8; 32],
     materialized: u64,
     now: std::time::Instant,
+    message: impl FnOnce() -> [u8; 32],
 ) -> bool {
     let mut seen = clock.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = seen.entry(*hash).or_insert(RoutingSeen {
+    let entry = seen.entry(*hash).or_insert_with(|| RoutingSeen {
         arrived: now,
         logged: false,
         carried_from: None,
+        message: message(),
     });
     let from = *entry.carried_from.get_or_insert(materialized);
     materialized.saturating_sub(from) < STALL_CARRY_FRAMES
@@ -28648,13 +28712,13 @@ mod tests {
         let at = |n: u32| t0 + Duration::from_millis(n.into());
         let cap = ROUTING_CLOCK_CAP as u32;
         for n in 0..cap {
-            assert!(stamp_arrival(&clock, &n.to_be_bytes(), at(n)));
+            assert!(stamp_arrival(&clock, &n.to_be_bytes(), at(n), LET_GO));
         }
         assert!(
-            !stamp_arrival(&clock, &0u32.to_be_bytes(), at(cap)),
+            !stamp_arrival(&clock, &0u32.to_be_bytes(), at(cap), LET_GO),
             "a stamped arrival keeps its first stamp"
         );
-        assert!(stamp_arrival(&clock, &cap.to_be_bytes(), at(cap)));
+        assert!(stamp_arrival(&clock, &cap.to_be_bytes(), at(cap), LET_GO));
         let kept = ROUTING_CLOCK_CAP * 3 / 4;
         {
             let seen = clock.lock().unwrap();
@@ -28667,11 +28731,58 @@ mod tests {
         // The cleanup prune: stamps older than the expiry go.
         let expiry = ROUTING_CLOCK_TTL.as_millis() as u32;
         let now = at(expiry + 30_000);
-        prune_routing_clock(&mut clock.lock().unwrap(), now);
+        prune_routing_clock(&mut clock.lock().unwrap(), now, LET_GO);
         let seen = clock.lock().unwrap();
         assert_eq!(seen.len(), (cap - 30_000) as usize);
         assert!(!seen.contains_key(&routing_key(&30_000u32.to_be_bytes())));
         assert!(seen.contains_key(&routing_key(&30_001u32.to_be_bytes())));
+    }
+
+    /// A mempool that let every bundle go, for the routing clock.
+    const LET_GO: HeldMessages<'static> = &|_| false;
+
+    /// The stamp of a bundle the mempool holds outlives every expiry, and
+    /// over the cap goes after those of bundles it let go, however recent or
+    /// carried; a clock of held bundles alone still keeps its cap.
+    #[test]
+    fn a_held_bundles_stamp_stays_within_the_cap() {
+        let clock: RoutingClock = Default::default();
+        let t0 = std::time::Instant::now();
+        let held_key = crate::message_collector::message_key(b"held");
+        let held = |key: &[u8; 32]| *key == held_key;
+        assert!(stamp_arrival(&clock, b"held", t0, &held));
+        assert!(stamp_arrival(&clock, b"gone", t0, &held));
+        let late = t0 + STALL_CARRY_MAX + ROUTING_CLOCK_TTL * 2;
+        prune_routing_clock(&mut clock.lock().unwrap(), late, &held);
+        {
+            let seen = clock.lock().unwrap();
+            assert!(
+                seen.contains_key(&routing_key(b"held")),
+                "HELD STAMP EXPIRED"
+            );
+            assert!(!seen.contains_key(&routing_key(b"gone")));
+        }
+        for n in 0..ROUTING_CLOCK_CAP as u32 {
+            stamp_arrival(&clock, &n.to_be_bytes(), late, &held);
+            if n < 100 {
+                stall_carry_allowed(&clock, &routing_key(&n.to_be_bytes()), 0, late, || [0; 32]);
+            }
+        }
+        {
+            let seen = clock.lock().unwrap();
+            assert!(seen.len() <= ROUTING_CLOCK_CAP * 3 / 4 + 1);
+            assert!(
+                seen.contains_key(&routing_key(b"held")),
+                "HELD STAMP DROPPED FIRST over the cap"
+            );
+        }
+        for n in 0..2 * ROUTING_CLOCK_CAP as u32 {
+            stamp_arrival(&clock, &n.to_be_bytes(), late, &|_| true);
+            assert!(
+                clock.lock().unwrap().len() <= ROUTING_CLOCK_CAP,
+                "stamps of held bundles pass the cap"
+            );
+        }
     }
 
     /// A stamp a proposal carried through a stall outlives the expiry until
@@ -28682,10 +28793,11 @@ mod tests {
         let clock: RoutingClock = Default::default();
         let t0 = std::time::Instant::now();
         let carried = routing_key(b"carried");
-        assert!(stamp_arrival(&clock, b"carried", t0));
-        assert!(stall_carry_allowed(&clock, &carried, 0, t0));
-        assert!(stamp_arrival(&clock, b"plain", t0));
-        prune_routing_clock(&mut clock.lock().unwrap(), t0 + STALL_CARRY_MAX);
+        let carry = |at| stall_carry_allowed(&clock, &carried, 0, at, || [0; 32]);
+        assert!(stamp_arrival(&clock, b"carried", t0, LET_GO));
+        assert!(carry(t0));
+        assert!(stamp_arrival(&clock, b"plain", t0, LET_GO));
+        prune_routing_clock(&mut clock.lock().unwrap(), t0 + STALL_CARRY_MAX, LET_GO);
         {
             let seen = clock.lock().unwrap();
             assert!(
@@ -28695,23 +28807,24 @@ mod tests {
             assert!(!seen.contains_key(&routing_key(b"plain")));
         }
         assert!(
-            !stall_carry_allowed(&clock, &carried, 0, t0 + STALL_CARRY_MAX),
+            !carry(t0 + STALL_CARRY_MAX),
             "the carry's time bound restarted"
         );
         prune_routing_clock(
             &mut clock.lock().unwrap(),
             t0 + STALL_CARRY_MAX + ROUTING_CLOCK_TTL,
+            LET_GO,
         );
         assert!(
             clock.lock().unwrap().is_empty(),
             "a carried stamp stays for good"
         );
         // Over the cap: the carried stamp is the oldest, and stays.
-        assert!(stamp_arrival(&clock, b"carried", t0));
-        assert!(stall_carry_allowed(&clock, &carried, 0, t0));
+        assert!(stamp_arrival(&clock, b"carried", t0, LET_GO));
+        assert!(carry(t0));
         let later = t0 + std::time::Duration::from_secs(1);
         for n in 0..ROUTING_CLOCK_CAP as u32 {
-            stamp_arrival(&clock, &n.to_be_bytes(), later);
+            stamp_arrival(&clock, &n.to_be_bytes(), later, LET_GO);
         }
         let seen = clock.lock().unwrap();
         assert!(seen.len() <= ROUTING_CLOCK_CAP * 3 / 4 + 1);
@@ -28730,7 +28843,12 @@ mod tests {
             test_engine(Arc::new(crate::test_support::TestProverRegistry::new()));
         let now = std::time::Instant::now();
         for n in 0..3u32 {
-            assert!(stamp_arrival(&engine.routing_seen, &n.to_be_bytes(), now));
+            assert!(stamp_arrival(
+                &engine.routing_seen,
+                &n.to_be_bytes(),
+                now,
+                LET_GO
+            ));
         }
         engine.cleanup_tick(now + ROUTING_CLOCK_TTL).await;
         let left = engine.routing_seen.lock().unwrap().len();
@@ -28856,14 +28974,16 @@ mod tests {
             b"bundle c".to_vec(),
         );
         let hash = |bytes: &[u8]| -> [u8; 32] { Sha3_256::digest(bytes).into() };
-        stamp_arrival(&clock, &a, t0);
-        stamp_arrival(&clock, &c, t0);
-        stamp_arrival(&clock, &a, t0 + Duration::from_secs(50));
+        stamp_arrival(&clock, &a, t0, LET_GO);
+        stamp_arrival(&clock, &c, t0, LET_GO);
+        stamp_arrival(&clock, &a, t0 + Duration::from_secs(50), LET_GO);
         let (waits, first) = routing_waits(
             &clock,
             &[hash(&a), hash(&b)],
             &[1, 1],
             t0 + Duration::from_secs(300),
+            |_| [0; 32],
+            LET_GO,
         );
         assert_eq!(
             waits,
@@ -28876,11 +28996,13 @@ mod tests {
             &[hash(&a), hash(&b)],
             &[1, 0],
             t0 + Duration::from_secs(400),
+            |_| [0; 32],
+            LET_GO,
         );
         assert_eq!(waits, vec![Duration::from_secs(400), Duration::ZERO]);
         assert_eq!(first, vec![false, false]);
         let late = ROUTING_CLOCK_TTL + Duration::from_secs(1);
-        let (waits, _) = routing_waits(&clock, &[hash(&a)], &[1], t0 + late);
+        let (waits, _) = routing_waits(&clock, &[hash(&a)], &[1], t0 + late, |_| [0; 32], LET_GO);
         assert_eq!(
             waits,
             vec![late],
@@ -28922,6 +29044,7 @@ mod tests {
                         arrived: t0,
                         logged: false,
                         carried_from: None,
+                        message: key(n),
                     },
                 );
             }
@@ -28931,7 +29054,7 @@ mod tests {
         let operations = vec![1; hashes.len()];
         let now = t0 + ROUTING_CLOCK_TTL + Duration::from_secs(1);
         let start = std::time::Instant::now();
-        let (waits, _) = routing_waits(&clock, &hashes, &operations, now);
+        let (waits, _) = routing_waits(&clock, &hashes, &operations, now, |_| [0; 32], LET_GO);
         let took = start.elapsed();
         assert_eq!(waits.len(), hashes.len());
         {
