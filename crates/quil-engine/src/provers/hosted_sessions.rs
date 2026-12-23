@@ -39,7 +39,7 @@ struct Journal {
     seats: Vec<Record>,
 }
 
-const KEY_PREFIX: &[u8] = b"local:lifecycle:session-hosting:v1:";
+pub(super) const KEY_PREFIX: &[u8] = b"local:lifecycle:session-hosting:v1:";
 const MAX_SEATS: usize = 4096;
 const MAX_JOURNAL_BYTES: usize = 1_048_576;
 

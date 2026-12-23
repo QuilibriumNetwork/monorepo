@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use quil_types::error::{QuilError, Result};
 use serde::{Deserialize, Serialize};
 
+pub(super) const KEY_PREFIX: &[u8] = b"local:lifecycle:leave-decisions:v1:";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Rejection {
     filter: Vec<u8>,
@@ -30,7 +32,7 @@ pub(crate) struct LeaveDecisions(Mutex<State>);
 impl LeaveDecisions {
     pub(crate) fn attach(&self, db: Arc<quil_store::RocksDb>, address: &[u8]) -> Result<()> {
         use quil_types::store::KvDb;
-        let mut key = b"local:lifecycle:leave-decisions:v1:".to_vec();
+        let mut key = KEY_PREFIX.to_vec();
         key.extend_from_slice(address);
         let rejections = match db.get(&key)? {
             None => Vec::new(),

@@ -8792,6 +8792,17 @@ mod size_index_tests {
         HypergraphCrdt::new(Arc::new(MemStore::new()), Arc::new(StubProver))
     }
 
+    /// The size records' text keys start with the byte the store's prefix
+    /// table declares for them, so no other keyspace can take it.
+    #[test]
+    fn size_record_keys_start_with_their_declared_prefix() {
+        for key in [SIZE_BUCKETS_KEY, SIZE_INDEX_SEEDED_KEY, SIZE_EXACT_KEY] {
+            let text = String::from_utf8_lossy(key);
+            assert!(text.starts_with("hgsz:"), "{text}");
+            assert_eq!(key[0], quil_store::encoding::SIZE_RECORD, "{text}");
+        }
+    }
+
     #[test]
     fn selective_phase_serialization_preserves_canonical_bytes_and_pending_overlay() {
         let store = Arc::new(MemStore::new());

@@ -6545,6 +6545,7 @@ dependencies = [
  "num-traits",
  "proptest",
  "quil-forest",
+ "quil-store",
  "quil-tries",
  "quil-types",
  "rocksdb",
