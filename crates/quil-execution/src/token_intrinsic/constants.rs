@@ -36,6 +36,9 @@ pub const TYPE_LATTICE_SETTLEMENT: u32 = 0x0518;
 /// Delivery of a globally committed output into its owning shard's block.
 /// Injected by the owning shard's proposer.
 pub const TYPE_COIN_DELIVERY: u32 = 0x051A;
+/// Deliveries one frame includes: bounds frame size (each carries a ~15 KB
+/// output or ~20 KB escrow, and a proof).
+pub const MAX_DELIVERIES_PER_FRAME: usize = 64;
 
 /// Historical accumulator root vertex, retained as a reserved address by
 /// migration and current scans. Its value must survive removal of the old

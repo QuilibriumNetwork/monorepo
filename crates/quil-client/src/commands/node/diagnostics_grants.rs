@@ -17,7 +17,7 @@ use quil_config::{
 
 use super::diagnostics::parse_peer;
 use super::nodeconfig::{owner_only, replace_file};
-use crate::commands::token::shield_pacing::utc;
+use crate::commands::token::history::utc_second as utc;
 use crate::context::GlobalArgs;
 use crate::nodeconfig;
 

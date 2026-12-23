@@ -242,6 +242,12 @@ pub(crate) fn utc_minute(ts: u64) -> String {
     format!("{date} {}", &time[..5])
 }
 
+/// `YYYY-MM-DD HH:MM:SSZ` in UTC of Unix seconds `ts`.
+pub(crate) fn utc_second(ts: u64) -> String {
+    let (date, time) = utc(ts);
+    format!("{date} {time}Z")
+}
+
 /// `YYYY-MM-DD` and `HH:MM:SS` in UTC of Unix seconds `ts`.
 pub(crate) fn utc(ts: u64) -> (String, String) {
     let days = (ts / 86_400) as i64;

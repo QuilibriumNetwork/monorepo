@@ -162,6 +162,13 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo check --workspace --locked --all-targets
 
+      # The client and the node also build without default features,
+      # which compiles out code behind `native-proof`; an import from
+      # that code breaks only this build. Warnings stay allowed here:
+      # code used only by the default build goes unused.
+      - name: cargo check -p quil-client -p quil-node --no-default-features
+        run: cargo check -p quil-client -p quil-node --locked --no-default-features
+
   # -----------------------------------------------------------------
   # clippy — lint the workspace. [workspace.lints.clippy] in Cargo.toml
   # denies every default lint except the ones it lists as warnings, so

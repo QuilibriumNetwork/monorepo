@@ -25,7 +25,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use quil_cw_consensus::handoff::MAX_MEMBERS;
-use quil_execution::token_intrinsic::delivery::MAX_DELIVERIES_PER_FRAME;
+use quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME;
 use quil_types::consensus::STORAGE_QUERIES_PER_LEAF;
 use quil_types::decode_cost::{CostRefusal, DecodeCost};
 use quil_types::proto::global::AppShardFrame;
@@ -47,8 +47,8 @@ pub const MAX_APP_FRAME_ITEMS: usize = 16_384;
 /// Collected bundles and requests a leader proposes in one frame: 16,256,
 /// the frame's [`MAX_APP_FRAME_ITEMS`] less the room its coin deliveries
 /// take, each a bundle of one request (`MAX_DELIVERIES_PER_FRAME`,
-/// quil-execution `delivery`). A submitted bundle past it is refused
-/// ([`check_bundle`]): no leader proposes it.
+/// quil-execution `token_intrinsic::constants`). A submitted bundle past
+/// it is refused ([`check_bundle`]): no leader proposes it.
 pub const MAX_COLLECTED_ITEMS: usize = MAX_APP_FRAME_ITEMS - 2 * MAX_DELIVERIES_PER_FRAME;
 
 /// Storage openings one application shard frame may carry: 8,192, the
@@ -70,7 +70,7 @@ pub const MAX_APP_FRAME_OPENINGS: usize = MAX_MEMBERS * STORAGE_QUERIES_PER_LEAF
 pub const MAX_APP_FRAME_DECODED: u64 = 64 << 20;
 
 /// What one application shard proposal may carry of operations with a
-/// proof, counted by `proof_units` (quil-execution `spend_entries`): 64
+/// proof, counted by `proof_units` (quil-execution `cost`): 64
 /// operations, or 8 batch shields. Every member verifies each proof, so
 /// this bounds the work a proposal asks of the committee. Counted from
 /// type and version tags, the same on every member, never from a node's own
@@ -141,7 +141,7 @@ pub fn bundle_proof_units(bundle: &[u8]) -> usize {
                 .iter()
                 .flatten()
                 .map(|request| {
-                    quil_execution::token_intrinsic::spend_entries::proof_units(
+                    quil_execution::token_intrinsic::cost::proof_units(
                         request.inner_type_prefix,
                         &request.inner_bytes,
                     )
