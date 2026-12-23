@@ -2398,6 +2398,10 @@ mod forward_fill_tests {
         legacy: bool,
         /// Runs at each request by number, before the answer.
         on_fetch: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        /// Time each request by number takes; a head request takes none.
+        fetch_time: Duration,
+        /// Runs as the poller hands on each frame, whatever its source.
+        on_frame: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     }
 
     impl FakeArchive {
@@ -2410,6 +2414,8 @@ mod forward_fill_tests {
                 head_answers: Arc::new(std::sync::Mutex::new(Vec::new())),
                 legacy: false,
                 on_fetch: None,
+                fetch_time: Duration::ZERO,
+                on_frame: None,
             }
         }
     }
@@ -2423,6 +2429,9 @@ mod forward_fill_tests {
             self.requests.lock().unwrap().push(frame_number);
             if let Some(on_fetch) = self.on_fetch.as_ref() {
                 on_fetch(frame_number);
+            }
+            if frame_number != 0 && !self.fetch_time.is_zero() {
+                tokio::time::sleep(self.fetch_time).await;
             }
             if self.block_at == Some(frame_number) {
                 std::future::pending::<()>().await;
@@ -2573,6 +2582,7 @@ mod forward_fill_tests {
         let targets_cb = targets.clone();
         let head_target = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let head_cb = head_target.clone();
+        let frame_hook = fake.on_frame.clone();
         let config = ArchivePollerConfig {
             poll_interval: Duration::from_millis(20),
             call_timeout: Duration::from_secs(1),
@@ -2587,6 +2597,9 @@ mod forward_fill_tests {
                         .lock()
                         .unwrap()
                         .push(head_cb.load(std::sync::atomic::Ordering::Relaxed));
+                    if let Some(hook) = frame_hook.as_ref() {
+                        hook(h.frame_number);
+                    }
                 }
             })),
             ..Default::default()
@@ -2619,7 +2632,12 @@ mod forward_fill_tests {
     /// Wait (bounded) until the store's latest-frame cursor reaches `head`,
     /// then stop the poller. Returns whether the head was reached at all.
     async fn await_head_then_stop(rig: &Rig, head: u64) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        await_head_within(rig, head, Duration::from_secs(5)).await
+    }
+
+    /// As `await_head_then_stop`, waiting up to `limit`.
+    async fn await_head_within(rig: &Rig, head: u64, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
         let mut reached = false;
         while tokio::time::Instant::now() < deadline {
             if rig.store.get_latest_frame_number() == Some(head) {
@@ -2721,6 +2739,108 @@ mod forward_fill_tests {
             *rig.targets.lock().unwrap(),
             vec![5, 5, 9, 9, 9],
             "replayed_frame_read_as_head: a frame behind the gossip head saw the tick's stale target"
+        );
+    }
+
+    /// GLOBAL moves on during a slow fill while gossip delivers nothing: the
+    /// fill's last frames see the head as it is by then, not the one polled
+    /// before the fill, so neither reads as the head.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_fill_sees_a_head_that_moved_while_gossip_was_quiet() {
+        let mut fake = FakeArchive::serving(1..=20);
+        fake.fetch_time = Duration::from_millis(900);
+        let frames = fake.frames.clone();
+        fake.on_fetch = Some(Arc::new(move |n| {
+            if n == 15 {
+                frames
+                    .lock()
+                    .unwrap()
+                    .extend((21..=24).map(|n| (n, mk_frame(n))));
+            }
+        }));
+        let rig = spawn_poller(fake, &[0], Some(GossipFreshness::new())).await;
+        assert!(await_head_within(&rig, 24, Duration::from_secs(60)).await);
+        rig.poller.await.unwrap();
+        assert_eq!(*rig.seen.lock().unwrap(), (1..=24).collect::<Vec<_>>());
+        assert_eq!(
+            *rig.targets.lock().unwrap(),
+            [vec![20; 18], vec![24; 6]].concat(),
+            "stale_fill_head_read_as_head: the last frames of a slow fill saw the head polled before it"
+        );
+    }
+
+    /// A slow fill polls the head again once, before its last frames, and
+    /// goes on when the head has not moved.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_fill_polls_the_head_again_once_and_finishes() {
+        let mut fake = FakeArchive::serving(1..=20);
+        fake.fetch_time = Duration::from_millis(900);
+        let answers = fake.head_answers.clone();
+        let rig = spawn_poller(fake, &[0], Some(GossipFreshness::new())).await;
+        assert!(
+            await_head_within(&rig, 20, Duration::from_secs(60)).await,
+            "slow_fill_never_ends: head 20 not reached"
+        );
+        rig.poller.await.unwrap();
+        assert_eq!(*rig.seen.lock().unwrap(), (1..=20).collect::<Vec<_>>());
+        let mut behind = answers.lock().unwrap().clone();
+        behind.retain(|&(newer_than, _)| newer_than < 20);
+        assert_eq!(
+            behind,
+            vec![(0, true), (18, true)],
+            "one head poll before the fill and one before its last frames"
+        );
+    }
+
+    /// Gossip stops while the poller drains the frames it stored: the last of
+    /// them see the head an archive reports, not the last one gossip
+    /// delivered.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_gossip_went_quiet_under_sees_the_archive_head() {
+        let started = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("the host has been up a minute");
+        let gossip = Arc::new(GossipFreshness {
+            base: started,
+            last_millis: Default::default(),
+            last_frame: Default::default(),
+            network_head: Default::default(),
+        });
+        let quiet = gossip.clone();
+        let mut fake = FakeArchive::serving(1..=1);
+        let frames = fake.frames.clone();
+        let answers = fake.head_answers.clone();
+        fake.on_frame = Some(Arc::new(move |n| {
+            if n == 2 {
+                // The last delivery is now a minute old.
+                quiet
+                    .last_millis
+                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                frames
+                    .lock()
+                    .unwrap()
+                    .extend((2..=10).map(|n| (n, mk_frame(n))));
+            }
+        }));
+        let rig = spawn_poller(fake, &[0, 1], Some(gossip.clone())).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while answers.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first pass polls the head");
+        for n in 2..=6 {
+            rig.store.put_global_frame(&mk_frame(n), None).unwrap();
+        }
+        gossip.stamp(6);
+        assert!(await_head_within(&rig, 10, Duration::from_secs(60)).await);
+        rig.poller.await.unwrap();
+        assert_eq!(*rig.seen.lock().unwrap(), (2..=10).collect::<Vec<_>>());
+        assert_eq!(
+            *rig.targets.lock().unwrap(),
+            [vec![6; 3], vec![10; 6]].concat(),
+            "stale_gossip_head_read_as_head: a drained frame saw the last head gossip delivered as current"
         );
     }
 
