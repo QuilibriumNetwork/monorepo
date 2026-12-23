@@ -3528,6 +3528,92 @@ pub(crate) mod tests {
         assert_eq!(c.severity, ConditionSeverity::Warning as i32);
     }
 
+    /// Read errors shorter than the observation gap leave a raised install
+    /// raised under its first start, without a line; once the last read is
+    /// older than that, nothing holds it and it ends, unobserved.
+    #[test]
+    fn a_raised_sync_install_holds_through_unreadable_samples() {
+        let kind = ConditionKind::GlobalStateSyncInstalling;
+        let mut reg = HealthRegistry::default();
+        for secs in (0..=600).step_by(15) {
+            sync_at(&mut reg, secs, true);
+        }
+        assert!(current(&reg, kind).is_some(), "raised once it overran");
+        // One read a minute until 840 s, then none.
+        for secs in (615..=990).step_by(15) {
+            let read = (secs % 60 == 0 && secs <= 840).then_some(true);
+            let lines = sync_read_at(&mut reg, secs, read);
+            assert!(
+                lines.is_empty(),
+                "unread_ended_install: at {secs}s {lines:?}"
+            );
+            let c = current(&reg, kind).expect("unread_ended_install");
+            assert_eq!(c.since_unix_ms, T0, "unread_ended_install: at {secs}s");
+        }
+        assert_eq!(source_of(&reg, kind), (T0 + 840_000, 1));
+        let ended = sync_read_at(&mut reg, 1005, None);
+        assert!(
+            matches!(
+                ended.as_slice(),
+                [Transition::Ended {
+                    duration_ms: 1_005_000,
+                    unobserved: true,
+                    ..
+                }]
+            ),
+            "stale_read_held_install: {ended:?}"
+        );
+        assert_eq!(source_of(&reg, kind), (0, 0));
+    }
+
+    /// An install read after a gap in the reads, whether they failed or
+    /// were not taken, is not the one pending before it: its start is its
+    /// own first read.
+    #[test]
+    fn a_gap_in_the_sync_reads_drops_the_pending_install_start() {
+        let kind = ConditionKind::GlobalStateSyncInstalling;
+        for sampled in [true, false] {
+            let mut reg = HealthRegistry::default();
+            sync_at(&mut reg, 0, true);
+            if sampled {
+                for secs in (15..3600).step_by(15) {
+                    assert!(sync_read_at(&mut reg, secs, None).is_empty());
+                }
+            }
+            for secs in (3600..4200).step_by(15) {
+                let lines = sync_at(&mut reg, secs, true);
+                assert!(
+                    lines.is_empty(),
+                    "stale_start_dated_install: at {secs}s {lines:?}"
+                );
+            }
+            let started = sync_at(&mut reg, 4200, true);
+            assert!(matches!(started.as_slice(), [Transition::Started { .. }]));
+            let c = current(&reg, kind).expect("raised once it overran");
+            assert_eq!(c.since_unix_ms, T0 + 3_600_000, "stale_start_dated_install");
+        }
+    }
+
+    /// An install counts only up to its latest read, so an unreadable
+    /// sample never raises one: it may have ended in time.
+    #[test]
+    fn an_unreadable_sync_sample_raises_no_install() {
+        let kind = ConditionKind::GlobalStateSyncInstalling;
+        let mut reg = HealthRegistry::default();
+        for secs in (0..600).step_by(15) {
+            assert!(sync_at(&mut reg, secs, true).is_empty());
+        }
+        for secs in [600, 615, 630] {
+            let lines = sync_read_at(&mut reg, secs, None);
+            assert!(
+                lines.is_empty(),
+                "unread_raised_install: at {secs}s {lines:?}"
+            );
+        }
+        assert!(sync_at(&mut reg, 645, false).is_empty());
+        assert!(current(&reg, kind).is_none());
+    }
+
     /// An install raised once it overran logs its start as the overrun, in
     /// one warning with its duration, as every overrun wait does.
     #[test]
