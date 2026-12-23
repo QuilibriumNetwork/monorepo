@@ -205,6 +205,10 @@ pub struct ArchiveAppShardIngest {
     /// for tests of their cost.
     #[cfg(test)]
     committed_views: Arc<AtomicU64>,
+    /// Searches for copies a fence discarded ([`Self::owe_replaced_bodies`]),
+    /// for tests of when they run.
+    #[cfg(test)]
+    replaced_scans: u64,
 }
 
 const GAP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -842,6 +846,8 @@ impl ArchiveAppShardIngest {
             held_walk_steps: 0,
             #[cfg(test)]
             committed_views: Arc::default(),
+            #[cfg(test)]
+            replaced_scans: 0,
         }
     }
 
@@ -2746,6 +2752,17 @@ impl ArchiveAppShardIngest {
         prior: u64,
         vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
     ) {
+        self.owe_replaced_bodies_at(address, prior, vouched, Instant::now());
+    }
+
+    /// [`Self::owe_replaced_bodies`] at `now`.
+    fn owe_replaced_bodies_at(
+        &mut self,
+        address: &[u8],
+        prior: u64,
+        vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
+        now: Instant,
+    ) {
         for (&number, header) in vouched {
             if number > prior || header.address != address || header.frame_number != number {
                 continue;
@@ -2761,14 +2778,17 @@ impl ArchiveAppShardIngest {
             || self
                 .replaced_scanned
                 .get(address)
-                .is_some_and(|at| at.elapsed() < REPLACED_SCAN_EVERY)
+                .is_some_and(|&at| now.saturating_duration_since(at) < REPLACED_SCAN_EVERY)
         {
             return;
         }
         // Before the search: one that fails or finds a frame no peer holds is
         // not repeated at each GLOBAL frame either.
-        self.replaced_scanned
-            .insert(address.to_vec(), Instant::now());
+        self.replaced_scanned.insert(address.to_vec(), now);
+        #[cfg(test)]
+        {
+            self.replaced_scans += 1;
+        }
         match self.discarded_copies(address, cursor) {
             Ok(found) => {
                 for (number, identity) in found {
@@ -9869,6 +9889,73 @@ pub(crate) mod tests {
         assert!(
             !verifier.fee_fence_may_apply(&header(&filter, Some(1))),
             "LOWER: offered a fence of a session the head has succeeded"
+        );
+    }
+
+    /// A shard's stored frames are searched for copies a fence discarded at
+    /// its first GLOBAL frame in a process, then not again until
+    /// [`REPLACED_SCAN_EVERY`] has passed, and at the first frame after.
+    #[test]
+    fn the_search_for_discarded_copies_runs_again_when_its_interval_ends() {
+        let filter = vec![0x5c; 32];
+        let (mut ingest, _) = fixture();
+        ingest.last_materialized.insert(filter.clone(), 4);
+        let none = HashMap::new();
+        let start = Instant::now();
+        ingest.owe_replaced_bodies_at(&filter, 4, &none, start);
+        assert_eq!(ingest.replaced_scans, 1, "FIRST FRAME: not searched");
+        let last_second = start + REPLACED_SCAN_EVERY - Duration::from_secs(1);
+        ingest.owe_replaced_bodies_at(&filter, 4, &none, last_second);
+        assert_eq!(
+            ingest.replaced_scans, 1,
+            "INTERVAL: searched again before it ended"
+        );
+        ingest.owe_replaced_bodies_at(&filter, 4, &none, start + REPLACED_SCAN_EVERY);
+        assert_eq!(
+            ingest.replaced_scans, 2,
+            "INTERVAL END: not searched again once it ended"
+        );
+    }
+
+    /// A search that runs while a discarded copy's body is owed skips that
+    /// frame. Once the debt expires the shard is searched again at its next
+    /// GLOBAL frame, so the frame is owed again then, not an interval later.
+    /// Another debt expiring forces no search.
+    #[test]
+    fn an_expired_debt_for_a_discarded_copy_is_searched_for_at_the_next_frame() {
+        let filter = vec![0x5d; 32];
+        let (mut ingest, _) = fixture();
+        ingest.last_materialized.insert(filter.clone(), 4);
+        let none = HashMap::new();
+        let expire = |ingest: &mut ArchiveAppShardIngest, number: u64| {
+            ingest
+                .owed_bodies
+                .get_mut(&filter)
+                .unwrap()
+                .get_mut(&number)
+                .unwrap()
+                .asks = OWED_BODY_ASKS;
+            ingest.request_owed_bodies();
+            assert!(ingest.owed_bodies.is_empty(), "SETUP: the debt expired");
+        };
+
+        assert!(ingest.owe_body(&filter, 2, [2; 32], OwedOrigin::Executed));
+        ingest.owe_replaced_bodies(&filter, 4, &none);
+        assert_eq!(ingest.replaced_scans, 1, "SETUP: the first search");
+        expire(&mut ingest, 2);
+        ingest.owe_replaced_bodies(&filter, 4, &none);
+        assert_eq!(
+            ingest.replaced_scans, 1,
+            "OTHER DEBT: a body owed for another reason expiring forced a search"
+        );
+
+        assert!(ingest.owe_body(&filter, 3, [3; 32], OwedOrigin::Replaced));
+        expire(&mut ingest, 3);
+        ingest.owe_replaced_bodies(&filter, 4, &none);
+        assert_eq!(
+            ingest.replaced_scans, 2,
+            "EXPIRED DEBT: the shard is not searched again until an interval after the search that \
+             skipped its frame"
         );
     }
 }
