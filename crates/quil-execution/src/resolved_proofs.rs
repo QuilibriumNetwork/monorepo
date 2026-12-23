@@ -3,16 +3,21 @@
 //! worker and the operations, never a manager: by its turn the state that
 //! asked may be closed, and another one may refuse what that state admits.
 use super::*;
+#[cfg(feature = "native-proof")]
+use crate::token_intrinsic::dispatch::{executing_cached_only, TokenPolicy};
+#[cfg(feature = "native-proof")]
+use quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier;
+#[cfg(feature = "native-proof")]
+use std::cell::RefCell;
 
 /// The confidential operations of one message as a queue verifies them at a
 /// later turn, without reading state
-/// ([`ExecutionEngineManager::resolve_proofs`],
-/// [`ExecutionEngineManager::resolve_ancestor_proofs`]).
+/// ([`ExecutionEngineManager::resolve_proofs`], [`MissesScope::missed`]).
 pub struct ResolvedProofs {
     #[cfg(feature = "native-proof")]
-    policy: crate::token_intrinsic::dispatch::TokenPolicy,
+    policy: TokenPolicy,
     #[cfg(feature = "native-proof")]
-    worker: quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier,
+    worker: WorkerVerifier,
     /// `(address, bytes, type)` of each to verify.
     #[cfg(feature = "native-proof")]
     operations: Vec<(Vec<u8>, Vec<u8>, u32)>,
@@ -21,18 +26,13 @@ pub struct ResolvedProofs {
     left_out: bool,
 }
 
-/// Whether an operation `(network, address, bytes, type)` is refused before
-/// its proof.
-#[cfg(feature = "native-proof")]
-type Refusal<'a> = dyn Fn(&[u8; 32], &[u8], &[u8], u32) -> bool + 'a;
-
 impl ResolvedProofs {
     /// Verify the operations without a verdict here, paced by `pacing`.
     pub fn verify(&self, pacing: &PreverifyPacing<'_>) -> PreverifyCounts {
         #[cfg(feature = "native-proof")]
         {
             // A cached-only execution verifies nothing, here either.
-            if crate::token_intrinsic::dispatch::executing_cached_only() {
+            if executing_cached_only() {
                 return PreverifyCounts::default();
             }
             TokenExecutionEngine::preverify_operations(
@@ -84,6 +84,126 @@ impl ResolvedProofs {
     }
 }
 
+/// One confidential proof a cached-only execution missed.
+pub struct MissedProof {
+    /// The operation's identity: its application, type and bytes.
+    pub digest: [u8; 32],
+    /// The operation's bytes.
+    pub bytes: usize,
+    /// It alone, ready to verify.
+    pub proofs: ResolvedProofs,
+}
+
+/// What a cached-only execution on this thread missed so far.
+#[cfg(feature = "native-proof")]
+#[derive(Default)]
+struct Misses {
+    /// The operations without a verdict its pre-verification saw, in
+    /// execution order ([`ExecutionEngineManager::uncached_proofs`]).
+    seen: Option<ResolvedProofs>,
+    /// The one it stopped at.
+    stopped_at: Option<(Vec<u8>, Vec<u8>, u32)>,
+}
+
+#[cfg(feature = "native-proof")]
+thread_local! {
+    static MISSES: RefCell<Option<Misses>> = const { RefCell::new(None) };
+}
+
+/// [`cached_only_scope`], recording what the execution misses, as it routes
+/// and judges it. Nobody routes or judges the proofs again: on another state
+/// the answer may differ.
+pub fn recorded_misses_scope() -> MissesScope {
+    #[cfg(feature = "native-proof")]
+    MISSES.set(Some(Misses::default()));
+    MissesScope {
+        _cached_only: cached_only_scope(),
+    }
+}
+
+/// The scope of [`recorded_misses_scope`].
+#[must_use = "cached-only execution ends when the guard is dropped"]
+pub struct MissesScope {
+    _cached_only: CachedOnlyScope,
+}
+
+impl MissesScope {
+    /// End the scope: what the execution missed, the proof it stopped at
+    /// first, then those its pre-verification saw. Each once. Empty without
+    /// a proof worker.
+    pub fn missed(self) -> Vec<MissedProof> {
+        #[cfg(feature = "native-proof")]
+        {
+            let Some(Misses {
+                seen: Some(seen),
+                stopped_at,
+            }) = MISSES.take()
+            else {
+                return Vec::new();
+            };
+            let mut digests = std::collections::HashSet::new();
+            stopped_at
+                .into_iter()
+                .chain(seen.operations)
+                .filter_map(|operation| {
+                    let digest = operation_digest(&operation);
+                    digests.insert(digest).then(|| MissedProof {
+                        digest,
+                        bytes: operation.1.len(),
+                        proofs: ResolvedProofs {
+                            policy: seen.policy,
+                            worker: seen.worker.clone(),
+                            operations: vec![operation],
+                            left_out: false,
+                        },
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "native-proof"))]
+        Vec::new()
+    }
+}
+
+impl Drop for MissesScope {
+    fn drop(&mut self) {
+        #[cfg(feature = "native-proof")]
+        MISSES.set(None);
+    }
+}
+
+/// Record that this thread's cached-only execution stopped at the
+/// operation `bytes` of `application`: its type leads its bytes.
+#[cfg(feature = "native-proof")]
+pub(crate) fn stopped_at(application: &[u8; 32], bytes: &[u8]) {
+    let Some(tp) = bytes.first_chunk::<4>() else {
+        return;
+    };
+    MISSES.with_borrow_mut(|misses| {
+        if let Some(misses) = misses {
+            let operation = (
+                application.to_vec(),
+                bytes.to_vec(),
+                u32::from_be_bytes(*tp),
+            );
+            misses.stopped_at.get_or_insert(operation);
+        }
+    });
+}
+
+/// The identity of one operation, apart from any message's digest.
+#[cfg(feature = "native-proof")]
+fn operation_digest((address, bytes, tp): &(Vec<u8>, Vec<u8>, u32)) -> [u8; 32] {
+    use sha3::Digest;
+    let mut hash = sha3::Sha3_256::new();
+    hash.update(b"quil/token/missed/v1\0");
+    // The application: an address may go on past it.
+    hash.update(address.get(..32).unwrap_or(address));
+    hash.update(tp.to_le_bytes());
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
 impl ExecutionEngineManager {
     /// The confidential operations of `bundles`, executed by `frame`, that
     /// this state does not refuse before their proof: what
@@ -97,9 +217,19 @@ impl ExecutionEngineManager {
     ) -> Option<ResolvedProofs> {
         #[cfg(feature = "native-proof")]
         {
-            let routed = |address: &[u8]| self.select_engine(address).is_ok_and(|e| e == "token");
-            self.resolve(bundles, &routed, &|network, address, bytes, tp| {
-                self.proof_refused(network, address, bytes, tp, frame)
+            let (policy, worker) = self.token_verifier()?;
+            let mut operations = self.token_operations(bundles, |_| false);
+            let mut left_out = false;
+            operations.retain(|(address, bytes, tp)| {
+                let refused = self.proof_refused(&policy.network, address, bytes, *tp, frame);
+                left_out |= refused && !policy.verdict_cached(address, bytes, *tp);
+                !refused
+            });
+            (!operations.is_empty()).then_some(ResolvedProofs {
+                policy,
+                worker,
+                operations,
+                left_out,
             })
         }
         #[cfg(not(feature = "native-proof"))]
@@ -109,72 +239,77 @@ impl ExecutionEngineManager {
         }
     }
 
-    /// The confidential operations of `bundles`, of GLOBAL frame `frame`,
-    /// an unfinalized ancestor of a proposal. An earlier operation of the
-    /// ancestry may lift what this state refuses (deploy the application,
-    /// publish the root), so only what their bytes alone refuse is left
-    /// out. A committee certified the frame: a sender chooses nothing here.
-    /// `None` when none is left, and without a proof worker.
-    pub fn resolve_ancestor_proofs(
-        &self,
-        frame: u64,
-        bundles: &[(Vec<u8>, Vec<u8>)],
-    ) -> Option<ResolvedProofs> {
-        #[cfg(feature = "native-proof")]
-        {
-            // An application without an engine here may be a token the
-            // ancestry deploys.
-            let routed = |address: &[u8]| {
-                self.select_engine(address)
-                    .map_or(address.len() >= 32, |engine| engine == "token")
-            };
-            let anchor = ExecutingFrame::Global(frame).anchor_floor_now();
-            self.resolve(bundles, &routed, &|network, address, bytes, tp| {
-                Self::refused_in_any_state(network, address, bytes, tp, anchor)
-            })
-        }
-        #[cfg(not(feature = "native-proof"))]
-        {
-            let _ = (frame, bundles);
-            None
-        }
-    }
-
-    /// The operations of the `bundles` whose address is `routed` that are
-    /// not `refused(network, address, bytes, type)`.
+    /// Record the uncached proofs of `bundles`, which `frame` executes on
+    /// this state next, when this thread records its misses.
     #[cfg(feature = "native-proof")]
-    fn resolve(
+    pub(super) fn record_uncached(&self, frame: ExecutingFrame, bundles: &[(Vec<u8>, Vec<u8>)]) {
+        if MISSES.with_borrow(Option::is_some) {
+            let seen = self.uncached_proofs(frame, bundles);
+            MISSES.with_borrow_mut(|misses| {
+                if let Some(misses) = misses {
+                    misses.seen = seen;
+                }
+            });
+        }
+    }
+
+    /// The confidential operations of `bundles` without a verdict here, in
+    /// execution order. What this state refuses stays in, as an earlier
+    /// operation of `frame` may lift it (it deploys the application,
+    /// publishes the root); what the bytes alone refuse is left out. `None`
+    /// without a proof worker.
+    #[cfg(feature = "native-proof")]
+    fn uncached_proofs(
         &self,
+        frame: ExecutingFrame,
         bundles: &[(Vec<u8>, Vec<u8>)],
-        routed: &dyn Fn(&[u8]) -> bool,
-        refused: &Refusal<'_>,
     ) -> Option<ResolvedProofs> {
-        let (policy, worker) = self
-            .engines
+        let (policy, worker) = self.token_verifier()?;
+        let anchor = frame.anchor_floor_now();
+        // An application without an engine here may be a token `frame`
+        // deploys.
+        let mut operations = self.token_operations(bundles, |address| address.len() >= 32);
+        operations.retain(|(address, bytes, tp)| {
+            !policy.verdict_cached(address, bytes, *tp)
+                && !Self::refused_in_any_state(&policy.network, address, bytes, *tp, anchor)
+        });
+        Some(ResolvedProofs {
+            policy,
+            worker,
+            operations,
+            left_out: false,
+        })
+    }
+
+    /// The token engine's policy and worker.
+    #[cfg(feature = "native-proof")]
+    pub(super) fn token_verifier(&self) -> Option<(TokenPolicy, WorkerVerifier)> {
+        self.engines
             .read()
             .ok()?
             .get("token")
             .and_then(|engine| engine.as_any())
             .and_then(|engine| engine.downcast_ref::<TokenExecutionEngine>())
-            .and_then(TokenExecutionEngine::token_verifier)?;
-        let bundles: Vec<_> = bundles
+            .and_then(TokenExecutionEngine::token_verifier)
+    }
+
+    /// The confidential operations of the `bundles` the token engine
+    /// executes, or of an address without an engine that is `undeployed`.
+    #[cfg(feature = "native-proof")]
+    fn token_operations(
+        &self,
+        bundles: &[(Vec<u8>, Vec<u8>)],
+        undeployed: impl Fn(&[u8]) -> bool,
+    ) -> Vec<(Vec<u8>, Vec<u8>, u32)> {
+        let routed: Vec<_> = bundles
             .iter()
-            .filter(|(address, _)| routed(address))
+            .filter(|(address, _)| {
+                self.select_engine(address)
+                    .map_or_else(|_| undeployed(address), |engine| engine == "token")
+            })
             .cloned()
             .collect();
-        let mut left_out = false;
-        let mut operations = TokenExecutionEngine::confidential_operations(&bundles);
-        operations.retain(|(address, bytes, tp)| {
-            let refused = refused(&policy.network, address, bytes, *tp);
-            left_out |= refused && !policy.verdict_cached(address, bytes, *tp);
-            !refused
-        });
-        (!operations.is_empty()).then_some(ResolvedProofs {
-            policy,
-            worker,
-            operations,
-            left_out,
-        })
+        TokenExecutionEngine::confidential_operations(&routed)
     }
 
     /// Whether the global venue refuses confidential operation `bytes` (type

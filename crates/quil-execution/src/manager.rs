@@ -22,7 +22,9 @@ pub use execution_branch::{
 };
 #[path = "resolved_proofs.rs"]
 mod resolved_proofs;
-pub use resolved_proofs::ResolvedProofs;
+#[cfg(feature = "native-proof")]
+pub(crate) use resolved_proofs::stopped_at;
+pub use resolved_proofs::{recorded_misses_scope, MissedProof, MissesScope, ResolvedProofs};
 
 /// State-dependent providers for a separate execution manager. The caller must
 /// construct them over the same committed checkpoint and serialize capture
@@ -365,9 +367,10 @@ pub struct OperationEstimate {
 /// (default: the worker's slots), each finished one counted into `done`, none
 /// started while `pause` returns true and none at all once `stop` does (what
 /// was not started stays unverified), as `background` work (no finalized
-/// frame waits on it) leaving the first node-wide worker slot free, or as
-/// work a finalized frame waits on (`frame`, told to the worker's memory
-/// admission), and ahead of `executing` (default: a frame not known yet).
+/// frame waits on it) leaving the first node-wide worker slot free, told to
+/// the worker's memory admission as `frame` says (work a finalized frame
+/// waits on, or work that must not starve on a small host), and ahead of
+/// `executing` (default: a frame not known yet).
 #[derive(Default)]
 pub struct PreverifyPacing<'a> {
     pub parallelism: Option<usize>,
@@ -747,8 +750,10 @@ impl ExecutionEngineManager {
     ) -> PreverifyCounts {
         #[cfg(feature = "native-proof")]
         {
-            // A cached-only execution verifies nothing, here either.
+            // A cached-only execution verifies nothing, here either; it may
+            // record what it would.
             if crate::token_intrinsic::dispatch::executing_cached_only() {
+                self.record_uncached(pacing.executing, bundles);
                 return PreverifyCounts::default();
             }
             let routed: Vec<(Vec<u8>, Vec<u8>)> = bundles
@@ -763,15 +768,7 @@ impl ExecutionEngineManager {
             if routed.is_empty() {
                 return PreverifyCounts::default();
             }
-            let verifier = match self.engines.read() {
-                Ok(engines) => engines
-                    .get("token")
-                    .and_then(|e| e.as_any())
-                    .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
-                    .and_then(TokenExecutionEngine::token_verifier),
-                Err(_) => None,
-            };
-            match verifier {
+            match self.token_verifier() {
                 Some((policy, worker)) => {
                     let network = policy.network;
                     let frame = pacing.executing;

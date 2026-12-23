@@ -829,18 +829,16 @@ impl TokenExecutionEngine {
         }
         // The lanes verify on threads of their own: what the caller knows
         // of the verification travels in the worker, not in thread state.
-        let paced;
-        let worker = if pacing.background {
-            paced = worker.background();
-            &paced
-        } else if pacing.frame
+        let mut paced = worker.clone();
+        if pacing.background {
+            paced = paced.background();
+        }
+        if pacing.frame
             != quil_lattice_ct::confidential::relation::backend::worker_client::FrameCheck::No
         {
-            paced = worker.for_frame(pacing.frame);
-            &paced
-        } else {
-            worker
-        };
+            paced = paced.for_frame(pacing.frame);
+        }
+        let worker = &paced;
         let parallelism = pacing
             .parallelism
             .unwrap_or_else(|| worker.concurrency())

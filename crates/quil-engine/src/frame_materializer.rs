@@ -1345,21 +1345,8 @@ impl FrameMaterializer {
         // on the global route; the sequential loop below reuses the verdicts.
         // What this frame's commit refuses from GLOBAL state alone is left
         // out: the venue refuses it before the proof.
-        {
-            let mut routed = Vec::new();
-            for bundle in &frame.requests {
-                let address =
-                    self.materialization_route(bundle, uncovered_shard_tx_active, frame_number)?;
-                if let Ok(bytes) = crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(
-                    bundle,
-                    Some(frame_number),
-                ) {
-                    routed.push((address, bytes));
-                }
-            }
-            self.execution_manager
-                .preverify_global_bundles(frame_number, &routed);
-        }
+        self.execution_manager
+            .preverify_global_bundles(frame_number, &self.routed_global_bundles(frame)?);
         // Where message execution goes: per message type (messages,
         // validate and process time, slowest) and the execution sections the
         // intrinsics mark, for overrun warnings and the interval summary.
@@ -2604,32 +2591,6 @@ impl FrameMaterializer {
             }
         }
         Ok(routed)
-    }
-
-    /// Queue the verification of `frame`'s uncached confidential proofs in
-    /// the admission queue's frame lane, ahead of its execution: a leader
-    /// whose cached-only ancestry execution missed them proposes once they
-    /// are verified. How many submissions are queued or verifying.
-    pub(crate) fn offer_global_frame_proofs(
-        &self,
-        frame: &quil_types::proto::global::GlobalFrame,
-    ) -> usize {
-        let frame_number = frame.header.as_ref().map_or(0, |h| h.frame_number);
-        let Ok(routed) = self.routed_global_bundles(frame) else {
-            return 0;
-        };
-        routed
-            .iter()
-            .filter(|(address, canonical)| {
-                crate::admission_verify::offer_global_frame_submission(
-                    crate::admission_verify::global(),
-                    &self.execution_manager,
-                    address,
-                    canonical,
-                    frame_number,
-                )
-            })
-            .count()
     }
 
     fn shard_is_uncovered(&self, domain: &[u8], frame_number: u64) -> bool {

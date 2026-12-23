@@ -10,9 +10,11 @@
 //! computed: proposals then carry operations whose verdicts are cached, and
 //! materializing them verifies nothing.
 //!
-//! Four lanes, verified in this order. Submissions a finalized frame waits
+//! Five lanes, verified in this order. Submissions a finalized frame waits
 //! on ([`AdmissionQueue::offer`] with `front`), in the order frames asked for
-//! them. Then vote-time warm-ups of a proposal's long operations
+//! them. Then the proofs a proposal's execution of an unfinalized ancestor
+//! missed ([`AdmissionQueue::offer_ancestor`]): the leader proposes once it
+//! gets past them. Then vote-time warm-ups of a proposal's long operations
 //! ([`AdmissionQueue::offer_warmup`]): speculative, since the proposal may
 //! never finalize. Then a joining worker's seat prewarm
 //! ([`AdmissionQueue::offer_seat`]): the submissions of the frames its
@@ -60,7 +62,11 @@
 //! bounds (frames waiting are bounded by the frames this node holds: only
 //! finalized frames wait, besides one bundle per shard that its proposals
 //! held past their hold bound) and is retried while the worker is busy, at
-//! the front: a worker slot frees within one verification's wall timeout. One
+//! the front: a worker slot frees within one verification's wall timeout. An
+//! unfinalized ancestor's proofs never join that lane: its leader chose them,
+//! so past the one a proposal stopped at they are held to
+//! [`MAX_ANCESTOR_PROOFS`] and [`MAX_ANCESTOR_BYTES`], the next attempt's
+//! replace them, and frames waiting go before all of them. A submission
 //! whose verification failed in the worker (crash, timeout, resource cap,
 //! panic) is retried until it failed [`MAX_FAILURES`] times, after which this
 //! node's proposals leave it out and it ages out of the pool unless another
@@ -68,7 +74,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use quil_execution::manager::{FrameCheck, PreverifyCounts};
@@ -82,6 +88,12 @@ pub type AdmissionJob = Arc<dyn Fn() -> PreverifyCounts + Send + Sync>;
 /// proposal or frame needs them, as before.
 pub const MAX_BUNDLES: usize = 256;
 pub const MAX_BYTES: usize = 64 << 20;
+/// Proofs of a proposal's unfinalized ancestor queued at once, and bytes of
+/// them ([`AdmissionQueue::offer_ancestor`]). The proof an attempt stopped at
+/// is queued whatever these say, so they bound the time spent on what the
+/// ancestor's leader put beside it, not whether proposals get past it.
+pub const MAX_ANCESTOR_PROOFS: usize = 16;
+pub const MAX_ANCESTOR_BYTES: usize = 8 << 20;
 /// Vote-time warm-ups queued at once. A member trailing its leader is the
 /// only one a warm-up helps (a leader carries a long operation only once it
 /// verified it), and the frame that finalizes asks for its own operations
@@ -174,6 +186,8 @@ struct Item {
     /// An arrival on a shard not designated to propose it, queued behind
     /// the designated ones ([`Lane::Undesignated`]).
     undesignated: bool,
+    /// A proof a proposal's ancestor lacked ([`Lane::Ancestor`]).
+    ancestor: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,6 +197,10 @@ pub struct AdmissionStats {
     pub dropped: usize,
     /// Submissions that reached [`MAX_FAILURES`].
     pub released: usize,
+    /// Proofs of a proposal's ancestor queued, and those dropped (the newer
+    /// attempt no longer lacks them).
+    pub ancestors: usize,
+    pub ancestors_dropped: usize,
     /// Warm-ups queued, and those dropped (bound, age, frame materialized).
     pub warmups: usize,
     pub warmups_dropped: usize,
@@ -215,8 +233,11 @@ pub struct AdmissionStats {
 #[derive(Default)]
 struct State {
     /// Submissions frames wait on first, in the order frames asked for
-    /// them, then warm-ups, then the rest.
+    /// them, then an ancestor's proofs, then warm-ups, then the rest.
     queue: VecDeque<Item>,
+    /// What the newest attempt over an unfinalized ancestor lacked
+    /// ([`AdmissionQueue::offer_ancestor`]).
+    ancestry: HashSet<[u8; 32]>,
     /// Digests queued or verifying.
     pending: HashSet<[u8; 32]>,
     /// Digests queued or verifying that a frame waits on.
@@ -282,11 +303,21 @@ impl State {
             .count()
     }
 
-    /// Queued warm-ups: right behind the submissions frames wait on.
-    fn warm_queued(&self) -> usize {
+    /// Queued proofs of a proposal's ancestor: right behind the submissions
+    /// frames wait on.
+    fn ancestors_queued(&self) -> usize {
         self.queue
             .iter()
             .skip(self.wanted_queued())
+            .take_while(|item| item.ancestor)
+            .count()
+    }
+
+    /// Queued warm-ups: right behind an ancestor's proofs.
+    fn warm_queued(&self) -> usize {
+        self.queue
+            .iter()
+            .skip(self.wanted_queued() + self.ancestors_queued())
             .take_while(|item| item.warm.is_some() && !item.seat)
             .count()
     }
@@ -295,7 +326,7 @@ impl State {
     fn seat_queued(&self) -> usize {
         self.queue
             .iter()
-            .skip(self.wanted_queued() + self.warm_queued())
+            .skip(self.wanted_queued() + self.ancestors_queued() + self.warm_queued())
             .take_while(|item| item.seat)
             .count()
     }
@@ -304,7 +335,8 @@ impl State {
     fn arrivals_queued(&self) -> usize {
         self.queue
             .iter()
-            .skip(self.wanted_queued() + self.warm_queued() + self.seat_queued())
+            .skip(self.wanted_queued() + self.ancestors_queued())
+            .skip(self.warm_queued() + self.seat_queued())
             .take_while(|item| !item.undesignated)
             .count()
     }
@@ -314,15 +346,23 @@ impl State {
         item.warm = None;
         item.seat = false;
         item.undesignated = false;
+        item.ancestor = false;
         let at = self.wanted_queued();
         self.queue.insert(at, item);
+    }
+
+    /// Queue an ancestor's proof `item` right behind the submissions frames
+    /// wait on when `first`, else behind the ancestor's others.
+    fn queue_ancestor(&mut self, item: Item, first: bool) {
+        let others = if first { 0 } else { self.ancestors_queued() };
+        self.queue.insert(self.wanted_queued() + others, item);
     }
 
     /// Queue warm-up `item` behind the others, ahead of seat prewarms.
     fn queue_warm(&mut self, mut item: Item) {
         item.seat = false;
         item.undesignated = false;
-        let at = self.wanted_queued() + self.warm_queued();
+        let at = self.wanted_queued() + self.ancestors_queued() + self.warm_queued();
         self.queue.insert(at, item);
     }
 
@@ -330,7 +370,10 @@ impl State {
     fn queue_seat(&mut self, mut item: Item) {
         item.seat = true;
         item.undesignated = false;
-        let at = self.wanted_queued() + self.warm_queued() + self.seat_queued();
+        let at = self.wanted_queued()
+            + self.ancestors_queued()
+            + self.warm_queued()
+            + self.seat_queued();
         self.queue.insert(at, item);
     }
 
@@ -341,6 +384,7 @@ impl State {
             self.queue.push_back(item);
         } else {
             let at = self.wanted_queued()
+                + self.ancestors_queued()
                 + self.warm_queued()
                 + self.seat_queued()
                 + self.arrivals_queued();
@@ -409,13 +453,70 @@ impl State {
                 .is_none_or(|run| self.seat_runs.get(&warm.shard) == Some(&run))
     }
 
+    /// Queue a new item in `lane`.
+    fn enqueue(
+        &mut self,
+        digest: [u8; 32],
+        bytes: usize,
+        operations: usize,
+        job: AdmissionJob,
+        lane: Lane,
+        warm: Option<Warm>,
+    ) {
+        let item = Item {
+            digest,
+            bytes,
+            attempts: 0,
+            operations,
+            job,
+            warm,
+            seat: lane == Lane::Seat,
+            undesignated: lane == Lane::Undesignated,
+            ancestor: lane == Lane::Ancestor,
+        };
+        match lane {
+            Lane::Frame => {
+                self.wanted.insert(digest);
+                self.queue_wanted(item);
+            }
+            Lane::Ancestor => {
+                self.window.ancestors += 1;
+                self.queue_ancestor(item, false);
+            }
+            Lane::Warm => {
+                self.window.warmups += 1;
+                self.queue_warm(item);
+            }
+            Lane::Seat => {
+                self.window.seat_prewarms += 1;
+                self.queue_seat(item);
+            }
+            Lane::Arrival => self.queue_arrival(item),
+            Lane::Undesignated => {
+                self.window.undesignated_queued += 1;
+                self.queue_arrival(item);
+            }
+        }
+        self.pending.insert(digest);
+        self.bytes += bytes;
+        self.window.queued += 1;
+    }
+
+    /// Take the queued item at `index` out of the queue.
+    fn unqueue(&mut self, index: usize) -> Option<Item> {
+        let item = self.queue.remove(index)?;
+        self.bytes -= item.bytes;
+        self.pending.remove(&item.digest);
+        Some(item)
+    }
+
     /// Remove the queued item at `index` (dropped, not verified).
     fn drop_at(&mut self, index: usize) {
-        if let Some(dropped) = self.queue.remove(index) {
-            self.bytes -= dropped.bytes;
-            self.pending.remove(&dropped.digest);
+        if let Some(dropped) = self.unqueue(index) {
             self.window.dropped += 1;
-            if dropped.seat {
+            if dropped.ancestor {
+                self.window.ancestors_dropped += 1;
+            } else if dropped.seat {
                 self.window.seat_prewarms_dropped += 1;
             } else if dropped.warm.is_some() {
                 self.window.warmups_dropped += 1;
@@ -428,7 +529,7 @@ impl State {
 
     /// Drop the queued warm-ups and seat prewarms no longer worth verifying.
     fn prune_warm(&mut self, now: Instant) {
-        let start = self.wanted_queued();
+        let start = self.wanted_queued() + self.ancestors_queued();
         let mut index = start;
         while index < start + self.warm_queued() + self.seat_queued() {
             let live = self.queue[index]
@@ -454,6 +555,9 @@ impl State {
 enum Lane {
     /// A finalized frame waits on it.
     Frame,
+    /// A proposal's unfinalized ancestor lacked it
+    /// ([`AdmissionQueue::offer_ancestor`]).
+    Ancestor,
     /// A vote-time warm-up.
     Warm,
     /// A joining worker's seat prewarm.
@@ -465,8 +569,18 @@ enum Lane {
     Undesignated,
 }
 
+/// One proof a proposal's execution of an unfinalized ancestor missed
+/// ([`AdmissionQueue::offer_ancestor`]).
+pub struct AncestorProof {
+    /// The operation's own identity, never a submission's digest.
+    pub digest: [u8; 32],
+    pub bytes: usize,
+    pub job: AdmissionJob,
+}
+
 /// One bounded queue of submissions whose proofs background threads verify:
-/// those frames wait on first, then warm-ups, then the rest oldest first.
+/// those frames wait on first, then an ancestor's, then warm-ups, then the
+/// rest oldest first.
 pub struct AdmissionQueue {
     state: Mutex<State>,
     wake: Condvar,
@@ -744,7 +858,7 @@ impl AdmissionQueue {
         if state.seat_runs.get(&run.shard) == Some(&run.id) {
             state.seat_runs.remove(&run.shard);
         }
-        let start = state.wanted_queued() + state.warm_queued();
+        let start = state.wanted_queued() + state.ancestors_queued() + state.warm_queued();
         let mut index = start;
         let mut dropped = 0;
         while index < start + state.seat_queued() {
@@ -846,81 +960,130 @@ impl AdmissionQueue {
             return false;
         }
         if lane == Lane::Warm && state.warm_queued() >= self.max_warmups {
-            let oldest = state.wanted_queued();
+            let oldest = state.wanted_queued() + state.ancestors_queued();
             state.drop_at(oldest);
         }
         if lane == Lane::Seat && state.seat_queued() >= MAX_SEAT_PREWARMS {
             // The replay needs the earliest first: refused, offered again.
             return false;
         }
+        if !self.make_room(&mut state, bytes, lane) {
+            return false;
+        }
+        state.enqueue(digest, bytes, operations, job, lane, warm);
+        self.wake_threads(state, false)
+    }
+
+    /// Queue the proofs a proposal's execution of an unfinalized ancestor
+    /// missed, the one it stopped at first: behind the submissions finalized
+    /// frames wait on, ahead of the rest. The set replaces what an earlier
+    /// attempt left queued. The ancestor's leader chose the others, so at
+    /// most [`MAX_ANCESTOR_PROOFS`] and [`MAX_ANCESTOR_BYTES`] of a set are
+    /// queued, and none past the queue's bounds; the first always is. So
+    /// every attempt clears the proof that stopped it, however many the
+    /// ancestor carries, and a finalized frame waits for the verifications
+    /// already running, never for the set. How many are queued or verifying:
+    /// 0 when the first keeps failing to verify, as none of the others gets
+    /// the proposal past it.
+    pub fn offer_ancestor(self: &Arc<Self>, proofs: Vec<AncestorProof>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.prune_warm(Instant::now());
+        state.ancestry = proofs.iter().map(|proof| proof.digest).collect();
+        let at = state.wanted_queued();
+        for _ in 0..state.ancestors_queued() {
+            // One offered again below takes its new place, not dropped.
+            if state.ancestry.contains(&state.queue[at].digest) {
+                state.unqueue(at);
+            } else {
+                state.drop_at(at);
+            }
+        }
+        if proofs
+            .first()
+            .is_none_or(|first| state.failed(&first.digest) >= MAX_FAILURES)
+        {
+            return 0;
+        }
+        let (mut taken, mut taken_bytes) = (0, 0);
+        for (index, proof) in proofs.into_iter().enumerate() {
+            taken_bytes += proof.bytes;
+            if index > 0 && (taken >= MAX_ANCESTOR_PROOFS || taken_bytes > MAX_ANCESTOR_BYTES) {
+                break;
+            }
+            if state.failed(&proof.digest) >= MAX_FAILURES {
+                continue;
+            }
+            // Verifying since an earlier attempt otherwise.
+            if !state.pending.contains(&proof.digest) {
+                if !self.make_room(&mut state, proof.bytes, Lane::Ancestor) && index > 0 {
+                    break;
+                }
+                state.enqueue(
+                    proof.digest,
+                    proof.bytes,
+                    1,
+                    proof.job,
+                    Lane::Ancestor,
+                    None,
+                );
+            }
+            taken += 1;
+        }
+        if self.wake_threads(state, true) {
+            taken
+        } else {
+            0
+        }
+    }
+
+    /// Drop what `lane` may push out until `bytes` more fit the queue's
+    /// bounds. False when `lane` is refused instead.
+    fn make_room(&self, state: &mut State, bytes: usize, lane: Lane) -> bool {
         while !state.queue.is_empty()
             && (state.queue.len() >= self.max_bundles || state.bytes + bytes > self.max_bytes)
         {
-            let frames = state.wanted_queued();
+            let ahead = state.wanted_queued() + state.ancestors_queued();
             let warming = state.warm_queued();
             let seating = state.seat_queued();
             let arriving = state.arrivals_queued();
-            if frames + warming + seating + arriving < state.queue.len() {
+            let before_warmups = matches!(lane, Lane::Frame | Lane::Ancestor | Lane::Warm);
+            if ahead + warming + seating + arriving < state.queue.len() {
                 // The oldest undesignated arrival goes first.
-                state.drop_at(frames + warming + seating + arriving);
+                state.drop_at(ahead + warming + seating + arriving);
             } else if lane == Lane::Undesignated {
                 // It never pushes out what this node's shards propose.
                 state.window.dropped += 1;
                 return false;
             } else if arriving > 0 {
                 // Then the oldest arrival.
-                state.drop_at(frames + warming + seating);
-            } else if matches!(lane, Lane::Frame | Lane::Warm) && seating > 0 {
-                // Then the newest seat prewarm, for a frame or a warm-up.
-                state.drop_at(frames + warming + seating - 1);
-            } else if matches!(lane, Lane::Frame | Lane::Warm) && warming > 0 {
-                // Then the oldest warm-up, for a frame or a newer warm-up.
-                state.drop_at(frames);
+                state.drop_at(ahead + warming + seating);
+            } else if before_warmups && seating > 0 {
+                // Then the newest seat prewarm.
+                state.drop_at(ahead + warming + seating - 1);
+            } else if before_warmups && warming > 0 {
+                // Then the oldest warm-up.
+                state.drop_at(ahead);
             } else if lane == Lane::Frame {
-                // Only submissions frames wait on are queued, bounded by
-                // the finalized frames this node holds: admit this one too.
+                // Only submissions finalized frames wait on, bounded by the
+                // finalized frames this node holds, and the bounded proofs
+                // of one ancestor are queued: admit this one too.
                 break;
             } else {
-                // A seat prewarm is offered again once there is room: a
-                // refusal, not a drop.
-                if lane != Lane::Seat {
+                // A seat prewarm is offered again once there is room, an
+                // ancestor's proof by the next attempt: a refusal, not a
+                // drop.
+                if !matches!(lane, Lane::Seat | Lane::Ancestor) {
                     state.window.dropped += 1;
                 }
                 return false;
             }
         }
-        let item = Item {
-            digest,
-            bytes,
-            attempts: 0,
-            operations,
-            job,
-            warm,
-            seat: lane == Lane::Seat,
-            undesignated: lane == Lane::Undesignated,
-        };
-        match lane {
-            Lane::Frame => {
-                state.wanted.insert(digest);
-                state.queue_wanted(item);
-            }
-            Lane::Warm => {
-                state.window.warmups += 1;
-                state.queue_warm(item);
-            }
-            Lane::Seat => {
-                state.window.seat_prewarms += 1;
-                state.queue_seat(item);
-            }
-            Lane::Arrival => state.queue_arrival(item),
-            Lane::Undesignated => {
-                state.window.undesignated_queued += 1;
-                state.queue_arrival(item);
-            }
-        }
-        state.pending.insert(digest);
-        state.bytes += bytes;
-        state.window.queued += 1;
+        true
+    }
+
+    /// Start the threads still missing and wake one, or `all`, for what was
+    /// just queued. False when no thread runs: the queue is emptied.
+    fn wake_threads(self: &Arc<Self>, mut state: MutexGuard<'_, State>, all: bool) -> bool {
         let start = if self.spawn {
             state.target_threads.saturating_sub(state.threads)
         } else {
@@ -952,7 +1115,11 @@ impl AdmissionQueue {
                 return false;
             }
         }
-        self.wake.notify_one();
+        if all {
+            self.wake.notify_all();
+        } else {
+            self.wake.notify_one();
+        }
         true
     }
 
@@ -1010,7 +1177,7 @@ impl AdmissionQueue {
                     state.queue_arrival(item);
                 }
             }
-            Lane::Undesignated => {}
+            Lane::Undesignated | Lane::Ancestor => {}
         }
     }
 
@@ -1098,8 +1265,13 @@ impl AdmissionQueue {
         state.window.counts.add(counts);
         let wanted = state.wanted.contains(&item.digest);
         // A warm-up or seat prewarm no frame waits on goes back only while
-        // worth verifying, and within its lane's bound.
-        let warm_back = match item.warm.as_ref() {
+        // worth verifying, and within its lane's bound; an ancestor's proof
+        // only while the newest attempt lacks it.
+        let goes_back = match item.warm.as_ref() {
+            _ if item.ancestor => {
+                state.ancestry.contains(&item.digest)
+                    && state.ancestors_queued() < MAX_ANCESTOR_PROOFS
+            }
             Some(warm) if !wanted => {
                 state.warm_live(warm, now)
                     && if item.seat {
@@ -1126,16 +1298,23 @@ impl AdmissionQueue {
                 submission = %hex::encode(&item.digest[..8]),
                 operations = item.operations,
                 failures,
-                action = "this node's proposals leave the submission out; it ages out of this node's pool unless \
-                          another member's proposal carries it, and a frame carrying it verifies it inline; \
-                          check this process's proof worker (proofWorker settings, memory, CPU)",
+                action = if item.ancestor {
+                    "this node proposes over the unfinalized frame carrying it only once that frame finalizes; \
+                     check this process's proof worker (proofWorker settings, memory, CPU)"
+                } else {
+                    "this node's proposals leave the submission out; it ages out of this node's pool unless \
+                     another member's proposal carries it, and a frame carrying it verifies it inline; \
+                     check this process's proof worker (proofWorker settings, memory, CPU)"
+                },
                 "confidential proofs of a submission failed to verify in this process's proof worker"
             );
-        } else if (failures > 0 || counts.busy > 0) && !warm_back {
+        } else if (failures > 0 || counts.busy > 0) && !goes_back {
             // A warm-up whose proposal's time passed: left to the frame that
-            // needs it, if one does.
+            // needs it, if one does. An ancestor's: to a later attempt.
             state.finish(&item.digest);
-            if item.seat {
+            if item.ancestor {
+                state.window.ancestors_dropped += 1;
+            } else if item.seat {
                 state.window.seat_prewarms_dropped += 1;
             } else {
                 state.window.warmups_dropped += 1;
@@ -1147,6 +1326,8 @@ impl AdmissionQueue {
             state.bytes += item.bytes;
             if wanted {
                 state.queue_wanted(item);
+            } else if item.ancestor {
+                state.queue_ancestor(item, false);
             } else if item.seat {
                 state.queue_seat(item);
             } else if item.warm.is_some() {
@@ -1162,6 +1343,7 @@ impl AdmissionQueue {
                 warm: None,
                 seat: false,
                 undesignated: false,
+                ancestor: false,
                 ..item
             });
         } else if counts.busy > 0 && item.attempts + 1 < MAX_ATTEMPTS {
@@ -1172,7 +1354,10 @@ impl AdmissionQueue {
                 attempts: item.attempts + 1,
                 ..item
             };
-            if item.seat {
+            if item.ancestor {
+                // The proof a proposal stopped at stays ahead of the others.
+                state.queue_ancestor(item, true);
+            } else if item.seat {
                 state.queue_seat(item);
             } else if item.warm.is_some() {
                 state.queue_warm(item);
@@ -1236,12 +1421,15 @@ impl AdmissionQueue {
             requeued = window.requeued,
             dropped = window.dropped,
             released = window.released,
+            ancestors = window.ancestors,
+            ancestors_dropped = window.ancestors_dropped,
             warmups = window.warmups,
             warmups_dropped = window.warmups_dropped,
             seat_prewarms = window.seat_prewarms,
             seat_prewarms_dropped = window.seat_prewarms_dropped,
             pending = state.queue.len(),
             frames_waiting = state.wanted_queued(),
+            ancestors_waiting = state.ancestors_queued(),
             warming = state.warm_queued(),
             seat_prewarming = state.seat_queued(),
             threads = state.threads,
@@ -1258,7 +1446,8 @@ impl AdmissionQueue {
             unneeded_after_secs = UNNEEDED_AFTER.as_secs(),
             interval_secs = SUMMARY_INTERVAL.as_secs(),
             "confidential proof admission summary: proofs of arriving submissions verified before a frame \
-             carries them, those finalized frames wait on first, then vote-time warm-ups (bounded, dropped \
+             carries them, those finalized frames wait on first, then the proofs a proposal's unfinalized \
+             ancestor lacked (bounded, dropped when a newer attempt lacks others), then vote-time warm-ups (bounded, dropped \
              when their proposal's time passed), then a joining worker's seat prewarm of its predecessor \
              session's frames (bounded, dropped when its session starts or its seat goes), then arrivals on \
              their designated shard, then arrivals on \
@@ -1538,28 +1727,38 @@ pub fn offer_frame_submission(
     queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
 }
 
-/// [`offer_frame_submission`] for GLOBAL frame `frame`, an unfinalized
-/// ancestor of a proposal, executed in the global venue at `address` (its
-/// route): verified without `exec`'s state, which the ancestry runs ahead
-/// of ([`quil_execution::ExecutionEngineManager::resolve_ancestor_proofs`]).
-pub fn offer_global_frame_submission(
+/// Queue what a proposal's execution of an unfinalized ancestor missed, the
+/// proof it stopped at first ([`AdmissionQueue::offer_ancestor`]). They run
+/// as recorded: nothing here routes or judges them again. How many are
+/// queued or verifying now.
+pub fn offer_missed_proofs(
     queue: &Arc<AdmissionQueue>,
-    exec: &Arc<quil_execution::ExecutionEngineManager>,
-    address: &[u8],
-    canonical: &[u8],
-    frame: u64,
-) -> bool {
-    let address = &address[..address.len().min(32)];
-    let pair = [(address.to_vec(), canonical.to_vec())];
-    let Some(proofs) = exec.resolve_ancestor_proofs(frame, &pair) else {
-        return false;
-    };
-    let operations =
-        quil_execution::ExecutionEngineManager::confidential_operation_count(address, canonical);
-    let digest = digest(canonical);
-    let executing = quil_execution::manager::ExecutingFrame::Global(frame);
-    let job: AdmissionJob = Arc::new(move || proofs.verify(&queue_pacing(executing)));
-    queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
+    missed: Vec<quil_execution::manager::MissedProof>,
+) -> usize {
+    let proofs = missed.into_iter().enumerate().map(|(index, missed)| {
+        let proofs = missed.proofs;
+        let job: AdmissionJob = Arc::new(move || {
+            proofs.verify(&quil_execution::manager::PreverifyPacing {
+                parallelism: Some(1),
+                // No finalized frame waits on it: that slot stays free.
+                background: true,
+                // The one the attempt stopped at may run alone on the host:
+                // where memory admits no other, the leader still gets past.
+                frame: if index == 0 {
+                    FrameCheck::Queued
+                } else {
+                    FrameCheck::No
+                },
+                ..Default::default()
+            })
+        });
+        AncestorProof {
+            digest: missed.digest,
+            bytes: missed.bytes,
+            job,
+        }
+    });
+    queue.offer_ancestor(proofs.collect())
 }
 
 /// A running seat prewarm of a shard ([`AdmissionQueue::begin_seat_prewarm`]).
@@ -2283,6 +2482,109 @@ mod tests {
             .iter()
             .map(|item| item.digest)
             .collect()
+    }
+
+    /// Ancestor proofs of `bytes` each, named by `digests`, in that order.
+    fn ancestry(
+        digests: std::ops::Range<u8>,
+        bytes: usize,
+        job: &AdmissionJob,
+    ) -> Vec<AncestorProof> {
+        digests
+            .map(|n| AncestorProof {
+                digest: [n; 32],
+                bytes,
+                job: job.clone(),
+            })
+            .collect()
+    }
+
+    /// Whatever its leader put in an ancestor, the proof an attempt stopped
+    /// at is queued first, the others within a bound, all behind frames'
+    /// jobs, which are never refused or pushed out for them; a newer
+    /// attempt's set replaces the last one's.
+    #[test]
+    fn an_ancestors_proofs_are_bounded_behind_frames_and_the_missed_one_first() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let job = job(&runs, verified());
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        assert!(queue.offer([200; 32], 1, 1, job.clone(), false));
+        assert_eq!(
+            queue.offer_ancestor(ancestry(0..60, 1, &job)),
+            MAX_ANCESTOR_PROOFS,
+            "ANCESTOR PROOFS UNBOUNDED"
+        );
+        assert!(queue.offer_for_frame([201; 32], 1, 1, job.clone()));
+        let expected = |set: std::ops::Range<u8>| -> Vec<[u8; 32]> {
+            let set = set.map(|n| [n; 32]);
+            [[201; 32]]
+                .into_iter()
+                .chain(set)
+                .chain([[200; 32]])
+                .collect()
+        };
+        assert_eq!(order(&queue), expected(0..16), "frame, ancestor, arrival");
+        assert_eq!(queue.offer_ancestor(ancestry(10..12, 1, &job)), 2);
+        assert_eq!(order(&queue), expected(10..12), "the newest attempt's set");
+        assert_eq!(queue.stats().ancestors_dropped, 14);
+        assert!(!queue.pending(&[0; 32]), "a dropped one is not pending");
+
+        // Bytes: the first whatever its size, the others within the bound.
+        let half = MAX_ANCESTOR_BYTES / 2;
+        assert_eq!(queue.offer_ancestor(ancestry(20..30, half, &job)), 2);
+        let over = MAX_ANCESTOR_BYTES + 1;
+        assert_eq!(queue.offer_ancestor(ancestry(30..40, over, &job)), 1);
+
+        // A queue full of frames' jobs: the first is still queued, and no
+        // job of theirs makes room for it.
+        let full = AdmissionQueue::new(2, MAX_BYTES, false);
+        for n in 201..203 {
+            assert!(full.offer_for_frame([n; 32], 1, 1, job.clone()));
+        }
+        assert_eq!(full.offer_ancestor(ancestry(0..5, 1, &job)), 1);
+        assert_eq!(order(&full), [[201; 32], [202; 32], [0; 32]]);
+        assert!(full.offer_for_frame([203; 32], 1, 1, job));
+        assert_eq!(full.queued_ahead(&[203; 32]), Some(2));
+    }
+
+    /// An ancestor's proof that found no worker slot keeps its place while
+    /// the newest attempt lacks it, and gives up after its attempts; one
+    /// that keeps failing in the worker ends what the queue does for the
+    /// ancestor.
+    #[test]
+    fn an_ancestors_proof_is_retried_in_place_within_its_attempts() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        assert_eq!(
+            queue.offer_ancestor(ancestry(0..2, 1, &job(&runs, busy()))),
+            2
+        );
+        for _ in 1..MAX_ATTEMPTS {
+            assert!(queue.run_one());
+            assert_eq!(order(&queue), [[0; 32], [1; 32]]);
+        }
+        assert!(queue.run_one());
+        assert_eq!(order(&queue), [[1; 32]], "its attempts are spent");
+        assert!(!queue.pending(&[0; 32]));
+
+        let failing = PreverifyCounts {
+            operations: 1,
+            unavailable: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            queue.offer_ancestor(ancestry(5..6, 1, &job(&runs, failing))),
+            1
+        );
+        for _ in 0..MAX_FAILURES {
+            assert!(queue.run_one());
+        }
+        assert!(order(&queue).is_empty(), "released");
+        assert_eq!(
+            queue.offer_ancestor(ancestry(5..9, 1, &job(&runs, verified()))),
+            0,
+            "none of the others gets the proposal past it"
+        );
     }
 
     fn warm_queue(max_bundles: usize, max_bytes: usize, max_warmups: usize) -> Arc<AdmissionQueue> {

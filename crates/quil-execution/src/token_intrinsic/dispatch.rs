@@ -1571,8 +1571,12 @@ pub(crate) fn verify_in_worker(
     let accepted = if executing_cached_only() {
         // Ahead of a view's admission: whatever scope is current too, this
         // verifies nothing, waits for nobody and leaves its owner nothing.
+        // The record of what this execution missed takes the operation.
         let key = request.key();
-        let accepted = cached_verdict(&key).ok_or_else(not_verified_here_yet)?;
+        let accepted = cached_verdict(&key).ok_or_else(|| {
+            crate::manager::stopped_at(application, bytes);
+            not_verified_here_yet()
+        })?;
         keep_verdict(key, accepted, false);
         accepted
     } else {

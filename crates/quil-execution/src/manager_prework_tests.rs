@@ -620,10 +620,11 @@ fn a_claim_its_authority_did_not_sign_is_refused_before_any_proof_work() {
     );
 }
 
-/// The proofs of a proposal's ancestor are verified though the state held
-/// here refuses the operation (its root is not published yet, or its token
-/// not deployed), unless its bytes alone refuse it: an unsigned claim gets
-/// no proof work. The worker here counts its runs.
+/// A cached-only execution of a proposal's ancestor records the proofs it
+/// lacks though the state before the frame refuses the operation (its root
+/// is not published yet, or its token not deployed), unless its bytes alone
+/// refuse it: an unsigned claim gets no proof work. What it recorded is
+/// verified as it stands. The worker here counts its runs.
 #[test]
 fn an_ancestors_proof_is_refused_by_its_bytes_alone() {
     let directory = tempfile::tempdir().unwrap();
@@ -647,15 +648,21 @@ fn an_ancestors_proof_is_refused_by_its_bytes_alone() {
     elsewhere.statement.application = token;
     elsewhere.statement.fee = 0; // a custom token's transfer pays no QUIL fee
     let undeployed = pairs(token, elsewhere.encode().unwrap());
+    let missed = |message: &[(Vec<u8>, Vec<u8>)]| {
+        let recorded = recorded_misses_scope();
+        manager.preverify_global_bundles(102, message);
+        recorded.missed()
+    };
     for (index, message) in [early, undeployed].iter().enumerate() {
-        let proofs = manager
-            .resolve_ancestor_proofs(102, message)
-            .unwrap_or_else(|| panic!("ANCESTOR PROOF DROPPED: message {index}"));
+        let proofs = missed(message);
+        assert_eq!(proofs.len(), 1, "ANCESTOR PROOF DROPPED: message {index}");
+        assert_eq!(worker_runs(&runs), index, "recording verifies nothing");
         assert!(matches!(
-            proofs.standing(),
+            proofs[0].proofs.standing(),
             ConfidentialStanding::Uncached(_)
         ));
-        proofs.verify(&PreverifyPacing::default());
+        proofs[0].proofs.verify(&PreverifyPacing::default());
+        assert!(missed(message).is_empty(), "its verdict is cached");
         assert_eq!(
             worker_runs(&runs),
             index + 1,
@@ -665,12 +672,12 @@ fn an_ancestors_proof_is_refused_by_its_bytes_alone() {
     for refund in [false, true] {
         let unsigned = pairs(APPLICATION, claim_signed(33, 2, refund, 300, false));
         assert!(
-            manager.resolve_ancestor_proofs(102, &unsigned).is_none(),
+            missed(&unsigned).is_empty(),
             "UNSIGNED CLAIM VERIFIED: its bytes alone refuse it"
         );
     }
     let signed = pairs(APPLICATION, claim(33, 1, false, 300));
-    assert!(manager.resolve_ancestor_proofs(102, &signed).is_some());
+    assert_eq!(missed(&signed).len(), 1);
 }
 
 /// A settlement whose pre-funded claimant key is not post-quantum passes

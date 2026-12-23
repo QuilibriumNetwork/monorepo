@@ -1721,22 +1721,26 @@ impl GlobalParentExecutor {
             // this one call: a proof any sender chooses never verifies
             // under the lease. Votes verify as every member does.
             let cached_only = for_proposal;
-            let result = {
-                let _scope = cached_only.then(quil_execution::manager::cached_only_scope);
-                branch.materialize(frame)
-            };
+            let recorded = cached_only.then(quil_execution::manager::recorded_misses_scope);
+            let result = branch.materialize(frame);
+            let missed = recorded.map_or_else(Vec::new, |scope| scope.missed());
             let result = match result {
                 Err(error)
                     if cached_only && quil_execution::manager::is_not_verified_here_yet(&error) =>
                 {
-                    let offered = self.source.offer_global_frame_proofs(frame);
+                    let count = missed.len();
+                    let offered = crate::admission_verify::offer_missed_proofs(
+                        crate::admission_verify::global(),
+                        missed,
+                    );
                     ANCESTRY_MISSES.fetch_add(1, Ordering::Relaxed);
                     tracing::info!(
                         frame = header.frame_number,
                         parent = number,
+                        missed = count,
                         offered,
                         misses = ANCESTRY_MISSES.load(Ordering::Relaxed),
-                        check = "no action: this leader proposes once the frame lane verified them, the lease free meanwhile",
+                        check = "no action while offered is above 0: the queue verifies the proof this attempt stopped at first, and a later attempt gets past it, the lease free meanwhile; at 0 this node has no proof worker or its verification keeps failing",
                         "GLOBAL proposal ancestor carries a confidential proof not verified here yet; lease released, proofs queued",
                     );
                     return Err(error);
