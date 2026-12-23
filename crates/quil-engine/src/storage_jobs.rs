@@ -3103,7 +3103,9 @@ impl Admission {
     /// lack: the least urgent first, of those the least advanced
     /// ([`Reservation::progress`]), until as many of them as can fit would.
     /// None when even all of it would not let the first fit (work due now
-    /// holds the rest): it would give its memory back for nothing.
+    /// holds the rest, or it needs more than the share and may not run
+    /// beyond it: [`Self::alone_beyond_share`]): it would give its memory
+    /// back for nothing.
     fn ask_yields(&self, state: &mut State) {
         let Some(head) = state.waiting.front().map(Waiting::rank) else {
             return;
@@ -3133,6 +3135,13 @@ impl Admission {
             .map(|waiting| (waiting.bytes, waiting.yields, waiting.parallel))
             .collect();
         let share = self.share(state);
+        // Any of them, not only the first: one that does not fit lets the
+        // later ones pass.
+        let beyond_share = state
+            .waiting
+            .iter()
+            .take_while(|waiting| waiting.rank() == head)
+            .any(|waiting| self.alone_beyond_share(waiting, share));
         let (holders, reserved, slots) = (state.holders, state.reserved, self.slots);
         let (labelling, cap) = (state.yielding.len(), self.ahead_cap(state, true));
         let capped = self.ahead_holding(state, false);
@@ -3171,11 +3180,7 @@ impl Admission {
             let holders = holders.saturating_sub(jobs);
             let reserved = u128::from(reserved.saturating_sub(freed));
             if holders == 0 {
-                // Alone, work due now runs whatever its size; work ahead
-                // only within the share ([`Self::fits`]).
-                let alone = count == 1
-                    && (head == 0 || share.is_none_or(|share| wanted <= u128::from(share)));
-                return alone
+                return (count == 1 && beyond_share)
                     || (count <= slots && share.is_some_and(|share| wanted <= u128::from(share)));
             }
             holders + count <= slots
@@ -3236,6 +3241,19 @@ impl Admission {
              it; the least advanced go first, only as many as it lacks, and each asks for its \
              memory again at once in its place: an expected wait"
         );
+    }
+
+    /// Whether `waiting` may start beyond the jobs' `share`, or with none
+    /// known, once no job here holds memory: what [`Self::fits`] grants
+    /// alone. The host's room for a frame's check or work near its window's
+    /// end is not looked at: memory given back makes room.
+    fn alone_beyond_share(&self, waiting: &Waiting, share: Option<u64>) -> bool {
+        match waiting.urgency {
+            Urgency::Due => !self.strict_due || waiting.near,
+            Urgency::FrameVerification => true,
+            Urgency::Verification => false,
+            Urgency::Ahead => !self.strict_due && share.is_none(),
+        }
     }
 
     /// How many leaves labelled ahead may hold memory at once: in parallel
