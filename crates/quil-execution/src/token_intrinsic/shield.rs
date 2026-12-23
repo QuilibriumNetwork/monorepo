@@ -40,13 +40,14 @@ fn check_source(state: &HypergraphState, s: &ShieldStatement) -> Result<()> {
     )
 }
 
-/// Every source of `shield` passes `check_source`'s checks. From the batch
-/// shield frame (`active`), every source must also lie in the executing
-/// shard's range: a shard reads only its own store, so a source elsewhere is
-/// refused for that reason, identically on every member and on an archive
-/// replaying the frame (which holds every shard). Before it, a batch is
-/// refused outright. From the migrated owner frame (`migrated_owners`), each
-/// source's owner is matched in the form the migration wrote it
+/// Every source of `shield` lies in the executing shard's range and passes
+/// `check_source`'s checks. A shard reads only its own store, so a source
+/// elsewhere is refused for its range, identically on every member and on an
+/// archive replaying the frame (which holds every shard), at any anchor:
+/// judged by the store instead, a member would refuse a coin an archive
+/// holds. Before the batch shield frame (`active`), a batch is refused
+/// outright. From the migrated owner frame (`migrated_owners`), each source's
+/// owner is matched in the form the migration wrote it
 /// ([`legacy_migration::migrated_owner`]).
 pub(crate) fn check_sources(
     state: &HypergraphState,
@@ -69,7 +70,7 @@ pub(crate) fn check_sources(
     let migrated =
         (!migrated_owners).then(|| owners.map(|owner| legacy_migration::migrated_owner(&owner)));
     for source in shield.sources() {
-        if active && !shard.covers(&source.address) {
+        if !shard.covers(&source.address) {
             return Err(invalid("source outside this shard"));
         }
         check_coin(
@@ -766,9 +767,9 @@ mod tests {
     }
 
     /// A batch's sources: each a transparent coin of the signing key (either
-    /// owner form), at its listed amount; from activation inside the executing
-    /// shard; and before activation a batch is refused while a single shield
-    /// is checked as it always was.
+    /// owner form), at its listed amount, inside the executing shard; and
+    /// before activation a batch is refused while a single shield is checked
+    /// as it always was, and held to the shard's range.
     #[test]
     fn batch_sources_are_checked_coin_by_coin_against_the_shard_and_activation() {
         use quil_lattice_ct::confidential::shield::{
@@ -926,7 +927,7 @@ mod tests {
         forged.statement.fee = 2;
         assert!(check_authorization(&AnyShield::Batch(forged)).is_err());
 
-        // A single shield before activation is checked as it always was.
+        // A single shield before activation is held to the shard's range too.
         let single = AnyShield::Single(Shield {
             statement: ShieldStatement {
                 network,
@@ -940,18 +941,119 @@ mod tests {
             signature: [0; 114],
             proof: Vec::new(),
         });
-        assert!(
+        assert!(check_sources(
+            &state,
+            ShardPath::from_bits(&[first_bit]),
+            false,
+            false,
+            &application,
+            &single
+        )
+        .is_ok());
+        let error = check_sources(
+            &state,
+            ShardPath::from_bits(&[!first_bit]),
+            false,
+            false,
+            &application,
+            &single,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("outside this shard"), "{error}");
+    }
+
+    /// A single shield of its key's legacy coin, judged by [`check_sources`]
+    /// at GLOBAL anchor `anchor` under mainnet's batch shield frame, in a
+    /// shard whose range does not hold the coin: on an archive, whose store
+    /// holds every shard and so the coin, and on a member, whose store holds
+    /// only its own shard. Both must decide alike, refusing it for its range.
+    fn assert_out_of_shard_source_judged_alike(anchor: u64) {
+        use super::super::global_commit::{
+            batch_shields_active, set_batch_shield_frame_for_thread, MAINNET_BATCH_SHIELD_FRAME,
+        };
+        use quil_types::execution::ShardPath;
+        set_batch_shield_frame_for_thread(Some(MAINNET_BATCH_SHIELD_FRAME));
+        let active = batch_shields_active(Some(anchor));
+        set_batch_shield_frame_for_thread(None);
+        assert_eq!(
+            active,
+            anchor >= 864_000,
+            "batch shields active at {anchor}"
+        );
+        let store = || {
+            HypergraphState::new(Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                Arc::new(quil_hypergraph::testing::MemStore::new()),
+                Arc::new(NoopInclusionProver),
+            )))
+        };
+        let (archive, member) = (store(), store());
+        let (network, application) = ([1; 32], [2; 32]);
+        let public = quil_crypto::Ed448Signer::derive_public(&[3; 57]).unwrap();
+        let tree = legacy_migration::create_transparent_coin_tree(
+            &legacy_migration::TransparentCoin {
+                owner_address: quil_crypto::poseidon::hash_bytes_to_32(&public).unwrap(),
+                amount: 10,
+            },
+            &legacy_migration::transparent_type_hash(&application).unwrap(),
+            &[1; 32],
+        )
+        .unwrap();
+        let address = materialize::coin_content_address(&tree).unwrap();
+        archive
+            .set(
+                &application,
+                &address,
+                &vertex_adds_discriminator().unwrap(),
+                1,
+                quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap(),
+            )
+            .unwrap();
+        let shield = AnyShield::Single(Shield {
+            statement: ShieldStatement {
+                network,
+                application,
+                transparent_address: address,
+                owner_public_key: public.try_into().unwrap(),
+                amount: 10,
+                fee: 1,
+                outputs: Vec::new(),
+            },
+            signature: [0; 114],
+            proof: Vec::new(),
+        });
+        let elsewhere = address[0] & 0x80 == 0;
+        let judge = |state: &HypergraphState| {
             check_sources(
-                &state,
-                ShardPath::from_bits(&[!first_bit]),
-                false,
+                state,
+                ShardPath::from_bits(&[elsewhere]),
+                active,
                 false,
                 &application,
-                &single
+                &shield,
             )
-            .is_ok(),
-            "before activation the shard range is not checked"
+            .map_err(|error| error.to_string())
+        };
+        let (on_archive, on_member) = (judge(&archive), judge(&member));
+        assert_eq!(
+            on_archive, on_member,
+            "ARCHIVE AND MEMBER DIVERGE at anchor {anchor}: an archive holding the coin \
+             decides {on_archive:?}, a member holding only its shard {on_member:?}"
         );
+        let error = on_archive.unwrap_err();
+        assert!(error.contains("outside this shard"), "{error}");
+    }
+
+    /// Below the batch shield frame, a source outside the executing shard is
+    /// refused alike on an archive and a member.
+    #[test]
+    fn an_out_of_shard_source_is_judged_alike_at_anchor_863999() {
+        assert_out_of_shard_source_judged_alike(863_999);
+    }
+
+    /// From the batch shield frame, likewise.
+    #[test]
+    fn an_out_of_shard_source_is_judged_alike_at_anchor_864000() {
+        assert_out_of_shard_source_judged_alike(864_000);
     }
 
     /// A migrated coin's owner leaf is its holder's address shifted one byte

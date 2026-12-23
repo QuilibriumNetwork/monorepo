@@ -81,6 +81,7 @@ fn leader_with(
         reward_greedy: false,
         hypergraph: Some(rig.manager.crdt()),
         storage_source_hypergraph: None,
+        global_hypergraph: None,
         shard_drain: None,
         execution_engine: Some(rig.manager.clone()),
         inclusion_prover: Some(Arc::new(quil_tries::ShaInclusionProver)),

@@ -916,6 +916,9 @@ struct AppLeaderProvider {
     /// `hypergraph` (the per-worker app-shard state). None → fall back to
     /// `hypergraph` (archive/tests, where a single crdt holds everything).
     storage_source_hypergraph: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
+    /// The GLOBAL state this node's voter judges deliveries by
+    /// (`AppConsensusEngine::frame_validator`); `None`: neither judges them.
+    global_hypergraph: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
     /// When this shard, retiring through a recorded split or merge, may only
     /// finalize empty frames (`crate::shard_drain`). `None`: never.
     pub(crate) shard_drain: Option<Arc<crate::shard_drain::ShardDrain>>,
@@ -1405,6 +1408,7 @@ impl AppLeaderProvider {
             reward_greedy: self.reward_greedy,
             hypergraph: Some(parent.crdt.clone()),
             storage_source_hypergraph: self.storage_source_hypergraph.clone(),
+            global_hypergraph: self.global_hypergraph.clone(),
             shard_drain: self.shard_drain.clone(),
             execution_engine: Some(parent.manager.clone()),
             inclusion_prover: self.inclusion_prover.clone(),
@@ -1594,6 +1598,68 @@ impl AppLeaderProvider {
         );
         self.mempool.mark_skipped(&dropped);
         Some(units.iter().map(Option::is_none).collect())
+    }
+
+    /// Which of `canonical` a proposal keeps, and which of the others wait;
+    /// `None` keeps them all. Voters refuse a proposal carrying a delivery
+    /// into a block GLOBAL moved, judging it by the same rule
+    /// ([`crate::frame_validator::MovedBlocks`]). A block never moves back, so
+    /// such a bundle, whatever else it carries, leaves the mempool for good
+    /// (`raw(index)` is its collected message). One whose orphan record
+    /// cannot be read, which voters refuse too, waits: it may be deliverable.
+    fn moved_block_keep(
+        &self,
+        frame_number: u64,
+        canonical: &[Vec<u8>],
+        raw: impl Fn(usize) -> Vec<u8>,
+    ) -> Option<(Vec<bool>, Vec<usize>)> {
+        let global = self.global_hypergraph.clone()?;
+        let mut blocks = crate::frame_validator::MovedBlocks::new(global, &self.app_address)?;
+        let mut keep = vec![true; canonical.len()];
+        let (mut dropped, mut waiting, mut unreadable) = (Vec::new(), Vec::new(), None);
+        for (index, bundle) in canonical.iter().enumerate() {
+            match blocks.named_by(bundle) {
+                Ok(None) => continue,
+                Ok(Some(_)) => dropped.push(raw(index)),
+                Err(error) => {
+                    waiting.push(index);
+                    unreadable = Some(error);
+                }
+            }
+            keep[index] = false;
+        }
+        if !dropped.is_empty() {
+            info!(
+                filter = %hex::encode(&self.filter),
+                frame = frame_number,
+                dropped = dropped.len(),
+                scope = "a submitter",
+                action = "none here: the leader of the block each output moved to delivers it",
+                "dropping bundles that deliver into a block whose outputs GLOBAL moved to other \
+                 blocks: voters refuse a proposal carrying one"
+            );
+            self.mempool.mark_skipped(&dropped);
+        }
+        if let Some(error) = unreadable {
+            if let Some(attempts) = bounded_warn::due(
+                "holding deliveries: orphan record unreadable",
+                &self.filter,
+                &[],
+            ) {
+                warn!(
+                    attempts,
+                    filter = %hex::encode(&self.filter),
+                    frame = frame_number,
+                    held = waiting.len(),
+                    %error,
+                    scope = "this node",
+                    action = "none for a one-off; if it repeats, check this node's store and GLOBAL sync",
+                    "holding bundles with a delivery out of the proposal: the orphan record of \
+                     its block cannot be read"
+                );
+            }
+        }
+        keep.contains(&false).then_some((keep, waiting))
     }
 }
 
@@ -2080,6 +2146,21 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // What the holds below leave out, by its place in `raw_messages`,
         // carried forward to this rank in one call after the last of them.
         let mut held_back: Vec<usize> = Vec::new();
+        // Voters refuse a proposal carrying a delivery into a block GLOBAL
+        // moved: one collected would fail every proposal of this shard.
+        if let Some((keep, waiting)) =
+            self.moved_block_keep(frame_number, &canonical_requests, |index| {
+                raw_messages[origins[index]].clone()
+            })
+        {
+            held_back.extend(waiting.into_iter().map(|index| origins[index]));
+            retain_kept(
+                &keep,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
         // Voters that reached a payment rule's frame refuse a proposal
         // anchored before it that carries a bundle the rule judges: it waits
         // until the anchor reaches that frame.
@@ -3611,6 +3692,8 @@ pub struct AppConsensusEngine {
     oversized_arrivals: OversizedArrivals,
     /// Submissions refused because no frame could execute them.
     malformed_arrivals: MalformedArrivals,
+    /// Submissions refused because they carry a delivery.
+    delivery_arrivals: DeliveryArrivals,
     /// Submissions refused because GLOBAL decided them or can only reject them.
     settled_arrivals: SettledArrivals,
     /// Submissions collected unverified because they name what this node
@@ -4079,6 +4162,7 @@ impl AppConsensusEngine {
             shields_elsewhere: ShieldsElsewhere::default(),
             oversized_arrivals: OversizedArrivals::default(),
             malformed_arrivals: MalformedArrivals::default(),
+            delivery_arrivals: DeliveryArrivals::default(),
             settled_arrivals: SettledArrivals::default(),
             pending_arrivals: PendingArrivals::default(),
             shard_frame_number: 0,
@@ -11966,6 +12050,7 @@ impl AppConsensusEngine {
             reward_greedy: self.reward_greedy,
             hypergraph: self.hypergraph.clone(),
             storage_source_hypergraph: self.storage_source_hypergraph.clone(),
+            global_hypergraph: self.global_hypergraph.clone(),
             shard_drain: self.shard_drain.clone(),
             execution_engine: self.execution_engine.clone(),
             inclusion_prover: self.inclusion_prover.clone(),
@@ -14162,6 +14247,7 @@ impl AppConsensusEngine {
         self.shields_elsewhere.report(&self.filter);
         self.oversized_arrivals.report(&self.filter);
         self.malformed_arrivals.report(&self.filter);
+        self.delivery_arrivals.report(&self.filter);
         self.settled_arrivals.report(&self.filter);
         self.pending_arrivals.report(&self.filter);
         self.message_collector.report_counts_left();
@@ -14194,6 +14280,14 @@ impl AppConsensusEngine {
     /// of the rank ([`MessageCollector::add_message_newest_by`]).
     fn add_app_message_by(&mut self, data: &[u8], via: &[u8]) {
         let data = canonical_app_message(data);
+        // The leader builds the deliveries of its own proposal
+        // (`ExecutionEngineManager::coin_deliveries`) and nothing sends one,
+        // so an arriving one only takes room, or has voters refuse the
+        // proposal that carries it.
+        if crate::frame_validator::carries_delivery(&data) {
+            self.delivery_arrivals.note(&self.filter, data.len());
+            return;
+        }
         let operations = quil_execution::ExecutionEngineManager::confidential_operation_count(
             &self.app_address,
             &data,
@@ -17101,6 +17195,51 @@ impl OversizedArrivals {
             action = "none here: the sender splits its operations over more bundles",
             "submissions that each carry more proofs than a proposal may refused on arrival \
              since the last line"
+        );
+        *self = Self {
+            logged: Some(now),
+            ..Self::default()
+        };
+    }
+}
+
+/// Submissions with a delivery this shard refused on arrival since its last
+/// line.
+#[derive(Default)]
+struct DeliveryArrivals {
+    submissions: u64,
+    bytes: u64,
+    logged: Option<std::time::Instant>,
+}
+
+impl DeliveryArrivals {
+    /// Count one of `bytes`; lines as [`MalformedArrivals::note`]'s.
+    fn note(&mut self, filter: &[u8], bytes: usize) {
+        self.submissions += 1;
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.report(filter);
+    }
+
+    /// The line for what is counted, if one is due
+    /// ([`MalformedArrivals::report`]).
+    fn report(&mut self, filter: &[u8]) {
+        if self.submissions == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .logged
+            .is_some_and(|at| now.saturating_duration_since(at) < SHIELDS_ELSEWHERE_LOG_EVERY)
+        {
+            return;
+        }
+        warn!(
+            filter = %hex::encode(filter),
+            submissions = self.submissions,
+            bytes = self.bytes,
+            scope = "a peer",
+            action = "none here: only a shard's leader builds deliveries, in its own proposal",
+            "submissions carrying a delivery refused on arrival since the last line"
         );
         *self = Self {
             logged: Some(now),
@@ -36326,3 +36465,7 @@ mod anchor_wait_repro_tests;
 #[cfg(test)]
 #[path = "app_engine_anchor_wait_tests.rs"]
 mod anchor_wait_tests;
+
+#[cfg(test)]
+#[path = "app_engine_moved_delivery_tests.rs"]
+mod moved_delivery_tests;

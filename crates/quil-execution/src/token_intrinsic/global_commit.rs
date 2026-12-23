@@ -899,10 +899,10 @@ pub fn orphan_replacement_frame() -> u64 {
 // ---- batch shields -----------------------------------------------------------
 
 /// Batch shields (shield encoding version 3, up to
-/// `MAX_SHIELD_SOURCES` legacy coins), their larger spend entries, and the
-/// check that every shield source lies in the executing shard's range, from
-/// this GLOBAL frame: the first-session boundary (owner, 2026-10-06; see
-/// `BATCH_SHIELD.md`). Consensus-affecting for application shards and GLOBAL,
+/// `MAX_SHIELD_SOURCES` legacy coins) and their larger spend entries, from
+/// this GLOBAL frame (a shield source's shard range is checked at every
+/// anchor: `shield::check_sources`): the first-session boundary (owner,
+/// 2026-10-06; see `BATCH_SHIELD.md`). Consensus-affecting for application shards and GLOBAL,
 /// which switch together. Fixed on mainnet; `QUIL_BATCH_SHIELD_FRAME`
 /// elsewhere, never by default.
 pub const MAINNET_BATCH_SHIELD_FRAME: u64 = 864_000;
@@ -1121,6 +1121,39 @@ pub fn orphan(
         coins: u64::from_be_bytes(fixed(&fields[2])?),
         escrows: u64::from_be_bytes(fixed(&fields[3])?),
     }))
+}
+
+/// The application and block a delivery (`0x051A` operation bytes, either
+/// envelope) names, read from its fixed header: type, envelope, network,
+/// application, cited frame, root, block (`delivery::CoinDelivery`). `None`
+/// for other bytes.
+pub fn delivery_target(bytes: &[u8]) -> Option<([u8; 32], u64)> {
+    if bytes.get(..4)? != super::constants::TYPE_COIN_DELIVERY.to_be_bytes() {
+        return None;
+    }
+    let application = bytes.get(44..76)?.try_into().ok()?;
+    let block = u64::from_be_bytes(bytes.get(116..124)?.try_into().ok()?);
+    Some((application, block))
+}
+
+/// The block the delivery `bytes` names when it is a delivery for
+/// `application` into a block whose orphan record in `state` is moved: its
+/// records there name deliveries of other blocks now, and the builder lists
+/// none of them (`delivery::pending_census`). `None` otherwise.
+pub fn moved_delivery_block(
+    state: &HypergraphState,
+    application: &[u8; 32],
+    bytes: &[u8],
+) -> Result<Option<u64>> {
+    let Some((named, block)) = delivery_target(bytes) else {
+        return Ok(None);
+    };
+    if &named != application {
+        return Ok(None);
+    }
+    Ok(orphan(state, application, block)?
+        .is_some_and(|orphan| orphan.moved)
+        .then_some(block))
 }
 
 fn write_orphan(

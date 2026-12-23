@@ -14,6 +14,69 @@ use quil_types::proto::global::{AppShardFrame, GlobalFrame, GlobalFrameHeader};
 #[path = "frame_validator_history_tests.rs"]
 pub(crate) mod history_tests;
 
+/// Whether the bundle `canonical` carries a delivery, which only the proposer
+/// of a shard frame builds.
+pub(crate) fn carries_delivery(canonical: &[u8]) -> bool {
+    use quil_execution::message_envelope::CanonicalMessageBundle;
+    use quil_execution::token_intrinsic::constants::TYPE_COIN_DELIVERY;
+    CanonicalMessageBundle::from_canonical_bytes(canonical).is_ok_and(|bundle| {
+        bundle
+            .requests
+            .iter()
+            .flatten()
+            .any(|request| request.inner_type_prefix == TYPE_COIN_DELIVERY)
+    })
+}
+
+/// Judges the deliveries of bundles by the orphan records of one GLOBAL
+/// state, for a voter ([`BlsAppFrameValidator::delivery_into_moved_block_now`])
+/// and for the leader choosing what to propose, so the two agree on one node.
+/// Reads GLOBAL state only for a bundle that carries a delivery.
+pub(crate) struct MovedBlocks {
+    crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    application: [u8; 32],
+    state: Option<quil_execution::hypergraph_state::HypergraphState>,
+}
+
+impl MovedBlocks {
+    /// For `address`, a shard's address or its application's. `None` when it
+    /// is too short to name an application.
+    pub(crate) fn new(crdt: Arc<quil_hypergraph::HypergraphCrdt>, address: &[u8]) -> Option<Self> {
+        Some(Self {
+            crdt,
+            application: address.get(..32)?.try_into().ok()?,
+            state: None,
+        })
+    }
+
+    /// The moved block a delivery in the bundle `canonical` names, `None`
+    /// when none does; `Err` when an orphan record cannot be read.
+    pub(crate) fn named_by(&mut self, canonical: &[u8]) -> Result<Option<u64>> {
+        use quil_execution::message_envelope::CanonicalMessageBundle;
+        use quil_execution::token_intrinsic::{constants::TYPE_COIN_DELIVERY, global_commit};
+        let Ok(bundle) = CanonicalMessageBundle::from_canonical_bytes(canonical) else {
+            return Ok(None);
+        };
+        for request in bundle.requests.iter().flatten() {
+            if request.inner_type_prefix != TYPE_COIN_DELIVERY {
+                continue;
+            }
+            let state = self.state.get_or_insert_with(|| {
+                quil_execution::hypergraph_state::HypergraphState::new(self.crdt.clone())
+            });
+            let moved = global_commit::moved_delivery_block(
+                state,
+                &self.application,
+                &request.inner_bytes,
+            )?;
+            if moved.is_some() {
+                return Ok(moved);
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Validates received global frames by verifying VDF proof and BLS signature.
 pub struct GlobalFrameVerifier {
     frame_prover: Arc<dyn FrameProver>,
@@ -1297,6 +1360,35 @@ impl BlsAppFrameValidator {
             .filter_map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).ok())
             .find_map(|bytes| escaped_payment_rule(judged, latest, &bytes))
             .map(|rule| (latest, rule))
+    }
+
+    /// The block a delivery in `frame` delivers into when that block's orphan
+    /// record, in this node's GLOBAL state ([`Self::with_handoff_authority`]),
+    /// is moved: GLOBAL gave its outputs fresh records in the blocks their
+    /// addresses select, so a delivery citing the old record places a coin
+    /// those records deliver again, and the builder lists no such delivery
+    /// (`quil_execution::token_intrinsic::delivery::pending_census`).
+    /// Execution proves the delivery at the root it cites, which its leader
+    /// picks, so only a voter judges it by GLOBAL state now. `Ok(None)` when
+    /// no delivery does, or without GLOBAL state; `Err` when the record
+    /// cannot be read, which refuses too.
+    pub fn delivery_into_moved_block_now(&self, frame: &AppShardFrame) -> Result<Option<u64>> {
+        let (Some(crdt), Some(header)) = (self.handoff_authority.as_ref(), frame.header.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Some(mut moved) = MovedBlocks::new(crdt.clone(), &header.address) else {
+            return Ok(None);
+        };
+        for bundle in &frame.requests {
+            let Ok(bytes) = crate::consensus_wire::app_bundle_to_canonical_bytes(bundle) else {
+                continue;
+            };
+            if let Some(block) = moved.named_by(&bytes)? {
+                return Ok(Some(block));
+            }
+        }
+        Ok(None)
     }
 
     /// The GLOBAL frame `frame` is anchored to, when this node's clock does

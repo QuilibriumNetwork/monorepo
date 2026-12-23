@@ -1526,6 +1526,39 @@ impl AppSeamProposer {
             );
             return false;
         }
+        let moved = match self.validator.delivery_into_moved_block_now(&frame) {
+            Ok(None) => None,
+            Ok(Some(block)) => Some(format!("block {block}")),
+            Err(error) => Some(format!("orphan record unreadable: {error}")),
+        };
+        if let Some(detail) = moved {
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: delivers into a moved block",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    anchor = header.global_frame_number,
+                    %detail,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report \
+                              this line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: it delivers into a block whose outputs GLOBAL \
+                     moved to other blocks"
+                );
+            }
+            self.note(
+                Step::Verify,
+                view,
+                "frame delivers into a moved block",
+                format!("frame {}, {detail}", header.frame_number),
+            );
+            return false;
+        }
         if app_frame_digest(&frame) != Some(digest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: its block does not match the proposed digest",
@@ -5836,6 +5869,238 @@ mod tests {
         assert!(
             votes_for(&frame(100, foreign)),
             "voter refused a frame anchored at the domain frame"
+        );
+    }
+
+    /// GLOBAL moves an orphaned block's undelivered outputs to the blocks
+    /// their addresses select, with fresh records there, and marks the old
+    /// block's orphan record moved. A delivery citing the old record still
+    /// proves at the root it cites, so execution places the coin, which the
+    /// fresh record delivers again. A voter refuses a proposal carrying a
+    /// delivery into a block its GLOBAL state shows moved, coin or escrow,
+    /// and votes for one into the block the output moved to.
+    #[test]
+    fn a_voter_refuses_a_delivery_into_a_moved_block() {
+        use quil_execution::hypergraph_state::HypergraphState;
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        use quil_execution::token_intrinsic::{
+            coin_blocks,
+            delivery::{CoinDelivery, Delivered, DELIVERY_VERSION},
+            global_commit,
+        };
+        use quil_types::execution::ShardPath;
+        use quil_types::store::ClockStore as _;
+        let application = [2u8; 32];
+        let directory = tempfile::tempdir().unwrap();
+        let db = quil_store::RocksDb::open(directory.path()).unwrap();
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::new(db.inner()));
+        let global = HypergraphState::new(crdt.clone());
+        let seal = |frame: u64| {
+            global.commit().unwrap();
+            crdt.commit(frame).unwrap();
+        };
+        // Two outputs committed to one six-bit block, its seq 0 and seq 1.
+        let address = |seed: u8| {
+            let mut address = [seed; 32];
+            address[0] = 0b1010_1100;
+            address
+        };
+        let block =
+            coin_blocks::block_for_address(coin_blocks::INITIAL_BLOCK_BITS, &address(1)).unwrap();
+        assert_eq!(
+            coin_blocks::block_for_address(coin_blocks::INITIAL_BLOCK_BITS, &address(2)).unwrap(),
+            block
+        );
+        let tx_id = [9u8; 32];
+        let mut marker = tx_id;
+        marker[31] = 1;
+        let outcome = global_commit::commit_entry(
+            &global,
+            100,
+            &application,
+            &global_commit::SpendEntry {
+                kind: 0x0512,
+                tx_id,
+                source_frame: 5,
+                context: [8; 32],
+                root_digest: None,
+                consumptions: vec![marker],
+                outputs: vec![address(1), address(2)],
+                escrow_create: None,
+                escrow_claim: None,
+                fee: 0,
+                settlement: None,
+            },
+            ShardPath::from_bits(&[false; 6]),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, global_commit::Outcome::Committed { .. }),
+            "{outcome:?}"
+        );
+        seal(100);
+
+        let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+        let anchor = 103;
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .put_global_clock_frame(
+                &quil_types::proto::global::GlobalFrame {
+                    header: Some(quil_types::proto::global::GlobalFrameHeader {
+                        frame_number: anchor,
+                        output: vec![anchor as u8; 516],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                txn.as_ref(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        let filter = application.to_vec();
+        let validator = Arc::new(
+            BlsAppFrameValidator::new(
+                Arc::new(crate::test_support::TestProverRegistry::default()),
+                Arc::new(quil_crypto::FalconKeyConstructor),
+                Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            )
+            .with_clock_store(clock.clone())
+            .with_handoff_authority(crdt.clone()),
+        );
+        let proposer = AppSeamProposer::new(
+            Arc::new(NoProposal),
+            validator.clone(),
+            Arc::new(|_| unreachable!()),
+            filter.clone(),
+            Some(Arc::new(|_| Ok(()))),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let liveness = Arc::new(Liveness::default());
+        let proposer = proposer.with_liveness(Some(liveness.clone()));
+        // A delivery into `block` at `seq`, as the shard's one bundle: an
+        // escrow's, or with `coin` the coin envelope, whose header is the
+        // same bar its version. The voter reads the header only; execution
+        // checks the rest.
+        let delivery = |block: u64, seq: u64, coin: bool| {
+            let mut inner = CoinDelivery {
+                network: [1; 32],
+                application,
+                cited_global_frame: 101,
+                global_root: [3; 32],
+                block,
+                seq,
+                source_frame: 5,
+                tx_id,
+                source_shard: ShardPath::from_bits(&[false; 6]),
+                delivered: Delivered::Escrow(vec![5; 8]),
+                forest_proof: vec![4; 16],
+            }
+            .encode()
+            .unwrap();
+            if coin {
+                inner[4..12].copy_from_slice(DELIVERY_VERSION);
+            }
+            let bundle = CanonicalMessageBundle {
+                requests: vec![Some(CanonicalMessageRequest {
+                    inner_type_prefix: u32::from_be_bytes(inner[..4].try_into().unwrap()),
+                    inner_bytes: inner,
+                })],
+                timestamp: 0,
+            }
+            .to_canonical_bytes()
+            .unwrap();
+            crate::consensus_wire::decode_app_message_bundle(&bundle).unwrap()
+        };
+        let frame = |requests: Vec<quil_types::proto::global::MessageBundle>| {
+            let mut header = quil_types::proto::global::FrameHeader {
+                address: filter.clone(),
+                frame_number: 7,
+                rank: 43,
+                parent_selector: vec![7; 32],
+                state_roots: vec![vec![0; 32]; 4],
+                global_frame_number: anchor,
+                timestamp: 1_000,
+                fee_multiplier_vote: 100,
+                ..Default::default()
+            };
+            header.output = quil_crypto::porep::deterministic_app_frame_output(
+                &header.parent_selector,
+                &header.requests_root,
+                &header.state_roots,
+                &quil_crypto::porep::derive_storage_beacon(anchor, &[anchor as u8; 516]),
+                header.frame_number,
+                header.rank,
+                &header.prover,
+                header.difficulty,
+                header.fee_multiplier_vote,
+                header.timestamp,
+                &header.storage_attestation_root,
+                0,
+                &header.settlements,
+                &header.accumulator,
+                &header.spends,
+            );
+            AppShardFrame {
+                header: Some(header),
+                requests,
+                ..Default::default()
+            }
+        };
+        let votes_for = |frame: &AppShardFrame| {
+            proposer.verify(
+                43,
+                digest_from_identity([7; 32]),
+                app_frame_digest(frame).unwrap(),
+                Some(encode_app_frame(frame)),
+            )
+        };
+        assert!(
+            votes_for(&frame(vec![delivery(block, 1, false)])),
+            "voter refused a delivery before the move"
+        );
+
+        // A split orphans the block, its holder attests one coin, and GLOBAL
+        // moves seq 1 to the block its address selects at width seven.
+        let path = coin_blocks::block_path(block);
+        let halves: Vec<Vec<bool>> = [false, true]
+            .iter()
+            .map(|bit| path.iter().copied().chain([*bit]).collect())
+            .collect();
+        global_commit::reconcile_orphans(&global, 102, &application, &halves, &[]).unwrap();
+        global_commit::raise_placement_width(&global, 102, &application, 7).unwrap();
+        assert!(
+            global_commit::apply_orphan_attestation(&global, 102, &application, block, 1, 0)
+                .unwrap()
+        );
+        let target = coin_blocks::block_for_address(7, &address(2)).unwrap();
+        assert_ne!(target, block);
+        seal(102);
+
+        for (coin, kind) in [(false, "escrow"), (true, "coin")] {
+            assert!(
+                !votes_for(&frame(vec![delivery(block, 1, coin)])),
+                "voter accepted a {kind} delivery into a moved block"
+            );
+            liveness.settle(Step::Verify, 43, false);
+        }
+        assert_eq!(
+            liveness
+                .decisions()
+                .refused
+                .get("frame delivers into a moved block"),
+            Some(&2)
+        );
+        assert!(
+            votes_for(&frame(vec![delivery(target, 0, false)])),
+            "voter refused the delivery into the block the output moved to"
+        );
+        assert!(
+            votes_for(&frame(Vec::new())),
+            "voter refused an empty frame"
         );
     }
 

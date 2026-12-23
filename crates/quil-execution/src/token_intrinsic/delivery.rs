@@ -954,6 +954,46 @@ mod tests {
         .unwrap();
     }
 
+    /// A voter reads a delivery's application and block from its fixed
+    /// header (`global_commit::delivery_target`): both envelopes encode
+    /// them where it reads them, and other bytes name none.
+    #[test]
+    fn a_delivery_names_its_block_where_a_voter_reads_it() {
+        let (network, application) = ([1u8; 32], [2u8; 32]);
+        let parameters = parameter_context(&network, &application);
+        let coin = Output {
+            owner: [3; IDENTITY_BYTES],
+            commitment: CommitmentKey::derive(&parameters)
+                .commit(3, &AmountOpening::from_seed(&parameters, &[3; 32])),
+            memo: [3; MEMO_BYTES],
+        };
+        for delivered in [Delivered::Coin(coin), Delivered::Escrow(vec![4; 8])] {
+            let bytes = CoinDelivery {
+                network,
+                application,
+                cited_global_frame: u64::MAX,
+                global_root: [5; 32],
+                block: 0x0102_0304_0506_0708,
+                seq: u64::MAX,
+                source_frame: u64::MAX,
+                tx_id: [6; 32],
+                source_shard: quil_types::execution::ShardPath::from_bits(&[true; 6]),
+                delivered,
+                forest_proof: vec![7; 16],
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(
+                global_commit::delivery_target(&bytes),
+                Some((application, 0x0102_0304_0506_0708))
+            );
+            assert_eq!(global_commit::delivery_target(&bytes[..123]), None);
+            let mut other = bytes.clone();
+            other[3] ^= 1;
+            assert_eq!(global_commit::delivery_target(&other), None);
+        }
+    }
+
     /// GLOBAL state where `outputs` (first address byte, count) were each
     /// committed by their own operation, executed on an eight-bit shard of
     /// zeros: GLOBAL places them at width eight, in the block their first byte
