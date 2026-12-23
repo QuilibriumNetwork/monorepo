@@ -823,6 +823,7 @@ mod tests {
     use super::{mark_worker_store, worker_tree_syncer};
     use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
     use quil_types::store::ClockStore;
+    use std::sync::Arc;
 
     /// GLOBAL frame `number`'s header, committing to requests.
     fn global_header(number: u64) -> GlobalFrameHeader {
@@ -879,6 +880,61 @@ mod tests {
         }
         let (_db, clock) = open();
         assert_eq!(clock.get_latest_frame_number(), Some(7));
+    }
+
+    const SHARD: [u8; 32] = [0x21; 32];
+
+    /// The hypergraph a worker process opens over `db` when it starts.
+    fn start(db: &Arc<quil_store::RocksDb>) -> Arc<quil_hypergraph::HypergraphCrdt> {
+        super::open_hypergraph(db, Arc::new(quil_tries::ShaInclusionProver), false).unwrap()
+    }
+
+    /// A worker process keeps GLOBAL frames from its first minute, before its
+    /// shard has any state. Restarted then, it must still read its tip: a
+    /// shard voter votes for no frame without it.
+    #[test]
+    fn a_worker_process_restarted_before_its_first_state_reads_its_tip() {
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        start(&db)
+            .capture_committed_shard(&SHARD)
+            .expect("a new worker process reads its tip");
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let txn = clock.new_transaction(false).unwrap();
+        let frame = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: 5,
+                output: vec![5; 516],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        clock.put_global_clock_frame(&frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        if let Err(error) = start(&db).capture_committed_shard(&SHARD) {
+            panic!("a restarted worker process cannot read its tip: {error}");
+        }
+    }
+
+    /// State committed without the persistent forest needs `--migrate-db`,
+    /// whether or not the store has a GLOBAL frame: over an empty forest the
+    /// worker would compute roots no other member has.
+    #[test]
+    fn a_worker_process_gets_no_forest_over_legacy_state() {
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let legacy = quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_tries::ShaInclusionProver),
+        );
+        let vertex = quil_hypergraph::Location {
+            app_address: SHARD,
+            data_address: [1; 32],
+        };
+        legacy.add_vertex(&vertex, &[7; 64]).unwrap();
+        legacy.commit(1).unwrap();
+        assert!(
+            !start(&db).forest_is_persistent(),
+            "an empty forest was installed over legacy state"
+        );
     }
 
     /// R112-D-2: a cluster worker process dials archives with its own pin

@@ -2133,6 +2133,55 @@ mod tests {
         fork(&crdt).expect("a restarted worker CRDT forks");
     }
 
+    /// A frame that changes no state writes only its cursor. A worker
+    /// restarted after such frames alone must still read its tip: a shard
+    /// voter votes for no frame without it.
+    #[test]
+    fn a_worker_restarted_after_frames_without_state_reads_its_tip() {
+        let app = quil_execution::domains::QUIL_TOKEN;
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let start =
+            || build_thread_worker_hypergraph(&db, Arc::new(quil_tries::ShaInclusionProver), false);
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&app);
+        start().commit_with_frame_cursor(3, &cursor).unwrap();
+        let restarted = start();
+        assert_eq!(restarted.read_frame_cursor(&cursor).unwrap(), 3);
+        if let Err(error) = restarted.capture_committed_shard(&app) {
+            panic!("a restarted worker cannot read its tip: {error}");
+        }
+    }
+
+    /// A store with any row of hypergraph state and no forest needs
+    /// `--migrate-db`; an empty forest over it would give roots no other
+    /// member has.
+    #[test]
+    fn a_worker_gets_no_forest_over_legacy_state() {
+        use quil_store::encoding as keys;
+        use quil_types::store::KvDb as _;
+        for prefix in [
+            keys::HYPERGRAPH_SHARD,
+            keys::HG_TREE_BLOB_PREFIX,
+            keys::HG_VERTEX_DATA_PREFIX,
+            keys::HG_VERTEX_DATA_V2,
+            keys::HG_TREE_NODE_BY_KEY,
+            keys::HG_TREE_NODE_BY_PATH,
+            keys::HG_ROOT_VERSION,
+            keys::HG_APP_MANIFEST,
+        ] {
+            let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+            db.set(&[prefix, 1], &[1]).unwrap();
+            let crdt = build_thread_worker_hypergraph(
+                &db,
+                Arc::new(quil_tries::ShaInclusionProver),
+                false,
+            );
+            assert!(
+                !crdt.forest_is_persistent(),
+                "an empty forest was installed over legacy rows {prefix:#04x}"
+            );
+        }
+    }
+
     #[test]
     fn cw_publish_retry_is_limited_to_missing_topic_peers() {
         assert!(retryable_cw_publish_failure(

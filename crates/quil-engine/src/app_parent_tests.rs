@@ -255,7 +255,29 @@ fn child_with(
     global_frame_number: u64,
     requests: &[quil_types::proto::global::MessageBundle],
 ) -> AppShardFrame {
-    let crdt = &prepared.crdt;
+    child_on(
+        rig,
+        &prepared.crdt,
+        prepared.manager.as_ref(),
+        prepared.outflows.as_ref(),
+        prepared.clock.as_ref(),
+        (prepared.frame_number, parent),
+        (rank, global_frame_number, requests),
+    )
+}
+
+/// The frame at `(rank, global_frame_number, requests)` above the frame
+/// `(number, digest)`, over that frame's state.
+fn child_on(
+    rig: &Rig,
+    crdt: &quil_hypergraph::HypergraphCrdt,
+    manager: &quil_execution::ExecutionEngineManager,
+    outflows: &FrameOutflows,
+    clock: &dyn ClockStore,
+    (parent_number, parent): (u64, Digest),
+    (rank, global_frame_number, requests): (u64, u64, &[quil_types::proto::global::MessageBundle]),
+) -> AppShardFrame {
+    let number = parent_number + 1;
     let zero = vec![0u8; if crdt.has_forest() { 32 } else { 64 }];
     let state_roots = [
         ("vertex", "adds"),
@@ -280,15 +302,12 @@ fn child_with(
     let requests_root = compute_requests_root(
         &canonical,
         &rig.filter,
-        prepared.frame_number + 1,
-        Some(prepared.manager.as_ref()),
+        number,
+        Some(manager),
         Some(&quil_tries::ShaInclusionProver),
         crdt.has_forest(),
     )
     .unwrap();
-    let outflows = prepared.outflows.as_ref();
-    let clock = prepared.clock.as_ref();
-    let number = prepared.frame_number + 1;
     let mut header = FrameHeader {
         address: rig.filter.clone(),
         frame_number: number,
@@ -4061,6 +4080,46 @@ fn the_first_frame_above_a_session_base_is_voted_for() {
     assert!(!votes(&repeated));
 }
 
+/// A member on a new shard, with no frame and no cursor in its store, votes
+/// for the shard's first frame and not for one that skips it.
+#[test]
+fn a_member_on_a_new_shard_votes_for_its_first_proposal() {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
+    let member = rig();
+    let origin = digest_from_identity(genesis());
+    let first = child_on(
+        &member,
+        &member.manager.crdt(),
+        &member.manager,
+        &member.outflows,
+        member.clock.as_ref(),
+        (0, origin),
+        (RANK, 0, &[]),
+    );
+    let mut skipped = first.clone();
+    let header = skipped.header.as_mut().unwrap();
+    assert_eq!(header.frame_number, 1);
+    header.frame_number = 2;
+    header.output = proposal_output(header);
+    assert_eq!(cursor(&member.manager.crdt(), &member.filter), None);
+    let (_, voter) = voter_over(&member, valid());
+    let votes = |frame: &AppShardFrame| {
+        voter.verify_with_context(
+            ProposalContext {
+                epoch: 0,
+                view: RANK,
+                parent_view: 0,
+                parent: origin,
+                leader: None,
+            },
+            app_frame_digest(frame).unwrap(),
+            Some(prost::Message::encode_to_vec(frame)),
+        )
+    };
+    assert!(votes(&first), "refused the first frame of a new shard");
+    assert!(!votes(&skipped), "voted for frame 2 of a new shard");
+}
+
 /// A restarted member, its height read from the store as the engine reads it,
 /// votes for the honest child of its executed tip at once.
 #[test]
@@ -4120,6 +4179,17 @@ fn session_voter(
     parents: Arc<AppParentExecutor>,
     voter: crate::cw_app_seams::AppSeamProposer,
 ) -> quil_cw_consensus::handoff::automaton::HandoffProposer {
+    session_voter_after(rig, parents, voter, || {})
+}
+
+/// [`session_voter`] that runs `before_private` between the session's read of
+/// the committed tip and its private execution of the parent.
+fn session_voter_after(
+    rig: &Rig,
+    parents: Arc<AppParentExecutor>,
+    voter: crate::cw_app_seams::AppSeamProposer,
+    before_private: impl Fn() + Send + Sync + 'static,
+) -> quil_cw_consensus::handoff::automaton::HandoffProposer {
     use crate::app_handoff::successor_tests::{commit, global_state};
     use quil_types::crypto::Signer as _;
     let (global, state) = global_state();
@@ -4153,6 +4223,7 @@ fn session_voter(
         .unwrap()
         .with_private_reader(Some(Arc::new(
             move |context: quil_cw_consensus::adapters::ProposalContext| {
+                before_private();
                 parents
                     .prepare(context.parent, context.parent_view)
                     .and_then(|parent| source.read_private(context, &parent))
@@ -4220,6 +4291,35 @@ fn a_session_vote_waits_while_its_parent_executes() {
     );
     assert_eq!(frames.ask(&session, 1, &frames.alternate), Some(false));
     member.materialized.store(2, Ordering::SeqCst);
+    assert_eq!(frames.ask(&session, 1, &frames.child), Some(true));
+    assert_eq!(frames.ask(&session, 1, &frames.alternate), Some(false));
+}
+
+/// The parent may finish executing between a session's read of the committed
+/// tip and its private execution of the parent, which then finds the parent
+/// to be the tip. The honest child keeps its vote: the next ask finds the
+/// parent committed.
+#[test]
+fn a_session_vote_survives_a_parent_that_commits_after_the_tip_read() {
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    let (parents, inner) = voter_over(&member, valid());
+    let ran = Arc::new(AtomicBool::new(false));
+    let session = session_voter_after(&member, parents, inner, {
+        let (member, parent, ran) = (member.clone(), frames.parent.clone(), ran.clone());
+        move || {
+            if !ran.swap(true, Ordering::SeqCst) {
+                execute(&member, &parent);
+            }
+        }
+    });
+    let first = frames.ask(&session, 1, &frames.child);
+    assert!(ran.load(Ordering::SeqCst));
+    assert_eq!(
+        first, None,
+        "a session refused the honest child of a parent that just committed"
+    );
     assert_eq!(frames.ask(&session, 1, &frames.child), Some(true));
     assert_eq!(frames.ask(&session, 1, &frames.alternate), Some(false));
 }
