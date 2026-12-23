@@ -440,6 +440,18 @@ mod tests {
         // Only the change is a coin; the escrow is its own record.
         assert_eq!(placed.len(), 1);
         let (address, blob) = delivery::escrow_record(&NETWORK, &APPLICATION, &bytes, 11).unwrap();
+        // What the operation delivers is exactly that, and nothing if its
+        // type or bytes are not an operation's.
+        assert_eq!(
+            delivery::delivered_addresses(&NETWORK, &APPLICATION, PENDING, &bytes, 11),
+            vec![(true, address), (false, placed[0])],
+            "the outputs an operation delivers"
+        );
+        for (tp, bytes) in [(CLAIM, &bytes[..]), (PENDING, &bytes[..40])] {
+            assert!(
+                delivery::delivered_addresses(&NETWORK, &APPLICATION, tp, bytes, 11).is_empty()
+            );
+        }
         assert_eq!(
             state.get(&APPLICATION, &address, &disc).unwrap(),
             Some(blob)

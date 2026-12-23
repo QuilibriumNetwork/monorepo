@@ -885,6 +885,9 @@ impl quil_types::store::Transaction for AppNoopTxn {
 struct AppLeaderProvider {
     filter: Vec<u8>,
     clock_store: Arc<dyn ClockStore>,
+    /// Shared with the engine: operations its delivery sweeps fetched from
+    /// other shards' frames.
+    delivery_operations: crate::delivery_sources::FetchedOperations,
     /// Shared with the engine: fee totals of materialized frames, so the
     /// proposal carries the previous frame's total (`FrameHeader.fee_total`).
     frame_outflows: Arc<FrameOutflows>,
@@ -1395,6 +1398,7 @@ impl AppLeaderProvider {
         Ok(Self {
             filter: self.filter.clone(),
             clock_store: parent.clock.clone(),
+            delivery_operations: self.delivery_operations.clone(),
             frame_outflows: parent.outflows.clone(),
             global_anchor_store: self.global_anchor_store.clone(),
             frame_prover: self.frame_prover.clone(),
@@ -2500,17 +2504,13 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 .clone()
                 .unwrap_or_else(|| manager.crdt());
             let clock_store = self.clock_store.clone();
-            let operation = move |source_filter: &[u8],
-                                  source_frame: u64,
-                                  tx_id: &[u8; 32]|
-                  -> Option<(u32, Vec<u8>)> {
-                // The frame of the shard that executed it: this shard's own on
-                // a whole-application shard, another's on a split one — which a
-                // node fetches ahead of time (`pending_delivery_census`).
-                let frame = clock_store
-                    .get_shard_clock_frame(source_filter, source_frame, false)
-                    .ok()?;
-                crate::delivery_sources::frame_operation(&frame, tx_id)
+            let fetched = self.delivery_operations.clone();
+            // From the frame of the shard that executed it: this shard's own
+            // on a whole-application shard, another's on a split one, whose
+            // operations a node fetches ahead of time
+            // (`crate::delivery_sources`).
+            let operation = move |source_filter: &[u8], source_frame: u64, tx_id: &[u8; 32]| {
+                fetched.operation(clock_store.as_ref(), source_filter, source_frame, tx_id)
             };
             match manager.coin_deliveries(
                 global,
@@ -8879,21 +8879,6 @@ impl AppConsensusEngine {
         );
     }
 
-    /// Start the app shard consensus loop. Runs on the worker thread's
-    /// tokio runtime and processes messages until cancelled.
-    ///
-    /// Lifecycle:
-    /// 1. Initialize from latest shard frame in clock store
-    /// 2. Start HotStuff event loop for this shard
-    /// 3. Enter message processing loop
-    /// 4. Process inbound messages (consensus/prover/frame/dispatch)
-    /// 5. Process consensus events (finalization/equivocation/rank changes)
-    /// Fetch and store the certified frames holding the bytes of everything
-    /// committed to this shard that it has not delivered yet. On a
-    /// whole-application shard every
-    /// source is a frame this node already has and nothing is fetched; on a
-    /// split one the sources are other shards' frames, which only an archive
-    /// holds. A frame that does not arrive simply leaves the delivery waiting.
     /// Re-request the covered shard's data bootstrap while propose/vote is
     /// gated on it.
     ///
@@ -8927,7 +8912,12 @@ impl AppConsensusEngine {
     }
 
     /// Start a sweep for the frames this shard's pending deliveries read
-    /// their bytes from and this node lacks. Waits for neither the store nor
+    /// their bytes from and this node lacks. It stores no fetched frame: only
+    /// the operations those deliveries need are kept, in memory. On a
+    /// whole-application shard every source is a frame this node already has
+    /// and nothing is fetched; on a split one the sources are other shards'
+    /// frames, which only an archive holds. A frame that does not arrive
+    /// leaves the delivery waiting. Waits for neither the store nor
     /// the network: the sweep's reads and fetches run beside the select loop
     /// ([`crate::delivery_sources`]).
     fn fetch_delivery_sources(&mut self) {
@@ -8946,15 +8936,22 @@ impl AppConsensusEngine {
             return;
         };
         let (filter, clock_store) = (self.filter.clone(), self.clock_store.clone());
+        let fetched = self.delivery_sources.operations();
+        let executed = manager.clone();
+        let delivers: crate::delivery_sources::Delivers =
+            Arc::new(move |(source, frame_number), tp, bytes| {
+                executed.delivered_addresses(source, *frame_number, tp, bytes)
+            });
         let collect: crate::delivery_sources::Collect = Box::new(move || {
             let census = manager
                 .pending_delivery_census(global, &filter)
                 .map_err(|error| error.to_string())?;
-            // Already here: this shard's own frames, and anything fetched
-            // earlier; a held frame without the operation is asked for again.
+            // Already here: the operations fetched earlier, and this shard's
+            // own frames; a held frame without the operation is asked for
+            // again.
             Ok(crate::delivery_sources::Backlog::of(
-                &filter,
-                &census,
+                census,
+                &fetched,
                 |source, frame_number| {
                     clock_store
                         .get_shard_clock_frame(source, frame_number, false)
@@ -8963,9 +8960,18 @@ impl AppConsensusEngine {
             ))
         });
         self.delivery_sources
-            .sweep(&self.filter, collect, fetch, self.clock_store.clone());
+            .sweep(&self.filter, collect, fetch, delivers);
     }
 
+    /// Start the app shard consensus loop. Runs on the worker thread's
+    /// tokio runtime and processes messages until cancelled.
+    ///
+    /// Lifecycle:
+    /// 1. Initialize from latest shard frame in clock store
+    /// 2. Start HotStuff event loop for this shard
+    /// 3. Enter message processing loop
+    /// 4. Process inbound messages (consensus/prover/frame/dispatch)
+    /// 5. Process consensus events (finalization/equivocation/rank changes)
     pub async fn run(
         mut self,
         // A FACTORY (not a single signer) so the passive-mode retry below can
@@ -12042,6 +12048,7 @@ impl AppConsensusEngine {
         let app_leader = Arc::new(AppLeaderProvider {
             filter: filter.clone(),
             clock_store: self.clock_store.clone(),
+            delivery_operations: self.delivery_sources.operations(),
             frame_outflows: self.frame_outflows.clone(),
             global_anchor_store: self.global_anchor_store.clone(),
             frame_prover: self.frame_prover.clone(),
@@ -36539,3 +36546,7 @@ mod anchor_wait_tests;
 #[cfg(test)]
 #[path = "app_engine_moved_delivery_tests.rs"]
 mod moved_delivery_tests;
+
+#[cfg(test)]
+#[path = "app_engine_started_leader_tests.rs"]
+mod started_leader_tests;

@@ -117,6 +117,8 @@ pub struct DeliveryItem {
     pub block: u64,
     pub seq: u64,
     pub escrow: bool,
+    /// The coin's or escrow's address.
+    pub address: [u8; 32],
 }
 
 /// What a read of the outputs and escrows committed to a shard that it has
@@ -136,6 +138,9 @@ pub struct DeliveryCensus {
     /// `(block, seq)` committed whose delivery record this GLOBAL view
     /// lacks: its block lists nothing from there on.
     pub missing_records: Vec<(u64, u64)>,
+    /// `(escrow, block, seq)` of the next item of each block with something
+    /// pending: a listed or unlisted item is pending from there on.
+    pub next: Vec<(bool, u64, u64)>,
 }
 
 impl DeliveryCensus {
@@ -2726,6 +2731,7 @@ impl ExecutionEngineManager {
                             block: item.block,
                             seq: item.seq,
                             escrow: item.escrow,
+                            address: item.address,
                         })
                     })
                     .collect(),
@@ -2738,7 +2744,44 @@ impl ExecutionEngineManager {
                     .iter()
                     .map(|(_, block, seq)| (*block, *seq))
                     .collect(),
+                next: census.next,
             })
+        }
+    }
+
+    /// `(escrow, address)` of what the committed operation `bytes` of type
+    /// `tp` delivers, executed in frame `source_frame` of the shard `filter`;
+    /// empty when [`Self::coin_deliveries`] can build nothing from it.
+    pub fn delivered_addresses(
+        &self,
+        filter: &[u8],
+        source_frame: u64,
+        tp: u32,
+        bytes: &[u8],
+    ) -> Vec<(bool, [u8; 32])> {
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (filter, source_frame, tp, bytes);
+            Vec::new()
+        }
+        #[cfg(feature = "native-proof")]
+        {
+            let Some((application, _)) = quil_forest::decode_shard_filter_or_root(filter, 32)
+            else {
+                return Vec::new();
+            };
+            let Ok(application) = <[u8; 32]>::try_from(application.as_slice()) else {
+                return Vec::new();
+            };
+            let network =
+                quil_lattice_ct::confidential::transfer::network_identifier(self.pricing_network());
+            crate::token_intrinsic::delivery::delivered_addresses(
+                &network,
+                &application,
+                tp,
+                bytes,
+                source_frame,
+            )
         }
     }
 

@@ -1,5 +1,5 @@
-//! The certified frames a shard's pending deliveries read their bytes from,
-//! fetched off the engine's select loop.
+//! The operations a shard's pending deliveries read their bytes from, taken
+//! from source frames fetched off the engine's select loop.
 //!
 //! A split application's outputs are delivered by the shard owning their
 //! block, which is rarely the shard that executed them, so a member fetches
@@ -12,17 +12,25 @@
 //! such reads and fetches held off votes and finalized frames for as long as
 //! they took. Here the loop only starts a sweep and takes in what earlier
 //! sweeps read: at most one sweep runs at a time, in its own task; its store
-//! reads and writes run on a blocking thread; each fetch has a deadline; and
-//! a frame that could not be obtained is asked for again only after a
-//! backoff that doubles up to [`MAX_RETRY`]. A source frame this node holds
-//! without the operation a delivery needs is asked for again too, and a
-//! fetched frame without it is not stored. A delivery that keeps waiting,
-//! a read that keeps being slow or failing, are each reported as an
-//! [`Outage`], and the backlog itself is logged when its shape changes.
+//! reads run on a blocking thread; each fetch has a deadline; and a frame
+//! that could not be obtained is asked for again only after a backoff that
+//! doubles up to [`MAX_RETRY`]. A source frame this node holds without the
+//! operation a delivery needs is asked for again too.
+//!
+//! Nothing vouches for a fetched frame, and an honest one may carry no
+//! certificate, so it is never stored: the shard's frame store is its
+//! finalized history. Only the operations it was fetched for are kept, in
+//! memory ([`FetchedOperations`]), since an operation's id is the hash of its
+//! bytes. They are dropped once delivered; beyond [`MAX_HELD_BYTES`] the
+//! earliest deliveries' are kept and the others wait.
+//!
+//! A delivery that keeps waiting, a read that keeps being slow or failing and
+//! a full holder are each reported as an [`Outage`], and the backlog itself is
+//! logged when its shape changes.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -57,9 +65,303 @@ const FAST_AGAIN: Duration = Duration::from_secs(5);
 const BACKLOG_CHANGE_EVERY: Duration = Duration::from_secs(60);
 /// ... and this often while something is pending and only its count moves.
 const BACKLOG_REPEAT_EVERY: Duration = Duration::from_secs(600);
+/// The most operation bytes held for one shard's deliveries; the last one
+/// held may pass it.
+const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+/// How much of a filter an archive chose is logged.
+const LOGGED_FILTER_BYTES: usize = 64;
 
 /// A source frame: the executing shard's filter and its frame number.
-type Source = (Vec<u8>, u64);
+pub(crate) type Source = (Vec<u8>, u64);
+/// One operation a pending delivery needs: its source frame and its id.
+type Needed = (Source, [u8; 32]);
+/// An operation's type prefix and bytes.
+type Operation = (u32, Vec<u8>);
+/// A pending delivery: whether it is an escrow, its block and its sequence
+/// number.
+type Delivery = (bool, u64, u64);
+/// What a delivery places: whether it is an escrow, and its address.
+pub(crate) type Placed = (bool, [u8; 32]);
+/// Everything the operation of this type and these bytes, executed in this
+/// source frame, can place.
+pub(crate) type Delivers = Arc<dyn Fn(&Source, u32, &[u8]) -> Vec<Placed> + Send + Sync>;
+/// A place in delivery order: the listed deliveries as listed, then the
+/// pending ones a listing left out, by their distance in their block's queue.
+type Place = (bool, u64, u64);
+
+/// The delivery order one read of the pending deliveries found.
+struct Order {
+    /// Each operation's listed deliveries, in order: the place, the delivery
+    /// and what it places.
+    listed: HashMap<Needed, Vec<(Place, Delivery, Placed)>>,
+    /// The next sequence number and the turn of each block with something
+    /// pending, coins and escrows apart.
+    next: HashMap<(bool, u64), (u64, u64)>,
+}
+
+impl Order {
+    fn of(census: &DeliveryCensus) -> Self {
+        let mut listed: HashMap<Needed, Vec<_>> = HashMap::new();
+        for (index, item) in (0u64..).zip(&census.items) {
+            listed
+                .entry((item.source.clone(), item.tx_id))
+                .or_default()
+                .push((
+                    (false, index, 0),
+                    (item.escrow, item.block, item.seq),
+                    (item.escrow, item.address),
+                ));
+        }
+        let next = (0u64..)
+            .zip(&census.next)
+            .map(|(turn, (escrow, block, seq))| ((*escrow, *block), (*seq, turn)))
+            .collect();
+        Self { listed, next }
+    }
+
+    fn listed(&self, needed: &Needed) -> &[(Place, Delivery, Placed)] {
+        self.listed.get(needed).map_or(&[], Vec::as_slice)
+    }
+
+    /// The place of a delivery this read did not list, unless it was taken.
+    fn unlisted(&self, (escrow, block, seq): &Delivery) -> Option<Place> {
+        let (next, turn) = self.next.get(&(*escrow, *block))?;
+        Some((true, seq.checked_sub(*next)?, *turn))
+    }
+
+    /// The place of the first delivery that needs one of `operations`.
+    fn first(&self, source: &Source, operations: &[[u8; 32]]) -> Place {
+        operations
+            .iter()
+            .filter_map(|tx_id| self.listed(&(source.clone(), *tx_id)).first())
+            .map(|(place, ..)| *place)
+            .min()
+            .unwrap_or_default()
+    }
+}
+
+/// An operation held for the pending deliveries it serves.
+struct Held {
+    operation: Operation,
+    places: Vec<Placed>,
+    serves: Vec<Delivery>,
+    /// The place of the first delivery it serves.
+    place: Place,
+}
+
+struct Fetched {
+    operations: HashMap<Needed, Held>,
+    bytes: usize,
+    cap: usize,
+    /// Listed operations the latest sweep left unfetched for want of room.
+    withheld: usize,
+}
+
+impl Fetched {
+    /// Whether an operation first needed at `place` can be held: there is
+    /// room once every later one is dropped. One that overshot the cap leaves
+    /// none to those after it, however many later ones could go.
+    fn has_room(&self, place: Place) -> bool {
+        let later: usize = self
+            .operations
+            .values()
+            .filter(|held| held.place > place)
+            .map(|held| held.operation.1.len())
+            .sum();
+        self.bytes - later < self.cap
+    }
+}
+
+/// The operations taken from fetched source frames, shared with the shard's
+/// leader. An operation's id is the hash of its bytes, so it is kept; nothing
+/// vouches for the rest of its frame, so that is not.
+#[derive(Clone)]
+pub(crate) struct FetchedOperations(Arc<Mutex<Fetched>>);
+
+impl Default for FetchedOperations {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Fetched {
+            operations: HashMap::new(),
+            bytes: 0,
+            cap: MAX_HELD_BYTES,
+            withheld: 0,
+        })))
+    }
+}
+
+impl FetchedOperations {
+    fn lock(&self) -> MutexGuard<'_, Fetched> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The operation `tx_id` of the source frame `(filter, frame_number)`:
+    /// fetched, or from the frame this node finalized there.
+    pub(crate) fn operation(
+        &self,
+        clock_store: &dyn ClockStore,
+        filter: &[u8],
+        frame_number: u64,
+        tx_id: &[u8; 32],
+    ) -> Option<Operation> {
+        let needed = ((filter.to_vec(), frame_number), *tx_id);
+        let held = self
+            .lock()
+            .operations
+            .get(&needed)
+            .map(|held| held.operation.clone());
+        held.or_else(|| {
+            let frame = clock_store
+                .get_shard_clock_frame(filter, frame_number, false)
+                .ok()?;
+            frame_operation(&frame, tx_id)
+        })
+    }
+
+    /// Whether an operation is held that places `placed`.
+    fn serves(&self, needed: &Needed, placed: &Placed) -> bool {
+        self.lock()
+            .operations
+            .get(needed)
+            .is_some_and(|held| held.places.contains(placed))
+    }
+
+    /// Take over the order of a new read: drop the operations whose
+    /// deliveries were all taken. One that is still pending stays, though
+    /// this read did not list it, or it would be fetched again.
+    fn settle(&self, order: &Order) {
+        let mut fetched = self.lock();
+        let mut bytes = 0;
+        fetched.operations.retain(|needed, held| {
+            held.serves
+                .retain(|delivery| order.unlisted(delivery).is_some());
+            let mut first = None;
+            for (place, delivery, placed) in order.listed(needed) {
+                if held.places.contains(placed) {
+                    first = first.or(Some(*place));
+                    if !held.serves.contains(delivery) {
+                        held.serves.push(*delivery);
+                    }
+                }
+            }
+            let place = first.or_else(|| {
+                held.serves
+                    .iter()
+                    .filter_map(|delivery| order.unlisted(delivery))
+                    .min()
+            });
+            let Some(place) = place else {
+                return false;
+            };
+            held.place = place;
+            bytes += held.operation.1.len();
+            true
+        });
+        fetched.bytes = bytes;
+    }
+
+    /// [`Fetched::has_room`].
+    fn has_room(&self, place: Place) -> bool {
+        self.lock().has_room(place)
+    }
+
+    /// Hold an operation, dropping later ones, latest first, to make room;
+    /// not held, and none dropped, when that makes none.
+    fn insert(&self, needed: Needed, held: Held) {
+        let mut fetched = self.lock();
+        // The same id is the same bytes.
+        if let Some(same) = fetched.operations.get_mut(&needed) {
+            *same = held;
+            return;
+        }
+        if !fetched.has_room(held.place) {
+            return;
+        }
+        while fetched.bytes >= fetched.cap {
+            let latest = fetched
+                .operations
+                .iter()
+                .filter(|(_, other)| other.place > held.place)
+                .max_by_key(|(_, other)| other.place)
+                .map(|(needed, _)| needed.clone());
+            let Some(evicted) = latest.and_then(|needed| fetched.operations.remove(&needed)) else {
+                return;
+            };
+            fetched.bytes -= evicted.operation.1.len();
+        }
+        fetched.bytes += held.operation.1.len();
+        fetched.operations.insert(needed, held);
+    }
+
+    /// Hold what `taken` from `source` places for the listed deliveries, and
+    /// nothing else of it: an operation that serves none would fill the
+    /// holder for good.
+    fn hold(&self, order: &Order, source: &Source, taken: Vec<Taken>) -> Result<(), Refused> {
+        let mut outcome = Ok(());
+        for (tx_id, operation, places) in taken {
+            let needed = (source.clone(), tx_id);
+            let listed = order.listed(&needed);
+            let served: Vec<_> = listed
+                .iter()
+                .filter(|(.., placed)| places.contains(placed))
+                .collect();
+            if served.len() < listed.len() {
+                outcome = Err(Refused::PlacesNothing);
+            }
+            let Some((place, ..)) = served.first() else {
+                continue;
+            };
+            let place = *place;
+            let serves = served.iter().map(|(_, delivery, _)| *delivery).collect();
+            self.insert(
+                needed,
+                Held {
+                    operation,
+                    places,
+                    serves,
+                    place,
+                },
+            );
+        }
+        outcome
+    }
+
+    /// Record how many operations of `wanted` have no room.
+    fn withhold(&self, order: &Order, wanted: &[Wanted]) {
+        let withheld = wanted
+            .iter()
+            .flat_map(|wanted| {
+                wanted
+                    .operations
+                    .iter()
+                    .map(move |tx_id| (wanted.source.clone(), *tx_id))
+            })
+            .filter(|needed| !self.lock().operations.contains_key(needed))
+            .filter(|(source, tx_id)| !self.has_room(order.first(source, &[*tx_id])))
+            .count();
+        self.lock().withheld = withheld;
+    }
+
+    /// Hold `bytes` as an operation of the source frame `(filter,
+    /// frame_number)`.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, filter: &[u8], frame_number: u64, bytes: &[u8]) {
+        let tx_id = quil_execution::token_intrinsic::global_commit_tx_id(bytes);
+        self.insert(
+            ((filter.to_vec(), frame_number), tx_id),
+            Held {
+                operation: (
+                    u32::from_be_bytes(bytes[..4].try_into().unwrap()),
+                    bytes.to_vec(),
+                ),
+                places: Vec::new(),
+                serves: Vec::new(),
+                place: Place::default(),
+            },
+        );
+    }
+}
 
 /// A source frame to fetch, and the operations a copy must hold to be of use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +416,8 @@ pub(crate) struct Head {
 pub(crate) struct Backlog {
     /// The source frames to fetch, in delivery order.
     pub(crate) wanted: Vec<Wanted>,
+    /// What it was read from.
+    census: Arc<DeliveryCensus>,
     /// Committed outputs and escrows not taken yet.
     pub(crate) pending: u64,
     /// Owned blocks read.
@@ -136,12 +440,12 @@ pub(crate) struct Backlog {
 type BacklogShape = (bool, usize, bool, usize, Option<(u64, u64, Wait)>);
 
 impl Backlog {
-    /// The backlog `census` shows, given what this node holds: `held(filter,
-    /// frame number)` is the canonical frame this node stores there. `own` is
-    /// the shard's filter: its own frames are never asked for again.
+    /// The backlog `census` shows, given what this node holds: the operations
+    /// `fetched` earlier, and `held(filter, frame number)`, the canonical
+    /// frame this node stores there.
     pub(crate) fn of(
-        own: &[u8],
-        census: &DeliveryCensus,
+        census: DeliveryCensus,
+        fetched: &FetchedOperations,
         held: impl Fn(&[u8], u64) -> Option<AppShardFrame>,
     ) -> Self {
         let mut backlog = Backlog {
@@ -157,6 +461,10 @@ impl Backlog {
         let mut frames: HashMap<Source, Option<HashSet<[u8; 32]>>> = HashMap::new();
         let mut waiting = BTreeSet::new();
         for item in &census.items {
+            let needed = (item.source.clone(), item.tx_id);
+            if fetched.serves(&needed, &(item.escrow, item.address)) {
+                continue;
+            }
             let operations = frames.entry(item.source.clone()).or_insert_with(|| {
                 held(&item.source.0, item.source.1).map(|frame| operation_ids(&frame))
             });
@@ -172,10 +480,6 @@ impl Backlog {
                     source: Some(item.source.clone()),
                     wait,
                 });
-            }
-            // A frame of this shard's own chain is never replaced.
-            if wait == Wait::HeldWithoutOperation && item.source.0 == own {
-                continue;
             }
             match backlog
                 .wanted
@@ -200,6 +504,7 @@ impl Backlog {
             }
         }
         backlog.waiting = waiting.len() + census.missing_records.len();
+        backlog.census = Arc::new(census);
         backlog
     }
 
@@ -227,6 +532,11 @@ impl Backlog {
 
 /// The ids of the token operations `frame` holds.
 fn operation_ids(frame: &AppShardFrame) -> HashSet<[u8; 32]> {
+    token_operations(frame).into_keys().collect()
+}
+
+/// The token operations `frame` holds, by their ids.
+fn token_operations(frame: &AppShardFrame) -> HashMap<[u8; 32], &[u8]> {
     frame
         .requests
         .iter()
@@ -235,8 +545,9 @@ fn operation_ids(frame: &AppShardFrame) -> HashSet<[u8; 32]> {
             quil_types::proto::global::message_request::Request::TokenOperation(op)
                 if op.canonical_bytes.len() >= 4 =>
             {
-                Some(quil_execution::token_intrinsic::global_commit_tx_id(
-                    &op.canonical_bytes,
+                Some((
+                    quil_execution::token_intrinsic::global_commit_tx_id(&op.canonical_bytes),
+                    op.canonical_bytes.as_slice(),
                 ))
             }
             _ => None,
@@ -245,7 +556,7 @@ fn operation_ids(frame: &AppShardFrame) -> HashSet<[u8; 32]> {
 }
 
 /// The token operation `tx_id` in `frame`: its type prefix and bytes.
-pub(crate) fn frame_operation(frame: &AppShardFrame, tx_id: &[u8; 32]) -> Option<(u32, Vec<u8>)> {
+fn frame_operation(frame: &AppShardFrame, tx_id: &[u8; 32]) -> Option<(u32, Vec<u8>)> {
     frame
         .requests
         .iter()
@@ -312,19 +623,35 @@ struct Waiting {
 
 type Unobtained = Arc<Mutex<HashMap<Source, Waiting>>>;
 
-/// Why a fetched frame was not stored.
-enum Unstored {
+/// Why a fetched frame is of no use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
     /// The frame is another than the one asked for.
     NotRequested,
     /// The frame lacks an operation it was fetched for.
     LacksOperation,
-    /// The store failed.
-    Failed,
+    /// An operation it was fetched for does not place what is delivered.
+    PlacesNothing,
 }
+
+impl Refused {
+    fn reason(self) -> &'static str {
+        match self {
+            Refused::NotRequested => "an archive returned another frame",
+            Refused::LacksOperation => "an archive returned the frame without the operation",
+            Refused::PlacesNothing => "the operation does not create the output to deliver",
+        }
+    }
+}
+
+/// An operation taken from a fetched frame: its id, itself and what it can
+/// place.
+type Taken = ([u8; 32], Operation, Vec<Placed>);
 
 /// One engine's delivery source fetches; see the module docs.
 pub(crate) struct DeliverySources {
     unobtained: Unobtained,
+    operations: FetchedOperations,
     sweep: Option<tokio::task::JoinHandle<()>>,
     /// The sweeps' reads, on their way to the select loop.
     collected_tx: mpsc::UnboundedSender<Collected>,
@@ -334,6 +661,7 @@ pub(crate) struct DeliverySources {
     outage: Outage,
     slow_reads: Outage,
     failed_reads: Outage,
+    full: Outage,
     /// The latest backlog line's shape and time.
     logged: Option<(BacklogShape, Instant)>,
 }
@@ -343,6 +671,7 @@ impl Default for DeliverySources {
         let (collected_tx, collected_rx) = mpsc::unbounded_channel();
         Self {
             unobtained: Unobtained::default(),
+            operations: FetchedOperations::default(),
             sweep: None,
             collected_tx,
             collected_rx,
@@ -350,6 +679,7 @@ impl Default for DeliverySources {
             outage: Outage::begin_after(REPORT_AFTER_SWEEPS),
             slow_reads: Outage::default(),
             failed_reads: Outage::begin_after(REPORT_AFTER_SWEEPS),
+            full: Outage::default(),
             logged: None,
         }
     }
@@ -366,15 +696,16 @@ impl Drop for DeliverySources {
 impl DeliverySources {
     /// Report what earlier sweeps read for the shard `filter`, then start a
     /// sweep: `collect` reads the shard's pending deliveries and the source
-    /// frames this node lacks, and the due ones are fetched into
-    /// `clock_store`. Waits for neither the store nor the network; nothing
-    /// starts while an earlier sweep still runs.
+    /// frames this node lacks, and the operations of the due ones that place
+    /// what is delivered (`delivers`) are fetched into
+    /// [`Self::operations`]. Waits for neither the store nor the network;
+    /// nothing starts while an earlier sweep still runs.
     pub(crate) fn sweep(
         &mut self,
         filter: &[u8],
         collect: Collect,
         fetch: DeliveryFrameSource,
-        clock_store: Arc<dyn ClockStore>,
+        delivers: Delivers,
     ) {
         let now = Instant::now();
         while let Ok(collected) = self.collected_rx.try_recv() {
@@ -397,6 +728,7 @@ impl DeliverySources {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             report(&mut self.outage, filter, missing, &unobtained, now);
         }
+        observe_full(&mut self.full, filter, &self.operations, now);
         if self
             .sweep
             .as_ref()
@@ -409,11 +741,17 @@ impl DeliverySources {
             run_sweep(
                 collect,
                 fetch,
-                clock_store,
+                delivers,
+                self.operations.clone(),
                 self.unobtained.clone(),
                 self.collected_tx.clone(),
             ),
         )));
+    }
+
+    /// The operations the sweeps fetched.
+    pub(crate) fn operations(&self) -> FetchedOperations {
+        self.operations.clone()
     }
 
     /// Log the shard's delivery backlog: when what waits changes (at most
@@ -581,12 +919,37 @@ fn observe_failed_read(failed: &mut Outage, filter: &[u8], error: Option<&String
     }
 }
 
+/// Log the start, bounded repeats and end of a full holder: while the
+/// earliest deliveries' operations fill it, the later ones are not fetched.
+fn observe_full(full: &mut Outage, filter: &[u8], operations: &FetchedOperations, now: Instant) {
+    let (held_bytes, cap, withheld) = {
+        let fetched = operations.lock();
+        (fetched.bytes, fetched.cap, fetched.withheld)
+    };
+    match full.observe(now.into_std(), withheld == 0) {
+        Some(OutageEvent::Began) => warn!(
+            filter = %hex::encode(filter), held_bytes, cap, operations_wanted = withheld,
+            scope = "local", action = "wait",
+            "no more operations fit in memory for this shard's deliveries; the deliveries that need \
+             another one wait until earlier deliveries land and make room"),
+        Some(OutageEvent::Continues { secs, .. }) => warn!(
+            filter = %hex::encode(filter), held_bytes, cap, operations_wanted = withheld, secs,
+            scope = "local", action = "wait",
+            "deliveries of this shard still wait for earlier ones to land and make room in memory"),
+        Some(OutageEvent::Ended { secs, .. }) => info!(
+            filter = %hex::encode(filter), held_bytes, cap, secs,
+            "the operations this shard's deliveries need fit in memory again"),
+        None => {}
+    }
+}
+
 /// One sweep: `collect` on a blocking thread, its outcome to the select loop
-/// over `collected`, then the fetch of the due frames.
+/// over `collected`, then the fetch of the due frames' operations.
 async fn run_sweep(
     collect: Collect,
     fetch: DeliveryFrameSource,
-    clock_store: Arc<dyn ClockStore>,
+    delivers: Delivers,
+    fetched: FetchedOperations,
     unobtained: Unobtained,
     collected: mpsc::UnboundedSender<Collected>,
 ) {
@@ -618,85 +981,77 @@ async fn run_sweep(
         pending,
         blocks,
     };
-    let due: Vec<Wanted> = match &backlog {
-        Ok(backlog) => {
-            let now = Instant::now();
-            let mut unobtained = unobtained
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A source no longer missing was delivered or obtained.
-            unobtained
-                .retain(|source, _| backlog.wanted.iter().any(|wanted| wanted.source == *source));
-            backlog
-                .wanted
-                .iter()
-                .filter(|wanted| {
-                    unobtained
-                        .get(&wanted.source)
-                        .is_none_or(|waiting| waiting.retry_at <= now)
-                })
-                .cloned()
-                .collect()
-        }
-        Err(_) => Vec::new(),
+    // A failed read says nothing of what is pending: what is held stays.
+    let Ok(read_backlog) = &backlog else {
+        let _ = collected.send(Collected { backlog, read });
+        return;
     };
+    let order = Order::of(&read_backlog.census);
+    fetched.settle(&order);
+    let wanted = read_backlog.wanted.clone();
     let _ = collected.send(Collected { backlog, read });
-    fetch_due(due, fetch, clock_store, unobtained).await;
+    let due: Vec<Wanted> = {
+        let now = Instant::now();
+        let mut unobtained = unobtained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A source no longer missing was delivered or obtained.
+        unobtained.retain(|source, _| wanted.iter().any(|wanted| wanted.source == *source));
+        wanted
+            .iter()
+            .filter(|wanted| {
+                unobtained
+                    .get(&wanted.source)
+                    .is_none_or(|waiting| waiting.retry_at <= now)
+            })
+            .cloned()
+            .collect()
+    };
+    fetch_due(due, fetch, delivers, &order, &fetched, unobtained).await;
+    fetched.withhold(&order, &wanted);
 }
 
-/// Fetch `due` in order, each within [`FETCH_DEADLINE`], storing what
-/// arrives holding the operations it was fetched for (on a blocking thread)
-/// and scheduling the retry of what does not.
+/// Fetch `due` in order, each within [`FETCH_DEADLINE`], holding the
+/// operations it was fetched for (read on a blocking thread) and scheduling
+/// the retry of what arrives without them. Ends at the first that has no
+/// room.
 async fn fetch_due(
     due: Vec<Wanted>,
     fetch: DeliveryFrameSource,
-    clock_store: Arc<dyn ClockStore>,
+    delivers: Delivers,
+    order: &Order,
+    fetched: &FetchedOperations,
     unobtained: Unobtained,
 ) {
-    for Wanted {
-        source: (filter, frame_number),
-        operations,
-    } in due
-    {
-        let fetched = tokio::time::timeout(FETCH_DEADLINE, fetch(filter.clone(), frame_number))
+    for Wanted { source, operations } in due {
+        // The sources after it are later in delivery order too.
+        if !fetched.has_room(order.first(&source, &operations)) {
+            break;
+        }
+        let answer = tokio::time::timeout(FETCH_DEADLINE, fetch(source.0.clone(), source.1))
             .await
             .ok()
             .flatten();
-        let outcome = match fetched {
+        let mut refusal = None;
+        let outcome = match answer {
             Some(frame) => {
-                let (clock_store, source_filter) = (clock_store.clone(), filter.clone());
-                let stored = tokio::task::spawn_blocking(move || {
-                    store(
-                        clock_store.as_ref(),
-                        &source_filter,
-                        frame_number,
-                        &operations,
-                        &frame,
-                    )
+                let answered = frame.header.as_ref().map_or((Vec::new(), 0), |header| {
+                    let logged = header.address.len().min(LOGGED_FILTER_BYTES);
+                    (header.address[..logged].to_vec(), header.frame_number)
+                });
+                let (delivers, asked) = (delivers.clone(), source.clone());
+                let taken = tokio::task::spawn_blocking(move || {
+                    operations_of(&asked, &operations, &frame, &delivers)
                 })
-                .await
-                .unwrap_or(Err(Unstored::Failed));
-                match stored {
-                    Ok(()) => Ok(()),
-                    Err(Unstored::NotRequested) => {
-                        warn!(
-                            filter = hex::encode(&filter),
-                            frame = frame_number,
-                            "delivery source frame is not the one requested"
-                        );
-                        Err("an archive returned another frame")
-                    }
-                    Err(Unstored::LacksOperation) => {
-                        Err("an archive returned the frame without the operation")
-                    }
-                    Err(Unstored::Failed) => {
-                        warn!(
-                            filter = hex::encode(&filter),
-                            frame = frame_number,
-                            "storing a delivery's source frame failed"
-                        );
-                        Err("storing it failed")
-                    }
+                .await;
+                match taken {
+                    Ok(taken) => taken
+                        .and_then(|taken| fetched.hold(order, &source, taken))
+                        .map_err(|refused| {
+                            refusal = Some(answered);
+                            refused.reason()
+                        }),
+                    Err(_) => Err("reading it failed"),
                 }
             }
             None => Err("no archive returned it in time"),
@@ -705,13 +1060,13 @@ async fn fetch_due(
         let mut unobtained = unobtained
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let source = (filter, frame_number);
+        let (source_filter, source_frame) = (hex::encode(&source.0), source.1);
         match outcome {
             Ok(()) => {
                 let earlier = unobtained.remove(&source);
                 info!(
-                    filter = hex::encode(&source.0),
-                    frame = frame_number,
+                    filter = source_filter,
+                    frame = source_frame,
                     failures = earlier.as_ref().map_or(0, |waiting| waiting.failures),
                     waited_secs =
                         earlier.map_or(0, |waiting| now.duration_since(waiting.since).as_secs()),
@@ -727,7 +1082,20 @@ async fn fetch_due(
                 });
                 waiting.failures += 1;
                 waiting.failure = failure;
-                waiting.retry_at = now + retry_after(waiting.failures);
+                let failures = waiting.failures;
+                let retry = retry_after(failures);
+                waiting.retry_at = now + retry;
+                drop(unobtained);
+                // One line per doubling of the failures.
+                if let (Some((answered_filter, answered_frame)), true) =
+                    (refusal, failures.is_power_of_two())
+                {
+                    warn!(
+                        source_filter = %source_filter, source_frame, reason = failure,
+                        answered_filter = %hex::encode(answered_filter), answered_frame, failures,
+                        retry_secs = retry.as_secs(), scope = "network", action = "none",
+                        "refused an archive's copy of a delivery's source frame; asking again");
+                }
             }
         }
     }
@@ -740,44 +1108,29 @@ fn retry_after(failures: u32) -> Duration {
         .min(MAX_RETRY)
 }
 
-/// Store `frame`, fetched as frame `frame_number` of `filter` for
-/// `operations`, unless it is another frame, lacks one of them, or the store
-/// fails. Blocks; does not log.
-fn store(
-    clock_store: &dyn ClockStore,
-    filter: &[u8],
-    frame_number: u64,
-    operations: &[[u8; 32]],
+/// The operations `wanted` of `frame`, fetched as the source frame `source`,
+/// with what each can place, unless it is another frame or lacks one of them.
+/// Blocks; does not log.
+fn operations_of(
+    source: &Source,
+    wanted: &[[u8; 32]],
     frame: &AppShardFrame,
-) -> Result<(), Unstored> {
-    let Some(header) = frame.header.as_ref() else {
-        return Err(Unstored::NotRequested);
-    };
-    if header.address != filter || header.frame_number != frame_number {
-        return Err(Unstored::NotRequested);
+    delivers: &Delivers,
+) -> Result<Vec<Taken>, Refused> {
+    let header = frame.header.as_ref().ok_or(Refused::NotRequested)?;
+    if header.address != source.0 || header.frame_number != source.1 {
+        return Err(Refused::NotRequested);
     }
-    let held = operation_ids(frame);
-    if !operations.iter().all(|operation| held.contains(operation)) {
-        return Err(Unstored::LacksOperation);
-    }
-    let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output)
-        .map(|hash| hash.to_vec())
-        .unwrap_or_default();
-    clock_store
-        .new_transaction(false)
-        .ok()
-        .and_then(|txn| {
-            clock_store
-                .stage_shard_clock_frame(&selector, frame, txn.as_ref())
-                .ok()?;
-            txn.commit().ok()?;
-            let txn = clock_store.new_transaction(false).ok()?;
-            clock_store
-                .commit_shard_clock_frame(filter, frame_number, &selector, txn.as_ref(), true)
-                .ok()?;
-            txn.commit().ok()
+    let operations = token_operations(frame);
+    wanted
+        .iter()
+        .map(|tx_id| {
+            let bytes = *operations.get(tx_id).ok_or(Refused::LacksOperation)?;
+            let prefix = bytes.first_chunk().ok_or(Refused::LacksOperation)?;
+            let tp = u32::from_be_bytes(*prefix);
+            Ok((*tx_id, (tp, bytes.to_vec()), delivers(source, tp, bytes)))
         })
-        .ok_or(Unstored::Failed)
+        .collect()
 }
 
 #[cfg(test)]
@@ -873,7 +1226,110 @@ mod tests {
             block,
             seq,
             escrow: false,
+            address: address(operation),
         }
+    }
+
+    /// What `operation` places in these tests.
+    fn address(operation: &[u8]) -> [u8; 32] {
+        quil_execution::token_intrinsic::global_commit_tx_id(operation)
+    }
+
+    /// Every operation places its [`address`].
+    fn delivering() -> Delivers {
+        Arc::new(|_, _, operation| vec![(false, address(operation))])
+    }
+
+    /// A read listing `items`, of blocks whose next items are `next`.
+    fn listing(items: &[DeliveryItem], next: &[(u64, u64)]) -> DeliveryCensus {
+        DeliveryCensus {
+            items: items.to_vec(),
+            pending: items.len() as u64,
+            next: next
+                .iter()
+                .map(|(block, seq)| (false, *block, *seq))
+                .collect(),
+            ..DeliveryCensus::default()
+        }
+    }
+
+    /// One engine tick whose read finds `census`, given what `sources` and
+    /// `clock` hold, then the wait for the next tick.
+    async fn read(
+        sources: &mut DeliverySources,
+        census: &DeliveryCensus,
+        fetch: &DeliveryFrameSource,
+        delivers: Delivers,
+        clock: &Arc<dyn ClockStore>,
+    ) {
+        let (census, fetched, clock) = (census.clone(), sources.operations(), clock.clone());
+        let collect: Collect = Box::new(move || {
+            Ok(Backlog::of(census, &fetched, |filter, number| {
+                clock.get_shard_clock_frame(filter, number, false).ok()
+            }))
+        });
+        sources.sweep(&FILTER, collect, fetch.clone(), delivers);
+        tokio::time::sleep(TICK).await;
+    }
+
+    /// The numbers of the frames asked for, in order.
+    type Asked = Arc<Mutex<Vec<u64>>>;
+
+    /// A source serving `SOURCE`'s `frames`, noting what it is asked for.
+    fn serving(asked: &Asked, frames: Vec<AppShardFrame>) -> DeliveryFrameSource {
+        let asked = asked.clone();
+        Arc::new(move |_, number| {
+            asked.lock().unwrap().push(number);
+            let frame = frames
+                .iter()
+                .find(|frame| frame.header.as_ref().unwrap().frame_number == number)
+                .cloned();
+            Box::pin(async move { frame })
+        })
+    }
+
+    /// Whether the leader can read `operation` of `SOURCE`'s frame `number`
+    /// with nothing but the fetched operations.
+    fn fetched(sources: &DeliverySources, number: u64, operation: &[u8]) -> bool {
+        let needed = ((SOURCE.to_vec(), number), address(operation));
+        sources
+            .operations
+            .serves(&needed, &(false, address(operation)))
+    }
+
+    /// `frame_with(filter, number, [OPERATION])` with a history of the
+    /// archive's own making.
+    fn forged(filter: &[u8], number: u64) -> AppShardFrame {
+        let mut frame = frame_with(filter, number, &[OPERATION]);
+        let header = frame.header.as_mut().unwrap();
+        header.output = vec![9; 64];
+        header.global_frame_number = 999_999;
+        header.fee_multiplier_vote = 12_345;
+        frame
+    }
+
+    /// A fetched frame of `filter` leaves the frame store as it was, and its
+    /// operation reaches the leader.
+    async fn a_fetch_stores_no_frame(filter: [u8; 35]) {
+        let (_directory, _db, clock) = clock();
+        let census = listing(
+            &[item((filter.to_vec(), 7), 300, 4, OPERATION)],
+            &[(300, 4)],
+        );
+        let fetch = source(Arc::new(AtomicUsize::new(0)), Some(forged(&filter, 7)));
+        let mut sources = DeliverySources::default();
+        read(&mut sources, &census, &fetch, delivering(), &clock).await;
+        assert!(
+            clock.get_shard_clock_frame(&filter, 7, false).is_err(),
+            "an archive's frame became the shard's stored frame"
+        );
+        assert_eq!(
+            sources
+                .operations()
+                .operation(clock.as_ref(), &filter, 7, &address(OPERATION)),
+            Some((0x0512, OPERATION.to_vec())),
+            "the fetched operation does not reach the leader"
+        );
     }
 
     use quil_execution::manager::DeliveryItem;
@@ -881,8 +1337,8 @@ mod tests {
     /// A source frame this node holds without the operation a delivery needs
     /// (before this fix its block's outputs waited for good, and nothing was
     /// fetched or logged) is asked for again, and names the block's wait; a
-    /// held frame with it needs nothing; one of the shard's own chain is never
-    /// replaced.
+    /// held frame with it needs nothing; one of the shard's own chain is asked
+    /// for like another's, since nothing fetched replaces it.
     #[test]
     fn a_held_frame_without_the_operation_is_fetched_again() {
         let census = DeliveryCensus {
@@ -901,15 +1357,15 @@ mod tests {
             9 => Some(frame_with(filter, number, &[])),
             _ => None,
         };
-        let backlog = Backlog::of(&FILTER, &census, held);
+        let nothing = FetchedOperations::default();
+        let backlog = Backlog::of(census.clone(), &nothing, held);
+        let wanted = |filter: [u8; 35], number| Wanted {
+            source: (filter.to_vec(), number),
+            operations: vec![address(OPERATION)],
+        };
         assert_eq!(
             backlog.wanted,
-            vec![Wanted {
-                source: (SOURCE.to_vec(), 7),
-                operations: vec![quil_execution::token_intrinsic::global_commit_tx_id(
-                    OPERATION
-                )],
-            }],
+            vec![wanted(SOURCE, 7), wanted(FILTER, 9)],
             "the held copy without the operation is not fetched again: block 300's outputs stay \
              stranded"
         );
@@ -924,60 +1380,448 @@ mod tests {
             })
         );
         // A frame not held is wanted, as before.
-        let backlog = Backlog::of(&FILTER, &census, |_: &[u8], _| None);
+        let backlog = Backlog::of(census, &nothing, |_: &[u8], _| None);
         assert_eq!(backlog.wanted.len(), 3, "{backlog:?}");
         assert_eq!(backlog.head.map(|head| head.wait), Some(Wait::NotHeld));
     }
 
-    /// A fetched copy without the operation it was fetched for is not stored,
-    /// and is asked for again after the backoff; a copy with it is stored.
+    /// A fetched copy that is another frame, or lacks the operation, or holds
+    /// it altered, leaves nothing held, is reported with the reason, and is
+    /// asked for again after the backoff.
     #[tokio::test(start_paused = true)]
-    async fn a_fetched_frame_without_the_operation_is_not_stored() {
-        let (_directory, _db, clock) = clock();
-        let wanted = Backlog {
-            wanted: vec![Wanted {
-                source: (SOURCE.to_vec(), 7),
-                operations: vec![quil_execution::token_intrinsic::global_commit_tx_id(
-                    OPERATION,
-                )],
-            }],
-            ..Backlog::default()
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let bodiless = source(calls.clone(), Some(frame(&SOURCE, 7)));
-        let mut sources = DeliverySources::default();
-        for _ in 0..3 {
-            let wanted = wanted.clone();
-            sources.sweep(
-                &FILTER,
-                Box::new(move || Ok(wanted)),
-                bodiless.clone(),
-                clock.clone(),
+    async fn a_useless_copy_of_a_source_frame_is_refused() {
+        let mut altered = OPERATION.to_vec();
+        altered[6] ^= 1;
+        let another = "an archive returned another frame";
+        let lacking = "an archive returned the frame without the operation";
+        for (case, answer, reason) in [
+            (
+                "wrong shard",
+                frame_with(&[0x33; 35], 7, &[OPERATION]),
+                another,
+            ),
+            (
+                "wrong number",
+                frame_with(&SOURCE, 8, &[OPERATION]),
+                another,
+            ),
+            ("operation absent", frame(&SOURCE, 7), lacking),
+            (
+                "operation altered",
+                frame_with(&SOURCE, 7, &[&altered]),
+                lacking,
+            ),
+        ] {
+            let logs = CapturedLogs::default();
+            let _logging = logs.install();
+            let (_directory, _db, clock) = clock();
+            let needed = item((SOURCE.to_vec(), 7), 300, 4, OPERATION);
+            let census = listing(&[needed], &[(300, 4)]);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fetch = source(calls.clone(), Some(answer));
+            // Whatever is taken is what the delivery places, so only the
+            // frame's own checks can refuse it.
+            let delivers: Delivers = Arc::new(|_, _, _| vec![(false, address(OPERATION))]);
+            let mut sources = DeliverySources::default();
+            // Asked at 0, 20 and 60 s.
+            for _ in 0..7 {
+                read(&mut sources, &census, &fetch, delivers.clone(), &clock).await;
+            }
+            assert!(
+                sources.operations.lock().operations.is_empty(),
+                "{case}: an operation of a useless copy is held"
             );
-            tokio::time::sleep(TICK).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 3, "{case}: retries");
+            // The first and the second failure, not the third.
+            let lines = logs.lines_with("refused an archive's copy");
+            assert_eq!(lines.len(), 2, "{case}: {lines:?}");
+            for field in [
+                format!("reason=\"{reason}\"").as_str(),
+                format!("source_filter={}", hex::encode(SOURCE)).as_str(),
+                "source_frame=7",
+                "failures=1",
+                "retry_secs=20",
+            ] {
+                assert!(lines[0].contains(field), "{case}: {field}: {}", lines[0]);
+            }
+        }
+    }
+
+    /// A frame fetched for this shard's own deliveries is not the shard's
+    /// history: nothing vouches for its header.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetched_own_frame_does_not_become_shard_history() {
+        a_fetch_stores_no_frame(FILTER).await;
+    }
+
+    /// Nor is a frame of another shard.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetched_frame_of_another_shard_does_not_become_history() {
+        a_fetch_stores_no_frame(SOURCE).await;
+    }
+
+    /// The shard finalizes the source frame while an archive's copy of it is
+    /// on its way: the finalized one stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_finalized_during_the_fetch_is_kept() {
+        let (_directory, _db, clock) = clock();
+        let finalized = frame_with(&FILTER, 7, &[OPERATION]);
+        let census = listing(
+            &[item((FILTER.to_vec(), 7), 300, 4, OPERATION)],
+            &[(300, 4)],
+        );
+        let fetch: DeliveryFrameSource = {
+            let (clock, finalized) = (clock.clone(), finalized.clone());
+            Arc::new(move |filter, number| {
+                finalize(clock.as_ref(), &finalized);
+                Box::pin(async move { Some(forged(&filter, number)) })
+            })
+        };
+        let mut sources = DeliverySources::default();
+        read(&mut sources, &census, &fetch, delivering(), &clock).await;
+        assert_eq!(
+            clock
+                .get_shard_clock_frame(&FILTER, 7, false)
+                .unwrap()
+                .header,
+            finalized.header,
+            "an archive's frame replaced the finalized one"
+        );
+    }
+
+    /// Store `frame` as its shard's finalized frame.
+    fn finalize(clock: &dyn ClockStore, frame: &AppShardFrame) {
+        let header = frame.header.as_ref().unwrap();
+        let selector = [header.output[0]; 32];
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .stage_shard_clock_frame(&selector, frame, txn.as_ref())
+            .unwrap();
+        txn.commit().unwrap();
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .commit_shard_clock_frame(
+                &header.address,
+                header.frame_number,
+                &selector,
+                txn.as_ref(),
+                false,
+            )
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// A held operation is what its delivery needs: nothing waits for it, and
+    /// its source is not asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetched_operation_is_not_fetched_again() {
+        let (_directory, _db, clock) = clock();
+        let asked = Asked::default();
+        let fetch = serving(&asked, vec![frame_with(&SOURCE, 7, &[OPERATION])]);
+        let census = listing(
+            &[item((SOURCE.to_vec(), 7), 300, 4, OPERATION)],
+            &[(300, 4)],
+        );
+        let mut sources = DeliverySources::default();
+        for _ in 0..4 {
+            read(&mut sources, &census, &fetch, delivering(), &clock).await;
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![7],
+            "the source of a held operation is asked for again"
+        );
+        let backlog = Backlog::of(census, &sources.operations(), |_: &[u8], _| None);
+        assert!(backlog.wanted.is_empty(), "{backlog:?}");
+        assert_eq!((backlog.waiting, backlog.head), (0, None));
+        assert_eq!(
+            sources
+                .operations()
+                .operation(clock.as_ref(), &SOURCE, 7, &address(OPERATION)),
+            Some((0x0512, OPERATION.to_vec()))
+        );
+    }
+
+    /// An operation is dropped once its delivery is taken, not when a read
+    /// fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_delivered_operation_is_dropped() {
+        let (_directory, _db, clock) = clock();
+        let asked = Asked::default();
+        let fetch = serving(&asked, vec![frame_with(&SOURCE, 7, &[OPERATION])]);
+        let census = listing(
+            &[item((SOURCE.to_vec(), 7), 300, 4, OPERATION)],
+            &[(300, 4)],
+        );
+        let mut sources = DeliverySources::default();
+        read(&mut sources, &census, &fetch, delivering(), &clock).await;
+        let unread: Collect = Box::new(|| Err("coin root: invalid history record".into()));
+        sources.sweep(&FILTER, unread, fetch.clone(), delivering());
+        tokio::time::sleep(TICK).await;
+        assert!(
+            fetched(&sources, 7, OPERATION),
+            "a failed read dropped a pending delivery's operation"
+        );
+        // Taken: the block's next item is another.
+        let taken = listing(&[], &[(300, 5)]);
+        read(&mut sources, &taken, &fetch, delivering(), &clock).await;
+        assert!(
+            !fetched(&sources, 7, OPERATION),
+            "a delivered operation is still held"
+        );
+        assert_eq!(sources.operations.lock().bytes, 0);
+    }
+
+    /// A read that leaves out a delivery still pending (its list is capped)
+    /// does not drop its operation, so listed again it is not fetched again.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_operation_left_out_of_a_listing_is_kept() {
+        let (_directory, _db, clock) = clock();
+        let asked = Asked::default();
+        let fetch = serving(&asked, vec![frame_with(&SOURCE, 7, &[OPERATION])]);
+        let listed = listing(
+            &[item((SOURCE.to_vec(), 7), 300, 4, OPERATION)],
+            &[(300, 2)],
+        );
+        let unlisted = listing(&[], &[(300, 2)]);
+        let mut sources = DeliverySources::default();
+        for census in [&listed, &unlisted, &listed] {
+            read(&mut sources, census, &fetch, delivering(), &clock).await;
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![7],
+            "a pending operation left out of one listing is fetched again"
+        );
+    }
+
+    /// Operations of eight bytes each, so a cap counts them.
+    fn eight_bytes(n: u8) -> [u8; 8] {
+        [0, 0, 5, 18, n, n, n, n]
+    }
+
+    /// A full holder keeps the earliest deliveries' operations: an earlier
+    /// one takes the place of the latest once it is here, not before; a later
+    /// one is not even fetched; and one a listing left out goes first.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_holder_keeps_the_earliest_deliveries() {
+        let (_directory, _db, clock) = clock();
+        let ops: Vec<[u8; 8]> = (0..10).map(eight_bytes).collect();
+        let needs = |n: u8| {
+            let number = u64::from(n);
+            item((SOURCE.to_vec(), number), 300 + number, 0, &ops[n as usize])
+        };
+        let next: Vec<(u64, u64)> = (300..310).map(|block| (block, 0)).collect();
+        let asked = Asked::default();
+        let frames = |numbers: &[u8]| {
+            let served = numbers
+                .iter()
+                .map(|n| frame_with(&SOURCE, (*n).into(), &[&ops[*n as usize]]))
+                .collect();
+            serving(&asked, served)
+        };
+        let held = |sources: &DeliverySources| -> Vec<u8> {
+            (0..10)
+                .filter(|n| fetched(sources, (*n).into(), &ops[*n as usize]))
+                .collect()
+        };
+        let mut sources = DeliverySources::default();
+        // Room for two.
+        sources.operations.lock().cap = 16;
+        let later = listing(&[needs(7), needs(8)], &next);
+        read(&mut sources, &later, &frames(&[7, 8]), delivering(), &clock).await;
+        assert_eq!(held(&sources), [7, 8]);
+        // No archive serves the earlier one yet: nothing makes room for it.
+        let earlier = listing(&[needs(6), needs(7), needs(8)], &next);
+        read(&mut sources, &earlier, &frames(&[]), delivering(), &clock).await;
+        assert_eq!(
+            held(&sources),
+            [7, 8],
+            "a failed fetch dropped an operation"
+        );
+        tokio::time::sleep(FIRST_RETRY).await;
+        let all = frames(&[5, 6, 7, 8, 9]);
+        read(&mut sources, &earlier, &all, delivering(), &clock).await;
+        assert_eq!(
+            held(&sources),
+            [6, 7],
+            "a full holder does not keep the earliest deliveries"
+        );
+        // The later one is wanted again, and not asked for while it is full.
+        for _ in 0..6 {
+            read(&mut sources, &earlier, &all, delivering(), &clock).await;
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [7, 8, 6, 6],
+            "a source without room is fetched"
+        );
+        // 6 is pending but left out: it goes for a listed one, though later.
+        let without = listing(&[needs(7), needs(9)], &next);
+        read(&mut sources, &without, &all, delivering(), &clock).await;
+        assert_eq!(
+            held(&sources),
+            [7, 9],
+            "a listed delivery waits for one left out of the listing"
+        );
+        assert_eq!(sources.operations.lock().bytes, 16);
+    }
+
+    /// The earliest operation overshot the cap: the next one of its frame has
+    /// no room even in place of the latest, so the latest stays, and the
+    /// frame is not fetched for it again.
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_without_room_displaces_none() {
+        let (_directory, _db, clock) = clock();
+        let large = [eight_bytes(5), [5; 8], [5; 8]].concat();
+        let (next_one, latest) = (eight_bytes(6), eight_bytes(8));
+        let needs = |number: u64, block, op: &[u8]| item((SOURCE.to_vec(), number), block, 0, op);
+        let next = [(305, 0), (306, 0), (308, 0)];
+        let asked = Asked::default();
+        let frames = serving(
+            &asked,
+            vec![
+                frame_with(&SOURCE, 5, &[&large, &next_one]),
+                frame_with(&SOURCE, 8, &[&latest]),
+            ],
+        );
+        let mut sources = DeliverySources::default();
+        sources.operations.lock().cap = 16;
+        let later = listing(&[needs(8, 308, &latest)], &next);
+        read(&mut sources, &later, &frames, delivering(), &clock).await;
+        let all = listing(
+            &[
+                needs(5, 305, &large),
+                needs(5, 306, &next_one),
+                needs(8, 308, &latest),
+            ],
+            &next,
+        );
+        read(&mut sources, &all, &frames, delivering(), &clock).await;
+        assert!(fetched(&sources, 5, &large), "setup: the large one is held");
+        assert!(
+            !fetched(&sources, 5, &next_one),
+            "setup: the next one has no room"
+        );
+        assert!(
+            fetched(&sources, 8, &latest),
+            "an operation was dropped for one that is not held"
+        );
+        assert_eq!(sources.operations.lock().bytes, 32);
+        for _ in 0..6 {
+            read(&mut sources, &all, &frames, delivering(), &clock).await;
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [8, 5],
+            "a source is fetched again for an operation without room"
+        );
+    }
+
+    /// A full holder says so once, with its size and what waits, and once
+    /// when all that is wanted fits.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_holder_is_reported_at_its_start_and_end() {
+        let logs = CapturedLogs::default();
+        let _logging = logs.install();
+        let (_directory, _db, clock) = clock();
+        let (first, second) = (eight_bytes(7), eight_bytes(8));
+        let items = [
+            item((SOURCE.to_vec(), 7), 300, 0, &first),
+            item((SOURCE.to_vec(), 8), 301, 0, &second),
+        ];
+        let served = vec![
+            frame_with(&SOURCE, 7, &[&first]),
+            frame_with(&SOURCE, 8, &[&second]),
+        ];
+        let fetch = serving(&Asked::default(), served);
+        let mut sources = DeliverySources::default();
+        sources.operations.lock().cap = 8;
+        let both = listing(&items, &[(300, 0), (301, 0)]);
+        for _ in 0..12 {
+            read(&mut sources, &both, &fetch, delivering(), &clock).await;
+        }
+        let lines = logs.lines_with("no more operations fit");
+        assert_eq!(lines.len(), 1, "a full holder's lines: {lines:?}");
+        for field in ["held_bytes=8", "cap=8", "operations_wanted=1"] {
+            assert!(lines[0].contains(field), "{field}: {}", lines[0]);
+        }
+        assert!(logs.lines_with("fit in memory again").is_empty());
+        // The first lands: the second is fetched into its room.
+        let second = listing(&items[1..], &[(300, 1), (301, 0)]);
+        for _ in 0..4 {
+            read(&mut sources, &second, &fetch, delivering(), &clock).await;
+        }
+        assert_eq!(logs.lines_with("no more operations fit").len(), 1);
+        assert_eq!(logs.lines_with("fit in memory again").len(), 1);
+    }
+
+    /// An operation that does not create the output committed for it is
+    /// never held: it neither fills the holder nor keeps a later block's
+    /// operation out, and is asked for with the backoff only.
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_that_delivers_nothing_is_never_held() {
+        let logs = CapturedLogs::default();
+        let _logging = logs.install();
+        let (_directory, _db, clock) = clock();
+        let (barren, useful) = (eight_bytes(7), eight_bytes(8));
+        let items = [
+            item((SOURCE.to_vec(), 7), 300, 0, &barren),
+            item((SOURCE.to_vec(), 8), 301, 0, &useful),
+        ];
+        let served = vec![
+            frame_with(&SOURCE, 7, &[&barren]),
+            frame_with(&SOURCE, 8, &[&useful]),
+        ];
+        let asked = Asked::default();
+        let fetch = serving(&asked, served);
+        let delivers: Delivers = Arc::new(move |_, _, operation| {
+            if operation == barren {
+                return Vec::new();
+            }
+            vec![(false, address(operation))]
+        });
+        let mut sources = DeliverySources::default();
+        sources.operations.lock().cap = 8;
+        let census = listing(&items, &[(300, 0), (301, 0)]);
+        // Frame 7 at 0, 20 and 60 s.
+        for _ in 0..7 {
+            read(&mut sources, &census, &fetch, delivers.clone(), &clock).await;
         }
         assert!(
-            clock.get_shard_clock_frame(&SOURCE, 7, false).is_err(),
-            "a copy without the operation was stored as the source frame"
+            fetched(&sources, 8, &useful),
+            "an operation that delivers nothing keeps a later block's out"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "asked again after 20 s");
-        let full = source(
-            Arc::new(AtomicUsize::new(0)),
-            Some(frame_with(&SOURCE, 7, &[OPERATION])),
+        assert_eq!(sources.operations.lock().operations.len(), 1);
+        assert_eq!(*asked.lock().unwrap(), [7, 8, 7, 7]);
+        let lines = logs.lines_with("refused an archive's copy");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let reason = "the operation does not create the output to deliver";
+        assert!(lines[0].contains(reason), "{}", lines[0]);
+    }
+
+    /// Nothing is fetched for a source frame this node finalized: its
+    /// delivery reads the operation from the stored frame.
+    #[tokio::test(start_paused = true)]
+    async fn an_own_stored_frame_still_serves_its_delivery() {
+        let (_directory, _db, clock) = clock();
+        finalize(clock.as_ref(), &frame_with(&FILTER, 7, &[OPERATION]));
+        let asked = Asked::default();
+        let census = listing(
+            &[item((FILTER.to_vec(), 7), 300, 4, OPERATION)],
+            &[(300, 4)],
         );
         let mut sources = DeliverySources::default();
-        for _ in 0..3 {
-            let wanted = wanted.clone();
-            sources.sweep(
-                &FILTER,
-                Box::new(move || Ok(wanted)),
-                full.clone(),
-                clock.clone(),
-            );
-            tokio::time::sleep(TICK).await;
-        }
-        let stored = clock.get_shard_clock_frame(&SOURCE, 7, false).unwrap();
-        assert_eq!(operation_ids(&stored).len(), 1);
+        let fetch = serving(&asked, vec![]);
+        read(&mut sources, &census, &fetch, delivering(), &clock).await;
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(
+            sources
+                .operations()
+                .operation(clock.as_ref(), &FILTER, 7, &address(OPERATION)),
+            Some((0x0512, OPERATION.to_vec())),
+            "the shard's stored frame does not serve its delivery"
+        );
     }
 
     /// The backlog is logged at info when it appears, not again while only
@@ -1088,18 +1932,13 @@ mod tests {
 
     /// One engine tick: a sweep whose read finds `missing`, then the wait
     /// for the next tick.
-    async fn tick(
-        sources: &mut DeliverySources,
-        missing: &[Source],
-        fetch: &DeliveryFrameSource,
-        clock: &Arc<dyn ClockStore>,
-    ) {
+    async fn tick(sources: &mut DeliverySources, missing: &[Source], fetch: &DeliveryFrameSource) {
         let missing = missing.to_vec();
         sources.sweep(
             &FILTER,
             Box::new(move || Ok(wanting(missing))),
             fetch.clone(),
-            clock.clone(),
+            delivering(),
         );
         tokio::time::sleep(TICK).await;
     }
@@ -1108,7 +1947,6 @@ mod tests {
     /// the loop goes on handling its other messages while the read runs.
     #[tokio::test]
     async fn the_loop_handles_messages_while_a_sweep_reads_the_store() {
-        let (_directory, _db, clock) = clock();
         let fetch = source(Arc::new(AtomicUsize::new(0)), None);
         let mut sources = DeliverySources::default();
         // The read blocks its thread until the loop has handled a message,
@@ -1144,7 +1982,7 @@ mod tests {
             tokio::select! {
                 _ = timer.tick() => {
                     if let Some(collect) = collect.take() {
-                        sources.sweep(&FILTER, collect, fetch.clone(), clock.clone());
+                        sources.sweep(&FILTER, collect, fetch.clone(), delivering());
                     }
                 }
                 Some(()) = messages.recv() => break reading.load(Ordering::SeqCst),
@@ -1161,13 +1999,12 @@ mod tests {
     /// A sweep still running is not started again: one fetch at a time.
     #[tokio::test(start_paused = true)]
     async fn a_running_sweep_is_not_started_again() {
-        let (_directory, _db, clock) = clock();
         let calls = Arc::new(AtomicUsize::new(0));
         let fetch = hung(calls.clone());
         let missing = vec![(SOURCE.to_vec(), 7)];
         let mut sources = DeliverySources::default();
-        tick(&mut sources, &missing, &fetch, &clock).await;
-        tick(&mut sources, &missing, &fetch, &clock).await;
+        tick(&mut sources, &missing, &fetch).await;
+        tick(&mut sources, &missing, &fetch).await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -1179,7 +2016,6 @@ mod tests {
     /// is asked for again after the first backoff.
     #[tokio::test(start_paused = true)]
     async fn a_hung_fetch_is_abandoned_at_its_deadline() {
-        let (_directory, _db, clock) = clock();
         let calls = Arc::new(AtomicUsize::new(0));
         let fetch = hung(calls.clone());
         let missing = vec![(SOURCE.to_vec(), 7)];
@@ -1187,7 +2023,7 @@ mod tests {
         // Ticks at 0..=60 s: the fetch from 0 s fails at 30 s, so the next
         // is due at 50 s.
         for _ in 0..7 {
-            tick(&mut sources, &missing, &fetch, &clock).await;
+            tick(&mut sources, &missing, &fetch).await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -1196,33 +2032,15 @@ mod tests {
     /// backoff, not on every tick.
     #[tokio::test(start_paused = true)]
     async fn an_unavailable_source_is_asked_for_with_backoff() {
-        let (_directory, _db, clock) = clock();
         let calls = Arc::new(AtomicUsize::new(0));
         let fetch = source(calls.clone(), None);
         let missing = vec![(SOURCE.to_vec(), 7)];
         let mut sources = DeliverySources::default();
         // Ten minutes of ticks: asked at 0, 20, 60, 140 and 300 s.
         for _ in 0..60 {
-            tick(&mut sources, &missing, &fetch, &clock).await;
+            tick(&mut sources, &missing, &fetch).await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 5);
-    }
-
-    /// A fetched frame lands in the clock store under its own filter.
-    #[tokio::test(start_paused = true)]
-    async fn a_fetched_source_frame_is_stored() {
-        let (_directory, _db, clock) = clock();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let fetch = source(calls.clone(), Some(frame(&SOURCE, 7)));
-        let mut sources = DeliverySources::default();
-        tick(&mut sources, &[(SOURCE.to_vec(), 7)], &fetch, &clock).await;
-        let stored = clock
-            .get_shard_clock_frame(&SOURCE, 7, false)
-            .expect("the fetched frame is stored");
-        assert_eq!(stored.header.map(|header| header.frame_number), Some(7));
-        // Another frame than the one asked for is not stored.
-        tick(&mut sources, &[(SOURCE.to_vec(), 8)], &fetch, &clock).await;
-        assert!(clock.get_shard_clock_frame(&SOURCE, 8, false).is_err());
     }
 
     /// A delivery that keeps waiting for a frame no archive returns is
@@ -1231,12 +2049,11 @@ mod tests {
     async fn a_delivery_waiting_on_an_unobtainable_frame_is_reported() {
         let logs = CapturedLogs::default();
         let _logging = logs.install();
-        let (_directory, _db, clock) = clock();
         let fetch = source(Arc::new(AtomicUsize::new(0)), None);
         let missing = vec![(SOURCE.to_vec(), 7)];
         let mut sources = DeliverySources::default();
         for _ in 0..8 {
-            tick(&mut sources, &missing, &fetch, &clock).await;
+            tick(&mut sources, &missing, &fetch).await;
         }
         let reported = logs.lines_with("no archive returned");
         assert_eq!(reported.len(), 1, "{reported:?}");
@@ -1253,8 +2070,8 @@ mod tests {
         );
         // The delivery no longer needs it: the next read finds that, and the
         // tick after it logs the end.
-        tick(&mut sources, &[], &fetch, &clock).await;
-        tick(&mut sources, &[], &fetch, &clock).await;
+        tick(&mut sources, &[], &fetch).await;
+        tick(&mut sources, &[], &fetch).await;
         assert_eq!(logs.lines_with("no longer wait").len(), 1);
     }
 

@@ -541,6 +541,10 @@ pub struct PendingCensus {
     /// `(escrow, block, seq)` committed to this shard whose delivery record
     /// this GLOBAL view lacks: its block lists nothing from there on.
     pub missing_records: Vec<(bool, u64, u64)>,
+    /// `(escrow, block, seq)` of the next item of each block with something
+    /// pending: what its queue has below `seq` was taken, the rest is
+    /// pending whether listed or not.
+    pub next: Vec<(bool, u64, u64)>,
 }
 
 /// The outputs and escrows committed to the blocks `shard` owns that local
@@ -596,6 +600,10 @@ pub fn pending_census(
         }
     }
     census.blocks_pending = queues.len();
+    census.next = queues
+        .iter()
+        .map(|(escrow, block, taken, _)| (*escrow, *block, *taken))
+        .collect();
     let mut first_round = true;
     loop {
         let mut listed = false;
@@ -661,6 +669,29 @@ pub fn find_delivered(
         }
     }
     Ok(None)
+}
+
+/// `(escrow, address)` of everything [`find_delivered`] can find in a
+/// committed operation executed in frame `source_frame`; empty when it
+/// creates nothing.
+pub fn delivered_addresses(
+    network: &[u8; 32],
+    application: &[u8; 32],
+    tp: u32,
+    operation: &[u8],
+    source_frame: u64,
+) -> Vec<(bool, [u8; 32])> {
+    let parameters = parameter_context(network, application);
+    let escrow = (tp == super::constants::TYPE_LATTICE_PENDING)
+        .then(|| escrow_record(network, application, operation, source_frame).ok())
+        .flatten()
+        .map(|(address, _)| (true, address));
+    let coins = spend_entries::operation_outputs(network, application, tp, operation)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|output| coin_identity(&parameters, source_frame, &output).ok())
+        .map(|(address, _)| (false, address));
+    escrow.into_iter().chain(coins).collect()
 }
 
 /// Build one delivery: its record proven at the newest global root retained at
@@ -1094,7 +1125,7 @@ mod tests {
     #[test]
     fn the_census_counts_the_whole_backlog() {
         let cap = MAX_DELIVERIES_PER_FRAME;
-        let (global, _) = committed(&[(0, cap as u32 + 6), (2, 1)]);
+        let (global, blocks) = committed(&[(0, cap as u32 + 6), (2, 1)]);
         let local = mem_state(&mem_crdt());
         let census = pending_census(
             &global, &local, &[1u8; 32], &[2u8; 32], &SIX_ZEROS, LIMITS, cap,
@@ -1104,6 +1135,8 @@ mod tests {
         assert_eq!(census.pending, cap as u64 + 7);
         assert_eq!(census.blocks_pending, 2);
         assert_eq!(census.blocks, 7, "widths six to eight under six bits");
+        let next: Vec<_> = blocks.iter().map(|block| (false, *block, 0)).collect();
+        assert_eq!(census.next, next, "each pending block's next item");
         assert!(census.capped);
         assert!(census.missing_records.is_empty());
     }

@@ -162,6 +162,7 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
     let leader = AppLeaderProvider {
         filter: filter.clone(),
         clock_store: clock.clone(),
+        delivery_operations: engine.delivery_sources.operations(),
         frame_outflows: Arc::new(std::sync::Mutex::new(Default::default())),
         global_anchor_store: clock,
         frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),

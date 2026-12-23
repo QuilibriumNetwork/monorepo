@@ -68,6 +68,7 @@ fn leader_with(
     Arc::new(AppLeaderProvider {
         filter: rig.filter.clone(),
         clock_store: rig.clock.clone(),
+        delivery_operations: Default::default(),
         frame_outflows: rig.outflows.clone(),
         global_anchor_store: anchor,
         frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
@@ -601,6 +602,42 @@ fn a_declined_turn_resends_nothing() {
         "the parent executed privately"
     );
     assert!(sent.0.lock().unwrap().is_empty());
+}
+
+/// The leader over a private parent reads the operations the engine fetched,
+/// those fetched after it was built too: without them it proposes no delivery
+/// from another shard's frame.
+#[test]
+fn a_private_parents_leader_reads_the_fetched_operations() {
+    let rig = rig();
+    let executor = executor(
+        &rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    );
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    let prepared = executor.prepare(digest, RANK).unwrap();
+    let canonical = leader(&rig, rig.clock.clone());
+    let private = canonical.for_parent(&prepared, RANK + 1).unwrap();
+    let bytes = [0, 0, 5, 18, 1, 2, 3];
+    let tx_id = quil_execution::token_intrinsic::global_commit_tx_id(&bytes);
+    let source = [0x22; 35];
+    canonical
+        .delivery_operations
+        .hold_for_test(&source, 7, &bytes);
+    for (name, leader) in [("canonical", canonical.as_ref()), ("private", &private)] {
+        let operation =
+            leader
+                .delivery_operations
+                .operation(leader.clock_store.as_ref(), &source, 7, &tx_id);
+        assert_eq!(
+            operation,
+            Some((0x0512, bytes.to_vec())),
+            "the {name} leader lacks the engine's fetched operation"
+        );
+    }
 }
 
 #[test]
