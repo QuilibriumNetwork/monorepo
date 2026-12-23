@@ -2975,8 +2975,16 @@ impl RankBuffer {
     /// their own. One z serves any number of victims, as x is new in each.
     /// Against a bundle of two, [x, z] must be the older; against three or
     /// more it has fewer operations and ranks first at any age. A bundle of
-    /// one operation, all our client builds, ranks before any [x, z] and is
-    /// not affected.
+    /// one operation, which our client builds unless the operation needs a
+    /// settlement, ranks before any [x, z] and is not affected.
+    ///
+    /// The bundle our client builds for an operation a settlement pays for,
+    /// [settlement claim, operation], never ranks, with or without a copy: a
+    /// claim holds no proof a worker judges, so the bundle has no accepted
+    /// proofs. Past a carried share or the total it leaves with the
+    /// unverified, the oldest first, so newer junk its relay carried can take
+    /// it out. It must then be submitted again as it was: its settlement pays
+    /// for no other bundle.
     fn carried_verified(&self) -> HashMap<[u8; 32], bool> {
         let mut proven: Vec<&CollectedMessage> = self
             .messages
