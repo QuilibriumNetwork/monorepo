@@ -100,8 +100,11 @@ impl std::fmt::Display for RangeCompactionError {
 /// table files the compaction would take are read first, with checksums,
 /// and a failure there skips the compaction
 /// ([`RangeCompactionError::Unread`]). That read costs about what the
-/// compaction itself reads: a narrow range stays cheap, however wide a file
-/// at level 0 is ([`compaction_read`]).
+/// compaction itself reads of the table files: a narrow range stays cheap,
+/// however wide a file at level 0 is ([`compaction_read`]). Of the values
+/// in blob files it reads those the compaction moves, so an evicted range's
+/// cost nothing, and where the table files do not tell which it moves, as
+/// where it goes down several levels, every one they name.
 ///
 /// The binding drops a manual compaction's status; a failed one counts in
 /// `rocksdb.background-errors`, and a store it stopped returns the cause

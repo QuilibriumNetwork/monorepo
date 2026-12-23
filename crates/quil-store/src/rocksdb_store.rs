@@ -488,17 +488,6 @@ fn one_store_moving(path: &Path) -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
-/// Move the replica chunks the store at `path` wrote in its default column
-/// family into theirs ([`quil_forest::REPLICA_CHUNKS_FAMILY`]), where it
-/// keeps one: a worker's store written before it kept them apart. A replica
-/// missing a chunk cannot be read, so they are moved, not dropped. Each
-/// batch puts its chunks in their family and deletes them from the default
-/// one atomically, so a chunk is in one of them whenever the move stops,
-/// and the next open resumes it. Every [`MOVE_COMPACT_BYTES`] it compacts
-/// the default family's moved keys, so the store takes at most that much
-/// twice. One store of the process moves at a time ([`MOVING`]). It logs
-/// its start, its progress every [`MOVE_PROGRESS`] and its end; a store
-/// with none to move costs one seek.
 fn moving_failed(error: String) -> QuilError {
     QuilError::Store(format!(
         "moving the replica chunks into their column family failed, so the worker's store \
@@ -534,6 +523,17 @@ fn compact_moved(db: &rocksdb::DB, path: &Path, start: &[u8], end: &[u8]) -> Res
     }
 }
 
+/// Move the replica chunks the store at `path` wrote in its default column
+/// family into theirs ([`quil_forest::REPLICA_CHUNKS_FAMILY`]), where it
+/// keeps one: a worker's store written before it kept them apart. A replica
+/// missing a chunk cannot be read, so they are moved, not dropped. Each
+/// batch puts its chunks in their family and deletes them from the default
+/// one atomically, so a chunk is in one of them whenever the move stops,
+/// and the next open resumes it. Every [`MOVE_COMPACT_BYTES`] it compacts
+/// the default family's moved keys, so the store takes at most that much
+/// twice. One store of the process moves at a time ([`MOVING`]). It logs
+/// its start, its progress every [`MOVE_PROGRESS`] and its end; a store
+/// with none to move costs one seek.
 fn move_chunks_apart(db: &rocksdb::DB, path: &Path) -> Result<()> {
     let Some(family) = db.cf_handle(quil_forest::REPLICA_CHUNKS_FAMILY) else {
         return Ok(());
@@ -2203,6 +2203,62 @@ mod compaction_damage_tests {
             compacted.is_err() && quil_forest::storage_health::store_damaged(role),
             "the compaction reports the damaged block: {compacted:?}"
         );
+    }
+
+    /// The compactions of an evicted replica in a worker's store, the one at
+    /// the default cutoff and the one collecting every blob file, run over
+    /// its damaged chunk, which they drop. A damaged chunk of another
+    /// replica, moved by the second only, withholds that one.
+    #[test]
+    fn an_eviction_is_withheld_only_by_a_damaged_chunk_it_moves() {
+        use crate::test_damage::{flip_in_blob_file, noise};
+        const REPLICAS: u8 = 3;
+        let (prefix, _) = crate::replica_store::CHUNK_KEYS;
+        let start = |replica: u8| [prefix, &[replica]].concat();
+        let chunk = |replica: u8, n: u8| [prefix, &[replica, n]].concat();
+        let value = |replica: u8, n: u8| {
+            let seed = u64::from(replica) * 100 + u64::from(n) + 1;
+            noise(seed, MIN_BLOB_BYTES as usize)
+        };
+        for (collecting, damaged, runs) in [
+            (false, 0, true),
+            (true, 0, true),
+            (false, REPLICAS - 1, true),
+            (true, REPLICAS - 1, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let open =
+                || RocksDb::open_counted(dir.path(), crate::write_stats::StoreClass::Workers);
+            let store = open().unwrap();
+            for replica in 0..REPLICAS {
+                for n in 0..4 {
+                    store.set(&chunk(replica, n), &value(replica, n)).unwrap();
+                }
+                store.inner().flush().unwrap();
+            }
+            let end = start(REPLICAS);
+            assert!(KvDb::compact_reclaiming(&store, &start(0), &end, 0).unwrap());
+            drop(store);
+            flip_in_blob_file(dir.path(), &value(damaged, 2));
+
+            let store = open().unwrap();
+            store.delete_range(&start(0), &start(1)).unwrap();
+            store.inner().flush().unwrap();
+            let compacted = if collecting {
+                KvDb::compact_collecting_blobs(&store, &start(0), &start(1))
+            } else {
+                KvDb::compact_reclaiming(&store, &start(0), &start(1), 0)
+            };
+            assert_eq!(
+                compacted.as_ref().ok(),
+                runs.then_some(&true),
+                "collecting {collecting}, replica {damaged} damaged: {compacted:?}"
+            );
+            store
+                .set(&chunk(0, 0), &value(0, 0))
+                .expect("the store still writes");
+            assert_eq!(store.get(&chunk(1, 1)).unwrap(), Some(value(1, 1)));
+        }
     }
 
     /// An old worker store whose replica chunks share a table file with a
