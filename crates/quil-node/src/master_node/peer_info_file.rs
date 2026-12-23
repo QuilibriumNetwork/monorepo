@@ -99,7 +99,7 @@ fn member_endpoints(
         .iter()
         .filter(|reach| reach.filter == filter)
         .flat_map(|reach| reach.stream_multiaddrs.iter())
-        .filter_map(|ma| crate::util::multiaddr::archive_multiaddr_to_host_port(ma, network))
+        .filter_map(|ma| crate::util::multiaddr::peer_multiaddr_to_host_port(ma, network))
         .map(|addr| MemberEndpoint { addr, peer })
         .collect();
     endpoints.sort();
@@ -873,6 +873,36 @@ mod tests {
         );
         // Before the registry loads, every record names its endpoints.
         assert_eq!(shard_member_endpoints(&cache.read(), &FILTER, 0).len(), 4);
+    }
+
+    /// On mainnet a shard member is dialed only at an IP address its record
+    /// names: a DNS name resolves at dial time, past the address rule, so a
+    /// record naming `localhost` would point the gap fetch at the node's own
+    /// host. A devnet, whose containers announce DNS names, still dials them.
+    #[test]
+    fn a_mainnet_member_is_not_dialed_at_a_dns_name() {
+        let mut member = signed(1_800_000_000_000, &FILTER);
+        member.reachability[0].stream_multiaddrs = vec![
+            "/dns4/localhost/tcp/8340".into(),
+            "/dns6/localhost/tcp/8341".into(),
+            "/dns/localhost/tcp/8342".into(),
+            STREAM.into(),
+        ];
+        let cache = cache_of([member]);
+        assert_eq!(
+            addrs(shard_member_endpoints(&cache.read(), &FILTER, 0)),
+            vec!["185.1.113.7:8340".to_string()],
+            "a mainnet gap fetch dialed a DNS name a peer named"
+        );
+        assert_eq!(
+            addrs(shard_member_endpoints(&cache.read(), &FILTER, 1)),
+            vec![
+                "185.1.113.7:8340".to_string(),
+                "localhost:8340".to_string(),
+                "localhost:8341".to_string(),
+                "localhost:8342".to_string(),
+            ]
+        );
     }
 
     /// The gap fetch dials a member's endpoint only as the member whose

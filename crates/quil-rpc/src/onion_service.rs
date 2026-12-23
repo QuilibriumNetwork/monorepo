@@ -33,7 +33,6 @@ use quil_types::proto::global::{
 
 use crate::archive_client::QuilPqNoiseConnector;
 use crate::request_budget;
-use quil_engine::worker_node::multiaddr_to_socket_addr;
 
 /// Capability id a peer must advertise in its `PeerInfo.capabilities` to accept
 /// onion routing. Mirrors Go `onion.ProtocolRouting` (`constants.go`).
@@ -98,15 +97,17 @@ pub struct OnionTransport {
 }
 
 /// The socket address an onion dial uses among a peer's advertised stream
-/// multiaddrs: the first public one, or the first at all with
-/// `private_addresses`. A peer's PeerInfo names its addresses itself, so on
-/// mainnet a loopback or private one would point the dialing relay or exit
-/// at services on its own host or network.
+/// multiaddrs: the first public one or, with `private_addresses` (a
+/// devnet), the first unicast one
+/// ([`quil_p2p::node::peer_stream_socket_addr`]). A peer's PeerInfo names
+/// its addresses itself, so on mainnet a loopback or private one would
+/// point the dialing relay or exit at services on its own host or network.
 pub(crate) fn onion_dial_addr(addrs: &[String], private_addresses: bool) -> Option<String> {
+    let network = u8::from(private_addresses);
     addrs
         .iter()
-        .filter(|ma| private_addresses || quil_p2p::node::is_routable_multiaddr(ma))
-        .find_map(|ma| multiaddr_to_socket_addr(ma))
+        .find_map(|ma| quil_p2p::node::peer_stream_socket_addr(ma, network))
+        .map(|socket| socket.to_string())
 }
 
 impl OnionTransport {

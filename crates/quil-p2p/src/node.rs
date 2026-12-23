@@ -694,23 +694,37 @@ impl P2PNode {
         // A host can start the node before its resolver config lists a
         // nameserver (boot race): wait a bounded time, then start without
         // DNS resolution rather than exit. See `crate::dns_config`.
-        let (dns_config, dns_opts) = self.dns.config().await;
+        let dns = self.dns.config().await;
+        // On mainnet, a dial to an address a peer supplied goes out only
+        // when every host in it is public; see `crate::dial_guard`.
+        let dial_policy = crate::dial_guard::DialPolicy::new(
+            network,
+            self.bootstrap_peers
+                .iter()
+                .chain(&self.direct_peers)
+                .map(|(_, addr)| addr),
+        );
+        let dial_guard_stats = std::sync::Arc::new(crate::dial_guard::DialGuardStats::default());
+        let transport_stats = dial_guard_stats.clone();
         let mut swarm = SwarmBuilder::with_existing_identity(self.keypair)
             .with_tokio()
-            .with_tcp(
-                libp2p::tcp::Config::default(),
-                // Post-quantum, forward-secret security upgrade: PQNoise
-                // (sntrup761 KEM) replaces classical Noise_XX_25519 on the TCP
-                // path. See `crate::pqnoise_transport`. QUIC (`.with_quic()`
-                // below) is ALSO post-quantum now: the vendored `libp2p-tls`
-                // fork negotiates the sntrup761 TLS key-exchange group, so both
-                // transports are pure-NTRU — no classical fallback.
-                crate::pqnoise_transport::PqNoiseConfig::new,
-                yamux_config_fn,
-            )
-            .map_err(|e| QuilError::P2p(format!("tcp: {}", e)))?
-            .with_quic()
-            .with_dns_config(dns_config, dns_opts)
+            // Post-quantum, forward-secret security upgrade: PQNoise
+            // (sntrup761 KEM) replaces classical Noise_XX_25519 on the TCP
+            // path. See `crate::pqnoise_transport`. QUIC is ALSO
+            // post-quantum now: the vendored `libp2p-tls` fork negotiates
+            // the sntrup761 TLS key-exchange group, so both transports are
+            // pure-NTRU — no classical fallback.
+            .with_other_transport(|key| {
+                crate::dial_guard::transport(
+                    key,
+                    yamux_config_fn(),
+                    dns,
+                    dial_policy,
+                    transport_stats,
+                )
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            })
+            .map_err(|e| QuilError::P2p(format!("transport: {}", e)))?
             .with_behaviour(|key| {
                 let local_peer_id = PeerId::from_public_key(&key.public());
 
@@ -1076,6 +1090,7 @@ impl P2PNode {
                         let now = loop_gossip_traffic.snapshot();
                         crate::gossip_traffic::log_interval(&now.since(&traffic_logged));
                         traffic_logged = now;
+                        dial_guard_stats.log_interval(crate::gossip_traffic::LOG_INTERVAL);
                     }
                     _ = discovery_timer.tick() => {
                         if let Some(line) = quic_closes.on_tick(std::time::Instant::now()) {
@@ -2939,15 +2954,46 @@ pub(crate) fn is_routable(addr: &Multiaddr) -> bool {
     has_ip
 }
 
-/// [`is_routable`] for a multiaddr in text form, as peers advertise their
-/// stream addresses; one that does not parse is not routable.
-pub fn is_routable_multiaddr(addr: &str) -> bool {
-    addr.parse::<Multiaddr>()
-        .is_ok_and(|addr| is_routable(&addr))
+/// Whether a peer may be dialed at `ip`, an address it names for itself, on
+/// `network`: on mainnet (0) only a globally routable one, as the mesh keeps
+/// for advertised addresses; another network, where devnets and tests run on
+/// loopback and private ranges, keeps any unicast address.
+pub fn is_dialable_peer_ip(ip: std::net::IpAddr, network: u8) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) if network == 0 => ipv4_routable(v4),
+        IpAddr::V6(v6) if network == 0 => ipv6_routable(v6),
+        IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()),
+        IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast()),
+    }
+}
+
+/// The socket address a peer may be dialed at for a stream multiaddr it
+/// names for itself on `network`: `/ip4/A/tcp/P` or `/ip6/A/tcp/P`, with
+/// at most a trailing `/p2p/ID`, at an address [`is_dialable_peer_ip`]
+/// keeps. A DNS name is refused: it resolves at dial time, past this rule,
+/// so a peer could name one resolving to the dialing node's own host or
+/// network. So is a stacked address, whose first host is not the one a
+/// relay behind it would reach.
+pub fn peer_stream_socket_addr(ma: &str, network: u8) -> Option<std::net::SocketAddr> {
+    let mut parts = ma.strip_prefix('/')?.split('/');
+    let (family, host, transport, port) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let rest: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+    if transport != "tcp" || !matches!(rest.as_slice(), [] | ["p2p", _]) {
+        return None;
+    }
+    let ip: std::net::IpAddr = match family {
+        "ip4" => std::net::IpAddr::V4(host.parse().ok()?),
+        "ip6" => std::net::IpAddr::V6(host.parse().ok()?),
+        _ => return None,
+    };
+    let port: u16 = port.parse().ok()?;
+    is_dialable_peer_ip(ip, network).then(|| std::net::SocketAddr::new(ip, port))
 }
 
 /// Whether `ip` is a globally routable IPv4 address.
-fn ipv4_routable(ip: std::net::Ipv4Addr) -> bool {
+pub(crate) fn ipv4_routable(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     !(ip.is_loopback()
         || ip.is_link_local()
@@ -2964,23 +3010,44 @@ fn ipv4_routable(ip: std::net::Ipv4Addr) -> bool {
         || (a == 192 && b == 0 && c == 0)
         // Benchmarking, 198.18.0.0/15.
         || (a == 198 && (b & 0xfe) == 18)
+        // 6to4 relay anycast, 192.88.99.0/24 (deprecated).
+        || (a == 192 && b == 88 && c == 99)
         // Reserved, 240.0.0.0/4.
         || a >= 240)
 }
 
-/// Whether `ip` is a globally routable IPv6 address; an IPv4-mapped address
-/// is judged as the IPv4 address it maps.
-fn ipv6_routable(ip: std::net::Ipv6Addr) -> bool {
+/// Whether `ip` is a globally routable IPv6 address: global unicast
+/// (2000::/3) outside its special-purpose ranges. An IPv4-mapped or 6to4
+/// address is judged as the IPv4 address it embeds; one that reaches an
+/// embedded IPv4 address through a translator or tunnel the node cannot see
+/// (IPv4-compatible, IPv4-translated, NAT64, Teredo) is not routable, nor is
+/// any other address outside 2000::/3 (loopback, unspecified, discard,
+/// unique-local, link-local, site-local, multicast, SRv6).
+pub(crate) fn ipv6_routable(ip: std::net::Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return ipv4_routable(v4);
     }
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // unique-local fc00::/7
-        || (ip.segments()[0] & 0xfe00) == 0xfc00
-        // link-local fe80::/10
-        || (ip.segments()[0] & 0xffc0) == 0xfe80)
+    let s = ip.segments();
+    if (s[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 6to4, 2002::/16.
+    if s[0] == 0x2002 {
+        let [a, b] = s[1].to_be_bytes();
+        let [c, d] = s[2].to_be_bytes();
+        return ipv4_routable(std::net::Ipv4Addr::new(a, b, c, d));
+    }
+    !(
+        // Teredo, 2001::/32.
+        (s[0] == 0x2001 && s[1] == 0)
+        // Benchmarking, 2001:2::/48.
+        || (s[0] == 0x2001 && s[1] == 2 && s[2] == 0)
+        // ORCHID, 2001:10::/28, and ORCHIDv2, 2001:20::/28.
+        || (s[0] == 0x2001 && matches!(s[1] & 0xfff0, 0x10 | 0x20))
+        // Documentation, 2001:db8::/32 and 3fff::/20.
+        || (s[0] == 0x2001 && s[1] == 0xdb8)
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+    )
 }
 
 #[cfg(test)]
@@ -3290,6 +3357,14 @@ mod tests {
         )));
         assert!(routable("/ip6/2606:4700::1111/tcp/8336"));
         assert!(routable("/ip4/100.128.0.1/tcp/8336"));
+        // 6to4 embedding a public IPv4 address.
+        assert!(routable("/ip6/2002:808:808::1/tcp/8336"));
+        // Global unicast next to the special ranges refused below.
+        assert!(routable("/ip6/2001:4860::8888/tcp/8336"));
+        assert!(routable("/ip6/2001:db9::1/tcp/8336"));
+        assert!(routable("/ip6/2a00:1450::1/tcp/8336"));
+        assert!(routable("/ip6/2400:cb00::1/tcp/8336"));
+        assert!(routable("/ip4/192.88.98.1/tcp/8336"));
     }
 
     /// Only an alert of exactly the canonical layout is forwarded; trailing
@@ -3314,9 +3389,54 @@ mod tests {
         assert_eq!(global_alert_verdict(truncated, true), Reject);
     }
 
-    /// Local, shared, reserved and mapped-local addresses are not.
+    /// Local, shared, reserved and mapped-local addresses are not, nor is
+    /// an IPv6 address outside global unicast (2000::/3), one embedding an
+    /// IPv4 address the network cannot judge or that is not routable
+    /// (IPv4-compatible, IPv4-translated, NAT64 even with a public IPv4
+    /// address, Teredo, 6to4 with a private one) or one of the special
+    /// ranges inside 2000::/3.
     #[test]
     fn local_shared_and_reserved_addresses_are_not_routable() {
+        let mut unroutable = vec![
+            // 6to4 relay anycast, 192.88.99.0/24.
+            "/ip4/192.88.99.1/tcp/8336",
+            // IPv4-compatible, ::/96.
+            "/ip6/::127.0.0.1/tcp/8336",
+            "/ip6/::a00:1/tcp/8336",
+            "/ip6/::808:808/tcp/8336",
+            // IPv4-translated, ::ffff:0:0:0/96.
+            "/ip6/::ffff:0:a00:1/tcp/8336",
+            // NAT64, 64:ff9b::/96 and 64:ff9b:1::/48.
+            "/ip6/64:ff9b::a00:1/tcp/8336",
+            "/ip6/64:ff9b::808:808/tcp/8336",
+            "/ip6/64:ff9b:1::1/tcp/8336",
+            // Discard-only, 100::/64.
+            "/ip6/100::1/tcp/8336",
+            // 6to4 embedding a private IPv4 address.
+            "/ip6/2002:a00:1::1/tcp/8336",
+            "/ip6/2002:7f00:1::1/tcp/8336",
+            // Teredo, 2001::/32.
+            "/ip6/2001::1/tcp/8336",
+            // Benchmarking, 2001:2::/48.
+            "/ip6/2001:2::1/tcp/8336",
+            // ORCHID, 2001:10::/28, and ORCHIDv2, 2001:20::/28.
+            "/ip6/2001:10::1/tcp/8336",
+            "/ip6/2001:2f::1/tcp/8336",
+            // Documentation, 2001:db8::/32 and 3fff::/20.
+            "/ip6/2001:db8::1/tcp/8336",
+            "/ip6/3fff::1/tcp/8336",
+            // Site-local, fec0::/10, and SRv6 SIDs, 5f00::/16.
+            "/ip6/fec0::1/tcp/8336",
+            "/ip6/5f00::1/tcp/8336",
+            // Outside 2000::/3.
+            "/ip6/4000::1/tcp/8336",
+            "/ip6/1fff::1/tcp/8336",
+        ];
+        unroutable.retain(|addr| routable(addr));
+        assert!(
+            unroutable.is_empty(),
+            "non-global addresses counted as routable: {unroutable:?}"
+        );
         for addr in [
             "/ip4/127.0.0.1/tcp/8337",
             "/ip4/10.0.0.1/tcp/8336",
