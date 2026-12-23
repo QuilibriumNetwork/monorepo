@@ -1067,22 +1067,29 @@ fn own_chain_head(
 /// moves, and are held until then; a start, which must see them, reuses only
 /// a [`HeldOwnChain`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct JudgedOwnChain(Option<(OwnChainHead, bool)>);
+pub struct JudgedOwnChain(Option<((OwnChainHead, bool), bool)>);
 
-/// Whether [`own_session_chain`] is broken, reusing and recording `judged`.
+/// Whether [`own_session_chain`] is broken or, when the frame after
+/// `checkpoint` is not held (`first_held`), the head is an earlier session's
+/// ([`earlier_sessions_head`]), reusing and recording `judged`.
 fn own_session_chain_broken(
     clock: &dyn ClockStore,
     session: &Session,
     checkpoint: &Checkpoint,
     cursor: u64,
+    first_held: bool,
     judged: &mut JudgedOwnChain,
 ) -> Result<bool> {
-    let head = own_chain_head(clock, session, cursor)?;
+    let head = own_chain_head(clock, session, cursor)?.map(|head| (head, first_held));
     if let Some((_, broken)) = judged.0.filter(|(at, _)| Some(*at) == head) {
         return Ok(broken);
     }
-    let chain = own_session_chain(clock, session, checkpoint, cursor)?;
-    let broken = matches!(chain, OwnChain::Broken(_));
+    let broken = if first_held {
+        let chain = own_session_chain(clock, session, checkpoint, cursor)?;
+        matches!(chain, OwnChain::Broken(_))
+    } else {
+        earlier_sessions_head(clock, session, checkpoint, cursor, None)?
+    };
     if let Some(head) = head {
         judged.0 = Some((head, broken));
     }
@@ -1325,7 +1332,9 @@ fn held_ended_session<'a>(
 ///   no archive frame to it. Not when GLOBAL's executed tip is the frame at
 ///   the cursor ([`holds_executed_tip`]): the member goes on from there. A
 ///   tip below the cursor vouches for the head too, but only until it has
-///   passed it, so the frames stay;
+///   passed it, so the frames stay. When the frame after the checkpoint is
+///   not held, the certificates of the later ones tell whose they are
+///   ([`earlier_sessions_head`]), and an earlier session's stay too;
 /// - the materialized cursor, when the store holds later frames: the next
 ///   frame replayed links to the one there, whichever session runs now.
 ///
@@ -1381,8 +1390,8 @@ pub fn ended_frames_floor_held(
             continue;
         }
         let first = match clock.get_shard_clock_frame_header(filter, checkpoint.frame + 1) {
-            Ok(first) => first,
-            Err(QuilError::NotFound(_)) => continue,
+            Ok(first) => Some(first),
+            Err(QuilError::NotFound(_)) => None,
             Err(error) => return Err(error),
         };
         let tip = executed.as_ref().filter(|tip| tip.frame > checkpoint.frame);
@@ -1392,12 +1401,20 @@ pub fn ended_frames_floor_held(
             continue;
         }
         // Without a tip past the checkpoint no prune reaches these frames.
+        let first_held = first.is_some();
         let mut broken = || -> Result<bool> {
             Ok(tip.is_some()
-                && handoff::is_fenced(&view, &source.id()?)?
-                && own_session_chain_broken(clock, &session, &checkpoint, cursor, judged)?)
+                && (!first_held || handoff::is_fenced(&view, &source.id()?)?)
+                && own_session_chain_broken(
+                    clock,
+                    &session,
+                    &checkpoint,
+                    cursor,
+                    first_held,
+                    judged,
+                )?)
         };
-        if first.parent_selector != session.genesis || broken()? {
+        if first.is_some_and(|first| first.parent_selector != session.genesis) || broken()? {
             floor = Some(floor.map_or(checkpoint.frame, |low| low.min(checkpoint.frame)));
         }
     }
@@ -6939,6 +6956,38 @@ pub(crate) mod successor_tests {
             own.frames(own.successor.genesis, |_| {});
             let floor = ended_frames_floor(Some(&own.global), &own.clock, &own.filter).unwrap();
             assert_eq!(floor, None, "the running session's own frames");
+        }
+    }
+
+    // Without the frame after the checkpoint, sealed or fenced, a start
+    // tells an earlier session's head by the nearest certificate below it.
+    // The frames are held while one does, as a prune up to the latest frame
+    // would delete it; the session's own, and those whose head GLOBAL
+    // executed, are not.
+    #[test]
+    fn a_foreign_head_without_the_frame_after_a_checkpoint_is_held() {
+        for sealed in [true, false] {
+            for (foreign, tip, held) in [(true, 9, Some(3)), (false, 9, None), (true, 6, None)] {
+                let ended = ended_at_base(sealed);
+                let certified = if foreign {
+                    &ended.ended
+                } else {
+                    &ended.successor
+                };
+                ended.head_alone(Some(certified.generation));
+                ended.frame_of(6, None);
+                ended.applied_through(6);
+                let digest =
+                    quil_crypto::poseidon::hash_bytes_to_32(&[0x40 | tip as u8; 32]).unwrap();
+                ended.executed_tip(tip, digest);
+                let floor =
+                    ended_frames_floor(Some(&ended.global), &ended.clock, &ended.filter).unwrap();
+                assert_eq!(
+                    floor, held,
+                    "first_lost: sealed {sealed}, foreign {foreign}, tip {tip}"
+                );
+                assert_eq!(ended.outcome().reanchor().is_some(), held.is_some());
+            }
         }
     }
 
