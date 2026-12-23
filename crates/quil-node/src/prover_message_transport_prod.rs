@@ -1390,10 +1390,16 @@ fn log_window(window_end: u64, kind: SubmissionKind, t: &WindowTally, open_at_sh
                      last_refusal tells a refusal from no answer), \
                      messages not sent as GLOBAL refused them already, and the last refusal. A \
                      certificate's commit shows in its 'sector certificate committed' line; undelivered \
-                     above 0 means the engine handed one over too late (check what held up its proving)")
+                     above 0 means the engine handed one over too late (check what held up its proving); \
+                     accepted 0 with sent above 0, once the window ended, that no archive took any send, so \
+                     GLOBAL got none from this node (last_refusal tells the archives' refusal from no answer)")
             };
         }
-        if t.undelivered > 0 {
+        // Every send refused or unanswered until the window ended: the
+        // engine's sends again did not land either. An open window's sends
+        // go on after the restart.
+        let untaken = !open_at_shutdown && t.accepted == 0 && t.sent > 0;
+        if t.undelivered > 0 || untaken {
             capacity_line!(warn);
         } else {
             capacity_line!(info);
@@ -2712,7 +2718,9 @@ impl ProverMessageTransport for ProdProverMessageTransport {
                 );
             }
         }
-        // A message sent again has its own lines, and warns if it fails.
+        // A message sent again warns elsewhere if it fails: one the retry
+        // queue holds when it gives up, a capacity message the engine sends
+        // again in its epoch's window line if no send of it was taken.
         if archive_count == 0 && !publish_bs && !resent {
             if let Some(attempts) = quil_engine::bounded_warn::due(
                 "no archives discovered AND BlossomSub publish",
@@ -4152,6 +4160,67 @@ mod tests {
                 && lines[0].contains("queued=1")
                 && lines[0].contains(&format!("secs={SEND_SUMMARY_SECS}")),
             "periodic_sends: no summary at the check once the interval passed: {lines:?}"
+        );
+    }
+
+    /// The summary task logs each interval's sends at its checks, one
+    /// interval after another, with no message handed over to prompt it,
+    /// and ends when cancelled. The task's clock is paused: each check
+    /// comes as the test waits, its interval's start set back by hand.
+    #[tokio::test(start_paused = true)]
+    async fn the_summary_task_logs_each_due_interval_until_cancelled() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let aged = || {
+            Instant::now()
+                .checked_sub(Duration::from_secs(SEND_SUMMARY_SECS))
+                .expect("premise: the clock reaches back one interval")
+        };
+        let line = "prover messages handed to the transport";
+        // Waits up to `checks` of the task's checks, on its paused clock,
+        // for the `n`th summary.
+        let summaries = |n: usize, checks: u32| {
+            let capture = &capture;
+            async move {
+                for _ in 0..=checks {
+                    if capture.lines_with(line).len() >= n {
+                        break;
+                    }
+                    tokio::time::sleep(super::SUMMARY_CHECK_EVERY).await;
+                }
+                capture.lines_with(line)
+            }
+        };
+        queue
+            .sends
+            .lock()
+            .unwrap()
+            .note(aged(), "shard", Sent::Queued);
+        let task = tokio::spawn(super::report_summaries(queue.clone()));
+        let first = summaries(1, 2).await;
+        assert!(
+            first.len() == 1 && first[0].contains("queued=1"),
+            "summary_loop: no summary at the task's first check: {first:?}"
+        );
+        {
+            let mut sends = queue.sends.lock().unwrap();
+            sends.note(Instant::now(), "shard", Sent::EngineResends);
+            sends.since = Some(aged());
+        }
+        let second = summaries(2, 2).await;
+        eprintln!("REACH summary-loop summaries={}", second.len());
+        assert!(
+            second.len() == 2 && second[1].contains("engine_resends=1"),
+            "SUMMARY-LOOP: no summary at a later check of the task: {second:?}"
+        );
+        task.abort();
+        let ended = task
+            .await
+            .expect_err("summary_loop: the task ended by itself");
+        assert!(
+            ended.is_cancelled(),
+            "summary_loop: the task did not end on cancellation"
         );
     }
 
@@ -5706,6 +5775,68 @@ mod tests {
                 && named("capacity certificate", "published=1")
                 && named("capacity precommit", "published=2"),
             "capacity_tally: capacity lines {capacity:?}"
+        );
+    }
+
+    /// A capacity message no archive took at any send of its window warns
+    /// in its epoch's line, though none was handed over late; one an
+    /// archive took logs info. Until 2026-12-22 both logged info.
+    #[test]
+    fn a_capacity_message_no_archive_took_warns_in_its_window_line() {
+        use quil_types::consensus::epoch_start_frame;
+        let logs = Logs::capture();
+        let of = |bundle: Vec<u8>| StorageProofSubmission::of(&bundle).unwrap();
+        let certificate = of(capacity_bundle(1, 4, 1500, 0, true));
+        let precommit = of(capacity_bundle(
+            1,
+            5,
+            1500,
+            epoch_start_frame(1500) + 20,
+            false,
+        ));
+        let refused = Delivery {
+            retry: 1,
+            refusals: vec!["archive-a: rank buffer full".to_string()],
+            ..Default::default()
+        };
+        let taken = Delivery {
+            accepted: 1,
+            ..Default::default()
+        };
+        let queue = SubmitRetryQueue::default();
+        queue.tally_of(&certificate, |t| {
+            for sends in 1..=2 {
+                t.published += 1;
+                t.count_send(sends, false, 64, &refused);
+                t.refused += 1;
+            }
+        });
+        queue.tally_of(&precommit, |t| {
+            t.published += 1;
+            t.count_send(1, true, 64, &taken);
+            t.accepted += 1;
+        });
+        queue.report_windows(Some(certificate.window_end.max(precommit.window_end)));
+        let untaken = logs.lines("capacity certificate");
+        let taken = logs.lines("capacity precommit");
+        eprintln!(
+            "REACH capacity-untaken untaken_lines={} taken_lines={}",
+            untaken.len(),
+            taken.len()
+        );
+        assert!(
+            untaken.len() == 1
+                && untaken[0].contains(" WARN ")
+                && ["sent=2", "accepted=0", "refused=2", "undelivered=0"]
+                    .iter()
+                    .all(|field| untaken[0].contains(field))
+                && untaken[0].contains("rank buffer full"),
+            "CAPACITY-UNTAKEN: a capacity message no send of which an archive took is not warned: \
+             {untaken:?}"
+        );
+        assert!(
+            taken.len() == 1 && taken[0].contains(" INFO ") && taken[0].contains("accepted=1"),
+            "capacity_untaken: a capacity message an archive took warns: {taken:?}"
         );
     }
 
