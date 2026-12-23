@@ -2750,9 +2750,7 @@ fn sequenced_ingest_hook(
     /// GLOBAL frames read ahead of a waiting one, about half an hour of them.
     const LOOKAHEAD_FRAMES: u64 = 120;
     const LOOKAHEAD_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
-    // (GLOBAL frame, waiting since, last logged)
-    let wait: std::sync::Mutex<Option<(u64, std::time::Instant, Option<std::time::Instant>)>> =
-        Default::default();
+    let wait: std::sync::Mutex<Option<GlobalWait>> = Default::default();
     // (GLOBAL frame, read at, per shard the highest frame the frames after it carry)
     let lookahead: std::sync::Mutex<
         Option<(
@@ -2904,6 +2902,15 @@ fn sequenced_ingest_hook(
         };
         if missing.is_empty() && unheld_anchors.is_empty() {
             use std::sync::atomic::Ordering::Relaxed;
+            let mut wait = wait.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(waited) = ended_wait(&mut wait, frame_number) {
+                info!(
+                    frame = frame_number,
+                    waited_secs = waited.as_secs(),
+                    "GLOBAL frame has every frame it waited for; it can execute"
+                );
+            }
+            drop(wait);
             // The hook runs again on every attempt at this frame.
             if !passed_over.is_empty() && passed_over_logged.swap(previous, Relaxed) != previous {
                 log_passed_over(previous, &passed_over);
@@ -2963,6 +2970,17 @@ fn sequenced_ingest_hook(
         Ok(false)
     };
     quil_engine::global_finalization::SequencedIngest::new(sequence)
+}
+
+/// The GLOBAL frame that waits for frames this archive lacks, since when, and
+/// when that was last logged.
+type GlobalWait = (u64, std::time::Instant, Option<std::time::Instant>);
+
+/// End `wait`, as GLOBAL frame `frame_number` lacks nothing: how long it
+/// waited, when its wait was logged.
+fn ended_wait(wait: &mut Option<GlobalWait>, frame_number: u64) -> Option<std::time::Duration> {
+    let (frame, since, logged) = wait.take()?;
+    (frame == frame_number && logged.is_some()).then(|| since.elapsed())
 }
 
 /// Whether the session headers GLOBAL frame `frame_number` carries move their

@@ -736,6 +736,24 @@ impl Rig {
         lock_ingest(self.ingest.get().unwrap()).admit_verified(frame, true);
     }
 
+    /// What the ingest asks peers for from now on.
+    pub(super) fn gap_requests(&self) -> tokio::sync::mpsc::Receiver<(Vec<u8>, u64)> {
+        let (requests, asked) = tokio::sync::mpsc::channel(64);
+        let spare = ArchiveAppShardIngest::new(
+            self.registry.clone(),
+            Arc::new(quil_crypto::FalconKeyConstructor),
+            Arc::new(StubFrameProver),
+            self.manager.clone(),
+            Arc::new(quil_tries::ShaInclusionProver),
+            self.crdt.clone(),
+            self.clock.clone(),
+        );
+        let mut ingest = lock_ingest(self.ingest.get().unwrap());
+        let running = std::mem::replace(&mut *ingest, spare);
+        *ingest = running.with_gap_fetch(requests);
+        asked
+    }
+
     /// Park the shard's frame `number` for GLOBAL frame `anchor`, as a gossiped
     /// copy is.
     pub(super) fn park(&self, number: u64, anchor: u64) {

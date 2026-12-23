@@ -1189,6 +1189,174 @@ fn a_membership_change_leaves_its_last_frame_to_the_successor() {
     }
 }
 
+/// An archive whose shard's session was sealed at its last frame, 1, in GLOBAL
+/// frame 3, which passed that frame over, holding the bodies of it and of the
+/// successor's frames 2 through `top`, none carried yet. Returns the headers
+/// of frames 1 through `top`.
+fn passed_over_below(claim: &Claim, top: u64) -> (Archive, Vec<FrameHeader>) {
+    let rig = Rig::on(hypergraph_base_domain().to_vec());
+    let request = committed(&rig, 0, |state| closing(state, &rig, 1, false));
+    let mut archive = Archive::citing(rig, claim);
+    let last = claiming(&archive.rig, claim, |_| {});
+    let submission = sealed(&archive.rig, &request, Some(&last));
+    let frame = archive.carrying(vec![single(last.clone()), seal_bundle(submission, &[])]);
+    archive.execute(&frame);
+    assert!(archive.ready(), "setup: the last frame is passed over");
+    assert_eq!(archive.rig.height(), 0, "setup: and moved nothing");
+    let state = HypergraphState::new(archive.rig.crdt.clone());
+    archive.rig.session = handoff::head(&state, &last.address).unwrap().unwrap();
+    assert_eq!(archive.rig.session.base_frame, 1, "setup: the successor");
+    archive.rig.admit_body_of(&last, vec![claim.body.clone()]);
+    let mut headers = vec![last];
+    for number in 2..=top {
+        let parent = named(headers.last().unwrap());
+        headers.push(frame_of(&archive.rig, number, parent, false));
+    }
+    (archive, headers)
+}
+
+/// What a leader, and a voter, count as held for `header`.
+fn counted(archive: &Archive, header: &FrameHeader) -> (Option<u64>, Option<u64>) {
+    let held =
+        quil_engine::archive_ingest::lock_ingest(archive.rig.ingest.get().unwrap()).held_bodies();
+    let mut need = quil_engine::leader_provider::ShardBodyNeed::for_vote(header);
+    let voter = held.held_for_vote(&need);
+    need.vote = false;
+    (held.frames_held_for(&need), voter)
+}
+
+/// The successor's frames that no GLOBAL frame carried, one or two of them,
+/// lie between the passed over frame and the first header carried: that header
+/// moves the shard through all of them, the passed over one included.
+#[test]
+fn a_header_above_the_successors_first_frame_brings_the_passed_over_one() {
+    let _recording = Recording::start();
+    let _follow = FollowTip::from(0);
+    let claim = claim();
+    let mut moved = Vec::new();
+    for top in [3, 4] {
+        let (mut archive, headers) = passed_over_below(&claim, top);
+        archive.publish(&headers[top as usize - 1..]);
+        assert_eq!(executed_tip(&archive.rig), Some(top), "setup: executed");
+        let ready = archive.ready();
+        moved.push((ready, archive.rig.height(), archive.shard_root()));
+    }
+    assert_eq!(
+        moved,
+        [(true, 3, ROOT.to_string()), (true, 4, ROOT.to_string())],
+        "ingest: the header must move the shard through every frame below it"
+    );
+}
+
+/// A leader counts the same headers as held, before any GLOBAL frame carries
+/// them.
+#[test]
+fn a_leader_counts_a_header_above_the_successors_first_frame() {
+    let _recording = Recording::start();
+    let _follow = FollowTip::from(0);
+    let claim = claim();
+    let held = [3, 4].map(|top| {
+        let (archive, headers) = passed_over_below(&claim, top);
+        counted(&archive, headers.last().unwrap()).0
+    });
+    assert_eq!(
+        held,
+        [Some(3), Some(4)],
+        "leader: every body below the header is held"
+    );
+}
+
+/// And so does a voter.
+#[test]
+fn a_voter_counts_a_header_above_the_successors_first_frame() {
+    let _recording = Recording::start();
+    let _follow = FollowTip::from(0);
+    let claim = claim();
+    let held = [3, 4].map(|top| {
+        let (archive, headers) = passed_over_below(&claim, top);
+        counted(&archive, headers.last().unwrap()).1
+    });
+    assert_eq!(
+        held,
+        [Some(3), Some(4)],
+        "voter: every body below the header is held"
+    );
+}
+
+/// Unscheduled, and below the follow executed tip frame, nothing reads a
+/// session's genesis as the frame before it, whether the header or a buffered
+/// copy names it: leader and voter decline, and sequenced ingest drops the
+/// frame it takes for another and waits, as on the release base.
+#[test]
+fn below_the_frame_a_genesis_parent_names_no_frame() {
+    let _recording = Recording::start();
+    let claim = claim();
+    let mut found = Vec::new();
+    for (frame, top) in [(None, 2), (None, 3), (Some(10), 3)] {
+        let _follow = FollowTip::from(0);
+        let (archive, headers) = passed_over_below(&claim, top);
+        set_frame(frame);
+        let header = headers.last().unwrap();
+        let counted = counted(&archive, header);
+        let ready = (archive.rig.hook)(&archive.next(std::slice::from_ref(header))).unwrap();
+        found.push((counted, ready, archive.rig.height()));
+    }
+    assert_eq!(
+        found,
+        [((None, None), false, 0); 3],
+        "below: a genesis parent must be read as the base reads it"
+    );
+}
+
+/// A passed over frame dropped as another frame, while its successor's genesis
+/// was not read as it: from the follow executed tip frame on it is asked for
+/// again and accepted, and the shard moves through it.
+#[test]
+fn a_passed_over_frame_dropped_before_is_asked_for_and_accepted() {
+    let _recording = Recording::start();
+    let _follow = FollowTip::from(0);
+    let claim = claim();
+    let (mut archive, headers) = passed_over_below(&claim, 3);
+    let carrying = archive.next(&headers[2..]);
+    set_frame(None);
+    assert!(!(archive.rig.hook)(&carrying).unwrap(), "setup: dropped");
+    set_frame(Some(0));
+    archive.execute(&carrying);
+    let mut asked = archive.rig.gap_requests();
+    assert!(!archive.ready(), "dropped: the frame is waited for");
+    assert_eq!(
+        asked.try_recv().ok(),
+        Some((headers[0].address.clone(), 1)),
+        "dropped: the frame must be asked for again"
+    );
+    archive
+        .rig
+        .admit_body_of(&headers[0], vec![claim.body.clone()]);
+    let ready = archive.ready();
+    assert_eq!(
+        (ready, archive.rig.height(), archive.shard_root().as_str()),
+        (true, 3, ROOT),
+        "dropped: the genuine frame must be accepted and move the shard"
+    );
+}
+
+/// The end of a GLOBAL frame's wait is told once, with its duration, and only
+/// when the wait itself was logged.
+#[test]
+fn the_end_of_a_logged_wait_is_told_once() {
+    use std::time::Instant;
+    let now = Instant::now();
+    let mut told = Vec::new();
+    for wait in [None, Some((5, now, None)), Some((4, now, Some(now)))] {
+        let mut wait = wait;
+        told.push(super::ended_wait(&mut wait, 5).is_some());
+        assert!(wait.is_none(), "wait: over");
+    }
+    let mut wait = Some((5, now, Some(now)));
+    told.extend([0; 2].map(|_| super::ended_wait(&mut wait, 5).is_some()));
+    assert_eq!(told, [false, false, false, true, false], "wait: told once");
+}
+
 /// Bound fee votes and allow the fence they bring from the first frame, on
 /// this thread until dropped.
 struct FeeFence;
