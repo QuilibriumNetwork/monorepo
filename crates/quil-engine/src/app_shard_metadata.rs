@@ -636,8 +636,14 @@ fn first_unregistered_renewal(member: &[u8], filter: &[u8], epoch: u64) -> bool 
 /// (`past_grace`), what its snapshot's encode waited on last, if it waited
 /// ([`crate::storage_jobs::take_wait`]), rather than load (2026-11-19: a
 /// seat waiting on GLOBAL certifying its sector was told to check CPU and
-/// disk load).
-fn unregistered_reason(filter: &[u8], epoch: u64, past_grace: bool) -> (String, &'static str) {
+/// disk load), or that there was none to encode, GLOBAL having recorded no
+/// snapshot of the shard (`recorded` false).
+fn unregistered_reason(
+    filter: &[u8],
+    epoch: u64,
+    past_grace: bool,
+    recorded: bool,
+) -> (String, &'static str) {
     const LOAD: &str = "check this node's CPU and disk load and how many seats it labels at \
                         once; the next epoch's snapshot starts again";
     if !past_grace {
@@ -653,6 +659,13 @@ fn unregistered_reason(filter: &[u8], epoch: u64, past_grace: bool) -> (String, 
              certifying the seat's sector, or a sector initialization slot freeing); check the \
              'storage job waits' lines of this seat's lane if it repeats each epoch; the next \
              epoch's snapshot starts again",
+        ),
+        None if !recorded => (
+            "GLOBAL recorded no storage snapshot of the shard for the epoch by the renewal's grace \
+             frame, as this node sees it"
+                .into(),
+            "nothing to fix in this node's load: there was nothing to encode; check whether the \
+             shard produces frames: until they reach GLOBAL its seats renew this way each epoch",
         ),
         None => (
             "the snapshot did not finish by the renewal's grace frame".into(),
@@ -719,7 +732,7 @@ fn snapshot_storage_confirm(
                         "renewing a seat without a storage registration: its snapshot was given up");
                 } else {
                     let (reason, action) =
-                        unregistered_reason(filter, epoch, frame_number >= grace_frame);
+                        unregistered_reason(filter, epoch, frame_number >= grace_frame, sources);
                     tracing::warn!(frame = frame_number, epoch, filter = %hex::encode(filter),
                         grace_frame, scope = "local", %reason, action,
                         "renewing a seat without a storage registration: this seat's frames carry no \
@@ -1017,6 +1030,50 @@ mod tests {
             "WAIT-REASON-LOST: the renewal's warning does not name its seat's wait: {warned}"
         );
         assert_eq!(crate::storage_jobs::take_wait(&filter, epoch), None);
+    }
+
+    /// A seat GLOBAL recorded no snapshot for by the grace frame (its shard
+    /// produces no frames) is told so, not to check CPU and disk load; one
+    /// whose recorded snapshot did not finish still is.
+    #[test]
+    fn a_renewal_without_a_recorded_snapshot_names_the_shard_not_load() {
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        let (member, epoch) = (vec![0x4A; 32], 77);
+        let (unrecorded, unfinished) = (vec![0x4B; 32], vec![0x4C; 32]);
+        let replicas = quil_store::replica_store::ReplicaStore::new(Arc::new(
+            quil_store::RocksDb::open_in_memory().unwrap(),
+        ));
+        for filter in [&unrecorded, &unfinished] {
+            snapshot_storage_confirm(
+                &make_crdt(),
+                &replicas,
+                std::slice::from_ref(filter),
+                &member,
+                epoch,
+                renewal_grace_frame(epoch),
+                &[(unfinished.clone(), Vec::new())],
+            )
+            .unwrap();
+        }
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let warned = |filter: &[u8]| {
+            logs.lines()
+                .find(|line| {
+                    line.contains("renewing a seat without") && line.contains(&hex::encode(filter))
+                })
+                .expect("the renewal without a registration was not warned")
+        };
+        let line = warned(&unrecorded);
+        assert!(
+            line.contains("GLOBAL recorded no storage snapshot")
+                && !line.contains("CPU and disk load"),
+            "UNRECORDED-RENEWAL-BLAMES-LOAD: {line}"
+        );
+        let line = warned(&unfinished);
+        assert!(
+            line.contains("did not finish") && line.contains("CPU and disk load"),
+            "UNFINISHED-RENEWAL-LOST-ITS-CAUSE: {line}"
+        );
     }
 
     use quil_hypergraph::testing::{MemStore, StubProver};
