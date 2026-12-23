@@ -1,4 +1,4 @@
-use super::run_migrate_db;
+use super::{ensure_conversion_finished, run_discard_worker_state, run_migrate_db};
 use quil_execution::domains::QUIL_TOKEN;
 use quil_execution::token_intrinsic::legacy_migration as coins;
 use quil_hypergraph::{shard_key_for_location, HypergraphCrdt, Location};
@@ -197,6 +197,294 @@ fn a_refused_thread_worker_store_votes_after_the_migration() {
     let expected = start(&native);
     five_frames(&expected, APP, &[0xc1]);
     assert_votes(dir.path(), &expected, APP, &[APP.to_vec()]);
+}
+
+/// The changes one frame makes to the application.
+type Frame = fn(&HypergraphCrdt);
+
+/// `frames` from frame 1, over one hypergraph, as the shard's other members
+/// ran them.
+fn native(frames: &[Frame]) -> Arc<HypergraphCrdt> {
+    let db = Arc::new(RocksDb::open_in_memory().unwrap());
+    let crdt = start(&db);
+    for (frame, run) in (1..).zip(frames) {
+        run(&crdt);
+        crdt.commit(frame).unwrap();
+    }
+    crdt
+}
+
+/// The same frames in a build without the persistent forest, which restarted
+/// before each frame in `restarts`.
+fn legacy_store(path: &Path, frames: &[Frame], restarts: &[u64]) {
+    let db = open(path);
+    let mut crdt = legacy(&db);
+    for (frame, run) in (1..).zip(frames) {
+        if restarts.contains(&frame) {
+            crdt = legacy(&db);
+        }
+        run(&crdt);
+        crdt.commit(frame).unwrap();
+    }
+}
+
+/// Write `len` bytes to the application's vertex `id`.
+fn write(crdt: &HypergraphCrdt, id: u8, len: usize) {
+    crdt.add_vertex(&at(APP, [id; 32]), &vec![id; len]).unwrap();
+}
+
+fn remove(crdt: &HypergraphCrdt, id: u8) {
+    crdt.remove_vertex(&at(APP, [id; 32])).unwrap();
+}
+
+/// The migration refuses the store at `path`, names the step that helps and
+/// leaves no forest.
+fn assert_refused(path: &Path, case: &str) {
+    let Err(error) = migrate(path) else {
+        panic!("{case}: a state that cannot be told was converted");
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("NOT migrated") && text.contains("--discard-worker-state"),
+        "{case}: {text}"
+    );
+    let db = open(path);
+    assert!(rows_under(&db, keys::FOREST_PREFIX).is_empty(), "{case}");
+    assert!(start(&db).capture_committed_shard(&APP).is_err(), "{case}");
+}
+
+/// A removal records the size it removed, whatever was written after it.
+#[test]
+fn a_removed_vertex_written_again_keeps_its_removed_size() {
+    let cases: [(&str, Vec<Frame>); 4] = [
+        (
+            "written in a later frame",
+            vec![|crdt| write(crdt, 8, 10), |crdt| remove(crdt, 8), |crdt| {
+                write(crdt, 8, 30)
+            }],
+        ),
+        (
+            "written, then removed, in one frame",
+            vec![
+                |crdt| write(crdt, 8, 10),
+                |crdt| {
+                    write(crdt, 8, 22);
+                    remove(crdt, 8);
+                },
+                |crdt| write(crdt, 8, 30),
+            ],
+        ),
+        (
+            "removed, then written, in one frame",
+            vec![|crdt| write(crdt, 8, 10), |crdt| {
+                remove(crdt, 8);
+                write(crdt, 8, 22);
+            }],
+        ),
+        (
+            "removed twice",
+            vec![
+                |crdt| write(crdt, 8, 10),
+                |crdt| remove(crdt, 8),
+                |crdt| write(crdt, 8, 30),
+                |crdt| remove(crdt, 8),
+                |crdt| write(crdt, 8, 50),
+            ],
+        ),
+    ];
+    for (case, frames) in cases {
+        println!("{case}");
+        let dir = tempfile::tempdir().unwrap();
+        legacy_store(dir.path(), &frames, &[]);
+        migrate(dir.path()).unwrap();
+        assert_votes(dir.path(), &native(&frames), APP, &[APP.to_vec()]);
+    }
+}
+
+/// The blob a removal removed is in no row if the same frame wrote another.
+#[test]
+fn a_removed_size_no_row_holds_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_store(
+        dir.path(),
+        &[
+            |crdt| write(crdt, 8, 10),
+            |crdt| {
+                write(crdt, 8, 22);
+                remove(crdt, 8);
+                write(crdt, 8, 30);
+            },
+        ],
+        &[],
+    );
+    assert_refused(dir.path(), "a removal between two writes of one frame");
+}
+
+/// A build without the persistent forest numbered its versions from zero at
+/// each start. Restarted before every frame it leaves one row of each vertex,
+/// its newest, which converts.
+#[test]
+fn a_store_restarted_before_every_frame_converts() {
+    let frames: [Frame; 3] = [
+        |crdt| {
+            write(crdt, 7, 10);
+            write(crdt, 9, 5);
+        },
+        |crdt| write(crdt, 7, 11),
+        |crdt| write(crdt, 7, 12),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    legacy_store(dir.path(), &frames, &[2, 3]);
+    migrate(dir.path()).unwrap();
+    assert_votes(dir.path(), &native(&frames), APP, &[APP.to_vec()]);
+}
+
+/// Restarted between frames, it can leave an older blob above the newest one,
+/// or no order between a write and a removal. The migration refuses those, and
+/// the step it names gives a store its worker starts on, as one whose shard
+/// state was dropped: with its frames and votes, and a shard to take again.
+#[test]
+fn a_store_whose_restarts_lost_the_order_is_refused_until_discarded() {
+    let shadowed: &[Frame] = &[
+        |crdt| write(crdt, 7, 10),
+        |crdt| write(crdt, 7, 11),
+        |crdt| write(crdt, 7, 12),
+        |crdt| write(crdt, 7, 13),
+    ];
+    let removed: &[Frame] = &[
+        |crdt| write(crdt, 8, 10),
+        |crdt| remove(crdt, 8),
+        |crdt| write(crdt, 8, 30),
+    ];
+    for (case, frames, restarts) in [
+        ("an older blob above the newest", shadowed, &[4][..]),
+        ("a removal before a restart", removed, &[3][..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        legacy_store(dir.path(), frames, restarts);
+        let cursor = keys::consensus_materialized_cursor_key(&APP);
+        let vote = keys::consensus_state_key(&APP);
+        {
+            let db = open(dir.path()).inner();
+            db.put(&cursor, 4u64.to_be_bytes()).unwrap();
+            db.put(&vote, b"a vote").unwrap();
+        }
+        assert_refused(dir.path(), case);
+
+        run_discard_worker_state(dir.path()).unwrap();
+        let db = open(dir.path());
+        let worker = start(&db);
+        roots(&worker, &APP);
+        assert_eq!(
+            quil_engine::app_handoff::dropped_lineage(
+                &worker,
+                &RocksClockStore::new(db.inner()),
+                &APP
+            )
+            .unwrap(),
+            Some(4),
+            "{case}: the engine would not take the shard's state again"
+        );
+        assert_eq!(
+            db.inner().get(&vote).unwrap().as_deref(),
+            Some(&b"a vote"[..]),
+            "{case}: the worker lost its vote"
+        );
+    }
+}
+
+/// Only a refused worker's store loses its state to that step.
+#[test]
+fn a_store_a_node_can_use_is_not_discarded() {
+    let worker = tempfile::tempdir().unwrap();
+    five_frames(&legacy(&open(worker.path())), APP, &[0xc1]);
+    migrate(worker.path()).unwrap();
+    let master = tempfile::tempdir().unwrap();
+    {
+        let db = open(master.path());
+        five_frames(&legacy(&db), APP, &[0xc1]);
+        let frame = GlobalFrame {
+            header: Some(header(HEAD)),
+            ..Default::default()
+        };
+        RocksClockStore::new(db.inner())
+            .put_global_frame(&frame, None)
+            .unwrap();
+    }
+    for dir in [worker, master] {
+        let blobs = rows_under(&open(dir.path()), keys::HG_VERTEX_DATA_V2);
+        assert!(!blobs.is_empty());
+        let error = run_discard_worker_state(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("nothing discarded"), "{error}");
+        assert_eq!(
+            rows_under(&open(dir.path()), keys::HG_VERTEX_DATA_V2),
+            blobs
+        );
+    }
+}
+
+thread_local! {
+    /// The number of applications after which this thread's migration dies.
+    static KILLED_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Called by the migration after each application.
+pub(super) fn converted(done: usize) {
+    assert_ne!(KILLED_AFTER.get(), Some(done), "killed here by the test");
+}
+
+/// A run that dies midway cleans nothing up. No node may start on the part of
+/// a forest it leaves, and the next run converts the whole store.
+#[test]
+fn a_migration_killed_midway_is_started_over() {
+    let other = [0x33; 32];
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = open(dir.path());
+        let crdt = legacy(&db);
+        five_frames(&crdt, APP, &[0xc1]);
+        five_frames(&crdt, other, &[0xc1]);
+        RocksClockStore::new(db.inner())
+            .put_global_clock_frame_header(&header(HEAD))
+            .unwrap();
+    }
+    KILLED_AFTER.set(Some(1));
+    let run = std::panic::catch_unwind(|| migrate(dir.path()));
+    KILLED_AFTER.set(None);
+    assert!(run.is_err(), "premise: the run died");
+    {
+        let db = open(dir.path());
+        assert!(
+            !rows_under(&db, keys::FOREST_PREFIX).is_empty(),
+            "premise: it left a part of the forest"
+        );
+        let worker = start(&db);
+        for app in [APP, other] {
+            assert!(
+                worker.capture_committed_shard(&app).is_err(),
+                "a worker started on a part of its forest"
+            );
+        }
+        drop(worker);
+        let error = ensure_conversion_finished(&RocksHypergraphStore::new(db.inner()))
+            .expect_err("a master would start on a part of its forest");
+        assert!(error.to_string().contains("--migrate-db"), "{error}");
+    }
+    migrate(dir.path()).unwrap();
+    {
+        let db = open(dir.path());
+        ensure_conversion_finished(&RocksHypergraphStore::new(db.inner())).unwrap();
+        assert_eq!(
+            RocksClockStore::new(db.inner()).get_global_materialized_cursor(),
+            Some(HEAD)
+        );
+    }
+    for app in [APP, other] {
+        let db = Arc::new(RocksDb::open_in_memory().unwrap());
+        let expected = start(&db);
+        five_frames(&expected, app, &[0xc1]);
+        assert_votes(dir.path(), &expected, app, &[app.to_vec()]);
+    }
 }
 
 /// Every shard of the mainnet QUIL grid.

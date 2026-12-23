@@ -21,6 +21,7 @@ use quil_types::store::{HypergraphStore, ShardKey};
 
 // The flatten core lives in the crate root.
 use crate::per_vertex_phase_leaves;
+use crate::write_order::{self, RemovedSizes};
 
 /// The `(set_type, phase_type)` string pair the legacy store keys a phase by.
 fn phase_strs(p: Phase) -> (&'static str, &'static str) {
@@ -143,9 +144,8 @@ pub fn quil_shards_for_app(app_address: &[u8; 32]) -> Vec<Vec<u32>> {
 /// `worker` is set for a worker's store, with the rows its removed vertices are
 /// in. Its tree must be the one its live commits would have written, since the
 /// other members of its shard wrote theirs that way: no tree at all for a phase
-/// without leaves, and a removal that records the size it removed. The row of a
-/// removal does not hold that size, so it is read from the removed vertex,
-/// which is what the removal saw unless the vertex was written again after it.
+/// without leaves, and a removal that records the size it removed, which
+/// [`write_order::removed_sizes`] finds.
 #[allow(clippy::too_many_arguments)]
 fn commit_subshard_phase(
     forest: &Forest,
@@ -156,30 +156,16 @@ fn commit_subshard_phase(
     buffer: Vec<(Vec<u8>, Vec<u8>)>,
     num_leaves: &mut u64,
     total_size: &mut u128,
-    worker: Option<(&RocksHypergraphStore, &ShardKey)>,
+    worker: Option<&RemovedSizes>,
 ) -> anyhow::Result<[u8; 32]> {
-    let removed_from = match (worker, phase) {
-        (Some(_), _) if buffer.is_empty() => return Ok([0; 32]),
-        (Some(rows), Phase::VertexRemoves) => Some((rows, "vertex")),
-        (Some(rows), Phase::HyperedgeRemoves) => Some((rows, "hyperedge")),
-        _ => None,
-    };
-    let leaves = match removed_from {
-        None => per_vertex_phase_leaves(buffer)?,
-        Some(((hg, shard_key), set)) => {
-            let mut sizes = Vec::with_capacity(buffer.len());
-            for (vertex, _) in &buffer {
-                let blob = hg
-                    .load_vertex_underlying_raw(set, "adds", shard_key, vertex)
-                    .map_err(|e| anyhow::anyhow!("read a removed {set}: {e}"))?;
-                sizes.push(blob.map_or(0, |blob| blob.len() as u64));
-            }
-            let mut leaves = per_vertex_phase_leaves(buffer)?;
-            for ((_, value), size) in leaves.iter_mut().zip(sizes) {
-                *value = quil_tries::sized_tombstone_leaf_value(size)?;
-            }
-            leaves
+    if worker.is_some() && buffer.is_empty() {
+        return Ok([0; 32]);
+    }
+    let leaves = match (worker, phase) {
+        (Some(sizes), Phase::VertexRemoves | Phase::HyperedgeRemoves) => {
+            write_order::removal_leaves(buffer.into_iter().map(|(vertex, _)| vertex), sizes)?
         }
+        _ => per_vertex_phase_leaves(buffer)?,
     };
     if phase == Phase::VertexAdds {
         *num_leaves += leaves.len() as u64;
@@ -252,7 +238,6 @@ fn convert_app_phases(
     prefixes: &[Vec<u32>],
     worker_store: bool,
 ) -> anyhow::Result<Option<(AppEntry, usize)>> {
-    let worker = worker_store.then_some((hg, app_shard_key));
     // Canonical bit-path per shard (resolves the QUIL-vs-split-marker overload +
     // supports non-uniform splits), in the SAME order as `prefixes`.
     let bit_paths = canonical_shard_bit_paths(prefixes);
@@ -272,6 +257,15 @@ fn convert_app_phases(
     for phase in PHASES {
         let (set, ph) = phase_strs(phase);
         let version = versions[phase as usize];
+        let removed_sizes = match ph {
+            _ if !worker_store => None,
+            "removes" => Some(write_order::removed_sizes(hg, set, app_shard_key)?),
+            _ => {
+                write_order::check_adds(hg, set, app_shard_key)?;
+                Some(RemovedSizes::new())
+            }
+        };
+        let worker = removed_sizes.as_ref();
 
         // (a) v2 pass: bucket the MVCC v2 vertices by sub-shard, and record their
         // keys so the (b) unversioned scan skips any it superseded. Bounded by the
@@ -807,18 +801,22 @@ pub fn run_conversion_in_place_with_shards(
 /// - Its sub-shards are read under the partition [`install_forest_boot`]
 ///   declares for `mainnet_quil_grid`, so they are written under that one.
 /// - Its roots must equal those the shard's other members committed live (see
-///   [`commit_subshard_phase`]).
+///   [`commit_subshard_phase`]); it fails where its rows do not tell them.
+///
+/// `converted(done, total)` follows each application.
 pub fn run_worker_conversion_in_place(
     hg: &RocksHypergraphStore,
     mainnet_quil_grid: bool,
+    converted: impl Fn(usize, usize),
 ) -> anyhow::Result<ConvertReport> {
     let forest = Forest::with_namespace(hg.raw_db(), quil_store::FOREST_NAMESPACE.to_vec());
     let mut report = ConvertReport::default();
     let mut global_apps: BTreeMap<u8, Vec<(Vec<u8>, AppEntry)>> = BTreeMap::new();
-    for shard_key in hg
+    let shard_keys = hg
         .state_shard_keys()
-        .map_err(|e| anyhow::anyhow!("state_shard_keys: {e}"))?
-    {
+        .map_err(|e| anyhow::anyhow!("state_shard_keys: {e}"))?;
+    let total = shard_keys.len();
+    for (index, shard_key) in shard_keys.into_iter().enumerate() {
         let mut versions = [0u64; 4];
         for phase in PHASES {
             let (set, ph) = phase_strs(phase);
@@ -837,6 +835,7 @@ pub fn run_worker_conversion_in_place(
         else {
             continue;
         };
+        converted(index + 1, total);
         report.shards += nonempty_shards;
         report.apps += 1;
         global_apps

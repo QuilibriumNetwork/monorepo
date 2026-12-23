@@ -40,8 +40,12 @@ pub fn run_migrate_db(target: &Path, config: &quil_config::Config) -> anyhow::Re
     let shards_store = quil_store::RocksShardsStore::new(inner.clone());
 
     // Idempotency guard: a DB that already carries forest data is already
-    // migrated — re-running would double-commit at fresh versions.
-    if hg.has_forest_data() {
+    // migrated — re-running would double-commit at fresh versions. One a killed
+    // run left is a part of a forest: it goes, and the store is converted anew.
+    if hg.forest_conversion_unfinished()? {
+        println!("an earlier run did not finish: removing its partial forest and converting again");
+        hg.clear_forest_data()?;
+    } else if hg.has_forest_data() {
         println!("forest data already present — DB is already migrated; nothing to do");
         return Ok(());
     }
@@ -80,8 +84,66 @@ pub fn run_migrate_db(target: &Path, config: &quil_config::Config) -> anyhow::Re
             .map_err(|e| anyhow::anyhow!("seed materialized cursor: {e}"))?;
         println!("materialized cursor seeded to head frame {head_n}");
     }
+    hg.finish_forest_conversion()?;
 
     println!("=== migration complete ===");
+    Ok(())
+}
+
+/// Fail a node's start on a store whose conversion was stopped midway: it
+/// would commit GLOBAL state to a forest that lacks part of it.
+pub(crate) fn ensure_conversion_finished(
+    hg: &quil_store::RocksHypergraphStore,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !hg.forest_conversion_unfinished()?,
+        "a --migrate-db run on this store did not finish, so its state forest is incomplete; run \
+         --migrate-db on the store again, which starts the conversion over, then start the node"
+    );
+    Ok(())
+}
+
+/// `--discard-worker-state`: drop the application state of the worker's store
+/// at `path` when `--migrate-db` refuses it. The worker keeps its frames, its
+/// cursors and its votes, and each shard is recorded as one whose state was
+/// dropped, which its engine takes again from the shard's committee.
+pub fn run_discard_worker_state(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !path.as_os_str().is_empty(),
+        "name the worker's store: --discard-worker-state <path>"
+    );
+    let db = quil_store::RocksDb::open(path)
+        .map_err(|e| anyhow::anyhow!("open rocksdb {}: {e}", path.display()))?;
+    let inner = db.inner();
+    let hg = quil_store::RocksHypergraphStore::new(inner.clone());
+    anyhow::ensure!(
+        is_worker_store(&inner, &quil_store::RocksClockStore::new(inner.clone()))?,
+        "nothing discarded: this is a master's store, or a worker's that does not say so"
+    );
+    anyhow::ensure!(
+        !hg.has_forest_data(),
+        "nothing discarded: this store has its state forest, so its worker can use it"
+    );
+    if !crate::master_node::worker_manager::holds_hypergraph_state(&inner) {
+        println!("the store holds no application state; nothing to discard");
+        return Ok(());
+    }
+    let lineages = quil_engine::worker_payload_eviction::lineages(&inner)?;
+    let records: Vec<_> = lineages
+        .iter()
+        .map(|(filter, cursor)| {
+            (
+                quil_store::encoding::app_lineage_dropped_key(filter),
+                cursor.to_be_bytes().to_vec(),
+            )
+        })
+        .collect();
+    hg.discard_application_state(&records)?;
+    println!(
+        "discarded the application state of {} shards; the worker takes it again from each \
+         shard's committee when it starts",
+        lineages.len()
+    );
     Ok(())
 }
 
@@ -165,8 +227,17 @@ fn convert_state(
 
     // Step 2 — build the JMT forest over the now-transparent state.
     println!("--- building JMT forest ---");
+    hg.begin_forest_conversion()?;
     let report = if worker {
-        quil_forest_migrate::run_worker_conversion_in_place(hg, config.p2p.network == 0)
+        quil_forest_migrate::run_worker_conversion_in_place(
+            hg,
+            config.p2p.network == 0,
+            |done, total| {
+                println!("  applications: {done} of {total}");
+                #[cfg(test)]
+                tests::converted(done);
+            },
+        )
     } else {
         quil_forest_migrate::run_conversion_in_place_with_shards(hg, shards_store, 0, head_n)
     }
@@ -183,6 +254,7 @@ fn convert_state(
         Ok(report) => report,
         Err(error) => {
             hg.clear_forest_data()
+                .and_then(|()| hg.finish_forest_conversion())
                 .map_err(|e| anyhow::anyhow!("{error}; its partial forest was not removed: {e}"))?;
             return Err(error);
         }

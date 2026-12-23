@@ -62,6 +62,14 @@ pub struct Args {
     #[arg(long)]
     pub migrate_db: Option<PathBuf>,
 
+    /// Drop the application state inside the worker's own store at the given
+    /// path, then exit. Only for a worker's store that `--migrate-db` refuses
+    /// because its rows no longer tell the state apart: the worker keeps its
+    /// frames and votes, and takes the state again from its shard's other
+    /// members or an archive, one of which must hold it. No node may run on it.
+    #[arg(long)]
+    pub discard_worker_state: Option<PathBuf>,
+
     /// OFFLINE dry-run of the unified split reset against a snapshot DB (the given
     /// path, or config.db.path). Reports the BEFORE grid + prover state, runs the
     /// flag-day reset (QUIL grid → genesis + prover-tree wipe/rebuild), reports the

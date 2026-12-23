@@ -28,6 +28,7 @@ use quil_tries::{deserialize_go_tree, VectorCommitmentTree};
 
 mod consolidation;
 mod walk;
+mod write_order;
 pub use consolidation::run_unified_consolidation;
 pub use walk::{
     convert_app, convert_app_at_versions, convert_db, convert_shard, indexed_shard_keys,

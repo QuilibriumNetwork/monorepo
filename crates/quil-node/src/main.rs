@@ -805,6 +805,16 @@ async fn node_main() -> anyhow::Result<ExitCode> {
         };
     }
 
+    if let Some(ref path) = args.discard_worker_state {
+        return match forest_migration::run_discard_worker_state(path) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(e) => {
+                eprintln!("{e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+
     if let Some(ref snapshot_path) = args.dry_run_reset {
         return match dry_run_reset::run_dry_run_reset(
             snapshot_path,

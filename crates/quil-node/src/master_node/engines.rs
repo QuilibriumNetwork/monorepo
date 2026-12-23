@@ -40,6 +40,7 @@ pub(crate) fn init_engines(
     // forest-native node builds on the persistent forest from genesis instead of
     // the ephemeral in-memory default). A store with un-migrated legacy state
     // (committed frames, no forest) is skipped — it must run `--migrate-db`.
+    crate::forest_migration::ensure_conversion_finished(&storage.hg_store)?;
     let store_is_fresh = storage
         .clock_store
         .get_latest_frame_number()
