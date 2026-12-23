@@ -326,4 +326,38 @@ mod r112_d2_tests {
             );
         }
     }
+
+    /// On mainnet the archives the operator configures come first and every
+    /// built-in archive stays, also when no configured entry parses.
+    #[test]
+    fn configured_archives_add_to_the_mainnet_built_in_ones() {
+        let built_in = query_endpoints("", &[], 0);
+        assert!(!built_in.is_empty());
+        for (configured, own) in [
+            ("/ip4/8.8.8.8/tcp/8340", Some("8.8.8.8:8340")),
+            (
+                "/dns6/archive.example.com/tcp/8340",
+                Some("archive.example.com:8340"),
+            ),
+            ("not an address", None),
+        ] {
+            let mut expected: Vec<String> = own.into_iter().map(String::from).collect();
+            expected.extend(built_in.iter().cloned());
+            assert_eq!(
+                query_endpoints("", &[configured.to_string()], 0),
+                expected,
+                "configured_archives_replaced_the_built_in_ones: {configured}"
+            );
+        }
+    }
+
+    /// Another network has no built-in archives: the configured list is all.
+    #[test]
+    fn configured_archives_are_the_whole_list_off_mainnet() {
+        assert_eq!(
+            query_endpoints("", &["/ip4/127.0.0.1/tcp/8340".to_string()], 1),
+            ["127.0.0.1:8340"],
+            "built_in_archives_off_mainnet"
+        );
+    }
 }
