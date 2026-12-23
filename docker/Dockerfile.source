@@ -41,6 +41,25 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# The lattice proof C (quil-lattice-proof-sys) compiles with `clang`. 22.04
+# ships clang 14, whose code verifies proofs slower than clang 18's, so take
+# 18 from LLVM's jammy repository as the default `clang`. Its libclang 18 is
+# also the one bindgen loads, ahead of the clang package's 14.
+ARG CLANG18_VERSION=1:18.1.8~++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144
+RUN install -d -m 0755 /etc/apt/keyrings && \
+    curl -fsSL -o /etc/apt/keyrings/apt.llvm.org.asc \
+        https://apt.llvm.org/llvm-snapshot.gpg.key && \
+    echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
+        > /etc/apt/sources.list.d/llvm18.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends "clang-18=${CLANG18_VERSION}" && \
+    ln -s /usr/bin/clang-18 /usr/local/bin/clang && \
+    clang --version | grep -F 'clang version 18.' && \
+    rm -rf /var/lib/apt/lists/*
+# quil-lattice-proof-sys's build script reruns when this changes, so a cached
+# target directory does not keep objects from another clang.
+ENV QUIL_LATTICE_CLANG_VERSION=${CLANG18_VERSION}
+
 ARG PROTOC_VERSION=25.1
 RUN ARCH=$(dpkg --print-architecture) && \
     case ${ARCH} in \

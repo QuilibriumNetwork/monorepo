@@ -4,6 +4,10 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor");
     println!("cargo:rerun-if-changed=adapter");
     println!("cargo:rerun-if-env-changed=QUIL_LATTICE_X86_NATIVE");
+    // Cargo does not see a compiler upgrade behind the same `clang` name. The
+    // source Dockerfiles set this to their clang version, so a kept target
+    // directory recompiles the C when that changes.
+    println!("cargo:rerun-if-env-changed=QUIL_LATTICE_CLANG_VERSION");
     if env::var_os("CARGO_FEATURE_NATIVE_BACKEND").is_none() {
         println!("cargo:rustc-env=QUIL_LATTICE_BUILD_MODE=none");
         return;
