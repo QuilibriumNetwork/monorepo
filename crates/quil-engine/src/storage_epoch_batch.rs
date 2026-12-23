@@ -1019,7 +1019,8 @@ pub fn note_settlement_asked(
 /// the node's proof batch at GLOBAL frame `frame`
 /// ([`note_settlement_asked`]). Not a send to GLOBAL: the batch publishes
 /// it, possibly in another process, and may still give it up waiting for
-/// memory (`crate::storage_snapshot::settlement_memory`).
+/// memory (`crate::storage_snapshot::settlement_memory`) or drop it while
+/// the settlement is held ([`handed_settlement_held`]).
 pub fn note_settlement_handed(member: &[u8; 32], filter: &[u8], epoch: u64, frame: u64) {
     let Ok(mut sends) = settlement_sends().lock() else {
         return;
@@ -1095,12 +1096,14 @@ fn head_and_view() -> (Option<u64>, Option<u64>) {
     (head.max(crate::storage_snapshot::global_frame()), view)
 }
 
-/// A settlement an archive took: this node's GLOBAL frame then, when, and
-/// the frame the first send held since was due at ([`settlement_held`]).
+/// A settlement an archive took: this node's GLOBAL frame then, when, the
+/// frame the first send held since was due at ([`settlement_held`]), and the
+/// parts handed to this node and dropped since ([`handed_settlement_held`]).
 struct TakenSettlement {
     at: u64,
     since: Instant,
     held_from: Option<u64>,
+    dropped: u32,
 }
 
 fn taken_settlements() -> &'static Mutex<HashMap<SettlementKey, TakenSettlement>> {
@@ -1110,7 +1113,8 @@ fn taken_settlements() -> &'static Mutex<HashMap<SettlementKey, TakenSettlement>
 
 /// Note that an archive took a proof carrying the settlements among
 /// `member`'s `seats` ([`note_archive_answer`]), as of now: taken again, a
-/// settlement is held from the later time, its sends held already kept.
+/// settlement is held from the later time, its sends held and parts dropped
+/// already kept.
 fn note_settlements_taken(member: &[u8; 32], seats: &[(Vec<u8>, u64, bool, bool)]) {
     let (Some(at), _) = head_and_view() else {
         return;
@@ -1122,13 +1126,16 @@ fn note_settlements_taken(member: &[u8; 32], seats: &[(Vec<u8>, u64, bool, bool)
     taken.retain(|(_, _, e), _| e.saturating_add(1) >= newest);
     for (filter, epoch, _, _) in seats.iter().filter(|seat| seat.3) {
         let key = (*member, filter.clone(), *epoch);
-        let held_from = taken.get(&key).and_then(|entry| entry.held_from);
+        let (held_from, dropped) = taken
+            .get(&key)
+            .map_or((None, 0), |entry| (entry.held_from, entry.dropped));
         taken.insert(
             key,
             TakenSettlement {
                 at,
                 since: Instant::now(),
                 held_from,
+                dropped,
             },
         );
     }
@@ -1191,6 +1198,19 @@ fn hold_end(
 /// Known only in the process that talks to the archives: a cluster worker
 /// sends, and its master holds ([`deliver`]).
 pub fn settlement_held(member: &[u8; 32], filter: &[u8], epoch: u64) -> bool {
+    held_or_released(member, filter, epoch, false)
+}
+
+/// [`settlement_held`] for the settlement part `seat` handed to this node,
+/// which drops it while held: its worker counted it as handed
+/// ([`note_settlement_handed`]), so the hold's end logs how many were
+/// dropped.
+fn handed_settlement_held(seat: &PreparedSeat) -> bool {
+    held_or_released(&seat.member, &seat.part.shard_filter, seat.part.epoch, true)
+}
+
+/// [`settlement_held`], counting a part dropped if held and `handed` over.
+fn held_or_released(member: &[u8; 32], filter: &[u8], epoch: u64, handed: bool) -> bool {
     let (Some(head), view) = head_and_view() else {
         return false;
     };
@@ -1201,9 +1221,12 @@ pub fn settlement_held(member: &[u8; 32], filter: &[u8], epoch: u64) -> bool {
     let Some(entry) = taken.get_mut(&key) else {
         return false;
     };
-    let (at, held_from) = (entry.at, entry.held_from);
+    let (at, held_from, dropped) = (entry.at, entry.held_from, entry.dropped);
     let Some(end) = hold_end(epoch, at, head, view, entry.since.elapsed()) else {
         entry.held_from = Some(held_from.unwrap_or(head));
+        if handed {
+            entry.dropped = dropped.saturating_add(1);
+        }
         drop(taken);
         let through = at.saturating_add(SETTLEMENT_RESEND_FRAMES);
         crate::global_view_refresh::shared().request(
@@ -1226,8 +1249,9 @@ pub fn settlement_held(member: &[u8; 32], filter: &[u8], epoch: u64) -> bool {
     if let Some(from) = held_from {
         count_held_sends(&key, head.saturating_sub(from));
         info!(member = %hex::encode(member), filter = %hex::encode(filter), epoch, taken_frame = at,
-            global_frame = head, committed_view = ?view, ended = ?end,
-            "storage settlement goes again: an archive took it and this node's view of GLOBAL still shows it owed");
+            global_frame = head, committed_view = ?view, ended = ?end, dropped,
+            "storage settlement goes again: an archive took it and this node's view of GLOBAL still shows it owed. \
+             `dropped` counts the parts workers handed this node meanwhile, which it did not send");
     }
     false
 }
@@ -1263,7 +1287,7 @@ pub enum SettlementOutcome {
 /// Log once how each settlement this worker sent of `member`'s seat on
 /// `filter` ended, as seen at GLOBAL frame `frame`: one line each, with its
 /// sends; `open(epoch)` is what its slot shows (`None`: no slot in view).
-/// Returns them by epoch, with the times each went again.
+/// Returns them by epoch, with the times each was handed again.
 pub fn settlement_outcomes(
     member: &[u8; 32],
     filter: &[u8],
@@ -1292,7 +1316,9 @@ pub fn settlement_outcomes(
             SettlementOutcome::Settled => {
                 info!(epoch, filter = %hex::encode(filter), asked_frame = sent.asked, first_handed_frame = sent.first,
                     last_handed_frame = sent.last, handed = sent.handed, resent, global_frame = frame, window_end = until,
-                    "storage settlement recorded: its slot shows GLOBAL settled it");
+                    "storage settlement recorded: its slot shows GLOBAL settled it. `handed` and `resent` count parts handed to \
+                     the node, which drops those that come while it holds the settlement (its `storage settlement not sent \
+                     again yet` line)");
             }
             SettlementOutcome::Unsettled if sent.handed == 0 && sent.missing_replica => {
                 warn!(epoch, filter = %hex::encode(filter), asked_frame = sent.asked, handed = sent.handed,
@@ -1307,7 +1333,8 @@ pub fn settlement_outcomes(
                     "storage settlement not seen recorded by its window's end: no GLOBAL frame carried any of its parts in this \
                      node's view (which may trail GLOBAL by a registry pull); GLOBAL withholds the member's storage share for the \
                      unproven roots. `handed` counts the parts this worker prepared for the node's proof batch, which sends them \
-                     to GLOBAL: at 0 none was prepared, see this lane's memory wait lines; above 0, check the node's `storage \
+                     to GLOBAL but for those it drops while it holds the settlement (`dropped` in its `storage settlement goes \
+                     again` lines): at 0 none was prepared, see this lane's memory wait lines; above 0, check the node's `storage \
                      settlement gave up waiting for memory` and `storage epoch proof not delivered` lines and the GLOBAL frame rate");
             }
         }
@@ -2955,7 +2982,7 @@ pub fn deliver(message: SeatMessage, publish: Publish) {
             SeatMessage::Part(seat) if seat.solo => {
                 if seat.part.settles && !seat.part.seals {
                     drop(collections);
-                    if settlement_held(&seat.member, &seat.part.shard_filter, seat.part.epoch) {
+                    if handed_settlement_held(&seat) {
                         return;
                     }
                     gather_settlement(seat, publish);
@@ -6038,6 +6065,62 @@ mod tests {
         assert!(
             gathering(),
             "HOLD-RELEASED: the node drops a settlement no longer held"
+        );
+    }
+
+    /// The node's line at a hold's end counts the parts handed to it that it
+    /// dropped, each of which a cluster worker counts as handed. The count
+    /// outlives the settlement being taken again while held, takes in no
+    /// check made before a part is prepared, and starts anew with the next
+    /// hold.
+    #[test]
+    fn a_holds_end_counts_the_parts_handed_to_the_node_and_dropped() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
+        let epoch = 1500;
+        let (from, _) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        let progress = progress_at(from, from);
+        let seats = settlements_of(64, &[(1, epoch)]);
+        let member = seats[0].member;
+        let hand = || deliver(SeatMessage::Part(seats[0].clone()), Arc::new(|_| {}));
+        let gathering = || settlement_gathers().lock().unwrap().contains_key(&member);
+        let released = || logs.lines_with("storage settlement goes again");
+        made_and_answered(seats.clone(), ArchiveAnswer::Taken);
+        for frames in [10, 20, 30] {
+            progress.0.store(from + frames, Ordering::SeqCst);
+            hand();
+        }
+        assert!(!gathering(), "premise: all three parts dropped");
+        progress.1.store(from + 30, Ordering::SeqCst);
+        hand();
+        assert!(gathering(), "premise: the part goes once released");
+        let first = released();
+        eprintln!("REACH held-handoffs-dropped {first:?}");
+        assert_eq!(first.len(), 1, "premise: one line at the hold's end");
+        assert!(
+            first[0].contains("dropped=3"),
+            "DROPPED-COUNT: the hold's end does not count the 3 parts dropped: {first:?}"
+        );
+
+        let taken = || {
+            note_archive_answer(
+                &member,
+                &[(vec![1], epoch, false, true)],
+                ArchiveAnswer::Taken,
+            )
+        };
+        taken();
+        progress.0.store(from + 40, Ordering::SeqCst);
+        hand();
+        taken();
+        assert!(settlement_held(&member, &[1], epoch), "premise: held still");
+        progress.1.store(from + 50, Ordering::SeqCst);
+        assert!(!settlement_held(&member, &[1], epoch), "premise: released");
+        let both = released();
+        assert_eq!(both.len(), 2, "premise: a line at the second hold's end");
+        assert!(
+            both[1].contains("dropped=1"),
+            "DROPPED-RETAKEN: the second hold's end does not count its one part dropped: {both:?}"
         );
     }
 

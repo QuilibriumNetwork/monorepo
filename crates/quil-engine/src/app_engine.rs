@@ -4787,8 +4787,8 @@ impl StorageEpochCheck {
         );
         let settle = owed.filter(|_| due.is_some());
         // A settlement sent alone goes again apart from the seat's attempts,
-        // without its seal, until its slot shows it settled: an archive drops
-        // a submission no GLOBAL frame carried after ten frames.
+        // without its seal, until its slot shows it settled: an archive short
+        // of room may drop one before a GLOBAL frame carries it.
         let (attempt_due, attempts) = crate::storage_snapshot::epoch_proof_attempt_due(
             &member,
             shard,
