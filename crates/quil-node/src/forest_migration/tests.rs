@@ -230,7 +230,11 @@ fn legacy_store(path: &Path, frames: &[Frame], restarts: &[u64]) {
 
 /// Write `len` bytes to the application's vertex `id`.
 fn write(crdt: &HypergraphCrdt, id: u8, len: usize) {
-    crdt.add_vertex(&at(APP, [id; 32]), &vec![id; len]).unwrap();
+    write_to(crdt, APP, id, len);
+}
+
+fn write_to(crdt: &HypergraphCrdt, app: [u8; 32], id: u8, len: usize) {
+    crdt.add_vertex(&at(app, [id; 32]), &vec![id; len]).unwrap();
 }
 
 fn remove(crdt: &HypergraphCrdt, id: u8) {
@@ -389,6 +393,143 @@ fn a_store_whose_restarts_lost_the_order_is_refused_until_discarded() {
             db.inner().get(&vote).unwrap().as_deref(),
             Some(&b"a vote"[..]),
             "{case}: the worker lost its vote"
+        );
+    }
+}
+
+/// A root the tree returns to keeps the entry of its last commit only, so the
+/// entries can rise with the frames over a restart.
+#[test]
+fn a_store_whose_repeated_roots_hide_a_restart_is_refused() {
+    let value: &[Frame] = &[
+        |crdt| write(crdt, 7, 10),
+        |crdt| write(crdt, 7, 11),
+        |crdt| write(crdt, 7, 10),
+        |crdt| write(crdt, 7, 10),
+        |crdt| write(crdt, 7, 11),
+        |crdt| write(crdt, 9, 5),
+    ];
+    let size: &[Frame] = &[
+        |crdt| write(crdt, 8, 10),
+        |crdt| write(crdt, 8, 20),
+        |crdt| remove(crdt, 8),
+        |crdt| write(crdt, 8, 10),
+        |crdt| write(crdt, 8, 20),
+        |crdt| write(crdt, 8, 30),
+    ];
+    for (case, frames) in [("a value", value), ("a removed size", size)] {
+        let dir = tempfile::tempdir().unwrap();
+        legacy_store(dir.path(), frames, &[4]);
+        {
+            let store = RocksHypergraphStore::new(open(dir.path()).inner());
+            let history = store.root_history("vertex", "adds", &APP).unwrap();
+            let entries: Vec<_> = history.iter().map(|(f, v, _)| (*f, *v)).collect();
+            assert_eq!(entries, [(4, 0), (5, 1), (6, 2)], "premise: {case}");
+        }
+        assert_refused(dir.path(), case);
+    }
+}
+
+/// A coin of an early release, whose slots decrypt to nothing.
+fn legacy_coin() -> quil_tries::VectorCommitmentTree {
+    let mut slot = vec![0; 621];
+    for point in [0, 113, 226, 507, 564] {
+        slot[point] = 1; // the identity of the curve
+    }
+    let mut tree = quil_tries::VectorCommitmentTree::new();
+    for index in [1u64, 2] {
+        tree.insert(&index.to_be_bytes(), &slot, &[], &621.into())
+            .unwrap();
+    }
+    tree
+}
+
+/// A worker's store that holds [`legacy_coin`], as the row an early release
+/// wrote, under the rows of `frames`.
+fn legacy_coin_store(path: &Path, frames: &[Frame], restarts: &[u64]) {
+    let coin = at(QUIL_TOKEN, [0x11; 32]);
+    RocksHypergraphStore::new(open(path).inner())
+        .migrate_put_vertex_underlying(
+            "vertex",
+            "adds",
+            &shard_key_for_location(&coin),
+            &coin.to_id(),
+            &quil_tries::serialize_go_tree(legacy_coin().root.as_ref()).unwrap(),
+        )
+        .unwrap();
+    legacy_store(path, frames, restarts);
+}
+
+/// The conversion of coins changes the tree the store's roots are of. That
+/// must not refuse a store whose order is known, nor hide a lost one.
+#[test]
+fn a_store_with_a_legacy_coin_converts_only_if_its_order_is_known() {
+    let known: [Frame; 3] = [
+        |crdt| write_to(crdt, QUIL_TOKEN, 7, 10),
+        |crdt| write_to(crdt, QUIL_TOKEN, 7, 11),
+        |crdt| write_to(crdt, QUIL_TOKEN, 9, 5),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    legacy_coin_store(dir.path(), &known, &[]);
+    migrate(dir.path()).unwrap();
+    let (address, _, tree) = coins::migrate_legacy_coin(&QUIL_TOKEN, &legacy_coin(), &[0x11; 32])
+        .unwrap()
+        .expect("premise: the coin is one the migration converts");
+    let expected = native(&known);
+    expected
+        .add_vertex(
+            &at(QUIL_TOKEN, address),
+            &quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap(),
+        )
+        .unwrap();
+    expected.commit(4).unwrap();
+    assert_votes(dir.path(), &expected, QUIL_TOKEN, &quil_filters());
+
+    let hidden: &[Frame] = &[
+        |crdt| write_to(crdt, QUIL_TOKEN, 7, 10),
+        |crdt| write_to(crdt, QUIL_TOKEN, 7, 11),
+        |crdt| write_to(crdt, QUIL_TOKEN, 7, 10),
+        |crdt| write_to(crdt, QUIL_TOKEN, 7, 10),
+        |crdt| write_to(crdt, QUIL_TOKEN, 7, 11),
+        |crdt| write_to(crdt, QUIL_TOKEN, 9, 5),
+    ];
+    let spent: &[Frame] = &[|crdt| {
+        crdt.remove_vertex(&at(QUIL_TOKEN, [0x11; 32])).unwrap();
+    }];
+    for (case, frames, restarts) in [
+        ("a coin beside a hidden restart", hidden, &[4][..]),
+        ("a removed coin, whose size went with it", spent, &[]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        legacy_coin_store(dir.path(), frames, restarts);
+        assert_refused(dir.path(), case);
+    }
+}
+
+/// A path without a store is a mistyped one: a step that opened it would make
+/// an empty store there and report success.
+#[test]
+fn a_path_without_a_store_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = quil_config::Config::default();
+    for path in [dir.path().join("absent"), dir.path().to_path_buf()] {
+        for (step, run) in [
+            ("discard", run_discard_worker_state(&path)),
+            ("migrate", run_migrate_db(&path, &config)),
+            (
+                "coins",
+                crate::legacy_migration::run_migrate_legacy(&path, &config),
+            ),
+        ] {
+            let Err(error) = run else {
+                panic!("{step}: a path without a store was accepted");
+            };
+            assert!(error.to_string().contains("no store at"), "{step}: {error}");
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "a refused step wrote to the path"
         );
     }
 }

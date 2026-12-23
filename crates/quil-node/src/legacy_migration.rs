@@ -31,6 +31,7 @@ pub fn run_migrate_legacy(target: &Path, config: &quil_config::Config) -> anyhow
         anyhow::bail!("no database path given and config.db.path is empty");
     }
 
+    crate::forest_migration::ensure_store_exists(Path::new(&path))?;
     println!("=== Migrating legacy verenc coins → transparent entries (in place) ===");
     println!("database (rocksdb): {path}");
 

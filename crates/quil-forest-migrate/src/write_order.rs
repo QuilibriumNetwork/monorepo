@@ -87,45 +87,65 @@ fn refuse(set: &str, shard: &ShardKey, why: &str) -> anyhow::Error {
     )
 }
 
+/// The root a tree of the worker's has with `leaves`.
+fn root_of(shard: &ShardKey, leaves: Leaves) -> anyhow::Result<[u8; 32]> {
+    // The root does not depend on the phase.
+    Forest::in_memory().commit_shard_phase_raw(&shard.l2, Phase::VertexAdds, 0, leaves)
+}
+
 /// Fail unless the greatest version of every vertex of `set` is its newest: in
-/// a store restarted between them an older blob can have the greater one.
+/// a store restarted between them an older blob can have the greater one. The
+/// frames of the roots do not always show the restart, since a root the tree
+/// returned to loses its older entry; the newest root does, since it is of the
+/// blobs the worker held last.
 pub(crate) fn check_adds(
     hg: &RocksHypergraphStore,
     set: &str,
     shard: &ShardKey,
 ) -> anyhow::Result<()> {
-    let mut newest = None;
-    hg.for_each_vertex_v2_row(set, "adds", shard, |_, version, _| {
-        newest = newest.max(Some(version));
-    })?;
-    let Some(newest) = newest else { return Ok(()) };
-    if Commits::read(hg, set, "adds", shard, newest)?.is_some() {
-        return Ok(());
-    }
-    let mut seen: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut greatest: HashMap<Vec<u8>, (u64, Vec<u8>)> = HashMap::new();
+    let mut newest = 0;
     let mut differ = false;
-    hg.for_each_vertex_v2_row(set, "adds", shard, |vertex, _, blob| {
-        match seen.get(vertex) {
-            Some(other) => differ |= other != blob,
+    hg.for_each_vertex_v2_row(set, "adds", shard, |vertex, version, blob| {
+        newest = newest.max(version);
+        match greatest.get_mut(vertex) {
+            Some(held) => {
+                differ |= held.1 != blob;
+                if held.0 < version {
+                    *held = (version, blob.to_vec());
+                }
+            }
             None => {
-                seen.insert(vertex.to_vec(), blob.to_vec());
+                greatest.insert(vertex.to_vec(), (version, blob.to_vec()));
             }
         }
     })?;
-    if differ {
-        return Err(refuse(
-            set,
-            shard,
-            "the worker restarted between two values of one entry",
-        ));
+    // The last write of a vertex always has its row, so with one value there
+    // is no order to know.
+    if !differ {
+        return Ok(());
     }
-    Ok(())
+    if let Some(commits) = Commits::read(hg, set, "adds", shard, newest)? {
+        let held = greatest
+            .into_iter()
+            .map(|(vertex, (_, blob))| (vertex, blob));
+        if root_of(shard, crate::per_vertex_phase_leaves(held)?)? == commits.root {
+            return Ok(());
+        }
+    }
+    Err(refuse(
+        set,
+        shard,
+        "the worker restarted between two values of one entry",
+    ))
 }
 
 /// The size of each removed vertex of `set` when it was last removed. The
 /// removal's row does not hold it; the vertex's blobs and the frames of both
-/// trees do, but for a vertex both removed and written in one frame, which the
-/// worker's own newest root settles. Fails where nothing does.
+/// trees do, but for a vertex both removed and written in one frame. The
+/// worker's own newest root settles that, and confirms every size read from
+/// versioned rows, or missing because the coin conversion deleted the blob.
+/// Fails where the root does not.
 pub(crate) fn removed_sizes(
     hg: &RocksHypergraphStore,
     set: &str,
@@ -166,7 +186,10 @@ pub(crate) fn removed_sizes(
                 .insert(version, blob.len() as u64);
         }
     })?;
-    if written.is_empty() {
+    let missing = removed
+        .iter()
+        .any(|(vertex, version)| version.is_some() && !sizes.contains_key(vertex));
+    if written.is_empty() && !missing {
         return Ok(sizes);
     }
 
@@ -179,13 +202,16 @@ pub(crate) fn removed_sizes(
     };
     let removals =
         Commits::read(hg, set, "removes", shard, newest_removal)?.ok_or_else(restarted)?;
-    let adds = Commits::read(hg, set, "adds", shard, newest_add)?.ok_or_else(restarted)?;
+    let adds = if written.is_empty() {
+        None
+    } else {
+        Some(Commits::read(hg, set, "adds", shard, newest_add)?.ok_or_else(restarted)?)
+    };
     // The sizes if a write in the removal's own frame came first, and if it
     // came second.
     let mut second = sizes.clone();
-    let mut settled = true;
     for (vertex, versions) in &written {
-        let Some(removal) = removed[vertex] else {
+        let (Some(removal), Some(adds)) = (removed[vertex], adds.as_ref()) else {
             continue;
         };
         let (from, to) = removals.frames_of(removal);
@@ -198,29 +224,19 @@ pub(crate) fn removed_sizes(
                 second.insert(vertex.clone(), *size);
             }
         }
-        settled &= sizes.get(vertex) == second.get(vertex);
-    }
-    if settled {
-        return Ok(sizes);
     }
     for candidate in [sizes, second] {
         let versioned = removed
             .iter()
             .filter(|(_, version)| version.is_some())
             .map(|(vertex, _)| vertex.clone());
-        let root = Forest::in_memory().commit_shard_phase_raw(
-            &shard.l2,
-            Phase::VertexRemoves,
-            0,
-            removal_leaves(versioned, &candidate)?,
-        )?;
-        if root == removals.root {
+        if root_of(shard, removal_leaves(versioned, &candidate)?)? == removals.root {
             return Ok(candidate);
         }
     }
     Err(refuse(
         set,
         shard,
-        "entries were written and removed in one frame, in an order the last root does not settle",
+        "the sizes of the removed entries do not give the worker's last root",
     ))
 }

@@ -26,6 +26,7 @@ pub fn run_migrate_db(target: &Path, config: &quil_config::Config) -> anyhow::Re
         anyhow::bail!("no database path given and config.db.path is empty");
     }
 
+    ensure_store_exists(Path::new(&path))?;
     println!("=== Migrating KZG state → JMT forest (in place) ===");
     println!("database (rocksdb): {path}");
 
@@ -90,6 +91,19 @@ pub fn run_migrate_db(target: &Path, config: &quil_config::Config) -> anyhow::Re
     Ok(())
 }
 
+/// Fail unless `path` holds a store. Opening a path that holds none, as a
+/// mistyped one, creates an empty store there, on which a one-time command
+/// finds nothing to do and reports success.
+pub(crate) fn ensure_store_exists(path: &Path) -> anyhow::Result<()> {
+    // Every RocksDB store has this file from its creation on.
+    anyhow::ensure!(
+        path.join("CURRENT").is_file(),
+        "no store at {}: nothing was changed; check the path",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Fail a node's start on a store whose conversion was stopped midway: it
 /// would commit GLOBAL state to a forest that lacks part of it.
 pub(crate) fn ensure_conversion_finished(
@@ -112,6 +126,7 @@ pub fn run_discard_worker_state(path: &Path) -> anyhow::Result<()> {
         !path.as_os_str().is_empty(),
         "name the worker's store: --discard-worker-state <path>"
     );
+    ensure_store_exists(path)?;
     let db = quil_store::RocksDb::open(path)
         .map_err(|e| anyhow::anyhow!("open rocksdb {}: {e}", path.display()))?;
     let inner = db.inner();
