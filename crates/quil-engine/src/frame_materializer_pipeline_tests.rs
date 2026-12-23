@@ -306,6 +306,37 @@ fn a_canonical_clock_written_ahead_by_sync_uses_the_legacy_order() {
     assert_eq!(rig.source.last_materialized_frame(), 0);
 }
 
+/// An archive filling holes below a canonical clock that sync wrote ahead
+/// publishes every one through the legacy materializer: only the first warns.
+#[test]
+fn many_frames_below_a_canonical_clock_ahead_warn_once() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let at = |number: u64| {
+        let mut frame = certified_deploy(&rig);
+        frame.header.as_mut().unwrap().frame_number = number;
+        frame
+    };
+    save(rig.clock.as_ref(), &at(1000));
+    let (pipeline, _) = pipeline(&rig, vec![], 8);
+    for number in 1..=20 {
+        pipeline.prune_through(number - 1);
+        assert!(pipeline.offer(at(number)));
+        assert!(matches!(pipeline.step(number), FinalizationStep::Legacy));
+    }
+    let warned = logs.lines_with("through the legacy materializer");
+    assert_eq!(warned.len(), 1, "legacy_frame_spew: {warned:?}");
+    assert!(
+        warned[0].contains(" WARN ")
+            && warned[0].contains("frame=1 ")
+            && warned[0].contains("canonical clock is ahead of execution"),
+        "{}",
+        warned[0]
+    );
+}
+
 /// A store that refuses writes fails the canonical clock write at every
 /// retry (an archive peer logged it two or three times a second for
 /// hours): the failures warn once, not once per retry.

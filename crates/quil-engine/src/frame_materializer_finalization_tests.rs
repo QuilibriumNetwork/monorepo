@@ -611,6 +611,99 @@ fn a_prover_tree_reconciled_after_divergence_keeps_the_certified_base_usable() {
     assert_eq!(rig.source.last_materialized_frame(), 2);
 }
 
+/// A frame's storage epoch proofs are logged by outcome once, with the same
+/// counts, whether it is published from a branch or executed in place. An
+/// execution that publishes nothing logs none: a proposal's, or a
+/// publication abandoned after it executed.
+#[test]
+fn a_published_frame_logs_its_storage_epoch_proofs_once_whichever_path_ran_it() {
+    use quil_execution::global_intrinsic::storage_epoch_proof::{SeatProof, StorageEpochProof};
+    use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
+    const LINE: &str = "storage epoch proofs in this GLOBAL frame by outcome";
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let proof = |shard: u8| {
+        let proof = StorageEpochProof {
+            member: [1; 32],
+            seats: vec![SeatProof {
+                shard_filter: vec![shard; 35],
+                epoch: 3,
+                settles: true,
+                ..Default::default()
+            }],
+            proof: vec![0; 200],
+        };
+        MessageBundle {
+            requests: vec![MessageRequest {
+                request: Some(Request::StorageEpochProof(proof.to_canonical_bytes())),
+                timestamp: 0,
+            }],
+            timestamp: 0,
+        }
+    };
+    let with_proofs = |fixture: &Fixture| {
+        // What an archive installs; without it no proof can be judged.
+        fixture
+            .source
+            .execution_manager
+            .install_global_frame_header_deps(
+                fixture.source.prover_registry.clone(),
+                Arc::new(crate::rewards::OptRewardIssuance),
+                Arc::new(quil_crypto::FalconKeyConstructor),
+                Arc::new(quil_tries::ShaInclusionProver),
+                Arc::new(TestFrameProver),
+            )
+            .unwrap();
+        let root = fixture
+            .source
+            .hypergraph
+            .current_forest_phase_root(&[0xff; 32], 0)
+            .unwrap();
+        let mut input = frame(1, root);
+        input.requests = vec![proof(7), proof(8)];
+        input
+    };
+    let counts = |line: &str| {
+        let fields = line.find(" frame=1 ").expect("the frame");
+        line[fields..].to_owned()
+    };
+
+    let in_place = Fixture::new(None);
+    in_place
+        .source
+        .materialize(&with_proofs(&in_place))
+        .unwrap();
+    let executed = logs.lines_with(LINE);
+    assert_eq!(executed.len(), 1, "in_place_line: {executed:?}");
+    assert!(executed[0].contains(" proofs=2 "), "{}", executed[0]);
+
+    let fixture = Fixture::new(None);
+    let input = with_proofs(&fixture);
+    let mut proposal = fixture.source.capture_execution_branch(limits()).unwrap();
+    proposal.materialize(&input).unwrap();
+    drop(proposal);
+    let logged = logs.lines_with(LINE).len();
+    assert_eq!(logged, 1, "proposal_logged_proofs");
+    let abandoned = fixture
+        .source
+        .materialize_atomically(&input, limits(), |_| {
+            fixture.db.inner().put(b"external", b"changed").unwrap();
+            Ok(true)
+        });
+    assert!(abandoned.is_err());
+    let logged = logs.lines_with(LINE).len();
+    assert_eq!(logged, 1, "abandoned_logged_proofs");
+
+    assert!(fixture
+        .source
+        .materialize_atomically(&input, limits(), |_| Ok(true))
+        .unwrap()
+        .is_some());
+    let published = logs.lines_with(LINE);
+    assert_eq!(published.len(), 2, "publication_line: {published:?}");
+    assert_eq!(counts(&published[1]), counts(&published[0]));
+}
+
 fn store_canonical(fixture: &Fixture, frame: &GlobalFrame) {
     let txn = fixture.clock.new_transaction(false).unwrap();
     fixture
