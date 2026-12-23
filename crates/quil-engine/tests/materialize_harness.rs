@@ -17,15 +17,16 @@ use std::sync::Arc;
 
 use quil_engine::frame_maintenance::{GlobalMaintenance, PROVER_RESET_V3_MARKER_KEY};
 use quil_engine::frame_materializer::{
-    FrameMaterializer, HeldBoundary, UnfinishedExecution, GLOBAL_EVICTION_ACTIVATION_FRAME,
+    FrameMaterializer, HeldBoundary, ReconciledHead, UnfinishedExecution,
+    GLOBAL_EVICTION_ACTIVATION_FRAME,
 };
 use quil_execution::global_intrinsic::materialize::{
     create_allocation_vertex_tree, create_prover_vertex_tree,
 };
 use quil_execution::global_schema::{read_field, write_field};
 use quil_execution::prover_registry::{
-    rebuild_vertex_tree_from_blob, vertex_tree_to_blob, SharedProverRegistry,
-    BOUNDARY_PASS_PENALTIES,
+    boundary_pass_marker, rebuild_vertex_tree_from_blob, vertex_tree_to_blob, SharedProverRegistry,
+    BOUNDARY_PASS_EVICTIONS, BOUNDARY_PASS_PENALTIES,
 };
 use quil_types::consensus::ProverRegistry;
 use quil_types::crypto::{InclusionProver, NoopInclusionProver};
@@ -964,6 +965,147 @@ fn a_held_boundary_pass_waits_out_mutations_another_component_staged() {
         "the held frame recovers once the staged mutations are gone: {retried:?}"
     );
     assert_eq!(recovered, at_boundary);
+}
+
+/// The durable GLOBAL cursor of `node`'s store.
+fn durable_cursor(node: &MaterializeHarness) -> Option<u64> {
+    node.record(&quil_store::encoding::global_materialized_cursor_key())
+        .map(|bytes| u64::from_be_bytes(bytes.as_slice().try_into().unwrap()))
+}
+
+/// A prover-tree reconcile that converges while a boundary frame is held
+/// adopts nothing: its cursor would pass the frame the unfinished-execution
+/// marker names, and the held frame could then never recover. Once the
+/// fault clears, the frame recovers in place to the uninterrupted root, and
+/// the next reconcile adopts its head.
+#[test]
+fn a_reconcile_waits_out_a_held_boundary_frame_then_resumes() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let marker = quil_store::encoding::global_boundary_pass_key();
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    let uninterrupted = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&uninterrupted, DEPARTURE_EPOCH);
+    materialize_synced(&uninterrupted.materializer, &frame_at(boundary)).expect("boundary");
+    let at_boundary = (
+        prover_root(&uninterrupted),
+        departing_seniority(&uninterrupted),
+    );
+
+    // Held at startup, as in the tests above.
+    let held = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    seed_departure(&held, DEPARTURE_EPOCH);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    materialize_synced(&held.materializer, &frame_at(boundary)).expect("state batch");
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(
+        DEPARTURE_EPOCH,
+    ));
+    held.mark_unfinished_execution();
+    held.put_record(&marker, &[0xEE; 3]);
+    let restarted = held.restarted_materializer(false);
+    assert!(
+        restarted.recover_unfinished_execution().is_err(),
+        "SETUP: the boundary pass must hold its frame"
+    );
+
+    // A reconcile converges to a later head meanwhile.
+    let head = boundary + 5;
+    let adopted = restarted.adopt_reconciled_head(head);
+    held.delete_record(&marker);
+    let HeldBoundary::Retry(first) = restarted.retry_held_boundary_pass() else {
+        panic!("SETUP: a held frame waits before its first retry");
+    };
+    std::thread::sleep(first);
+    let retried = restarted.retry_held_boundary_pass();
+    let recovered = (prover_root(&held), departing_seniority(&held));
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    assert!(
+        matches!(&retried, HeldBoundary::Recovered(r) if r.frame == boundary),
+        "PAST_HOLD: the held frame no longer recovers after a reconcile adopted {adopted:?}: {retried:?}"
+    );
+    assert_eq!(
+        adopted.unwrap(),
+        ReconciledHead::Held(boundary),
+        "PAST_HOLD: a reconcile adopted its head while the boundary frame was held"
+    );
+    assert_eq!(recovered, at_boundary);
+
+    // The hold ended: the next reconcile adopts its head.
+    let adopted = restarted.adopt_reconciled_head(head).unwrap();
+    assert_eq!(
+        adopted,
+        ReconciledHead::Adopted {
+            from: boundary,
+            to: head
+        },
+        "NO_RESUME: the reconcile after the hold did not adopt its head"
+    );
+    assert_eq!(durable_cursor(&held), Some(head));
+    assert_eq!(restarted.last_materialized_frame(), head);
+}
+
+/// A reconcile adopts nothing while the unfinished-execution marker of an
+/// earlier process stands, before startup resolved it: here no frame is
+/// held in this process, and only the marker names the frame. Once startup
+/// resolved it, the reconcile adopts its head.
+#[test]
+fn a_reconcile_adopts_nothing_while_an_unfinished_execution_stands() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let node = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    materialize_synced(&node.materializer, &frame_at(boundary)).expect("state batch");
+    node.mark_unfinished_execution();
+    let restarted = node.restarted_materializer(false);
+    assert_eq!(restarted.boundary_held_frame(), None, "SETUP: nothing held");
+    let head = boundary + 5;
+    assert_eq!(
+        restarted.adopt_reconciled_head(head).unwrap(),
+        ReconciledHead::Held(boundary),
+        "PAST_UNFINISHED: a reconcile adopted its head while an unfinished execution stood"
+    );
+    assert_eq!(durable_cursor(&node), Some(boundary));
+    assert_eq!(
+        restarted.recover_unfinished_execution().unwrap(),
+        Some(UnfinishedExecution::Applied(boundary))
+    );
+    assert_eq!(
+        restarted.adopt_reconciled_head(head).unwrap(),
+        ReconciledHead::Adopted {
+            from: boundary,
+            to: head
+        }
+    );
+    assert_eq!(durable_cursor(&node), Some(head));
+}
+
+/// A reconcile marks the boundary pass of its synced head's epoch done in
+/// the batch that moves the cursor: the synced state holds that pass, and a
+/// marker left from this node's own run (here an earlier epoch's) would
+/// describe a state the store no longer has.
+#[test]
+fn a_reconcile_marks_the_boundary_pass_of_its_synced_epoch_done() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let node = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    let marker = quil_store::encoding::global_boundary_pass_key();
+    node.put_record(
+        &marker,
+        &boundary_pass_marker(DEPARTURE_EPOCH - 1, BOUNDARY_PASS_PENALTIES),
+    );
+    let head = boundary + 5;
+    assert_eq!(
+        node.materializer.adopt_reconciled_head(head).unwrap(),
+        ReconciledHead::Adopted { from: 0, to: head }
+    );
+    assert_eq!(
+        node.record(&marker),
+        Some(boundary_pass_marker(
+            DEPARTURE_EPOCH,
+            BOUNDARY_PASS_PENALTIES | BOUNDARY_PASS_EVICTIONS
+        )),
+        "STALE_MARKER: the reconcile left the boundary pass marker of a state the store no longer has"
+    );
+    assert_eq!(durable_cursor(&node), Some(head));
 }
 
 /// An archive's boundary pass has two stages, penalties then evictions, each
