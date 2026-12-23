@@ -796,7 +796,8 @@ pub struct ArchivePollerConfig {
     /// Stored at each tick, then raised before each frame to a newer head
     /// gossip delivered meanwhile: one tick's fill can run for minutes
     /// while GLOBAL moves on (18 min and 84 frames after a restart,
-    /// 2026-11-13).
+    /// 2026-11-13). With gossip quiet too, a fill older than
+    /// `HEAD_POLL_STALE_AFTER` polls the head again before its last frames.
     pub head_target: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
@@ -816,6 +817,17 @@ impl Default for ArchivePollerConfig {
             head_target: None,
         }
     }
+}
+
+/// Age at which the head a fill is catching up to is polled again before the
+/// fill's last frames: about one GLOBAL frame, the lag `on_frame` still takes
+/// for the head.
+const HEAD_POLL_STALE_AFTER: Duration = Duration::from_secs(10);
+
+/// Whether `on_frame` would take `frame` for the head while `head` is the
+/// newest known: it is the head or the frame below it.
+fn reads_as_head(frame: u64, head: u64) -> bool {
+    frame.saturating_add(1) >= head
 }
 
 /// Whether the forward-fill fetches every frame between the local head and
@@ -1081,6 +1093,13 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     probe::beat();
                     probe::step(ProbeSection::PollerGossipFollow);
                     let next = last_frame + 1;
+                    // Gossip went quiet during the drain, so its head may be
+                    // old: the RPC path below polls an archive's before the
+                    // frames that would read as the head.
+                    if reads_as_head(next, gf.head()) && !gf.fresh_within(GOSSIP_FRESH_WINDOW) {
+                        hole = true;
+                        break;
+                    }
                     match clock_store.get_global_frame(next) {
                         Ok(frame) => {
                             fire_on_frame(&config, &frame);
@@ -1204,6 +1223,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 continue;
             }
         };
+        let head_polled = tokio::time::Instant::now();
         let new_number = head.header.as_ref().map(|h| h.frame_number).unwrap_or(0);
         if new_number == 0 || new_number <= last_frame {
             // This endpoint is not ahead of us. It may be genuinely behind, at
@@ -1318,10 +1338,33 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             // opposed to NotFound / transport). Counts toward the same skip via
             // its own distinct-endpoint tally.
             let mut failed_validation = false;
+            let mut head_stale = false;
             for fn_ in (last_frame + 1)..fill_end {
                 probe::beat();
                 if cancel.is_cancelled() {
                     return;
+                }
+                // The head was polled before this fill, which can run for
+                // minutes. Gossip raises it meanwhile, unless it is quiet:
+                // then end the pass before the first frame that would read as
+                // the head, and the next pass polls an archive's again. Never
+                // raised to `network_head`, which one archive's PeerInfo
+                // sets for good. Archives have no gossip signal and plan
+                // nothing at the head.
+                if let Some(gf) = config.gossip_freshness.as_ref() {
+                    if reads_as_head(fn_, new_number.max(gf.head()))
+                        && head_polled.elapsed() >= HEAD_POLL_STALE_AFTER
+                    {
+                        info!(
+                            %addr,
+                            local_frame = last_frame,
+                            head = new_number,
+                            head_age_ms = head_polled.elapsed().as_millis() as u64,
+                            "archive poller: polling the head again before the last frames of a slow catch-up"
+                        );
+                        head_stale = true;
+                        break;
+                    }
                 }
                 // Store-first (non-archive): if gossip already delivered this
                 // frame, use the local copy and skip the RPC. Only frames gossip
@@ -1506,7 +1549,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 continue;
             }
 
-            if fill_end < new_number {
+            if head_stale || fill_end < new_number {
                 continue;
             }
         }
