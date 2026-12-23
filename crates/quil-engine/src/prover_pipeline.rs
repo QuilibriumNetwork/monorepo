@@ -362,6 +362,9 @@ struct PreparedConfirm {
     /// shard's and those it pre-registers.
     seat_groups: Vec<usize>,
     left_out: Vec<LeftOutSeat>,
+    /// The left-out seats pending a snapshot GLOBAL has not recorded, as this
+    /// node sees it (`unrecorded_seats`): nothing of theirs can encode yet.
+    unrecorded: Vec<Vec<u8>>,
 }
 
 impl PreparedConfirm {
@@ -488,6 +491,41 @@ fn ask_for_snapshot_record(
     )
 }
 
+/// The seats of `left_out` pending a storage snapshot of a shard `sources`
+/// finds no GLOBAL record for. The record follows the snapshot frame by a few
+/// frames on a shard that produces; on one whose headers do not execute in
+/// GLOBAL it never comes, and its seats renew at the grace frame each epoch.
+fn unrecorded_seats(
+    left_out: &[LeftOutSeat],
+    sources: impl Fn(&[Vec<u8>]) -> Vec<SnapshotSources>,
+) -> Vec<Vec<u8>> {
+    left_out
+        .iter()
+        .filter(|seat| seat.cause == LeftOutCause::SnapshotPending)
+        .filter(|seat| sources(std::slice::from_ref(&seat.filter)).is_empty())
+        .map(|seat| seat.filter.clone())
+        .collect()
+}
+
+/// What the pending seats wait for, as `report_pending_snapshots` says it:
+/// some for this node's encode (`encodes`), some for a snapshot GLOBAL has not
+/// recorded (`unrecorded`), which no encode here can end.
+fn pending_snapshot_text(encodes: bool, unrecorded: bool) -> String {
+    const ENCODES: &str = "an expected wait while their snapshots encode; a seat not started waits \
+         on what its \"storage job waits\" line names, and its minutes to grace are unknown until it \
+         encodes";
+    const UNRECORDED: &str = "GLOBAL has recorded no storage snapshot of their shards for the epoch \
+         as this node sees it, so there is nothing to encode: expected for a few frames after the \
+         snapshot frame; if it lasts, the shards' frames do not reach GLOBAL and their seats renew at \
+         the grace frame each epoch until they do: check whether the shards produce frames, not this \
+         node's CPU or disk";
+    match (encodes, unrecorded) {
+        (true, true) => format!("{ENCODES}; for the seats in unrecorded_filters, {UNRECORDED}"),
+        (false, true) => UNRECORDED.into(),
+        _ => ENCODES.into(),
+    }
+}
+
 /// How often the seats a confirm leaves out pending their storage snapshot
 /// are reported while the same ones stay pending.
 const PENDING_SNAPSHOT_REPORT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -575,7 +613,8 @@ impl RestartSummary {
 }
 
 /// Report the seats a confirm leaves out because their storage snapshot is
-/// not encoded yet: one line when the pending seats change, and again every
+/// not encoded yet, telling apart those GLOBAL has recorded no snapshot for:
+/// one line when the pending seats or that split change, and again every
 /// [`PENDING_SNAPSHOT_REPORT`] while they stay, with the seats ready and the
 /// grace frame; and, once a seat per epoch, a warning when its running
 /// leaves are projected to end past that frame.
@@ -602,7 +641,16 @@ fn report_pending_snapshots(frame_number: u64, prepared: &PreparedConfirm) {
         + crate::app_shard_metadata::storage_snapshot_grace();
     let mut filters: Vec<Vec<u8>> = pending.iter().map(|seat| seat.filter.clone()).collect();
     filters.sort();
+    let listed = |filters: &[Vec<u8>]| {
+        filters
+            .iter()
+            .take(LISTED)
+            .map(hex::encode)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let mut encoding = 0usize;
+    let mut unrecorded: Vec<Vec<u8>> = Vec::new();
     let mut late: Vec<(Vec<u8>, u64, bool)> = Vec::new();
     // What restarting now costs the pending seats (`crate::restart_readiness`).
     let mut restart = RestartSummary::default();
@@ -615,6 +663,9 @@ fn report_pending_snapshots(frame_number: u64, prepared: &PreparedConfirm) {
             crate::restart_readiness::noted_margin(&seat.filter),
         ));
         let Some(progress) = crate::storage_snapshot::snapshot_progress(&shards, epoch) else {
+            if prepared.unrecorded.contains(&seat.filter) {
+                unrecorded.push(seat.filter.clone());
+            }
             continue;
         };
         encoding += 1;
@@ -624,35 +675,43 @@ fn report_pending_snapshots(frame_number: u64, prepared: &PreparedConfirm) {
         }
     }
     {
-        static LAST: Mutex<Option<(u64, Vec<Vec<u8>>, std::time::Instant)>> = Mutex::new(None);
+        /// The epoch, pending and unrecorded seats last reported, and when.
+        type Reported = (u64, Vec<Vec<u8>>, Vec<Vec<u8>>, std::time::Instant);
+        static LAST: Mutex<Option<Reported>> = Mutex::new(None);
+        unrecorded.sort();
         let mut last = LAST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let due = last.as_ref().is_none_or(|(seen, seats, at)| {
-            *seen != epoch || *seats != filters || at.elapsed() >= PENDING_SNAPSHOT_REPORT
+        let due = last.as_ref().is_none_or(|(seen, seats, none, at)| {
+            *seen != epoch
+                || *seats != filters
+                || *none != unrecorded
+                || at.elapsed() >= PENDING_SNAPSHOT_REPORT
         });
         if due {
-            *last = Some((epoch, filters.clone(), std::time::Instant::now()));
+            *last = Some((
+                epoch,
+                filters.clone(),
+                unrecorded.clone(),
+                std::time::Instant::now(),
+            ));
             drop(last);
-            let listed = filters
-                .iter()
-                .take(LISTED)
-                .map(hex::encode)
-                .collect::<Vec<_>>()
-                .join(",");
+            let encodes = filters.len() > unrecorded.len();
+            let scope = if encodes { "local" } else { "network" };
+            let waits = pending_snapshot_text(encodes, !unrecorded.is_empty());
             info!(frame = frame_number, epoch, ready = prepared.filters.len(), pending = filters.len(),
-                encoding, not_started = filters.len() - encoding, grace_frame,
+                encoding, not_started = filters.len() - encoding - unrecorded.len(),
+                unrecorded = unrecorded.len(), grace_frame,
                 frames_to_grace = grace_frame.saturating_sub(frame_number),
                 labels_kept = restart.labels_kept, layers_done = restart.layers_done,
                 layers = restart.layers, restart_cost_minutes = restart.cost_minutes,
                 minutes_to_grace = %minutes_to_grace_shown(&restart), restart_costs_share = restart.costs_share,
                 restart_stops_shard = restart.stops_shard, restart = restart.worst.text(),
-                pending_filters = %listed,
-                more_pending = filters.len().saturating_sub(LISTED), scope = "local",
+                pending_filters = %listed(&filters),
+                more_pending = filters.len().saturating_sub(LISTED),
+                unrecorded_filters = %listed(&unrecorded), scope,
                 "confirmation submits the seats whose storage snapshot is encoded and retries the pending \
-                 ones each cycle: an expected wait while their snapshots encode; a seat not started waits on \
-                 what its \"storage job waits\" line names, and its minutes to grace are unknown until it \
-                 encodes; a seat still pending at the \
+                 ones each cycle: {waits}; a seat still pending at the \
                  grace frame renews without a storage registration, so its frames carry no storage attestation \
                  that epoch");
         }
@@ -813,6 +872,7 @@ where
         roots: Vec::new(),
         seat_groups: Vec::with_capacity(prepared.len()),
         left_out,
+        unrecorded: Vec::new(),
     };
     for (filter, _, roots) in prepared {
         confirm.filters.push(filter);
@@ -2425,6 +2485,7 @@ impl ProverPipeline {
                     roots: Vec::new(),
                     seat_groups: vec![0; filters.len()],
                     left_out: Vec::new(),
+                    unrecorded: Vec::new(),
                 });
             }
             return Err(QuilError::Internal(
@@ -2543,7 +2604,7 @@ impl ProverPipeline {
                 }
             }
         }
-        prepare_confirm(
+        let mut confirm = prepare_confirm(
             filters,
             &changes,
             epoch,
@@ -2580,7 +2641,13 @@ impl ProverPipeline {
                 }
             },
             |filter| confirm_refusal(crdt, &self.bls_pubkey, filter, frame_number),
-        )
+        )?;
+        if self.storage_snapshot.is_some() {
+            confirm.unrecorded = unrecorded_seats(&confirm.left_out, |shards| {
+                self.snapshot_sources(shards, &changes, epoch)
+            });
+        }
+        Ok(confirm)
     }
 
     async fn submit_reject(&self, filters: Vec<Vec<u8>>, frame_number: u64) -> Result<()> {

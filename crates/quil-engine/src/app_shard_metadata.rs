@@ -636,8 +636,14 @@ fn first_unregistered_renewal(member: &[u8], filter: &[u8], epoch: u64) -> bool 
 /// (`past_grace`), what its snapshot's encode waited on last, if it waited
 /// ([`crate::storage_jobs::take_wait`]), rather than load (2026-11-19: a
 /// seat waiting on GLOBAL certifying its sector was told to check CPU and
-/// disk load).
-fn unregistered_reason(filter: &[u8], epoch: u64, past_grace: bool) -> (String, &'static str) {
+/// disk load), or that there was none to encode, GLOBAL having recorded no
+/// snapshot of the shard (`recorded` false).
+fn unregistered_reason(
+    filter: &[u8],
+    epoch: u64,
+    past_grace: bool,
+    recorded: bool,
+) -> (String, &'static str) {
     const LOAD: &str = "check this node's CPU and disk load and how many seats it labels at \
                         once; the next epoch's snapshot starts again";
     if !past_grace {
@@ -653,6 +659,13 @@ fn unregistered_reason(filter: &[u8], epoch: u64, past_grace: bool) -> (String, 
              certifying the seat's sector, or a sector initialization slot freeing); check the \
              'storage job waits' lines of this seat's lane if it repeats each epoch; the next \
              epoch's snapshot starts again",
+        ),
+        None if !recorded => (
+            "GLOBAL recorded no storage snapshot of the shard for the epoch by the renewal's grace \
+             frame, as this node sees it"
+                .into(),
+            "nothing to fix in this node's load: there was nothing to encode; check whether the \
+             shard produces frames: until they reach GLOBAL its seats renew this way each epoch",
         ),
         None => (
             "the snapshot did not finish by the renewal's grace frame".into(),
@@ -719,7 +732,7 @@ fn snapshot_storage_confirm(
                         "renewing a seat without a storage registration: its snapshot was given up");
                 } else {
                     let (reason, action) =
-                        unregistered_reason(filter, epoch, frame_number >= grace_frame);
+                        unregistered_reason(filter, epoch, frame_number >= grace_frame, sources);
                     tracing::warn!(frame = frame_number, epoch, filter = %hex::encode(filter),
                         grace_frame, scope = "local", %reason, action,
                         "renewing a seat without a storage registration: this seat's frames carry no \
