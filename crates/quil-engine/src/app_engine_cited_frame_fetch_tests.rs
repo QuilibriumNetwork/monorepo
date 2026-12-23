@@ -637,21 +637,11 @@ async fn a_refused_bundle_leaves_the_collector_and_a_capped_one_stays() {
 /// resubmission of the same bytes would be refused as a duplicate. Fails with
 /// "EARLY REFUND CONSUMED" while such a refund leaves the collector.
 ///
-/// No check ahead of execution judges the deadline, so the frame first
-/// waits on the refund's background proof verification (unmeasured here, it
-/// is not known to fit the budget); the test waits for that verification to
-/// end (cached, released after failing in the absent worker, or ended
-/// without a verdict) and asks again until the frame materializes.
+/// The frame's anchor decides the deadline before the refund's proof, so the
+/// frame materializes at once, waiting on no background verification of it.
+/// Fails with "EARLY REFUND AWAITED" while the frame waits for that proof.
 #[tokio::test]
 async fn a_refund_refused_before_its_deadline_stays_collectable() {
-    // Rounds the frame may wait: the first, then each restart of a
-    // verification that ended without a verdict, and the failures before
-    // the queue releases it; one more for a busy worker.
-    const ROUNDS: usize =
-        MAX_DEFERRAL_RESTARTS as usize + crate::admission_verify::MAX_FAILURES as usize + 2;
-    // Generous cap on one verification: each attempt ends within the
-    // worker's timeout.
-    const VERIFY_CAP: std::time::Duration = std::time::Duration::from_secs(120);
     let logs = crate::storage_snapshot::tests::capture_logs();
     let node = worker(holding(&[ANCHOR]), None);
     let early = refund_bundle(ANCHOR + 1);
@@ -661,27 +651,11 @@ async fn a_refund_refused_before_its_deadline_stays_collectable() {
         collector.add_message(0, bytes.clone()),
         "EARLY REFUND SETUP: the collector must admit the refund"
     );
-    let queue = crate::admission_verify::global();
-    let digest = crate::admission_verify::digest(&bytes);
-    let mut finished = materialize(&node, vec![early.clone()]).await;
-    for _ in 0..ROUNDS {
-        if !matches!(&finished, Err(error) if setup_error(error)) {
-            break;
-        }
-        let cap = std::time::Instant::now() + VERIFY_CAP;
-        while queue.pending(&digest) {
-            assert!(
-                std::time::Instant::now() < cap,
-                "EARLY REFUND SETUP: the refund's background verification did not end \
-                 within {VERIFY_CAP:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        finished = materialize(&node, vec![early.clone()]).await;
-    }
+    let finished = materialize(&node, vec![early]).await;
     assert!(
         matches!(finished, Ok((0, 1))),
-        "EARLY REFUND SETUP: the frame must skip the refund: {finished:?}"
+        "EARLY REFUND AWAITED: the frame must refuse the refund at its first \
+         materialization: {finished:?}"
     );
     let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
     assert!(
