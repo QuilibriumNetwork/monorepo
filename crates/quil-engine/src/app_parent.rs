@@ -814,7 +814,8 @@ impl AppParentExecutor {
     }
 
     /// A slot for a wide execution: the one of this executor's own kept
-    /// branch, which this execution replaces, else a free one. `None` once
+    /// branch, which this execution replaces, else a free one. An expired
+    /// branch's slot goes back first, to whoever waits for one. `None` once
     /// none came free in time.
     fn host_slot(&self, attempt: &mut Attempt) -> Result<Option<HostSlot>> {
         let own = {
@@ -827,8 +828,10 @@ impl AppParentExecutor {
             });
             slot.map(|slot| (slot, prepared.take()))
         };
-        if let Some((slot, _replaced)) = own {
-            return Ok(Some(slot));
+        if let Some((slot, Some(replaced))) = own {
+            if replaced._branch.overlay().ensure_readable().is_ok() {
+                return Ok(Some(slot));
+            }
         }
         let Some(slots) = self.slots() else {
             return Ok(None);
