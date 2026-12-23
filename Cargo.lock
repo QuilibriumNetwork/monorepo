@@ -6498,10 +6498,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
+ "cc",
  "criterion 0.5.1",
  "hex 0.4.3",
  "jmt",
  "libc",
+ "librocksdb-sys",
  "num-bigint 0.4.6",
  "quil-tries",
  "quil-types",

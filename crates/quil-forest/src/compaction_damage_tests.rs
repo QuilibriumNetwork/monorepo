@@ -93,8 +93,8 @@ fn a_compaction_over_a_damaged_block_under_a_range_tombstone_is_skipped() {
 }
 
 /// A compaction that reads the damaged block, the read before it left
-/// out, returns RocksDB's cause, which stopped every later write: why the
-/// span is read first.
+/// out, returns RocksDB's cause, which stopped every later write: why its
+/// files are read first.
 #[test]
 fn a_compaction_that_reads_a_damaged_block_returns_its_cause() {
     let dir = tempfile::tempdir().unwrap();
@@ -116,39 +116,297 @@ fn a_compaction_that_reads_a_damaged_block_returns_its_cause() {
     assert!(write.is_err(), "RocksDB stopped the store's writes");
 }
 
-/// The span read before a compaction covers every file overlapping the
-/// range and, transitively, those overlapping the span they widen it to,
-/// of the compacted family only.
+/// A store keeping values of 1 KiB and more in blob files, which every
+/// compaction moves to new ones.
+fn blob_options() -> rocksdb::Options {
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    options.set_disable_auto_compactions(true);
+    options.set_enable_blob_files(true);
+    options.set_min_blob_size(1 << 10);
+    options.set_enable_blob_gc(true);
+    options.set_blob_gc_age_cutoff(1.0);
+    options
+}
+
+/// The read before a compaction goes once over each table file of a family
+/// with blob files, checking its blocks and its blob values together.
+#[cfg(target_os = "linux")]
 #[test]
-fn the_compaction_span_widens_over_overlapping_files() {
-    let file = |family: &str, first: &[u8], last: &[u8]| rocksdb::LiveFile {
-        column_family_name: family.to_string(),
-        name: String::new(),
-        size: 0,
-        level: 1,
-        start_key: Some(first.to_vec()),
-        end_key: Some(last.to_vec()),
-        num_entries: 0,
-        num_deletions: 0,
+fn a_read_over_a_family_with_blob_files_takes_each_file_once() {
+    use super::compaction_bound_tests::{noise, thread_read_bytes};
+    use super::compaction_read::read_compaction_files;
+    let dir = tempfile::tempdir().unwrap();
+    let db = rocksdb::DB::open(&blob_options(), dir.path()).unwrap();
+    for half in 0..2 {
+        for n in (half..16_000).step_by(2) {
+            let len = if n < 4 { 4 << 10 } else { 512 };
+            db.put(key(n), noise(n, len)).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    let blobs = db.property_int_value("rocksdb.num-blob-files").unwrap();
+    assert_eq!(blobs, Some(2), "the family has blob files");
+    let files = db.live_files().unwrap();
+    let tables: u64 = files.iter().map(|file| file.size as u64).sum();
+    let before = thread_read_bytes();
+    let taken = read_compaction_files(&db, None, Some("default"), None, None).unwrap();
+    let read = thread_read_bytes() - before;
+    assert_eq!(taken.len(), files.len(), "every table file is read");
+    assert!(
+        read >= tables && read < tables + tables / 2,
+        "read {read} bytes of tables of {tables}, each once"
+    );
+}
+
+/// A damaged value in a blob file, which the compaction would move to a new
+/// one, is met by the read before it: the store still writes.
+#[test]
+fn a_compaction_over_a_damaged_blob_value_is_skipped() {
+    for damaged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let options = blob_options();
+        let db = rocksdb::DB::open(&options, dir.path()).unwrap();
+        // Two files over the same keys: RocksDB would only move one alone.
+        for half in 0..2u8 {
+            for n in (half..20).step_by(2) {
+                db.put(key(u32::from(n)), [n; 4 << 10]).unwrap();
+            }
+            db.flush().unwrap();
+        }
+        drop(db);
+        if damaged {
+            let value = [4u8; 4 << 10];
+            let holds = |bytes: &[u8]| bytes.windows(value.len()).position(|at| at == value);
+            let (path, mut bytes, at) = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "blob"))
+                .find_map(|path| {
+                    let bytes = std::fs::read(&path).unwrap();
+                    holds(&bytes).map(|at| (path, bytes, at))
+                })
+                .expect("the blob file holding the value");
+            bytes[at] ^= 0xff;
+            std::fs::write(path, bytes).unwrap();
+        }
+        let db = rocksdb::DB::open(&options, dir.path()).unwrap();
+        let compacted = super::compact_range_checked::<&[u8], &[u8]>(
+            &db,
+            None,
+            None,
+            None,
+            &rocksdb::CompactOptions::default(),
+        );
+        db.put(key(1), b"after")
+            .expect("the store still writes after a damaged blob value");
+        match compacted {
+            Ok(()) => assert!(!damaged, "the damaged value is met"),
+            Err(super::RangeCompactionError::Unread(cause)) => {
+                assert!(damaged && cause.contains("Corruption"), "{cause}");
+            }
+            Err(error) => panic!("no compaction starts over the value: {error}"),
+        }
+    }
+}
+
+/// A damaged table block in a family with blob files, under a range
+/// tombstone of a later file, is met by the read before the compaction: the
+/// store still writes.
+#[test]
+fn a_compaction_over_a_damaged_block_beside_blob_values_is_skipped() {
+    use super::compaction_bound_tests::noise;
+    let dir = tempfile::tempdir().unwrap();
+    let options = blob_options();
+    let db = rocksdb::DB::open(&options, dir.path()).unwrap();
+    for n in 0..200 {
+        let len = if n < 4 { 4 << 10 } else { 512 };
+        db.put(key(n), noise(n, len)).unwrap();
+    }
+    db.flush().unwrap();
+    let mut batch = rocksdb::WriteBatch::default();
+    batch.delete_range(key(50), key(150));
+    db.write(batch).unwrap();
+    db.put(key(0), b"later").unwrap();
+    db.flush().unwrap();
+    drop(db);
+    let value = noise(100, 512);
+    let (path, mut bytes, at) = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+        .find_map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            let at = bytes.windows(value.len()).position(|at| at == value)?;
+            Some((path, bytes, at))
+        })
+        .expect("the table file holding the value");
+    bytes[at] ^= 0xff;
+    std::fs::write(path, bytes).unwrap();
+    let db = rocksdb::DB::open(&options, dir.path()).unwrap();
+    let blobs = db.property_int_value("rocksdb.num-blob-files").unwrap();
+    assert_eq!(blobs, Some(1), "the family has a blob file");
+    let compacted = super::compact_range_checked::<&[u8], &[u8]>(
+        &db,
+        None,
+        None,
+        None,
+        &rocksdb::CompactOptions::default(),
+    );
+    db.put(key(1), b"after")
+        .expect("the store still writes after a damaged block beside blob values");
+    match compacted {
+        Err(super::RangeCompactionError::Unread(cause)) => {
+            assert!(cause.contains("Corruption"), "{cause}");
+        }
+        other => panic!("the damaged block is met: {:?}", other.is_ok()),
+    }
+}
+
+/// Wait until RocksDB has no compaction running or due in `db`, then let it
+/// start none by itself.
+fn settle(db: &rocksdb::DB) {
+    let busy = || {
+        [
+            "rocksdb.compaction-pending",
+            "rocksdb.num-running-compactions",
+        ]
+        .iter()
+        .any(|name| db.property_int_value(*name).unwrap() != Some(0))
     };
-    let files = [
-        file("default", b"c", b"f"),
-        file("default", b"e", b"h"),
-        file("default", b"x", b"z"),
-        file("other", b"a", b"y"),
-    ];
-    let span = |start: Option<&[u8]>, end: Option<&[u8]>| {
-        super::compaction_span(&files, Some("default"), start, end)
-    };
-    let some = |key: &[u8]| Some(key.to_vec());
-    assert_eq!(span(Some(b"d"), Some(b"d")), Some((some(b"c"), some(b"h"))));
-    assert_eq!(span(Some(b"g"), Some(b"w")), Some((some(b"c"), some(b"w"))));
-    assert_eq!(span(Some(b"g"), Some(b"y")), Some((some(b"c"), some(b"z"))));
-    assert_eq!(span(Some(b"i"), Some(b"w")), None);
-    assert_eq!(span(None, Some(b"d")), Some((None, some(b"h"))));
-    assert_eq!(
-        super::compaction_span(&files, None, Some(b"i"), Some(b"w")),
-        Some((some(b"a"), some(b"z")))
+    while busy() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    db.set_options(&[("disable_auto_compactions", "true")])
+        .unwrap();
+    while db
+        .property_int_value("rocksdb.num-running-compactions")
+        .unwrap()
+        != Some(0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Every table file a compaction rewrites is one the read before it took
+/// in, whatever the levels' shape: stores of runs of keys, keys spread
+/// wide and range tombstones, which RocksDB compacted down several levels
+/// by itself, then compactions of a range of each. A file it only moves to
+/// another level keeps its name and is not read.
+#[test]
+fn a_compaction_rewrites_no_file_the_read_before_it_left_out() {
+    const SPAN: u32 = 20_000;
+    let (mut rewrote, mut narrower, mut deepest) = (0, 0, 0);
+    for seed in 1..=8u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = move |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32 % below
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options.set_compression_type(rocksdb::DBCompressionType::None);
+        options.set_level_zero_file_num_compaction_trigger(2);
+        options.set_target_file_size_base(8 << 10);
+        options.set_max_bytes_for_level_base(16 << 10);
+        options.set_max_bytes_for_level_multiplier(4.0);
+        options.set_max_compaction_bytes(32 << 10);
+        let db = rocksdb::DB::open(&options, dir.path()).unwrap();
+        let mut write = |db: &rocksdb::DB, kind: u32| {
+            let at = random(SPAN);
+            let mut batch = rocksdb::WriteBatch::default();
+            match kind {
+                0 => batch.delete_range(key(at), key(at + 1 + random(SPAN / 4))),
+                1 | 2 => {
+                    for n in (at % 499..SPAN).step_by(499) {
+                        batch.put(key(n), [n as u8; 40]);
+                    }
+                }
+                _ => {
+                    for n in at..at + 400 {
+                        batch.put(key(n), [n as u8; 100]);
+                    }
+                }
+            }
+            db.write(batch).unwrap();
+            db.flush().unwrap();
+            random(8)
+        };
+        let mut kind = 7;
+        for _ in 0..30 {
+            kind = write(&db, kind);
+        }
+        settle(&db);
+        for round in 0..6 {
+            // A file at level 0, wide or a tombstone in turn.
+            kind = write(&db, round % 2);
+            let at = 2_000 * (round + kind);
+            let start = (kind != 1).then(|| key(at));
+            let end = (kind != 2).then(|| key(at + 1 + 40 * kind * kind));
+            let (start, end) = (start.as_deref(), end.as_deref());
+            let mut options = rocksdb::CompactOptions::default();
+            options.set_bottommost_level_compaction(match round % 3 {
+                0 => rocksdb::BottommostLevelCompaction::Force,
+                1 => rocksdb::BottommostLevelCompaction::ForceOptimized,
+                _ => rocksdb::BottommostLevelCompaction::IfHaveCompactionFilter,
+            });
+            let before = db.live_files().unwrap();
+            let read = super::compaction_read::read_compaction_files(
+                &db,
+                None,
+                Some("default"),
+                start,
+                end,
+            )
+            .unwrap();
+            super::compact_unread(&db, None, start, end, &options).unwrap();
+            let after = db.live_files().unwrap();
+            let gone: Vec<_> = before
+                .iter()
+                .filter(|file| after.iter().all(|left| left.name != file.name))
+                .collect();
+            let missed: Vec<_> = gone
+                .iter()
+                .filter(|file| !read.contains(&file.name))
+                .map(|file| (file.level, &file.name, file.size))
+                .collect();
+            let layout = || {
+                let mut files: Vec<_> = before
+                    .iter()
+                    .map(|file| {
+                        let taken = read.contains(&file.name);
+                        let span = (file.start_key.as_deref(), file.end_key.as_deref());
+                        format!(
+                            "L{} {} {}B {span:?} read={taken}",
+                            file.level, file.name, file.size
+                        )
+                    })
+                    .collect();
+                files.sort();
+                files.join("\n")
+            };
+            assert!(
+                missed.is_empty(),
+                "UNREAD-REWRITE: seed {seed} round {round}: {missed:?} rewritten by a \
+                 compaction of {start:?}..={end:?} over\n{}",
+                layout()
+            );
+            rewrote += usize::from(!gone.is_empty());
+            narrower += usize::from(read.len() < before.len());
+            let mut levels: Vec<_> = before.iter().map(|file| file.level).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            deepest = deepest.max(levels.len());
+        }
+    }
+    println!("REWROTE {rewrote} NARROWER {narrower} LEVELS {deepest}");
+    assert!(
+        rewrote > 20 && narrower > 20 && deepest >= 4,
+        "the stores reach the cases: {rewrote} rewrote, {narrower} read less than all, \
+         {deepest} levels"
     );
 }
 

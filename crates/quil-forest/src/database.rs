@@ -5,6 +5,9 @@
 //! Reads retain RocksDB's normal snapshot semantics. CRDT metadata and runtime
 //! cache publication still require the execution owner's higher-level locks.
 
+#[path = "compaction_read.rs"]
+mod compaction_read;
+
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::panic::Location;
@@ -68,8 +71,8 @@ pub enum DatabaseCommitError {
 /// Why [`compact_range_checked`] failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeCompactionError {
-    /// Reading the key span the compaction would rewrite failed, so it did
-    /// not start: the store still writes.
+    /// Reading the files the compaction would take failed, so it did not
+    /// start: the store still writes.
     Unread(String),
     /// The compaction failed: RocksDB's cause, or the count where the store
     /// recovered from it.
@@ -88,18 +91,17 @@ impl std::fmt::Display for RangeCompactionError {
     }
 }
 
-/// Readahead of the read before a range compaction ([`read_compaction_span`]).
-const SPAN_READAHEAD: usize = 2 << 20;
-
 /// Compact `[start, end]` of `family` (`None`: the default one) of `db`
 /// with `options`.
 ///
 /// A compaction that reads a block failing its checksum makes RocksDB stop
 /// the store: every later write fails until it is reopened, and the next
 /// compaction meets the block again. A read meeting it only fails. So the
-/// key span the compaction would rewrite is read first, with checksums,
+/// table files the compaction would take are read first, with checksums,
 /// and a failure there skips the compaction
-/// ([`RangeCompactionError::Unread`]).
+/// ([`RangeCompactionError::Unread`]). That read costs about what the
+/// compaction itself reads: a narrow range stays cheap, however wide a file
+/// at level 0 is ([`compaction_read`]).
 ///
 /// The binding drops a manual compaction's status; a failed one counts in
 /// `rocksdb.background-errors`, and a store it stopped returns the cause
@@ -114,117 +116,38 @@ pub fn compact_range_checked<S: AsRef<[u8]>, E: AsRef<[u8]>>(
 ) -> Result<(), RangeCompactionError> {
     let start: Option<&[u8]> = start.as_ref().map(|key| key.as_ref());
     let end: Option<&[u8]> = end.as_ref().map(|key| key.as_ref());
-    read_compaction_span(db, family, start, end).map_err(RangeCompactionError::Unread)?;
+    flush_before_compaction(db, family).map_err(RangeCompactionError::Failed)?;
+    let name = family_name(db, family);
+    compaction_read::read_compaction_files(db, family, name, start, end)
+        .map_err(RangeCompactionError::Unread)?;
     compact_unread(db, family, start, end, options).map_err(RangeCompactionError::Failed)
 }
 
-/// Read, with checksums and past the block cache, every record of `family`
-/// of `db` in the key span of the table files a compaction of
-/// `[start, end]` would rewrite ([`compaction_span`]), those under a range
-/// tombstone included. Err: the read's cause, a damaged block's included.
-fn read_compaction_span(
-    db: &DB,
-    family: Option<&rocksdb::ColumnFamily>,
-    start: Option<&[u8]>,
-    end: Option<&[u8]>,
-) -> Result<(), String> {
-    // A family not named in FAMILIES: every family's files bound the span.
-    let name = match family {
-        None => Some(rocksdb::DEFAULT_COLUMN_FAMILY_NAME),
-        Some(family) => FAMILIES
-            .iter()
-            .copied()
-            .find(|name| db.cf_handle(name).is_some_and(|f| std::ptr::eq(f, family))),
+/// The name of `family` of `db`; `None` where it is not in [`FAMILIES`].
+fn family_name(db: &DB, family: Option<&rocksdb::ColumnFamily>) -> Option<&'static str> {
+    let Some(family) = family else {
+        return Some(rocksdb::DEFAULT_COLUMN_FAMILY_NAME);
     };
-    let files = db
-        .live_files()
-        .map_err(|error| format!("listing the table files failed: {}", error.into_string()))?;
-    let Some((lower, upper)) = compaction_span(&files, name, start, end) else {
-        return Ok(());
-    };
-    let mut options = ReadOptions::default();
-    options.set_verify_checksums(true);
-    options.fill_cache(false);
-    options.set_total_order_seek(true);
-    // A read honouring range tombstones seeks past the blocks they cover,
-    // which the compaction still reads and drops: read those too.
-    options.set_ignore_range_deletions(true);
-    options.set_readahead_size(SPAN_READAHEAD);
-    if let Some(mut bound) = upper {
-        // The span is inclusive: the read stops just past its last key.
-        bound.push(0);
-        options.set_iterate_upper_bound(bound);
-    }
-    let mut iter = match family {
-        Some(family) => db.raw_iterator_cf_opt(family, options),
-        None => db.raw_iterator_opt(options),
-    };
-    match &lower {
-        Some(lower) => iter.seek(lower),
-        None => iter.seek_to_first(),
-    }
-    while iter.valid() {
-        // A value kept in a blob file is read and checked too.
-        let _ = iter.value();
-        iter.next();
-    }
-    iter.status().map_err(rocksdb::Error::into_string)
+    FAMILIES
+        .iter()
+        .copied()
+        .find(|name| db.cf_handle(name).is_some_and(|f| std::ptr::eq(f, family)))
 }
 
-/// A key span's lower and upper bound, each `None` where unbounded.
-type KeySpan = (Option<Vec<u8>>, Option<Vec<u8>>);
-
-/// The key span `[lower, upper]` (`None`: unbounded) of the table `files`
-/// of the column family `family` (`None`: every one's) that a compaction of
-/// `[start, end]` would rewrite: those overlapping it, then those
-/// overlapping the span they widen it to, until none widens it. A file of
-/// unknown bounds overlaps everything. `None` where no file overlaps.
-fn compaction_span(
-    files: &[rocksdb::LiveFile],
-    family: Option<&str>,
-    start: Option<&[u8]>,
-    end: Option<&[u8]>,
-) -> Option<KeySpan> {
-    let files: Vec<_> = files
-        .iter()
-        .filter(|file| family.is_none_or(|name| file.column_family_name == name))
-        .collect();
-    let (mut lower, mut upper) = (start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec));
-    let mut overlapped = false;
-    loop {
-        let mut widened = false;
-        for file in &files {
-            let (first, last) = (file.start_key.as_deref(), file.end_key.as_deref());
-            let after = matches!((first, upper.as_deref()), (Some(f), Some(u)) if f > u);
-            let before = matches!((last, lower.as_deref()), (Some(l), Some(lo)) if l < lo);
-            if after || before {
-                continue;
-            }
-            overlapped = true;
-            let wider_lower = match (lower.as_deref(), first) {
-                (Some(_), None) => Some(None),
-                (Some(bound), Some(f)) if f < bound => Some(Some(f.to_vec())),
-                _ => None,
-            };
-            if let Some(wider) = wider_lower {
-                lower = wider;
-                widened = true;
-            }
-            let wider_upper = match (upper.as_deref(), last) {
-                (Some(_), None) => Some(None),
-                (Some(bound), Some(l)) if l > bound => Some(Some(l.to_vec())),
-                _ => None,
-            };
-            if let Some(wider) = wider_upper {
-                upper = wider;
-                widened = true;
-            }
-        }
-        if !widened {
-            break;
-        }
+/// Write out the records of `family` of `db` still in memory, as RocksDB
+/// does before a compaction of their range: that table file may overlap
+/// more than the range, and the compaction takes it too.
+fn flush_before_compaction(db: &DB, family: Option<&rocksdb::ColumnFamily>) -> Result<(), String> {
+    let held = |name| family_property(db, family, name) != Some(0);
+    if !held("rocksdb.num-entries-active-mem-table") && !held("rocksdb.num-entries-imm-mem-tables")
+    {
+        return Ok(());
     }
-    overlapped.then_some((lower, upper))
+    match family {
+        Some(family) => db.flush_cf(family),
+        None => db.flush(),
+    }
+    .map_err(rocksdb::Error::into_string)
 }
 
 /// The compaction of [`compact_range_checked`], without the read before it.

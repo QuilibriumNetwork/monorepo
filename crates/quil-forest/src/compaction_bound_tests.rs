@@ -21,7 +21,7 @@ const OVERLAP: u64 = 256 << 10;
 const NARROW: std::ops::Range<u32> = 8_000..8_004;
 
 /// `len` bytes that do not compress.
-fn noise(seed: u32, len: usize) -> Vec<u8> {
+pub(super) fn noise(seed: u32, len: usize) -> Vec<u8> {
     let mut state = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..len)
         .map(|_| {
@@ -98,7 +98,7 @@ fn at_level_0(db: &CoordinatedDb) -> usize {
 /// The bytes this thread has read from files: the read before a compaction
 /// is its caller's, the compaction's own are RocksDB's threads'.
 #[cfg(target_os = "linux")]
-fn thread_read_bytes() -> u64 {
+pub(super) fn thread_read_bytes() -> u64 {
     let io = std::fs::read_to_string("/proc/thread-self/io").expect("this thread's I/O counts");
     io.lines()
         .find_map(|line| line.strip_prefix("rchar: "))
