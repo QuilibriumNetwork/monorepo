@@ -57,6 +57,10 @@ fn verify_proof(
             budget,
         );
     }
+    // In process, nothing is cached: a cached-only execution verifies none.
+    if super::dispatch::executing_cached_only() {
+        return Err(super::dispatch::not_verified_here_yet());
+    }
     let accepted = native::verify_owned(relation()?, proof, budget)
         .map_err(|e| QuilError::ExecutionUnavailable(format!("proof backend: {e:?}")))?;
     if !accepted {

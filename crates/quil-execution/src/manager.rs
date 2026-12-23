@@ -20,6 +20,11 @@ pub use execution_branch::{
     busy_unavailable, lock_unavailable, source_busy, ExecutionBranch, ExecutionBranchLimits,
     ExecutionPublicationGuard,
 };
+#[path = "resolved_proofs.rs"]
+mod resolved_proofs;
+#[cfg(feature = "native-proof")]
+pub(crate) use resolved_proofs::stopped_at;
+pub use resolved_proofs::{recorded_misses_scope, MissedProof, MissesScope, ResolvedProofs};
 
 /// State-dependent providers for a separate execution manager. The caller must
 /// construct them over the same committed checkpoint and serialize capture
@@ -303,6 +308,57 @@ impl PreverifyCounts {
     }
 }
 
+/// The reason a cached-only execution ([`cached_only_scope`]) gives for a
+/// confidential operation whose verdict is not cached: retryable, never a
+/// verdict.
+pub const NOT_VERIFIED_HERE_YET: &str = "confidential proof not verified here yet";
+
+/// Whether `error` is a cached-only execution's miss ([`cached_only_scope`]).
+pub fn is_not_verified_here_yet(error: &QuilError) -> bool {
+    error.is_execution_unavailable() && error.to_string().contains(NOT_VERIFIED_HERE_YET)
+}
+
+/// While the returned guard lives, confidential operations executed on this
+/// thread use cached verdicts only, and one not cached fails as a retryable
+/// [`NOT_VERIFIED_HERE_YET`]. Scope it to one call.
+pub fn cached_only_scope() -> CachedOnlyScope {
+    CachedOnlyScope {
+        #[cfg(feature = "native-proof")]
+        _guard: crate::token_intrinsic::dispatch::cached_only(),
+    }
+}
+
+/// The scope of [`cached_only_scope`].
+#[must_use = "cached-only execution ends when the guard is dropped"]
+pub struct CachedOnlyScope {
+    #[cfg(feature = "native-proof")]
+    _guard: crate::token_intrinsic::dispatch::CachedOnly,
+}
+
+/// Where the confidential token operations of a GLOBAL message stand on
+/// this node ([`ExecutionEngineManager::confidential_standing_for`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfidentialStanding {
+    /// It carries none the token suite verifies.
+    Clear,
+    /// Every one has its verdict here, none rejected: executing it verifies
+    /// nothing, whatever state it executes on.
+    Cached,
+    /// None is uncached for current state, but one without a verdict here is
+    /// refused by that state before its proof (its application not deployed
+    /// here included): executing it now verifies nothing, but after an
+    /// operation that lifts the refusal, in the same frame too, it verifies.
+    Refused,
+    /// One is cached as rejected: no frame executes it on any node of this
+    /// policy.
+    Rejected,
+    /// These are not cached: executing it would verify them.
+    Uncached(Vec<OperationEstimate>),
+    /// This node has no proof worker: executing it would verify in-process
+    /// or fail.
+    NoVerifier,
+}
+
 /// One confidential operation as its verification estimate sees it: its
 /// bytes, and the least time its verification takes by its structure (a
 /// shield's sources), which no measurement lowers.
@@ -316,9 +372,10 @@ pub struct OperationEstimate {
 /// (default: the worker's slots), each finished one counted into `done`, none
 /// started while `pause` returns true and none at all once `stop` does (what
 /// was not started stays unverified), as `background` work (no finalized
-/// frame waits on it) leaving the first node-wide worker slot free, or as
-/// work a finalized frame waits on (`frame`, told to the worker's memory
-/// admission), and ahead of `executing` (default: a frame not known yet).
+/// frame waits on it) leaving the first node-wide worker slot free, told to
+/// the worker's memory admission as `frame` says (work a finalized frame
+/// waits on, or work that must not starve on a small host), and ahead of
+/// `executing` (default: a frame not known yet).
 #[derive(Default)]
 pub struct PreverifyPacing<'a> {
     pub parallelism: Option<usize>,
@@ -698,6 +755,12 @@ impl ExecutionEngineManager {
     ) -> PreverifyCounts {
         #[cfg(feature = "native-proof")]
         {
+            // A cached-only execution verifies nothing, here either; it may
+            // record what it would.
+            if crate::token_intrinsic::dispatch::executing_cached_only() {
+                self.record_uncached(pacing.executing, bundles);
+                return PreverifyCounts::default();
+            }
             let routed: Vec<(Vec<u8>, Vec<u8>)> = bundles
                 .iter()
                 .filter(|(address, _)| {
@@ -710,15 +773,7 @@ impl ExecutionEngineManager {
             if routed.is_empty() {
                 return PreverifyCounts::default();
             }
-            let verifier = match self.engines.read() {
-                Ok(engines) => engines
-                    .get("token")
-                    .and_then(|e| e.as_any())
-                    .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
-                    .and_then(TokenExecutionEngine::token_verifier),
-                Err(_) => None,
-            };
-            match verifier {
+            match self.token_verifier() {
                 Some((policy, worker)) => {
                     let network = policy.network;
                     let frame = pacing.executing;
@@ -795,6 +850,84 @@ impl ExecutionEngineManager {
         {
             let _ = (frame, bundles);
             Vec::new()
+        }
+    }
+
+    /// Where the confidential token operations of `bundles`, executed by
+    /// `frame`, stand on this node: what a GLOBAL leader may carry without
+    /// verifying a proof under its execution lease. Unlike
+    /// [`Self::unverified_confidential_operations_for`], it tells a node
+    /// without a proof worker from one with every verdict cached.
+    pub fn confidential_standing_for(
+        &self,
+        frame: ExecutingFrame,
+        bundles: &[(Vec<u8>, Vec<u8>)],
+    ) -> ConfidentialStanding {
+        #[cfg(feature = "native-proof")]
+        {
+            let routed: Vec<(Vec<u8>, Vec<u8>)> = bundles
+                .iter()
+                .filter(|(address, _)| {
+                    self.select_engine(address)
+                        .map(|name| name == "token")
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            // An application without an engine here may be a token an earlier
+            // operation of the same frame deploys.
+            let undeployed = bundles.iter().any(|(address, bytes)| {
+                address.len() >= 32
+                    && self.select_engine(address).is_err()
+                    && Self::confidential_operation_count(address, bytes) > 0
+            });
+            let operations = TokenExecutionEngine::confidential_operations(&routed);
+            if operations.is_empty() {
+                return if undeployed {
+                    ConfidentialStanding::Refused
+                } else {
+                    ConfidentialStanding::Clear
+                };
+            }
+            let policy = match self.engines.read() {
+                Ok(engines) => engines
+                    .get("token")
+                    .and_then(|e| e.as_any())
+                    .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
+                    .and_then(TokenExecutionEngine::token_verifier)
+                    .map(|(policy, _)| policy),
+                Err(_) => None,
+            };
+            let Some(policy) = policy else {
+                return ConfidentialStanding::NoVerifier;
+            };
+            if operations
+                .iter()
+                .any(|(address, bytes, tp)| policy.verdict_rejected(address, bytes, *tp))
+            {
+                return ConfidentialStanding::Rejected;
+            }
+            let refused = |address: &[u8], bytes: &[u8], tp: u32| {
+                self.proof_refused(&policy.network, address, bytes, tp, frame)
+            };
+            let uncached =
+                TokenExecutionEngine::unverified_operation_estimates(&policy, &routed, &refused);
+            if !uncached.is_empty() {
+                ConfidentialStanding::Uncached(uncached)
+            } else if undeployed
+                || operations
+                    .iter()
+                    .any(|(address, bytes, tp)| !policy.verdict_cached(address, bytes, *tp))
+            {
+                ConfidentialStanding::Refused
+            } else {
+                ConfidentialStanding::Cached
+            }
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (frame, bundles);
+            ConfidentialStanding::Clear
         }
     }
 
@@ -1251,14 +1384,57 @@ impl ExecutionEngineManager {
         bytes: &[u8],
         anchor: Option<u64>,
     ) -> Option<crate::token_intrinsic::global_commit::Standing> {
-        use crate::token_engine::{
-            TYPE_LATTICE_MINT, TYPE_LATTICE_PENDING_CLAIM, TYPE_LATTICE_SETTLEMENT,
-            TYPE_LATTICE_SHIELD,
-        };
+        use crate::token_engine::{TYPE_LATTICE_MINT, TYPE_LATTICE_SHIELD};
         use crate::token_intrinsic::{
-            commit_verify, custom_mint,
-            global_commit::{self, Standing},
+            custom_mint,
+            global_commit::Standing,
             shield::{self, SourceStanding},
+        };
+        if let Some(refused) = Self::refused_by_bytes(network, application, tp, bytes, anchor) {
+            return Some(refused);
+        }
+        if tp == TYPE_LATTICE_SHIELD {
+            let tx = quil_lattice_ct::confidential::shield::AnyShield::decode(
+                bytes,
+                network,
+                application,
+            )
+            .ok()?;
+            return match shield::source_standing(shard, application, &tx)? {
+                SourceStanding::Unowned => {
+                    Some(Standing::Lasting("shield source is not its key's coin"))
+                }
+                SourceStanding::Unsigned => Some(Standing::Lasting("invalid source authorization")),
+                SourceStanding::Missing => Some(Standing::Pending("shield source not held here")),
+                SourceStanding::Owned => None,
+            };
+        }
+        if tp == TYPE_LATTICE_MINT
+            && application != &crate::domains::QUIL_TOKEN
+            && custom_mint::refused_before_proof(shard, network, application, bytes) == Some(true)
+        {
+            return Some(Standing::Pending(
+                "custom mint not authorized by the policy held here",
+            ));
+        }
+        None
+    }
+
+    /// The part of [`Self::execution_standing`] read from the operation's
+    /// bytes alone, so the same against any state: a noncanonical owner, a
+    /// claim's signature and a settlement's terms.
+    #[cfg(feature = "native-proof")]
+    fn refused_by_bytes(
+        network: &[u8; 32],
+        application: &[u8; 32],
+        tp: u32,
+        bytes: &[u8],
+        anchor: Option<u64>,
+    ) -> Option<crate::token_intrinsic::global_commit::Standing> {
+        use crate::token_engine::{TYPE_LATTICE_PENDING_CLAIM, TYPE_LATTICE_SETTLEMENT};
+        use crate::token_intrinsic::{
+            commit_verify,
+            global_commit::{self, Standing},
             spend_entries,
         };
         // Execution refuses an operation naming an owner that is not a
@@ -1293,30 +1469,6 @@ impl ExecutionEngineManager {
                 .is_err()
                 .then_some(Standing::Lasting("settlement terms refused"));
         }
-        if tp == TYPE_LATTICE_SHIELD {
-            let tx = quil_lattice_ct::confidential::shield::AnyShield::decode(
-                bytes,
-                network,
-                application,
-            )
-            .ok()?;
-            return match shield::source_standing(shard, application, &tx)? {
-                SourceStanding::Unowned => {
-                    Some(Standing::Lasting("shield source is not its key's coin"))
-                }
-                SourceStanding::Unsigned => Some(Standing::Lasting("invalid source authorization")),
-                SourceStanding::Missing => Some(Standing::Pending("shield source not held here")),
-                SourceStanding::Owned => None,
-            };
-        }
-        if tp == TYPE_LATTICE_MINT
-            && application != &crate::domains::QUIL_TOKEN
-            && custom_mint::refused_before_proof(shard, network, application, bytes) == Some(true)
-        {
-            return Some(Standing::Pending(
-                "custom mint not authorized by the policy held here",
-            ));
-        }
         None
     }
 
@@ -1329,7 +1481,9 @@ impl ExecutionEngineManager {
     /// from GLOBAL state alone (`commit_apply::refused_before_proof`), as
     /// the venue does before the proof. A frame reading a store that gains
     /// what refused it (a source still syncing, a root an earlier operation
-    /// of the frame publishes) verifies it when it executes, as before.
+    /// of the frame publishes) verifies it when it executes: what this
+    /// refuses has no verdict, and a leader holds it
+    /// ([`ConfidentialStanding::Refused`]).
     #[cfg(feature = "native-proof")]
     fn proof_refused(
         &self,

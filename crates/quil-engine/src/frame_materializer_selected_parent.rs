@@ -183,6 +183,19 @@ impl GlobalParentLimits {
     }
 }
 
+/// What a leader's trial of its own proved frame found.
+#[derive(Clone, Debug)]
+enum WriteTrial {
+    /// Within one frame's budget, or the trial could not tell.
+    Fits,
+    Excess(WriteExcess),
+    /// The message at `at` carries a confidential proof with no verdict
+    /// here: the trial stopped there and verified nothing.
+    Unverified {
+        at: usize,
+    },
+}
+
 /// Why a proved frame is past one frame's budget: what it added, or the cap
 /// that refused its trial.
 #[derive(Clone, Debug)]
@@ -352,6 +365,11 @@ impl Admission {
 /// ([`crate::inclusion_summary`]). Logged from one second up, they ran to
 /// about 126 lines an hour on every archive (2026-10-27).
 const LONG_LEASE_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Proposals whose cached-only ancestry execution met a confidential proof
+/// not verified here yet, since this process started.
+pub(crate) static ANCESTRY_MISSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 impl Drop for Admission {
     fn drop(&mut self) {
@@ -691,11 +709,40 @@ impl PreparedGlobalParent {
             if carried == 0 {
                 break;
             }
-            let Some(excess) = self.write_excess(&frame) else {
-                if proof == 1 {
-                    self.trim_halvings.store(0, Ordering::Relaxed);
+            let messages: Vec<Vec<u8>> = frame
+                .requests
+                .iter()
+                .map(|bundle| canonical_request(bundle, header.frame_number + 1))
+                .collect();
+            let excess = match self.write_trial(&frame) {
+                WriteTrial::Fits => {
+                    if proof == 1 {
+                        self.trim_halvings.store(0, Ordering::Relaxed);
+                    }
+                    break;
                 }
-                break;
+                WriteTrial::Excess(excess) => excess,
+                WriteTrial::Unverified { at } => {
+                    let kept = without_unverified(&messages, at);
+                    if let Some(since_last) =
+                        crate::bounded_warn::due("GLOBAL proposal trial unverified", &[], &[])
+                    {
+                        tracing::warn!(
+                            frame = header.frame_number + 1,
+                            rank = self.context.view,
+                            carried,
+                            kept = kept.len(),
+                            at,
+                            since_last,
+                            check = "no action if rare: a verdict left the cache after selection; report repeats",
+                            "GLOBAL proposal carried a confidential proof not verified here; proving it again without it",
+                        );
+                    }
+                    leader.carry_only(kept.iter().map(|&at| messages[at].as_slice()));
+                    self.check()?;
+                    state = prove()?;
+                    continue;
+                }
             };
             let halvings = self.trim_halvings.load(Ordering::Relaxed);
             let fits_as_executed = excess.fits_as_executed();
@@ -709,11 +756,6 @@ impl PreparedGlobalParent {
                 self.trim_halvings
                     .store((halvings + 1).min(MAX_TRIM_HALVINGS), Ordering::Relaxed);
             }
-            let messages: Vec<Vec<u8>> = frame
-                .requests
-                .iter()
-                .map(|bundle| canonical_request(bundle, header.frame_number + 1))
-                .collect();
             for at in excess.overran_alone() {
                 let (raw, cost) = (&messages[at], excess.costs[at]);
                 leader.set_aside(raw);
@@ -771,13 +813,14 @@ impl PreparedGlobalParent {
     }
 
     /// How far `frame`, proved on this parent, exceeds one frame's write
-    /// budget, executed in a child of this branch; `None` when it fits or
-    /// the trial could not tell (the frame is then proposed as proved).
+    /// budget, executed in a child of this branch with cached verdicts only:
+    /// this runs under the lease. It counts as fitting when the trial could
+    /// not tell (the frame is then proposed as proved).
     /// Measured above the executed ancestry, the delta leaves out rewrites
     /// of keys it holds, which [`TRIM_MARGIN`] covers. Any cap that refuses
     /// the trial refuses the frame to members executing it as a parent.
     /// Its messages may cost it [`GlobalParentLimits::trial_budget`].
-    fn write_excess(&self, frame: &GlobalFrame) -> Option<WriteExcess> {
+    fn write_trial(&self, frame: &GlobalFrame) -> WriteTrial {
         let budget = self.limits.branch.execution.state.overlay;
         let before = self.branch.storage_usage();
         let mut trial = self.branch.capture_child(self.limits.ancestry_branch());
@@ -793,6 +836,7 @@ impl PreparedGlobalParent {
                 .crdt()
                 .limit_trial(limit.clone());
         }
+        let mut unverified = false;
         let outcome = trial.as_mut().map_err(|e| e.to_string()).and_then(|trial| {
             let clock = trial.execution().clock_store().clone();
             let txn = clock.new_transaction(false).map_err(|e| e.to_string())?;
@@ -800,8 +844,21 @@ impl PreparedGlobalParent {
                 .put_global_clock_frame(frame, txn.as_ref())
                 .map_err(|e| e.to_string())?;
             txn.commit().map_err(|e| e.to_string())?;
-            trial.materialize(frame).map_err(|e| e.to_string())
+            let _scope = quil_execution::manager::cached_only_scope();
+            trial.materialize(frame).map_err(|e| {
+                unverified = quil_execution::manager::is_not_verified_here_yet(&e);
+                e.to_string()
+            })
         });
+        let stopped_at = trial
+            .as_ref()
+            .ok()
+            .and_then(|trial| trial.stopped_at(frame.requests.len()));
+        if unverified {
+            return WriteTrial::Unverified {
+                at: stopped_at.unwrap_or(0),
+            };
+        }
         let after = trial.as_ref().map_or(before, |trial| trial.storage_usage());
         let delta_bytes = after.delta_bytes.saturating_sub(before.delta_bytes);
         let delta_entries = after.delta_entries.saturating_sub(before.delta_entries);
@@ -812,7 +869,9 @@ impl PreparedGlobalParent {
         let costs = limit.messages();
         let stopped_any = costs.iter().any(|cost| cost.stop.is_some());
         let (fits, refused_by, by_entries) = match outcome {
-            Ok(_) if bytes_fit >= 1.0 && entries_fit >= 1.0 && !stopped_any => return None,
+            Ok(_) if bytes_fit >= 1.0 && entries_fit >= 1.0 && !stopped_any => {
+                return WriteTrial::Fits
+            }
             Ok(_) => (
                 Some(bytes_fit.min(entries_fit)),
                 String::new(),
@@ -835,7 +894,7 @@ impl PreparedGlobalParent {
                     %error,
                     "GLOBAL proposal write trial failed; proposing it as proved",
                 );
-                return None;
+                return WriteTrial::Fits;
             }
         };
         let writes = trial
@@ -861,11 +920,7 @@ impl PreparedGlobalParent {
                 })
             })
             .collect();
-        let stopped_at = trial
-            .as_ref()
-            .ok()
-            .and_then(|trial| trial.stopped_at(frame.requests.len()));
-        Some(WriteExcess {
+        WriteTrial::Excess(WriteExcess {
             delta_bytes,
             delta_entries,
             fits,
@@ -875,6 +930,23 @@ impl PreparedGlobalParent {
             costs,
         })
     }
+}
+
+/// The `messages` (canonical bytes) to prove a frame again with once its
+/// trial stopped at one, `at`, whose confidential proof has no verdict here:
+/// those the trial executed before it, and those after it that carry no
+/// confidential operation.
+fn without_unverified(messages: &[Vec<u8>], at: usize) -> Vec<usize> {
+    (0..messages.len())
+        .filter(|&other| {
+            other < at
+                || (other > at
+                    && quil_execution::ExecutionEngineManager::confidential_operation_count(
+                        &[],
+                        &messages[other],
+                    ) == 0)
+        })
+        .collect()
 }
 
 /// `bundle` as the mempool holds it; empty when it does not encode, which
@@ -1645,7 +1717,36 @@ impl GlobalParentExecutor {
             let txn = clock.new_transaction(false)?;
             clock.put_global_clock_frame(frame, txn.as_ref())?;
             txn.commit()?;
-            let result = branch.materialize(frame)?;
+            // A proposal executes its ancestors with cached verdicts only,
+            // this one call: a proof any sender chooses never verifies
+            // under the lease. Votes verify as every member does.
+            let cached_only = for_proposal;
+            let recorded = cached_only.then(quil_execution::manager::recorded_misses_scope);
+            let result = branch.materialize(frame);
+            let missed = recorded.map_or_else(Vec::new, |scope| scope.missed());
+            let result = match result {
+                Err(error)
+                    if cached_only && quil_execution::manager::is_not_verified_here_yet(&error) =>
+                {
+                    let count = missed.len();
+                    let offered = crate::admission_verify::offer_missed_proofs(
+                        crate::admission_verify::global(),
+                        missed,
+                    );
+                    ANCESTRY_MISSES.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        frame = header.frame_number,
+                        parent = number,
+                        missed = count,
+                        offered,
+                        misses = ANCESTRY_MISSES.load(Ordering::Relaxed),
+                        check = "no action while offered is above 0: the queue verifies the proof this attempt stopped at first, and a later attempt gets past it, the lease free meanwhile; at 0 this node has no proof worker or its verification keeps failing",
+                        "GLOBAL proposal ancestor carries a confidential proof not verified here yet; lease released, proofs queued",
+                    );
+                    return Err(error);
+                }
+                result => result?,
+            };
             #[cfg(test)]
             let result = self.with_planted(result, header.frame_number);
             consumed.extend(result.consumed_bundles);

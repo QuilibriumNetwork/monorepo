@@ -1511,6 +1511,45 @@ fn watched_verification_every<T: Send>(
     result
 }
 
+thread_local! {
+    static CACHED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the returned guard lives, confidential operations executed on this
+/// thread use cached verdicts only: one not cached fails as
+/// `ExecutionUnavailable` ([`crate::manager::NOT_VERIFIED_HERE_YET`])
+/// instead of being verified. A GLOBAL leader executes the ancestors of its
+/// proposal so, under its execution lease, and scopes it to that one call:
+/// a proof any sender chooses never holds the lease while it verifies. The
+/// guard restores the previous setting when dropped.
+pub fn cached_only() -> CachedOnly {
+    CachedOnly(CACHED_ONLY.with(|flag| flag.replace(true)))
+}
+
+/// Whether this thread executes with cached verdicts only ([`cached_only`]).
+pub fn executing_cached_only() -> bool {
+    CACHED_ONLY.with(std::cell::Cell::get)
+}
+
+/// The scope of [`cached_only`].
+#[must_use = "cached-only execution ends when the guard is dropped"]
+pub struct CachedOnly(bool);
+
+impl Drop for CachedOnly {
+    fn drop(&mut self) {
+        let previous = self.0;
+        CACHED_ONLY.with(|flag| flag.set(previous));
+    }
+}
+
+/// The error of an operation a cached-only execution may not verify.
+pub(crate) fn not_verified_here_yet() -> QuilError {
+    QuilError::ExecutionUnavailable(format!(
+        "{} (cached-only execution)",
+        crate::manager::NOT_VERIFIED_HERE_YET
+    ))
+}
+
 /// The trusted client reconstructs the amount relation inside its child. Local
 /// admission/resource failures must never become deterministic invalidity.
 pub(crate) fn verify_in_worker(
@@ -1529,12 +1568,26 @@ pub(crate) fn verify_in_worker(
         limits,
         budget,
     };
-    let (accepted, _) = request.verdict().map_err(|error| match error {
-        NoVerdict::Denied(_) => residual_error(1),
-        NoVerdict::Failed(error) => {
-            QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}"))
-        }
-    })?;
+    let accepted = if executing_cached_only() {
+        // Ahead of a view's admission: whatever scope is current too, this
+        // verifies nothing, waits for nobody and leaves its owner nothing.
+        // The record of what this execution missed takes the operation.
+        let key = request.key();
+        let accepted = cached_verdict(&key).ok_or_else(|| {
+            crate::manager::stopped_at(application, bytes);
+            not_verified_here_yet()
+        })?;
+        keep_verdict(key, accepted, false);
+        accepted
+    } else {
+        let (accepted, _) = request.verdict().map_err(|error| match error {
+            NoVerdict::Denied(_) => residual_error(1),
+            NoVerdict::Failed(error) => {
+                QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}"))
+            }
+        })?;
+        accepted
+    };
     if !accepted {
         return Err(invalid("invalid amount proof"));
     }

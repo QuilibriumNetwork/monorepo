@@ -211,7 +211,8 @@ impl Fixture {
 /// A token deploy paid as a wallet pays it (`send_paid_request`): a
 /// settlement claim opens the bundle and proves a GLOBAL settlement record
 /// at the genesis prover root. Every node refuses a priced deploy without
-/// one, with or without the token proof suite.
+/// one, with or without the token proof suite. Any other requests of one
+/// application are paid the same way ([`Self::claiming`]).
 struct PaidDeploy {
     deploys: Vec<quil_types::proto::global::MessageRequest>,
     claim: quil_execution::token_intrinsic::settlement_claim::SettlementClaim,
@@ -236,6 +237,20 @@ impl PaidDeploy {
                 ),
             })
             .collect();
+        Self::claiming(
+            quil_execution::token_intrinsic::constants::token_base_domain(),
+            deploys,
+            receipt,
+        )
+    }
+
+    /// `deploys` (any requests of `application`) in one bundle, paid by the
+    /// settlement record at `receipt`.
+    fn claiming(
+        application: [u8; 32],
+        deploys: Vec<quil_types::proto::global::MessageRequest>,
+        receipt: [u8; 32],
+    ) -> Self {
         // The claim binds the rest of its bundle: every request but the first.
         let unpaid = crate::consensus_wire::proto_message_bundle_to_canonical_bytes(
             &quil_types::proto::global::MessageBundle {
@@ -250,7 +265,7 @@ impl PaidDeploy {
         rest.requests.insert(0, None);
         let claim = quil_execution::token_intrinsic::settlement_claim::SettlementClaim {
             network: [1; 32],
-            application: quil_execution::token_intrinsic::constants::token_base_domain(),
+            application,
             cited_global_frame: 0,
             global_root: [0; 32],
             receipt,

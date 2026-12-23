@@ -1,0 +1,637 @@
+//! The GLOBAL proof lane's order, bounds, settlement and retention.
+
+use super::*;
+use crate::message_collector::{MessageCollector, RETENTION_WINDOW};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn key(n: u16) -> [u8; 32] {
+    let mut k = [0u8; 32];
+    k[..2].copy_from_slice(&n.to_be_bytes());
+    k
+}
+
+/// A job that records the digest it ran for and returns `verdict`.
+fn job(ran: &Arc<Mutex<Vec<[u8; 32]>>>, digest: [u8; 32], verdict: LaneVerdict) -> LaneJob {
+    let ran = ran.clone();
+    Arc::new(move || {
+        ran.lock().unwrap().push(digest);
+        verdict
+    })
+}
+
+fn counting(count: &Arc<AtomicUsize>, verdict: LaneVerdict) -> LaneJob {
+    let count = count.clone();
+    Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        verdict
+    })
+}
+
+/// T7a: with one lane thread, 16 garbage submissions from other senders
+/// and one prover's honest message, the honest one is verified within two
+/// turns. Fails with "P BEHIND O" when the prover's message waits in the
+/// random O order.
+#[test]
+fn a_prover_message_is_verified_within_two_turns_of_a_garbage_flood() {
+    let lane = GlobalProofLane::new(7, false);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    for n in 0..16 {
+        let offered = lane.offer(
+            key(n),
+            100,
+            1,
+            job(&ran, key(n), LaneVerdict::Rejected),
+            Sender::Other,
+        );
+        assert_eq!(offered, Offered::Queued, "T7a SETUP: garbage {n} queued");
+    }
+    let honest = key(1000);
+    let offered = lane.offer(
+        honest,
+        100,
+        1,
+        job(&ran, honest, LaneVerdict::Accepted),
+        Sender::Prover(b"prover".to_vec()),
+    );
+    assert_eq!(offered, Offered::Queued, "T7a SETUP: honest queued");
+    assert!(lane.run_one() && lane.run_one(), "T7a SETUP: two turns ran");
+    assert!(
+        ran.lock().unwrap().contains(&honest),
+        "P BEHIND O: the prover's message was not verified within two turns: {:?}",
+        ran.lock().unwrap().len()
+    );
+    assert!(lane.held(&honest), "T7a: the accepted message is held");
+}
+
+/// T7b: garbage offered again after its turn, its verdict gone from the
+/// cache, is not verified again. Fails with "GARBAGE RETURNED" when the
+/// lane forgets turned digests.
+#[test]
+fn garbage_offered_again_after_its_turn_is_not_verified_again() {
+    let lane = GlobalProofLane::new(11, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    for _ in 0..3 {
+        for n in 0..16 {
+            lane.offer(
+                key(n),
+                100,
+                1,
+                counting(&count, LaneVerdict::Rejected),
+                Sender::Other,
+            );
+        }
+        while lane.run_one() {}
+    }
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        16,
+        "GARBAGE RETURNED: 16 garbage digests offered 3 times ran more than once each"
+    );
+    assert_eq!(
+        lane.stats().refused_turned,
+        32,
+        "T7b: the repeats are counted"
+    );
+}
+
+/// T8: a digest pending as O and offered by a prover takes P's place.
+/// Fails with "DEDUPE KEPT O" when the first class sticks.
+#[test]
+fn a_digest_offered_by_other_then_by_a_prover_is_served_as_the_prover_s() {
+    let lane = GlobalProofLane::new(3, false);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    for n in 0..16 {
+        lane.offer(
+            key(n),
+            100,
+            1,
+            job(&ran, key(n), LaneVerdict::Rejected),
+            Sender::Other,
+        );
+    }
+    let both = key(500);
+    assert_eq!(
+        lane.offer(
+            both,
+            100,
+            1,
+            job(&ran, both, LaneVerdict::Accepted),
+            Sender::Other
+        ),
+        Offered::Queued
+    );
+    assert_eq!(
+        lane.offer(
+            both,
+            100,
+            1,
+            job(&ran, both, LaneVerdict::Accepted),
+            Sender::Prover(b"prover".to_vec())
+        ),
+        Offered::Pending,
+        "T8 SETUP: the second offer dedupes"
+    );
+    assert!(lane.run_one());
+    assert_eq!(
+        ran.lock().unwrap().first(),
+        Some(&both),
+        "DEDUPE KEPT O: the prover's copy did not take the first (P) turn"
+    );
+}
+
+/// T12: a held set full of prover submissions refuses an O acceptance and
+/// evicts no P entry. Fails with "P EVICTED FOR O" otherwise.
+#[test]
+fn a_full_held_set_of_prover_submissions_refuses_an_other_acceptance() {
+    let lane = GlobalProofLane::new(5, false);
+    let now = Instant::now();
+    for n in 0..MAX_HELD as u16 {
+        lane.hold_at(key(n), Class::P, 10, now);
+    }
+    let other = key(9000);
+    let count = Arc::new(AtomicUsize::new(0));
+    lane.offer(
+        other,
+        10,
+        1,
+        counting(&count, LaneVerdict::Accepted),
+        Sender::Other,
+    );
+    assert!(lane.run_one(), "T12 SETUP: the O entry ran");
+    assert!(!lane.held(&other), "T12: the O acceptance is refused");
+    let kept = (0..MAX_HELD as u16).filter(|n| lane.held(&key(*n))).count();
+    assert_eq!(
+        kept, MAX_HELD,
+        "P EVICTED FOR O: a P entry left for an O acceptance"
+    );
+    assert_eq!(lane.stats().held_refused, 1, "T12: the refusal is counted");
+}
+
+/// T4: three worker failures release a digest: it leaves the lane, its
+/// retention exemption ends and an offer again is answered `Released`.
+/// Fails with "RELEASED REQUEUED" when the release is ignored.
+#[test]
+fn three_worker_failures_release_a_digest() {
+    let lane = GlobalProofLane::new(9, false);
+    let raw = b"a GLOBAL bundle its worker fails".to_vec();
+    let d = digest(&raw);
+    let count = Arc::new(AtomicUsize::new(0));
+    lane.offer(
+        d,
+        raw.len(),
+        1,
+        counting(&count, LaneVerdict::Failed),
+        Sender::Other,
+    );
+    for turn in 1..=2 {
+        assert!(lane.run_one());
+        assert!(lane.pending(&d), "T4: requeued after failure {turn}");
+        assert!(lane.retains(&raw), "T4: retained after failure {turn}");
+    }
+    assert!(lane.run_one());
+    assert!(lane.released(&d), "T4: released after 3 failures");
+    assert!(!lane.retains(&raw), "T4: the retention exemption ended");
+    assert_eq!(
+        lane.offer(
+            d,
+            raw.len(),
+            1,
+            counting(&count, LaneVerdict::Failed),
+            Sender::Other
+        ),
+        Offered::Released,
+        "RELEASED REQUEUED: a released digest was queued again"
+    );
+    assert!(
+        !lane.run_one(),
+        "RELEASED REQUEUED: a released digest ran again"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+/// A turn that ends with state refusing the operation judged nothing: the
+/// digest is not held or retained, its prover is not demoted, and it queues
+/// again when offered. Fails with "REFUSAL SPENT ITS TURN" when it does not.
+#[test]
+fn a_turn_refused_by_state_can_be_offered_again() {
+    let lane = GlobalProofLane::new(3, false);
+    let raw = b"a GLOBAL bundle state refuses for now".to_vec();
+    let d = digest(&raw);
+    let count = Arc::new(AtomicUsize::new(0));
+    let offer = |verdict| {
+        lane.offer(
+            d,
+            raw.len(),
+            1,
+            counting(&count, verdict),
+            Sender::Prover(vec![7; 32]),
+        )
+    };
+    assert_eq!(offer(LaneVerdict::Refused), Offered::Queued);
+    assert!(lane.run_one());
+    assert!(!lane.held(&d), "a refusal by state is not an acceptance");
+    assert!(!lane.retains(&raw), "it stays no longer than any message");
+    let stats = lane.stats();
+    assert_eq!((stats.refused_by_state, stats.accepted), (1, 0));
+    assert_eq!((stats.failed, stats.demoted), (0, 0));
+    assert_eq!(
+        offer(LaneVerdict::Accepted),
+        Offered::Queued,
+        "REFUSAL SPENT ITS TURN: it cannot be verified once state stops refusing it"
+    );
+    assert!(lane.run_one());
+    assert!(lane.held(&d));
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+/// T5: a verdict settled T after its first offer here rides only once 2T
+/// passed. Fails with "RODE EARLY" when the margin is dropped.
+#[test]
+fn a_verdict_rides_only_after_twice_its_verification_time() {
+    let lane = GlobalProofLane::new(1, false);
+    let d = key(1);
+    let queued = Instant::now();
+    let t = Duration::from_secs(100);
+    lane.stamp_at(d, queued, Some(queued + t));
+    assert_eq!(
+        lane.settlement(&d, queued + t + Duration::from_secs(1)),
+        Settlement::Unsettled,
+        "RODE EARLY: settled at queued+T, it rode at queued+T+1s"
+    );
+    assert_eq!(
+        lane.settlement(&d, queued + t * 2 - Duration::from_secs(1)),
+        Settlement::Unsettled,
+        "RODE EARLY: it rode before queued+2T"
+    );
+    assert_eq!(
+        lane.settlement(&d, queued + t * 2),
+        Settlement::Settled,
+        "T5: rides at queued+2T"
+    );
+    assert_eq!(
+        lane.settlement(&key(2), queued),
+        Settlement::Settled,
+        "T5: a verdict cached before any offer here rides"
+    );
+}
+
+/// T6 (lane): a held entry ends `HELD_LIMIT` past its margin, counted.
+/// Fails with "HELD FOREVER" when the limit is ignored.
+#[test]
+fn a_held_entry_ends_at_its_held_limit() {
+    let lane = GlobalProofLane::new(1, false);
+    let d = key(1);
+    let queued = Instant::now();
+    let t = Duration::from_secs(10);
+    lane.stamp_at(d, queued, Some(queued + t));
+    lane.hold_at(d, Class::P, 10, queued + t);
+    let margin = queued + t * 2;
+    lane.expire(margin + HELD_LIMIT - Duration::from_secs(1));
+    assert!(lane.held(&d), "T6: held before its limit");
+    lane.expire(margin + HELD_LIMIT);
+    assert!(
+        !lane.held(&d),
+        "HELD FOREVER: held past HELD_LIMIT after its margin"
+    );
+    assert_eq!(
+        lane.stats().held_expired,
+        1,
+        "T6: the HELD_LIMIT end is counted"
+    );
+}
+
+/// T6 (collector): a held GLOBAL message survives past the collector's
+/// retention window and is collected; once carried it ages out. Fails with
+/// "HELD AGED OUT" without the exemption.
+#[test]
+fn a_held_message_survives_the_retention_window_until_carried() {
+    let lane = GlobalProofLane::new(1, false);
+    let mc = MessageCollector::new();
+    mc.set_proof_lane(lane.clone());
+    let held = b"held GLOBAL bundle".to_vec();
+    let queued = b"queued GLOBAL bundle".to_vec();
+    let plain = b"plain GLOBAL bundle".to_vec();
+    for raw in [&held, &queued, &plain] {
+        assert!(mc.add_message(1, raw.clone()), "T6 SETUP: admitted");
+    }
+    lane.hold_at(digest(&held), Class::O, held.len(), Instant::now());
+    let count = Arc::new(AtomicUsize::new(0));
+    lane.offer(
+        digest(&queued),
+        queued.len(),
+        1,
+        counting(&count, LaneVerdict::Accepted),
+        Sender::Other,
+    );
+    for rank in 2..=RETENTION_WINDOW + 3 {
+        mc.prune_after_finalization(rank);
+    }
+    let collected = mc.collect_for_rank(RETENTION_WINDOW + 4);
+    assert!(
+        collected.contains(&held),
+        "HELD AGED OUT: an accepted, uncarried message left after {} frames",
+        RETENTION_WINDOW + 2
+    );
+    assert!(
+        collected.contains(&queued),
+        "HELD AGED OUT: a pending message left after {} frames",
+        RETENTION_WINDOW + 2
+    );
+    assert!(
+        !collected.contains(&plain),
+        "T6: an unretained message aged out"
+    );
+    mc.mark_finalized(std::slice::from_ref(&held));
+    assert!(
+        !lane.held(&digest(&held)),
+        "T6: carried, it leaves the held set"
+    );
+    assert_eq!(lane.stats().held_carried, 1, "T6: the carry is counted");
+}
+
+/// Offer `count` distinct digests from `first` as an unverified sender.
+fn flood(lane: &Arc<GlobalProofLane>, first: u16, count: usize) {
+    let never = Arc::new(AtomicUsize::new(0));
+    for n in 0..count as u16 {
+        lane.offer(
+            key(first + n),
+            10,
+            1,
+            counting(&never, LaneVerdict::Rejected),
+            Sender::Other,
+        );
+    }
+}
+
+/// Offer distinct digests until they evict pending O digest `x`.
+fn flood_out(lane: &Arc<GlobalProofLane>, x: &[u8; 32]) {
+    let mut offers: u16 = 0;
+    while lane.pending(x) && offers < 20_000 {
+        flood(lane, offers, 1);
+        offers += 1;
+    }
+    assert!(!lane.pending(x), "SETUP: evicted within {offers} offers");
+}
+
+/// T13: `SETTLE_ENTRIES` + 1 unverified offers, before and after a
+/// prover's message is accepted, neither cut its settlement margin nor
+/// leave it turned once its cached verdict is gone. Fails with "MARGIN
+/// LOST" when its stamp starts at its verdict, and "TURNED AFTER FLOOD"
+/// when the offers evict its stamp.
+#[test]
+fn a_verdict_keeps_its_margin_after_settle_entries_other_offers() {
+    let lane = GlobalProofLane::new(13, false);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let x = key(60_000);
+    let offered = lane.offer(
+        x,
+        10,
+        1,
+        job(&ran, x, LaneVerdict::Accepted),
+        Sender::Prover(b"prover".to_vec()),
+    );
+    assert_eq!(offered, Offered::Queued, "T13 SETUP: queued");
+    let after_offer = Instant::now();
+    flood(&lane, 0, SETTLE_ENTRIES + 1);
+    assert!(lane.run_one(), "T13 SETUP: a turn ran");
+    assert_eq!(
+        ran.lock().unwrap().as_slice(),
+        &[x],
+        "T13 SETUP: the prover's message took the first turn"
+    );
+    assert!(lane.held(&x), "T13 SETUP: accepted and held");
+    let (queued, settled) = lane
+        .stamp_of(&x)
+        .expect("T13: an accepted verdict is stamped");
+    let settled = settled.expect("T13: stamped settled at its verdict");
+    assert!(
+        queued <= after_offer,
+        "MARGIN LOST: its stamp starts {:?} after its first offer, at its verdict",
+        queued.saturating_duration_since(after_offer)
+    );
+    let t = settled.saturating_duration_since(queued);
+    assert!(t > Duration::ZERO, "T13 SETUP: the flood took time");
+    assert_eq!(
+        lane.settlement(&x, settled + t - Duration::from_nanos(1)),
+        Settlement::Unsettled,
+        "MARGIN LOST: it rode before twice its verification time"
+    );
+    assert_eq!(
+        lane.settlement(&x, queued + t * 2),
+        Settlement::Settled,
+        "T13: rides at twice its verification time"
+    );
+    flood(&lane, 10_000, SETTLE_ENTRIES + 1);
+    assert_eq!(
+        lane.stamp_of(&x).map(|(q, _)| q),
+        Some(queued),
+        "TURNED AFTER FLOOD: unverified offers evicted an accepted verdict's stamp"
+    );
+    assert_eq!(
+        lane.offer(
+            x,
+            10,
+            1,
+            job(&ran, x, LaneVerdict::Accepted),
+            Sender::Prover(b"prover".to_vec())
+        ),
+        Offered::Queued,
+        "TURNED AFTER FLOOD: an accepted digest offered again after its verdict left the cache"
+    );
+}
+
+/// T14: a pending digest whose verdict another path cached keeps the
+/// margin of its first offer here. Fails with "PENDING RODE" when it rides
+/// at once.
+#[test]
+fn a_pending_verdict_cached_elsewhere_keeps_its_margin() {
+    let lane = GlobalProofLane::new(14, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    let x = key(7);
+    lane.offer(
+        x,
+        10,
+        1,
+        counting(&count, LaneVerdict::Accepted),
+        Sender::Other,
+    );
+    let after_offer = Instant::now();
+    let at = after_offer + Duration::from_secs(10);
+    assert_eq!(
+        lane.settlement(&x, at),
+        Settlement::Unsettled,
+        "PENDING RODE: a pending digest's cached verdict rode at once"
+    );
+    let (queued, settled) = lane.stamp_of(&x).expect("T14: stamped at its verdict");
+    assert!(queued <= after_offer, "T14: from its first offer");
+    assert_eq!(settled, Some(at), "T14: settled when first seen cached");
+}
+
+/// T15: a turn that finds no worker slot is counted and requeued; its wait
+/// ends, counted, at its verdict. Fails with "BUSY UNCOUNTED" otherwise.
+#[test]
+fn a_busy_turn_is_counted_and_its_wait_ends_at_a_verdict() {
+    let lane = GlobalProofLane::new(15, false);
+    let turns = Arc::new(AtomicUsize::new(0));
+    let x = key(3);
+    let seen = turns.clone();
+    let busy_then_accepted: LaneJob = Arc::new(move || {
+        if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+            LaneVerdict::Busy
+        } else {
+            LaneVerdict::Accepted
+        }
+    });
+    lane.offer(x, 10, 1, busy_then_accepted, Sender::Other);
+    for turn in 1..=2 {
+        assert!(lane.run_one(), "T15 SETUP: busy turn {turn} ran");
+        assert!(lane.pending(&x), "T15: requeued after busy turn {turn}");
+    }
+    assert_eq!(
+        lane.stats().busy,
+        2,
+        "BUSY UNCOUNTED: two busy turns were not counted"
+    );
+    assert_eq!(lane.stats().busy_ended, 0, "T15: still waiting");
+    assert!(lane.run_one(), "T15 SETUP: the third turn ran");
+    assert!(lane.held(&x), "T15: accepted at its third turn");
+    assert_eq!(
+        lane.stats().busy_ended,
+        1,
+        "BUSY UNCOUNTED: the busy wait's end was not counted"
+    );
+    assert_eq!(lane.stats().busy, 2, "T15: no busy turn added");
+    assert!(!lane.released(&x), "T15: busy turns are no failures");
+}
+
+/// T16: an O digest evicted by other offers and offered again keeps its
+/// first offer, so a verdict another path caches meanwhile keeps its full
+/// margin. Fails with "MARGIN RESTARTED" when the offer again restarts it.
+#[test]
+fn an_evicted_digest_offered_again_keeps_its_first_offer() {
+    let lane = GlobalProofLane::new(16, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    let x = key(60_000);
+    let offer_x = || {
+        lane.offer(
+            x,
+            10,
+            1,
+            counting(&count, LaneVerdict::Accepted),
+            Sender::Other,
+        )
+    };
+    assert_eq!(offer_x(), Offered::Queued, "T16 SETUP: queued");
+    let first = lane.offered_of(&x).expect("T16 SETUP: pending");
+    flood_out(&lane, &x);
+    assert_eq!(offer_x(), Offered::Queued, "T16 SETUP: queued again");
+    assert_eq!(
+        lane.offered_of(&x),
+        Some(first),
+        "MARGIN RESTARTED: an evicted digest offered again lost its first offer"
+    );
+    let at = Instant::now() + Duration::from_secs(10);
+    assert_eq!(lane.settlement(&x, at), Settlement::Unsettled, "T16: held");
+    assert_eq!(
+        lane.stamp_of(&x).map(|(queued, _)| queued),
+        Some(first),
+        "MARGIN RESTARTED: a verdict cached elsewhere is stamped from its offer again"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0, "T16: never verified here");
+}
+
+/// T18: an O digest evicted by other offers and not offered again keeps
+/// the margin of its first offer when another path caches its verdict.
+/// Fails with "EVICTED RODE" when it rides at once.
+#[test]
+fn an_evicted_digest_not_offered_again_keeps_its_margin() {
+    let lane = GlobalProofLane::new(18, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    let x = key(60_000);
+    let offered = lane.offer(
+        x,
+        10,
+        1,
+        counting(&count, LaneVerdict::Accepted),
+        Sender::Other,
+    );
+    assert_eq!(offered, Offered::Queued, "T18 SETUP: queued");
+    let first = lane.offered_of(&x).expect("T18 SETUP: pending");
+    flood_out(&lane, &x);
+    let at = Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        lane.settlement(&x, at),
+        Settlement::Unsettled,
+        "EVICTED RODE: an evicted digest's cached verdict rode at once"
+    );
+    assert_eq!(
+        lane.stamp_of(&x),
+        Some((first, Some(at))),
+        "T18: stamped from its first offer, settled when first seen cached"
+    );
+    let rides = first + at.saturating_duration_since(first) * SETTLE_MARGIN;
+    assert_eq!(
+        lane.settlement(&x, rides - Duration::from_nanos(1)),
+        Settlement::Unsettled,
+        "EVICTED RODE: it rode inside its margin"
+    );
+    assert_eq!(
+        lane.settlement(&x, rides),
+        Settlement::Settled,
+        "T18: rides once its margin passed"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0, "T18: never verified here");
+}
+
+/// T17: busy waits that end, at any verdict, log no line per entry; the
+/// summary carries their count, longest wait and most busy turns. Fails
+/// with "PER-ENTRY LINE" when each logs its own line.
+#[test]
+fn ended_busy_waits_log_only_in_the_summary() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _guard = logs.install();
+    let lane = GlobalProofLane::new(17, false);
+    let entries = 8u16;
+    for n in 0..entries {
+        let turns = Arc::new(AtomicUsize::new(0));
+        let busy_then_rejected: LaneJob = Arc::new(move || {
+            if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+                LaneVerdict::Busy
+            } else {
+                LaneVerdict::Rejected
+            }
+        });
+        lane.offer(key(n), 10, 1, busy_then_rejected, Sender::Other);
+    }
+    let mut ran = 0;
+    while ran < 100 && lane.run_one() {
+        ran += 1;
+    }
+    assert_eq!(
+        ran,
+        2 * entries as usize,
+        "T17 SETUP: a busy turn, then a verdict each"
+    );
+    assert_eq!(
+        lane.stats().busy_ended,
+        entries as usize,
+        "T17: every ended wait counted"
+    );
+    assert_eq!(
+        logs.lines_with("busy wait ended"),
+        Vec::<String>::new(),
+        "PER-ENTRY LINE: an ended busy wait logged its own line"
+    );
+    {
+        let mut state = lane.lock();
+        lane.summarize(&mut state, Instant::now() + SUMMARY_INTERVAL * 2);
+    }
+    let summary = logs.lines_with("GLOBAL proof lane summary");
+    assert_eq!(summary.len(), 1, "T17: one summary");
+    for field in ["busy_ended=8", "busy_turns_max=1", "busy_wait_max_secs="] {
+        assert!(
+            summary[0].contains(field),
+            "T17: the summary carries {field}"
+        );
+    }
+}

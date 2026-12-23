@@ -620,6 +620,148 @@ fn a_claim_its_authority_did_not_sign_is_refused_before_any_proof_work() {
     );
 }
 
+/// A cached-only execution of a proposal's ancestor records the proofs it
+/// lacks though the state before the frame refuses the operation (its root
+/// is not published yet, or its token not deployed), unless its bytes alone
+/// refuse it: an unsigned claim gets no proof work. What it recorded is
+/// verified as it stands. The worker here counts its runs.
+#[test]
+fn an_ancestors_proof_is_refused_by_its_bytes_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker);
+    let pairs = |address: [u8; 32], bytes| vec![(address.to_vec(), bundle(bytes))];
+    let early = pairs(APPLICATION, transfer(3, 0x61, 1));
+    assert!(
+        manager
+            .resolve_proofs(ExecutingFrame::Global(102), &early)
+            .is_none(),
+        "setup: the state here refuses the transfer"
+    );
+    let token = [0x5a; 32];
+    let mut elsewhere = quil_lattice_ct::confidential::transfer::Transfer::decode(
+        &transfer(3, 0x62, 2),
+        &NETWORK,
+        &APPLICATION,
+    )
+    .unwrap();
+    elsewhere.statement.application = token;
+    elsewhere.statement.fee = 0; // a custom token's transfer pays no QUIL fee
+    let undeployed = pairs(token, elsewhere.encode().unwrap());
+    let missed = |message: &[(Vec<u8>, Vec<u8>)]| {
+        let recorded = recorded_misses_scope();
+        manager.preverify_global_bundles(102, message);
+        recorded.missed()
+    };
+    for (index, message) in [early, undeployed].iter().enumerate() {
+        let proofs = missed(message);
+        assert_eq!(proofs.len(), 1, "ANCESTOR PROOF DROPPED: message {index}");
+        assert_eq!(worker_runs(&runs), index, "recording verifies nothing");
+        assert!(matches!(
+            proofs[0].proofs.standing(),
+            ConfidentialStanding::Uncached(_)
+        ));
+        proofs[0].proofs.verify(&PreverifyPacing::default());
+        assert!(missed(message).is_empty(), "its verdict is cached");
+        assert_eq!(
+            worker_runs(&runs),
+            index + 1,
+            "ANCESTOR PROOF DROPPED: message {index} reached no worker"
+        );
+    }
+    for refund in [false, true] {
+        let unsigned = pairs(APPLICATION, claim_signed(33, 2, refund, 300, false));
+        assert!(
+            missed(&unsigned).is_empty(),
+            "UNSIGNED CLAIM VERIFIED: its bytes alone refuse it"
+        );
+    }
+    let signed = pairs(APPLICATION, claim(33, 1, false, 300));
+    assert_eq!(missed(&signed).len(), 1);
+}
+
+/// Where a cached-only execution runs under a captured view, the record of
+/// what it missed takes the proof it stopped at, and the view's owner is left
+/// nothing: whether or not the view's window would admit the verification,
+/// nothing is verified and no other queue holds the operation. Once the
+/// cached-only scope ends, the view's admission decides again.
+#[test]
+fn a_cached_only_miss_under_a_view_is_recorded_and_never_left_to_the_view() {
+    use crate::token_intrinsic::dispatch::verify_in_worker;
+    use crate::verification_scope::{VerdictPin, VerificationScope};
+    use quil_forest::{
+        set_execution_free_bytes, CoordinatedDb, ExecutionOverlay, ExecutionViewAdmission,
+        OverlayLimits, MIN_HELD_VIEW_FREE_BYTES,
+    };
+    use std::time::Duration;
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker.clone());
+    let db = CoordinatedDb::new(rocksdb::DB::open_default(directory.path().join("db")).unwrap());
+    set_execution_free_bytes(Some(MIN_HELD_VIEW_FREE_BYTES));
+    let admission = ExecutionViewAdmission::new(4, Duration::from_secs(600));
+    let limits = OverlayLimits {
+        max_delta_bytes: 1 << 20,
+        max_delta_entries: 10_000,
+        max_record_bytes: 1 << 16,
+        max_read_bytes: 1 << 20,
+        max_read_operations: 100_000,
+        max_cursors: 8,
+    };
+    let execute = |bytes: &[u8]| {
+        let policy = policy();
+        verify_in_worker(
+            &worker,
+            &policy.network,
+            &APPLICATION,
+            bytes,
+            policy.limits,
+            policy.native_budget,
+        )
+    };
+    for (seed, window, admits) in [(1, 0, false), (2, 3_600, true)] {
+        let overlay = ExecutionOverlay::capture_admitted(db.clone(), limits, &admission).unwrap();
+        let scope = VerificationScope::under_view(
+            &VerdictPin::new(),
+            overlay.view().unwrap(),
+            Duration::from_secs(window),
+        );
+        let entered = scope.enter();
+        let before = worker_runs(&runs);
+        let stopped = transfer(3, 0x70 + seed, seed);
+        let ahead = transfer(3, 0x75 + seed, 5 + seed);
+        let recorded = recorded_misses_scope();
+        manager.preverify_global_bundles(102, &[(APPLICATION.to_vec(), bundle(ahead))]);
+        let error = execute(&stopped).unwrap_err();
+        assert!(
+            is_not_verified_here_yet(&error),
+            "ANCESTOR PROOF LEFT TO THE VIEW: window {window} s: {error}"
+        );
+        assert_eq!(
+            (scope.residual(), worker_runs(&runs) - before),
+            (0, 0),
+            "ANCESTOR PROOF LEFT TO THE VIEW: window {window} s"
+        );
+        let missed = recorded.missed();
+        assert_eq!(missed.len(), 2, "the one it stopped at and the one ahead");
+        let error = execute(&stopped).unwrap_err();
+        assert!(!is_not_verified_here_yet(&error), "{error}");
+        assert_eq!(
+            (scope.residual(), worker_runs(&runs) - before),
+            if admits { (0, 1) } else { (1, 0) },
+            "outside cached-only execution the view's admission decides"
+        );
+        // What was recorded first is the operation it stopped at.
+        drop(entered);
+        missed[0].proofs.verify(&PreverifyPacing::default());
+        assert_eq!(worker_runs(&runs) - before, 1);
+        assert!(matches!(
+            missed[0].proofs.standing(),
+            ConfidentialStanding::Rejected
+        ));
+    }
+}
+
 /// A settlement whose pre-funded claimant key is not post-quantum passes
 /// every check before its proof on arrival and in a pre-verification, on
 /// the base, though execution refuses it before verifying its proof. A spend

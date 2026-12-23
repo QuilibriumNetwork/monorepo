@@ -554,6 +554,28 @@ fn sca_a_bundle_of_one_shards_frames_and_other_requests_is_taken_apart() {
     }
 }
 
+/// T15 (iii): a header that is its bundle's only request is held as it came,
+/// not taken apart, also beside an empty entry, which is no request.
+#[test]
+fn sca_a_lone_header_is_not_taken_apart() {
+    for empty_entry in [false, true] {
+        let (shard, mc, _, _) = one_shard(true);
+        let mut lone =
+            CanonicalMessageBundle::from_canonical_bytes(&shard.copy(&[0, 1, 2, 3, 4])).unwrap();
+        if empty_entry {
+            lone.requests.push(None);
+        }
+        let raw = lone.to_canonical_bytes().unwrap();
+        assert_eq!(submit(&mc, raw.clone()), SubmitOutcome::Accepted);
+        assert_eq!(
+            mc.union.log.lock().unwrap().counts.bundles_split,
+            0,
+            "LONE HEADER SPLIT: empty entry {empty_entry}"
+        );
+        assert_eq!(mc.collect_for_rank(RANK), vec![raw]);
+    }
+}
+
 /// A forged frame ends a bundle: nothing after it costs a verification, and the
 /// real frames come in on their own.
 #[test]
@@ -1188,11 +1210,12 @@ fn bundle_of(requests: Vec<CanonicalMessageRequest>) -> Vec<u8> {
     .unwrap()
 }
 
-/// A union of copies of a bundle carrying a capacity message stays charged to
-/// the share of the sender whose copy it extended, and a verified copy taking
-/// in an unverified one's signers to its own sender's.
+/// A capacity message bundled with a shard frame is filed apart from it and
+/// charged once, to the share of the sender that brought it first, whether the
+/// frame's next copy extends the held one or takes in an unverified one's
+/// signers.
 #[test]
-fn sca_a_union_keeps_the_capacity_share_of_the_copy_it_extended() {
+fn sca_a_frames_capacity_companion_stays_charged_to_who_brought_it() {
     use super::super::CAPACITY_MESSAGES_PER_MEMBER;
     let by = |mc: &MessageCollector, peer: &[u8], raw: Vec<u8>| {
         mc.add_message_outcome_by(RANK, raw, Provenance::Other, peer)
@@ -1227,7 +1250,7 @@ fn sca_a_union_keeps_the_capacity_share_of_the_copy_it_extended() {
     assert_eq!(
         room(&mc, b"first"),
         CAPACITY_MESSAGES_PER_MEMBER - 1,
-        "class-share union-share: a union left the share of the copy it extended"
+        "class-share companion-share: a companion left the share of who brought it"
     );
 
     let (shard, mc, _, available) = one_shard(true);
@@ -1246,7 +1269,7 @@ fn sca_a_union_keeps_the_capacity_share_of_the_copy_it_extended() {
     eprintln!("capacity union filed: signers 0-5");
     assert_eq!(
         room(&mc, b"second"),
-        CAPACITY_MESSAGES_PER_MEMBER - 1,
-        "class-share union-share: a verified copy taking in signers left its sender's share"
+        CAPACITY_MESSAGES_PER_MEMBER,
+        "class-share companion-share: a companion already held was charged to another sender"
     );
 }

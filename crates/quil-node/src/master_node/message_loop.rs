@@ -3840,12 +3840,35 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                             )
                                         },
                                     );
-                                    admit_prover_message(
+                                    let outcome = admit_prover_message(
                                         &mc_for_recv,
                                         current_rank,
                                         received.clone(),
                                         provenance,
                                     );
+                                    // A gossiped GLOBAL message is class O
+                                    // for the GLOBAL proof lane: its relay
+                                    // names no submitter.
+                                    if matches!(
+                                        outcome,
+                                        quil_engine::message_collector::SubmitOutcome::Accepted
+                                    ) {
+                                        let (exec, provers, data) = (
+                                            exec_mgr_for_recv.clone(),
+                                            pr_for_recv.clone(),
+                                            received.data.clone(),
+                                        );
+                                        let frame = cf_for_recv.effective().saturating_add(1);
+                                        tokio::task::spawn_blocking(move || {
+                                            quil_engine::global_proof_lane::offer_arrival(
+                                                &exec,
+                                                provers.as_ref(),
+                                                &data,
+                                                frame,
+                                                quil_engine::global_proof_lane::Sender::Other,
+                                            );
+                                        });
+                                    }
                                 }
                             }
                             GLOBAL_ALERT => {

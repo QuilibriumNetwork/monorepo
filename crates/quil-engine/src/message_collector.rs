@@ -50,7 +50,7 @@ mod seat_density_tests;
 mod share_meaning_tests;
 #[cfg(test)]
 mod unverified_share_tests;
-pub(crate) use cert_union::order_copies_by_signers;
+pub(crate) use cert_union::{order_copies_by_signers, split_companions};
 pub use cert_union::{session_committees, Committee, CommitteeSource};
 pub use seal_room::SEAL_ROOM_HINT_MOST;
 pub use seal_waiting::SEAL_WAIT_STALE;
@@ -1961,12 +1961,26 @@ fn held_refused(buffers: &HashMap<u64, RankBuffer>, key: &[u8; 32]) -> bool {
 /// rank and arrival order, to the lowest of those ranks holding one, up to
 /// a rank's caps ([`MessageCollector::prune_after_finalization`]). Counts
 /// the held proofs dropped in `drops`, and adds their seats to `dropped`.
+#[cfg(test)]
 fn age_ranks(
     buffers: &mut HashMap<u64, RankBuffer>,
     cutoff: u64,
     frame: u64,
     drops: &mut SealDrops,
     dropped: &mut Vec<window_seats::Dropped>,
+) {
+    age_ranks_retaining(buffers, cutoff, frame, drops, dropped, &|_| false);
+}
+
+/// [`age_ranks`], keeping every message `retains` names too (the GLOBAL
+/// proof lane's pending and accepted ones), in the same carried rank.
+fn age_ranks_retaining(
+    buffers: &mut HashMap<u64, RankBuffer>,
+    cutoff: u64,
+    frame: u64,
+    drops: &mut SealDrops,
+    dropped: &mut Vec<window_seats::Dropped>,
+    retains: &dyn Fn(&[u8]) -> bool,
 ) {
     fn drop_aged(
         drops: &mut SealDrops,
@@ -1989,6 +2003,11 @@ fn age_ranks(
             continue;
         };
         for message in buffer.into_messages() {
+            if retains(&message.data) {
+                let (_, kept) = carried.get_or_insert_with(|| (rank, RankBuffer::new()));
+                kept.add(message);
+                continue;
+            }
             if !message.held_seal() {
                 continue;
             }
@@ -4006,6 +4025,9 @@ pub struct MessageCollector {
     /// Keys of held messages this node leaves out of its GLOBAL proposals,
     /// oldest first, at most [`SET_ASIDE_HELD`] ([`Self::set_aside`]).
     set_aside: std::sync::Mutex<VecDeque<[u8; 32]>>,
+    /// The GLOBAL proof lane ([`Self::set_proof_lane`]): messages pending
+    /// there or held accepted stay past the retention window.
+    proof_lane: std::sync::OnceLock<std::sync::Arc<crate::global_proof_lane::GlobalProofLane>>,
     /// Admission check of shard frames. With one installed, a shard frame is
     /// held only once verified, and a verified frame supersedes its shard's
     /// lower frames: a stall then holds one proof per shard instead of every
@@ -5172,6 +5194,18 @@ impl MessageCollector {
         }
     }
 
+    /// Keep the messages `lane` holds pending or accepted past the
+    /// retention window, until a frame carries them or `lane` lets them go
+    /// ([`crate::global_proof_lane::GlobalProofLane::retains`]). Set once.
+    pub fn set_proof_lane(&self, lane: std::sync::Arc<crate::global_proof_lane::GlobalProofLane>) {
+        let _ = self.proof_lane.set(lane);
+    }
+
+    /// Whether the proof lane keeps `raw` past the retention window.
+    fn lane_retains(&self, raw: &[u8]) -> bool {
+        self.proof_lane.get().is_some_and(|lane| lane.retains(raw))
+    }
+
     pub fn new() -> Self {
         Self {
             buffers: RwLock::new(HashMap::new()),
@@ -5185,6 +5219,7 @@ impl MessageCollector {
             newest_rank: std::sync::atomic::AtomicU64::new(0),
             finalized_ranks: std::sync::Mutex::new(VecDeque::new()),
             set_aside: Default::default(),
+            proof_lane: std::sync::OnceLock::new(),
             shard_frame_verifier: RwLock::new(None),
             verifications: std::sync::atomic::AtomicUsize::new(0),
             verified_tips: std::sync::Mutex::new(HashMap::new()),
@@ -5900,12 +5935,15 @@ impl MessageCollector {
         }
 
         if !verified {
-            // A bundle of several shard frames could not be compared with the
-            // copies of each: its frames are admitted one by one. So is one
-            // carrying fee vote fence evidence beside a frame: judged whole
-            // by the frame's keys and verdict (until 2026-11-22), a frame
-            // superseded, waiting or refused dropped new evidence with it.
-            let split = checks.len() > 1 || (!checks.is_empty() && !evidence.is_empty());
+            // A header, a shard frame's or fee vote fence evidence, is admitted
+            // apart from every other request of its bundle. Several frames
+            // could not be compared with the copies of each. Evidence judged
+            // whole by a frame's keys and verdict (until 2026-11-22) was
+            // dropped with a frame superseded, waiting or refused. Any other
+            // request judged by the header alone (until 2026-12-22) skipped
+            // the leader's gate on confidential proofs, and the header lost
+            // its place in the proposal with it.
+            let split = carries_header && cert_union::several_requests(&message.data);
             if split && self.shard_frame_verifier.read().unwrap().is_some() {
                 return self.admit_parts(rank, &message.data, provenance, sender);
             }
@@ -6017,8 +6055,8 @@ impl MessageCollector {
                 if let Some(slot) = slot {
                     let verdict = verify(&message.data, provenance);
                     drop(slot);
-                    // Fee vote fence evidence (a bundle carrying it beside a
-                    // frame is split above) waits for no shard's held frames:
+                    // Fee vote fence evidence (a bundle carrying it beside any
+                    // request is split above) waits for no shard's held frames:
                     // only an invalid verdict refuses it, and any other files
                     // it unverified for the leader to verify, as before it was
                     // verified here, if this node or an active prover
@@ -6521,11 +6559,18 @@ impl MessageCollector {
             let mut gone: Vec<u64> = buffers.keys().copied().filter(|r| *r < cutoff).collect();
             gone.sort_unstable();
             let mut aged: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
+            let mut kept: Option<RankBuffer> = None;
             for m in gone
                 .iter()
                 .filter_map(|r| buffers.remove(r))
                 .flat_map(RankBuffer::into_messages)
             {
+                // Pending in the GLOBAL proof lane or accepted there: it
+                // keeps its turn, in the oldest rank kept.
+                if self.lane_retains(&m.data) {
+                    kept.get_or_insert_with(RankBuffer::new).add(m);
+                    continue;
+                }
                 match aged.entry(m.hash) {
                     std::collections::hash_map::Entry::Occupied(mut held) => {
                         held.get_mut().deferred |= m.deferred;
@@ -6533,6 +6578,12 @@ impl MessageCollector {
                     std::collections::hash_map::Entry::Vacant(slot) => {
                         slot.insert(m);
                     }
+                }
+            }
+            if let Some(kept) = kept {
+                let into = buffers.entry(cutoff).or_insert_with(RankBuffer::new);
+                for m in kept.into_messages() {
+                    into.add(m);
                 }
             }
             *self.aged.lock().unwrap() = aged;
@@ -7259,7 +7310,15 @@ impl MessageCollector {
         let mut dropped = Vec::new();
         {
             let mut buffers = self.buffers.write().unwrap();
-            age_ranks(&mut buffers, cutoff, frame, &mut drops, &mut dropped);
+            let retains = |raw: &[u8]| self.lane_retains(raw);
+            age_ranks_retaining(
+                &mut buffers,
+                cutoff,
+                frame,
+                &mut drops,
+                &mut dropped,
+                &retains,
+            );
             if frame > 0 {
                 for (&rank, buffer) in buffers.iter_mut() {
                     buffer.take_closed_seals(frame, rank, &mut drops, &mut dropped);
@@ -7603,6 +7662,11 @@ impl MessageCollector {
         if raw_msgs.is_empty() {
             return;
         }
+        if let Some(lane) = self.proof_lane.get() {
+            for raw in raw_msgs {
+                lane.note_ended(raw, true);
+            }
+        }
         self.note_included(raw_msgs);
         let keys: Vec<[u8; 32]> = raw_msgs.iter().map(|m| message_key(m)).collect();
         if self.class_shares() {
@@ -7835,6 +7899,11 @@ impl MessageCollector {
     pub(crate) fn remove_counted(&self, raw_msgs: &[Vec<u8>]) -> usize {
         if raw_msgs.is_empty() {
             return 0;
+        }
+        if let Some(lane) = self.proof_lane.get() {
+            for raw in raw_msgs {
+                lane.note_ended(raw, false);
+            }
         }
         let hashes: HashSet<[u8; 32]> = raw_msgs.iter().map(|m| message_key(m)).collect();
         let mut buffers = self.buffers.write().unwrap();

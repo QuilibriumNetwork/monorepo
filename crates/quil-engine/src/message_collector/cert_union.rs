@@ -11,10 +11,11 @@
 //! signer the held one lacks has only those signatures verified, against the
 //! committee that certified the held copy, and the held copy takes them. A copy
 //! naming no new signer is a duplicate without any verification. A bundle
-//! carrying several shard frames, which no honest node sends, is taken apart so
-//! that no bundle can stand beside this comparison; each of its frames is
-//! admitted alone. Nothing here changes what a certificate must be for anyone
-//! to accept it: every build accepts any signer set of at least a quorum.
+//! carrying a shard frame beside any other request, which no honest node sends,
+//! is taken apart so that no bundle can stand beside this comparison; each of
+//! its frames is admitted alone. Nothing here changes what a certificate must
+//! be for anyone to accept it: every build accepts any signer set of at least a
+//! quorum.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -155,7 +156,7 @@ impl UnionState {
             frames_included_short = c.frames_included_short,
             signers_left_out = c.signers_left_out,
             window_secs = window.as_secs(),
-            "message collector: shard frame certificates, counts since the previous line. copies_merged: copies that added signers_added signers to a held frame. copies_forged: copies refused for a signature that does not verify; many from one sender are its problem. copies_busy or copies_rank_full: copies whose signers this archive could not take now; a later copy restores them. frames_included_short: included frames whose copy lacked signers_left_out signers this archive held, which the leader's copy did not have when it proposed or left out"
+            "message collector: shard frame certificates, counts since the previous line. copies_merged: copies that added signers_added signers to a held frame. copies_forged: copies refused for a signature that does not verify; many from one sender are its problem. copies_busy or copies_rank_full: copies whose signers this archive could not take now; a later copy restores them. bundles_split: bundles carrying a shard frame header beside another request, each header admitted alone and the rest as one message. frames_included_short: included frames whose copy lacked signers_left_out signers this archive held, which the leader's copy did not have when it proposed or left out"
         );
     }
 }
@@ -663,6 +664,31 @@ impl MessageCollector {
             });
         }
     }
+}
+
+/// Whether `data` is a bundle of more than one request, empty entries not
+/// counted.
+pub(super) fn several_requests(data: &[u8]) -> bool {
+    CanonicalMessageBundle::from_canonical_bytes(data)
+        .is_ok_and(|bundle| bundle.requests.iter().flatten().count() > 1)
+}
+
+/// What a collector that verifies shard frames files of `data` beside its
+/// headers ([`MessageCollector::admit_parts`]), or `None` for a bundle it does
+/// not take apart or that carries only headers.
+pub(crate) fn split_companions(data: &[u8]) -> Option<Vec<u8>> {
+    if !several_requests(data) || super::carried_headers(data).is_empty() {
+        return None;
+    }
+    let mut bundle = CanonicalMessageBundle::from_canonical_bytes(data).ok()?;
+    bundle.requests.retain(|r| {
+        r.as_ref()
+            .is_none_or(|r| r.inner_type_prefix != TYPE_FRAME_HEADER)
+    });
+    if bundle.requests.is_empty() {
+        return None;
+    }
+    bundle.to_canonical_bytes().ok()
 }
 
 /// Copies of one frame a proposal may copy, those naming the most signers

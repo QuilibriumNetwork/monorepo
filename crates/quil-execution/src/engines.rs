@@ -800,36 +800,50 @@ impl TokenExecutionEngine {
         pacing: &crate::manager::PreverifyPacing<'_>,
         refused: &RefusedBeforeProof<'_>,
     ) -> crate::manager::PreverifyCounts {
+        let mut operations = Self::confidential_operations(bundles);
+        let carried = operations.len();
+        operations.retain(|(address, bytes, tp)| !refused(address, bytes, *tp));
+        crate::manager::PreverifyCounts {
+            operations: carried,
+            ..Self::preverify_operations(policy, worker, &operations, pacing)
+        }
+    }
+
+    /// [`Self::preverify_with`] of `operations`
+    /// ([`Self::confidential_operations`]), none refused: it reads no state.
+    #[cfg(feature = "native-proof")]
+    pub(crate) fn preverify_operations(
+        policy: crate::token_intrinsic::dispatch::TokenPolicy,
+        worker: &quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier,
+        operations: &[(Vec<u8>, Vec<u8>, u32)],
+        pacing: &crate::manager::PreverifyPacing<'_>,
+    ) -> crate::manager::PreverifyCounts {
         use crate::token_intrinsic::dispatch::Preverified;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let mut operations = Self::confidential_operations(bundles);
         let mut counts = crate::manager::PreverifyCounts {
             operations: operations.len(),
             ..Default::default()
         };
-        operations.retain(|(address, bytes, tp)| !refused(address, bytes, *tp));
         if operations.is_empty() {
             return counts;
         }
         // The lanes verify on threads of their own: what the caller knows
         // of the verification travels in the worker, not in thread state.
-        let paced;
-        let worker = if pacing.background {
-            paced = worker.background();
-            &paced
-        } else if pacing.frame
+        let mut paced = worker.clone();
+        if pacing.background {
+            paced = paced.background();
+        }
+        if pacing.frame
             != quil_lattice_ct::confidential::relation::backend::worker_client::FrameCheck::No
         {
-            paced = worker.for_frame(pacing.frame);
-            &paced
-        } else {
-            worker
-        };
+            paced = paced.for_frame(pacing.frame);
+        }
+        let worker = &paced;
         let parallelism = pacing
             .parallelism
             .unwrap_or_else(|| worker.concurrency())
             .clamp(1, operations.len());
-        if !policy.admit_together(worker, &operations, parallelism) {
+        if !policy.admit_together(worker, operations, parallelism) {
             return counts;
         }
         // The caller's scope bounds these verifications too.

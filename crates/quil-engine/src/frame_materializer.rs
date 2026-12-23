@@ -1345,21 +1345,8 @@ impl FrameMaterializer {
         // on the global route; the sequential loop below reuses the verdicts.
         // What this frame's commit refuses from GLOBAL state alone is left
         // out: the venue refuses it before the proof.
-        {
-            let mut routed = Vec::new();
-            for bundle in &frame.requests {
-                let address =
-                    self.materialization_route(bundle, uncovered_shard_tx_active, frame_number)?;
-                if let Ok(bytes) = crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(
-                    bundle,
-                    Some(frame_number),
-                ) {
-                    routed.push((address, bytes));
-                }
-            }
-            self.execution_manager
-                .preverify_global_bundles(frame_number, &routed);
-        }
+        self.execution_manager
+            .preverify_global_bundles(frame_number, &self.routed_global_bundles(frame)?);
         // Where message execution goes: per message type (messages,
         // validate and process time, slowest) and the execution sections the
         // intrinsics mark, for overrun warnings and the interval summary.
@@ -2579,6 +2566,31 @@ impl FrameMaterializer {
             Some(error) => Err(error),
             None => Ok(route),
         }
+    }
+
+    /// `frame`'s bundles as its execution routes them, `(address, canonical
+    /// bytes)`, as the pre-verification ahead of its execution sees them.
+    pub(crate) fn routed_global_bundles(
+        &self,
+        frame: &quil_types::proto::global::GlobalFrame,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let frame_number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        let uncovered_shard_tx_active = frame_number
+            >= quil_execution::token_intrinsic::constants::global_uncovered_shard_tx_frame(
+                self.execution_manager.pricing_network(),
+            );
+        let mut routed = Vec::new();
+        for bundle in &frame.requests {
+            let address =
+                self.materialization_route(bundle, uncovered_shard_tx_active, frame_number)?;
+            if let Ok(bytes) = crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(
+                bundle,
+                Some(frame_number),
+            ) {
+                routed.push((address, bytes));
+            }
+        }
+        Ok(routed)
     }
 
     fn shard_is_uncovered(&self, domain: &[u8], frame_number: u64) -> bool {
@@ -3801,6 +3813,32 @@ fn bundle_deploy_base_domain(bundle: &quil_types::proto::global::MessageBundle) 
         }
     }
     None
+}
+
+/// The venue GLOBAL frame `frame_number` executes collected message `raw`
+/// in, routed as materialization routes it (uncovered shards by
+/// `registry`'s active provers); `None` when `raw` does not decode.
+pub(crate) fn global_message_route(
+    raw: &[u8],
+    frame_number: u64,
+    pricing_network: u8,
+    registry: &dyn ProverRegistry,
+) -> Option<Vec<u8>> {
+    let bundle = crate::consensus_wire::decode_message_bundle_at(raw, Some(frame_number)).ok()?;
+    let uncovered_active = frame_number
+        >= quil_execution::token_intrinsic::constants::global_uncovered_shard_tx_frame(
+            pricing_network,
+        );
+    Some(bundle_global_route(&bundle, uncovered_active, |domain| {
+        let active = registry
+            .get_active_provers(domain, frame_number)
+            .map(|p| p.len())
+            .unwrap_or(0);
+        quil_execution::token_intrinsic::constants::shard_is_globally_executed(
+            pricing_network,
+            active as u64,
+        )
+    }))
 }
 
 fn bundle_global_route(
