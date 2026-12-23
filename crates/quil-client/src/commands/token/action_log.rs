@@ -371,6 +371,8 @@ pub(crate) fn error_class(error: &str) -> (&'static str, &'static str) {
             "reward_changed",
             "the reward changed since the confirmation",
         )
+    } else if has("pending spend") {
+        ("coin_pending", "a coin it would spend has a pending spend")
     } else if has("not finalized") {
         ("not_finalized", "GLOBAL holds no witness for it yet")
     } else if has("accepts only submissions signed") {

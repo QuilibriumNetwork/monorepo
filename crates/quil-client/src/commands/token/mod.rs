@@ -37,7 +37,7 @@ pub(crate) use wallet::{
 #[cfg(all(test, feature = "native-proof"))]
 pub(crate) use wallet::{
     consumed_store, saved_mint, scans_begin_ago, serve_left_out, serve_left_out_expiring,
-    serve_left_out_with,
+    serve_left_out_with, spend_elsewhere,
 };
 
 /// A scan's page count when `--max-pages` sets none: no cap. A scan reads
@@ -58,8 +58,8 @@ pub(crate) const SCAN_MAX_COINS: usize = 1024;
 pub(crate) use wallet::{
     execute_mint, execute_mint_claim, execute_shield_all, merge_preview, mint_claim_witness,
     plan_mint, plan_shield_all, receipt_status, reward_mint_fee, run_claim, run_merge,
-    run_pending_create, run_transfer, shield_batch_fee, transfer_fee, MintEvent, MintPlan,
-    ReceiptStatus, ShieldAllPlan, ShieldEvent, ShieldReport,
+    run_pending_create, run_split, run_transfer, shield_batch_fee, transfer_fee, MintEvent,
+    MintPlan, NamedPending, ReceiptStatus, ShieldAllPlan, ShieldEvent, ShieldReport,
 };
 
 /// The input limit of one confidential spend on this network.
@@ -1293,6 +1293,8 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                     wallet::run_transfer(
                         &tc,
                         &application,
+                        &[],
+                        NamedPending::Take,
                         recipient,
                         parse_amount(amount)?,
                         *fee,
@@ -1335,6 +1337,8 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                         &tc,
                         &application,
                         coins,
+                        // The user named them: a pending spend stops none.
+                        NamedPending::Take,
                         merge_fee(&tc, &application, *fee).await?,
                         args.page_cap(),
                         args.max_coins,
@@ -1372,6 +1376,8 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                     &tc,
                     &application,
                     coin,
+                    // The user named it: a pending spend does not stop it.
+                    NamedPending::Take,
                     &pieces,
                     split_fee(tc, &application, *fee).await?,
                     args.page_cap(),

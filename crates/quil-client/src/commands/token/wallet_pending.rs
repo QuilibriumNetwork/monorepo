@@ -35,9 +35,21 @@ type Client =
 /// shield committed 1,864 s after its submission;
 /// `shield_pacing::DEFAULT_INCLUSION_TIMEOUT_SECS`), so a shorter hold
 /// could select a coin whose spend still commits. A spend a wait shows
-/// refused frees its coins at once, and a command naming a coin takes it.
+/// refused frees its coins at once. [`NamedPending`] says who may still name
+/// a held coin.
 pub(super) const HOLD: std::time::Duration =
     std::time::Duration::from_secs(super::super::legacy::SUBMITTED_EXCLUSION_SECS);
+
+/// What an action does when a coin it names has a pending spend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NamedPending {
+    /// `qclient token` spends the coins its user names, held or not: the way
+    /// to replace a spend the user knows will not commit.
+    Take,
+    /// The node manager's actions name coins from a list that can be older
+    /// than the spend, so they are refused before any proving.
+    Refuse,
+}
 
 /// How long an entry is kept: a resumed settlement wait finds its inputs
 /// within this.
@@ -477,6 +489,9 @@ impl InputWatch {
     }
 }
 
+/// A coin with a pending spend, and when this wallet submitted that spend.
+type HeldCoin = (super::OwnedCoin, u64);
+
 impl RecipientWallet {
     /// Journal the spend `bytes` makes, once submitted.
     pub(super) fn note_submitted(&self, bytes: &[u8]) {
@@ -506,30 +521,78 @@ impl RecipientWallet {
         known.extend(coins);
     }
 
+    /// When this wallet spent each of `coins`, in their order: `None` for
+    /// a coin it did not spend within [`HOLD`].
+    pub(super) fn held_since(
+        &self,
+        coins: &[super::OwnedCoin],
+    ) -> anyhow::Result<Vec<Option<u64>>> {
+        let held = match &self.spends {
+            Some(spends) => spends.held(&self.application, RecipientWallet::unix_now()),
+            None => Default::default(),
+        };
+        if held.is_empty() {
+            return Ok(vec![None; coins.len()]);
+        }
+        coins
+            .iter()
+            .map(|coin| {
+                let marker = quil_execution::token_intrinsic::spent::marker_address(
+                    &self.network,
+                    &self.application,
+                    &coin.image,
+                )?;
+                Ok(held.get(&marker).map(|spend| spend.at))
+            })
+            .collect()
+    }
+
+    /// Refuse the `named` ones of the scanned `coins` that this wallet spent
+    /// within [`HOLD`], saying when each is free again.
+    pub(super) fn refuse_pending(
+        &self,
+        coins: &[super::OwnedCoin],
+        named: &[[u8; 32]],
+    ) -> anyhow::Result<()> {
+        let held: Vec<String> = coins
+            .iter()
+            .zip(self.held_since(coins)?)
+            .filter(|(coin, _)| named.contains(&coin.address))
+            .filter_map(|(coin, since)| Some((coin, since?)))
+            .map(|(coin, at)| {
+                format!(
+                    "coin 0x{} has a pending spend this wallet submitted at {}; it is free again \
+                     if that spend is refused, else after {}",
+                    hex::encode(coin.address),
+                    super::super::shield_pacing::utc(at),
+                    super::super::shield_pacing::utc(at + HOLD.as_secs())
+                )
+            })
+            .collect();
+        anyhow::ensure!(held.is_empty(), "{}", held.join("; "));
+        Ok(())
+    }
+
     /// `coins` without those this wallet spent within [`HOLD`] that the
     /// node still lists unspent; one line names what was left out.
     pub(super) fn hold_pending(
         &self,
         coins: Vec<super::OwnedCoin>,
     ) -> anyhow::Result<Vec<super::OwnedCoin>> {
-        let Some(spends) = &self.spends else {
-            return Ok(coins);
-        };
-        let now = RecipientWallet::unix_now();
-        let held = spends.held(&self.application, now);
-        if held.is_empty() {
-            return Ok(coins);
-        }
+        Ok(self.split_pending(coins)?.0)
+    }
+
+    /// [`Self::hold_pending`], with the coins it left out.
+    pub(super) fn split_pending(
+        &self,
+        coins: Vec<super::OwnedCoin>,
+    ) -> anyhow::Result<(Vec<super::OwnedCoin>, Vec<HeldCoin>)> {
+        let held = self.held_since(&coins)?;
         let mut kept = Vec::with_capacity(coins.len());
         let mut left = Vec::new();
-        for coin in coins {
-            let marker = quil_execution::token_intrinsic::spent::marker_address(
-                &self.network,
-                &self.application,
-                &coin.image,
-            )?;
-            match held.get(&marker) {
-                Some(spend) => left.push((coin, spend.at)),
+        for (coin, since) in coins.into_iter().zip(held) {
+            match since {
+                Some(at) => left.push((coin, at)),
                 None => kept.push(coin),
             }
         }
@@ -546,7 +609,8 @@ impl RecipientWallet {
                 "Left out {} coin(s) of {total} base units this wallet spent within the last {} \
                  min that the node still lists unspent ({}{}): its GLOBAL view may trail GLOBAL. \
                  They are selectable again once the node lists them spent or their spend is \
-                 refused, else after {} UTC; a command naming a coin still takes it.",
+                 refused, else after {}; a qclient token command naming a coin still \
+                 takes it.",
                 left.len(),
                 HOLD.as_secs() / 60,
                 named.join(", "),
@@ -558,7 +622,7 @@ impl RecipientWallet {
                 super::super::shield_pacing::utc(until)
             ));
         }
-        Ok(kept)
+        Ok((kept, left))
     }
 }
 

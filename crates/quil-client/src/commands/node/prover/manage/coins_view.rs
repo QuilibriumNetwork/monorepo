@@ -9,8 +9,8 @@ use crate::commands::token::history;
 use super::super::mint::{Dialog as MintDialog, Preview as MintPreview, Stage as MintStage};
 use super::super::shield::{Dialog, Preview};
 use super::super::transfer::{
-    Dialog as TransferDialog, Form as TransferForm, Kind as TransferKind,
-    Preview as TransferPreview,
+    self, Dialog as TransferDialog, Form as TransferForm, FormKind, Kind as TransferKind,
+    Preview as TransferPreview, MAX_MARKS,
 };
 use super::coins::{self, CoinsFocus, HistoryRead, Middle, ATTENTION};
 use super::*;
@@ -196,7 +196,7 @@ fn shielded_row(m: &Model) -> [Cell; 5] {
 fn shielded_detail(m: &Model) -> String {
     let transfers = &m.coins.transfer;
     // The State says `not read` or `reading`, the cells carry the count,
-    // total and `As of`, the Transfers panel the pending transfers,
+    // total and `As of`, the Shielded panel the pending transfers,
     // Notifications a read's progress, or its failure with ‹E›.
     let read = "This wallet's unspent confidential coins, read with the pending \
                 transfers by full scans matched on this machine (longer on a larger network, at most an hour)";
@@ -696,7 +696,7 @@ const HISTORY_COLUMNS: [&str; 6] = [
 
 /// A recorded address in the History detail, as the wallet shows it
 /// elsewhere: a recipient by its ends and length, an escrow as the
-/// Transfers panel shows one; hidden in a render.
+/// Shielded panel shows one; hidden in a render.
 fn history_party(m: &Model, party: &history::Party) -> String {
     let (label, address) = match party {
         history::Party::Recipient(address) => ("to", address),
@@ -904,10 +904,10 @@ fn history_lines(m: &Model, width: u16, height: u16) -> (Body, Scroll, usize) {
 fn middle_lines(m: &mut Model, width: u16, height: u16) -> (String, Body, Scroll) {
     match &m.coins.transfer.dialog {
         Some(TransferDialog::Form(form)) => {
-            let title = if form.pending {
-                "Pending transfer"
-            } else {
-                "Transfer"
+            let title = match form.kind {
+                FormKind::Pending => "Pending transfer",
+                FormKind::Transfer(_) => "Transfer",
+                FormKind::Split(_) => "Split",
             };
             return (
                 title.into(),
@@ -970,8 +970,8 @@ fn middle_lines(m: &mut Model, width: u16, height: u16) -> (String, Body, Scroll
             (Middle::Claim.title().into(), lines, None)
         }
         Middle::Transfers => {
-            let lines = transfer_lines(m, width, height);
-            (Middle::Transfers.title().into(), lines, None)
+            let (body, scroll, _) = shielded_lines(m, width, height);
+            (Middle::Transfers.title().into(), body, scroll)
         }
         Middle::ShieldPlan => plan_lines(m, width, height),
         Middle::History => {
@@ -981,79 +981,136 @@ fn middle_lines(m: &mut Model, width: u16, height: u16) -> (String, Body, Scroll
     }
 }
 
-/// An escrow address in the panel: `…` and its last six characters, or in
-/// full in expanded mode (‹n›); hidden in a render.
-fn escrow_label(m: &Model, address: &[u8; 32]) -> String {
+/// A coin or escrow address in the panel, in `full` or as `…` and its last
+/// six characters; hidden in a render.
+fn address_label(m: &Model, address: &[u8; 32], full: bool) -> String {
     let hex = hex::encode(address);
     if m.mask_private {
         "hidden".into()
-    } else if m.compact_actions {
-        format!("…{}", &hex[hex.len() - 6..])
-    } else {
+    } else if full {
         format!("0x{hex}")
+    } else {
+        format!("…{}", &hex[hex.len() - 6..])
     }
 }
 
-/// The Transfers panel: one row per pending transfer this wallet can act
-/// on, under the panel's cursor, in `height` rows.
-fn transfer_lines(m: &Model, width: u16, height: u16) -> Body {
+/// The Shielded panel's rows: mark, address, amount and status of each
+/// pending transfer, then of each coin, the addresses in `full` or short;
+/// private cells hidden in a render.
+fn shielded_cells(m: &Model, read: &transfer::Read, full: bool) -> Vec<[String; 4]> {
+    let amount = |units: u128| {
+        if m.mask_private {
+            "hidden".to_string()
+        } else {
+            fixed_amount(units)
+        }
+    };
+    let escrows = read.escrows.iter().map(|escrow| {
+        [
+            String::new(),
+            address_label(m, &escrow.address, full),
+            amount(escrow.amount),
+            if !escrow.outgoing {
+                "incoming".to_string()
+            } else if m.last_global_head >= escrow.refund_after {
+                "refund open".to_string()
+            } else {
+                format!("refund f{}", escrow.refund_after)
+            },
+        ]
+    });
+    let coins = read.list.iter().map(|coin| {
+        let marked = m.coins.transfer.marks.contains(&coin.address);
+        [
+            if marked { "[x]" } else { "[ ]" }.to_string(),
+            address_label(m, &coin.address, full),
+            amount(coin.amount),
+            if coin.held { "pending spend" } else { "" }.to_string(),
+        ]
+    });
+    escrows.chain(coins).collect()
+}
+
+/// The Shielded cursor row's detail: what its cells leave out.
+fn shielded_cursor_detail(m: &Model, read: &transfer::Read) -> String {
+    let cursor = m.coins.transfer.cursor;
+    let coin = || read.list.get(cursor.checked_sub(read.escrows.len())?);
+    match (read.escrows.get(cursor), coin()) {
+        (Some(escrow), _) if escrow.outgoing && m.last_global_head >= escrow.refund_after => {
+            format!(
+                "Sent by this wallet, not accepted yet; yours to take back since f{}.",
+                escrow.refund_after
+            )
+        }
+        (Some(escrow), _) if escrow.outgoing => {
+            "Sent by this wallet, not accepted yet; from that frame it can be taken back.".into()
+        }
+        (Some(escrow), _) => format!(
+            "A pending transfer to this wallet; its sender can take it back from f{}.",
+            escrow.refund_after
+        ),
+        (None, Some(coin)) if coin.held => {
+            "This wallet spent it; it leaves the list once the spend is final.".into()
+        }
+        (None, Some(_)) => "An unspent coin of this wallet.".into(),
+        (None, None) => String::new(),
+    }
+}
+
+/// The Shielded panel in `height` rows `width` wide: one row per pending
+/// transfer this wallet can act on, then one per unspent coin, under the
+/// panel's cursor, the cursor row's detail pinned to the bottom under the
+/// panel's notes. Returns as [`history_lines`] does.
+fn shielded_lines(m: &Model, width: u16, height: u16) -> (Body, Scroll, usize) {
     let help = Style::new().fg(HELP);
     let transfers = &m.coins.transfer;
     let note =
         |text: String, style: Style| wrap_message(Line::from(Span::styled(text, style)), width);
+    let state = |text: String, style: Style| {
+        (
+            pinned_notes(note(text, style), width, height),
+            None::<(usize, usize, usize)>,
+            0,
+        )
+    };
     // A read under way is the row's `reading` and its progress notice; ‹A›
     // and ‹R› are the incoming and refundable notices', which show whenever
     // a row they act on does: the panel's note adds the other actions.
     let actions = "‹T› transfers, ‹P› makes a pending transfer, ‹J› merges coins.";
-    let rows = match &transfers.read {
-        None => return pinned_notes(note(actions.into(), help), width, height),
+    let read = match &transfers.read {
+        None => return state(actions.into(), help),
         Some(Err(_)) => {
-            return pinned_notes(
-                note(
-                    "Pending transfers: unavailable, the read failed (Notifications says why)."
-                        .into(),
-                    Style::new().fg(WARNING),
-                ),
-                width,
-                height,
+            return state(
+                "Pending transfers and coins: unavailable, the read failed (Notifications says \
+                 why)."
+                    .into(),
+                Style::new().fg(WARNING),
             );
         }
-        Some(Ok((read, _))) if read.escrows.is_empty() => {
-            return pinned_notes(
-                note(format!("No pending transfers to act on. {actions}"), help),
-                width,
-                height,
-            );
+        Some(Ok((read, _))) if read.escrows.is_empty() && read.list.is_empty() => {
+            return state("No pending transfers to act on and no coins.".into(), help);
         }
-        Some(Ok((read, _))) => &read.escrows,
+        Some(Ok((read, _))) => read,
     };
-    let cells: Vec<[String; 4]> = rows
-        .iter()
-        .map(|escrow| {
-            [
-                escrow_label(m, &escrow.address),
-                if escrow.outgoing { "out" } else { "in" }.to_string(),
-                if m.mask_private {
-                    "hidden".into()
-                } else {
-                    fixed_amount(escrow.amount)
-                },
-                if !escrow.outgoing {
-                    "-".to_string()
-                } else if m.last_global_head >= escrow.refund_after {
-                    format!("f{} (open)", escrow.refund_after)
-                } else {
-                    format!("f{}", escrow.refund_after)
-                },
-            ]
-        })
-        .collect();
-    let headers = ["Escrow", "Direction", "Amount [Q]", "Refund after"];
-    let mut widths = headers.map(str::len);
-    for row in &cells {
-        for (width, text) in widths.iter_mut().zip(row) {
-            *width = (*width).max(text.chars().count());
+    let headers = ["", "Address", "Amount [Q]", "Status"];
+    let table = |full: bool| {
+        let cells = shielded_cells(m, read, full);
+        let mut widths = headers.map(str::len);
+        for row in &cells {
+            for (width, text) in widths.iter_mut().zip(row) {
+                *width = (*width).max(text.chars().count());
+            }
         }
+        (cells, widths)
+    };
+    // Expanded mode shows the addresses in full where the whole row fits;
+    // else the cursor row's detail names its own, and no amount is cut.
+    let expanded = !m.compact_actions && !m.mask_private;
+    let (mut cells, mut widths) = table(expanded);
+    let columns = widths.iter().sum::<usize>() + 2 * (widths.len() - 1);
+    let too_wide = expanded && columns > usize::from(width);
+    if too_wide {
+        (cells, widths) = table(false);
     }
     let line = |c: [&str; 4]| {
         format!(
@@ -1069,15 +1126,40 @@ fn transfer_lines(m: &Model, width: u16, height: u16) -> Body {
         )
     };
     // The read's time is the shielded row's `As of`.
-    let footer = note(actions.into(), help);
+    let footer = if transfers.stale {
+        "The list is older than the last action; marking waits for a new read.".to_string()
+    } else {
+        match transfer::marked_total(m) {
+            None if read.list.is_empty() => actions.to_string(),
+            None => "‹space› marks a coin for ‹T› transfer, ‹J› merge or ‹X› split.".to_string(),
+            Some((count, _)) if m.mask_private => {
+                format!("Marked: {count} of at most {MAX_MARKS} coins.")
+            }
+            Some((count, total)) => format!(
+                "Marked: {count} of at most {MAX_MARKS} coins, together {} Q.",
+                fixed_amount(total)
+            ),
+        }
+    };
     let mut lines = vec![Line::from(Span::styled(
         line(headers),
         Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
     ))];
-    let shown = notes_block(footer.clone(), width, notes_limit(width, height, 2)).len();
-    let visible = usize::from(height).saturating_sub(1 + shown).max(1);
+    let mut detail = shielded_cursor_detail(m, read);
+    if let Some(address) = transfer::cursor_address(m).filter(|_| too_wide) {
+        detail = format!("0x{}: {detail}", hex::encode(address));
+    }
+    let detail = Line::from(Span::styled(detail, help));
+    let detail = cursor_detail(detail, width, height, 2);
+    let taken = u16::try_from(detail.len()).unwrap_or(u16::MAX);
+    let room = height.saturating_sub(taken);
+    let notes = notes_block(note(footer, help), width, notes_limit(width, room, 2));
+    let visible = usize::from(height)
+        .saturating_sub(1 + notes.len() + detail.len())
+        .max(1);
     let focused = m.coins.focus == CoinsFocus::Middle;
     let first = transfers.cursor.saturating_sub(visible - 1);
+    let total = cells.len();
     for (i, row) in cells.iter().enumerate().skip(first).take(visible) {
         let mut style = Style::new().fg(TEXT);
         if i == transfers.cursor {
@@ -1092,7 +1174,11 @@ fn transfer_lines(m: &Model, width: u16, height: u16) -> Body {
             style,
         )));
     }
-    pinned_under(lines, footer, width, height, 2)
+    let (taken, rule) = (notes.len(), detail.len());
+    let mut block = notes;
+    block.extend(detail);
+    let scroll = (total > visible).then_some((first, total, visible));
+    ((pin_detail(lines, block, height), taken), scroll, rule)
 }
 
 /// A long hex address by its ends and length; the form and confirmation
@@ -1117,21 +1203,42 @@ fn hex_ends(address: &str) -> Option<(&str, &str, usize)> {
     Some((&hex[..12], &hex[hex.len() - 12..], hex.len() / 2))
 }
 
+fn marked_coins(count: usize) -> String {
+    if count == 1 {
+        "1 marked coin".into()
+    } else {
+        format!("{count} marked coins")
+    }
+}
+
 /// The transfer form: one line per field, the cursor field marked; `mask`
 /// hides what was typed.
 fn form_lines(form: &TransferForm, width: u16, mask: bool) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(Span::styled(
-        if form.pending {
-            "Pending transfer, as `qclient token pending-transfer` makes one:"
+    let amount = |units: u128| {
+        if mask {
+            MASKED.to_string()
         } else {
-            "Transfer, as `qclient token transfer` makes one:"
-        },
+            format!("{} Q", exact_amount(units))
+        }
+    };
+    let heading = match &form.kind {
+        FormKind::Pending => {
+            "Pending transfer, as `qclient token pending-transfer` makes one:".to_string()
+        }
+        FormKind::Transfer(_) => "Transfer, as `qclient token transfer` makes one:".to_string(),
+        FormKind::Split(coin) => format!("Split a coin of {} in two:", amount(coin.amount)),
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        heading,
         Style::new().fg(PRIMARY).add_modifier(Modifier::BOLD),
     ))];
+    // A split's one field is its amount, the second of the others.
+    let split = usize::from(matches!(form.kind, FormKind::Split(_)));
     for (i, label) in form.labels().iter().enumerate() {
         let value = &form.fields[i];
         let marker = if i == form.field { "▶ " } else { "  " };
-        let shown = match (i, value.is_empty()) {
+        let shown = match (i + split, value.is_empty()) {
+            (1, true) if split == 1 => "the first coin; the second gets the rest".to_string(),
             (0, true) => "paste the address".to_string(),
             (2, true) => "empty: the GLOBAL head plus about a day".to_string(),
             (0 | 1, false) if mask => MASKED.to_string(),
@@ -1154,6 +1261,21 @@ fn form_lines(form: &TransferForm, width: u16, mask: bool) -> Vec<Line<'static>>
             format!("Not ready: {error}."),
             Style::new().fg(WARNING),
         )));
+    }
+    if let FormKind::Transfer(coins) = &form.kind {
+        if !coins.is_empty() {
+            let total = coins
+                .iter()
+                .fold(0u128, |sum, coin| sum.saturating_add(coin.amount));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "It spends the {}, together {}.",
+                    marked_coins(coins.len()),
+                    amount(total)
+                ),
+                Style::new().fg(TEXT),
+            )));
+        }
     }
     lines.push(Line::from(Span::styled(
         "Amounts are in Q (1 Q = 8000000000 base units). ‹tab› moves between fields, \
@@ -1204,13 +1326,41 @@ fn transfer_confirm_lines(preview: &TransferPreview, width: u16, mask: bool) -> 
             TransferKind::Refund { .. } => {
                 "Refund a pending transfer, as `qclient token reject` does:"
             }
-            TransferKind::Merge => "Merge coins, as `qclient token merge all` does:",
+            TransferKind::Merge { coins } if coins.is_empty() => {
+                "Merge coins, as `qclient token merge all` does:"
+            }
+            TransferKind::Merge { .. } => {
+                "Merge the marked coins, as `qclient token merge` does with their addresses:"
+            }
+            TransferKind::Split { .. } => "Split a coin, as `qclient token split` does:",
         },
         Style::new().fg(PRIMARY).add_modifier(Modifier::BOLD),
     ))];
     match &preview.kind {
         TransferKind::Transfer { amount: units, .. } => {
             lines.push(row("Amount", amount(*units)));
+            if let Some((count, total)) = preview.kind.named_total() {
+                lines.push(row(
+                    "Spends",
+                    format!("{}, together {}", marked_coins(count), amount(total)),
+                ));
+                if let Some(change) = preview.kind.left(preview.fee) {
+                    lines.push(row(
+                        "Change",
+                        format!("{}, back to this wallet", amount(change)),
+                    ));
+                }
+            }
+        }
+        TransferKind::Split {
+            coin,
+            amount: units,
+        } => {
+            lines.push(row("Coin", escrow(&coin.address)));
+            lines.push(row("First coin", amount(*units)));
+            if let Some(rest) = preview.kind.left(preview.fee) {
+                lines.push(row("Second coin", amount(rest)));
+            }
         }
         TransferKind::Pending {
             amount: units,
@@ -1247,7 +1397,7 @@ fn transfer_confirm_lines(preview: &TransferPreview, width: u16, mask: bool) -> 
                 },
             ));
         }
-        TransferKind::Merge => {
+        TransferKind::Merge { .. } => {
             if let Some((coins, total)) = preview.merge {
                 lines.push(row(
                     "Coins",
@@ -1659,7 +1809,9 @@ fn ui_key_rows_esc(m: &Model, width: u16, esc: Option<&str>) -> Vec<Line<'static
         ("P", "pending transfer"),
         ("A", "accept"),
         ("R", "refund"),
+        ("space", "mark"),
         ("J", "merge"),
+        ("X", "split"),
         ("H", "history"),
         ("n", compact),
         ("c", colors),
@@ -1754,14 +1906,24 @@ pub(super) fn render(f: &mut Frame, m: &mut Model, area: Rect) {
     let plan_area = chunks[2];
     let width = plan_area.width.saturating_sub(2);
     let height = plan_area.height.saturating_sub(2);
-    // The History cursor row's detail sits under the cursor rule, its
-    // notes over it.
-    let (title, (lines, notes), scroll, rule) = if coins::middle(m) == Middle::History {
-        let (body, scroll, rule) = history_lines(m, width, height);
-        (Middle::History.title().to_string(), body, scroll, rule)
-    } else {
-        let (title, body, scroll) = middle_lines(m, width, height);
-        (title, body, scroll, 0)
+    // The History or Shielded cursor row's detail sits under the cursor
+    // rule, its notes over it.
+    let with_cursor = match coins::middle(m) {
+        Middle::History => Some(history_lines(m, width, height)),
+        Middle::Transfers if m.coins.transfer.dialog.is_none() => {
+            Some(shielded_lines(m, width, height))
+        }
+        _ => None,
+    };
+    let (title, (lines, notes), scroll, rule) = match with_cursor {
+        Some((body, scroll, rule)) => {
+            let title = coins::middle(m).title().to_string();
+            (title, body, scroll, rule)
+        }
+        None => {
+            let (title, body, scroll) = middle_lines(m, width, height);
+            (title, body, scroll, 0)
+        }
     };
     let dialog = matches!(m.coins.shield.dialog, Some(Dialog::Confirm(_)))
         || matches!(m.coins.mint.dialog, Some(MintDialog::Confirm(_)))
@@ -2333,7 +2495,7 @@ mod coins_render_tests {
     }
 
     /// With the shielded row selected ‹E› shows once, in the row's
-    /// detail; the Transfers panel's note keeps to its bottom.
+    /// detail; the Shielded panel's note keeps to its bottom.
     #[test]
     fn the_read_key_shows_once_in_the_shielded_detail() {
         let mut m = loaded();
@@ -2346,7 +2508,7 @@ mod coins_render_tests {
             detail(&m).contains("‹E› reads this wallet's unspent confidential coins"),
             "{text}"
         );
-        let transfers = panel_inner(&text, "Transfers");
+        let transfers = panel_inner(&text, "Shielded");
         assert!(transfers[0].is_empty(), "{text}");
         assert!(
             transfers.last().unwrap().starts_with("‹T› transfers"),
@@ -2366,18 +2528,29 @@ mod coins_render_tests {
         );
     }
 
-    /// Shielded coins read with an incoming and a refundable transfer.
+    /// Shielded coins read with an incoming and a refundable transfer:
+    /// coins of 1.5, 1 and 0.5 Q, the last with a pending spend.
     fn with_transfers() -> Model {
-        use super::super::super::transfer::{self, Escrow, Read};
+        use super::super::super::transfer::{self, Coin, Escrow, Read};
         let mut m = loaded();
         m.color_coding = false;
         m.show_key_rows = false;
         m.last_global_head = 2000;
         m.coins.cursor = 2;
+        let coin = |byte: u8, amount, held| Coin {
+            address: [byte; 32],
+            amount,
+            held,
+        };
         transfer::apply_read(
             &mut m,
             Ok(Read {
-                coins: Some((4, 24_000_000_000)),
+                coins: Some((3, 24_000_000_000)),
+                list: vec![
+                    coin(0x11, 12_000_000_000, false),
+                    coin(0x22, 8_000_000_000, false),
+                    coin(0x33, 4_000_000_000, true),
+                ],
                 skipped: Default::default(),
                 escrows_failed: None,
                 escrows: vec![
@@ -2400,7 +2573,7 @@ mod coins_render_tests {
     }
 
     /// ‹A› and ‹R› show once, in the incoming and refundable notices; the
-    /// Transfers panel's last line names the other actions.
+    /// Shielded panel's note names the coins' own keys.
     #[test]
     fn the_transfer_keys_show_once_in_their_notices() {
         let mut m = with_transfers();
@@ -2412,16 +2585,18 @@ mod coins_render_tests {
             notices.contains("◆ Pending transfers incoming: ‹A›"),
             "{text}"
         );
-        let transfers = panel_inner(&text, "Transfers");
-        assert!(transfers[0].starts_with("Escrow"), "{text}");
+        let transfers = panel_inner(&text, "Shielded");
+        assert!(transfers[0].starts_with("Address"), "{text}");
         assert!(
-            transfers.last().unwrap().starts_with("‹T› transfers"),
+            transfers
+                .iter()
+                .any(|line| line.starts_with("‹space› marks a coin")),
             "{text}"
         );
     }
 
     /// A first read under way shows as the row's `reading` and its
-    /// progress notice; the Transfers panel keeps only its actions note
+    /// progress notice; the Shielded panel keeps only its actions note
     /// under its `notes` rule.
     #[test]
     fn a_first_read_shows_in_the_row_and_its_notice_only() {
@@ -2431,7 +2606,7 @@ mod coins_render_tests {
         m.coins.cursor = 2;
         m.coins.transfer.reading = Some(Instant::now());
         let text = render_text(&mut m, 120, 50);
-        let transfers = non_blank(&panel_inner(&text, "Transfers"));
+        let transfers = non_blank(&panel_inner(&text, "Shielded"));
         assert_eq!(transfers.len(), 2, "{text}");
         assert!(is_notes_rule(&transfers[0]), "{text}");
         assert!(transfers[1].starts_with("‹T› transfers"), "{text}");
@@ -2632,7 +2807,7 @@ mod coins_render_tests {
         );
         m.coins.focus = CoinsFocus::Balances;
         m.coins.mint.saved.clear();
-        // The transfer keys with the shielded row or the Transfers panel;
+        // The transfer keys with the shielded row or the Shielded panel;
         // `A` and `R` in the panel, on a row they apply to.
         let transfer_keys = [
             "read shielded",
@@ -2661,6 +2836,11 @@ mod coins_render_tests {
             &mut m,
             Ok(super::super::super::transfer::Read {
                 coins: Some((1, 5)),
+                list: vec![super::super::super::transfer::Coin {
+                    address: [2; 32],
+                    amount: 5,
+                    held: false,
+                }],
                 skipped: Default::default(),
                 escrows_failed: None,
                 escrows: vec![super::super::super::transfer::Escrow {
@@ -2677,6 +2857,37 @@ mod coins_render_tests {
             text.contains("‹A› accept") && text.contains("(R) refund"),
             "{text}"
         );
+        // On a pending transfer no coin can be marked or split; on a coin
+        // both can; one mark leaves no merge and no pending transfer.
+        for (cursor, marked, shown, held_back) in [
+            (0, false, ["T› transfer", "J› merge"], ["X", "space"]),
+            (1, false, ["X› split", "space› mark"], ["A", "R"]),
+            (1, true, ["X› split", "T› transfer"], ["J", "P"]),
+        ] {
+            m.coins.transfer.cursor = cursor;
+            if marked {
+                super::super::super::transfer::toggle_mark(&mut m);
+            }
+            m.compact_actions = true;
+            let compact = keys(&mut m, 120);
+            m.compact_actions = false;
+            let expanded = keys(&mut m, 120);
+            for hint in shown {
+                assert!(
+                    compact.contains(hint) && expanded.contains(hint),
+                    "{hint}\n{compact}\n{expanded}"
+                );
+            }
+            for key in held_back {
+                assert!(
+                    !compact.contains(&format!("‹{key}› "))
+                        && !compact.contains(&format!("({key}) ")),
+                    "key_hints: {key} shows compact\n{compact}"
+                );
+                assert!(expanded.contains(&format!("({key}) ")), "{key}\n{expanded}");
+            }
+        }
+        m.coins.transfer.cursor = 0;
         m.coins.focus = CoinsFocus::Balances;
         m.coins.transfer.read = None;
         m.coins.cursor = 0;
@@ -2882,12 +3093,12 @@ mod coins_render_tests {
         assert!(!text.contains("/cfg/"), "{text}");
     }
 
-    /// The shielded row and the Transfers panel, a form and a confirmation
+    /// The shielded row and the Shielded panel, a form and a confirmation
     /// as they draw, and what a render hides of them; with
     /// `QCLIENT_RENDER_DIR` set, each frame is also written there.
     #[test]
     fn shielded_coins_transfers_form_and_confirmation_draw() {
-        use super::super::super::transfer::{self, Dialog, Escrow, Kind, Preview, Read};
+        use super::super::super::transfer::{self, Dialog, Kind, Preview};
         let dump = |name: &str, text: &str| {
             if let Ok(dir) = std::env::var("QCLIENT_RENDER_DIR") {
                 std::fs::write(format!("{dir}/{name}.txt"), text).unwrap();
@@ -2908,66 +3119,37 @@ mod coins_render_tests {
         m.last_global_head = 2000;
         m.coins.cursor = 2;
         let text = render_text(&mut m, 120, 40);
-        assert!(text.contains("╭ Transfers"), "{text}");
+        assert!(text.contains("╭ Shielded"), "{text}");
         assert!(
             text.contains(
                 "‹E› reads this wallet's unspent confidential coins with the pending transfers"
             ),
             "{text}"
         );
-        transfer::apply_read(
-            &mut m,
-            Ok(Read {
-                coins: Some((4, 24_000_000_000)),
-                skipped: Default::default(),
-                escrows_failed: None,
-                escrows: vec![
-                    Escrow {
-                        address: [0xab; 32],
-                        amount: 16_000_000_000,
-                        outgoing: false,
-                        refund_after: 3000,
-                    },
-                    Escrow {
-                        address: [0xcd; 32],
-                        amount: 8_000_000_000,
-                        outgoing: true,
-                        refund_after: 1900,
-                    },
-                ],
-            }),
-        );
+        let mut m = with_transfers();
+        m.show_key_rows = true;
         for width in [80, 120] {
             let text = render_text(&mut m, width, 40);
             dump(&format!("offline-transfers-panel-{width}x40"), &text);
             assert_eq!(
                 cells(&text, "shielded")[..5],
-                ["shielded", "4", "3", "◆", "incoming"],
+                ["shielded", "3", "3", "◆", "incoming"],
                 "{text}"
             );
             // Each figure once: the count and `As of` are the row's, the
-            // transfers the panel's.
+            // transfers and coins the panel's.
             assert!(
                 text.contains("This wallet's unspent confidential coins"),
                 "{text}"
             );
-            assert!(!text.contains("4 unspent"), "{text}");
-            assert!(
-                panel_inner(&text, "Transfers")
-                    .last()
-                    .unwrap()
-                    .starts_with("‹T› transfers"),
-                "{text}"
-            );
-            assert!(
-                text.contains("Escrow   Direction  Amount [Q]  Refund after"),
-                "{text}"
-            );
-            assert!(text.contains("…ababab  in            2.00000  -"), "{text}");
-            assert!(
-                text.contains("…cdcdcd  out           1.00000  f1900 (open)"),
-                "{text}"
-            );
+            assert!(!text.contains("3 unspent"), "{text}");
+            for line in [
+                "     Address  Amount [Q]  Status",
+                "     …ababab     2.00000  incoming",
+                "     …cdcdcd     1.00000  refund open",
+            ] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
             assert!(
                 text.contains("◆ Pending transfers incoming: ‹A› accepts"),
                 "{text}"
@@ -2978,17 +3160,17 @@ mod coins_render_tests {
         m.mask_private = true;
         let text = render_text(&mut m, 120, 40);
         dump("offline-transfers-panel-masked-120x40", &text);
-        assert_eq!(cells(&text, "hidden"), ["hidden", "in", "hidden", "-"]);
+        assert_eq!(cells(&text, "hidden"), ["hidden", "hidden", "incoming"]);
         assert_eq!(
             cells(&text, "shielded")[..5],
-            ["shielded", "4", "hidden", "◆", "incoming"]
+            ["shielded", "3", "hidden", "◆", "incoming"]
         );
         assert!(text.contains("◆ Pending transfers incoming: ‹A›"), "{text}");
         for private in ["ababab", "cdcdcd", "2.00000", "1.00000", "(2 Q)"] {
             assert!(!text.contains(private), "{private}\n{text}");
         }
         m.mask_private = false;
-        transfer::request_form(&mut m, false);
+        transfer::request_form(&mut m, 'T');
         let text = render_text(&mut m, 120, 40);
         dump("offline-transfer-form-120x40", &text);
         assert!(
@@ -3013,6 +3195,7 @@ mod coins_render_tests {
         m.coins.transfer.dialog = confirm(Kind::Transfer {
             recipient: recipient.clone(),
             amount: 12_000_000_000,
+            coins: Vec::new(),
         });
         let text = render_text(&mut m, 120, 40);
         dump("offline-transfer-confirm-120x40", &text);
@@ -3055,7 +3238,7 @@ mod coins_render_tests {
         );
         // A typed recipient and amount are hidden too.
         m.coins.transfer.dialog = None;
-        transfer::request_form(&mut m, true);
+        transfer::request_form(&mut m, 'P');
         if let Some(Dialog::Form(form)) = m.coins.transfer.dialog.as_mut() {
             form.fields = vec![recipient.clone(), "7.125".into(), String::new()];
         }
@@ -3069,6 +3252,199 @@ mod coins_render_tests {
             !text.contains("efefef") && !text.contains("7.125"),
             "{text}"
         );
+    }
+
+    /// The Shielded panel's coins with marks and a pending spend, a split's
+    /// form and confirmation and a transfer of marked coins as they draw at
+    /// both widths, and with every address and amount hidden in a render;
+    /// with `QCLIENT_RENDER_DIR` set, each frame is also written there.
+    #[test]
+    fn marked_coins_and_their_actions_draw() {
+        use super::super::super::transfer::{self, Coin, Dialog, Kind, Preview};
+        let dump = |name: &str, text: &str| {
+            if let Ok(dir) = std::env::var("QCLIENT_RENDER_DIR") {
+                std::fs::write(format!("{dir}/{name}.txt"), text).unwrap();
+            }
+        };
+        let coin = |byte: u8, amount| Coin {
+            address: [byte; 32],
+            amount,
+            held: false,
+        };
+        let confirm = |kind: Kind| {
+            Some(Dialog::Confirm(Preview {
+                merge: None,
+                kind,
+                fee: 4_000,
+                max_fee: 800_000_000,
+            }))
+        };
+        // No address, by its ends or whole, and no amount of a coin.
+        let hidden = |text: &str| {
+            for private in [
+                "111111",
+                "222222",
+                "333333",
+                "1.5",
+                "2.50000",
+                "0.50000",
+                "1.00000",
+                "12000000000",
+                "3.7499",
+            ] {
+                assert!(!text.contains(private), "masked: {private} shows\n{text}");
+            }
+        };
+        for width in [80, 120] {
+            let mut m = with_transfers();
+            m.show_key_rows = true;
+            m.coins.focus = CoinsFocus::Middle;
+            for cursor in [2, 3] {
+                m.coins.transfer.cursor = cursor;
+                transfer::toggle_mark(&mut m);
+            }
+            // Tall enough for every row, its detail and the notes.
+            let text = render_text(&mut m, width, 60);
+            dump(&format!("offline-shielded-marked-{width}x60"), &text);
+            for line in [
+                "[x]  …111111     1.50000",
+                "[x]  …222222     1.00000",
+                "[ ]  …333333     0.50000  pending spend",
+                "Marked: 2 of at most 4 coins, together 2.50000 Q.",
+                "An unspent coin of this wallet.",
+            ] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
+            m.compact_actions = false;
+            let text = render_text(&mut m, width, 60);
+            dump(&format!("offline-shielded-expanded-{width}x60"), &text);
+            // The full address, and never a cut amount: a row too narrow for
+            // both leaves the address to the cursor row's detail.
+            let full = format!("0x{}", "22".repeat(32));
+            let expected = if width > 80 {
+                [
+                    format!("[x]  {full}     1.00000"),
+                    format!("[ ]  0x{}     0.50000  pending spend", "33".repeat(32)),
+                ]
+            } else {
+                [
+                    format!("{full}:"),
+                    "[ ]  …333333     0.50000  pending spend".to_string(),
+                ]
+            };
+            for line in expected {
+                assert!(text.contains(&line), "cut_row: no {line}\n{text}");
+            }
+            m.compact_actions = true;
+            m.mask_private = true;
+            let text = render_text(&mut m, width, 60);
+            dump(&format!("offline-shielded-marked-masked-{width}x60"), &text);
+            hidden(&text);
+            assert!(text.contains("Marked: 2 of at most 4 coins."), "{text}");
+            assert!(text.contains("[x]  hidden"), "{text}");
+            m.mask_private = false;
+
+            // A transfer of the marked coins names their total and change.
+            transfer::request_form(&mut m, 'T');
+            let text = render_text(&mut m, width, 60);
+            assert!(
+                text.contains("It spends the 2 marked coins, together 2.500000000000 Q."),
+                "{text}"
+            );
+            m.coins.transfer.dialog = confirm(Kind::Transfer {
+                recipient: format!("0x{}", "ef".repeat(60)),
+                amount: 12_000_000_000,
+                coins: vec![coin(0x11, 12_000_000_000), coin(0x22, 8_000_000_000)],
+            });
+            let text = render_text(&mut m, width, 60);
+            dump(
+                &format!("offline-transfer-marked-confirm-{width}x60"),
+                &text,
+            );
+            for line in [
+                "Spends: 2 marked coins, together 2.500000000000 Q",
+                "Change: 0.999999500000 Q (7999996000 base units)",
+            ] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
+            m.coins.transfer.dialog = None;
+
+            // The split's form, then both coins its confirmation creates.
+            m.coins.transfer.cursor = 3;
+            transfer::toggle_mark(&mut m);
+            transfer::request_form(&mut m, 'X');
+            let text = render_text(&mut m, width, 60);
+            dump(&format!("offline-split-form-{width}x60"), &text);
+            assert!(
+                text.contains("Split a coin of 1.500000000000 Q in two:")
+                    && text.contains("▶ Amount [Q]: the first coin; the second gets the rest"),
+                "{text}"
+            );
+            m.coins.transfer.dialog = confirm(Kind::Split {
+                coin: coin(0x11, 12_000_000_000),
+                amount: 4_000_000_000,
+            });
+            let text = render_text(&mut m, width, 60);
+            dump(&format!("offline-split-confirm-{width}x60"), &text);
+            for line in [
+                "Split a coin, as `qclient token split` does:",
+                "First coin: 0.500000000000 Q (4000000000 base units)",
+                "Second coin: 0.999999500000 Q (7999996000 base units)",
+                "Confirm: ‹y› split",
+            ] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
+            m.mask_private = true;
+            let text = render_text(&mut m, width, 60);
+            assert!(
+                text.contains("Coin: hidden in this render")
+                    && text.contains("Second coin: hidden in this render"),
+                "{text}"
+            );
+            hidden(&text);
+            assert!(
+                !text.contains("0.500000000000") && !text.contains("7999996000"),
+                "{text}"
+            );
+        }
+    }
+
+    /// An action refused for a coin spent since the read says which coin and
+    /// when it is free again, whole at both widths.
+    #[test]
+    fn a_refused_pending_coin_draws_whole() {
+        use super::super::super::transfer::{Kind, Preview, Run};
+        for width in [80, 120] {
+            let mut m = with_transfers();
+            m.coins.transfer.stale = true;
+            m.coins.focus = CoinsFocus::Middle;
+            let coin = format!("0x{}", "11".repeat(32));
+            m.coins.transfer.run = Some(Run {
+                preview: Preview {
+                    merge: None,
+                    kind: Kind::Merge { coins: Vec::new() },
+                    fee: 4_000,
+                    max_fee: 800_000_000,
+                },
+                started: std::time::Instant::now(),
+                start_frame: 2000,
+                note: None,
+                done: Some(Err(format!(
+                    "coin {coin} has a pending spend this wallet submitted at 2026-01-01 \
+                     00:00:00Z; it is free again if that spend is refused, else after \
+                     2026-01-01 02:00:00Z"
+                ))),
+            });
+            let text = render_text(&mut m, width, 60);
+            let notices = panel_inner(&text, "Notifications").join(" ");
+            for part in [coin.as_str(), "it is free again if", "02:00:00Z"] {
+                assert!(notices.contains(part), "no {part}\n{text}");
+            }
+            assert!(
+                text.contains("The list is older than the last action"),
+                "{text}"
+            );
+        }
     }
 
     /// The Provers rows follow the same rule, and pressing a key that does
@@ -3484,7 +3860,7 @@ mod coins_render_tests {
             assert!(plan[1].starts_with("1/2"), "{text}");
             m.coins.cursor = 2;
             let text = render_text(&mut m, width, height);
-            let transfers = panel_inner(&text, "Transfers");
+            let transfers = panel_inner(&text, "Shielded");
             assert_eq!(
                 transfers.last().map(String::as_str),
                 Some("‹T› transfers, ‹P› makes a pending transfer, ‹J› merges coins."),

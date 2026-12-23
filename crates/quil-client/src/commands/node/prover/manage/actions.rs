@@ -985,7 +985,18 @@ async fn shielded_read_within(
 ) -> anyhow::Result<super::transfer::Read> {
     use crate::commands::token::{confidential_balance, list_escrows};
     own_node_only(tc)?;
-    let (coins, skipped) = confidential_balance(tc, max_pages, max_kept).await?;
+    let balance = confidential_balance(tc, max_pages, max_kept).await?;
+    let skipped = balance.skipped;
+    let mut list: Vec<super::transfer::Coin> = balance
+        .list
+        .into_iter()
+        .map(|coin| super::transfer::Coin {
+            address: coin.address,
+            amount: coin.amount,
+            held: coin.held,
+        })
+        .collect();
+    list.sort_by(|a, b| b.amount.cmp(&a.amount).then(a.address.cmp(&b.address)));
     let application = hex::encode(quil_execution::domains::QUIL_TOKEN);
     let (escrows, escrows_skipped, escrows_failed) =
         match list_escrows(tc, &application, max_pages, max_kept).await {
@@ -993,7 +1004,8 @@ async fn shielded_read_within(
             Err(error) => (Vec::new(), Default::default(), Some(read_failure(&error))),
         };
     Ok(super::transfer::Read {
-        coins,
+        coins: balance.coins,
+        list,
         skipped: super::transfer::Skipped {
             mismatched: skipped.mismatched,
             duplicates: skipped.duplicates,
@@ -1015,7 +1027,8 @@ async fn shielded_read_within(
 }
 
 /// A transfer action's confirmation: its inputs checked and its fee quoted
-/// as `qclient token` would; a merge also scans the coins it would take.
+/// as `qclient token` would; a merge that names no coins also scans those
+/// it would take.
 #[cfg(feature = "native-proof")]
 pub async fn transfer_prepare(
     token: Option<(GlobalArgs, u128)>,
@@ -1038,7 +1051,8 @@ async fn transfer_preview(
 ) -> anyhow::Result<super::transfer::Preview> {
     use super::transfer::Kind;
     use crate::commands::token::{
-        check_recipient, claim_fee, max_inputs, merge_fee, merge_preview, pending_fee, transfer_fee,
+        check_recipient, claim_fee, max_inputs, merge_fee, merge_preview, pending_fee, split_fee,
+        transfer_fee,
     };
     // Before any request: reads that would name this wallet's coins to
     // another node; then before any check or quote, a submission the node
@@ -1046,7 +1060,10 @@ async fn transfer_preview(
     own_node_only(tc)?;
     check_identity(tc).await?;
     let app = quil_token();
-    let mut merge = None;
+    let mut merge = match &kind {
+        Kind::Merge { .. } => kind.named_total(),
+        _ => None,
+    };
     let fee = match &kind {
         Kind::Transfer { recipient, .. } => {
             check_recipient(tc, recipient, false)?;
@@ -1063,7 +1080,9 @@ async fn transfer_preview(
             pending_fee(tc, &app, None).await?
         }
         Kind::Accept { .. } | Kind::Refund { .. } => claim_fee(tc, &app, None).await?,
-        Kind::Merge => {
+        Kind::Split { .. } => split_fee(tc, &app, None).await?,
+        Kind::Merge { coins } if !coins.is_empty() => merge_fee(tc, &app, None).await?,
+        Kind::Merge { .. } => {
             let fee = merge_fee(tc, &app, None).await?;
             let (coins, total) = merge_preview(tc).await?;
             anyhow::ensure!(
@@ -1075,6 +1094,7 @@ async fn transfer_preview(
             fee
         }
     };
+    kind.check_named(fee).map_err(anyhow::Error::msg)?;
     Ok(super::transfer::Preview {
         kind,
         fee,
@@ -1114,6 +1134,12 @@ pub async fn transfer_run(
     ))
 }
 
+/// The addresses of `coins`, as `qclient token` takes them.
+#[cfg(feature = "native-proof")]
+fn coin_hex(coins: &[super::transfer::Coin]) -> Vec<String> {
+    coins.iter().map(|coin| hex::encode(coin.address)).collect()
+}
+
 /// The private action log's start record of a transfer action: what was
 /// confirmed, to the base unit.
 #[cfg(feature = "native-proof")]
@@ -1123,11 +1149,19 @@ fn transfer_record(preview: &super::transfer::Preview) -> serde_json::Value {
         "fee": preview.fee.to_string(),
         "max_fee": preview.max_fee.to_string(),
     });
+    // The coins the action names, as `token merge`'s record lists them.
+    let named = coin_hex(preview.kind.named());
+    if !named.is_empty() {
+        fields["coins"] = named.into();
+    }
     match &preview.kind {
-        Kind::Transfer { recipient, amount } => {
+        Kind::Transfer {
+            recipient, amount, ..
+        } => {
             fields["recipient"] = recipient.clone().into();
             fields["amount"] = amount.to_string().into();
         }
+        Kind::Split { amount, .. } => fields["amount"] = amount.to_string().into(),
         Kind::Pending {
             recipient,
             amount,
@@ -1141,9 +1175,11 @@ fn transfer_record(preview: &super::transfer::Preview) -> serde_json::Value {
             fields["escrow"] = hex::encode(escrow).into();
             fields["amount"] = amount.to_string().into();
         }
-        Kind::Merge => {
+        Kind::Merge { coins: named } => {
             if let Some((coins, total)) = preview.merge {
-                fields["coins"] = coins.into();
+                if named.is_empty() {
+                    fields["coins"] = coins.into();
+                }
                 fields["amount"] = total.to_string().into();
             }
         }
@@ -1166,7 +1202,9 @@ async fn transfer_execute(
         }
     };
     failed(record.write("start", transfer_record(preview)));
-    let result = transfer_action(tc, preview).await;
+    // Boxed: polled inline it can overflow a 2 MiB thread stack in a debug
+    // build.
+    let result = Box::pin(transfer_action(tc, preview)).await;
     let outcome = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
     failed(record.outcome(&outcome));
     result
@@ -1179,9 +1217,11 @@ async fn transfer_action(
 ) -> anyhow::Result<()> {
     use super::transfer::Kind;
     use crate::commands::token::{
-        run_claim, run_merge, run_pending_create, run_transfer, Follow, SCAN_MAX_COINS,
-        SCAN_PAGES_UNCAPPED,
+        run_claim, run_merge, run_pending_create, run_split, run_transfer, Follow, NamedPending,
+        SCAN_MAX_COINS, SCAN_PAGES_UNCAPPED,
     };
+    // The coins were marked in a list that can be older than a spend.
+    const PENDING: NamedPending = NamedPending::Refuse;
     // The manager prints each submission's identifiers into its notice and
     // leaves the wait to the operator (`token inclusion`, named in the notice).
     const NO_WAIT: std::time::Duration = std::time::Duration::ZERO;
@@ -1194,10 +1234,17 @@ async fn transfer_action(
     match &preview.kind {
         // As `token transfer` without --fee: quoted again, rebuilt if the
         // price moves, always under --max-fee.
-        Kind::Transfer { recipient, amount } => {
+        Kind::Transfer {
+            recipient,
+            amount,
+            coins,
+        } => {
+            let named: Vec<[u8; 32]> = coins.iter().map(|coin| coin.address).collect();
             run_transfer(
                 tc,
                 &app,
+                &named,
+                PENDING,
                 recipient,
                 *amount,
                 None,
@@ -1247,11 +1294,31 @@ async fn transfer_action(
             )
             .await
         }
-        Kind::Merge => {
+        Kind::Split { coin, amount } => {
+            run_split(
+                tc,
+                &app,
+                &hex::encode(coin.address),
+                PENDING,
+                &[*amount],
+                preview.fee,
+                SCAN_PAGES_UNCAPPED,
+                SCAN_MAX_COINS,
+                NO_WAIT,
+            )
+            .await
+        }
+        Kind::Merge { coins } => {
+            let named = if coins.is_empty() {
+                vec!["all".to_string()]
+            } else {
+                coin_hex(coins)
+            };
             run_merge(
                 tc,
                 &app,
-                &["all".to_string()],
+                &named,
+                PENDING,
                 preview.fee,
                 SCAN_PAGES_UNCAPPED,
                 SCAN_MAX_COINS,
@@ -3347,6 +3414,7 @@ mod transfer_action_tests {
             Kind::Transfer {
                 recipient: "0x1234".into(),
                 amount: 5,
+                coins: Vec::new(),
             },
             Kind::Pending {
                 recipient: "0x1234".into(),
@@ -3384,7 +3452,7 @@ mod transfer_action_tests {
                 escrow: [7; 32],
                 amount: 50,
             },
-            Kind::Merge,
+            Kind::Merge { coins: Vec::new() },
         ] {
             let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
             let error =
@@ -3456,10 +3524,13 @@ mod transfer_action_tests {
             );
             let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
             refused(
-                crate::commands::token::output::capture(notes, transfer_preview(&tc, Kind::Merge))
-                    .await
-                    .unwrap_err()
-                    .to_string(),
+                crate::commands::token::output::capture(
+                    notes,
+                    transfer_preview(&tc, Kind::Merge { coins: Vec::new() }),
+                )
+                .await
+                .unwrap_err()
+                .to_string(),
             );
             let log = ActionLog::new(directory.path());
             let _ = std::fs::remove_file(log.path());
@@ -3561,6 +3632,12 @@ mod transfer_action_tests {
             .await
             .expect("skipped coins: the read goes on past what its scans leave out");
         assert_eq!(read.coins, Some((2, 26)));
+        let listed: Vec<(u128, bool)> = read
+            .list
+            .iter()
+            .map(|coin| (coin.amount, coin.held))
+            .collect();
+        assert_eq!(listed, [(20, false), (6, false)]);
         assert_eq!(
             read.skipped,
             super::super::transfer::Skipped {
@@ -3581,6 +3658,244 @@ mod transfer_action_tests {
         serving.await.unwrap();
     }
 
+    /// A transfer, merge or split that names coins hands exactly those to
+    /// the wallet: a named coin the wallet does not hold stops each one,
+    /// none picks another in its place. The private action log records the
+    /// named coins, and the preview's quote is checked against them.
+    #[tokio::test]
+    async fn an_action_spends_only_the_coins_it_names() {
+        use super::super::transfer::{Coin, Kind, Preview, MAX_MARKS};
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tc = left_out_ctx(directory.path(), &listener);
+        assert_eq!(MAX_MARKS, crate::commands::token::max_inputs(&tc));
+        let (stop, serving) = crate::commands::token::serve_left_out(&tc, listener);
+        let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let read = crate::commands::token::output::capture(notes, shielded_read_within(&tc, 4, 2))
+            .await
+            .unwrap();
+        let unknown = Coin {
+            address: [0x5a; 32],
+            amount: 40,
+            held: false,
+        };
+        let named = vec![read.list[0].clone(), unknown.clone()];
+        let addresses: Vec<String> = named.iter().map(|coin| hex::encode(coin.address)).collect();
+        let transfer = Kind::Transfer {
+            recipient: tc.another_quil_address(),
+            amount: 5,
+            coins: named.clone(),
+        };
+        let merge = Kind::Merge { coins: named };
+        let split = Kind::Split {
+            coin: unknown,
+            amount: 5,
+        };
+        for (kind, recorded) in [
+            (transfer.clone(), &addresses[..]),
+            (merge, &addresses[..]),
+            (split, &addresses[1..]),
+        ] {
+            let name = kind.log_name();
+            let preview = Preview {
+                merge: None,
+                kind,
+                fee: 1,
+                max_fee: tc.max_fee,
+            };
+            assert_eq!(
+                transfer_record(&preview)["coins"],
+                serde_json::json!(recorded),
+                "{name}"
+            );
+            let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+            let error =
+                crate::commands::token::output::capture(notes, transfer_action(&tc, &preview))
+                    .await
+                    .map_or_else(|error| error.to_string(), |_| "it was submitted".into());
+            eprintln!("REACH {name}: {error}");
+            assert!(
+                error.contains(&addresses[1]) && error.contains("not an unspent coin"),
+                "names_lost: {name} did not spend the coins it names: {error}"
+            );
+        }
+        // The quote is above what two coins of 20 and 40 hold.
+        let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let error = crate::commands::token::output::capture(notes, transfer_preview(&tc, transfer))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "the marked coins do not cover the amount and the fee"
+        );
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+    }
+
+    /// What `action` ends with: its error, or that it was submitted.
+    async fn said(action: impl std::future::Future<Output = anyhow::Result<()>>) -> String {
+        let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+        crate::commands::token::output::capture(notes, Box::pin(action))
+            .await
+            .map_or_else(|error| error.to_string(), |_| "it was submitted".into())
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// A coin the list shows free that another process of this wallet spent
+    /// after the read is refused by the scan the action submits from, by its
+    /// address and with the time it is free again; past the hold the action
+    /// goes on. A `qclient token` command naming the coin takes it.
+    #[tokio::test]
+    async fn an_action_refuses_a_coin_spent_since_the_read() {
+        use super::super::transfer::{Kind, Preview};
+        use crate::commands::token::{
+            legacy::SUBMITTED_EXCLUSION_SECS, run_merge, shield_pacing::utc, spend_elsewhere,
+            NamedPending,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tc = left_out_ctx(directory.path(), &listener);
+        let (stop, serving) = crate::commands::token::serve_left_out(&tc, listener);
+        let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let read = crate::commands::token::output::capture(notes, shielded_read_within(&tc, 4, 2))
+            .await
+            .unwrap();
+        let (twenty, six) = (read.list[0].clone(), read.list[1].clone());
+        assert!(!twenty.held && !six.held);
+        // Once its coin is free each ends before any proving: the coins do
+        // not cover the action.
+        let actions = [
+            (
+                Kind::Transfer {
+                    recipient: tc.another_quil_address(),
+                    amount: 5,
+                    coins: vec![six.clone(), twenty.clone()],
+                },
+                1,
+                "do not cover the amount and the fee",
+            ),
+            (
+                Kind::Merge {
+                    coins: vec![six.clone(), twenty.clone()],
+                },
+                26,
+                "merged coins must exceed the fee",
+            ),
+            (
+                Kind::Split {
+                    coin: twenty.clone(),
+                    amount: 5,
+                },
+                20,
+                "split pieces plus fee exceed the coin",
+            ),
+        ];
+        let address = hex::encode(twenty.address);
+        let now = unix_now();
+        for (at, held) in [(now, true), (now - SUBMITTED_EXCLUSION_SECS, false)] {
+            spend_elsewhere(&tc, twenty.address, at).await;
+            for (kind, fee, short) in &actions {
+                let name = kind.log_name();
+                let preview = Preview {
+                    merge: None,
+                    kind: kind.clone(),
+                    fee: *fee,
+                    max_fee: tc.max_fee,
+                };
+                let error = said(transfer_action(&tc, &preview)).await;
+                eprintln!("REACH {name}, held {held}: {error}");
+                if held {
+                    assert_eq!(
+                        error,
+                        format!(
+                            "coin 0x{address} has a pending spend this wallet submitted at {}; it \
+                             is free again if that spend is refused, else after {}",
+                            utc(at),
+                            utc(at + SUBMITTED_EXCLUSION_SECS)
+                        ),
+                        "held_taken: {name} took a coin spent since the read"
+                    );
+                } else {
+                    assert!(
+                        error.contains(short),
+                        "hold_endless: {name} refused a coin past its hold: {error}"
+                    );
+                }
+            }
+            let named = [hex::encode(six.address), address.clone()];
+            let cli = said(run_merge(
+                &tc,
+                &quil_token(),
+                &named,
+                NamedPending::Take,
+                26,
+                4,
+                2,
+                std::time::Duration::ZERO,
+            ))
+            .await;
+            assert_eq!(cli, "merged coins must exceed the fee", "cli_refused");
+        }
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+    }
+
+    /// A merge that names no coins, and its preview, leave out a coin with a
+    /// pending spend and pick the same ones; with fewer than two left both
+    /// say that others have one.
+    #[tokio::test]
+    async fn an_unnamed_merge_and_its_preview_leave_out_pending_coins() {
+        use super::super::transfer::{Kind, Preview};
+        use crate::commands::token::{merge_preview, output::capture, spend_elsewhere};
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tc = left_out_ctx(directory.path(), &listener);
+        let (stop, serving) = crate::commands::token::serve_left_out(&tc, listener);
+        let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let read = capture(notes, shielded_read_within(&tc, 4, 2))
+            .await
+            .unwrap();
+        let merge = |fee| Preview {
+            kind: Kind::Merge { coins: Vec::new() },
+            fee,
+            max_fee: tc.max_fee,
+            merge: None,
+        };
+        let now = unix_now();
+        spend_elsewhere(&tc, read.list[0].address, now).await;
+        let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let preview = capture(notes, merge_preview(&tc)).await.unwrap();
+        eprintln!("REACH preview: {preview:?}");
+        assert_eq!(
+            preview,
+            (2, 9),
+            "preview_pending: the preview counts a coin with a pending spend"
+        );
+        // The free coins hold 9, which leaves nothing after a fee of 9.
+        let error = said(transfer_action(&tc, &merge(9))).await;
+        eprintln!("REACH merge: {error}");
+        assert_eq!(
+            error, "merged coins must exceed the fee",
+            "merge_pending: the merge took a coin with a pending spend"
+        );
+        spend_elsewhere(&tc, read.list[1].address, now).await;
+        let previewed = said(async { merge_preview(&tc).await.map(|_| ()) }).await;
+        assert!(
+            previewed.contains("; 2 more of this wallet's have one and are free again"),
+            "few_unsaid: the error does not say that coins are pending: {previewed}"
+        );
+        assert_eq!(said(transfer_action(&tc, &merge(1))).await, previewed);
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+    }
+
     /// The manager's read, with its own bounds, reads past the 2,048 pages
     /// that once ended it: other users' coins and escrows fill a scan's
     /// pages, and anyone can add them for fees.
@@ -3597,6 +3912,12 @@ mod transfer_action_tests {
             .await
             .expect("skipped coins: the manager's read goes past the old page budget");
         assert_eq!(read.coins, Some((3, 29)));
+        let amounts: Vec<u128> = read.list.iter().map(|coin| coin.amount).collect();
+        assert_eq!(
+            amounts,
+            [20, 6, 3],
+            "coins_unsorted: the coins are not listed largest first"
+        );
         assert_eq!(
             read.skipped,
             super::super::transfer::Skipped {
