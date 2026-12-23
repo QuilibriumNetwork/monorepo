@@ -3639,6 +3639,8 @@ struct CommittedNumber {
     skipped: AppShardFrame,
     /// Numbered 0, over the parent's state.
     zero: AppShardFrame,
+    /// Numbered 2 as the parent is, over the parent's state.
+    repeated: AppShardFrame,
 }
 
 /// Finalize `frame` and execute it canonically as the engine does.
@@ -3693,19 +3695,23 @@ fn committed_number() -> CommittedNumber {
     let parents = executor(&rig, rig.clock.clone(), true, canonical_check(&rig));
     let over_parent = parents.prepare(parent_digest, RANK + 1).unwrap();
     let child = child_at(&rig, &over_parent, parent_digest, RANK + 2);
-    let mut zero = child.clone();
-    let header = zero.header.as_mut().unwrap();
-    header.frame_number = 0;
-    header.requests_root = compute_requests_root(
-        &[],
-        &rig.filter,
-        0,
-        Some(over_parent.manager.as_ref()),
-        Some(&quil_tries::ShaInclusionProver),
-        over_parent.crdt.has_forest(),
-    )
-    .unwrap();
-    header.output = proposal_output(header);
+    let renumbered = |number: u64| {
+        let mut frame = child.clone();
+        let header = frame.header.as_mut().unwrap();
+        header.frame_number = number;
+        header.requests_root = compute_requests_root(
+            &[],
+            &rig.filter,
+            number,
+            Some(over_parent.manager.as_ref()),
+            Some(&quil_tries::ShaInclusionProver),
+            over_parent.crdt.has_forest(),
+        )
+        .unwrap();
+        header.output = proposal_output(header);
+        frame
+    };
+    let (zero, repeated) = (renumbered(0), renumbered(2));
     let over_child = parents.prepare(offer(&rig, &child), RANK + 2).unwrap();
     let skipped = child_at(&rig, &over_child, parent_digest, RANK + 2);
     let number = |frame: &AppShardFrame| frame.header.as_ref().unwrap().frame_number;
@@ -3730,6 +3736,7 @@ fn committed_number() -> CommittedNumber {
         child,
         skipped,
         zero,
+        repeated,
     }
 }
 
@@ -4355,6 +4362,142 @@ fn no_frame_is_voted_for_while_the_engines_height_trails_the_cursor() {
         [false, true, false, true],
         "height at the cursor"
     );
+}
+
+/// A vote whose parent is executing canonically waits past its patience for
+/// that execution and is given as soon as it ends.
+#[test]
+fn a_vote_waits_for_the_canonical_execution_of_its_parent() {
+    assert_eq!(
+        vote_behind_the_canonical_execution(false),
+        Some(true),
+        "a vote behind the canonical execution of its parent was refused"
+    );
+}
+
+/// It is given then though another private execution, which it does not need,
+/// still runs.
+#[test]
+fn a_vote_over_the_new_tip_needs_no_end_of_another_execution() {
+    assert_eq!(
+        vote_behind_the_canonical_execution(true),
+        Some(true),
+        "a vote over the new tip waited for another private execution"
+    );
+}
+
+/// The vote for an honest child asked while its parent executes canonically
+/// and, with `another`, while the private execution of another frame runs,
+/// which outlasts the vote. `None`: not given in the time a test may take.
+fn vote_behind_the_canonical_execution(another: bool) -> Option<bool> {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{deterministic, Clock as _, Runner as _, Supervisor as _};
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    let child = offer(&member, &frames.child);
+    let other = offer(&member, &sibling(&frames.parent, 8));
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(gate.clone());
+    let (parents, voter) = voter_over(&member, gate.validation());
+    let running = another.then(|| {
+        let running = std::thread::spawn(move || parents.prepare(other, RANK + 1).map(|_| ()));
+        gate.wait_entered();
+        running
+    });
+    commit_canonical_parent(&member, &frames.parent);
+    deterministic::Runner::timed(Duration::from_secs(86_400)).start(|context| async move {
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            Arc::new(voter),
+            member.blocks.clone(),
+        );
+        let mut vote = automaton
+            .verify(asked(RANK + 2, RANK + 1, frames.parent_digest), child)
+            .await;
+        context.sleep(EXECUTION).await;
+        assert!(
+            vote.try_recv().is_err(),
+            "a vote was decided while its parent executes"
+        );
+        execute(&member, &frames.parent);
+        let patience = std::time::Instant::now() + quil_cw_consensus::engine_host::TEST_HANG;
+        let vote = loop {
+            match vote.try_recv() {
+                Ok(vote) => break Some(vote),
+                Err(_) if std::time::Instant::now() > patience => break None,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    context.sleep(Duration::from_millis(250)).await;
+                }
+            }
+        };
+        if let Some(running) = running {
+            assert!(!running.is_finished(), "premise: the other still runs");
+            gate.open();
+            let _ = running.join().unwrap();
+        }
+        vote
+    })
+}
+
+/// A vote that waited for a private execution of its parent is decided by the
+/// parent's own number, whether that execution succeeds or fails: neither a
+/// second frame over the executed tip nor one over the parent's state, both
+/// at the parent's number, is voted for or waited for.
+#[test]
+fn a_vote_deferred_behind_a_private_execution_takes_no_wrong_number() {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{deterministic, Clock as _, Runner as _, Supervisor as _};
+    let frames = committed_number();
+    for succeeds in [true, false] {
+        for (case, frame, honest) in [
+            ("over the parent's state", &frames.repeated, false),
+            ("over the executed tip", &frames.alternate, false),
+            ("the honest child", &frames.child, true),
+        ] {
+            let member = frames.member();
+            offer(&member, &frames.parent);
+            let proposal = offer(&member, frame);
+            let gate = Arc::new(Gate::default());
+            let _open = OpenOnDrop(gate.clone());
+            let validate: ProposalValidation = {
+                let gate = gate.clone();
+                Arc::new(move |_: &AppShardFrame| {
+                    gate.pass();
+                    Ok(succeeds)
+                })
+            };
+            let (parents, voter) = voter_over(&member, validate);
+            let digest = frames.parent_digest;
+            let running =
+                std::thread::spawn(move || parents.prepare(digest, RANK + 1).map(|_| ()).is_ok());
+            gate.wait_entered();
+            let vote = deterministic::Runner::timed(Duration::from_secs(120)).start(
+                |context| async move {
+                    let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+                        context.child("automaton"),
+                        Arc::new(voter),
+                        member.blocks.clone(),
+                    );
+                    let mut vote = automaton
+                        .verify(asked(RANK + 2, RANK + 1, digest), proposal)
+                        .await;
+                    context.sleep(EXECUTION).await;
+                    gate.open();
+                    assert_eq!(running.join().unwrap(), succeeds, "premise");
+                    // Virtual time: a wrong number is refused, not waited for.
+                    context.sleep(EXECUTION).await;
+                    vote.try_recv().ok()
+                },
+            );
+            assert_eq!(
+                vote,
+                Some(honest && succeeds),
+                "{case}, the parent's execution succeeds: {succeeds}"
+            );
+        }
+    }
 }
 
 #[path = "app_parent_wide_tests.rs"]
