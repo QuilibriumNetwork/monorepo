@@ -2244,4 +2244,75 @@ mod tests {
             "the record is removed"
         );
     }
+
+    /// A confinement over a store known to be damaged, whose compactions
+    /// are withheld, goes through every phase of every application: it
+    /// removes and counts what one over a sound store does, names the
+    /// compaction's cause, and keeps each sweep's marker for a later pass.
+    #[test]
+    fn a_confinement_goes_on_past_a_failed_compaction() {
+        const OTHER: Address = [0x22; 32];
+        let served: Vec<_> = [APP, OTHER]
+            .iter()
+            .map(|app| quil_forest::encode_shard_bit_path(app, &[false]))
+            .collect();
+        let confine = |damaged: bool| {
+            let core = if damaged { 9_613 } else { 9_614 };
+            let (db, _, crdt) = open_as(Some(quil_forest::StoreRole::Worker(core)));
+            let inner = db.inner();
+            let location = |app: Address, key: u8| Location {
+                app_address: app,
+                data_address: [key; 32],
+            };
+            for app in [APP, OTHER] {
+                for key in [1, 2, 129, 130] {
+                    crdt.add_vertex(&location(app, key), &[key; 48]).unwrap();
+                }
+            }
+            crdt.commit(1).unwrap();
+            // The removals' trees: a second phase of each application.
+            for app in [APP, OTHER] {
+                for key in [2, 130] {
+                    crdt.remove_vertex(&location(app, key)).unwrap();
+                }
+            }
+            crdt.commit(2).unwrap();
+            evict_outside(&crdt, &served).unwrap();
+            if damaged {
+                let mut watch = quil_forest::storage_health::DamageWatch::once("test pass");
+                assert!(watch.failed(
+                    Some(&inner),
+                    "Corruption: block checksum mismatch",
+                    std::time::Instant::now()
+                ));
+            }
+            let confined = crdt
+                .confine_forest(&served, 1)
+                .expect("a confinement whose deletions committed reports them");
+            let markers = [APP, OTHER].map(|app| {
+                (0..4u8)
+                    .filter(|phase| {
+                        let marker = [b"quil/forest-scope/sweep/v1/".as_slice(), &app, &[*phase]];
+                        inner.get(marker.concat()).unwrap().is_some()
+                    })
+                    .count()
+            });
+            (confined, markers)
+        };
+        let (sound, swept) = confine(false);
+        let (confined, kept) = confine(true);
+        assert!(sound.commits >= 4 && sound.nodes > 0, "{sound:?}");
+        assert_eq!(swept, [0, 0], "a finished sweep drops its marker");
+        let counts = |c: &quil_hypergraph::ForestConfinement| {
+            let records = (c.nodes, c.retained_nodes, c.stale_records, c.key_ranges);
+            (c.commits, records)
+        };
+        assert_eq!(counts(&confined), counts(&sound), "every phase is swept");
+        assert_eq!(kept, [sound.commits / 2; 2], "each sweep keeps its marker");
+        let told = format!("{confined:?}");
+        assert!(
+            told.contains("compaction_failed: Some(") && told.contains("withheld"),
+            "the first compaction's cause: {told}"
+        );
+    }
 }
