@@ -18,7 +18,7 @@
 //! quorum.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use quil_cw_consensus::app_cert::{self, AddedSigners};
@@ -65,7 +65,7 @@ type CommitteeCache = HashMap<(Vec<u8>, u64), Arc<Committee>>;
 const UNION_LOG_EVERY: Duration = Duration::from_secs(300);
 
 /// What the collector's unions did since the last summary.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct UnionCounts {
     copies_merged: u64,
     signers_added: u64,
@@ -136,7 +136,20 @@ impl UnionState {
     fn note(&self, count: impl FnOnce(&mut UnionCounts)) {
         let mut log = self.log.lock().unwrap();
         count(&mut log.counts);
-        let now = Instant::now();
+        Self::log_counts(log, Instant::now());
+    }
+
+    /// The line for what was counted since the last one, if one is due: the
+    /// node's timers call this ([`MessageCollector::report_counts_left_at`]),
+    /// so the last counts are logged after copies stop.
+    pub(super) fn report(&self, now: Instant) {
+        let log = self.log.lock().unwrap();
+        if log.counts != UnionCounts::default() {
+            Self::log_counts(log, now);
+        }
+    }
+
+    fn log_counts(mut log: MutexGuard<'_, UnionLog>, now: Instant) {
         let window = now.duration_since(log.logged);
         if window < UNION_LOG_EVERY {
             return;

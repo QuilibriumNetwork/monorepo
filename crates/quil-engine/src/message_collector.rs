@@ -4331,6 +4331,53 @@ struct OversizeSealLog {
     logged: Option<Instant>,
     held: usize,
     deferred: usize,
+    latest: Option<OversizeSeal>,
+}
+
+/// A held or deferred storage epoch proof over a frame's seal budget, for
+/// the line.
+struct OversizeSeal {
+    held: bool,
+    /// Who delivered it ([`sender_label`]).
+    sender: String,
+    bytes: usize,
+    rank: u64,
+    /// The next GLOBAL frame to finalize as it arrived.
+    frame: u64,
+    reason: &'static str,
+}
+
+impl OversizeSealLog {
+    /// The line for the proofs since the last one, if one is due: the first
+    /// at once, then at most one per [`OVERSIZE_SEAL_LOG_EVERY`].
+    fn report(&mut self, now: Instant) {
+        if self
+            .logged
+            .is_some_and(|at| now.duration_since(at) < OVERSIZE_SEAL_LOG_EVERY)
+        {
+            return;
+        }
+        let Some(latest) = self.latest.take() else {
+            return;
+        };
+        self.logged = Some(now);
+        let held_since = std::mem::take(&mut self.held);
+        let deferred_since = std::mem::take(&mut self.deferred);
+        tracing::warn!(
+            scope = "network",
+            action = if latest.held { "hold" } else { "wait" },
+            sender = %latest.sender,
+            bytes = latest.bytes,
+            rank = latest.rank,
+            frame = latest.frame,
+            reason = latest.reason,
+            held_since,
+            deferred_since,
+            frame_seal_bytes = quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME,
+            max_bytes = SEAL_BYTES_PER_PROPOSAL,
+            "message collector: a storage epoch proof over a frame's seal budget (frame_seal_bytes) arrived; one such proof, up to max_bytes, is held at a time from active provers and one from other senders, each from a sender holding no other, and rides a frame whose other proofs leave room. A deferred one is refused retryably and its sender resends it until its window ends. held_since and deferred_since count such proofs since the previous line. A member's prover keeps each part under frame_seal_bytes: check the sender's release if these recur"
+        );
+    }
 }
 
 /// How often rejected shard-frame submits are logged while they continue.
@@ -4417,9 +4464,9 @@ impl MessageCollector {
     /// Count a rejected shard-frame submit; log the first of a stretch, then
     /// one line per [`REJECT_LOG_EVERY`] with the counts.
     fn note_reject(&self, now: Instant, reject: Reject) {
+        let mut log = self.rejects.lock().unwrap();
         self.rejects_active
             .store(true, std::sync::atomic::Ordering::Release);
-        let mut log = self.rejects.lock().unwrap();
         log.total += 1;
         log.last = now;
         match reject.kind {
@@ -4441,6 +4488,38 @@ impl MessageCollector {
         if logged.is_some_and(|logged| now.duration_since(logged) < REJECT_LOG_EVERY) {
             return;
         }
+        Self::log_rejects(&mut log, now, began);
+    }
+
+    /// Once a line is due, log the rejections since the last, or the end of
+    /// a stretch none joined for a whole [`REJECT_LOG_EVERY`]
+    /// ([`Self::report_counts_left_at`]).
+    fn report_rejects_left(&self, now: Instant) {
+        let mut log = self.rejects.lock().unwrap();
+        let Some((began, logged)) = log.since else {
+            return;
+        };
+        if now.duration_since(logged) < REJECT_LOG_EVERY {
+            return;
+        }
+        if now.duration_since(log.last) < REJECT_LOG_EVERY {
+            Self::log_rejects(&mut log, now, began);
+            return;
+        }
+        let ended = std::mem::replace(&mut *log, RejectLog::new());
+        self.rejects_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        drop(log);
+        tracing::info!(
+            rejected_total = ended.total,
+            rejected_since_last_line = ended.unknown_shard + ended.verification,
+            lasted_secs = ended.last.duration_since(began).as_secs(),
+            "message collector: no shard-frame submit was rejected for a whole interval; none may have arrived"
+        );
+    }
+
+    /// Log the rejections since the last line of the stretch that `began`.
+    fn log_rejects(log: &mut RejectLog, now: Instant, began: Instant) {
         log.since = Some((began, now));
         let total = log.total;
         let (unknown_shard, verification, distinct, latest) = log.take_window();
@@ -4523,14 +4602,56 @@ struct CarriedEvictLog {
     totals: usize,
     verified: usize,
     bundles: Vec<String>,
+    /// The rank that last evicted any.
+    rank: u64,
     logged: Option<Instant>,
 }
 
-/// A stretch of refusals for a full rank buffer, for [`RankFullLog::refuse`].
+impl CarriedEvictLog {
+    /// The line for the records evicted since the last one, if one is due:
+    /// the first at once, then at most one per [`RANK_FULL_LOG_EVERY`].
+    fn report(&mut self, now: Instant) {
+        if self.messages == 0
+            || self
+                .logged
+                .is_some_and(|at| now.duration_since(at) < RANK_FULL_LOG_EVERY)
+        {
+            return;
+        }
+        tracing::warn!(
+            scope = "local",
+            action = "evict",
+            rank = self.rank,
+            evicted = self.messages,
+            evicted_bytes = self.bytes,
+            relays = self.relays,
+            over_total = self.totals,
+            verified = self.verified,
+            bundles = %self.bundles.join(","),
+            relay_max_messages = CARRIED_MESSAGES_PER_RELAY,
+            relay_max_bytes = CARRIED_BYTES_PER_RELAY,
+            rank_max_messages = CARRIED_MESSAGES_PER_RANK,
+            rank_max_bytes = CARRIED_BYTES_PER_RANK,
+            "message collector: carried bundles past their relay's carried share or their rank's carried \
+             total left the mempool, unverified ones first; peers relayed more routed or held bundles than \
+             this node carries: if it repeats, check which peers relay confidential bundles; a verified \
+             bundle, named here, may need resubmitting"
+        );
+        *self = CarriedEvictLog {
+            logged: Some(now),
+            ..CarriedEvictLog::default()
+        };
+    }
+}
+
+/// A stretch of refusals for a full rank buffer
+/// ([`MessageCollector::note_rank_full`]).
 struct RankFullLog {
     outage: crate::outage::Outage,
     /// Refusals since the last line.
     unreported: u64,
+    /// When the last refusal was, and the buffer it found full.
+    latest: Option<(Instant, RankFullState)>,
 }
 
 impl RankFullLog {
@@ -4538,7 +4659,29 @@ impl RankFullLog {
         Self {
             outage: crate::outage::Outage::begin_after_repeating(1, RANK_FULL_LOG_EVERY),
             unreported: 0,
+            latest: None,
         }
+    }
+
+    /// Log the refusals since the last line, `secs` into the stretch.
+    fn log(&mut self, secs: u64) {
+        let Some((_, state)) = &self.latest else {
+            return;
+        };
+        let refused = std::mem::take(&mut self.unreported);
+        tracing::warn!(
+            scope = "local",
+            action = "wait",
+            rank = state.rank,
+            refused,
+            for_secs = secs,
+            pending = state.pending,
+            pending_bytes = state.pending_bytes,
+            max_messages = MAX_MESSAGES_PER_RANK,
+            max_bytes = MAX_BYTES_PER_RANK,
+            ranks_held = state.ranks_held,
+            "message collector: refusing submits, rank buffer full (per-rank count/byte cap reached); `refused` counts refusals since the previous line; ends when the rank advances or the buffer is pruned"
+        );
     }
 }
 
@@ -4687,6 +4830,10 @@ struct ShareFullLog {
     since: Option<Instant>,
     total: u64,
     last_refusal: Option<Instant>,
+    /// Its rank.
+    last_rank: u64,
+    /// What it found, if no line has counted it.
+    latest: Option<ShareFullState>,
     /// When the last line was logged.
     logged: Option<Instant>,
 }
@@ -4695,6 +4842,7 @@ impl ShareFullLog {
     /// The refusals since the last line, cleared.
     fn take_counts(&mut self) -> ShareCounts {
         self.first = None;
+        self.latest = None;
         ShareCounts {
             unreserved: std::mem::take(&mut self.unreserved),
             capacity: std::mem::take(&mut self.capacity),
@@ -4819,6 +4967,8 @@ struct SenderFullLog {
     unreported: u64,
     /// The last refused sender, as the line names it.
     latest: String,
+    /// The rank it was refused at.
+    rank: u64,
     /// When the last refusal was.
     refused: Option<Instant>,
 }
@@ -4829,7 +4979,39 @@ impl SenderFullLog {
             outage: crate::outage::Outage::begin_after_repeating(1, RANK_FULL_LOG_EVERY),
             unreported: 0,
             latest: String::new(),
+            rank: 0,
             refused: None,
+        }
+    }
+
+    /// Log the refusals since the last line, `secs` into the stretch.
+    fn log(&mut self, secs: u64) {
+        tracing::warn!(
+            scope = "network",
+            action = "wait",
+            rank = self.rank,
+            refused = std::mem::take(&mut self.unreported),
+            for_secs = secs,
+            latest_sender = %self.latest,
+            sender_max_messages = SENDER_MESSAGES_PER_RANK,
+            sender_max_bytes = SENDER_BYTES_PER_RANK,
+            "message collector: refusing a connected peer's bundles over its share of the rank, so one peer cannot fill the shard's mempool; refused counts them since the previous line and latest_sender names the last peer refused. A peer relaying this much floods the shard or relays a node that does. Nothing to do: every other peer's bundles are still taken; gossip delivers a bundle once, so one refused here is lost to this node's mempool, while other nodes may still hold and propose it. Ends a minute after the last refusal"
+        );
+    }
+
+    /// End the stretch at `now` and log it, as seen at `rank`.
+    fn end(&mut self, now: Instant, rank: u64) {
+        use crate::outage::OutageEvent;
+        let unreported = std::mem::take(&mut self.unreported);
+        if let Some(OutageEvent::Ended { secs, failures }) = self.outage.observe(now, true) {
+            tracing::info!(
+                rank,
+                refused_total = failures,
+                refused_since_last_line = unreported,
+                lasted_secs = secs,
+                latest_sender = %self.latest,
+                "message collector: accepting every peer's bundles within its share of the rank again"
+            );
         }
     }
 }
@@ -4973,35 +5155,8 @@ impl MessageCollector {
         log.verified += evicted.verified;
         log.bundles.extend(evicted.bundles);
         log.bundles.truncate(CARRIED_EVICT_NAMED);
-        if log
-            .logged
-            .is_some_and(|at| now.duration_since(at) < RANK_FULL_LOG_EVERY)
-        {
-            return;
-        }
-        tracing::warn!(
-            scope = "local",
-            action = "evict",
-            rank,
-            evicted = log.messages,
-            evicted_bytes = log.bytes,
-            relays = log.relays,
-            over_total = log.totals,
-            verified = log.verified,
-            bundles = %log.bundles.join(","),
-            relay_max_messages = CARRIED_MESSAGES_PER_RELAY,
-            relay_max_bytes = CARRIED_BYTES_PER_RELAY,
-            rank_max_messages = CARRIED_MESSAGES_PER_RANK,
-            rank_max_bytes = CARRIED_BYTES_PER_RANK,
-            "message collector: carried bundles past their relay's carried share or their rank's carried \
-             total left the mempool, unverified ones first; peers relayed more routed or held bundles than \
-             this node carries: if it repeats, check which peers relay confidential bundles; a verified \
-             bundle, named here, may need resubmitting"
-        );
-        *log = CarriedEvictLog {
-            logged: Some(now),
-            ..CarriedEvictLog::default()
-        };
+        log.rank = rank;
+        log.report(now);
     }
 
     /// Count a submit refused for a full rank buffer; log the first of a
@@ -5012,25 +5167,41 @@ impl MessageCollector {
             .store(true, std::sync::atomic::Ordering::Release);
         let mut log = self.rank_full.lock().unwrap();
         log.unreported += 1;
-        let (secs, refused) = match log.outage.observe(now, false) {
-            Some(OutageEvent::Began) => (0, log.unreported),
-            Some(OutageEvent::Continues { secs, .. }) => (secs, log.unreported),
-            _ => return,
+        log.latest = Some((now, state));
+        match log.outage.observe(now, false) {
+            Some(OutageEvent::Began) => log.log(0),
+            Some(OutageEvent::Continues { secs, .. }) => log.log(secs),
+            _ => {}
+        }
+    }
+
+    /// Once a line is due, log the full rank refusals since the last, or
+    /// the end of a stretch none joined for a whole [`RANK_FULL_LOG_EVERY`]
+    /// ([`Self::report_counts_left_at`]). `rank_full_active` stays set: the
+    /// next accepted submit clears it and finds no stretch open.
+    fn report_rank_full_left(&self, now: Instant) {
+        use crate::outage::OutageEvent;
+        let mut log = self.rank_full.lock().unwrap();
+        let Some(OutageEvent::Continues { secs, .. }) = log.outage.repeat(now) else {
+            return;
         };
-        log.unreported = 0;
-        tracing::warn!(
-            scope = "local",
-            action = "wait",
-            rank = state.rank,
-            refused,
-            for_secs = secs,
-            pending = state.pending,
-            pending_bytes = state.pending_bytes,
-            max_messages = MAX_MESSAGES_PER_RANK,
-            max_bytes = MAX_BYTES_PER_RANK,
-            ranks_held = state.ranks_held,
-            "message collector: refusing submits, rank buffer full (per-rank count/byte cap reached); `refused` counts refusals since the previous line; ends when the rank advances or the buffer is pruned"
-        );
+        let Some((at, rank)) = log.latest.as_ref().map(|(at, state)| (*at, state.rank)) else {
+            return;
+        };
+        if now.duration_since(at) < RANK_FULL_LOG_EVERY {
+            log.log(secs);
+            return;
+        }
+        let unreported = std::mem::take(&mut log.unreported);
+        if let Some(OutageEvent::Ended { secs, failures }) = log.outage.observe(at, true) {
+            tracing::info!(
+                rank,
+                refused_total = failures,
+                refused_since_last_line = unreported,
+                lasted_secs = secs,
+                "message collector: refusals for a full rank buffer ended, none for a whole interval; none may have been submitted"
+            );
+        }
     }
 
     /// Log a storage epoch proof over a frame's seal budget held (`held`) or
@@ -5045,39 +5216,22 @@ impl MessageCollector {
         rank: u64,
         reason: &'static str,
     ) {
-        let (held_since, deferred_since) = {
-            let mut log = self.oversize_seals.lock().unwrap();
-            if held {
-                log.held += 1;
-            } else {
-                log.deferred += 1;
-            }
-            if log
-                .logged
-                .is_some_and(|at| now.duration_since(at) < OVERSIZE_SEAL_LOG_EVERY)
-            {
-                return;
-            }
-            log.logged = Some(now);
-            (
-                std::mem::take(&mut log.held),
-                std::mem::take(&mut log.deferred),
-            )
-        };
-        tracing::warn!(
-            scope = "network",
-            action = if held { "hold" } else { "wait" },
-            sender = %sender_label(sender),
+        let latest = OversizeSeal {
+            held,
+            sender: sender_label(sender),
             bytes,
             rank,
-            frame = self.next_seal_frame(),
+            frame: self.next_seal_frame(),
             reason,
-            held_since,
-            deferred_since,
-            frame_seal_bytes = quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME,
-            max_bytes = SEAL_BYTES_PER_PROPOSAL,
-            "message collector: a storage epoch proof over a frame's seal budget (frame_seal_bytes) arrived; one such proof, up to max_bytes, is held at a time from active provers and one from other senders, each from a sender holding no other, and rides a frame whose other proofs leave room. A deferred one is refused retryably and its sender resends it until its window ends. held_since and deferred_since count such proofs since the previous line. A member's prover keeps each part under frame_seal_bytes: check the sender's release if these recur"
-        );
+        };
+        let mut log = self.oversize_seals.lock().unwrap();
+        if held {
+            log.held += 1;
+        } else {
+            log.deferred += 1;
+        }
+        log.latest = Some(latest);
+        log.report(now);
     }
 
     /// Count a submit refused over a class share of a rank; log the first of
@@ -5122,12 +5276,52 @@ impl MessageCollector {
         log.refusing = true;
         log.total += 1;
         log.last_refusal = Some(now);
-        let since = *log.since.get_or_insert(now);
+        log.last_rank = state.rank;
+        log.since.get_or_insert(now);
+        if !log.line_due(now) {
+            log.latest = Some(state);
+            return;
+        }
+        Self::log_share_full(&mut log, now, state, detail());
+    }
+
+    /// Once a line is due, log the refusals over class shares since the
+    /// last, or the end of an episode none joined for a whole
+    /// [`RANK_FULL_LOG_EVERY`] ([`Self::report_counts_left_at`]). The
+    /// buffers' lock comes before the log's, as on submit.
+    fn report_share_full_left(&self, now: Instant) {
+        let buffers = self.buffers.read().unwrap();
+        let mut log = self.share_full.lock().unwrap();
         if !log.line_due(now) {
             return;
         }
+        if log.quiet(now) {
+            self.share_full_active
+                .store(false, std::sync::atomic::Ordering::Release);
+            let (rank, end) = (log.last_rank, log.end());
+            log.logged = Some(now);
+            Self::log_share_full_end(rank, end);
+        } else if let Some(state) = log.latest.take() {
+            let detail = ShareFullDetail {
+                seat: String::new(),
+                refused_held: Self::refused_held(&buffers),
+            };
+            Self::log_share_full(&mut log, now, state, detail);
+        }
+    }
+
+    /// Log the refusals over class shares since the last line, the latest
+    /// as `state` and `detail` describe it.
+    fn log_share_full(
+        log: &mut ShareFullLog,
+        now: Instant,
+        state: ShareFullState,
+        detail: ShareFullDetail,
+    ) {
         log.logged = Some(now);
-        let secs = now.saturating_duration_since(since).as_secs();
+        let secs = log
+            .since
+            .map_or(0, |since| now.saturating_duration_since(since).as_secs());
         let (first_rank, first_share, first_fill) =
             log.first.unwrap_or((state.rank, state.share, state.fill));
         let ShareCounts {
@@ -5154,7 +5348,7 @@ impl MessageCollector {
         let ShareFullDetail {
             seat: latest_seat,
             refused_held: (refused_held_pending, refused_held_bytes),
-        } = detail();
+        } = detail;
         let latest_share = share_label(state.share);
         macro_rules! share_full_line {
             ($level:ident) => {
@@ -5220,7 +5414,7 @@ impl MessageCollector {
                     first_share = share_label(first_share),
                     first_rank_fill = %first_fill,
                     latest_member = %state.member.map(hex::encode).unwrap_or_default(),
-                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused, other_capacity_refused and member_refused are persistent-sector capacity messages over the rank's share, over its half for senders that are no known active prover (other_capacity_bytes, at most other_capacity_max_bytes) or over one sender's share (latest_capacity_sender names the last refused, holding member_pending of member_bytes, at most member_max_bytes; latest_member is the member its message names, which nothing verified), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), seal_kept_refused those that would fit but the room is kept for a refused proof due no later, other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others), unverified_refused shard frame headers over the rank's share of those held unverified (unverified_pending of unverified_bytes, at most unverified_max or unverified_max_bytes: held while the verifier is busy, cannot judge them yet or is not installed), unverified_sender_refused those over one sender's share of it (latest_unverified_sender names the last, holding unverified_sender_pending of unverified_sender_bytes, at most unverified_sender_max or unverified_sender_max_bytes; check that sender if one name repeats, and this node's verifier if unverified_pending stays near its bound); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal refused for good, sent again since: they give way to any other; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_capacity_sender's release; many senders in turn under other_capacity_refused are identities that are no prover, and provers keep the other half. Ends once a whole interval passes without a refusal"
+                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused, other_capacity_refused and member_refused are persistent-sector capacity messages over the rank's share, over its half for senders that are no known active prover (other_capacity_bytes, at most other_capacity_max_bytes) or over one sender's share (latest_capacity_sender names the last refused, holding member_pending of member_bytes, at most member_max_bytes; latest_member is the member its message names, which nothing verified), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), seal_kept_refused those that would fit but the room is kept for a refused proof due no later, other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others), unverified_refused shard frame headers over the rank's share of those held unverified (unverified_pending of unverified_bytes, at most unverified_max or unverified_max_bytes: held while the verifier is busy, cannot judge them yet or is not installed), unverified_sender_refused those over one sender's share of it (latest_unverified_sender names the last, holding unverified_sender_pending of unverified_sender_bytes, at most unverified_sender_max or unverified_sender_max_bytes; check that sender if one name repeats, and this node's verifier if unverified_pending stays near its bound); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part; empty on a line the node's timer logs after the last refusal); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal refused for good, sent again since: they give way to any other; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_capacity_sender's release; many senders in turn under other_capacity_refused are identities that are no prover, and provers keep the other half. Ends once a whole interval passes without a refusal"
                 )
             };
         }
@@ -5240,33 +5434,36 @@ impl MessageCollector {
         let mut log = self.sender_full.lock().unwrap();
         log.unreported += 1;
         log.refused = Some(now);
-        log.latest = match sender {
-            Sender::Local => "local".to_string(),
-            Sender::Unidentified => "unidentified".to_string(),
-            Sender::Peer(peer) => hex::encode(peer),
+        log.latest = sender_label(sender);
+        log.rank = rank;
+        match log.outage.observe(now, false) {
+            Some(OutageEvent::Began) => log.log(0),
+            Some(OutageEvent::Continues { secs, .. }) => log.log(secs),
+            _ => {}
+        }
+    }
+
+    /// Once a line is due, log the refusals over senders' shares since the
+    /// last, or the end of a stretch none joined for a whole
+    /// [`RANK_FULL_LOG_EVERY`] ([`Self::report_counts_left_at`]).
+    /// `sender_full_active` stays set: the next bundle accepted clears it
+    /// and finds no stretch open.
+    fn report_sender_full_left(&self, now: Instant) {
+        use crate::outage::OutageEvent;
+        let mut log = self.sender_full.lock().unwrap();
+        let Some(OutageEvent::Continues { secs, .. }) = log.outage.repeat(now) else {
+            return;
         };
-        let secs = match log.outage.observe(now, false) {
-            Some(OutageEvent::Began) => 0,
-            Some(OutageEvent::Continues { secs, .. }) => secs,
-            _ => return,
-        };
-        tracing::warn!(
-            scope = "network",
-            action = "wait",
-            rank,
-            refused = std::mem::take(&mut log.unreported),
-            for_secs = secs,
-            latest_sender = %log.latest,
-            sender_max_messages = SENDER_MESSAGES_PER_RANK,
-            sender_max_bytes = SENDER_BYTES_PER_RANK,
-            "message collector: refusing a connected peer's bundles over its share of the rank, so one peer cannot fill the shard's mempool; refused counts them since the previous line and latest_sender names the last peer refused. A peer relaying this much floods the shard or relays a node that does. Nothing to do: every other peer's bundles are still taken; gossip delivers a bundle once, so one refused here is lost to this node's mempool, while other nodes may still hold and propose it. Ends a minute after the last refusal"
-        );
+        let rank = log.rank;
+        match log.refused {
+            Some(at) if now.duration_since(at) >= RANK_FULL_LOG_EVERY => log.end(now, rank),
+            _ => log.log(secs),
+        }
     }
 
     /// Log the end of a stretch of refusals over senders' shares, once a
     /// minute passed without one.
     fn note_sender_accepting(&self, now: Instant, rank: u64) {
-        use crate::outage::OutageEvent;
         if !self
             .sender_full_active
             .load(std::sync::atomic::Ordering::Acquire)
@@ -5282,17 +5479,7 @@ impl MessageCollector {
         }
         self.sender_full_active
             .store(false, std::sync::atomic::Ordering::Release);
-        let unreported = std::mem::take(&mut log.unreported);
-        if let Some(OutageEvent::Ended { secs, failures }) = log.outage.observe(now, true) {
-            tracing::info!(
-                rank,
-                refused_total = failures,
-                refused_since_last_line = unreported,
-                lasted_secs = secs,
-                latest_sender = %log.latest,
-                "message collector: accepting every peer's bundles within its share of the rank again"
-            );
-        }
+        log.end(now, rank);
     }
 
     /// Note a submit accepted within class shares; log the end of an episode
@@ -8048,9 +8235,16 @@ impl MessageCollector {
         }
     }
 
-    /// Log what the bounded refusal lines still count, if a line is due:
-    /// shields refused ([`ShieldClaims`]) and storage epoch proofs refused
-    /// past their window ([`LateSeals`]). Nothing else would once refusals
+    /// Log what the bounded refusal and drop lines still count, each at most
+    /// once per its own interval, and end each stretch of refusals none
+    /// joined for a whole interval: shields refused ([`ShieldClaims`]),
+    /// storage epoch proofs refused past their window ([`LateSeals`]),
+    /// dropped ([`SealDropLog`]) or over a frame's seal budget
+    /// ([`OversizeSealLog`]), submits refused for a full rank
+    /// ([`RankFullLog`]), a class share ([`ShareFullLog`]) or a sender's
+    /// share ([`SenderFullLog`]), carried records evicted
+    /// ([`CarriedEvictLog`]), shard frames rejected ([`RejectLog`]) and the
+    /// unions' counts ([`cert_union`]). Nothing else would once refusals
     /// stop: a shard engine's cleanup timer calls this for its collector,
     /// and the master's counts-left timer, at its own clock
     /// ([`Self::report_counts_left_at`]), for the GLOBAL one, so a GLOBAL
@@ -8060,9 +8254,19 @@ impl MessageCollector {
     }
 
     /// [`Self::report_counts_left`] at `now`. Returns the late proofs'
-    /// counts logged, as [`LateSeals::report`] does.
+    /// counts logged, as [`LateSeals::report`] does. Each log's lock is taken
+    /// alone, but for the share-full one, taken after the buffers' as on
+    /// submit: call it with no lock of the collector held.
     pub fn report_counts_left_at(&self, now: Instant) -> Option<(u64, u64)> {
         self.shield_claims.lock().unwrap().report(now);
+        self.note_seal_drops(now, SealDrops::default());
+        self.oversize_seals.lock().unwrap().report(now);
+        self.carried_evicted.lock().unwrap().report(now);
+        self.report_rank_full_left(now);
+        self.report_sender_full_left(now);
+        self.report_share_full_left(now);
+        self.report_rejects_left(now);
+        self.union.report(now);
         self.late_seals.lock().unwrap().report(now)
     }
 

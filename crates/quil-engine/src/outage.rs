@@ -110,6 +110,21 @@ impl Outage {
             }
         }
     }
+
+    /// The repeat due at `now`, for a caller's timer once attempts stopped:
+    /// [`OutageEvent::Continues`] if the last line is a whole interval old,
+    /// counting no attempt.
+    pub fn repeat(&mut self, now: Instant) -> Option<OutageEvent> {
+        let f = self.failing.as_mut().filter(|f| f.began)?;
+        if now.duration_since(f.logged) < self.log_every {
+            return None;
+        }
+        f.logged = now;
+        Some(OutageEvent::Continues {
+            secs: now.duration_since(f.since).as_secs(),
+            failures: f.failures,
+        })
+    }
 }
 
 /// Captures a test's log lines, to check what an operator would see.
@@ -194,6 +209,35 @@ mod tests {
         );
         assert_eq!(outage.observe(at(915), true), None);
         assert_eq!(outage.observe(at(920), false), Some(OutageEvent::Began));
+    }
+
+    /// A timer repeats a begun outage at its interval without counting an
+    /// attempt, and nothing before it begins or after it ends.
+    #[test]
+    fn a_timer_repeats_an_outage_without_an_attempt() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut outage = Outage::begin_after(2);
+        assert_eq!(outage.observe(at(0), false), None);
+        assert_eq!(outage.repeat(at(700)), None);
+        assert_eq!(outage.observe(at(700), false), Some(OutageEvent::Began));
+        assert_eq!(outage.repeat(at(1299)), None);
+        assert_eq!(
+            outage.repeat(at(1300)),
+            Some(OutageEvent::Continues {
+                secs: 1300,
+                failures: 2
+            })
+        );
+        assert_eq!(outage.observe(at(1310), false), None);
+        assert_eq!(
+            outage.observe(at(1320), true),
+            Some(OutageEvent::Ended {
+                secs: 1320,
+                failures: 3
+            })
+        );
+        assert_eq!(outage.repeat(at(9000)), None);
     }
 
     /// With a threshold, a shorter failure streak logs nothing, not even an
