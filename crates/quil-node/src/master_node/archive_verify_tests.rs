@@ -8,34 +8,82 @@
 //! two minutes each) this way from GLOBAL frame 945,000 (2026-10-28). Only
 //! APIs of the release base are used: a frame admitted before GLOBAL
 //! sequences it must be materialized, under the ingest, without verifying a
-//! proof there. The worker is a stub that sleeps before its verdict.
+//! proof there. The worker is a stub that sleeps before its verdict. The
+//! frames are anchored where mainnet takes batch shields ([`ANCHOR`]): a
+//! frame anchored below refuses the shield before its proof, so nothing here
+//! would verify one.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quil_engine::archive_ingest::ArchiveAppShardIngest;
 use quil_types::proto::global::{
-    message_request::Request, AppShardFrame, FrameHeader, MessageBundle, MessageRequest,
+    message_request::Request, AppShardFrame, FrameHeader, GlobalFrame, GlobalFrameHeader,
+    MessageBundle, MessageRequest,
 };
+use quil_types::store::ClockStore;
 
-/// How long the stub worker takes per proof.
+/// How long the slow worker takes per proof.
 const VERIFY: Duration = Duration::from_secs(2);
 
-/// A worker that reads its request, sleeps [`VERIFY`] and rejects the proof
-/// (a cached verdict either way).
-fn stub_worker(directory: &std::path::Path) -> std::path::PathBuf {
-    let path = directory.join("slow-amount-worker");
+/// The GLOBAL frame every application frame here is anchored at: the first
+/// that takes a batch shield.
+const ANCHOR: u64 = quil_execution::token_intrinsic::global_commit::MAINNET_BATCH_SHIELD_FRAME;
+
+/// A worker that reads its request, sleeps `delay`, counts its run in
+/// `directory/runs` (one line each) and rejects the proof (a cached verdict
+/// either way), and that file.
+fn stub_worker(
+    directory: &std::path::Path,
+    delay: Duration,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let runs = directory.join("runs");
+    let path = directory.join("stub-worker");
     std::fs::write(
         &path,
         format!(
-            "#!/bin/sh\ncat >/dev/null\nsleep {}\nexit 81\n",
-            VERIFY.as_secs()
+            "#!/bin/sh\ncat >/dev/null\nsleep {}\necho run >> {}\nexit 81\n",
+            delay.as_secs(),
+            runs.display()
         ),
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    path
+    (path, runs)
+}
+
+/// How many times the [`stub_worker`] writing `runs` ran.
+fn worker_runs(runs: &std::path::Path) -> usize {
+    std::fs::read_to_string(runs).map_or(0, |text| text.lines().count())
+}
+
+/// Activate batch shields at [`ANCHOR`] for the whole process, as the proofs
+/// verify on threads of the ingest's own, and a clock store holding that
+/// GLOBAL frame, whose world size prices the frames anchored at it.
+fn activated_clock() -> Arc<dyn ClockStore> {
+    use quil_execution::token_intrinsic::global_commit;
+    assert_eq!(
+        global_commit::init_batch_shield_frame(0),
+        ANCHOR,
+        "setup: this process already runs with another activation frame"
+    );
+    let clock = quil_store::testing::InMemoryClockStore::new();
+    let txn = clock.new_transaction(false).unwrap();
+    clock
+        .put_global_clock_frame(
+            &GlobalFrame {
+                header: Some(GlobalFrameHeader {
+                    frame_number: ANCHOR,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            txn.as_ref(),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    Arc::new(clock)
 }
 
 /// The Ed448 key whose legacy coins the shields here spend, and another.
@@ -174,13 +222,14 @@ fn coinless_transfer(image: u8) -> Vec<u8> {
     .unwrap()
 }
 
-/// App frame `number` of `application` carrying each operation in its own
-/// bundle.
+/// App frame `number` of `application`, anchored at [`ANCHOR`], carrying
+/// each operation in its own bundle.
 fn frame_with(application: &[u8], number: u64, operations: &[Vec<u8>]) -> AppShardFrame {
     AppShardFrame {
         header: Some(FrameHeader {
             address: application.to_vec(),
             frame_number: number,
+            global_frame_number: ANCHOR,
             ..Default::default()
         }),
         requests: operations
@@ -216,7 +265,8 @@ fn frame_with_shield(
     )
 }
 
-/// An archive's ingest verifying with `worker`, and its store.
+/// An archive's ingest verifying with `worker`, and its store, where batch
+/// shields are active ([`activated_clock`]).
 fn archive_ingest(
     worker: std::path::PathBuf,
 ) -> (ArchiveAppShardIngest, Arc<quil_hypergraph::HypergraphCrdt>) {
@@ -227,6 +277,7 @@ fn archive_ingest(
         inclusion.clone(),
     ));
     let crypto = quil_execution::testing::NoopExecutionCrypto::new();
+    let clock = activated_clock();
     let worker =
         quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier::new(
             worker,
@@ -239,7 +290,7 @@ fn archive_ingest(
         crypto.key_manager,
         crdt.clone(),
         crypto.circuit_compiler,
-        crypto.clock_store.clone(),
+        clock.clone(),
         Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
         false,
     )
@@ -255,33 +306,10 @@ fn archive_ingest(
         Arc::new(manager),
         inclusion,
         crdt.clone(),
-        crypto.clock_store,
+        clock,
     )
     .sequenced();
     (ingest, crdt)
-}
-
-/// A worker that counts its runs in `directory/runs` (one line each) and
-/// rejects every proof at once, and that file.
-fn counting_worker(directory: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let runs = directory.join("runs");
-    let path = directory.join("counting-worker");
-    std::fs::write(
-        &path,
-        format!(
-            "#!/bin/sh\ncat >/dev/null\necho run >> {}\nexit 81\n",
-            runs.display()
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    (path, runs)
-}
-
-/// How many times the [`counting_worker`] writing `runs` ran.
-fn worker_runs(runs: &std::path::Path) -> usize {
-    std::fs::read_to_string(runs).map_or(0, |text| text.lines().count())
 }
 
 /// A frame admitted ahead of the GLOBAL frame that sequences it is later
@@ -292,7 +320,8 @@ fn worker_runs(runs: &std::path::Path) -> usize {
 fn materializing_an_admitted_frame_does_not_verify_proofs_under_the_ingest() {
     let directory = tempfile::tempdir().unwrap();
     let application = quil_execution::domains::QUIL_TOKEN.to_vec();
-    let (mut ingest, store) = archive_ingest(stub_worker(directory.path()));
+    let (worker, runs) = stub_worker(directory.path(), VERIFY);
+    let (mut ingest, store) = archive_ingest(worker);
     // Admitted (as the gap fetch and gossip admit a verified frame), not
     // yet sequenced by GLOBAL.
     ingest.admit_verified(frame_with_shield(&store, &application, 1), true);
@@ -300,16 +329,25 @@ fn materializing_an_admitted_frame_does_not_verify_proofs_under_the_ingest() {
     // GLOBAL carries its header a while later.
     std::thread::sleep(VERIFY * 3);
     let start = Instant::now();
-    let held = {
+    let (reached, held) = {
         let mut guard = ingest.lock().unwrap();
-        let _ = guard.materialize_through(&application, 1);
-        start.elapsed()
+        let reached = guard.materialize_through(&application, 1);
+        (reached, start.elapsed())
     };
+    assert!(
+        matches!(reached, Ok(true)),
+        "setup: the frame did not materialize: {reached:?}"
+    );
     assert!(
         held < VERIFY / 2,
         "the archive ingest was held {held:?} while GLOBAL materialization verified a \
          confidential proof ({VERIFY:?} per proof): gossip ingest and the gap fetch wait \
          behind it"
+    );
+    assert_eq!(
+        worker_runs(&runs),
+        1,
+        "setup: the shield's proof was not verified once, so nothing was held or spared"
     );
 }
 
@@ -323,7 +361,8 @@ fn materializing_an_admitted_frame_does_not_verify_proofs_under_the_ingest() {
 fn a_global_proposal_holds_a_shard_until_its_shield_verified_on_this_archive() {
     let directory = tempfile::tempdir().unwrap();
     let application = quil_execution::domains::QUIL_TOKEN.to_vec();
-    let (mut ingest, store) = archive_ingest(stub_worker(directory.path()));
+    let (worker, _) = stub_worker(directory.path(), VERIFY);
+    let (mut ingest, store) = archive_ingest(worker);
     let start = Instant::now();
     ingest.admit_verified(frame_with_shield(&store, &application, 1), true);
     let settlement = ingest.proof_prewarm().unwrap().settlement();
@@ -364,7 +403,7 @@ fn a_global_proposal_holds_a_shard_until_its_shield_verified_on_this_archive() {
 fn an_archive_never_verifies_a_shield_its_execution_refuses_before_the_proof() {
     let directory = tempfile::tempdir().unwrap();
     let application = quil_execution::domains::QUIL_TOKEN.to_vec();
-    let (worker, runs) = counting_worker(directory.path());
+    let (worker, runs) = stub_worker(directory.path(), Duration::ZERO);
     let (mut ingest, store) = archive_ingest(worker);
     let theirs = legacy_coin(&store, OWNER, 1);
     let refused = [
@@ -376,7 +415,11 @@ fn an_archive_never_verifies_a_shield_its_execution_refuses_before_the_proof() {
     let ingest = Mutex::new(ingest);
     let report =
         quil_engine::archive_preverify::preverify_through(&ingest, 2, &[(application.clone(), 1)]);
-    let _ = ingest.lock().unwrap().materialize_through(&application, 1);
+    let reached = ingest.lock().unwrap().materialize_through(&application, 1);
+    assert!(
+        matches!(reached, Ok(true)),
+        "setup: the frame did not materialize: {reached:?}"
+    );
     let verified = worker_runs(&runs);
     assert_eq!(
         verified, 0,
@@ -398,7 +441,7 @@ fn an_archive_never_verifies_a_shield_its_execution_refuses_before_the_proof() {
 fn the_archive_prepass_verifies_a_transfer_only_the_global_commit_refuses() {
     let directory = tempfile::tempdir().unwrap();
     let application = quil_execution::domains::QUIL_TOKEN.to_vec();
-    let (worker, runs) = counting_worker(directory.path());
+    let (worker, runs) = stub_worker(directory.path(), Duration::ZERO);
     let (mut ingest, store) = archive_ingest(worker);
     let theirs = legacy_coin(&store, OWNER, 1);
     let carried = [
@@ -409,7 +452,11 @@ fn the_archive_prepass_verifies_a_transfer_only_the_global_commit_refuses() {
     let ingest = Mutex::new(ingest);
     let report =
         quil_engine::archive_preverify::preverify_through(&ingest, 2, &[(application.clone(), 1)]);
-    let _ = ingest.lock().unwrap().materialize_through(&application, 1);
+    let reached = ingest.lock().unwrap().materialize_through(&application, 1);
+    assert!(
+        matches!(reached, Ok(true)),
+        "setup: the frame did not materialize: {reached:?}"
+    );
     let verified = worker_runs(&runs);
     assert!(
         verified >= 1,
