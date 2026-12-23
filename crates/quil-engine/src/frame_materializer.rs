@@ -654,6 +654,9 @@ pub struct MaterializeResult {
     pub seat_parts: Vec<quil_types::execution::SeatPartChange>,
     /// The prover lifecycle filters the frame's bundles carried.
     pub prover_ops: crate::prover_op_tally::ProverOpTally,
+    /// Its storage epoch proofs by outcome; `None` for a proposal's or a
+    /// vote's execution, which nothing logs.
+    pub(crate) proof_outcomes: Option<crate::proof_outcome_tally::ProofOutcomeTally>,
     /// A publication's execution, recorded once its batch commits; every
     /// other execution is recorded before this result returns.
     pub(crate) execution: Option<crate::execution_summary::PendingExecution>,
@@ -921,6 +924,7 @@ impl FrameMaterializer {
                 skipped_bundles: Vec::new(),
                 seat_parts: Vec::new(),
                 prover_ops: Default::default(),
+                proof_outcomes: None,
                 execution: None,
             });
         }
@@ -947,6 +951,7 @@ impl FrameMaterializer {
                 skipped_bundles: Vec::new(),
                 seat_parts: Vec::new(),
                 prover_ops: Default::default(),
+                proof_outcomes: None,
                 execution: None,
             });
         }
@@ -1102,6 +1107,7 @@ impl FrameMaterializer {
                 skipped_bundles: Vec::new(),
                 seat_parts: Vec::new(),
                 prover_ops: Default::default(),
+                proof_outcomes: None,
                 execution: None,
             });
         }
@@ -1361,8 +1367,10 @@ impl FrameMaterializer {
         let sections = quil_execution::step_timing::collect_for_archive(self.archive_mode);
         let reads = crate::execution_summary::ReadsMark::begin(self.execution_role);
         let mut prover_ops = crate::prover_op_tally::ProverOpTally::default();
-        // Only the publication logs it (below), so only it decodes the proofs.
-        let mut proof_outcomes = (!self.tentative_execution)
+        // Only a frame's own execution logs it, in place below or once its
+        // publication commits, so only that one decodes the proofs.
+        let mut proof_outcomes = (!self.tentative_execution
+            || self.execution_role == crate::execution_summary::ExecutionRole::Publication)
             .then(crate::proof_outcome_tally::ProofOutcomeTally::default);
         let mut execution_tally = crate::execution_summary::ExecutionTally::default();
         let mut record_execution = |raw: &[u8], validate_us: u64, process_us: u64| {
@@ -2219,6 +2227,7 @@ impl FrameMaterializer {
             skipped_bundles,
             seat_parts,
             prover_ops,
+            proof_outcomes,
             execution,
         })
     }
@@ -5080,6 +5089,7 @@ mod tests {
             skipped_bundles: Vec::new(),
             seat_parts: Vec::new(),
             prover_ops: Default::default(),
+            proof_outcomes: None,
             execution: None,
         };
         assert_eq!(r.processed, 5);
