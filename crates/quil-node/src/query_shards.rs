@@ -61,30 +61,21 @@ pub async fn run_query_prover_root(
     Ok(())
 }
 
-/// The archives a shard query asks: `archive_arg`, else the configured
-/// endpoints, else on mainnet the genesis archives' static endpoints. An
+/// The archives a read-only query tool asks: `archive_arg`, else those the
+/// node starts with, the configured ones and, on mainnet, the genesis
+/// archives after them ([`crate::master_node::seed_archive_endpoints`]). An
 /// endpoint whose peer is known (a genesis archive's, a configured one
 /// naming `/p2p/`) is pinned to it in this process, so the dial must reach
 /// that archive.
-fn query_endpoints(archive_arg: &str, configured: &[String], network: u8) -> Vec<String> {
+pub(crate) fn query_endpoints(
+    archive_arg: &str,
+    configured: &[String],
+    network: u8,
+) -> Vec<String> {
     if !archive_arg.is_empty() {
         vec![archive_arg.to_string()]
-    } else if !configured.is_empty() {
-        configured
-            .iter()
-            .filter_map(|ma| {
-                let endpoint = crate::util::multiaddr::archive_multiaddr_to_host_port(ma, network)?;
-                if let Some(peer) = crate::util::multiaddr::archive_multiaddr_peer(ma) {
-                    // A conflicting entry keeps the first pin: its dial fails.
-                    let _ = quil_rpc::archive_client::pin_archive_peer(&endpoint, peer);
-                }
-                Some(endpoint)
-            })
-            .collect()
-    } else if network == 0 {
-        crate::master_node::pin_genesis_archive_endpoints()
     } else {
-        Vec::new()
+        crate::master_node::seed_archive_endpoints(configured, network)
     }
 }
 
