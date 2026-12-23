@@ -3104,6 +3104,31 @@ impl RankBuffer {
             && self.bytes.saturating_add(len) <= MAX_BYTES_PER_RANK
     }
 
+    /// There is room for `message` without another leaving: in the rank and,
+    /// for a carried record, in its relay's carried share
+    /// ([`CARRIED_MESSAGES_PER_RELAY`]) and the rank's carried total
+    /// ([`CARRIED_MESSAGES_PER_RANK`]).
+    fn has_free_room(&self, message: &CollectedMessage) -> bool {
+        let len = message.data.len();
+        let within = |(count, bytes): (usize, usize), max_count: usize, max_bytes: usize| {
+            count < max_count && bytes.saturating_add(len) <= max_bytes
+        };
+        let relay = message.rank_sender.filter(|_| message.carried);
+        self.has_room(len)
+            && relay.is_none_or(|relay| {
+                let share = self.shares.carried.get(&relay).copied();
+                within(
+                    share.unwrap_or_default(),
+                    CARRIED_MESSAGES_PER_RELAY,
+                    CARRIED_BYTES_PER_RELAY,
+                ) && within(
+                    self.shares.carried_total,
+                    CARRIED_MESSAGES_PER_RANK,
+                    CARRIED_BYTES_PER_RANK,
+                )
+            })
+    }
+
     /// Count each proof refused for good that `standing` finds refused no
     /// more as any other.
     fn unrefuse(&mut self, standing: impl Fn(&CollectedMessage) -> bool) {
@@ -6637,17 +6662,21 @@ impl MessageCollector {
             let mut gone: Vec<u64> = buffers.keys().copied().filter(|r| *r < cutoff).collect();
             gone.sort_unstable();
             let mut pruned: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
-            let mut kept: Option<RankBuffer> = None;
-            for m in gone
-                .iter()
-                .filter_map(|r| buffers.remove(r))
-                .flat_map(RankBuffer::into_messages)
-            {
+            let gone: Vec<RankBuffer> = gone.iter().filter_map(|r| buffers.remove(r)).collect();
+            for m in gone.into_iter().flat_map(RankBuffer::into_messages) {
                 // Pending in the GLOBAL proof lane or accepted there: it
-                // keeps its turn, in the oldest rank kept.
+                // keeps its turn, in the oldest rank kept, unless a rank
+                // left holds it already. It takes free room only; without
+                // any it is pruned like the rest.
                 if self.lane_retains(&m.data) {
-                    kept.get_or_insert_with(RankBuffer::new).add(m);
-                    continue;
+                    if buffers.values().any(|buffer| buffer.contains(&m.hash)) {
+                        continue;
+                    }
+                    let into = buffers.entry(cutoff).or_insert_with(RankBuffer::new);
+                    if into.has_free_room(&m) {
+                        into.add(m);
+                        continue;
+                    }
                 }
                 match pruned.entry(m.hash) {
                     std::collections::hash_map::Entry::Occupied(mut held) => {
@@ -6656,12 +6685,6 @@ impl MessageCollector {
                     std::collections::hash_map::Entry::Vacant(slot) => {
                         slot.insert(m);
                     }
-                }
-            }
-            if let Some(kept) = kept {
-                let into = buffers.entry(cutoff).or_insert_with(RankBuffer::new);
-                for m in kept.into_messages() {
-                    into.add(m);
                 }
             }
             aged.extend(pruned.values().map(|m| m.data.clone()));
