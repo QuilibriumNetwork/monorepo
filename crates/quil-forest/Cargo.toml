@@ -5,6 +5,11 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Three-tier authenticated Merkle forest (256 global trees + per-app shard-commitment trees + per-shard state trees) over a battle-tested JMT primitive, RocksDB-backed with per-tree-id namespacing, speculative overlays, and stale-node pruning."
 
+[features]
+# A movable execution clock and a set free space, for the view-lifetime tests
+# of the crates above.
+test-utils = []
+
 [dependencies]
 # Battle-tested Jellyfish Merkle Tree primitive (Aptos-origin, Penumbra fork).
 # One instance per forest tree; hash commits (BLAKE3/SHA-256) instead of KZG.

@@ -186,7 +186,7 @@ impl CoinDelivery {
 }
 
 /// The fields of a GLOBAL delivery record, exactly as the commit writes them.
-fn record_fields(
+pub(crate) fn record_fields(
     kind: &str,
     address: &[u8; 32],
     source_frame: u64,

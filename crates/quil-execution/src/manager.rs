@@ -309,7 +309,8 @@ pub struct OperationEstimate {
 
 /// How a pre-verification pass runs: at most `parallelism` operations at once
 /// (default: the worker's slots), each finished one counted into `done`, none
-/// started while `pause` returns true, as `background` work (no finalized
+/// started while `pause` returns true and none at all once `stop` does (what
+/// was not started stays unverified), as `background` work (no finalized
 /// frame waits on it) leaving the first node-wide worker slot free, or as
 /// work a finalized frame waits on (`frame`, told to the worker's memory
 /// admission), and ahead of `executing` (default: a frame not known yet).
@@ -318,6 +319,7 @@ pub struct PreverifyPacing<'a> {
     pub parallelism: Option<usize>,
     pub done: Option<&'a std::sync::atomic::AtomicUsize>,
     pub pause: Option<&'a (dyn Fn() -> bool + Sync)>,
+    pub stop: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub background: bool,
     #[cfg(feature = "confidential-tokens")]
     pub frame: FrameCheck,
@@ -663,16 +665,19 @@ impl ExecutionEngineManager {
     /// anchored at GLOBAL frame `anchor` (`None`: without an anchor): what
     /// execution refuses before the proof from that anchor on (an owner
     /// that is not a canonical identity) is not verified, and what it
-    /// admits there is, whatever GLOBAL frame this node saw since.
+    /// admits there is, whatever GLOBAL frame this node saw since. No
+    /// operation is started once `stop` returns true.
     pub fn preverify_app_frame_bundles(
         &self,
         anchor: Option<u64>,
         bundles: &[(Vec<u8>, Vec<u8>)],
+        stop: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> PreverifyCounts {
         self.preverify_routed(
             bundles,
             &PreverifyPacing {
                 executing: ExecutingFrame::App(anchor),
+                stop,
                 // The frame waits on these lanes as it executes.
                 #[cfg(feature = "confidential-tokens")]
                 frame: FrameCheck::Inline,
@@ -799,6 +804,23 @@ impl ExecutionEngineManager {
                 .and_then(|e| e.as_any())
                 .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
                 .and_then(|token| token.verification_budget())
+        }
+        #[cfg(not(feature = "native-proof"))]
+        None
+    }
+
+    /// How long one proof verification of this manager's worker may run;
+    /// `None` without a worker.
+    pub fn token_wall_timeout(&self) -> Option<std::time::Duration> {
+        #[cfg(feature = "native-proof")]
+        {
+            let engines = self.engines.read().ok()?;
+            let (_, worker) = engines
+                .get("token")
+                .and_then(|e| e.as_any())
+                .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
+                .and_then(TokenExecutionEngine::token_verifier)?;
+            Some(worker.wall_timeout())
         }
         #[cfg(not(feature = "native-proof"))]
         None

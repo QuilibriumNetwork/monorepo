@@ -23,8 +23,8 @@ use commonware_utils::{
 };
 use quil_cw_consensus::{
     adapters::{
-        BlockStore, FrameFinalizer, FrameSink, GlobalProposer, Liveness, ProposalContext, Step,
-        VERIFY_PATIENCE,
+        BlockStore, Deferral, FrameFinalizer, FrameSink, GlobalProposer, Liveness, ProposalContext,
+        Step, VERIFY_PATIENCE,
     },
     engine_host::{build_global_engine, GlobalEngineParams},
     falcon_base::{FalconPrivateKey, FalconPublicKey},
@@ -185,7 +185,7 @@ fn session_refusals_are_named_and_data_proposals_wait_for_their_anchor() {
     let (digest, bytes) = DataProposer.propose(4, fourth.parent).unwrap();
     assert_eq!(
         proposer.verify_or_defer(fourth, digest, Some(bytes.clone())),
-        Err(ANCHOR_WAIT)
+        Err(ANCHOR_WAIT.into())
     );
     inner.waiting.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -257,7 +257,7 @@ fn a_seal_waits_for_a_refreshing_view_to_bring_its_closing_request() {
     // Behind and refreshing: checked again later, not refused.
     assert_eq!(
         proposer.verify_or_defer(ctx, digest, Some(bytes.clone())),
-        Err(CLOSING_REQUEST_WAIT)
+        Err(CLOSING_REQUEST_WAIT.into())
     );
     // Another session's seal is not waited for, and asks nothing of the view.
     let foreign = Seal {
@@ -1498,6 +1498,327 @@ fn a_generation_zero_session_extends_its_certified_legacy_tip() {
     assert!(strict
         .propose_with_context(ProposalContext { epoch: 1, ..ctx })
         .is_none());
+}
+
+/// How long another private execution runs in the tests below: past the 20 s
+/// patience of a turn and of a vote.
+const OTHER_EXECUTION: Duration = Duration::from_secs(25);
+
+/// Whether that execution still runs.
+type Running = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// [`DataProposer`] of a member whose private executor is taken while
+/// `running`; its own checks need the executor when `executes`.
+struct SharedExecutor {
+    running: Running,
+    executes: bool,
+}
+impl GlobalProposer for SharedExecutor {
+    fn propose(&self, view: u64, parent: Digest) -> Option<(Digest, Vec<u8>)> {
+        DataProposer.propose(view, parent)
+    }
+    fn verify(&self, view: u64, parent: Digest, digest: Digest, bytes: Option<Vec<u8>>) -> bool {
+        !(self.executes && (self.running)()) && DataProposer.verify(view, parent, digest, bytes)
+    }
+    fn verify_or_defer(
+        &self,
+        context: ProposalContext,
+        digest: Digest,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<bool, Deferral> {
+        if self.executes && (self.running)() {
+            return Err(Deferral::busy("frame 7 of another parent"));
+        }
+        Ok(self.verify(context.view, context.parent, digest, bytes))
+    }
+    fn still_deferred(&self, _: ProposalContext) -> bool {
+        (self.running)()
+    }
+}
+
+/// Refuses while `running`, then reads `parent`.
+fn read_once_free(running: Running, parent: AuthorizedParent) -> ParentReader {
+    read_after(running, QuilError::PrivateExecutionBusy, parent)
+}
+
+/// Fails with `error` while `running`, then reads `parent`.
+fn read_after(
+    running: Running,
+    error: fn(String) -> QuilError,
+    parent: AuthorizedParent,
+) -> ParentReader {
+    Arc::new(move |_| {
+        if running() {
+            return Err(error("frame 7 of another parent".into()));
+        }
+        Ok(parent.clone())
+    })
+}
+
+/// What a step above `parent` at `view` came to, through the adapter's loops.
+struct Stepped {
+    /// The digest proposed, or the digest voted for.
+    accepted: Option<Digest>,
+    waited: Duration,
+    liveness: Arc<Liveness>,
+}
+
+/// One turn (`vote` is `None`), or one vote on `vote`, of the proposer that
+/// `build` makes, while another private execution runs for
+/// [`OTHER_EXECUTION`].
+fn step_behind_an_execution(
+    view: u64,
+    parent: (u64, Digest),
+    vote: Option<(Digest, Vec<u8>)>,
+    build: impl FnOnce(Running) -> HandoffProposer,
+) -> Stepped {
+    use commonware_consensus::{
+        simplex::types::Context,
+        types::{Epoch, Round, View},
+        Automaton as _,
+    };
+    let leader = FalconPrivateKey::random(commonware_utils::test_rng()).public_key();
+    deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        let clock = context.child("clock");
+        let started = clock.current();
+        let running: Running =
+            Arc::new(move || clock.current().duration_since(started).unwrap() < OTHER_EXECUTION);
+        let liveness = Arc::new(Liveness::default());
+        let proposer = Arc::new(build(running).with_liveness(Some(liveness.clone())));
+        let store = BlockStore::new();
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            proposer,
+            store.clone(),
+        )
+        .with_liveness(Some(liveness.clone()));
+        let step = Context {
+            round: Round::new(Epoch::new(session().0.generation), View::new(view)),
+            leader,
+            parent: (View::new(parent.0), parent.1),
+        };
+        let accepted = match vote {
+            Some((digest, bytes)) => {
+                store.put(digest, bytes);
+                let verdict = automaton.verify(step, digest).await.await;
+                (verdict == Ok(true)).then_some(digest)
+            }
+            None => automaton.propose(step).await.await.ok(),
+        };
+        Stepped {
+            accepted,
+            waited: context.current().duration_since(started).unwrap(),
+            liveness,
+        }
+    })
+}
+
+/// A private checkpoint one frame above the committed tip of a closing
+/// session, and the seal of it that a view selected as its parent.
+fn sealed_private_checkpoint(session: &Session) -> (AuthorizedParent, AuthorizedParent, Seal) {
+    let mut tip = genesis(session);
+    tip.closing_request = Some([8; 32]);
+    let mut data = tip.clone();
+    data.checkpoint.frame += 1;
+    data.checkpoint.view = 5;
+    data.checkpoint.digest = [9; 32];
+    data.checkpoint.state_roots = [[10; 32]; 4];
+    let seal = Seal {
+        request: [8; 32],
+        session: session.id().unwrap(),
+        view: 6,
+        checkpoint: data.checkpoint.clone(),
+    };
+    (tip, data, seal)
+}
+
+/// The proposer of a member asked to extend `seal`, whose checkpoint it reads
+/// privately once the executor is free.
+fn above_the_seal(
+    session: &Session,
+    running: Running,
+    (tip, data, seal): (AuthorizedParent, AuthorizedParent, Seal),
+) -> HandoffProposer {
+    let blocks = BlockStore::new();
+    blocks.seal(Digest(seal.digest()), seal.encode());
+    let committed = Arc::new(Mutex::new(Some(tip)));
+    let checkpoint = read_once_free(running.clone(), data);
+    HandoffProposer::new(
+        Arc::new(SharedExecutor {
+            running,
+            executes: false,
+        }),
+        session.clone(),
+        reader(committed.clone()),
+    )
+    .unwrap()
+    .with_seal_parents(blocks, reader(committed))
+    .with_private_checkpoint_reader(Some(Arc::new(move |context, _| checkpoint(context))))
+}
+
+/// The re-seal of `seal` at `view`.
+fn re_seal(seal: &Seal, view: u64) -> (Digest, Vec<u8>) {
+    let again = Seal {
+        view,
+        checkpoint: Checkpoint {
+            view: seal.view,
+            ..seal.checkpoint.clone()
+        },
+        ..seal.clone()
+    };
+    (Digest(again.digest()), again.encode())
+}
+
+/// Assert that a vote waited for the other execution and was then given, with
+/// nothing counted as refused.
+fn assert_voted_once_free(vote: Stepped, digest: Digest) {
+    assert_eq!(
+        vote.accepted,
+        Some(digest),
+        "a vote behind another private execution was refused after {:?}",
+        vote.waited
+    );
+    assert!(vote.waited >= OTHER_EXECUTION);
+    let decided = vote.liveness.decisions();
+    assert_eq!(decided.accepted, 1);
+    assert!(decided.refused.is_empty());
+}
+
+/// A vote on a re-seal whose private checkpoint waits for another private
+/// execution is given once that ended, however long it took.
+#[test]
+fn a_re_seal_vote_waits_for_another_private_execution() {
+    let (session, _) = session();
+    let parts = sealed_private_checkpoint(&session);
+    let (digest, bytes) = re_seal(&parts.2, 8);
+    let parent = (6, Digest(parts.2.digest()));
+    let vote = step_behind_an_execution(8, parent, Some((digest, bytes)), |running| {
+        above_the_seal(&session, running, parts)
+    });
+    assert_voted_once_free(vote, digest);
+}
+
+/// So is a vote on data whose parent is executed privately.
+#[test]
+fn a_vote_whose_private_parent_waits_for_another_execution_is_given() {
+    let (session, _) = session();
+    let parent = genesis(&session);
+    let above = (0, Digest(parent.checkpoint.digest));
+    let (digest, bytes) = DataProposer.propose(1, above.1).unwrap();
+    let vote = step_behind_an_execution(1, above, Some((digest, bytes)), |running| {
+        HandoffProposer::new(
+            Arc::new(SharedExecutor {
+                running: running.clone(),
+                executes: false,
+            }),
+            session.clone(),
+            reader(Arc::new(Mutex::new(None))),
+        )
+        .unwrap()
+        .with_private_reader(Some(read_once_free(running, parent)))
+    });
+    assert_voted_once_free(vote, digest);
+}
+
+/// So is one whose parent's private execution was stopped: that says nothing
+/// about the parent.
+#[test]
+fn a_vote_whose_parents_execution_was_stopped_is_not_refused() {
+    let (session, _) = session();
+    let parent = genesis(&session);
+    let above = (0, Digest(parent.checkpoint.digest));
+    let (digest, bytes) = DataProposer.propose(1, above.1).unwrap();
+    let vote = step_behind_an_execution(1, above, Some((digest, bytes)), |running| {
+        HandoffProposer::new(
+            Arc::new(SharedExecutor {
+                running: running.clone(),
+                executes: false,
+            }),
+            session.clone(),
+            reader(Arc::new(Mutex::new(None))),
+        )
+        .unwrap()
+        .with_private_reader(Some(read_after(
+            running,
+            QuilError::StorageWorkStopped,
+            parent,
+        )))
+    });
+    assert_voted_once_free(vote, digest);
+}
+
+/// So is a vote whose parent is committed and whose data proposer waits.
+#[test]
+fn a_vote_whose_data_check_waits_for_another_execution_is_given() {
+    let (session, _) = session();
+    let parent = genesis(&session);
+    let above = (0, Digest(parent.checkpoint.digest));
+    let (digest, bytes) = DataProposer.propose(1, above.1).unwrap();
+    let vote = step_behind_an_execution(1, above, Some((digest, bytes)), |running| {
+        HandoffProposer::new(
+            Arc::new(SharedExecutor {
+                running,
+                executes: true,
+            }),
+            session.clone(),
+            reader(Arc::new(Mutex::new(Some(parent)))),
+        )
+        .unwrap()
+    });
+    assert_voted_once_free(vote, digest);
+}
+
+/// A leader whose private parent waits for another private execution keeps its
+/// turn, uncounted toward its parent waits and never given up as behind, and
+/// proposes once that ended: data above data, and a re-seal above a seal.
+#[test]
+fn a_leader_waits_for_another_private_execution_and_then_proposes() {
+    let (session, _) = session();
+    let parent = genesis(&session);
+    let above = (0, Digest(parent.checkpoint.digest));
+    let data = step_behind_an_execution(1, above, None, |running| {
+        // Behind from the private read on: the parent waits come first.
+        let asked = Arc::new(AtomicBool::new(false));
+        let private = read_once_free(running.clone(), parent);
+        let private: ParentReader = {
+            let asked = asked.clone();
+            Arc::new(move |context| {
+                asked.store(true, Ordering::SeqCst);
+                private(context)
+            })
+        };
+        let probe: BehindProbe =
+            Arc::new(move || asked.load(Ordering::SeqCst).then(|| "behind".to_string()));
+        HandoffProposer::new(
+            Arc::new(SharedExecutor {
+                running,
+                executes: false,
+            }),
+            session.clone(),
+            reader(Arc::new(Mutex::new(None))),
+        )
+        .unwrap()
+        .with_private_reader(Some(private))
+        .with_behind_probe(Some(probe))
+    });
+    let parts = sealed_private_checkpoint(&session);
+    let (re_sealed, _) = re_seal(&parts.2, 8);
+    let parent = (6, Digest(parts.2.digest()));
+    let seal = step_behind_an_execution(8, parent, None, |running| {
+        above_the_seal(&session, running, parts)
+    });
+    let built = DataProposer.propose(1, above.1).unwrap().0;
+    for (turn, digest) in [(data, built), (seal, re_sealed)] {
+        assert_eq!(
+            turn.accepted,
+            Some(digest),
+            "a leader behind another private execution lost its turn after {:?}",
+            turn.waited
+        );
+        assert!(turn.waited >= OTHER_EXECUTION);
+        assert_eq!(turn.liveness.take_behind_give_ups().turns, 0);
+        assert!(turn.liveness.decisions().declined.is_empty());
+    }
 }
 
 #[test]

@@ -33,6 +33,7 @@ use quil_types::store::{ClockStore, Transaction};
 
 use crate::consensus_types::GlobalState;
 use crate::consensus_wire::{decode_global_frame, encode_global_frame};
+use crate::cw_app_seams::timed_write;
 use crate::frame_validator::GlobalFrameVerifier;
 
 /// No-op transaction for the non-batched clock-store writes on the consensus
@@ -1159,7 +1160,7 @@ impl GlobalProposer for GlobalSeamProposer {
         context: ProposalContext,
         digest: Digest,
         bytes: Option<Vec<u8>>,
-    ) -> Result<bool, std::time::Duration> {
+    ) -> Result<bool, quil_cw_consensus::adapters::Deferral> {
         let Some(executor) = self.selected_execution.as_ref() else {
             return Ok(self.verify(context.view, context.parent, digest, bytes));
         };
@@ -1167,7 +1168,7 @@ impl GlobalProposer for GlobalSeamProposer {
             return Ok(false);
         }
         if executor.busy() {
-            return Err(self.defer_vote(context.view, Deferral::OwnExecution));
+            return Err(self.defer_vote(context.view, Deferral::OwnExecution).into());
         }
         let Some(bytes) = bytes.filter(|b| b.len() <= executor.max_frame_bytes()) else {
             return Ok(false);
@@ -1189,7 +1190,9 @@ impl GlobalProposer for GlobalSeamProposer {
             return Ok(false);
         }
         if let Some((finalized_view, _)) = self.await_unheld_parent(executor, context) {
-            return Err(self.defer_vote(context.view, Deferral::UnheldParent { finalized_view }));
+            return Err(self
+                .defer_vote(context.view, Deferral::UnheldParent { finalized_view })
+                .into());
         }
         let Some(number) = self.selected_parent_number(context.parent) else {
             return Ok(false);
@@ -1197,17 +1200,19 @@ impl GlobalProposer for GlobalSeamProposer {
         if let Some((published, finalized)) =
             self.await_sequenced_publication(executor, context.view, number)
         {
-            return Err(self.defer_vote(
-                context.view,
-                Deferral::SequencedPublication {
-                    parent: number,
-                    published,
-                    finalized,
-                },
-            ));
+            return Err(self
+                .defer_vote(
+                    context.view,
+                    Deferral::SequencedPublication {
+                        parent: number,
+                        published,
+                        finalized,
+                    },
+                )
+                .into());
         }
         if self.yield_to_publication(executor, context.view, number) {
-            return Err(self.defer_vote(context.view, Deferral::Publication));
+            return Err(self.defer_vote(context.view, Deferral::Publication).into());
         }
         // Vote only for shard headers whose bodies this archive holds, as the
         // leader proposes only those (`unheld_shard_body`): a frame finalized
@@ -1219,15 +1224,17 @@ impl GlobalProposer for GlobalSeamProposer {
         // bodies. Checked after the waits for this node's own publication, so
         // a voter behind on it names that wait.
         if let Some(unheld) = executor.unheld_shard_body(&frame) {
-            return Err(self.defer_vote(
-                context.view,
-                Deferral::ShardBody {
-                    address: &unheld.need.address,
-                    frame: unheld.need.frame_number,
-                    ask: unheld.ask,
-                    unheld: unheld.unheld,
-                },
-            ));
+            return Err(self
+                .defer_vote(
+                    context.view,
+                    Deferral::ShardBody {
+                        address: &unheld.need.address,
+                        frame: unheld.need.frame_number,
+                        ask: unheld.ask,
+                        unheld: unheld.unheld,
+                    },
+                )
+                .into());
         }
         if executor.seals_a_value_unlike_its_copy(&frame) {
             tracing::warn!(
@@ -1274,14 +1281,16 @@ impl GlobalProposer for GlobalSeamProposer {
             })
             .flatten()
         {
-            return Err(self.defer_vote(
-                context.view,
-                Deferral::SequencedPublication {
-                    parent: number,
-                    published,
-                    finalized,
-                },
-            ));
+            return Err(self
+                .defer_vote(
+                    context.view,
+                    Deferral::SequencedPublication {
+                        parent: number,
+                        published,
+                        finalized,
+                    },
+                )
+                .into());
         }
         let prepared = match prepared {
             Ok(prepared) => prepared,
@@ -1290,16 +1299,18 @@ impl GlobalProposer for GlobalSeamProposer {
             // without anything from the network; the adapter's patience
             // bounds the wait.
             Err(error) if quil_execution::source_busy(&error) => {
-                return Err(self.defer_vote(
-                    context.view,
-                    Deferral::BusySource {
-                        parent: number,
-                        error: &error,
-                    },
-                ))
+                return Err(self
+                    .defer_vote(
+                        context.view,
+                        Deferral::BusySource {
+                            parent: number,
+                            error: &error,
+                        },
+                    )
+                    .into())
             }
             Err(_) if executor.busy() => {
-                return Err(self.defer_vote(context.view, Deferral::OwnExecution))
+                return Err(self.defer_vote(context.view, Deferral::OwnExecution).into())
             }
             Err(error) => {
                 if let Some(attempts) = crate::bounded_warn::due(
@@ -1853,9 +1864,15 @@ impl FrameFinalizer for GlobalSeamFinalizer {
             }
             return;
         }
-        let stored = self
-            .clock_store
-            .put_global_clock_frame_candidate(&frame, &NoopTxn);
+        let stored = timed_write(
+            "notarized GLOBAL candidate",
+            header.frame_number,
+            bytes.len(),
+            || {
+                self.clock_store
+                    .put_global_clock_frame_candidate(&frame, &NoopTxn)
+            },
+        );
         crate::bounded_warn::note_retry(
             NOTARIZED_CANDIDATE,
             header.frame_number,
@@ -2043,9 +2060,15 @@ impl GlobalSeamFinalizer {
             // canonical clock, head and gossip wait for atomic publication.
             // A failed durable write still queues it: publication is atomic,
             // and only restart recovery depends on the candidate.
-            let stored = self
-                .clock_store
-                .put_global_clock_frame_candidate(&frame, &NoopTxn);
+            let stored = timed_write(
+                "finalized GLOBAL candidate",
+                frame_number,
+                prost::Message::encoded_len(&frame),
+                || {
+                    self.clock_store
+                        .put_global_clock_frame_candidate(&frame, &NoopTxn)
+                },
+            );
             crate::bounded_warn::note_retry(
                 FINALIZED_CANDIDATE,
                 frame_number,
@@ -2093,7 +2116,12 @@ impl GlobalSeamFinalizer {
         // Durable commit, bump head atomics and gossip (proposer only), then
         // hand off to the materialize worker (non-blocking send; the worker
         // materializes in finalize order).
-        let stored = self.clock_store.put_global_clock_frame(&frame, &NoopTxn);
+        let stored = timed_write(
+            "finalized GLOBAL frame",
+            frame_number,
+            prost::Message::encoded_len(&frame),
+            || self.clock_store.put_global_clock_frame(&frame, &NoopTxn),
+        );
         crate::bounded_warn::note_retry(FINALIZED_FRAME, frame_number, stored.as_ref().err());
         if stored.is_err() {
             return false;

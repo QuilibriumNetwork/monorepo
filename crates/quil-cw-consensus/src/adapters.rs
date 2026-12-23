@@ -1252,6 +1252,11 @@ impl BlockStore {
         }
     }
 
+    /// The host this store serves, for its log lines.
+    fn scope(&self) -> String {
+        self.inner.lock().scope.clone()
+    }
+
     /// Insert an unverified block candidate that names no sender (a local
     /// recovery, or ingress that does not attribute its blocks). The first
     /// body that arrives under `digest` stays its candidate: a digest names
@@ -1445,17 +1450,74 @@ impl BlockStore {
 // Seam traits (Quilibrium-facing; impl'd in quil-engine against real state).
 // ---------------------------------------------------------------------------
 
-/// Builds and validates global frames — the `Automaton` behind consensus.
-///
-/// simplex calls `propose` ONLY on the round leader, so no leadership check is
-/// needed here. Both methods are called off the engine's critical path (the
-/// adapter spawns them), so a blocking VDF prove in `propose` is fine.
 /// Longest a pacing leader holds its turn before giving the view up.
 const PROPOSE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Longest a voter keeps asking to check a proposal it could not check yet.
 pub const VERIFY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How often a turn or vote waiting for another private execution asks
+/// whether that execution still runs ([`GlobalProposer::still_deferred`]).
+pub const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Proposer calls (builds and checks) one host runs at once, each on a thread
+/// of its own. The others wait for a slot without holding a thread.
+const CALL_SLOTS: usize = 2;
+
+/// The ledger's reason for a turn or vote whose view ended before it got a
+/// call slot.
+const NO_CALL_SLOT: &str = "view ended waiting for a call slot";
+
+/// The ledger's reason for a turn or vote whose view ended while its call ran.
+const CALL_OUTLASTED_VIEW: &str = "view ended while the call ran";
+
+/// The ledger's reason for a turn or vote whose call panicked or was refused
+/// by a stopping host.
+const CALL_FAILED: &str = "the call ended without an answer";
+
+/// Why a proposer could not decide yet, and when to ask it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deferral {
+    /// How long until asking again can succeed.
+    pub delay: std::time::Duration,
+    /// Wait as long as the view lasts: the wait does not count toward the
+    /// turn's or the vote's patience. Set while another private execution
+    /// runs, which ends by itself and says nothing about the proposal.
+    pub until_view_end: bool,
+    /// What the wait is for, for the log line of a view's first such wait.
+    pub why: Option<String>,
+}
+
+impl Deferral {
+    /// Wait, as long as the view lasts, for another private execution to end.
+    pub fn busy(why: impl Into<String>) -> Self {
+        Self {
+            delay: BUSY_POLL,
+            until_view_end: true,
+            why: Some(why.into()),
+        }
+    }
+}
+
+/// A wait within the turn's or the vote's patience.
+impl From<std::time::Duration> for Deferral {
+    fn from(delay: std::time::Duration) -> Self {
+        Self {
+            delay,
+            until_view_end: false,
+            why: None,
+        }
+    }
+}
+
+/// Builds and validates frames: the `Automaton` behind consensus.
+///
+/// simplex calls `propose` ONLY on the round leader, so no leadership check is
+/// needed here. The adapter runs [`Self::propose_or_defer`] and
+/// [`Self::verify_or_defer`] on threads of their own, a bounded number at once
+/// per host, so they may block (a VDF prove, a private execution) without
+/// holding up the host's own tasks. Every other method it calls runs on the
+/// host's runtime and must return at once.
 pub trait GlobalProposer: Send + Sync + 'static {
     /// Build the next frame on parent `parent_digest` for consensus `view`.
     /// Returns `(frame_identity_digest, canonical_frame_bytes)`, or `None` if
@@ -1502,6 +1564,25 @@ pub trait GlobalProposer: Send + Sync + 'static {
         self.propose(context.view, context.parent)
     }
 
+    /// [`Self::propose_with_context`], or `Err` when this node could not build
+    /// yet for a reason of its own that clears. The adapter asks again after
+    /// the deferral's delay while the view lasts, within the turn's patience
+    /// unless [`Deferral::until_view_end`].
+    fn propose_or_defer(
+        &self,
+        context: ProposalContext,
+    ) -> Result<Option<(Digest, Vec<u8>)>, Deferral> {
+        Ok(self.propose_with_context(context))
+    }
+
+    /// After a [`Deferral::until_view_end`]: whether asking again for
+    /// `context` would only be deferred again. Asked on the host's runtime
+    /// every [`BUSY_POLL`], so it must not wait or read a store. Wrapping
+    /// proposers forward it.
+    fn still_deferred(&self, _context: ProposalContext) -> bool {
+        false
+    }
+
     /// Validate with the same complete context as proposal production.
     fn verify_with_context(
         &self,
@@ -1524,22 +1605,23 @@ pub trait GlobalProposer: Send + Sync + 'static {
         None
     }
 
-    /// [`Self::verify_with_context`], or `Err(delay)` when this node could not
-    /// check the proposal yet for a reason of its own that clears (its execution
-    /// was busy, see also [`Self::verify_delay`]). The adapter asks again after
-    /// `delay` while the view lasts. Each attempt is a complete check, so
+    /// [`Self::verify_with_context`], or `Err` when this node could not check
+    /// the proposal yet for a reason of its own that clears (its execution was
+    /// busy, see also [`Self::verify_delay`]). The adapter asks again after the
+    /// deferral's delay while the view lasts, within [`VERIFY_PATIENCE`] unless
+    /// [`Deferral::until_view_end`]. Each attempt is a complete check, so
     /// deferring never accepts more.
     fn verify_or_defer(
         &self,
         context: ProposalContext,
         digest: Digest,
         bytes: Option<Vec<u8>>,
-    ) -> Result<bool, std::time::Duration> {
+    ) -> Result<bool, Deferral> {
         if let Some(delay) = bytes
             .as_deref()
             .and_then(|bytes| self.verify_delay(context, bytes))
         {
-            return Err(delay);
+            return Err(delay.into());
         }
         Ok(self.verify_with_context(context, digest, bytes))
     }
@@ -1601,8 +1683,9 @@ pub trait FrameFinalizer: Send + Sync + 'static {
 // ---------------------------------------------------------------------------
 
 /// `Automaton` + `CertifiableAutomaton` over a [`GlobalProposer`]. Holds a
-/// runtime context `E` to spawn propose/verify off the engine's task so a
-/// blocking VDF prove never stalls consensus.
+/// runtime context `E` to run each propose/verify call on a thread of its own,
+/// so a blocking prove or execution never holds a worker of the host's
+/// runtime: with every worker held, the host sent no vote or nullify at all.
 ///
 /// `E` need not be `Clone` (runtime contexts aren't): both the `Clone` impl and
 /// per-call spawning vend a fresh child via `Supervisor::child`.
@@ -1611,6 +1694,8 @@ pub struct FalconAutomaton<E: Spawner + Clock, Pr: GlobalProposer> {
     proposer: Arc<Pr>,
     store: BlockStore,
     liveness: Option<Arc<Liveness>>,
+    /// The host's [`CALL_SLOTS`], shared by every clone.
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl<E: Spawner + Clock, Pr: GlobalProposer> Clone for FalconAutomaton<E, Pr> {
@@ -1620,6 +1705,7 @@ impl<E: Spawner + Clock, Pr: GlobalProposer> Clone for FalconAutomaton<E, Pr> {
             proposer: self.proposer.clone(),
             store: self.store.clone(),
             liveness: self.liveness.clone(),
+            slots: self.slots.clone(),
         }
     }
 }
@@ -1631,6 +1717,7 @@ impl<E: Spawner + Clock, Pr: GlobalProposer> FalconAutomaton<E, Pr> {
             proposer,
             store,
             liveness: None,
+            slots: Arc::new(tokio::sync::Semaphore::new(CALL_SLOTS)),
         }
     }
 
@@ -1642,16 +1729,98 @@ impl<E: Spawner + Clock, Pr: GlobalProposer> FalconAutomaton<E, Pr> {
     }
 }
 
+/// Run `call`, which may block, on a thread of its own once a slot is free,
+/// and return its answer. The slot is held until the call returns. When the
+/// view ends first (`view` closes), a call not started yet never runs, and one
+/// running is left to end by itself. `Err` names why there is no answer.
+async fn on_own_thread<E: Spawner, T: Send + 'static, V>(
+    context: E,
+    slots: &Arc<tokio::sync::Semaphore>,
+    view: &mut oneshot::Sender<V>,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, &'static str> {
+    let slot = tokio::select! {
+        biased;
+        _ = view.closed() => return Err(NO_CALL_SLOT),
+        slot = slots.clone().acquire_owned() => slot.map_err(|_| CALL_FAILED)?,
+    };
+    let running = context.dedicated().spawn(move |_| async move {
+        let _slot = slot;
+        call()
+    });
+    tokio::select! {
+        biased;
+        answer = running => answer.map_err(|_| CALL_FAILED),
+        _ = view.closed() => Err(CALL_OUTLASTED_VIEW),
+    }
+}
+
+/// A turn's or vote's wait, in one view, for another private execution: one
+/// log line when it starts and one when it ends.
+struct BusyWait {
+    step: &'static str,
+    view: u64,
+    /// The host, as its block store names it.
+    host: String,
+    since: Option<std::time::SystemTime>,
+}
+
+impl BusyWait {
+    fn new(step: Step, view: u64, store: &BlockStore) -> Self {
+        Self {
+            step: match step {
+                Step::Propose => "proposal",
+                Step::Verify => "vote",
+            },
+            view,
+            host: store.scope(),
+            since: None,
+        }
+    }
+
+    fn begin(&mut self, now: std::time::SystemTime, deferral: &Deferral) {
+        if self.since.is_some() {
+            return;
+        }
+        self.since = Some(now);
+        tracing::info!(
+            host = %self.host,
+            view = self.view,
+            step = self.step,
+            cause = deferral.why.as_deref().unwrap_or("unrecorded"),
+            scope = "local",
+            action = "wait",
+            "consensus step waits for a private execution of another parent to end"
+        );
+    }
+
+    /// The step was answered, or (`view_ended`) its view ended first.
+    fn end(&mut self, now: std::time::SystemTime, view_ended: bool) {
+        let Some(since) = self.since.take() else {
+            return;
+        };
+        tracing::info!(
+            host = %self.host,
+            view = self.view,
+            step = self.step,
+            waited_ms = now.duration_since(since).unwrap_or_default().as_millis() as u64,
+            view_ended,
+            "consensus step stopped waiting for a private execution of another parent"
+        );
+    }
+}
+
 impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for FalconAutomaton<E, Pr> {
     type Digest = Digest;
     type Context = Context<Digest, FalconPublicKey>;
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         let proposal_context = ProposalContext::from(context);
         let proposer = self.proposer.clone();
         let store = self.store.clone();
         let liveness = self.liveness.clone();
+        let slots = self.slots.clone();
         self.context.child("propose").spawn(move |ctx| async move {
             // How long the turn took, from this ask to its end; a declined
             // one ends in the view's nullify.
@@ -1667,6 +1836,7 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
             // Bounded under `leader_timeout` (30s); simplex drops the receiver
             // when the view ends.
             let mut waited = std::time::Duration::ZERO;
+            let mut busy = BusyWait::new(Step::Propose, proposal_context.view, &store);
             loop {
                 // Asked before every attempt, not once per view: a leader
                 // that cannot tell its pacing when the view starts (its
@@ -1685,16 +1855,60 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                     }
                 }
                 split.attempts = split.attempts.saturating_add(1);
-                if let Some((digest, bytes)) = proposer.propose_with_context(proposal_context) {
-                    // Locally-produced bytes came directly from the application
-                    // proposer and are the value Simplex is about to certify — seal
-                    // them so peer ingress can't substitute a different body later.
-                    store.seal(digest, bytes);
-                    let _ = tx.send(digest);
-                    settle(true, split);
-                    return;
+                let answer = {
+                    let (proposer, store) = (proposer.clone(), store.clone());
+                    on_own_thread(ctx.child("propose_call"), &slots, &mut tx, move || {
+                        let built = proposer.propose_or_defer(proposal_context)?;
+                        // Locally-produced bytes came directly from the
+                        // application proposer and are the value Simplex is
+                        // about to certify — seal them so peer ingress can't
+                        // substitute a different body later.
+                        Ok::<_, Deferral>(built.map(|(digest, bytes)| {
+                            store.seal(digest, bytes);
+                            digest
+                        }))
+                    })
+                    .await
+                };
+                let deferral = match answer {
+                    Ok(Ok(Some(digest))) => {
+                        busy.end(ctx.current(), false);
+                        let _ = tx.send(digest);
+                        settle(true, split);
+                        return;
+                    }
+                    Ok(Ok(None)) => None,
+                    Ok(Err(deferral)) => Some(deferral),
+                    Err(reason) => {
+                        busy.end(ctx.current(), tx.is_closed());
+                        if let Some(liveness) = liveness.as_ref() {
+                            liveness.note(Step::Propose, proposal_context.view, reason, "");
+                        }
+                        settle(false, split);
+                        return;
+                    }
+                };
+                if let Some(deferral) = deferral.as_ref().filter(|d| d.until_view_end) {
+                    busy.begin(ctx.current(), deferral);
+                    loop {
+                        ctx.sleep(deferral.delay).await;
+                        split.retries += deferral.delay;
+                        if tx.is_closed() {
+                            busy.end(ctx.current(), true);
+                            settle(false, split);
+                            return;
+                        }
+                        if !proposer.still_deferred(proposal_context) {
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                match proposer.propose_retry() {
+                busy.end(ctx.current(), false);
+                let retry = deferral
+                    .map(|deferral| deferral.delay)
+                    .or_else(|| proposer.propose_retry());
+                match retry {
                     Some(delay) if waited < PROPOSE_PATIENCE && !tx.is_closed() => {
                         ctx.sleep(delay).await;
                         waited += delay;
@@ -1716,13 +1930,14 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
         context: Self::Context,
         payload: Self::Digest,
     ) -> oneshot::Receiver<bool> {
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         // Peer ingress names a block's sender by its committee key.
         let leader = AsRef::<[u8]>::as_ref(&context.leader).to_vec();
         let proposal_context = ProposalContext::from(context);
         let proposer = self.proposer.clone();
         let store = self.store.clone();
         let liveness = self.liveness.clone();
+        let slots = self.slots.clone();
         self.context.child("verify").spawn(move |ctx| async move {
             // The block bytes travel out-of-band (FrameSink → :8340) and may
             // arrive slightly after the vote-request digest. Poll the store a
@@ -1745,7 +1960,8 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
             // previous frame) answers once it is free, not with a nullify.
             let mut deferred = std::time::Duration::ZERO;
             let mut ran_out = false;
-            let mut accepted = None;
+            let mut ok = false;
+            let mut busy = BusyWait::new(Step::Verify, proposal_context.view, &store);
             loop {
                 let (candidate, from_leader) =
                     match store.unchecked_candidate(&payload, &leader, &checked) {
@@ -1763,50 +1979,83 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                         None if checked.is_empty() => (None, false),
                         None => break,
                     };
-                let ok = loop {
-                    match proposer.verify_or_defer(proposal_context, payload, candidate.clone()) {
-                        Ok(ok) => break ok,
-                        // A deferral can rest on what an unchecked body
-                        // claims (an app frame's GLOBAL anchor just ahead),
-                        // so another member's body must not keep the
-                        // leader's waiting: once the leader's is here, it is
-                        // checked instead, and decides.
-                        Err(_)
-                            if !from_leader
-                                && store.holds_unchecked_from(&payload, &leader, &checked) =>
-                        {
-                            break false;
+                ok = loop {
+                    let answer = {
+                        let (proposer, store) = (proposer.clone(), store.clone());
+                        let body = candidate.clone();
+                        on_own_thread(ctx.child("verify_call"), &slots, &mut tx, move || {
+                            let verdict =
+                                proposer.verify_or_defer(proposal_context, payload, body.clone());
+                            // On success, seal the EXACT bytes the application
+                            // validated, so a racing peer candidate at the
+                            // same digest can't replace them.
+                            if let (Ok(true), Some(bytes)) = (&verdict, body) {
+                                store.seal(payload, bytes);
+                            }
+                            verdict
+                        })
+                        .await
+                    };
+                    let deferral = match answer {
+                        Ok(Ok(ok)) => break ok,
+                        Ok(Err(deferral)) => deferral,
+                        // The view is over, or the call failed: dropping `tx`
+                        // answers neither way.
+                        Err(reason) => {
+                            busy.end(ctx.current(), tx.is_closed());
+                            if let Some(liveness) = liveness.as_ref() {
+                                let view = proposal_context.view;
+                                liveness.note(Step::Verify, view, reason, "");
+                                liveness.settle(Step::Verify, view, false);
+                            }
+                            return;
                         }
-                        Err(delay) if deferred < VERIFY_PATIENCE && !tx.is_closed() => {
-                            ctx.sleep(delay).await;
-                            deferred += delay;
-                        }
-                        Err(_) => {
-                            ran_out |= deferred >= VERIFY_PATIENCE;
-                            break false;
-                        }
+                    };
+                    // A deferral can rest on what an unchecked body claims (an
+                    // app frame's GLOBAL anchor just ahead), so another
+                    // member's body must not keep the leader's waiting: once
+                    // the leader's is here, it is checked instead, and
+                    // decides.
+                    let leaders_waits =
+                        || !from_leader && store.holds_unchecked_from(&payload, &leader, &checked);
+                    if leaders_waits() {
+                        break false;
                     }
+                    if deferral.until_view_end {
+                        busy.begin(ctx.current(), &deferral);
+                        let turn_over = loop {
+                            ctx.sleep(deferral.delay).await;
+                            if tx.is_closed() || leaders_waits() {
+                                break true;
+                            }
+                            if !proposer.still_deferred(proposal_context) {
+                                break false;
+                            }
+                        };
+                        if turn_over {
+                            break false;
+                        }
+                        continue;
+                    }
+                    busy.end(ctx.current(), false);
+                    if deferred >= VERIFY_PATIENCE || tx.is_closed() {
+                        ran_out |= deferred >= VERIFY_PATIENCE;
+                        break false;
+                    }
+                    ctx.sleep(deferral.delay).await;
+                    deferred += deferral.delay;
                 };
-                if ok {
-                    accepted = Some(candidate);
-                    break;
-                }
-                if candidate.is_none() || from_leader || ran_out || tx.is_closed() {
+                if ok || candidate.is_none() || from_leader || ran_out || tx.is_closed() {
                     break;
                 }
             }
-            let ok = accepted.is_some();
+            busy.end(ctx.current(), tx.is_closed());
             // Once per check, however many of its bodies were still deferred.
             if ran_out && !ok {
                 proposer.verify_patience_ran_out(proposal_context, deferred);
             }
             if let Some(liveness) = liveness.as_ref() {
                 liveness.settle(Step::Verify, proposal_context.view, ok);
-            }
-            // On success, seal the EXACT bytes the application validated, so a
-            // racing peer candidate at the same digest can't replace them.
-            if let Some(Some(bytes)) = accepted {
-                store.seal(payload, bytes);
             }
             let _ = tx.send(ok);
         });

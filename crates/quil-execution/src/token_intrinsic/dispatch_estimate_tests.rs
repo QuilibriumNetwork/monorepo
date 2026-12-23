@@ -19,14 +19,15 @@ fn rejected(worker: &WorkerVerifier, bytes: usize, n: u8) {
     let policy = TokenPolicy::for_network(1);
     let mut operation = TYPE_LATTICE_SHIELD.to_be_bytes().to_vec();
     operation.resize(bytes, n);
-    let verdict = worker_verdict(
+    let request = VerdictRequest {
         worker,
-        &policy.network,
-        &domains::QUIL_TOKEN,
-        &operation,
-        policy.limits,
-        policy.native_budget,
-    );
+        network: &policy.network,
+        application: &domains::QUIL_TOKEN,
+        bytes: &operation,
+        limits: policy.limits,
+        budget: policy.native_budget,
+    };
+    let verdict = worker_verdict(&request, request.timeout(VERIFY_TIMEOUT_FLOOR));
     assert!(matches!(verdict, Ok(false)), "{verdict:?}");
 }
 

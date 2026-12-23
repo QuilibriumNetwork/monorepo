@@ -1537,7 +1537,7 @@ pub(crate) fn pausing_count() -> usize {
 /// Bytes available for additional work. macOS uses a pressure-aware process
 /// budget; other hosts use available RAM, bounded by their container's limit.
 /// `None` means the platform could not be queried, rather than zero headroom.
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     #[cfg(test)]
     if let Some(bytes) = Some(TEST_AVAILABLE.load(Ordering::SeqCst)).filter(|&b| b > 0) {
         return Some(bytes);

@@ -788,7 +788,8 @@ impl TokenExecutionEngine {
 
     /// [`Self::preverify_bundles`] with `policy` and `worker`, paced by
     /// `pacing`: at most its parallelism at once, each operation counted
-    /// into its progress, and none started while its pause holds. An
+    /// into its progress, and none started while its pause holds or once its
+    /// stop does. An
     /// operation `refused(address, bytes, type)` is not verified (it counts
     /// in `operations` only): execution refuses it before its proof.
     #[cfg(feature = "native-proof")]
@@ -828,38 +829,50 @@ impl TokenExecutionEngine {
             .parallelism
             .unwrap_or_else(|| worker.concurrency())
             .clamp(1, operations.len());
+        if !policy.admit_together(worker, &operations, parallelism) {
+            return counts;
+        }
+        // The caller's scope bounds these verifications too.
+        let verifications = crate::verification_scope::VerificationScope::current();
         let next = AtomicUsize::new(0);
         let tallies: [AtomicUsize; 5] = Default::default();
         std::thread::scope(|scope| {
             for lane in 0..parallelism {
                 std::thread::Builder::new()
                     .name(format!("preverify-{lane}"))
-                    .spawn_scoped(scope, || loop {
-                        if let Some(pause) = pacing.pause {
-                            while pause() {
-                                std::thread::sleep(std::time::Duration::from_millis(50));
+                    .spawn_scoped(scope, || {
+                        let _entered = verifications.as_ref().map(|scope| scope.enter());
+                        loop {
+                            let stopped = || pacing.stop.is_some_and(|stop| stop());
+                            if let Some(pause) = pacing.pause {
+                                while pause() && !stopped() {
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
                             }
-                        }
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((address, bytes, tp)) = operations.get(index) else {
-                            break;
-                        };
-                        let tally = match policy.preverify(worker, address, bytes, *tp) {
-                            Preverified::Cached => Some(0),
-                            Preverified::Verified => Some(1),
-                            Preverified::Joined => {
-                                tallies[4].fetch_add(1, Ordering::Relaxed);
-                                Some(1)
+                            if stopped() {
+                                break;
                             }
-                            Preverified::Busy => Some(2),
-                            Preverified::Unavailable => Some(3),
-                            Preverified::NotApplicable => None,
-                        };
-                        if let Some(tally) = tally {
-                            tallies[tally].fetch_add(1, Ordering::Relaxed);
-                        }
-                        if let Some(done) = pacing.done {
-                            done.fetch_add(1, Ordering::Relaxed);
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((address, bytes, tp)) = operations.get(index) else {
+                                break;
+                            };
+                            let tally = match policy.preverify(worker, address, bytes, *tp) {
+                                Preverified::Cached => Some(0),
+                                Preverified::Verified => Some(1),
+                                Preverified::Joined => {
+                                    tallies[4].fetch_add(1, Ordering::Relaxed);
+                                    Some(1)
+                                }
+                                Preverified::Busy => Some(2),
+                                Preverified::Unavailable => Some(3),
+                                Preverified::NotApplicable => None,
+                            };
+                            if let Some(tally) = tally {
+                                tallies[tally].fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some(done) = pacing.done {
+                                done.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     })
                     .expect("spawn a proof pre-verification thread");

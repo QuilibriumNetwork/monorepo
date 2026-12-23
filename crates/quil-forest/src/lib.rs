@@ -44,6 +44,7 @@ pub mod store_io;
 // (crates/jmt: gen_child_node_key + NibblePath::new made pub).
 pub mod subtree_proof;
 mod sync;
+mod view_life;
 
 pub use forest::tree_generation;
 pub use forest::{
@@ -80,6 +81,11 @@ pub use overlay::{
     PreparedOverlayCommit, VersionedValue, DEFAULT_EXECUTION_VIEW_MAX_AGE,
 };
 pub use store::{ForestStore, MemTreeStore, RocksTreeStore, SizeIndex};
+#[cfg(any(test, feature = "test-utils"))]
+pub use view_life::{advance_execution_clock, set_execution_free_bytes};
+pub use view_life::{
+    execution_clock, ExecutionView, HoldDenied, ViewHold, ViewProgress, MIN_HELD_VIEW_FREE_BYTES,
+};
 
 /// Namespaces a single tree within the shared RocksDB. The `level` (1/2/3)
 /// plus an `id` (app address, shard id, …) uniquely identifies a tree; its

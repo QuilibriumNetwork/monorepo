@@ -1090,9 +1090,17 @@ fn the_owner_read_ahead_refuses_only_where_every_executing_frame_does() {
     quil_types::consensus::note_frame_time_head(G + lag);
     let pairs = |bytes: Vec<u8>| vec![(APPLICATION.to_vec(), bundle(bytes))];
     let before = worker_runs(&runs);
-    manager.preverify_app_frame_bundles(Some(G - 1), &pairs(noncanonical_transfer(3, 0x61, 0x21)));
+    manager.preverify_app_frame_bundles(
+        Some(G - 1),
+        &pairs(noncanonical_transfer(3, 0x61, 0x21)),
+        None,
+    );
     let admitted = worker_runs(&runs) - before;
-    manager.preverify_app_frame_bundles(Some(G), &pairs(noncanonical_transfer(3, 0x64, 0x22)));
+    manager.preverify_app_frame_bundles(
+        Some(G),
+        &pairs(noncanonical_transfer(3, 0x64, 0x22)),
+        None,
+    );
     manager.preverify_global_bundles(G + 1, &pairs(noncanonical_transfer(3, 0x66, 0x23)));
     manager.preverify_bundles(&pairs(noncanonical_transfer(3, 0x71, 0x24)));
     let refused = worker_runs(&runs) - before - admitted;
@@ -1407,7 +1415,7 @@ fn an_app_frames_preverification_tells_the_memory_admission_a_frame_waits() {
         1,
         "setup: the settlement was verified ahead"
     );
-    manager.preverify_app_frame_bundles(None, &pairs);
+    manager.preverify_app_frame_bundles(None, &pairs, None);
     let calls = std::mem::take(&mut *told.lock().unwrap());
     assert!(
         !calls.is_empty(),

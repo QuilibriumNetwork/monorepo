@@ -597,6 +597,24 @@ impl quil_types::execution::ShardExecutionEngine for ContextRecorder {
     }
 }
 
+/// The fields of the GLOBAL record a coin delivery proves, as the commit
+/// writes them: a test commits them to a forest and cites its root.
+#[cfg(feature = "native-proof")]
+pub fn coin_delivery_record_fields(
+    address: &[u8; 32],
+    source_frame: u64,
+    tx_id: &[u8; 32],
+    source_shard: quil_types::execution::ShardPath,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    crate::token_intrinsic::delivery::record_fields(
+        crate::token_intrinsic::global_commit::KIND_DELIVERY,
+        address,
+        source_frame,
+        tx_id,
+        source_shard,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Refusing engine
 // ---------------------------------------------------------------------------

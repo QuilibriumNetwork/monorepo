@@ -139,3 +139,53 @@ fn cached_view_validation_detects_expiry_without_spending_read_budget() {
         .contains("expired"));
     assert!(!swept.execution_healthy());
 }
+
+/// Larger totals admit work that one of them refused, also in a fork; none
+/// admit a record over its own bound.
+#[test]
+fn only_a_refusal_at_a_total_is_one_larger_totals_would_admit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let admission = ExecutionViewAdmission::new(8, Duration::from_secs(3600));
+    let put = |branch: &ExecutionOverlay, size: usize| {
+        let key = size.to_be_bytes().to_vec();
+        branch.apply(&[OverlayMutation::Put(key, vec![0; size])])
+    };
+    let small = OverlayLimits {
+        max_delta_bytes: 100,
+        ..limits()
+    };
+    let branch = ExecutionOverlay::capture_admitted(db.clone(), small, &admission).unwrap();
+    assert!(put(&branch, limits().max_record_bytes).is_err());
+    assert!(!branch.over_total(), "a record is over its own bound");
+    let fork = branch.fork(small).unwrap();
+    assert!(put(&fork, 200).is_err());
+    assert!(branch.over_total(), "a fork's delta bytes");
+
+    let few = OverlayLimits {
+        max_delta_entries: 1,
+        ..limits()
+    };
+    let branch = ExecutionOverlay::capture_admitted(db.clone(), few, &admission).unwrap();
+    put(&branch, 1).unwrap();
+    assert!(!branch.over_total());
+    assert!(put(&branch, 2).is_err());
+    assert!(branch.over_total(), "delta entries");
+
+    let (bytes, operations) = (
+        OverlayLimits {
+            max_read_bytes: 1,
+            ..limits()
+        },
+        OverlayLimits {
+            max_read_operations: 0,
+            ..limits()
+        },
+    );
+    for reads in [bytes, operations] {
+        let branch = ExecutionOverlay::capture_admitted(db.clone(), reads, &admission).unwrap();
+        assert!(!branch.over_total());
+        assert!(branch.get(b"k").is_err());
+        assert!(branch.over_total(), "reads under {reads:?}");
+    }
+}

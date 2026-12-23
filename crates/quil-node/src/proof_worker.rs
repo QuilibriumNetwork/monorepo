@@ -403,7 +403,17 @@ pub(crate) fn build_node_worker_as(
     } else {
         verifier_slots(proof, archive, None, None)
     };
-    let Some(worker) = build_worker(proof, slots)? else {
+    // A worker that cannot be built ends the start before a store exists.
+    let worker = build_worker(proof, slots)?;
+    let base = if config.db.path.is_empty() {
+        PathBuf::from(".config/store")
+    } else {
+        PathBuf::from(&config.db.path)
+    };
+    std::fs::create_dir_all(&base)?;
+    let base = std::fs::canonicalize(base)?;
+    quil_engine::private_wide::use_wide_slots(&base);
+    let Some(worker) = worker else {
         return Ok(None);
     };
     let automatic = automatic_slots(proof, archive, slots, || {
@@ -421,18 +431,12 @@ pub(crate) fn build_node_worker_as(
         )
         .map(|permit| Box::new(permit) as _)
     }));
-    let base = if config.db.path.is_empty() {
-        PathBuf::from(".config/store")
-    } else {
-        PathBuf::from(&config.db.path)
-    };
-    std::fs::create_dir_all(&base)?;
     quil_engine::admission_verify::use_worker_slots(worker_slots(
         &slots,
         &automatic,
         worker.concurrency(),
     ));
-    let lock = std::fs::canonicalize(base)?.join(".proof-worker-admission.lock");
+    let lock = base.join(".proof-worker-admission.lock");
     worker
         .with_shared_admission(lock.clone())
         .map(Some)

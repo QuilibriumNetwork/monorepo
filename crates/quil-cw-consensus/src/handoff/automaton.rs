@@ -8,10 +8,11 @@
 
 use std::sync::Arc;
 
-use quil_types::error::Result;
+use quil_types::error::{QuilError, Result};
 
 use crate::adapters::{
-    digest_from_identity, BlockStore, Digest, GlobalProposer, Liveness, ProposalContext, Step,
+    digest_from_identity, BlockStore, Deferral, Digest, GlobalProposer, Liveness, ProposalContext,
+    Step,
 };
 
 use super::{Checkpoint, Seal, Session};
@@ -134,6 +135,41 @@ pub const BLOCK_NOT_DELIVERED: &str = "block not delivered";
 
 /// The refusal of a proposal whose selected parent this member cannot read.
 pub const PARENT_UNAVAILABLE: &str = "parent unavailable";
+
+/// Why a turn or vote waits while this member executes another parent
+/// privately. The wait lasts as long as the view and refuses nothing.
+pub const PARENT_BUSY: &str = "private execution of another parent running";
+
+/// Why a turn or vote waits after this member's private execution of the
+/// parent was stopped, by a stopping host or a discarded history: it says
+/// nothing about the parent. Waits as on [`PARENT_BUSY`].
+pub const EXECUTION_STOPPED: &str = "private execution of the parent stopped";
+
+/// Why a private execution that failed with `error` is to be waited for;
+/// `None`: the failure is about the parent.
+pub fn execution_wait(error: &QuilError) -> Option<&'static str> {
+    match error {
+        QuilError::PrivateExecutionBusy(_) => Some(PARENT_BUSY),
+        QuilError::StorageWorkStopped(_) => Some(EXECUTION_STOPPED),
+        _ => None,
+    }
+}
+
+/// The reason a read failed with `error`: an [`execution_wait`], or
+/// `otherwise`.
+fn unread(error: &QuilError, otherwise: &'static str) -> &'static str {
+    execution_wait(error).unwrap_or(otherwise)
+}
+
+/// A vote's complete check.
+enum Checked {
+    Known(bool),
+    /// The selected parent could not be read ([`PARENT_UNAVAILABLE`], noted),
+    /// which a wait may clear.
+    ParentUnavailable,
+    /// Not decidable yet; asked again after the deferral.
+    Deferred(Deferral),
+}
 
 /// How often a vote whose parent read a GLOBAL state sync withholds is
 /// checked again; the adapter's `VERIFY_PATIENCE` bounds the wait.
@@ -352,7 +388,8 @@ impl HandoffProposer {
                 format!("view {}, parent view {}", context.view, context.parent_view),
             ));
         }
-        let parent = (reader)(context).map_err(|error| (PARENT_UNAVAILABLE, error.to_string()))?;
+        let parent = (reader)(context)
+            .map_err(|error| (unread(&error, PARENT_UNAVAILABLE), error.to_string()))?;
         let checkpoint = &parent.checkpoint;
         let differs = |what: &str| {
             (
@@ -418,15 +455,35 @@ impl HandoffProposer {
         (seal.digest() == context.parent.0).then_some(seal)
     }
 
-    fn propose_reseal(&self, context: ProposalContext, parent: &Seal) -> Option<(Digest, Vec<u8>)> {
+    /// Note that `step` waits for a private execution, and wait. A turn's
+    /// wait is not counted toward [`PARENT_WAITS`].
+    fn wait_busy(
+        &self,
+        step: Step,
+        context: ProposalContext,
+        reason: &'static str,
+        detail: String,
+    ) -> Deferral {
+        self.note(step, context, reason, detail.clone());
+        Deferral::busy(detail)
+    }
+
+    fn propose_reseal(
+        &self,
+        context: ProposalContext,
+        parent: &Seal,
+    ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
         match self.reseal(context, parent, false) {
             Ok(seal) => {
                 *self.parent_waits.lock().unwrap() = (context.view, 0);
-                Some((digest_from_identity(seal.digest()), seal.encode()))
+                Ok(Some((digest_from_identity(seal.digest()), seal.encode())))
+            }
+            Err((reason @ (PARENT_BUSY | EXECUTION_STOPPED), detail)) => {
+                Err(self.wait_busy(Step::Propose, context, reason, detail))
             }
             Err((reason, detail)) => {
                 self.decline(context, reason, detail);
-                None
+                Ok(None)
             }
         }
     }
@@ -438,12 +495,15 @@ impl HandoffProposer {
         parent: &Seal,
         digest: Digest,
         bytes: &[u8],
-    ) -> bool {
+    ) -> Checked {
         let expected = match self.reseal(context, parent, true) {
             Ok(seal) => seal,
+            Err((reason @ (PARENT_BUSY | EXECUTION_STOPPED), detail)) => {
+                return Checked::Deferred(self.wait_busy(Step::Verify, context, reason, detail));
+            }
             Err((reason, detail)) => {
                 self.note(Step::Verify, context, reason, detail);
-                return false;
+                return Checked::Known(false);
             }
         };
         if !Seal::is_encoding(bytes) {
@@ -453,7 +513,7 @@ impl HandoffProposer {
                 "data frame above a terminal seal",
                 String::new(),
             );
-            return false;
+            return Checked::Known(false);
         }
         let decoded = Seal::decode(bytes).ok();
         if let Some(seal) = decoded
@@ -474,7 +534,7 @@ impl HandoffProposer {
                 ),
             );
         }
-        valid
+        Checked::Known(valid)
     }
 
     /// The re-seal extending `parent`, a seal selected as the parent
@@ -520,7 +580,8 @@ impl HandoffProposer {
         let Some((_, read_tip)) = self.seal_parents.as_ref() else {
             return Err(("selected parent is a terminal seal", String::new()));
         };
-        let mut tip = read_tip(context).map_err(|error| (PARENT_UNAVAILABLE, error.to_string()))?;
+        let mut tip = read_tip(context)
+            .map_err(|error| (unread(&error, PARENT_UNAVAILABLE), error.to_string()))?;
         // A seal can be built above privately executed data that is notarized
         // but not finalized. Requiring that data to materialize before its
         // seal can finalize leaves every later view unable to extend it.
@@ -528,8 +589,10 @@ impl HandoffProposer {
         // the same height must continue to fail closed.
         if parent.checkpoint.frame > tip.checkpoint.frame {
             if let Some(read) = &self.read_private_checkpoint {
-                tip = read(context, &parent.checkpoint)
-                    .map_err(|error| ("seal checkpoint unavailable", error.to_string()))?;
+                tip = read(context, &parent.checkpoint).map_err(|error| {
+                    let reason = unread(&error, "seal checkpoint unavailable");
+                    (reason, error.to_string())
+                })?;
             }
         }
         let Some(request) = tip.closing_request else {
@@ -708,6 +771,13 @@ impl GlobalProposer for HandoffProposer {
     }
 
     fn propose_with_context(&self, context: ProposalContext) -> Option<(Digest, Vec<u8>)> {
+        self.propose_or_defer(context).unwrap_or(None)
+    }
+
+    fn propose_or_defer(
+        &self,
+        context: ProposalContext,
+    ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
         if let Some(sealed) = self.selected_seal(context) {
             return self.propose_reseal(context, &sealed);
         }
@@ -721,6 +791,11 @@ impl GlobalProposer for HandoffProposer {
                 if let Some(sealed) = self.recognised_seal(context) {
                     return self.propose_reseal(context, &sealed);
                 }
+                // Before both the `behind` probe and the count of waits: this
+                // member is about to be able to read the parent.
+                if matches!(reason, PARENT_BUSY | EXECUTION_STOPPED) {
+                    return Err(self.wait_busy(Step::Propose, context, reason, detail));
+                }
                 if let Some(behind) = self.behind.as_ref().and_then(|probe| probe()) {
                     if let Some(liveness) = self.liveness.as_ref() {
                         liveness.note_behind(
@@ -730,10 +805,10 @@ impl GlobalProposer for HandoffProposer {
                         );
                     }
                     *self.parent_waits.lock().unwrap() = (context.view, PARENT_WAITS + 1);
-                    return None;
+                    return Ok(None);
                 }
                 self.decline(context, reason, detail);
-                return None;
+                return Ok(None);
             }
         };
         *self.parent_waits.lock().unwrap() = (context.view, 0);
@@ -753,7 +828,7 @@ impl GlobalProposer for HandoffProposer {
                     view: context.view,
                     checkpoint: parent.checkpoint,
                 };
-                return Some((digest_from_identity(seal.digest()), seal.encode()));
+                return Ok(Some((digest_from_identity(seal.digest()), seal.encode())));
             }
             self.note(
                 Step::Propose,
@@ -762,7 +837,9 @@ impl GlobalProposer for HandoffProposer {
                 String::new(),
             );
         }
-        let (digest, bytes) = self.inner.propose_with_context(context)?;
+        let Some((digest, bytes)) = self.inner.propose_or_defer(context)? else {
+            return Ok(None);
+        };
         // The data proposer cannot originate a seal outside the authorized path.
         if Seal::is_encoding(&bytes) {
             self.note(
@@ -771,9 +848,13 @@ impl GlobalProposer for HandoffProposer {
                 "data proposer built a seal",
                 String::new(),
             );
-            return None;
+            return Ok(None);
         }
-        Some((digest, bytes))
+        Ok(Some((digest, bytes)))
+    }
+
+    fn still_deferred(&self, context: ProposalContext) -> bool {
+        self.inner.still_deferred(context)
     }
 
     /// A data frame waits as the data proposer says (its GLOBAL anchor just
@@ -813,21 +894,25 @@ impl GlobalProposer for HandoffProposer {
         context: ProposalContext,
         digest: Digest,
         bytes: Option<Vec<u8>>,
-    ) -> std::result::Result<bool, std::time::Duration> {
+    ) -> std::result::Result<bool, Deferral> {
         if let Some(delay) = bytes
             .as_deref()
             .and_then(|bytes| self.verify_delay(context, bytes))
         {
-            return Err(delay);
+            return Err(delay.into());
         }
-        let verdict = self.check(context, digest, bytes);
-        if verdict.is_none() {
-            if let Some(delay) = self.sync_wait(context) {
-                return Err(delay);
+        let verdict = match self.check(context, digest, bytes) {
+            Checked::Known(verdict) => verdict,
+            Checked::Deferred(deferral) => return Err(deferral),
+            Checked::ParentUnavailable => {
+                if let Some(delay) = self.sync_wait(context) {
+                    return Err(delay.into());
+                }
+                false
             }
-        }
+        };
         self.sync_wait_ended(context, false);
-        Ok(verdict.unwrap_or(false))
+        Ok(verdict)
     }
 
     fn verify_with_context(
@@ -836,36 +921,41 @@ impl GlobalProposer for HandoffProposer {
         digest: Digest,
         bytes: Option<Vec<u8>>,
     ) -> bool {
-        self.check(context, digest, bytes).unwrap_or(false)
+        matches!(self.check(context, digest, bytes), Checked::Known(true))
     }
 }
 
 impl HandoffProposer {
-    /// The vote's complete check; `None` when the selected parent could not
-    /// be read ([`PARENT_UNAVAILABLE`], noted), which a wait may clear.
-    fn check(
-        &self,
-        context: ProposalContext,
-        digest: Digest,
-        bytes: Option<Vec<u8>>,
-    ) -> Option<bool> {
+    fn check(&self, context: ProposalContext, digest: Digest, bytes: Option<Vec<u8>>) -> Checked {
         let Some(bytes) = bytes else {
             tracing::debug!(view = context.view, parent_view = context.parent_view,
                 session = %digest_from_identity(self.session_id), "handoff verify: proposal bytes unavailable");
             self.note(Step::Verify, context, BLOCK_NOT_DELIVERED, String::new());
-            return Some(false);
+            return Checked::Known(false);
         };
         if let Some(sealed) = self.selected_seal(context) {
-            return Some(self.verify_reseal(context, &sealed, digest, &bytes));
+            return self.verify_reseal(context, &sealed, digest, &bytes);
         }
         let (parent, committed) = match self.parent_or_private(context, true) {
             Ok(parent) => parent,
             Err((reason, detail)) => {
                 if let Some(sealed) = self.recognised_seal(context) {
-                    return Some(self.verify_reseal(context, &sealed, digest, &bytes));
+                    return self.verify_reseal(context, &sealed, digest, &bytes);
+                }
+                if matches!(reason, PARENT_BUSY | EXECUTION_STOPPED) {
+                    return Checked::Deferred(self.wait_busy(
+                        Step::Verify,
+                        context,
+                        reason,
+                        detail,
+                    ));
                 }
                 self.note(Step::Verify, context, reason, detail);
-                return (reason != PARENT_UNAVAILABLE).then_some(false);
+                return if reason == PARENT_UNAVAILABLE {
+                    Checked::ParentUnavailable
+                } else {
+                    Checked::Known(false)
+                };
             }
         };
         if Seal::is_encoding(&bytes) {
@@ -885,11 +975,11 @@ impl HandoffProposer {
                     "seal while no closing request",
                     detail,
                 );
-                return Some(false);
+                return Checked::Known(false);
             };
             let Ok(seal) = Seal::decode(&bytes) else {
                 self.note(Step::Verify, context, "undecodable seal", String::new());
-                return Some(false);
+                return Checked::Known(false);
             };
             if seal.request == request && seal.session == self.session_id {
                 self.vote_roots(&seal.checkpoint, &parent.checkpoint);
@@ -939,10 +1029,13 @@ impl HandoffProposer {
                         parent.checkpoint.frame, parent.checkpoint.view,
                     ),
                 );
-                return Some(false);
+                return Checked::Known(false);
             }
-            return Some(valid);
+            return Checked::Known(valid);
         }
-        Some(self.inner.verify_with_context(context, digest, Some(bytes)))
+        match self.inner.verify_or_defer(context, digest, Some(bytes)) {
+            Ok(verdict) => Checked::Known(verdict),
+            Err(deferral) => Checked::Deferred(deferral),
+        }
     }
 }

@@ -224,6 +224,19 @@ fn cursor(crdt: &quil_hypergraph::HypergraphCrdt, filter: &[u8]) -> Option<u64> 
 /// The child a leader over the branch would build, with the deterministic
 /// output the proposal validator recomputes (zero GLOBAL anchor).
 fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardFrame {
+    child_with(rig, prepared, parent, RANK + 1, 0, &[])
+}
+
+/// [`child_of`] at `rank`, anchored at `global_frame_number` and carrying
+/// `requests`.
+fn child_with(
+    rig: &Rig,
+    prepared: &PrivateAppParent,
+    parent: Digest,
+    rank: u64,
+    global_frame_number: u64,
+    requests: &[quil_types::proto::global::MessageBundle],
+) -> AppShardFrame {
     let crdt = &prepared.crdt;
     let zero = vec![0u8; if crdt.has_forest() { 32 } else { 64 }];
     let state_roots = [
@@ -242,8 +255,12 @@ fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardF
         }
     })
     .collect();
+    let canonical: Vec<Vec<u8>> = requests
+        .iter()
+        .map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).unwrap())
+        .collect();
     let requests_root = compute_requests_root(
-        &[],
+        &canonical,
         &rig.filter,
         prepared.frame_number + 1,
         Some(prepared.manager.as_ref()),
@@ -257,8 +274,9 @@ fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardF
     let mut header = FrameHeader {
         address: rig.filter.clone(),
         frame_number: number,
-        rank: RANK + 1,
+        rank,
         parent_selector: parent.as_ref().to_vec(),
+        global_frame_number,
         requests_root,
         state_roots,
         fee_total: materialized_fee_total(outflows, clock, &rig.filter, number - 1)
@@ -289,6 +307,7 @@ fn child_of(rig: &Rig, prepared: &PrivateAppParent, parent: Digest) -> AppShardF
     );
     AppShardFrame {
         header: Some(header),
+        requests: requests.to_vec(),
         ..Default::default()
     }
 }
@@ -2393,3 +2412,486 @@ fn an_unsealed_seated_committee_proposes_from_the_recovery_epoch() {
         proposed.err()
     );
 }
+
+/// Holds the proposal checks that enter until opened, which holds the private
+/// execution running them.
+#[derive(Default)]
+struct Gate {
+    /// The checks that entered, and whether the gate is open.
+    state: std::sync::Mutex<(usize, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+
+    fn entered(&self) -> usize {
+        self.state.lock().unwrap().0
+    }
+
+    fn wait_entered(&self) {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, quil_cw_consensus::engine_host::TEST_HANG, |state| {
+                state.0 == 0
+            })
+            .unwrap();
+        assert!(state.0 > 0, "the fixture never held a private execution");
+    }
+
+    /// Proposal validation that passes through this gate.
+    fn validation(self: &Arc<Self>) -> ProposalValidation {
+        let gate = self.clone();
+        Arc::new(move |_: &AppShardFrame| {
+            gate.pass();
+            Ok(true)
+        })
+    }
+}
+
+/// Opens the gate however the test ends, so no thread stays held.
+struct OpenOnDrop(Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// `frame` with another output, so another identity.
+fn sibling(frame: &AppShardFrame, output: u8) -> AppShardFrame {
+    let mut sibling = frame.clone();
+    sibling.header.as_mut().unwrap().output = vec![output; 32];
+    sibling
+}
+
+/// The consensus question about a proposal of `view` over `parent`.
+fn asked(
+    view: u64,
+    parent_view: u64,
+    parent: Digest,
+) -> quil_cw_consensus::_consensus::simplex::types::Context<
+    Digest,
+    quil_cw_consensus::falcon_base::FalconPublicKey,
+> {
+    use quil_cw_consensus::_consensus::types::{Epoch, Round, View};
+    quil_cw_consensus::_consensus::simplex::types::Context {
+        round: Round::new(Epoch::new(0), View::new(view)),
+        leader: quil_cw_consensus::falcon_base::FalconPublicKey::from_bytes(&[0; 897]).unwrap(),
+        parent: (View::new(parent_view), parent),
+    }
+}
+
+/// Two calls want one parent. The second finds it not prepared, and the first
+/// executes it and ends before the second begins: the second takes that
+/// result and executes nothing.
+#[test]
+fn a_parent_executed_meanwhile_is_not_executed_again() {
+    let rig = rig();
+    let gate = Arc::new(Gate::default());
+    gate.open();
+    let parents = Arc::new(executor_with(
+        &rig,
+        rig.clock.clone(),
+        gate.validation(),
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    ));
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    let first: Arc<std::sync::Mutex<Option<Arc<PrivateAppParent>>>> = Arc::default();
+    *parents.before_execution.lock().unwrap() = Some({
+        let (parents, first) = (Arc::downgrade(&parents), first.clone());
+        let interposed = AtomicBool::new(false);
+        Arc::new(move || {
+            // The first call runs this hook too.
+            if !interposed.swap(true, Ordering::SeqCst) {
+                let executed = parents.upgrade().unwrap().prepare(digest, RANK).unwrap();
+                *first.lock().unwrap() = Some(executed);
+            }
+        })
+    });
+    let second = parents.prepare(digest, RANK).unwrap();
+    assert_eq!(gate.entered(), 1, "executions of one parent");
+    assert!(Arc::ptr_eq(
+        &second,
+        first.lock().unwrap().as_ref().unwrap()
+    ));
+}
+
+/// How long the held private execution lasts below, past the 20 s that a vote
+/// or a leader waits for anything else.
+const EXECUTION: Duration = Duration::from_secs(25);
+
+/// A vote whose parent another call is executing waits past its patience for
+/// that execution, and then uses its result.
+#[test]
+fn a_vote_waits_for_the_running_execution_of_its_parent() {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{deterministic, Clock as _, Runner as _, Supervisor as _};
+    let rig = rig();
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    let child = {
+        let ahead = executor(
+            &rig,
+            rig.clock.clone(),
+            true,
+            Arc::new(|_: &AppShardFrame| Ok(())),
+        );
+        child_of(&rig, &ahead.prepare(digest, RANK).unwrap(), digest)
+    };
+    let child_digest = offer(&rig, &child);
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(gate.clone());
+    let led = leader(&rig, rig.clock.clone());
+    let parents = Arc::new(executor_full(
+        &rig,
+        rig.clock.clone(),
+        gate.validation(),
+        Arc::new(|_: &AppShardFrame| Ok(())),
+        led.clone(),
+    ));
+    let running = std::thread::spawn({
+        let parents = parents.clone();
+        move || parents.prepare(digest, RANK).map(|_| ())
+    });
+    gate.wait_entered();
+    let proposer = Arc::new(seam(&rig, led, parents, Arc::new(Sent::default())));
+    let vote = deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            proposer,
+            rig.blocks.clone(),
+        );
+        let vote = automaton
+            .verify(asked(RANK + 1, RANK, digest), child_digest)
+            .await;
+        context.sleep(EXECUTION).await;
+        gate.open();
+        running.join().unwrap().unwrap();
+        let vote = vote.await.ok();
+        assert_eq!(gate.entered(), 1, "the vote used the running execution");
+        vote
+    });
+    assert_eq!(
+        vote,
+        Some(true),
+        "a vote behind the running execution of its parent was refused"
+    );
+}
+
+/// A vote whose own private execution a stopping host ends is not decided: a
+/// refusal would be journaled as this member's nullify. It then waits, and
+/// ends with the engine that asked for it.
+#[test]
+fn a_vote_whose_execution_was_stopped_is_deferred_until_its_engine_ends() {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{deterministic, Clock as _, Runner as _, Supervisor as _};
+    use quil_cw_consensus::adapters::{Deferral, GlobalProposer as _, ProposalContext};
+    const FRAMES: u64 = 3;
+    let rig = rig();
+    let selected = *linked_frames(&rig, FRAMES).last().unwrap();
+    let voted = offer(&rig, &sibling(&parent(&rig, 0).0, 8));
+    let view = RANK + FRAMES;
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(gate.clone());
+    let led = leader(&rig, rig.clock.clone());
+    let parents = Arc::new(executor_full(
+        &rig,
+        rig.clock.clone(),
+        gate.validation(),
+        Arc::new(|_: &AppShardFrame| Ok(())),
+        led.clone(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    parents.bind_stop(stop.clone());
+    let proposer = Arc::new(seam(&rig, led, parents, Arc::new(Sent::default())));
+    let vote = std::thread::spawn({
+        let proposer = proposer.clone();
+        let context = ProposalContext {
+            epoch: 0,
+            view,
+            parent_view: view - 1,
+            parent: selected,
+            leader: None,
+        };
+        move || proposer.verify_or_defer(context, voted, None)
+    });
+    gate.wait_entered();
+    stop.store(true, Ordering::Release);
+    gate.open();
+    let answer = vote.join().unwrap();
+    assert!(
+        matches!(
+            answer,
+            Err(Deferral {
+                until_view_end: true,
+                ..
+            })
+        ),
+        "a vote whose execution was stopped is decided: {answer:?}"
+    );
+
+    // Virtual time: each look below takes a real millisecond at least.
+    deterministic::Runner::timed(Duration::from_secs(86_400)).start(|context| async move {
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            proposer.clone(),
+            rig.blocks.clone(),
+        );
+        let idle = Arc::strong_count(&proposer);
+        let vote = automaton
+            .verify(asked(view, view - 1, selected), voted)
+            .await;
+        context.sleep(EXECUTION).await;
+        assert!(
+            Arc::strong_count(&proposer) > idle,
+            "the vote was given up while its engine waits for it"
+        );
+        // The engine is aborted, and what it waited for dropped.
+        drop(vote);
+        let patience = std::time::Instant::now() + quil_cw_consensus::engine_host::TEST_HANG;
+        while Arc::strong_count(&proposer) > idle {
+            assert!(
+                std::time::Instant::now() < patience,
+                "the vote's wait outlives its engine"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            context.sleep(Duration::from_millis(250)).await;
+        }
+    });
+}
+
+/// A plain leader whose parent waits for another parent's execution keeps its
+/// turn past its patience, and proposes once its own parent executed.
+#[test]
+fn a_plain_leader_waits_for_another_private_execution_and_then_proposes() {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{deterministic, Clock as _, Runner as _, Supervisor as _};
+    let rig = rig();
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    let other = offer(&rig, &sibling(&frame, 8));
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(gate.clone());
+    let led = leader_with(&rig, rig.clock.clone(), active_registry());
+    let parents = Arc::new(executor_full(
+        &rig,
+        rig.clock.clone(),
+        gate.validation(),
+        Arc::new(|_: &AppShardFrame| Ok(())),
+        led.clone(),
+    ));
+    let running = std::thread::spawn({
+        let parents = parents.clone();
+        move || parents.prepare(other, RANK).map(|_| ())
+    });
+    gate.wait_entered();
+    let proposer = seam(&rig, led, parents.clone(), Arc::new(Sent::default()))
+        .with_private_parents(parents, true);
+    proposer.note_frame(digest, 1);
+    let proposed =
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+                context.child("automaton"),
+                Arc::new(proposer),
+                rig.blocks.clone(),
+            );
+            let proposal = automaton.propose(asked(RANK + 1, RANK, digest)).await;
+            context.sleep(EXECUTION).await;
+            gate.open();
+            running.join().unwrap().unwrap();
+            proposal.await.is_ok()
+        });
+    assert!(
+        proposed,
+        "a plain leader behind another private execution lost its turn"
+    );
+}
+
+/// While one vote's private execution blocks, later votes that need another
+/// one leave their call slots, so a vote over the materialized tip is given.
+#[test]
+fn a_vote_over_the_tip_is_given_while_a_private_execution_blocks() {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
+    let rig = rig();
+    let (tip, tip_digest) = parent(&rig, 0);
+    offer(&rig, &tip);
+    let child = {
+        let ahead = executor(
+            &rig,
+            rig.clock.clone(),
+            true,
+            Arc::new(|_: &AppShardFrame| Ok(())),
+        );
+        let prepared = ahead.prepare(tip_digest, RANK).unwrap();
+        *rig.outflows.lock().unwrap() = prepared.outflows.lock().unwrap().clone();
+        child_of(&rig, &prepared, tip_digest)
+    };
+    materialize(&rig, &tip);
+    let child_digest = offer(&rig, &child);
+    let blocked = offer(&rig, &sibling(&child, 21));
+    let refused = offer(&rig, &sibling(&child, 22));
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(gate.clone());
+    let led = leader(&rig, rig.clock.clone());
+    let parents = Arc::new(executor_full(
+        &rig,
+        rig.clock.clone(),
+        gate.validation(),
+        Arc::new(|_: &AppShardFrame| Ok(())),
+        led.clone(),
+    ));
+    let proposer = Arc::new(seam(&rig, led, parents, Arc::new(Sent::default())));
+    let vote = cw_tokio::Runner::new(cw_tokio::Config::new()).start(|context| {
+        let gate = gate.clone();
+        async move {
+            let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+                context.child("automaton"),
+                proposer,
+                rig.blocks.clone(),
+            );
+            let mut pending = Vec::new();
+            for view in RANK + 2..RANK + 8 {
+                // The first executes its parent and is held; the others want
+                // another parent.
+                let parent = if pending.is_empty() { blocked } else { refused };
+                let proposal = digest_from_identity([view as u8; 32]);
+                rig.blocks.put(proposal, b"a proposal".to_vec());
+                pending.push(
+                    automaton
+                        .verify(asked(view, RANK + 1, parent), proposal)
+                        .await,
+                );
+                // This future runs on the runner's own thread, not a worker.
+                gate.wait_entered();
+            }
+            let vote = automaton
+                .verify(asked(RANK + 1, RANK, tip_digest), child_digest)
+                .await;
+            let vote = tokio::time::timeout(Duration::from_secs(30), vote).await;
+            gate.open();
+            vote.ok().and_then(std::result::Result::ok)
+        }
+    });
+    assert_eq!(
+        vote,
+        Some(true),
+        "a vote over the tip got no answer behind a private execution"
+    );
+}
+
+/// A host stopped while its leader executes a chain of unfinalized parents
+/// ends that execution at its next step, and its thread ends without a panic.
+#[test]
+fn a_stopping_host_ends_a_running_private_execution() {
+    use quil_cw_consensus::adapters::{FrameFinalizer, GlobalProposer};
+    use quil_cw_consensus::engine_host::{spawn_global_host, GlobalEngineParams, TEST_HANG};
+    use quil_types::crypto::Signer as _;
+
+    struct Finalizer;
+    impl FrameFinalizer for Finalizer {
+        fn on_notarized(&self, _: u64, _: Digest, _: Option<Vec<u8>>) {}
+        fn on_finalized(&self, _: u64, _: Digest, _: Option<Vec<u8>>, _: Option<Vec<u8>>, _: bool) {
+        }
+    }
+    /// Executes one selected parent each turn, and proposes nothing.
+    struct Executes {
+        parents: Arc<AppParentExecutor>,
+        parent: Digest,
+        view: u64,
+        /// How the first execution ended.
+        ended: std::sync::Mutex<Option<Result<()>>>,
+    }
+    impl GlobalProposer for Executes {
+        fn propose(&self, _: u64, _: Digest) -> Option<(Digest, Vec<u8>)> {
+            let outcome = self.parents.prepare(self.parent, self.view).map(|_| ());
+            if !matches!(outcome, Err(QuilError::PrivateExecutionBusy(_))) {
+                self.ended.lock().unwrap().get_or_insert(outcome);
+            }
+            None
+        }
+        fn verify(&self, _: u64, _: Digest, _: Digest, _: Option<Vec<u8>>) -> bool {
+            false
+        }
+    }
+
+    const FRAMES: u64 = 3;
+    let rig = rig();
+    let selected = *linked_frames(&rig, FRAMES).last().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(gate.clone());
+    let parents = Arc::new(executor_with(
+        &rig,
+        rig.clock.clone(),
+        gate.validation(),
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    ));
+    parents.bind_stop(shutdown.clone());
+    let key = quil_crypto::FalconSigner::generate();
+    let committee = quil_cw_consensus::committee::build_global_committee(
+        &[key.public_key().to_vec()],
+        key.private_key(),
+        key.public_key(),
+        b"stopping-host-test",
+    )
+    .unwrap();
+    let proposer = Arc::new(Executes {
+        parents,
+        parent: selected,
+        view: RANK + FRAMES - 1,
+        ended: std::sync::Mutex::new(None),
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let host = spawn_global_host(
+        committee.scheme.clone(),
+        committee.peers.clone(),
+        proposer.clone(),
+        Arc::new(Sent::default()),
+        Arc::new(Finalizer),
+        BlockStore::new(),
+        GlobalEngineParams::new("journal", 17, digest_from_identity([0; 32])).without_vote_ledger(),
+        Some(directory.path().to_path_buf()),
+        Some(shutdown.clone()),
+    );
+    gate.wait_entered();
+    shutdown.store(true, Ordering::SeqCst);
+    gate.open();
+    let deadline = std::time::Instant::now() + TEST_HANG;
+    while !host.thread.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the host did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    host.thread.join().unwrap();
+    assert_eq!(
+        gate.entered(),
+        1,
+        "frames a stopping host's execution still checked"
+    );
+    let ended = proposer.ended.lock().unwrap();
+    assert!(
+        matches!(&*ended, Some(Err(QuilError::StorageWorkStopped(_)))),
+        "the execution ended as stopped: {ended:?}"
+    );
+}
+
+#[path = "app_parent_wide_tests.rs"]
+mod wide;

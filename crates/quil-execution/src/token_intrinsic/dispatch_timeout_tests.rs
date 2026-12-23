@@ -58,15 +58,15 @@ fn a_verification_past_its_deadline_gets_the_whole_one_next_and_teaches_the_clas
     let mut operation = TYPE_LATTICE_SHIELD.to_be_bytes().to_vec();
     operation.resize(BYTES, 1);
     let attempt = |floor| {
-        worker_verdict_above(
-            floor,
-            &worker,
-            &policy.network,
-            &domains::QUIL_TOKEN,
-            &operation,
-            policy.limits,
-            policy.native_budget,
-        )
+        let request = VerdictRequest {
+            worker: &worker,
+            network: &policy.network,
+            application: &domains::QUIL_TOKEN,
+            bytes: &operation,
+            limits: policy.limits,
+            budget: policy.native_budget,
+        };
+        worker_verdict(&request, request.timeout(floor))
     };
     let first = std::time::Instant::now();
     assert!(

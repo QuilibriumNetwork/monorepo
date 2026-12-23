@@ -1688,7 +1688,7 @@ fn vote_on(
     seam: &GlobalSeamProposer,
     context: ProposalContext,
     child: &GlobalFrame,
-) -> std::result::Result<bool, Duration> {
+) -> std::result::Result<bool, quil_cw_consensus::adapters::Deferral> {
     seam.verify_or_defer(
         context,
         id(child),

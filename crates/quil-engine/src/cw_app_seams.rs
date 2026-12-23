@@ -24,16 +24,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use quil_cw_consensus::adapters::{
-    digest_from_identity, digest_to_identity, Digest, FrameFinalizer, FrameSink, GlobalProposer,
-    Liveness, ProposalContext, Recipients, Step,
+    digest_from_identity, digest_to_identity, Deferral, Digest, FrameFinalizer, FrameSink,
+    GlobalProposer, Liveness, ProposalContext, Recipients, Step,
 };
 use quil_cw_consensus::falcon_base::FalconPublicKey;
-use quil_cw_consensus::handoff::automaton::{HandoffProposer, ParentReader};
+use quil_cw_consensus::handoff::automaton::{execution_wait, HandoffProposer, ParentReader};
 use quil_cw_consensus::handoff::{Seal, Session};
 
 use quil_consensus::leader_provider::LeaderProvider;
 use quil_consensus::models::State;
 use quil_types::consensus::AppFrameValidator as _;
+use quil_types::error::QuilError;
 use quil_types::proto::global::AppShardFrame;
 
 use crate::app_types::AppShardState;
@@ -647,6 +648,40 @@ impl FinalizedRecords {
     }
 }
 
+/// A synced write on a consensus host's own thread that takes longer than
+/// this is reported.
+const SLOW_WRITE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Run `write`, a synced write a consensus host waits for, and warn when it
+/// took longer than [`SLOW_WRITE`]: the host sends no vote meanwhile.
+pub(crate) fn timed_write<T>(
+    site: &'static str,
+    frame: u64,
+    bytes: usize,
+    write: impl FnOnce() -> T,
+) -> T {
+    let started = std::time::Instant::now();
+    let written = write();
+    let elapsed = started.elapsed();
+    if elapsed > SLOW_WRITE {
+        if let Some(attempts) =
+            crate::bounded_warn::due("slow consensus write", site.as_bytes(), &[])
+        {
+            tracing::warn!(
+                attempts,
+                site,
+                frame,
+                bytes,
+                ms = elapsed.as_millis() as u64,
+                scope = "local",
+                action = "check this node's disk: it is slow or busy, and votes wait for it",
+                "a consensus host waited over 1 s for a synced write"
+            );
+        }
+    }
+    written
+}
+
 /// Gives terminal seals the durability [`AppSeamProposer`] gives data frames.
 /// The handoff automaton builds and verifies seals itself, above the data
 /// proposer, so they pass through here on their way to the vote.
@@ -695,6 +730,16 @@ impl<P: GlobalProposer> GlobalProposer for PersistingSeals<P> {
             .propose_with_context(context)
             .filter(|(digest, bytes)| self.keep(digest, bytes))
     }
+    fn propose_or_defer(
+        &self,
+        context: ProposalContext,
+    ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
+        let built = self.inner.propose_or_defer(context)?;
+        Ok(built.filter(|(digest, bytes)| self.keep(digest, bytes)))
+    }
+    fn still_deferred(&self, context: ProposalContext) -> bool {
+        self.inner.still_deferred(context)
+    }
     fn verify_with_context(
         &self,
         context: quil_cw_consensus::adapters::ProposalContext,
@@ -706,13 +751,13 @@ impl<P: GlobalProposer> GlobalProposer for PersistingSeals<P> {
             && copy.is_none_or(|bytes| self.keep(&digest, &bytes))
     }
     // The inner proposer's own waits (a vote whose parent a GLOBAL state
-    // sync withholds) and its end of patience pass through.
+    // sync withholds, another private execution) and its end of patience pass through.
     fn verify_or_defer(
         &self,
         context: ProposalContext,
         digest: Digest,
         bytes: Option<Vec<u8>>,
-    ) -> std::result::Result<bool, std::time::Duration> {
+    ) -> std::result::Result<bool, Deferral> {
         let copy = bytes.clone();
         self.inner
             .verify_or_defer(context, digest, bytes)
@@ -934,8 +979,17 @@ impl GlobalProposer for AppSeamProposer {
     }
 
     fn propose_with_context(&self, context: ProposalContext) -> Option<(Digest, Vec<u8>)> {
+        self.propose_or_defer(context).unwrap_or(None)
+    }
+
+    /// Deferred while another parent's private execution runs: this leader
+    /// builds once it ended.
+    fn propose_or_defer(
+        &self,
+        context: ProposalContext,
+    ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
         let Some(parents) = self.private_parents.as_ref() else {
-            return self.propose(context.view, context.parent);
+            return Ok(self.propose(context.view, context.parent));
         };
         match parents.is_canonical_parent(context.parent) {
             Ok(false) => {}
@@ -946,9 +1000,9 @@ impl GlobalProposer for AppSeamProposer {
                 if proposal.is_some() {
                     self.settle_resends();
                 }
-                return proposal;
+                return Ok(proposal);
             }
-            Err(_) => return self.propose(context.view, context.parent),
+            Err(_) => return Ok(self.propose(context.view, context.parent)),
         }
         if self.gate_private_proposals {
             let mut waits = self.private_waits.lock().unwrap_or_else(|e| e.into_inner());
@@ -965,7 +1019,7 @@ impl GlobalProposer for AppSeamProposer {
                     format!("parent view {}", context.parent_view),
                 );
                 self.paced.store(true, std::sync::atomic::Ordering::Release);
-                return None;
+                return Ok(None);
             }
         }
         let (parent, leader) = match parents
@@ -977,6 +1031,9 @@ impl GlobalProposer for AppSeamProposer {
             }) {
             Ok(prepared) => prepared,
             Err(error) => {
+                if let Some(reason) = execution_wait(&error) {
+                    return Err(self.wait_busy(Step::Propose, context.view, reason, &error));
+                }
                 tracing::debug!(view = context.view, %error, "cw app propose: selected parent not executable privately");
                 self.note(
                     Step::Propose,
@@ -985,7 +1042,7 @@ impl GlobalProposer for AppSeamProposer {
                     error.to_string(),
                 );
                 self.paced.store(true, std::sync::atomic::Ordering::Release);
-                return None;
+                return Ok(None);
             }
         };
         let proposal = self.propose_with(leader.as_ref(), context.view, context.parent);
@@ -994,7 +1051,13 @@ impl GlobalProposer for AppSeamProposer {
         if proposal.is_some() {
             self.resend_parent_bodies(&parent, context);
         }
-        proposal
+        Ok(proposal)
+    }
+
+    fn still_deferred(&self, _context: ProposalContext) -> bool {
+        self.private_parents
+            .as_ref()
+            .is_some_and(|parents| parents.is_executing())
     }
 
     fn verify_with_context(
@@ -1003,60 +1066,22 @@ impl GlobalProposer for AppSeamProposer {
         digest: Digest,
         bytes: Option<Vec<u8>>,
     ) -> bool {
-        let canonical = self.requests_root_check.as_ref();
-        let leader = context.leader;
-        let Some(parents) = self.private_parents.as_ref() else {
-            return self.verify_with(
-                canonical,
-                leader,
-                context.view,
-                context.parent,
-                digest,
-                bytes,
-            );
-        };
-        match parents.is_canonical_parent(context.parent) {
-            Ok(false) => match parents.prepare(context.parent, context.parent_view) {
-                Ok(parent) => self.verify_with(
-                    Some(&parent.check),
-                    leader,
-                    context.view,
-                    context.parent,
-                    digest,
-                    bytes,
-                ),
-                Err(error) => {
-                    tracing::debug!(view = context.view, %error, "cw app verify: selected parent not executable privately");
-                    // The canonical check then fails for lack of the parent;
-                    // the private failure is the reason.
-                    let verified = self.verify_with(
-                        canonical,
-                        leader,
-                        context.view,
-                        context.parent,
-                        digest,
-                        bytes,
-                    );
-                    if !verified {
-                        self.note(
-                            Step::Verify,
-                            context.view,
-                            "selected parent not executable privately",
-                            error.to_string(),
-                        );
-                    }
-                    verified
-                }
-            },
-            Ok(true) | Err(_) => self.verify_with(
-                canonical,
-                leader,
-                context.view,
-                context.parent,
-                digest,
-                bytes,
-            ),
+        self.check_vote(context, digest, bytes).unwrap_or(false)
+    }
+
+    fn verify_or_defer(
+        &self,
+        context: ProposalContext,
+        digest: Digest,
+        bytes: Option<Vec<u8>>,
+    ) -> std::result::Result<bool, Deferral> {
+        if let Some(delay) = bytes
+            .as_deref()
+            .and_then(|bytes| self.verify_delay(context, bytes))
+        {
+            return Err(delay.into());
         }
+        self.check_vote(context, digest, bytes)
     }
 
     fn verify(&self, view: u64, parent: Digest, digest: Digest, bytes: Option<Vec<u8>>) -> bool {
@@ -1101,6 +1126,89 @@ impl GlobalProposer for AppSeamProposer {
 }
 
 impl AppSeamProposer {
+    /// Note that `step` waits for a private execution, and why, and wait.
+    fn wait_busy(
+        &self,
+        step: Step,
+        view: u64,
+        reason: &'static str,
+        error: &QuilError,
+    ) -> Deferral {
+        let detail = error.to_string();
+        self.note(step, view, reason, detail.clone());
+        Deferral::busy(detail)
+    }
+
+    /// The vote's check, against the selected parent's own post-state;
+    /// deferred while another parent's private execution runs, and when this
+    /// one was stopped.
+    fn check_vote(
+        &self,
+        context: ProposalContext,
+        digest: Digest,
+        bytes: Option<Vec<u8>>,
+    ) -> std::result::Result<bool, Deferral> {
+        let canonical = self.requests_root_check.as_ref();
+        let leader = context.leader;
+        let Some(parents) = self.private_parents.as_ref() else {
+            return Ok(self.verify_with(
+                canonical,
+                leader,
+                context.view,
+                context.parent,
+                digest,
+                bytes,
+            ));
+        };
+        Ok(match parents.is_canonical_parent(context.parent) {
+            Ok(false) => match parents.prepare(context.parent, context.parent_view) {
+                Ok(parent) => self.verify_with(
+                    Some(&parent.check),
+                    leader,
+                    context.view,
+                    context.parent,
+                    digest,
+                    bytes,
+                ),
+                Err(error) => {
+                    // Before the canonical check, which would refuse for lack
+                    // of the parent.
+                    if let Some(reason) = execution_wait(&error) {
+                        return Err(self.wait_busy(Step::Verify, context.view, reason, &error));
+                    }
+                    tracing::debug!(view = context.view, %error, "cw app verify: selected parent not executable privately");
+                    // The canonical check then fails for lack of the parent;
+                    // the private failure is the reason.
+                    let verified = self.verify_with(
+                        canonical,
+                        leader,
+                        context.view,
+                        context.parent,
+                        digest,
+                        bytes,
+                    );
+                    if !verified {
+                        self.note(
+                            Step::Verify,
+                            context.view,
+                            "selected parent not executable privately",
+                            error.to_string(),
+                        );
+                    }
+                    verified
+                }
+            },
+            Ok(true) | Err(_) => self.verify_with(
+                canonical,
+                leader,
+                context.view,
+                context.parent,
+                digest,
+                bytes,
+            ),
+        })
+    }
+
     fn propose_with(
         &self,
         leader_provider: &dyn LeaderProvider<AppShardState>,
@@ -2338,6 +2446,18 @@ impl AppSeamFinalizer {
         }
     }
 
+    /// [`Self::persist_implied`] below frame `frame`, warning when slow.
+    fn persist_implied_timed(
+        &self,
+        implied: &[(AppShardFrame, bool, Vec<u8>)],
+        frame: u64,
+    ) -> Vec<std::io::Error> {
+        let bytes = implied.iter().map(|(_, _, body)| body.len()).sum();
+        timed_write("implied finalized records", frame, bytes, || {
+            self.persist_implied(implied)
+        })
+    }
+
     /// Hand one pending finalization to the engine, or say why it is still
     /// held. One that can never be delivered here is dropped instead.
     fn try_deliver(&self, digest: Digest) -> Result<(), (Held, Option<u64>)> {
@@ -2374,7 +2494,13 @@ impl AppSeamFinalizer {
                 return Ok(());
             };
             if let Some(record) = self.closing_certificate.as_ref() {
-                if let Err(error) = record.persist(&bytes, cert) {
+                let persisted = timed_write(
+                    "closing certificate",
+                    seal.checkpoint.frame,
+                    bytes.len(),
+                    || record.persist(&bytes, cert),
+                );
+                if let Err(error) = persisted {
                     if !self
                         .seal_persist_error
                         .swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -2387,10 +2513,10 @@ impl AppSeamFinalizer {
                     .store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let implied = self.seal_implied(&seal);
-            let failed = self.persist_implied(&implied);
             let through = implied
                 .last()
                 .and_then(|(frame, _, _)| frame.header.as_ref().map(|h| h.frame_number));
+            let failed = self.persist_implied_timed(&implied, seal.checkpoint.frame);
             if let (Some(_), Some(number)) = (self.finalized_records.as_ref(), through) {
                 self.note_records(number, failed);
             }
@@ -2428,11 +2554,12 @@ impl AppSeamFinalizer {
             let _write = quil_types::thread_probe::section(
                 quil_types::thread_probe::Section::FinalizedRecordWrite,
             );
-            let mut failed = self.persist_implied(&implied);
+            let mut failed = self.persist_implied_timed(&implied, number);
             failed.extend(
-                records
-                    .persist(number, cert, locally_verified, &bytes)
-                    .err(),
+                timed_write("finalized record", number, bytes.len(), || {
+                    records.persist(number, cert, locally_verified, &bytes)
+                })
+                .err(),
             );
             self.note_records(number, failed);
         }
@@ -2464,7 +2591,10 @@ impl AppSeamFinalizer {
                 }
                 handed.push_back(digest);
             }
-            self.prune_delivered(self.delivered.load(std::sync::atomic::Ordering::SeqCst));
+            let through = self.delivered.load(std::sync::atomic::Ordering::SeqCst);
+            timed_write("finalized record prune", through, 0, || {
+                self.prune_delivered(through)
+            });
             return Ok(());
         }
         Err((Held::SinkRefused, delivered))
@@ -3127,6 +3257,13 @@ pub fn activate_app_consensus_cw(
     if let Some(ledger) = vote_ledger {
         params = params.with_vote_ledger(ledger);
     }
+    // Cooperative shutdown so the caller can stop this instance to rebuild the
+    // committee (dynamic app-shard membership). A running private execution
+    // ends with it: the host waits for its calls to return.
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(parents) = private_parents.as_ref() {
+        parents.bind_stop(shutdown.clone());
+    }
     // A leader skips nullified notarized parents too deep to execute privately.
     params.parent_fallback = private_parents
         .map(|parents| parents as Arc<dyn quil_cw_consensus::engine_host::ParentFallback>);
@@ -3203,10 +3340,6 @@ pub fn activate_app_consensus_cw(
             }
         }
     }
-
-    // Cooperative shutdown so the caller can stop this instance to rebuild the
-    // committee (dynamic app-shard membership).
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let GlobalHostHandle {
         inbound,
@@ -7030,7 +7163,7 @@ mod tests {
             let (_, context, digest, bytes) = proposal(anchor);
             assert_eq!(
                 proposer.verify_or_defer(context, digest, bytes),
-                Err(ANCHOR_DEFER),
+                Err(ANCHOR_DEFER.into()),
                 "anchor {anchor}"
             );
         }
@@ -7150,8 +7283,8 @@ mod tests {
                 _: ProposalContext,
                 _: Digest,
                 _: Option<Vec<u8>>,
-            ) -> std::result::Result<bool, std::time::Duration> {
-                Err(std::time::Duration::from_millis(250))
+            ) -> std::result::Result<bool, Deferral> {
+                Err(std::time::Duration::from_millis(250).into())
             }
             fn verify_patience_ran_out(&self, _: ProposalContext, _: std::time::Duration) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -7181,5 +7314,53 @@ mod tests {
             1,
             "the end of a vote's patience did not reach the wrapped proposer"
         );
+    }
+
+    /// A synced write that holds a consensus host over a second is warned of
+    /// by its site and frame; a quick one is not, and both return the write's
+    /// result.
+    #[test]
+    fn a_slow_consensus_write_is_warned_of() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logged = |site: &'static str, held: std::time::Duration| {
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            let written = tracing::subscriber::with_default(subscriber, || {
+                timed_write(site, 41, 512, || {
+                    std::thread::sleep(held);
+                    7
+                })
+            });
+            assert_eq!(written, 7);
+            let text = lines.0.lock().unwrap().clone();
+            String::from_utf8(text).unwrap()
+        };
+        let slow = logged(
+            "a slow test write",
+            SLOW_WRITE + std::time::Duration::from_millis(50),
+        );
+        assert!(
+            slow.contains("waited over 1 s for a synced write")
+                && slow.contains("a slow test write")
+                && slow.contains("frame=41"),
+            "no warning of a slow consensus write: {slow}"
+        );
+        // Not timed at zero: a loaded machine may hold any write a while, but
+        // not for a second.
+        assert_eq!(logged("a quick test write", std::time::Duration::ZERO), "");
     }
 }
