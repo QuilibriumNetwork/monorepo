@@ -2,6 +2,7 @@
 //! the proof due soonest first, a full share makes room for one due sooner,
 //! and a proof past its window rides no frame.
 
+use super::seat_density_tests::encoded;
 use super::*;
 use quil_execution::global_intrinsic::storage_epoch_proof::{
     SeatProof, StorageEpochProof, MAX_PROOF_LEN, TYPE_STORAGE_EPOCH_PROOF,
@@ -52,7 +53,7 @@ fn of_shard(id: u32, shard: &[u8], epoch: u64, settles: bool, len: usize) -> Vec
     CanonicalMessageBundle {
         requests: vec![Some(CanonicalMessageRequest {
             inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
-            inner_bytes: proof.to_canonical_bytes(),
+            inner_bytes: encoded(&proof),
         })],
         timestamp: 0,
     }

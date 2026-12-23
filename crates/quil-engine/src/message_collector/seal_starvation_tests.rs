@@ -4,6 +4,7 @@
 //! their room to a proof due with them. Built from APIs every release of the
 //! collector has, so each test runs, and fails, on a collector without them.
 
+use super::seat_density_tests::encoded;
 use super::*;
 use quil_execution::global_intrinsic::storage_epoch_proof::{
     SeatProof, StorageEpochProof, TYPE_STORAGE_EPOCH_PROOF,
@@ -38,7 +39,7 @@ pub(super) fn settlement(id: u32, len: usize) -> Vec<u8> {
     CanonicalMessageBundle {
         requests: vec![Some(CanonicalMessageRequest {
             inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
-            inner_bytes: proof.to_canonical_bytes(),
+            inner_bytes: encoded(&proof),
         })],
         timestamp: 0,
     }

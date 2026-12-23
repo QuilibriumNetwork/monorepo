@@ -40,6 +40,17 @@ pub(super) fn seat(shard: u8, settles: bool, seals: bool) -> SeatProof {
     }
 }
 
+/// `proof` as canonical bytes that decode: a proof field over
+/// `MAX_PROOF_LEN` encodes, and decodes as none.
+pub(super) fn encoded(proof: &StorageEpochProof) -> Vec<u8> {
+    let bytes = proof.to_canonical_bytes();
+    assert!(
+        StorageEpochProof::from_canonical_bytes(&bytes).is_ok(),
+        "fixture proof over MAX_PROOF_LEN decodes as none"
+    );
+    bytes
+}
+
 /// Member `id`'s proof of `seats`, `len` bytes long as a bundle.
 pub(super) fn sized(id: u32, seats: Vec<SeatProof>, len: usize) -> Vec<u8> {
     let bundle = |proof_len: usize| {
@@ -61,12 +72,13 @@ pub(super) fn sized(id: u32, seats: Vec<SeatProof>, len: usize) -> Vec<u8> {
         .unwrap()
     };
     let overhead = bundle(4).len() - 4;
-    let bytes = bundle(len - overhead);
-    assert_eq!(bytes.len(), len);
+    // Not `encoded`: a caller passes no seats for a proof that decodes as none.
     assert!(
         len - overhead <= MAX_PROOF_LEN as usize,
         "fixture proof over MAX_PROOF_LEN decodes as none"
     );
+    let bytes = bundle(len - overhead);
+    assert_eq!(bytes.len(), len);
     bytes
 }
 

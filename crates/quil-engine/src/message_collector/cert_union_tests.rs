@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::leader_provider::{select_shard_tips, TipCheck};
+use crate::message_collector::seat_density_tests::encoded;
 use quil_cw_consensus::{
     _codec::{types::lazy::Lazy, Read as _},
     _consensus::{
@@ -1196,7 +1197,7 @@ fn capacity_request(sector: u8, proof_len: usize) -> CanonicalMessageRequest {
     };
     CanonicalMessageRequest {
         inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
-        inner_bytes: message.envelope().to_canonical_bytes(),
+        inner_bytes: encoded(&message.envelope()),
     }
 }
 

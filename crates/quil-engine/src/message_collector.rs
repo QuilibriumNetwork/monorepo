@@ -8832,6 +8832,7 @@ fn is_prover_message(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::seat_density_tests::encoded;
     use super::*;
 
     /// One line a minute, each counting every refusal since the one before.
@@ -9521,7 +9522,7 @@ mod tests {
             };
             let req = CanonicalMessageRequest {
                 inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
-                inner_bytes: seal.to_canonical_bytes(),
+                inner_bytes: encoded(&seal),
             };
             CanonicalMessageBundle {
                 requests: vec![Some(req)],
@@ -9592,10 +9593,7 @@ mod tests {
             },
             proof: vec![sector; proof_len],
         };
-        one_request(
-            TYPE_STORAGE_EPOCH_PROOF,
-            message.envelope().to_canonical_bytes(),
-        )
+        one_request(TYPE_STORAGE_EPOCH_PROOF, encoded(&message.envelope()))
     }
 
     /// A member's storage epoch proof for one seat (not a capacity message),
@@ -9613,7 +9611,7 @@ mod tests {
             }],
             proof: vec![member; proof_len],
         };
-        one_request(TYPE_STORAGE_EPOCH_PROOF, proof.to_canonical_bytes())
+        one_request(TYPE_STORAGE_EPOCH_PROOF, encoded(&proof))
     }
 
     /// A collector keeping class shares, as the GLOBAL one does.
@@ -11100,7 +11098,7 @@ mod tests {
             }],
             proof,
         };
-        one_request(TYPE_STORAGE_EPOCH_PROOF, proof.to_canonical_bytes())
+        one_request(TYPE_STORAGE_EPOCH_PROOF, encoded(&proof))
     }
 
     /// Every storage epoch proof the GLOBAL collector accepts rides a frame
@@ -11686,7 +11684,7 @@ mod tests {
             }],
             proof: vec![tag; len],
         };
-        one_request(TYPE_STORAGE_EPOCH_PROOF, proof.to_canonical_bytes())
+        one_request(TYPE_STORAGE_EPOCH_PROOF, encoded(&proof))
     }
 
     /// A sender holds one proof of each seat part at a time: another proof
