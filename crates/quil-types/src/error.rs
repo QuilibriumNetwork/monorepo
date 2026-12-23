@@ -35,6 +35,13 @@ pub enum QuilError {
     #[error("private execution busy: {0}")]
     PrivateExecutionBusy(String),
 
+    /// A selected parent cannot be read because this node is executing it, or
+    /// the frames below it: execution unavailable like
+    /// [`Self::ExecutionUnavailable`], but only until that execution ends, so
+    /// a vote for the parent's child asks again instead of refusing.
+    #[error("execution unavailable: {0}")]
+    ParentExecuting(String),
+
     /// Storage work done ahead of when it is needed stopped before its end
     /// when told to, keeping what it did: to give its memory back to more
     /// urgent work, or as its caller stops. Not a failure: it goes on from
@@ -183,9 +190,16 @@ impl QuilError {
                 | Self::ExecutionUnavailable(_)
                 | Self::StorageSnapshotPending(_)
                 | Self::PrivateExecutionBusy(_)
+                | Self::ParentExecuting(_)
                 | Self::StorageWorkStopped(_)
                 | Self::StorageWaiting(_)
         )
+    }
+
+    /// Whether a selected parent is only unreadable until this node has
+    /// executed it ([`Self::ParentExecuting`]).
+    pub fn is_parent_executing(&self) -> bool {
+        matches!(self, Self::ParentExecuting(_))
     }
 
     /// Whether the committed state itself refused the step

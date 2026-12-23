@@ -65,8 +65,9 @@ const THIS_NODE_ACTION: &str = "own_refused says why: 'not at the parent frame' 
      catch-up lines); other reasons name the proposal's contents: report this line with its shard to the \
      maintainer; holding_back also names the other members that hold back";
 
-/// The same, when the only refusal reason is [`PARENT_UNAVAILABLE`].
-const PARENT_WAIT_ACTION: &str = "nothing to fix on this node; own_refused is 'parent unavailable': this worker \
+/// The same, when every refusal is [`PARENT_UNAVAILABLE`] or a parent still
+/// executing here.
+const PARENT_WAIT_ACTION: &str = "nothing to fix on this node; own_refused names only the parent: this worker \
      waits for the parent frame's state, either a GLOBAL state sync installing its last chunk or the canonical \
      execution of the next frame (last_refused names which); it lasts a few minutes and ends by itself when the \
      parent is applied and a view finalizes (logged); report this line with its shard to the maintainer only if \
@@ -80,7 +81,13 @@ impl OwnDecisions {
     /// The action text of a stall caused by this member's refusals: a wait
     /// when every refusal is an unreadable parent, else the generic text.
     pub(crate) fn refusal_action(&self) -> &'static str {
-        let waiting = self.refused.keys().all(|r| *r == PARENT_UNAVAILABLE);
+        let waiting = self.refused.keys().all(|r| {
+            [
+                PARENT_UNAVAILABLE,
+                quil_cw_consensus::handoff::automaton::PARENT_EXECUTING,
+            ]
+            .contains(r)
+        });
         if waiting {
             PARENT_WAIT_ACTION
         } else {

@@ -75,6 +75,11 @@ fn unavailable(message: impl Into<String>) -> QuilError {
     QuilError::ExecutionUnavailable(message.into())
 }
 
+/// [`unavailable`] only until canonical execution under way ends.
+fn executing(message: impl Into<String>) -> QuilError {
+    QuilError::ParentExecuting(message.into())
+}
+
 /// What executing one coin delivery, and one frame, adds to a branch.
 const DELIVERY_DELTA_BYTES: usize = 34_400;
 const FRAME_DELTA_BYTES: usize = 480_000;
@@ -472,6 +477,21 @@ impl AppParentExecutor {
         self.executing.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether a step on `parent` that waits would only wait again: a private
+    /// execution runs, and canonical execution has neither made `parent` the
+    /// tip nor moved past the tip as last read, either of which can answer
+    /// the step whatever runs privately. Never waits.
+    pub(crate) fn keeps_waiting(&self, parent: Digest) -> bool {
+        let height = self.materialized.load(std::sync::atomic::Ordering::SeqCst);
+        self.is_executing()
+            && self
+                .tip_hint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|tip| tip.cursor == height && tip.digest != parent.0)
+    }
+
     /// Drop any prepared parent and stop a running execution: the frame
     /// history it extends was discarded.
     pub(crate) fn clear(&self) {
@@ -621,7 +641,9 @@ impl AppParentExecutor {
     /// The height of the selected parent when it is the materialized tip,
     /// whether or not this member ever verified it as a proposal: the cursor
     /// this shard's state was committed at, never a number a peer claimed
-    /// ([`Self::read_tip`] checks the frame stored there against it).
+    /// ([`Self::read_tip`] checks the frame stored there against it). A voter
+    /// takes the parent's number from this read: execution may move the
+    /// cursor before another.
     pub(crate) fn materialized_height(&self, parent: Digest) -> Result<Option<u64>> {
         let tip = self.tip()?;
         Ok((tip.digest == parent.0).then_some(tip.cursor))
@@ -632,6 +654,28 @@ impl AppParentExecutor {
         self.blocks
             .get()
             .is_some_and(|blocks| blocks.get(&parent).is_some())
+    }
+
+    /// Whether the engine's height has not passed the tip `number`. Execution
+    /// commits the cursor first, so a canonical check that found another
+    /// height below the tip passes once the engine's height reaches it.
+    pub(crate) fn height_may_reach(&self, number: u64) -> bool {
+        self.materialized.load(std::sync::atomic::Ordering::SeqCst) <= number
+    }
+
+    /// `error` from a private execution above `tip`: passing
+    /// ([`QuilError::ParentExecuting`]) when canonical execution moved the
+    /// tip meanwhile, since the checks then ran against another state. A
+    /// stopped execution stays one.
+    fn unless_tip_moved(&self, tip: &Tip, error: QuilError) -> QuilError {
+        if !matches!(error, QuilError::StorageWorkStopped(_))
+            && self.read_tip().is_ok_and(|now| now.cursor != tip.cursor)
+        {
+            return executing(format!(
+                "canonical execution moved the materialized tip: {error}"
+            ));
+        }
+        error
     }
 
     /// Whether a leader can build on `parent`, certified at `view` and also
@@ -739,7 +783,9 @@ impl AppParentExecutor {
             return Ok(Some(held));
         }
         self.ensure_wanted(attempt.generation)?;
-        let walked = self.walk(attempt, tip)?;
+        let walked = self
+            .walk(attempt, tip.clone())
+            .map_err(|error| self.unless_tip_moved(&tip, error))?;
         #[cfg(test)]
         self.step(Step::Proofs);
         self.verify_before_view(attempt, &walked);
@@ -766,7 +812,10 @@ impl AppParentExecutor {
         }
         #[cfg(test)]
         self.step(Step::Capture);
-        match self.execute_chain(attempt, walked, wide, slot)? {
+        let ran = self
+            .execute_chain(attempt, walked, wide, slot)
+            .map_err(|error| self.unless_tip_moved(&tip, error))?;
+        match ran {
             Ran::Done(prepared) => Ok(Some(prepared)),
             Ran::OverTotal(refused) => {
                 attempt.refused = Some(refused);
@@ -953,12 +1002,12 @@ impl AppParentExecutor {
             .and_then(|f| f.header)
             .is_some_and(|h| h.frame_number > tip.cursor)
         {
-            return Err(unavailable(
+            return Err(executing(
                 "canonical execution of the next frame is in progress",
             ));
         }
         if self.materialized.load(std::sync::atomic::Ordering::SeqCst) != tip.cursor {
-            return Err(unavailable("canonical materialization is changing"));
+            return Err(executing("canonical materialization is changing"));
         }
         // The selected parent and every unfinalized ancestor above the
         // materialized tip, oldest first. A restart can leave several frames
