@@ -36326,3 +36326,7 @@ mod anchor_wait_repro_tests;
 #[cfg(test)]
 #[path = "app_engine_anchor_wait_tests.rs"]
 mod anchor_wait_tests;
+
+#[cfg(test)]
+#[path = "app_engine_moved_delivery_tests.rs"]
+mod moved_delivery_tests;
