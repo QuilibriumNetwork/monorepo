@@ -5276,6 +5276,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-utils",
  "governor",
+ "libc",
  "quil-crypto",
  "quil-types",
  "rand 0.8.5",
