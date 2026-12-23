@@ -18,6 +18,10 @@ struct Fake {
     node: Box<dyn Fn(u64) -> GlobalRead>,
     /// Whether the node's GLOBAL judgement fails to read at a time.
     unreadable: Box<dyn Fn(u64) -> bool>,
+    /// Seconds a read takes to fail.
+    fail_secs: u64,
+    /// Seconds a batch's proof takes.
+    proof_secs: Box<dyn Fn(usize) -> u64>,
     /// Seconds after submission at which a batch reads included, or never.
     inclusion: Box<dyn Fn(usize) -> Option<u64>>,
     /// The time from which a batch's shard has no active prover, or never.
@@ -38,6 +42,8 @@ impl Fake {
             now: START,
             node: Box::new(node),
             unreadable: Box::new(|_| false),
+            fail_secs: 0,
+            proof_secs: Box::new(|_| 150),
             inclusion: Box::new(inclusion),
             gone: Box::new(|_| None),
             shard_reads: Vec::new(),
@@ -77,6 +83,7 @@ impl ShieldIo for Fake {
     }
     async fn global(&mut self) -> anyhow::Result<GlobalRead> {
         if (self.unreadable)(self.now) {
+            self.now += self.fail_secs;
             anyhow::bail!("connection refused");
         }
         Ok((self.node)(self.now))
@@ -89,7 +96,7 @@ impl ShieldIo for Fake {
     }
     async fn prove(&mut self, index: usize) -> anyhow::Result<Option<usize>> {
         self.proves.push((index, self.now));
-        self.now += 150;
+        self.now += (self.proof_secs)(index);
         Ok(Some(index))
     }
     async fn submit(&mut self, index: usize, _proof: usize) -> anyhow::Result<()> {
@@ -761,6 +768,81 @@ async fn shield_pacing_gives_up_on_a_flapping_node_while_waiting_for_inclusion()
         (GIVE_UP..GIVE_UP + 4 * POLL_SECS).contains(&waited),
         "{waited}"
     );
+}
+
+/// Seconds a slow read takes to fail in the tests below: its timeout.
+const SLOW: u64 = 120;
+
+/// Whether a read at `t` fails on a node that answers every fifth read
+/// from `from` on, and all before.
+fn every_fifth_answers(from: u64) -> impl Fn(u64) -> bool {
+    let reads = std::cell::Cell::new(0u32);
+    move |t| {
+        if t < from {
+            return false;
+        }
+        reads.set(reads.get() + 1);
+        !reads.get().is_multiple_of(5)
+    }
+}
+
+/// Reads that each take minutes to fail count whole: a node that answers
+/// one now and then ends the run at the give-up time, not hours later.
+#[tokio::test]
+async fn shield_pacing_counts_slow_failed_reads_whole() {
+    let mut io = Fake::healthy(|_| Some(30));
+    io.fail_secs = SLOW;
+    io.unreadable = Box::new(every_fifth_answers(START));
+    let error = run(&mut io, 1, pacing(0)).await.unwrap_err().to_string();
+    assert!(error.contains("could not be read for"), "{error}");
+    let waited = io.now - START;
+    assert!(
+        (GIVE_UP..GIVE_UP + 2 * (SLOW + POLL_SECS)).contains(&waited),
+        "gave up after {waited} s of slow reads"
+    );
+}
+
+/// A long proof between two slow failed reads of a pause does not count as
+/// unreadable; the reads around it count whole.
+#[tokio::test]
+async fn shield_pacing_leaves_a_long_proof_out_of_slow_failed_reads() {
+    const PROOF: u64 = 900;
+    // Batch 1 goes out at START + 150 and is left in the pause, its shard
+    // without provers; batch 2 is proved between two failed reads.
+    let silent = START + 200;
+    let mut io = Fake::healthy(|_| None);
+    io.gone = Box::new(|index| (index == 0).then_some(START + 160));
+    io.proof_secs = Box::new(|index| if index == 0 { 150 } else { PROOF });
+    io.fail_secs = SLOW;
+    io.unreadable = Box::new(every_fifth_answers(silent));
+    let error = run(&mut io, 2, pacing(0)).await.unwrap_err().to_string();
+    assert!(error.contains("batch 2/2: this node's"), "{error}");
+    let waited = io.now - silent;
+    let least = GIVE_UP + PROOF;
+    assert!(
+        (least..least + 2 * (SLOW + POLL_SECS)).contains(&waited),
+        "gave up after {waited} s with a {PROOF} s proof"
+    );
+}
+
+/// The error says the node answered between failures only when it did: not
+/// after a GLOBAL stall followed by one unbroken outage.
+#[tokio::test]
+async fn shield_pacing_names_answers_between_failures_only_when_there_were_any() {
+    let clause = "s pause, answering only between failures (connection refused)";
+    let mut io = Fake::healthy(|_| Some(30));
+    io.unreadable = Box::new(flapping(START));
+    let error = run(&mut io, 1, pacing(0)).await.unwrap_err().to_string();
+    assert!(error.contains(clause), "{error}");
+
+    let mut io = Fake::new(node_with_stall(START + 20, NEVER.1), |_| Some(30));
+    io.unreadable = Box::new(|t| t >= START + 1_000);
+    let error = run(&mut io, 1, pacing(0)).await.unwrap_err().to_string();
+    assert!(
+        !error.contains("answering only"),
+        "no answer came between failures: {error}"
+    );
+    assert!(error.contains("s pause (connection refused)"), "{error}");
 }
 
 #[test]
