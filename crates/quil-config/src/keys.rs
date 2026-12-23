@@ -28,3 +28,29 @@ pub struct KeyConfig {
     #[serde(default, rename = "keyManagerFile")]
     pub key_store_file: KeyStoreFileConfig,
 }
+
+#[cfg(test)]
+mod tests {
+    /// A config printed with `{:?}` (a log line, a panic, an error chain)
+    /// never shows the key that encrypts the keystore, only whether it is
+    /// set.
+    #[test]
+    fn the_keystore_encryption_key_never_reaches_debug_output() {
+        let mut config = crate::Config::default();
+        let without_key = format!("{config:?}");
+        config.key.key_store_file.path = "store/keys.yml".into();
+        config.key.key_store_file.encryption_key = "5eed".repeat(16);
+        let shown = format!("{config:?}");
+        if shown.contains(&config.key.key_store_file.encryption_key) {
+            panic!("VULNERABLE: the keystore encryption key is printed by Debug");
+        }
+        assert!(
+            shown.contains("path: \"store/keys.yml\", create_if_missing: true"),
+            "Debug no longer shows the other settings: {shown}"
+        );
+        assert!(
+            without_key.contains("encryption_key: \"unset\""),
+            "Debug hides that no keystore encryption key is set"
+        );
+    }
+}

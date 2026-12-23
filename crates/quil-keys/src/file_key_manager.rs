@@ -2549,6 +2549,26 @@ pub(crate) mod tests {
         assert_eq!(parsed.private_key, original.private_key);
     }
 
+    /// A stored private key is never printed: without a configured
+    /// encryption key it is encrypted under a publicly known one.
+    #[test]
+    fn a_stored_private_key_never_reaches_debug_output() {
+        let key = StoredKey {
+            id: "q-prover-key".into(),
+            key_type: 8,
+            public_key: "deadbeef".into(),
+            private_key: "5eed".repeat(16),
+        };
+        let shown = format!("{key:?}");
+        if shown.contains(&key.private_key) {
+            panic!("VULNERABLE: a stored private key is printed by Debug");
+        }
+        assert!(
+            shown.contains("q-prover-key") && shown.contains("deadbeef"),
+            "Debug no longer shows the other fields: {shown}"
+        );
+    }
+
     #[test]
     fn stored_key_uses_serde_renames_for_compat() {
         let k = StoredKey {

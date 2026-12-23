@@ -1715,6 +1715,26 @@ and a restart of that node. QmOwnPeerId is this node's peer ID.
         (log, manifest, sums)
     }
 
+    /// The secret key that opens a requested bundle is never printed.
+    #[test]
+    fn a_request_secret_key_never_reaches_debug_output() {
+        let key = RequestKey {
+            target: "QmTarget".into(),
+            request_id: "3f".repeat(16),
+            kem_secret_key: "5eed".repeat(16),
+            since_unix: 1,
+            until_unix: 2,
+        };
+        let shown = format!("{key:?}");
+        if shown.contains(&key.kem_secret_key) {
+            panic!("VULNERABLE: a log request's secret key is printed by Debug");
+        }
+        assert!(
+            shown.contains("QmTarget"),
+            "Debug no longer shows the other fields: {shown}"
+        );
+    }
+
     /// A target's sealed fixture opens with the request's key alone and
     /// writes the export layout; a changed file or name is refused.
     #[test]

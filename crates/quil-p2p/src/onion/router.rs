@@ -345,6 +345,21 @@ mod tests {
         }
     }
 
+    /// A hop's shared secret, which keys its layer of the circuit, is never
+    /// printed.
+    #[test]
+    fn a_hop_secret_never_reaches_debug_output() {
+        let hop = make_hop(b"relay", &[0x5e; 32]);
+        let shown = format!("{hop:?}");
+        if shown.contains("94, 94") {
+            panic!("VULNERABLE: an onion hop's shared secret is printed by Debug");
+        }
+        assert!(
+            shown.contains("127.0.0.1:9000"),
+            "Debug no longer shows the other fields: {shown}"
+        );
+    }
+
     #[tokio::test]
     async fn create_circuit_kem_encapsulates_to_onion_key() {
         // A hop that carries only the relay's sntrup761 onion public key (no
