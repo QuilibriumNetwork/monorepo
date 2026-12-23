@@ -1142,6 +1142,8 @@ pub struct WorkerAllocator {
     /// is recorded, whatever the registry says about the allocation meanwhile.
     /// The closing committee needs its quorum to finalize that seal.
     session_authority: RwLock<Option<Arc<quil_hypergraph::HypergraphCrdt>>>,
+    /// The failed reads of [`Self::committed_tips`].
+    committed_tip_reads: crate::committed_tip_reads::TipReadLog,
     /// Staged splits and merges. A confirmation encodes their targets from the
     /// confirming worker's store, so they stay protected from eviction. Unset
     /// means unknown: no eviction is requested.
@@ -1864,8 +1866,8 @@ impl WorkerAllocator {
     }
 
     /// The frame GLOBAL committed for each of `filters` that has one
-    /// ([`crate::app_handoff::committed_tips`]); none without authenticated
-    /// GLOBAL state or when it is unreadable.
+    /// ([`crate::app_handoff::committed_tip`]); none without authenticated
+    /// GLOBAL state or when it is unreadable, which is logged.
     pub(crate) fn committed_tips(&self, filters: &[Vec<u8>]) -> HashMap<Vec<u8>, u64> {
         let Some(global) = self
             .session_authority
@@ -1875,13 +1877,11 @@ impl WorkerAllocator {
         else {
             return HashMap::new();
         };
-        match crate::app_handoff::committed_tips(&global, filters) {
-            Ok(tips) => tips.into_iter().collect(),
-            Err(error) => {
-                debug!(%error, "committed shard tips unreadable; binding prefers any holder of a shard's data");
-                HashMap::new()
-            }
-        }
+        self.committed_tip_reads
+            .read(&global, filters)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
     }
 
     pub fn set_session_authority(&self, global: Arc<quil_hypergraph::HypergraphCrdt>) {
@@ -1949,6 +1949,10 @@ impl WorkerAllocator {
             seniority_merge_resume_epoch: std::sync::atomic::AtomicU64::new(0),
             allocation_priority: RwLock::new(None),
             session_authority: RwLock::new(None),
+            committed_tip_reads: crate::committed_tip_reads::TipReadLog::new(
+                "worker allocator",
+                "binding takes any holder of a shard's data, however far behind; replay gains are not judged",
+            ),
             last_priority_review_frame: std::sync::atomic::AtomicU64::new(0),
             last_rebind_outcome: std::sync::atomic::AtomicU64::new(0),
             last_rebind_outcome_frame: std::sync::atomic::AtomicU64::new(0),

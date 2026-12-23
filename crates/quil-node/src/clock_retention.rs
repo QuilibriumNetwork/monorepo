@@ -539,12 +539,21 @@ type PinTips = Arc<
         + Sync,
 >;
 
+/// The log of a frame pruner's failed reads of GLOBAL's committed frames.
+fn tip_reads() -> quil_engine::committed_tip_reads::TipReadLog {
+    quil_engine::committed_tip_reads::TipReadLog::new(
+        "frame pruner",
+        "the stored frames of these shards are kept",
+    )
+}
+
 /// The [`PinTips`] a worker's pruner reads.
 fn pin_tips() -> PinTips {
-    Arc::new(|pin, filters| match pin.global.as_ref() {
+    let reads = tip_reads();
+    Arc::new(move |pin, filters| match pin.global.as_ref() {
         // A shard without GLOBAL state has no committed frame: kept.
         None => Some(Vec::new()),
-        Some(global) => quil_engine::app_handoff::committed_tips(global, filters).ok(),
+        Some(global) => reads.read(global, filters),
     })
 }
 
@@ -849,11 +858,10 @@ pub(crate) type CommittedTips = Arc<TipReader<'static>>;
 /// [`CommittedTips`] read from the node's GLOBAL state; none once it has
 /// gone or when it cannot be read.
 fn committed_tips(global: Weak<quil_hypergraph::HypergraphCrdt>) -> CommittedTips {
+    let reads = tip_reads();
     Arc::new(move |filters| {
-        let global = global.upgrade()?;
-        quil_engine::app_handoff::committed_tips(&global, filters)
-            .ok()
-            .map(|tips| tips.into_iter().collect())
+        let tips = reads.read(&global.upgrade()?, filters)?;
+        Some(tips.into_iter().collect())
     })
 }
 

@@ -13,6 +13,7 @@ pub mod archive_ingest;
 pub mod archive_preverify;
 pub mod bounded_warn;
 mod closing_certificate;
+pub mod committed_tip_reads;
 pub mod committee;
 pub mod consensus_metrics;
 pub mod consensus_types;

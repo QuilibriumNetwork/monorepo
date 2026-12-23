@@ -152,6 +152,8 @@ pub struct ArchiveAppShardIngest {
     prover_registry: Arc<dyn ProverRegistryTrait>,
     /// When [`Self::request_committed_tips`] last compared them.
     last_tip_scan: Option<Instant>,
+    /// The failed reads of [`Self::request_committed_tips`].
+    committed_tip_reads: crate::committed_tip_reads::TipReadLog,
     /// Shards whose committed GLOBAL tip this archive does not serve.
     missing_tips: HashMap<Vec<u8>, MissingTip>,
     /// Per shard whose committed GLOBAL tip is above this archive's cursor,
@@ -781,6 +783,10 @@ impl ArchiveAppShardIngest {
             prover_registry: prover_registry.clone(),
             tracked: TrackedShards::new(prover_registry.clone(), hypergraph.clone()),
             last_tip_scan: None,
+            committed_tip_reads: crate::committed_tip_reads::TipReadLog::new(
+                "archive ingest",
+                "frames GLOBAL committed that this archive lacks are not asked for",
+            ),
             missing_tips: HashMap::new(),
             committed_ranges: HashMap::new(),
             range_window: RangeWindow::default(),
@@ -1932,7 +1938,7 @@ impl ArchiveAppShardIngest {
             .map(|summary| summary.filter)
             .filter(|filter| !filter.is_empty())
             .collect();
-        let Ok(tips) = crate::app_handoff::committed_tips(&self.hypergraph, &filters) else {
+        let Some(tips) = self.committed_tip_reads.read(&self.hypergraph, &filters) else {
             return;
         };
         let ranges = tips.clone();
