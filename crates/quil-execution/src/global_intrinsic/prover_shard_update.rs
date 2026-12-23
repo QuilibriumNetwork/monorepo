@@ -247,26 +247,6 @@ pub fn verify_header_relays(global_frame: u64, frame_header: &FrameHeader) -> Re
     Ok(())
 }
 
-/// Refuse a header whose accumulator report GLOBAL frame `global_frame`
-/// refuses whatever it executes before the header
-/// ([`refuse_report`](crate::token_intrinsic::global_accumulator::refuse_report)).
-/// `state` is committed state before that frame.
-#[cfg_attr(not(feature = "confidential-tokens"), allow(unused_variables))]
-pub fn refuse_header_report(
-    state: &HypergraphState,
-    global_frame: u64,
-    frame_header: &FrameHeader,
-) -> Result<()> {
-    #[cfg(feature = "confidential-tokens")]
-    crate::token_intrinsic::global_accumulator::refuse_report(
-        state,
-        global_frame,
-        &frame_header.address,
-        &frame_header.accumulator,
-    )?;
-    Ok(())
-}
-
 /// Write the GLOBAL settlement record of every relayed entry not yet recorded.
 /// Idempotent: a header re-carries its window, so most entries are repeats.
 /// From the committed-credit frame (`settlement_record::committed_credit_frame`)

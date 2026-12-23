@@ -811,13 +811,13 @@ impl ArchiveAppShardIngest {
             prewarm: None,
             execution_manager,
             inclusion_prover,
+            held_bodies: HeldBodies::over(hypergraph.clone()),
             hypergraph,
             last_materialized: HashMap::new(),
             buffered: HashMap::new(),
             stored: HashMap::new(),
             stored_runs: HashMap::new(),
             held_run_end: HashMap::new(),
-            held_bodies: HeldBodies::default(),
             held: HashMap::new(),
             gap_requests: None,
             prefetch_requests: None,
@@ -3187,7 +3187,7 @@ impl ArchiveAppShardIngest {
             (HashMap::new(), None)
         } else {
             let last = self.materialized_height(address)?;
-            self.carried_chain(address, last, vouched, global_frame)
+            self.carried_chain(address, last, vouched, global_frame)?
         };
         let reached = loop {
             let last = self.materialized_height(address)?;
@@ -3445,13 +3445,22 @@ impl ArchiveAppShardIngest {
     /// number. A buffered copy of another identity is dropped and asked for
     /// again ([`Self::drop_sibling`]). Returns the identities, and the highest
     /// frame whose dropped copy left the frames below it unnamed.
+    ///
+    /// Once GLOBAL frames move shards through the headers they executed
+    /// (`follow_executed_tip_frame`), a session's first frame, carried or
+    /// buffered, brings the last frame of the session before it, which no
+    /// header may have brought: the parent it names, the session's genesis, is
+    /// read as the frame GLOBAL closed that session at
+    /// ([`crate::app_handoff::opened_over`]). A number whose copy was dropped
+    /// for another identity then is owed under the one named now. `Err` while
+    /// GLOBAL's records cannot be read, with no copy dropped.
     fn carried_chain(
         &mut self,
         address: &[u8],
         last: u64,
         vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
         global_frame: Option<u64>,
-    ) -> (HashMap<u64, [u8; 32]>, Option<u64>) {
+    ) -> quil_types::error::Result<CarriedChain> {
         let headers: ChainHeaders = vouched
             .iter()
             .filter(|(&number, header)| {
@@ -3462,20 +3471,47 @@ impl ArchiveAppShardIngest {
                 (number, (frame_identity(header), parent))
             })
             .collect();
+        let follows = global_frame.is_some_and(|frame| {
+            frame > quil_execution::global_intrinsic::handoff::follow_executed_tip_frame()
+        });
+        let copy_at = |number: u64| {
+            let copy = self.buffered.get(address)?.get(&number)?.header.as_ref()?;
+            Some(ChainCopy {
+                identity: frame_identity(copy),
+                parent: <[u8; 32]>::try_from(copy.parent_selector.as_slice()).ok(),
+                buffered: true,
+            })
+        };
+        let mut unread = None;
+        let steps = walk_carried_chain(last, &headers, copy_at, |number, parent| {
+            if !follows {
+                return None;
+            }
+            crate::app_handoff::opened_over(&self.hypergraph, address, number, parent)
+                .unwrap_or_else(|error| {
+                    unread.get_or_insert(error);
+                    None
+                })
+        });
+        if let Some(error) = unread {
+            return Err(error);
+        }
         let mut carried = HashMap::new();
         let mut broken = None;
-        walk_carried_chain(last, &headers, |number, identity, has_header| {
+        for step in steps {
+            let ChainStep {
+                number,
+                identity,
+                has_header,
+                copy,
+            } = step;
             carried.insert(number, identity);
-            let copy = self
-                .buffered
-                .get(address)
-                .and_then(|m| m.get(&number))
-                .and_then(|frame| frame.header.as_ref())
-                .map(|copy| ChainCopy {
-                    identity: frame_identity(copy),
-                    parent: <[u8; 32]>::try_from(copy.parent_selector.as_slice()).ok(),
-                    buffered: true,
-                });
+            if follows {
+                let dropped = self.carried.get_mut(address);
+                if let Some(owed) = dropped.and_then(|dropped| dropped.get_mut(&number)) {
+                    *owed = identity;
+                }
+            }
             if copy.is_none_or(|copy| copy.identity != Some(identity)) {
                 if copy.is_some() {
                     self.drop_sibling(address, number, identity);
@@ -3505,9 +3541,8 @@ impl ArchiveAppShardIngest {
                     }
                 }
             }
-            copy
-        });
-        (carried, broken)
+        }
+        Ok((carried, broken))
     }
 
     /// Drop the held copy of frame `number` of `address`, another frame than
@@ -4510,9 +4545,12 @@ fn body_digest(frame: &AppShardFrame) -> [u8; 32] {
 /// it materializes and the receive loop held while it verified each gossiped
 /// frame, and to carry no shard header at all when the wait ran out: on
 /// 2026-10-27 most proposals of every archive did.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct HeldBodies {
     inner: Arc<std::sync::Mutex<HeldBodiesInner>>,
+    /// GLOBAL state, whose records name the frame a session opened over
+    /// ([`Self::mismatch`]).
+    global: Arc<quil_hypergraph::HypergraphCrdt>,
 }
 
 #[derive(Default)]
@@ -4552,6 +4590,47 @@ struct HeldRun {
 }
 
 impl HeldBodies {
+    fn over(global: Arc<quil_hypergraph::HypergraphCrdt>) -> Self {
+        Self {
+            inner: Default::default(),
+            global,
+        }
+    }
+
+    /// [`other_copy_in`] for `need`, with parents read as sequenced ingest
+    /// reads them: a session's first frame names the session's genesis, which
+    /// stands for the frame GLOBAL closed the session before it at
+    /// ([`ArchiveAppShardIngest::carried_chain`]). Only once this archive has
+    /// executed the frame from which ingest does so; unreadable records leave
+    /// the mismatch, and the header is checked again later.
+    ///
+    /// GLOBAL's records are read only for a chain that fails without them, and
+    /// over a copy of what is held, so no other user of the record waits.
+    fn mismatch(&self, need: &ShardBodyNeed) -> Option<HeldMismatch> {
+        let found = {
+            let inner = self.lock();
+            let run = inner.runs.get(&need.address)?;
+            other_copy_in(run, inner.copies.get(&need.address), need, |_, _| None)?
+        };
+        let executed = self
+            .global
+            .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key());
+        let follow = quil_execution::global_intrinsic::handoff::follow_executed_tip_frame();
+        if !executed.is_ok_and(|executed| executed >= follow) {
+            return Some(found);
+        }
+        let (run, copies) = {
+            let inner = self.lock();
+            let run = *inner.runs.get(&need.address)?;
+            (run, inner.copies.get(&need.address).cloned())
+        };
+        other_copy_in(&run, copies.as_ref(), need, |number, parent| {
+            crate::app_handoff::opened_over(&self.global, &need.address, number, parent)
+                .ok()
+                .flatten()
+        })
+    }
+
     /// The record, also after a holder panicked.
     fn lock(&self) -> std::sync::MutexGuard<'_, HeldBodiesInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -4627,13 +4706,12 @@ impl HeldBodies {
     /// that number voted, and a frame finalized that no archive could
     /// execute.
     pub fn held_for_vote(&self, need: &ShardBodyNeed) -> Option<u64> {
-        let inner = self.lock();
-        let run = inner.runs.get(&need.address)?;
+        let run = *self.lock().runs.get(&need.address)?;
         let through = need.frame_number;
         if !(through <= run.through || (need.empty && through == run.through + 1)) {
             return None;
         }
-        other_copy_in(run, inner.copies.get(&need.address), need)
+        self.mismatch(need)
             .is_none()
             .then(|| through.saturating_sub(run.cursor))
     }
@@ -4643,9 +4721,7 @@ impl HeldBodies {
     /// the parent the buffered chain names: the frames sequenced ingest
     /// would drop and wait for ([`ArchiveAppShardIngest::carried_chain`]).
     pub fn other_copy(&self, need: &ShardBodyNeed) -> Option<HeldMismatch> {
-        let inner = self.lock();
-        let run = inner.runs.get(&need.address)?;
-        other_copy_in(run, inner.copies.get(&need.address), need)
+        self.mismatch(need)
     }
 
     /// Remember the identity of `frame`, held at `number` of `address` above
@@ -4783,30 +4859,29 @@ fn other_copy_in(
     run: &HeldRun,
     copies: Option<&BTreeMap<u64, HeldCopy>>,
     need: &ShardBodyNeed,
+    opened_over: impl FnMut(u64, &[u8; 32]) -> Option<Option<[u8; 32]>>,
 ) -> Option<HeldMismatch> {
     let headers = BTreeMap::from([(need.frame_number, (need.selector, need.parent))]);
-    let mut mismatch = None;
-    walk_carried_chain(run.cursor, &headers, |number, named, _| {
-        if mismatch.is_some() || number > run.through {
-            return None;
-        }
-        let Some(copy) = copies.and_then(|copies| copies.get(&number)) else {
-            mismatch = Some(HeldMismatch::Unknown(number));
-            return None;
-        };
-        if copy.committed {
-            return None;
-        }
-        if copy.identity != named {
-            mismatch = Some(HeldMismatch::Other(number));
-        }
-        Some(ChainCopy {
+    let held = |number: u64| {
+        copies
+            .filter(|_| number <= run.through)
+            .and_then(|copies| copies.get(&number))
+    };
+    let copy_at = |number: u64| {
+        held(number).map(|copy| ChainCopy {
             identity: Some(copy.identity),
             parent: copy.parent,
-            buffered: copy.buffered,
+            buffered: copy.buffered && !copy.committed,
         })
-    });
-    mismatch
+    };
+    walk_carried_chain(run.cursor, &headers, copy_at, opened_over)
+        .into_iter()
+        .filter(|step| step.number <= run.through)
+        .find_map(|step| match held(step.number) {
+            None => Some(HeldMismatch::Unknown(step.number)),
+            Some(copy) if copy.committed || copy.identity == step.identity => None,
+            Some(_) => Some(HeldMismatch::Other(step.number)),
+        })
 }
 
 /// Within [`MAX_HELD_COPIES_PER_SHARD`] copies outside the buffer, forget
@@ -4832,6 +4907,11 @@ fn bound_copies(copies: &mut BTreeMap<u64, HeldCopy>) {
 /// its own frame and for its parent.
 type ChainHeaders = BTreeMap<u64, (Option<[u8; 32]>, Option<[u8; 32]>)>;
 
+/// What a walk found ([`ArchiveAppShardIngest::carried_chain`]): the identity
+/// of each frame, and the highest frame whose dropped copy left the frames
+/// below it unnamed.
+type CarriedChain = (HashMap<u64, [u8; 32]>, Option<u64>);
+
 /// A copy of a shard frame held where a walk down a carried chain looks
 /// ([`walk_carried_chain`]): its identity, its parent's, and whether it is
 /// buffered.
@@ -4842,14 +4922,29 @@ struct ChainCopy {
     buffered: bool,
 }
 
+/// A frame a walk down a carried chain reached ([`walk_carried_chain`]): the
+/// identity named there, whether a header is at it, and the copy held there.
+#[derive(Clone, Copy, Debug)]
+struct ChainStep {
+    number: u64,
+    identity: [u8; 32],
+    has_header: bool,
+    copy: Option<ChainCopy>,
+}
+
 /// Walk, top down, the frames of a shard above `last` that sequenced ingest
 /// checks for the carried `headers` (by frame number: the identity and the
 /// parent each names): each header names its own frame and its parent, and
-/// a buffered copy of the frame named names its parent in turn. `visit` is
-/// called at each frame named, with the identity named there and whether a
-/// header is at it, and returns the copy held there, if any. Below a frame
-/// that neither a header nor a buffered copy of the frame named names a
-/// parent for, the walk resumes at the next header below.
+/// a buffered copy of the frame named, which `copy_at` gives, names its parent
+/// in turn. Below a frame that neither a header nor a buffered copy of the
+/// frame named names a parent for, the walk resumes at the next header below.
+///
+/// `opened_over` tells what a parent stands for when the frame naming it opens
+/// a session ([`crate::app_handoff::opened_over`]); `None` leaves the parent as
+/// named. It is asked at most once for each frame reached, and not where the
+/// copy below is the parent named, where a header is below, or at `last` + 1.
+/// A parent that names no copy held ends the chain, so in practice it is asked
+/// once for each session opening the walk passes and once where a chain ends.
 ///
 /// One walk for both sides: sequenced ingest drops a copy it reaches of
 /// another identity and waits for the named one
@@ -4861,8 +4956,10 @@ struct ChainCopy {
 fn walk_carried_chain(
     last: u64,
     headers: &ChainHeaders,
-    mut visit: impl FnMut(u64, [u8; 32], bool) -> Option<ChainCopy>,
-) {
+    copy_at: impl Fn(u64) -> Option<ChainCopy>,
+    mut opened_over: impl FnMut(u64, &[u8; 32]) -> Option<Option<[u8; 32]>>,
+) -> Vec<ChainStep> {
+    let mut steps = Vec::new();
     let mut named = None;
     let mut number = headers.keys().next_back().copied().unwrap_or(0);
     while number > last {
@@ -4875,15 +4972,29 @@ fn walk_carried_chain(
             number = headers.range(..number).next_back().map_or(0, |(&n, _)| n);
             continue;
         };
-        let copy = visit(number, identity, header.is_some());
+        let copy = copy_at(number);
+        steps.push(ChainStep {
+            number,
+            identity,
+            has_header: header.is_some(),
+            copy,
+        });
         named = match header {
             Some(&(_, parent)) => parent,
             None => copy
                 .filter(|copy| copy.buffered && copy.identity == Some(identity))
                 .and_then(|copy| copy.parent),
         };
-        number -= 1;
+        let below = number - 1;
+        if let Some(parent) = named {
+            let linked = || copy_at(below).is_some_and(|copy| copy.identity == Some(parent));
+            if below > last && !headers.contains_key(&below) && !linked() {
+                named = opened_over(number, &parent).unwrap_or(named);
+            }
+        }
+        number = below;
     }
+    steps
 }
 
 /// The shards whose gossiped frames an archive ingests: those the prover
@@ -7188,7 +7299,9 @@ pub(crate) mod tests {
         assert_eq!(held.frames_held_for(&header_need(&header, false)), None);
         // Execution drops that copy.
         let vouched = HashMap::from([(named, header.clone())]);
-        ingest.carried_chain(&filter, cursor, &vouched, None);
+        ingest
+            .carried_chain(&filter, cursor, &vouched, None)
+            .unwrap();
         assert!(
             !ingest.buffered[&filter].contains_key(&(first + 1)),
             "sequenced ingest drops the copy the voter checked"
@@ -7209,6 +7322,42 @@ pub(crate) mod tests {
             "unremembered_copy_voted: a copy execution checks, whose identity is forgotten, counted as held"
         );
         assert_eq!(held.other_copy(&need), Some(HeldMismatch::Unknown(first)));
+    }
+
+    /// Whether a buffered copy's parent is a session's genesis cannot be told
+    /// while GLOBAL's records cannot be read: the walk is retried, and drops no
+    /// copy. Copies linked by identity need no record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_walk_whose_records_cannot_be_read_drops_no_copy() {
+        use quil_execution::global_intrinsic::handoff;
+        struct Unset;
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                handoff::set_follow_executed_tip_frame_for_thread(None);
+            }
+        }
+        let _policy = install_handoff_policy();
+        let _unset = Unset;
+        handoff::set_follow_executed_tip_frame_for_thread(Some(0));
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        for linked in [true, false] {
+            let mut frames = chain(&filter, 4);
+            if !linked {
+                frames[1].header.as_mut().unwrap().parent_selector = vec![0x5e; 32];
+            }
+            let (ingest, _) = fixture();
+            let mut ingest = ingest.sequenced();
+            for frame in &frames {
+                ingest.admit(&filter, frame.clone(), true);
+            }
+            let vouched = HashMap::from([(4, frames[3].header.clone().unwrap())]);
+            let walked = ingest.carried_chain(&filter, 0, &vouched, Some(1));
+            assert_eq!(
+                (walked.is_ok(), ingest.buffered[&filter].len()),
+                (linked, 4),
+                "unreadable: a copy that needs the records must stop the walk, and none be dropped"
+            );
+        }
     }
 
     /// A new session's first frame names the session's genesis, not the
@@ -7888,7 +8037,7 @@ pub(crate) mod tests {
         while gaps.try_recv().is_ok() {}
         crate::inclusion_summary::roll_now();
         let vouched = HashMap::from([(2, frames[1].header.clone().unwrap())]);
-        ingest.carried_chain(&filter, 1, &vouched, None);
+        ingest.carried_chain(&filter, 1, &vouched, None).unwrap();
         assert_eq!(gaps.try_recv().unwrap(), (filter.clone(), 2));
         expect(
             "carried",

@@ -659,12 +659,6 @@ async fn node_main() -> anyhow::Result<ExitCode> {
         presence_exclusion_frame = %if presence_exclusion_from == u64::MAX { "never".to_string() } else { presence_exclusion_from.to_string() },
         "committee successors leaving out members recorded absent from a stalled session"
     );
-    let strict_vouch_from =
-        quil_execution::global_intrinsic::handoff::init_strict_vouch_frame(args.network);
-    info!(
-        strict_vouch_frame = %if strict_vouch_from == u64::MAX { "never".to_string() } else { strict_vouch_from.to_string() },
-        "archives materializing no shard through a header GLOBAL execution refuses for its relays or report"
-    );
     let early_fence_from =
         quil_execution::global_intrinsic::handoff::init_early_fence_frame(args.network);
     info!(
@@ -680,6 +674,13 @@ async fn node_main() -> anyhow::Result<ExitCode> {
     info!(
         signed_frame_activation_frame = %if signed_frame_from == u64::MAX { "never".to_string() } else { signed_frame_from.to_string() },
         "included app frames recording their signers' last signed frame and sessions' tip-advance frames"
+    );
+    // After the two frames above, which decide where tip frames are recorded.
+    let follow_executed_tip_from =
+        quil_execution::global_intrinsic::handoff::init_follow_executed_tip_frame(args.network);
+    info!(
+        follow_executed_tip_frame = %if follow_executed_tip_from == u64::MAX { "never".to_string() } else { follow_executed_tip_from.to_string() },
+        "archives moving app shards only through shard headers GLOBAL executed, one GLOBAL frame later"
     );
     let silent =
         quil_execution::global_intrinsic::handoff::silence::init_silent_fence(args.network);

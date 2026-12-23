@@ -2434,25 +2434,6 @@ mod tests {
             records::materialize_report(&state, 9, &holder, &report(260)).is_err(),
             "a block the shard owns"
         );
-        // Judged on committed state before the frame executes: the same
-        // answers, nothing written.
-        state.commit().unwrap();
-        state.abort();
-        let mut reports = records::FrameReports::new(&state, 9);
-        reports.add(&holder, &report(130)).expect("the first");
-        reports.add(&holder, &report(130)).expect("the same again");
-        assert!(
-            reports.add(&holder, &attesting(130, 1)).is_err(),
-            "frame attestation: one contradicting an earlier one must be held"
-        );
-        assert!(
-            reports.add(&holder, &report(130)).is_err(),
-            "frame attestation: after a failed one nothing is certain"
-        );
-        assert!(
-            !orphan(&state, &APP, 130).unwrap().unwrap().moved,
-            "judging moves no orphan"
-        );
         records::materialize_report(&state, 9, &holder, &report(130)).unwrap();
         set_orphan_replacement_frame_for_test(None);
         assert_eq!(

@@ -2724,6 +2724,11 @@ pub(crate) type AppIngestCell = Arc<
 /// the chain or move a shard ahead of it. Every archive decides this from the
 /// same state.
 ///
+/// From the follow executed tip frame ([`follows_executed_tip_at`]) a session
+/// header moves its shard one GLOBAL frame later, before the frame after the
+/// one that carried it, and only if that one executed it
+/// ([`executed_shard_headers`]).
+///
 /// A frame that keeps waiting names the shards and frames it waits for: the
 /// wait itself was silent, and an archive sat on one GLOBAL frame for two
 /// days with nothing in its log but the stall.
@@ -2745,9 +2750,7 @@ fn sequenced_ingest_hook(
     /// GLOBAL frames read ahead of a waiting one, about half an hour of them.
     const LOOKAHEAD_FRAMES: u64 = 120;
     const LOOKAHEAD_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
-    // (GLOBAL frame, waiting since, last logged)
-    let wait: std::sync::Mutex<Option<(u64, std::time::Instant, Option<std::time::Instant>)>> =
-        Default::default();
+    let wait: std::sync::Mutex<Option<GlobalWait>> = Default::default();
     // (GLOBAL frame, read at, per shard the highest frame the frames after it carry)
     let lookahead: std::sync::Mutex<
         Option<(
@@ -2756,6 +2759,8 @@ fn sequenced_ingest_hook(
             std::collections::BTreeMap<Vec<u8>, u64>,
         )>,
     > = Default::default();
+    // The last GLOBAL frame whose passed over headers were logged.
+    let passed_over_logged = std::sync::atomic::AtomicU64::new(0);
     let sequence = move |frame: &quil_types::proto::global::GlobalFrame| {
         let Some(ingest) = cell.get() else {
             return Ok(false); // not built yet: execute nothing without it
@@ -2771,7 +2776,6 @@ fn sequenced_ingest_hook(
         let VouchedHeaders {
             shards: mut vouched,
             mut unheld_anchors,
-            held,
         } = vouched_shard_headers(
             frame,
             frame_number,
@@ -2780,10 +2784,12 @@ fn sequenced_ingest_hook(
             frame_prover.as_ref(),
             prover_registry.as_ref(),
         )?;
-        // The previous frame's held headers have been executed or refused.
-        // One below the strict vouch frame held none.
+        // Execution has judged the previous frame's session headers: the ones
+        // it went through move their shards now. Read from the stored frame
+        // and committed state, so a restart in between changes nothing.
         let previous = frame_number.saturating_sub(1);
-        if strict_vouch_at(previous) {
+        let mut passed_over = Default::default();
+        if follows_executed_tip_at(previous) {
             let cursor = crdt
                 .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key())
                 .ok();
@@ -2792,18 +2798,19 @@ fn sequenced_ingest_hook(
             };
             match clock.get_global_clock_frame(previous) {
                 Ok(executed) => {
-                    let (accepted, anchors) =
-                        accepted_shard_headers(&executed, clock.as_ref(), &state, height)?;
-                    unheld_anchors.extend(anchors);
-                    for header in accepted {
+                    let followed =
+                        executed_shard_headers(&executed, clock.as_ref(), &state, height)?;
+                    unheld_anchors.extend(followed.unheld_anchors);
+                    passed_over = followed.passed_over;
+                    for header in followed.taken {
                         vouched
                             .entry(header.address.clone())
                             .or_default()
                             .insert(header.frame_number, header);
                     }
                 }
-                // Which of its headers were held is unknown without the
-                // record: waited for, like a header's anchor.
+                // Which headers it carried is unknown without the record:
+                // waited for, like a header's anchor.
                 Err(_) if previous > 0 && cursor == Some(previous) => {
                     unheld_anchors.insert(previous);
                 }
@@ -2894,15 +2901,19 @@ fn sequenced_ingest_hook(
             parked: parked_anchors.into_iter().collect(),
         };
         if missing.is_empty() && unheld_anchors.is_empty() {
-            if !held.is_empty() {
-                warn!(
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut wait = wait.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(waited) = ended_wait(&mut wait, frame_number) {
+                info!(
                     frame = frame_number,
-                    ?held,
-                    until = "the next GLOBAL frame, if this one accepts them",
-                    "shard headers not materialized before this GLOBAL frame executes: their \
-                     accumulator reports conflict with committed state or with an earlier report \
-                     of the frame, so only execution can tell"
+                    waited_secs = waited.as_secs(),
+                    "GLOBAL frame has every frame it waited for; it can execute"
                 );
+            }
+            drop(wait);
+            // The hook runs again on every attempt at this frame.
+            if !passed_over.is_empty() && passed_over_logged.swap(previous, Relaxed) != previous {
+                log_passed_over(previous, &passed_over);
             }
             return Ok(true);
         }
@@ -2961,11 +2972,22 @@ fn sequenced_ingest_hook(
     quil_engine::global_finalization::SequencedIngest::new(sequence)
 }
 
-/// Whether the headers GLOBAL frame `frame_number` carries are vouched for
-/// only as execution judges them
-/// ([`quil_execution::global_intrinsic::handoff::strict_vouch_frame`]).
-fn strict_vouch_at(frame_number: u64) -> bool {
-    frame_number >= quil_execution::global_intrinsic::handoff::strict_vouch_frame()
+/// The GLOBAL frame that waits for frames this archive lacks, since when, and
+/// when that was last logged.
+type GlobalWait = (u64, std::time::Instant, Option<std::time::Instant>);
+
+/// End `wait`, as GLOBAL frame `frame_number` lacks nothing: how long it
+/// waited, when its wait was logged.
+fn ended_wait(wait: &mut Option<GlobalWait>, frame_number: u64) -> Option<std::time::Duration> {
+    let (frame, since, logged) = wait.take()?;
+    (frame == frame_number && logged.is_some()).then(|| since.elapsed())
+}
+
+/// Whether the session headers GLOBAL frame `frame_number` carries move their
+/// shards only once it has executed
+/// ([`quil_execution::global_intrinsic::handoff::follow_executed_tip_frame`]).
+fn follows_executed_tip_at(frame_number: u64) -> bool {
+    frame_number >= quil_execution::global_intrinsic::handoff::follow_executed_tip_frame()
 }
 
 /// What a GLOBAL frame's shard headers require before it executes.
@@ -2981,10 +3003,6 @@ struct VouchedHeaders {
     /// cannot judge a header anchored to one either, and a frame number is
     /// only a claim until it can, so the frame waits for them.
     unheld_anchors: std::collections::BTreeSet<u64>,
-    /// Headers that pass, but whose report only execution can judge
-    /// ([`held_reports`]): shard, frame and why. The next GLOBAL frame
-    /// materializes the ones execution accepted ([`accepted_shard_headers`]).
-    held: Vec<String>,
 }
 
 /// The parts of one GLOBAL frame's sequenced application-frame ingest
@@ -3045,166 +3063,320 @@ fn shard_headers(
         })
 }
 
-/// Which headers of a GLOBAL frame execution is not certain to accept for
-/// their accumulator reports, by position among its shard headers, with the
-/// reason. `refused` tells the headers execution is certain to refuse, whose
-/// reports it never reads. A seal's drain headers report too, in the frame's
-/// order. Reads committed state before the frame: what execution starts from.
-/// An error is this node's, its state unavailable or unreadable: a report it
-/// cannot read says nothing of the later ones judged against it, so the pass
-/// ends until a retry.
-#[cfg_attr(not(feature = "confidential-tokens"), allow(unused_variables))]
-fn held_reports(
-    frame: &quil_types::proto::global::GlobalFrame,
-    frame_number: u64,
+/// Whether a session certified `op`. A certificate of a positive generation
+/// names one, authorized or not; generation zero is a legacy certificate
+/// unless its shard has a session of that generation.
+fn certified_by_session(
     state: &quil_execution::hypergraph_state::HypergraphState,
-    refused: impl Fn(usize) -> bool,
-) -> quil_types::error::Result<std::collections::BTreeMap<usize, String>> {
-    #[allow(unused_mut)] // without the feature nothing reports
-    let mut held = std::collections::BTreeMap::new();
-    #[cfg(feature = "confidential-tokens")]
-    {
-        use quil_execution::global_intrinsic::{frame_header::FrameHeader, handoff};
-        use quil_execution::token_intrinsic::global_accumulator::FrameReports;
-        use quil_types::proto::global::message_request::Request;
-        let mut reports = FrameReports::new(state, frame_number);
-        let mut position = 0;
-        for request in frame.requests.iter().flat_map(|bundle| &bundle.requests) {
-            match request.request.as_ref() {
-                Some(Request::Shard(header)) => {
-                    if !refused(position) {
-                        match reports.add(&header.address, &header.accumulator) {
-                            Ok(()) => {}
-                            Err(error) if error.is_execution_unavailable() => return Err(error),
-                            Err(error) => {
-                                held.insert(position, error.to_string());
-                            }
-                        }
-                    }
-                    position += 1;
-                }
-                Some(Request::CommitteeHandoff(payload)) => {
-                    let drain = handoff::SealSubmission::from_canonical_bytes(payload)
-                        .map(|seal| seal.drain)
-                        .unwrap_or_default();
-                    for header in drain
-                        .iter()
-                        .filter_map(|bytes| FrameHeader::from_canonical_bytes(bytes).ok())
-                    {
-                        // Nothing of a drained header is held here: it only
-                        // counts against the later reports.
-                        match reports.add(&header.address, &header.accumulator) {
-                            Err(error) if error.is_execution_unavailable() => return Err(error),
-                            Ok(()) | Err(_) => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+    op: &quil_execution::global_intrinsic::frame_header::FrameHeader,
+) -> bool {
+    use quil_cw_consensus::app_cert;
+    let generation = app_cert::unwrap_cert_from_header(&op.public_key_signature_bls48581)
+        .and_then(app_cert::unverified_finalization_epoch);
+    match generation {
+        None => false,
+        Some(0) => matches!(certifying_session(state, op), Ok(Some(_))),
+        Some(_) => true,
     }
-    Ok(held)
 }
 
-/// The authorized session whose certificate `op` carries, read as history:
-/// its session may have sealed since. `None` for a legacy certificate, and
-/// for a header that does not verify, whatever is wrong with it: a pass over
-/// a frame's headers goes on. An error is this node's, its state unavailable
-/// or unreadable, and ends the pass until a retry.
+/// The session whose certificate a header carries, against committed state.
+struct Certifying {
+    session: quil_cw_consensus::handoff::Session,
+    /// Only history accepts the header now
+    /// ([`frames::verify_history`]): its session sealed at a higher view than
+    /// the header's own, so its execution preceded that seal.
+    ///
+    /// [`frames::verify_history`]: quil_execution::global_intrinsic::handoff::frames::verify_history
+    sealed_since: bool,
+}
+
+/// The authorized session whose certificate `op` carries. `None` for a legacy
+/// certificate, and for a header that does not verify, whatever is wrong with
+/// it: a pass over a frame's headers goes on. An error is this node's, its
+/// state unavailable or unreadable, and ends the pass until a retry.
 fn certifying_session(
     state: &quil_execution::hypergraph_state::HypergraphState,
     op: &quil_execution::global_intrinsic::frame_header::FrameHeader,
-) -> quil_types::error::Result<Option<quil_cw_consensus::handoff::Session>> {
+) -> quil_types::error::Result<Option<Certifying>> {
     use quil_execution::global_intrinsic::handoff::frames;
     let Some(certificate) =
         quil_cw_consensus::app_cert::unwrap_cert_from_header(&op.public_key_signature_bls48581)
     else {
         return Ok(None);
     };
-    let verified = quil_crypto::poseidon::hash_bytes_to_32(&op.output).and_then(|digest| {
-        let claim = frames::FrameClaim {
-            filter: &op.address,
-            frame: op.frame_number,
-            view: op.rank,
-            parent: &op.parent_selector,
-            digest,
-        };
-        frames::verify_history(state, &claim, certificate)
-    });
-    match verified {
-        Ok(verified) => Ok(verified.map(|verified| verified.session)),
+    let Ok(digest) = quil_crypto::poseidon::hash_bytes_to_32(&op.output) else {
+        return Ok(None);
+    };
+    let claim = frames::FrameClaim {
+        filter: &op.address,
+        frame: op.frame_number,
+        view: op.rank,
+        parent: &op.parent_selector,
+        digest,
+    };
+    let certifying = |verified: Option<frames::VerifiedFrame>, sealed_since| {
+        verified.map(|verified| Certifying {
+            session: verified.session,
+            sealed_since,
+        })
+    };
+    match frames::verify(state, &claim, certificate) {
+        Ok(verified) => return Ok(certifying(verified, false)),
+        Err(error) if error.is_execution_unavailable() => return Err(error),
+        Err(_) => {}
+    }
+    match frames::verify_history(state, &claim, certificate) {
+        Ok(verified) => Ok(certifying(verified, true)),
         Err(error) if error.is_execution_unavailable() => Err(error),
         Err(_) => Ok(None),
     }
 }
 
-/// The headers of `executed`, the GLOBAL frame `state` was last committed at,
-/// that report, that this archive has not materialized their shard through
-/// (`height`) and that execution went through: the session's executed tip is
-/// that very frame, or a later one, which a later header or a seal's drain
-/// left. They were held before it executed ([`held_reports`]); every other
-/// such header execution refused. So a hold ends with the next GLOBAL frame,
-/// whatever that one carries, also when the shard never has another header.
-/// With them the anchors this archive lacks (it took this state from a peer):
-/// without one a header cannot be told from a rewritten copy.
-fn accepted_shard_headers(
+/// What the seals a GLOBAL frame carries name, whether or not execution
+/// accepted them.
+#[derive(Default)]
+struct CarriedSeals {
+    /// The requests sealed for: accepting the last seal of one authorizes the
+    /// request's target sessions.
+    requests: std::collections::BTreeSet<[u8; 32]>,
+    /// The sessions whose seal carries drain headers, which advance the
+    /// session's executed tip as a shard header does.
+    drained: std::collections::BTreeSet<[u8; 32]>,
+}
+
+impl CarriedSeals {
+    fn of(frame: &quil_types::proto::global::GlobalFrame) -> Self {
+        use quil_execution::global_intrinsic::handoff::SealSubmission;
+        use quil_types::proto::global::message_request::Request;
+        let mut seals = Self::default();
+        for request in frame.requests.iter().flat_map(|bundle| &bundle.requests) {
+            let Some(Request::CommitteeHandoff(payload)) = request.request.as_ref() else {
+                continue;
+            };
+            // Execution refuses one that does not decode.
+            let Ok(carried) = SealSubmission::from_canonical_bytes(payload) else {
+                continue;
+            };
+            let seal = &carried.submission.seal;
+            seals.requests.insert(seal.request);
+            if !carried.drain.is_empty() {
+                seals.drained.insert(seal.session);
+            }
+        }
+        seals
+    }
+}
+
+/// How the shards follow one executed GLOBAL frame ([`executed_shard_headers`]).
+#[derive(Default)]
+struct ExecutedHeaders {
+    /// The headers that move their shards.
+    taken: Vec<quil_types::proto::global::FrameHeader>,
+    /// Anchors this archive lacks (it took its state from a peer): without
+    /// one a header cannot be told from a rewritten copy.
+    unheld_anchors: std::collections::BTreeSet<u64>,
+    /// Shard and frame of the executed headers that do not
+    /// ([`Followed::PassedOver`]).
+    passed_over: std::collections::BTreeSet<(Vec<u8>, u64)>,
+}
+
+/// How a shard follows one header of an executed GLOBAL frame.
+enum Followed {
+    /// The shard moves through it.
+    Taken,
+    /// The clock lacks its anchor: not judged yet.
+    UnheldAnchor(u64),
+    /// Execution went through it, but whether the frame's voters could check
+    /// it before the frame executed is not certain, so its body is not waited
+    /// for. The shard's next executed header brings the frame.
+    PassedOver,
+    /// Execution refused it, or this copy of it is not the one certified.
+    No,
+}
+
+/// Which session headers of `executed`, the GLOBAL frame `state` was last
+/// committed at, move their shards above the height each has (`height`).
+/// Every archive answers alike: from the stored frame and committed state.
+/// Each header is judged by [`follow_executed_header`]. An error is this
+/// node's and ends the pass until a retry.
+fn executed_shard_headers(
     executed: &quil_types::proto::global::GlobalFrame,
     clock: &dyn quil_types::store::ClockStore,
     state: &quil_execution::hypergraph_state::HypergraphState,
     height: impl Fn(&[u8]) -> quil_types::error::Result<u64>,
-) -> quil_types::error::Result<(
-    Vec<quil_types::proto::global::FrameHeader>,
-    std::collections::BTreeSet<u64>,
-)> {
-    use quil_execution::global_intrinsic::{conversions, handoff, intrinsic::GlobalIntrinsic};
+) -> quil_types::error::Result<ExecutedHeaders> {
+    use rayon::prelude::*;
     let number = executed.header.as_ref().map_or(0, |h| h.frame_number);
-    let mut accepted = Vec::new();
-    let mut unheld_anchors = std::collections::BTreeSet::new();
+    let seals = CarriedSeals::of(executed);
+    let mut above = Vec::new();
     for header in shard_headers(executed) {
-        if header.accumulator.is_empty() || header.frame_number <= height(&header.address)? {
-            continue;
-        }
-        let op = conversions::frame_header_from_proto(header);
-        let Some(session) = certifying_session(state, &op)? else {
-            continue;
-        };
-        let id = session.id()?;
-        let tip = match handoff::session_tip(state, &id) {
-            Ok(Some(tip)) => tip,
-            Ok(None) => continue,
-            Err(error) if error.is_execution_unavailable() => return Err(error),
-            // A tip record is written whole, so one that does not decode is
-            // this store's corruption. This node's execution refuses every
-            // header of the session on it, so none moves its shard here
-            // either; failing instead would stop every GLOBAL frame until
-            // the store is repaired.
-            Err(error) => {
-                warn_undecodable_tip(&id, header, number, &error);
-                continue;
-            }
-        };
-        // A session finalizes one frame of each number, so a tip above this
-        // one's is built on it.
-        let executed = tip.frame > header.frame_number
-            || (tip.frame == header.frame_number
-                && tip.digest == quil_crypto::poseidon::hash_bytes_to_32(&header.output)?);
-        if !executed {
-            continue;
-        }
-        // The certificate names the output; the check binds this copy's
-        // other fields to it.
-        match GlobalIntrinsic::check_anchor_and_output(Some(clock), number, &op) {
-            Ok(()) => accepted.push(header.clone()),
-            Err(error) if error.is_execution_unavailable() => {
-                unheld_anchors.insert(op.global_frame_number);
-            }
-            Err(_) => {}
+        if header.frame_number > height(&header.address)? {
+            above.push(header);
         }
     }
-    Ok((accepted, unheld_anchors))
+    // Each check only reads and verifies a certificate, as in
+    // `vouched_shard_headers`; the answers are taken in the frame's order.
+    let answers: Vec<quil_types::error::Result<Followed>> = above
+        .par_iter()
+        .map(|header| follow_executed_header(header, number, &seals, clock, state))
+        .collect();
+    let mut followed = ExecutedHeaders::default();
+    let mut through = std::collections::BTreeMap::<&[u8], u64>::new();
+    for (header, answer) in above.into_iter().zip(answers) {
+        match answer? {
+            Followed::Taken => {
+                let highest = through.entry(&header.address).or_default();
+                *highest = header.frame_number.max(*highest);
+                followed.taken.push(header.clone());
+            }
+            Followed::UnheldAnchor(anchor) => {
+                followed.unheld_anchors.insert(anchor);
+            }
+            Followed::PassedOver => {
+                followed
+                    .passed_over
+                    .insert((header.address.clone(), header.frame_number));
+            }
+            Followed::No => {}
+        }
+    }
+    followed.passed_over.retain(|(address, frame)| {
+        through
+            .get(address.as_slice())
+            .is_none_or(|through| through < frame)
+    });
+    Ok(followed)
 }
 
-/// The warning of [`accepted_shard_headers`] for session `id`'s tip record
+/// Whether `header`, which GLOBAL frame `number` carried, moves its shard now
+/// that `state` holds what the frame's execution left. It does when
+///
+/// 1. the session's executed tip is that very frame or a later one: a session
+///    finalizes one frame of each number, so a later one is built on it;
+/// 2. the certificate check of execution ([`frames::verify`]) still accepts
+///    it; and
+/// 3. no seal in the frame names the request that authorized its session.
+///
+/// Together these say that the state before the frame accepted it too: of
+/// what that check reads, the frame can only have added the session's end or
+/// the session itself, and only a seal adds a session outside a header's own
+/// execution. So the frame's voters asked for its bodies before they voted
+/// ([`shard_body_fetch`]), and waiting for them here ends.
+///
+/// A header that meets 1 alone is passed over: its shard's next executed
+/// header is built on it and moves the shard through both. A session closing
+/// for a split or merge has no next header, so its last frame is also taken
+/// where the same is known otherwise:
+///
+/// - In place of 2, when only history accepts it since the session sealed at
+///   a higher view: if it is the executed tip, recorded by this very frame
+///   ([`session_tip_frame`]) and not by a seal's drain, execution accepted it
+///   by the same check before that seal.
+/// - In place of 3, when the split or merge was scheduled before this frame:
+///   the session was its source then, so it is not one the frame authorized.
+///
+/// Of a header that qualifies, this copy's own bytes must pass what execution
+/// checks of them: another copy in the frame may be the executed one.
+///
+/// [`frames::verify`]: quil_execution::global_intrinsic::handoff::frames::verify
+/// [`session_tip_frame`]: quil_execution::global_intrinsic::handoff::session_tip_frame
+fn follow_executed_header(
+    header: &quil_types::proto::global::FrameHeader,
+    number: u64,
+    seals: &CarriedSeals,
+    clock: &dyn quil_types::store::ClockStore,
+    state: &quil_execution::hypergraph_state::HypergraphState,
+) -> quil_types::error::Result<Followed> {
+    use quil_execution::global_intrinsic::{
+        conversions, handoff, intrinsic::GlobalIntrinsic, prover_shard_update,
+    };
+    let op = conversions::frame_header_from_proto(header);
+    let Some(Certifying {
+        session,
+        sealed_since,
+    }) = certifying_session(state, &op)?
+    else {
+        return Ok(Followed::No);
+    };
+    let id = session.id()?;
+    let tip = match handoff::session_tip(state, &id) {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return Ok(Followed::No),
+        Err(error) if error.is_execution_unavailable() => return Err(error),
+        // A tip record is written whole, so one that does not decode is this
+        // store's corruption. This node's execution refuses every header of
+        // the session on it, so none moves its shard here either; failing
+        // instead would stop every GLOBAL frame until the store is repaired.
+        Err(error) => {
+            warn_undecodable_tip(&id, header, number, &error);
+            return Ok(Followed::No);
+        }
+    };
+    let is_tip = tip.frame == header.frame_number
+        && tip.digest == quil_crypto::poseidon::hash_bytes_to_32(&header.output)?;
+    if !is_tip && tip.frame <= header.frame_number {
+        return Ok(Followed::No);
+    }
+    // The certificate names the output; the check binds this copy's other
+    // fields to it.
+    match GlobalIntrinsic::check_anchor_and_output(Some(clock), number, &op) {
+        Ok(()) => {}
+        Err(error) if error.is_execution_unavailable() => {
+            return Ok(Followed::UnheldAnchor(op.global_frame_number));
+        }
+        Err(_) => return Ok(Followed::No),
+    }
+    let own_bytes = prover_shard_update::verify_header_relays(number, &op)
+        .and_then(|()| GlobalIntrinsic::decode_storage_attestation(&op).map(drop));
+    match own_bytes {
+        Ok(()) => {}
+        Err(error) if error.is_execution_unavailable() => return Err(error),
+        Err(_) => return Ok(Followed::No),
+    }
+    let split_or_merge = handoff::split_or_merge_of(state, &session)?;
+    if let Some(origin) = handoff::origin_request(state, &id)? {
+        let source_before = split_or_merge
+            .as_ref()
+            .is_some_and(|request| request.frame < number);
+        if seals.requests.contains(&origin) && !source_before {
+            return Ok(Followed::PassedOver);
+        }
+    }
+    if sealed_since {
+        let executed_here = split_or_merge.is_some()
+            && is_tip
+            && !seals.drained.contains(&id)
+            && handoff::session_tip_frame(state, &id)? == Some(number);
+        if !executed_here {
+            return Ok(Followed::PassedOver);
+        }
+    }
+    Ok(Followed::Taken)
+}
+
+/// One line for the headers of GLOBAL frame `frame` that
+/// [`executed_shard_headers`] passed over, naming only the first few.
+fn log_passed_over(frame: u64, passed_over: &std::collections::BTreeSet<(Vec<u8>, u64)>) {
+    const PASSED_OVER_NAMED: usize = 8;
+    let shards: Vec<String> = passed_over
+        .iter()
+        .take(PASSED_OVER_NAMED)
+        .map(|(address, shard_frame)| format!("{}: frame {shard_frame}", hex::encode(address)))
+        .collect();
+    info!(
+        frame,
+        count = passed_over.len(),
+        ?shards,
+        scope = "every archive alike",
+        until = "the shard's next header GLOBAL executes brings the frame too; none comes for a \
+                 shard closing for a split or merge, whose stored state then stays without it",
+        "archive ingest: shard frames executed by this GLOBAL frame are passed over, their \
+         sessions authorized or sealed in the same frame"
+    );
+}
+
+/// The warning of [`executed_shard_headers`] for session `id`'s tip record
 /// that does not decode, once per session until restart: the record stays
 /// corrupt until the store is repaired, and each GLOBAL frame reads it again.
 fn warn_undecodable_tip(
@@ -3226,7 +3398,7 @@ fn warn_undecodable_tip(
             shard_frame = header.frame_number,
             global_frame,
             error = %error,
-            "archive ingest: this node's hypergraph store holds a session tip record that does not decode, so the shard does not move through the session's held headers, as this node's GLOBAL execution refuses them; check the store's disk for errors and resync the store if it persists (logged once per session until restart)"
+            "archive ingest: this node's hypergraph store holds a session tip record that does not decode, so the shard does not move through the session's headers, as this node's GLOBAL execution refuses them; check the store's disk for errors and resync the store if it persists (logged once per session until restart)"
         );
     }
 }
@@ -3236,9 +3408,12 @@ fn warn_undecodable_tip(
 /// header's other fields, the frame number the hook waits for among them,
 /// count only once they reproduce that output: a rewritten copy of a genuine
 /// header, whose certificate still verifies, requires nothing. From the
-/// strict vouch frame ([`strict_vouch_at`]) one whose report only execution
-/// can judge is held ([`held_reports`]); an error reading the reports ends
-/// the pass until a retry.
+/// follow executed tip frame ([`follows_executed_tip_at`]) a session's header
+/// is not judged here: only its anchor is required, which its execution reads,
+/// and its shard moves once the frame has executed
+/// ([`executed_shard_headers`]). A legacy header, which leaves no executed tip
+/// to follow, still moves its shard here; mainnet accepts none from the
+/// committee-handoff flag day.
 fn vouched_shard_headers(
     frame: &quil_types::proto::global::GlobalFrame,
     frame_number: u64,
@@ -3251,64 +3426,46 @@ fn vouched_shard_headers(
     let mut vouched = VouchedHeaders {
         shards: Default::default(),
         unheld_anchors: Default::default(),
-        held: Default::default(),
     };
     let headers: Vec<&quil_types::proto::global::FrameHeader> = shard_headers(frame).collect();
-    let strict = strict_vouch_at(frame_number);
+    let follows = follows_executed_tip_at(frame_number);
     // Each check only reads (the clock, committed state, the registry) and
     // verifies a certificate, so the frame's headers are checked at once;
     // their verdicts are taken in the frame's order, as one by one.
-    let verdicts: Vec<HeaderVouch> = headers
+    let verdicts: Vec<Option<HeaderVouch>> = headers
         .par_iter()
         .map(|header| {
-            vouch_shard_header(
+            use quil_execution::global_intrinsic::{conversions, intrinsic::GlobalIntrinsic};
+            let op = conversions::frame_header_from_proto(header);
+            if follows && certified_by_session(state, &op) {
+                return GlobalIntrinsic::check_anchor_and_output(Some(clock), frame_number, &op)
+                    .err()
+                    .filter(|error| error.is_execution_unavailable())
+                    .map(|_| HeaderVouch::UnheldAnchor(op.global_frame_number));
+            }
+            Some(vouch_shard_header(
                 header,
                 frame_number,
                 clock,
                 state,
                 frame_prover,
                 prover_registry,
-                strict,
-            )
+            ))
         })
         .collect();
-    let mut held = if strict {
-        held_reports(frame, frame_number, state, |position| {
-            matches!(verdicts[position], HeaderVouch::Refused(_))
-        })?
-    } else {
-        Default::default()
-    };
-    // Only a session records what execution accepted, so a legacy header's
-    // hold could not be ended: it moves its shard, as below the strict vouch
-    // frame. Mainnet accepts none from the committee-handoff flag day.
-    held.retain(|&position, _| {
-        let op = quil_execution::global_intrinsic::conversions::frame_header_from_proto(
-            headers[position],
-        );
-        !matches!(certifying_session(state, &op), Ok(None))
-    });
-    for (position, (header, verdict)) in headers.into_iter().zip(verdicts).enumerate() {
+    for (header, verdict) in headers.into_iter().zip(verdicts) {
         match verdict {
-            HeaderVouch::Vouched => {
-                if let Some(reason) = held.remove(&position) {
-                    vouched.held.push(format!(
-                        "{}: frame {}: {reason}",
-                        hex::encode(&header.address),
-                        header.frame_number
-                    ));
-                    continue;
-                }
+            Some(HeaderVouch::Vouched) => {
                 vouched
                     .shards
                     .entry(header.address.clone())
                     .or_default()
                     .insert(header.frame_number, header.clone());
             }
-            HeaderVouch::UnheldAnchor(anchor) => {
+            Some(HeaderVouch::UnheldAnchor(anchor)) => {
                 vouched.unheld_anchors.insert(anchor);
             }
-            HeaderVouch::Unavailable(_) | HeaderVouch::Refused(_) => {}
+            Some(HeaderVouch::Unavailable(_) | HeaderVouch::Refused(_)) | None => {}
         }
     }
     Ok(vouched)
@@ -3318,8 +3475,7 @@ fn vouched_shard_headers(
 /// it carries ([`vouch_shard_header`]).
 #[derive(Debug)]
 enum HeaderVouch {
-    /// Its anchor, output and certificate check, and from the strict vouch
-    /// frame its relays and report.
+    /// Its anchor, output and certificate check.
     Vouched,
     /// Its anchor, inside the frame's window, is missing from this node's
     /// clock: not judged yet.
@@ -3333,21 +3489,13 @@ enum HeaderVouch {
 
 /// The check [`vouched_shard_headers`] applies to each header: what GLOBAL
 /// execution checks first ([`GlobalIntrinsic::check_anchor_and_output`]),
-/// then the certificate against the shard's session, then the relays and
-/// report the header carries ([`verify_header_relays`]), its storage
-/// attestation bytes ([`GlobalIntrinsic::decode_storage_attestation`]) and
-/// what committed state refuses of its report whatever the frame executes
-/// before it ([`refuse_header_report`]), these three only if `strict`
-/// ([`strict_vouch_at`]). A header whose fee
+/// then the certificate against the shard's session. A header whose fee
 /// vote is out of bounds is refused by the first: execution only fences its
 /// session and executes nothing of the frame. A GLOBAL voter applies the same
 /// check before it asks for a header's bodies ([`shard_body_fetch`]), so a
 /// header execution would vouch for is always fetched.
 ///
 /// [`GlobalIntrinsic::check_anchor_and_output`]: quil_execution::global_intrinsic::intrinsic::GlobalIntrinsic::check_anchor_and_output
-/// [`verify_header_relays`]: quil_execution::global_intrinsic::prover_shard_update::verify_header_relays
-/// [`GlobalIntrinsic::decode_storage_attestation`]: quil_execution::global_intrinsic::intrinsic::GlobalIntrinsic::decode_storage_attestation
-/// [`refuse_header_report`]: quil_execution::global_intrinsic::prover_shard_update::refuse_header_report
 fn vouch_shard_header(
     header: &quil_types::proto::global::FrameHeader,
     frame_number: u64,
@@ -3355,7 +3503,6 @@ fn vouch_shard_header(
     state: &quil_execution::hypergraph_state::HypergraphState,
     frame_prover: &dyn quil_types::crypto::FrameProver,
     prover_registry: &quil_execution::SharedProverRegistry,
-    strict: bool,
 ) -> HeaderVouch {
     use quil_execution::global_intrinsic::{
         conversions, intrinsic::GlobalIntrinsic, prover_shard_update,
@@ -3388,19 +3535,7 @@ fn vouch_shard_header(
         }
         Err(error) => return HeaderVouch::Refused(error.to_string()),
     }
-    if !strict {
-        return HeaderVouch::Vouched;
-    }
-    let judged = prover_shard_update::verify_header_relays(frame_number, &op)
-        .and_then(|()| GlobalIntrinsic::decode_storage_attestation(&op).map(drop))
-        .and_then(|()| prover_shard_update::refuse_header_report(state, frame_number, &op));
-    match judged {
-        Ok(()) => HeaderVouch::Vouched,
-        Err(error) if error.is_execution_unavailable() => {
-            HeaderVouch::Unavailable(error.to_string())
-        }
-        Err(error) => HeaderVouch::Refused(error.to_string()),
-    }
+    HeaderVouch::Vouched
 }
 
 /// Which shard headers a GLOBAL proposal may carry: those whose application
@@ -3593,7 +3728,6 @@ fn live_header_judge(
             &quil_execution::hypergraph_state::HypergraphState::new(crdt.clone()),
             frame_prover.as_ref(),
             &prover_registry,
-            strict_vouch_at(frame_number),
         );
         let executed = crdt
             .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key())
@@ -7120,11 +7254,11 @@ mod fh_r1_tests;
 #[path = "archive_sync_fh_r2_tests.rs"]
 mod fh_r2_tests;
 #[cfg(test)]
+#[path = "archive_sync_follow_tip_tests.rs"]
+mod follow_tip_tests;
+#[cfg(test)]
 #[path = "archive_sync_reconcile_hold_tests.rs"]
 mod reconcile_hold_tests;
-#[cfg(test)]
-#[path = "archive_sync_strict_vouch_tests.rs"]
-mod strict_vouch_tests;
 
 #[cfg(test)]
 mod bootstrap_sync_tests {

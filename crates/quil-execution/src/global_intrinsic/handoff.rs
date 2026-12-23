@@ -1057,61 +1057,68 @@ pub fn set_presence_exclusion_frame_for_thread(frame: Option<u64>) {
     PRESENCE_EXCLUSION_OVERRIDE.with(|cell| cell.set(frame));
 }
 
-/// From this GLOBAL frame an archive materializes no shard through a header
-/// the frame carries that execution refuses for its relays, storage
-/// attestation bytes or accumulator report, and holds one whose report only
-/// execution can judge until the next GLOBAL frame. Below it a certified
-/// header whose anchor and output check moves its shard whatever execution
-/// makes of it. Consensus-affecting for GLOBAL: the rule decides the world
-/// size a GLOBAL frame records and rewards by, so every archive and GLOBAL
-/// prover must run a build with it before the frame. From the first such
-/// header on, a build without it records another size, and the two refuse
-/// each other's GLOBAL proposals. Not scheduled on mainnet;
-/// `QUIL_STRICT_VOUCH_FRAME` elsewhere, never by default.
-pub const MAINNET_STRICT_VOUCH_FRAME: Option<u64> = None;
+/// From this GLOBAL frame an archive's app shards follow the shard headers
+/// GLOBAL executed: each session header the frame carries moves its shard
+/// when the frame after it is applied, and only if the session tip that
+/// execution committed covers it. Below it a certified header whose anchor
+/// and output check moves its shard before the frame executes, whatever
+/// execution makes of it. Consensus-affecting for GLOBAL: the rule decides
+/// the world size a GLOBAL frame records and rewards by, so every archive
+/// must run a build with it before the frame. From the first session header
+/// on, a build without it records another size, and the two refuse each
+/// other's GLOBAL proposals. Never before [`tip_frame_recording_frame`]: the
+/// rule reads the tip frames recorded from there on. Not scheduled on
+/// mainnet; `QUIL_FOLLOW_EXECUTED_TIP_FRAME` elsewhere, never by default.
+pub const MAINNET_FOLLOW_EXECUTED_TIP_FRAME: Option<u64> = None;
 
-static STRICT_VOUCH_FRAME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static FOLLOW_EXECUTED_TIP_FRAME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 thread_local! {
-    static STRICT_VOUCH_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static FOLLOW_EXECUTED_TIP_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-fn strict_vouch_frame_for(network: u8, setting: Option<&str>) -> u64 {
-    if network == 0 {
-        return MAINNET_STRICT_VOUCH_FRAME.unwrap_or(u64::MAX);
-    }
-    setting
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(u64::MAX)
+/// The configured frame, or `recording` ([`tip_frame_recording_frame`]) if
+/// that is later.
+fn follow_executed_tip_frame_for(network: u8, setting: Option<&str>, recording: u64) -> u64 {
+    let configured = if network == 0 {
+        MAINNET_FOLLOW_EXECUTED_TIP_FRAME
+    } else {
+        setting.and_then(|value| value.parse().ok())
+    };
+    configured.map_or(u64::MAX, |frame| frame.max(recording))
 }
 
-/// Fix this process's strict vouch frame from its network, and return it.
-/// Called at startup before any frame is processed; the first call decides.
-pub fn init_strict_vouch_frame(network: u8) -> u64 {
-    *STRICT_VOUCH_FRAME.get_or_init(|| {
-        strict_vouch_frame_for(
+/// Fix this process's follow executed tip frame from its network, and return
+/// it. Called at startup before any frame is processed, after the frames
+/// [`tip_frame_recording_frame`] reads are fixed; the first call decides.
+pub fn init_follow_executed_tip_frame(network: u8) -> u64 {
+    *FOLLOW_EXECUTED_TIP_FRAME.get_or_init(|| {
+        follow_executed_tip_frame_for(
             network,
-            std::env::var("QUIL_STRICT_VOUCH_FRAME").ok().as_deref(),
+            std::env::var("QUIL_FOLLOW_EXECUTED_TIP_FRAME")
+                .ok()
+                .as_deref(),
+            tip_frame_recording_frame(),
         )
     })
 }
 
-/// The strict vouch frame: the mainnet value until
-/// [`init_strict_vouch_frame`] fixes the network, as
+/// The follow executed tip frame: the mainnet value until
+/// [`init_follow_executed_tip_frame`] fixes the network, as
 /// [`presence_credit_frame`].
-pub fn strict_vouch_frame() -> u64 {
-    if let Some(frame) = STRICT_VOUCH_OVERRIDE.with(|cell| cell.get()) {
+pub fn follow_executed_tip_frame() -> u64 {
+    if let Some(frame) = FOLLOW_EXECUTED_TIP_OVERRIDE.with(|cell| cell.get()) {
         return frame;
     }
-    STRICT_VOUCH_FRAME
+    FOLLOW_EXECUTED_TIP_FRAME
         .get()
         .copied()
-        .unwrap_or_else(|| strict_vouch_frame_for(0, None))
+        .unwrap_or_else(|| follow_executed_tip_frame_for(0, None, tip_frame_recording_frame()))
 }
 
-/// Set the strict vouch frame for the calling thread only (tests).
-pub fn set_strict_vouch_frame_for_thread(frame: Option<u64>) {
-    STRICT_VOUCH_OVERRIDE.with(|cell| cell.set(frame));
+/// Set the follow executed tip frame for the calling thread only (tests).
+pub fn set_follow_executed_tip_frame_for_thread(frame: Option<u64>) {
+    FOLLOW_EXECUTED_TIP_OVERRIDE.with(|cell| cell.set(frame));
 }
 
 /// From this GLOBAL frame GLOBAL fences a closing session that has not
@@ -2014,21 +2021,35 @@ pub(crate) fn activate_with(
     }
 }
 
-/// Authenticated source checkpoints for a successor's bootstrap. Returning
-/// records is not a local materialization/readiness verdict.
-/// The GLOBAL frame the request that authorized session `id` was scheduled
-/// at, where its committee was chosen; `None` for a session no request
-/// authorized (a first session) or without an origin record.
+/// The id of the request that authorized session `id`; `None` for a session
+/// no request authorized (a first session) or without an origin record.
+pub fn origin_request(state: &impl Records, id: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+    Ok(read(state, b"origin", id)?.and_then(|bytes| bytes.try_into().ok()))
+}
+
+/// The GLOBAL frame the request that authorized session `id`
+/// ([`origin_request`]) was scheduled at, where its committee was chosen.
 pub fn scheduled_frame(state: &impl Records, id: &[u8; 32]) -> Result<Option<u64>> {
-    let Some(bytes) = read(state, b"origin", id)? else {
-        return Ok(None);
-    };
-    let Ok(request_id) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+    let Some(request_id) = origin_request(state, id)? else {
         return Ok(None);
     };
     Ok(request(state, &request_id)?.map(|request| request.frame))
 }
 
+/// The split or merge that `source` is closing or closed for; `None` for an
+/// active session and for one closing for a membership change, whose shard
+/// goes on under a successor of the same filter.
+pub fn split_or_merge_of(state: &impl Records, source: &Session) -> Result<Option<Request>> {
+    let (Status::Sealing(id) | Status::Closed(id)) = status(state, &source.id()?)? else {
+        return Ok(None);
+    };
+    let request = request(state, &id)?
+        .ok_or_else(|| QuilError::Store("closing session has no request".into()))?;
+    Ok((!schedule::membership_request(&request, &source.filter)).then_some(request))
+}
+
+/// Authenticated source checkpoints for a successor's bootstrap. Returning
+/// records is not a local materialization/readiness verdict.
 pub fn origins(state: &impl Records, id: &[u8; 32]) -> Result<Vec<(Session, Checkpoint)>> {
     session(state, id)?.ok_or_else(|| invalid("bootstrap session absent"))?;
     let bytes = read(state, b"origin", id)?
