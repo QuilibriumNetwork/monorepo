@@ -2213,6 +2213,41 @@ mod tests {
         }
     }
 
+    /// Rows that cannot be read may be state: a store that cannot say it holds
+    /// none counts as holding some, and gets no empty forest.
+    #[test]
+    fn an_unreadable_worker_store_counts_as_holding_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = quil_store::RocksDb::open(dir.path()).unwrap().inner();
+        let value = quil_crypto::poseidon::hash_bytes_to_32(&[1; 40]).unwrap();
+        db.put([quil_store::encoding::HYPERGRAPH_SHARD + 1, 1], value)
+            .unwrap();
+        // Read before the flush: the block cache would serve the undamaged row
+        // again.
+        assert!(!holds_hypergraph_state(&db), "premise: it holds no state");
+        db.flush().unwrap();
+        let mut damaged = 0;
+        for entry in std::fs::read_dir(db.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "sst") {
+                continue;
+            }
+            let mut bytes = std::fs::read(&path).unwrap();
+            if let Some(at) = bytes.windows(32).position(|window| window == value) {
+                bytes[at] ^= 0xff;
+                // In place, under the open store: opening one reads a row of
+                // the same block.
+                std::fs::write(&path, &bytes).unwrap();
+                damaged += 1;
+            }
+        }
+        assert_eq!(damaged, 1, "premise: the row is in one table file");
+        assert!(
+            holds_hypergraph_state(&db),
+            "an unreadable store was taken for one without state"
+        );
+    }
+
     #[test]
     fn cw_publish_retry_is_limited_to_missing_topic_peers() {
         assert!(retryable_cw_publish_failure(

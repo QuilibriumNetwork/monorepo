@@ -11,6 +11,9 @@ use std::path::Path;
 
 use quil_types::store::ClockStore;
 
+#[cfg(test)]
+mod tests;
+
 /// Migrate the DB at `target` (empty → `config.db.path`) in place by adding
 /// the JMT forest under `FOREST_NAMESPACE`.
 pub fn run_migrate_db(target: &Path, config: &quil_config::Config) -> anyhow::Result<()> {
