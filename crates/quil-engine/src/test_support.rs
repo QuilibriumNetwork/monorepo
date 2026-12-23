@@ -1120,12 +1120,14 @@ pub struct TakenUp {
 /// Starts a worker's shard engine for `filter` over the stores of `manager`
 /// and `clock`, as after a new pin, and replays the frame `network` returns
 /// for the one after the cursor it restored: a frame without requests whose
-/// certificate counts as valid.
+/// certificate counts as valid. The caller gives `frame_prover`: the real one
+/// needs quil-crypto's `vdf-prover`, which a build of this crate alone lacks.
 pub async fn take_up_shard<F>(
     filter: Vec<u8>,
     manager: std::sync::Arc<quil_execution::ExecutionEngineManager>,
     clock: std::sync::Arc<dyn quil_types::store::ClockStore>,
     global: std::sync::Arc<quil_hypergraph::HypergraphCrdt>,
+    frame_prover: std::sync::Arc<dyn quil_types::crypto::FrameProver>,
     network: F,
 ) -> TakenUp
 where
@@ -1141,7 +1143,7 @@ where
         global_anchor_store: None,
         global_hypergraph: Some(global),
         prover_registry: Arc::new(TestProverRegistry::new()),
-        frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        frame_prover,
         message_collector: Arc::new(crate::message_collector::MessageCollector::new()),
         fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
         local_prover_address: vec![1; 32],
