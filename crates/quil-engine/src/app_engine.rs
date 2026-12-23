@@ -15540,6 +15540,72 @@ pub(crate) fn compute_requests_root(
     Ok(out)
 }
 
+/// The checks of a proposal's body alone: the shard's drain, the proof cap and
+/// the requests root its header commits to. The body's canonical bundles, or
+/// why it is refused. Of `exec`'s state only the metadata of a deployed
+/// application enters, through its requests' locks: read before the frame that
+/// creates or changes it, it refuses an honest body.
+pub(crate) fn check_requests_body(
+    frame: &quil_types::proto::global::AppShardFrame,
+    exec: &quil_execution::ExecutionEngineManager,
+    incl: &dyn quil_types::crypto::InclusionProver,
+    use_forest: bool,
+    app_addr: &[u8],
+    drain: Option<&crate::shard_drain::ShardDrain>,
+) -> std::result::Result<Vec<Vec<u8>>, crate::cw_app_seams::CheckRefusal> {
+    use crate::frame_bound::{
+        bundle_proof_units, proof_cap_binds_at, MAX_PROOF_UNITS, PAST_PROOF_CAP,
+    };
+    let Some(header) = frame.header.as_ref() else {
+        return Err(("block has no header", String::new()));
+    };
+    let (number, anchor) = (header.frame_number, header.global_frame_number);
+    // A retiring shard finalizes only empty frames near its flip
+    // (crate::shard_drain).
+    if !frame.requests.is_empty()
+        && drain.is_some_and(|d| d.drains_at(anchor, crate::shard_drain::DrainRole::Voter))
+    {
+        tracing::debug!(
+            frame = number,
+            anchor,
+            "cw app verify: a retiring shard's proposal carries requests inside its drain"
+        );
+        return Err(("requests inside the drain", format!("anchor {anchor}")));
+    }
+    let canonical: Vec<Vec<u8>> = frame
+        .requests
+        .iter()
+        .filter_map(|b| crate::consensus_wire::app_bundle_to_canonical_bytes(b).ok())
+        .collect();
+    if canonical.len() != frame.requests.len() {
+        return Err(("undecodable request bundle", format!("frame {number}")));
+    }
+    // Judged by the proposal's own anchor, so every voter decides alike;
+    // before any work its proofs ask for. Execution never applies it: a
+    // finalized frame runs whole.
+    if proof_cap_binds_at(anchor) {
+        let units: usize = canonical.iter().map(|b| bundle_proof_units(b)).sum();
+        if units > MAX_PROOF_UNITS {
+            let detail = format!(
+                "frame {number}, anchor {anchor}: {units} proof units, limit {MAX_PROOF_UNITS}"
+            );
+            return Err((PAST_PROOF_CAP, detail));
+        }
+    }
+    let (exec, incl) = (Some(exec), Some(incl));
+    match compute_requests_root(&canonical, app_addr, number, exec, incl, use_forest) {
+        Ok(root) if root == header.requests_root => Ok(canonical),
+        Ok(_) => Err((
+            "requests root differs from the body",
+            format!("frame {number}"),
+        )),
+        Err(error) => Err((
+            "requests root not computable",
+            format!("frame {number}: {error}"),
+        )),
+    }
+}
+
 /// Materialize an app-shard frame's `requests` into hypergraph state —
 /// the Rust port of Go `AppConsensusEngine.materialize`
 /// (app_consensus_engine.go:1457-1546). This is what actually runs the
@@ -15616,58 +15682,10 @@ pub(crate) fn build_requests_root_check(
     let filter_for_verify = filter;
     Arc::new(
         move |frame: &quil_types::proto::global::AppShardFrame| -> std::result::Result<(), crate::cw_app_seams::CheckRefusal> {
-            let Some(header) = frame.header.as_ref() else {
-                return Err(("block has no header", String::new()));
-            };
-            // A retiring shard finalizes only empty frames near its flip
-            // (crate::shard_drain).
-            if !frame.requests.is_empty()
-                && drain.as_ref().is_some_and(|drain| drain.drains_at(header.global_frame_number, crate::shard_drain::DrainRole::Voter))
-            {
-                tracing::debug!(frame = header.frame_number, anchor = header.global_frame_number,
-                    "cw app verify: a retiring shard's proposal carries requests inside its drain");
-                return Err(("requests inside the drain", format!("anchor {}", header.global_frame_number)));
-            }
-            // (a) Body-root check — always.
-            let canonical: Vec<Vec<u8>> = frame
-                .requests
-                .iter()
-                .filter_map(|b| {
-                    crate::consensus_wire::app_bundle_to_canonical_bytes(b)
-                        .ok()
-                })
-                .collect();
-            if canonical.len() != frame.requests.len() {
-                return Err(("undecodable request bundle", format!("frame {}", header.frame_number)));
-            }
-            // Judged by the proposal's own anchor, so every voter decides
-            // alike; before any work its proofs ask for. Execution never
-            // applies it: a finalized frame runs whole.
-            if crate::frame_bound::proof_cap_binds_at(header.global_frame_number) {
-                let units: usize = canonical
-                    .iter()
-                    .map(|bundle| crate::frame_bound::bundle_proof_units(bundle))
-                    .sum();
-                if units > crate::frame_bound::MAX_PROOF_UNITS {
-                    return Err((crate::frame_bound::PAST_PROOF_CAP, format!(
-                        "frame {}, anchor {}: {units} proof units, limit {}",
-                        header.frame_number, header.global_frame_number,
-                        crate::frame_bound::MAX_PROOF_UNITS,
-                    )));
-                }
-            }
-            match compute_requests_root(
-                &canonical,
-                &app_addr,
-                header.frame_number,
-                Some(exec.as_ref()),
-                Some(incl.as_ref()),
-                hg.has_forest(),
-            ) {
-                Ok(root) if root == header.requests_root => {}
-                Ok(_) => return Err(("requests root differs from the body", format!("frame {}", header.frame_number))),
-                Err(error) => return Err(("requests root not computable", format!("frame {}: {error}", header.frame_number))),
-            }
+            let canonical = check_requests_body(
+                frame, exec.as_ref(), incl.as_ref(), hg.has_forest(), &app_addr, drain.as_deref(),
+            )?;
+            let header = frame.header.as_ref().ok_or(("block has no header", String::new()))?;
             // (b) Pre-state `state_roots` check. FAIL-CLOSED: a voter
             // must be EXACTLY at N-1 to
             // validate the declared pre-state via the deterministic

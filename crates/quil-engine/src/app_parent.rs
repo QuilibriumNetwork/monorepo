@@ -249,12 +249,22 @@ struct Walked {
     /// Oldest first, the selected parent last.
     chain: Vec<AppShardFrame>,
     bodies: Vec<ChainBody>,
+    /// For each frame, whether its body passed the checks of a body. Nothing
+    /// is spent on one that did not before its execution, which judges it on
+    /// the branch.
+    judged: Vec<bool>,
     /// The selected parent's header.
     header: quil_types::proto::global::FrameHeader,
+    /// Of the judged bodies.
     deliveries: usize,
 }
 
 impl Walked {
+    fn judged_frames(&self) -> impl Iterator<Item = &AppShardFrame> {
+        let judged = self.chain.iter().zip(&self.judged);
+        judged.filter_map(|(frame, judged)| judged.then_some(frame))
+    }
+
     /// What executing the chain is expected to add to its branch.
     fn expected_delta(&self) -> usize {
         self.deliveries
@@ -847,14 +857,15 @@ impl AppParentExecutor {
     }
 
     /// Verify the chain's proofs before any view of the store is captured:
-    /// they may take hours. Left for execution are those whose source only
-    /// the chain itself creates, and those the worker refused twice.
+    /// they may take hours. Left for execution are those of a body not judged
+    /// yet, those whose source only the chain itself creates, and those the
+    /// worker refused twice.
     fn verify_before_view(&self, attempt: &Attempt, walked: &Walked) {
         use quil_execution::ExecutionEngineManager as Manager;
         type Unverified = (u64, u64, Vec<(Vec<u8>, Vec<u8>)>);
         let mut frames: Vec<Unverified> = Vec::new();
         let mut operations = 0;
-        for frame in &walked.chain {
+        for frame in walked.judged_frames() {
             let bundles = self.canonical_bundles(frame);
             let found = Manager::confidential_operation_sizes(&bundles).len();
             if let (Some(header), true) = (frame.header.as_ref(), found > 0) {
@@ -949,8 +960,8 @@ impl AppParentExecutor {
         // (e.g. frames 5403 and 5404 above tip 5402).
         // Each frame's own checks, as the walk takes it, so that a body
         // failing them leaves the walk to another body held under its
-        // digest; its requests root is checked against the state it extends,
-        // which for all but the first is the branch below.
+        // digest; its roots are checked against the state it extends, which
+        // for all but the first is the branch below.
         let check = |frame: &AppShardFrame, tip_child: bool| -> Result<()> {
             self.ensure_wanted(generation)?;
             if !(self.validate)(frame)? {
@@ -967,7 +978,13 @@ impl AppParentExecutor {
         };
         let walked = self.unfinalized_chain(&tip, parent, parent_view, &check);
         self.ensure_wanted(generation)?;
-        let (chain, bodies) = walked?;
+        let (mut chain, mut bodies) = walked?;
+        // The walk judged the tip's child.
+        let mut judged = vec![true];
+        for (frame, body) in chain.iter_mut().zip(&mut bodies).skip(1) {
+            self.ensure_wanted(generation)?;
+            judged.push(self.judge_body(frame, body));
+        }
         let header = chain
             .last()
             .and_then(|frame| frame.header.clone())
@@ -979,17 +996,57 @@ impl AppParentExecutor {
         // the leader's body beside it is tried. The walk checked the tip's
         // child's root.
         self.hold_cited_frames(&chain[0], &header)?;
-        let deliveries = chain
-            .iter()
-            .map(|frame| bundle_deliveries(&self.canonical_bundles(frame)))
-            .sum();
-        Ok(Walked {
+        let mut walked = Walked {
             tip,
             chain,
             bodies,
+            judged,
             header,
-            deliveries,
-        })
+            deliveries: 0,
+        };
+        walked.deliveries = walked
+            .judged_frames()
+            .map(|frame| bundle_deliveries(&self.canonical_bundles(frame)))
+            .sum();
+        Ok(walked)
+    }
+
+    /// Check a walked body above the tip's child as far as it can be without
+    /// the branch below it: its requests root and proof cap. The walk may have
+    /// taken another member's body, with the leader's header and other
+    /// requests: a body held beside it that passes takes its place. `false`
+    /// when none does, as when a frame below creates or changes the deployed
+    /// application its requests are for.
+    fn judge_body(&self, frame: &mut AppShardFrame, body: &mut ChainBody) -> bool {
+        let check: AppRequestsRootCheck = {
+            let (exec, incl) = (self.exec.clone(), self.inclusion_prover.clone());
+            let use_forest = self.hypergraph.has_forest();
+            let address = self.app_address.clone();
+            let drain = self.leader.shard_drain.clone();
+            Arc::new(move |frame: &AppShardFrame| {
+                let (exec, incl) = (exec.as_ref(), incl.as_ref());
+                check_requests_body(frame, exec, incl, use_forest, &address, drain.as_deref())
+                    .map(|_| ())
+            })
+        };
+        let Err((reason, detail)) = check(frame) else {
+            return true;
+        };
+        if let Some((alternate, bytes)) = self.alternate_body(frame, body, &check) {
+            *frame = alternate;
+            body.2 = bytes;
+            return true;
+        }
+        info!(
+            core_id = self.core_id,
+            filter = %hex::encode(&self.filter),
+            frame = frame.header.as_ref().map(|header| header.frame_number),
+            reason,
+            %detail,
+            "no body held for an unfinalized frame passes its requests root yet: its execution \
+             checks it before its proofs"
+        );
+        false
     }
 
     /// Execute `walked` in a new private branch and keep the result, under
@@ -1008,6 +1065,7 @@ impl AppParentExecutor {
             tip,
             mut chain,
             bodies: mut chain_bodies,
+            judged: _,
             header,
             deliveries,
         } = walked;
@@ -1223,10 +1281,8 @@ impl AppParentExecutor {
                     None,
                 );
                 if let Err((reason, detail)) = check(&chain[offset]) {
-                    // The walk checks no requests root above the tip's child
-                    // (it needs this branch), so it may have taken another
-                    // member's body with the leader's header and other
-                    // requests: take a body held beside it that passes.
+                    // The walk may have found no body to pass without this
+                    // branch: take a body held beside it that does.
                     let Some((alternate, bytes)) =
                         self.alternate_body(&chain[offset], &chain_bodies[offset], &check)
                     else {
@@ -1456,10 +1512,10 @@ impl AppParentExecutor {
 
     /// Another body held under `walked`'s digest ([`BlockStore::candidates`])
     /// that carries the same header, passes proposal validation and passes
-    /// `check` against the branch below it, with its bytes; at most
-    /// [`MAX_WALKED_BODIES`] are tried. A body under a digest passing
-    /// validation carries the leader's header (the output binds it), so only
-    /// the requests and what else the header does not cover can differ.
+    /// `check`, with its bytes; at most [`MAX_WALKED_BODIES`] are tried. A
+    /// body under a digest passing validation carries the leader's header (the
+    /// output binds it), so only the requests and what else the header does
+    /// not cover can differ.
     fn alternate_body(
         &self,
         walked: &AppShardFrame,
