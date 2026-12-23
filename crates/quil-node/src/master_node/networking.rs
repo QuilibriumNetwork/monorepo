@@ -321,6 +321,7 @@ struct MeshBudgets {
     /// Refusals of reordered and stale ones past their allowances, which
     /// leave the publisher's new ones taken.
     behind: BudgetLog,
+    untracked: UntrackedLog,
 }
 
 impl ShardMeshCheck {
@@ -352,9 +353,14 @@ impl ShardMeshCheck {
             .publishers
             .admit(now, publisher, bitmask, seqno, data.len())
         {
-            Ok(()) => {
+            Ok(taken) => {
                 state.flood.taken(now);
                 state.behind.taken(now);
+                match taken {
+                    Taken::Counted if state.publishers.full() => {}
+                    Taken::Counted => state.untracked.has_room(now),
+                    Taken::Untracked => state.untracked.taken(now),
+                }
                 quil_p2p::ValidationResult::Accept
             }
             Err(refusal) => {
@@ -375,14 +381,16 @@ impl ShardMeshCheck {
 /// dispatch topic, so a gateway's budget covers all its submissions to an
 /// application. With the reorder and stale allowances
 /// ([`REORDER_MESSAGES`], [`STALE_MESSAGES`]) a window takes 1152 of a
-/// publisher's submissions and 1 MiB, about an eighth of a relaying peer's
+/// publisher's submissions and 1 MiB, and with the restart allowance
+/// ([`RESTART_MESSAGES`]) at most 1168 and 1408 KiB, of a relaying peer's
 /// share of a shard mempool's rank (8192 messages and 8 MiB). However the
 /// peers relaying a flood split it, a rank lasting under eight windows
-/// keeps room in each one's share; one peer relaying one publisher's flood
-/// keeps room through seven windows of a rank that does not advance, such
-/// as a stalled shard's, and fills it in the eighth by count. By bytes the
-/// bound holds for submissions up to a megabyte. Legal bundles are larger
-/// (a vertex add holds up to 5 MiB), so a window takes one submission over
+/// keeps room by count in each one's share; one peer relaying one
+/// publisher's flood keeps room through seven windows of a rank that does
+/// not advance, such as a stalled shard's, and fills it in the eighth. By
+/// bytes the share keeps room through seven windows, or five if each also
+/// takes the whole restart allowance, for submissions up to a megabyte.
+/// Legal bundles are larger (a vertex add holds up to 5 MiB), so a window takes one submission over
 /// what its budget has left, its first new one up to what gossip carries
 /// (`allowance_takes`); a flood of those fills a share in a window or two.
 /// A flood signed by a fresh key per message is not bounded here. A frame
@@ -390,9 +398,10 @@ impl ShardMeshCheck {
 /// rate is not measured.
 const PUBLISHER_MESSAGES: u32 = 1024;
 /// The bytes a window takes of a publisher's submissions on a topic, of
-/// every kind: five shields, the largest submissions live, in order. Its
-/// reordered and stale ones take at most their allowances' bytes of it, so
-/// replays leave its new ones three shields ([`SHIELD_BYTES`]).
+/// every kind but those from the restart allowance: five shields, the
+/// largest submissions live, in order. Its reordered and stale ones take at
+/// most their allowances' bytes of it, so replays leave its new ones three
+/// shields ([`SHIELD_BYTES`]).
 const PUBLISHER_BYTES: usize = 1 << 20;
 /// The size the allowances give a shield: a regular node saw shields of
 /// 173,150 to 177,518 bytes (2026-11-14 to 11-16).
@@ -419,16 +428,32 @@ const REORDER_BYTES: usize = 2 * SHIELD_BYTES;
 /// the duplicate cache has forgotten them, is stale, so it cannot spend the
 /// publisher's budget and have its new submissions ignored. An honest stale
 /// one comes from a sibling process of its identity or a process whose
-/// clock was stepped back ([`SeenNumbers`]).
+/// clock was stepped back ([`RESTART_MESSAGES`]).
 const STALE_MESSAGES: u32 = PUBLISHER_MESSAGES / 16;
 const STALE_BYTES: usize = 64 << 10;
 const _: () = assert!(PUBLISHER_BYTES - REORDER_BYTES - STALE_BYTES >= 3 * SHIELD_BYTES);
+/// What a window takes, on top of all the above, of a publisher's stale
+/// submissions the stale allowance refuses, if numbered over [`SEEN_SPAN`]
+/// below its highest while that has not risen for a window: those of a
+/// process restarted with its clock stepped back, or of a sibling of its
+/// identity once the other is quiet. Numbers start at a process's clock in
+/// nanoseconds and rise by one a submission, so this lasts until its next
+/// start with the clock past that highest. One larger than the allowance is
+/// refused until then.
+/// They are taken in any order, two shields a window. A replayer's copies of
+/// old submissions look the same and can spend this allowance ahead of a
+/// restarted publisher's; it is part of no other, so they cost a publisher
+/// whose highest rises nothing.
+const RESTART_MESSAGES: u32 = 16;
+const RESTART_BYTES: usize = 2 * SHIELD_BYTES;
 /// The publishers and topics tracked at once. Past it, once a window has
 /// pruned those not seen for a window, a new one is taken untracked: neither
-/// counted nor charged. The bound keeps the check's memory, and a flood
-/// signed by fresh keys is not bounded here anyway. A publisher's budget and
-/// the numbers seen of it are one entry, so a budget is charged only where
-/// replays are known. An entry pruned while the table was full and made
+/// counted nor charged, but reported ([`UntrackedLog`]). None is evicted for
+/// it: an entry made for a publisher whose numbers were forgotten would
+/// charge its budget for its replays. The bound keeps the check's memory,
+/// and a flood signed by fresh keys is not bounded here anyway. A
+/// publisher's budget and the numbers seen of it are one entry, so a budget
+/// is charged only where replays are known. An entry pruned while the table was full and made
 /// again by a replay of its publisher's older submissions takes those, in
 /// order, as new until the publisher's next submission there is seen; a
 /// replayer can so have at most that window's new submissions ignored.
@@ -455,13 +480,25 @@ struct PublisherWindow {
     /// When its last submission was seen; the table prunes by it.
     seen: std::time::Instant,
     numbers: SeenNumbers,
+    /// When the highest of `numbers` last rose.
+    rose: std::time::Instant,
     fresh: Allowance,
     reordered: Allowance,
     stale: Allowance,
+    restarted: Allowance,
+}
+
+/// How a submission was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// Counted against its publisher's budget or an allowance.
+    Counted,
+    /// Without a budget: the table is full ([`MAX_PUBLISHERS`]).
+    Untracked,
 }
 
 /// The submissions a window took of one kind and their bytes, part of the
-/// window's ([`PUBLISHER_BYTES`]).
+/// window's ([`PUBLISHER_BYTES`]) but for the restart allowance's.
 #[derive(Default)]
 struct Allowance {
     messages: u32,
@@ -495,10 +532,16 @@ impl Allowance {
 }
 
 impl PublisherBudgets {
+    /// Whether the table has no place for a publisher or topic not in it.
+    fn full(&self) -> bool {
+        self.windows.len() >= MAX_PUBLISHERS
+    }
+
     /// Whether `publisher` may have a submission numbered `seqno`, of `len`
     /// bytes, taken on `bitmask` at `now`: from its budget if numbered above
-    /// all seen, else from its reorder or stale allowance ([`Number`]); it is
-    /// counted if so. A refused one is refused by its number's kind.
+    /// all seen, else from its reorder or stale allowance ([`Number`]), and
+    /// from its restart allowance ([`RESTART_MESSAGES`]) if that applies; it
+    /// is counted if so, or taken untracked while the table is full.
     fn admit(
         &mut self,
         now: std::time::Instant,
@@ -506,29 +549,31 @@ impl PublisherBudgets {
         bitmask: &[u8],
         seqno: Option<u64>,
         len: usize,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Taken, Refusal> {
         let key = (*publisher, bitmask.to_vec());
-        if !self.windows.contains_key(&key) && self.windows.len() >= MAX_PUBLISHERS {
+        if !self.windows.contains_key(&key) && self.full() {
             if self
                 .pruned
                 .is_some_and(|at| now.saturating_duration_since(at) < PUBLISHER_WINDOW)
             {
-                return Ok(());
+                return Ok(Taken::Untracked);
             }
             self.pruned = Some(now);
             self.windows
                 .retain(|_, w| now.saturating_duration_since(w.seen) < PUBLISHER_WINDOW);
-            if self.windows.len() >= MAX_PUBLISHERS {
-                return Ok(());
+            if self.full() {
+                return Ok(Taken::Untracked);
             }
         }
         let window = self.windows.entry(key).or_insert(PublisherWindow {
             start: now,
             seen: now,
             numbers: SeenNumbers::default(),
+            rose: now,
             fresh: Allowance::default(),
             reordered: Allowance::default(),
             stale: Allowance::default(),
+            restarted: Allowance::default(),
         });
         window.seen = window.seen.max(now);
         if now.saturating_duration_since(window.start) >= PUBLISHER_WINDOW {
@@ -536,9 +581,15 @@ impl PublisherBudgets {
             window.fresh = Allowance::default();
             window.reordered = Allowance::default();
             window.stale = Allowance::default();
+            window.restarted = Allowance::default();
         }
         let highest = window.numbers.highest;
         let number = window.numbers.record(seqno);
+        if number == Number::New {
+            window.rose = now;
+        }
+        let quiet = now.saturating_duration_since(window.rose) >= PUBLISHER_WINDOW;
+        let restarted = quiet && window.numbers.far_above(seqno);
         let bytes = window.fresh.bytes + window.reordered.bytes + window.stale.bytes;
         let taken = match number {
             Number::New => window
@@ -552,12 +603,16 @@ impl PublisherBudgets {
             Number::Stale => window
                 .stale
                 .take(bytes, len, STALE_MESSAGES, STALE_BYTES, false),
-        };
+        } || (restarted
+            && window
+                .restarted
+                .take(0, len, RESTART_MESSAGES, RESTART_BYTES, false));
         if taken {
-            Ok(())
+            Ok(Taken::Counted)
         } else {
             Err(Refusal {
                 number,
+                restarted,
                 seqno,
                 highest,
                 len,
@@ -567,14 +622,27 @@ impl PublisherBudgets {
 }
 
 /// A submission [`PublisherBudgets::admit`] refused, for the log: its
-/// number's kind, its number and bytes, and the highest number seen of its
-/// publisher on its topic before it.
+/// number's kind, whether the restart allowance refused it too, its number
+/// and bytes, and the highest number seen of its publisher on its topic
+/// before it.
 #[derive(Clone, Copy, Debug)]
 struct Refusal {
     number: Number,
+    restarted: bool,
     seqno: Option<u64>,
     highest: Option<u64>,
     len: usize,
+}
+
+impl Refusal {
+    /// The last allowance that refused it: its name and its count and bytes.
+    fn allowance(&self) -> (&'static str, u32, usize) {
+        if self.restarted {
+            ("restart", RESTART_MESSAGES, RESTART_BYTES)
+        } else {
+            self.number.allowance()
+        }
+    }
 }
 
 /// The sequence numbers of one publisher's submissions on one topic this
@@ -585,11 +653,12 @@ struct Refusal {
 /// just below it, and its old ones replayed are seen or far below. Those
 /// below the first number seen count as seen. If two processes sign with
 /// one identity on one topic, the one started later numbers far above the
-/// other, so the earlier one's submissions there are stale for as long as
-/// the entry lasts and the mesh takes of them only the stale allowance
+/// other, so the earlier one's submissions there are stale while the later
+/// one sends and the mesh takes of them only the stale allowance
 /// ([`STALE_MESSAGES`]) each window; on topics only one of them uses, each
-/// keeps its budget. A process restarted with its clock behind its last
-/// run's numbers is stale the same way until a restart past them.
+/// keeps its budget. Once the later one is quiet for a window, the earlier
+/// one's, as those of a process restarted with its clock behind its last
+/// run's numbers, have the restart allowance too ([`RESTART_MESSAGES`]).
 #[derive(Default)]
 struct SeenNumbers {
     highest: Option<u64>,
@@ -650,6 +719,13 @@ impl SeenNumbers {
         }
         self.below[word] |= bit;
         Number::Reordered
+    }
+
+    /// Whether the highest seen is over [`SEEN_SPAN`] above `seqno`.
+    fn far_above(&self, seqno: Option<u64>) -> bool {
+        self.highest
+            .zip(seqno)
+            .is_some_and(|(highest, seqno)| highest.saturating_sub(seqno) > SEEN_SPAN)
     }
 
     /// Moves the highest up by `by`, the old highest becoming seen.
@@ -775,8 +851,8 @@ struct BudgetLog {
 
 const BUDGET_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-// The stale refusal line names these values in its text.
-const _: () = assert!(STALE_BYTES == 64 << 10 && SEEN_SPAN == 2048);
+// The refusal line names this value in its text.
+const _: () = assert!(SEEN_SPAN == 2048);
 
 /// A sequence number for the log, `none` if absent.
 fn number_text(number: Option<u64>) -> String {
@@ -804,7 +880,7 @@ impl BudgetLog {
         }
         self.logged = Some(now);
         let [new, reordered, stale] = std::mem::take(&mut self.unreported);
-        let (allowance, max_messages, max_bytes) = number.allowance();
+        let (allowance, max_messages, max_bytes) = refusal.allowance();
         let for_secs = now.saturating_duration_since(began).as_secs();
         let (len, seqno, highest) = (
             refusal.len,
@@ -845,7 +921,7 @@ impl BudgetLog {
             len,
             seqno = %seqno,
             highest = %highest,
-            "gossip mesh: ignoring a publisher's shard submissions numbered below its newest past its reorder or stale allowance; its new submissions are still taken and relayed. A stale one (seqno none, already seen, or over 2048 below highest) is likely a replayed message or one from a sibling process signing with the same identity; one larger than max_bytes (64 KiB for stale) is refused on its own. ignored_* count them by kind since the previous line; publisher, topic, allowance with its caps, len, seqno and highest (the highest number seen before it) name the latest. Nothing to do. Ends a minute after the last one"
+            "gossip mesh: ignoring a publisher's shard submissions numbered below its newest past their allowance; its new submissions are still taken and relayed. allowance is the last that refused the latest one: reorder (not seen yet, up to 2048 below highest), stale (seqno none, already seen, or further below highest) or restart (further below a highest that has not risen for window_secs, past the stale allowance too). One past the stale or restart allowance is likely a replayed message, or from a sibling process signing with the same identity or one restarted with its clock behind; one larger than max_bytes is refused on its own. ignored_* count them by kind since the previous line, restart ones as stale; publisher, topic, allowance with its caps, len, seqno and highest (the highest number seen before it) name the latest. Nothing to do. Ends a minute after the last one"
         );
     }
 
@@ -870,9 +946,65 @@ impl BudgetLog {
                 ignored_reordered = reordered,
                 ignored_stale = stale,
                 lasted_secs,
-                "gossip mesh: taking every publisher's shard submissions numbered below its newest within its reorder and stale allowances again"
+                "gossip mesh: taking every publisher's shard submissions numbered below its newest within their allowances again"
             );
         }
+        *self = Self::default();
+    }
+}
+
+/// A stretch of submissions taken without a budget because the publisher
+/// table is full ([`Taken::Untracked`]): its start, a line a minute while it
+/// lasts and its end, once the table has room and none was for a minute.
+#[derive(Default)]
+struct UntrackedLog {
+    /// Those taken since the last line.
+    unreported: u64,
+    total: u64,
+    /// When the stretch began, the last line and the last one taken.
+    began: Option<std::time::Instant>,
+    logged: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+}
+
+impl UntrackedLog {
+    fn taken(&mut self, now: std::time::Instant) {
+        self.unreported += 1;
+        self.total += 1;
+        self.last = Some(now);
+        let began = *self.began.get_or_insert(now);
+        if self
+            .logged
+            .is_some_and(|at| now.saturating_duration_since(at) < BUDGET_LOG_EVERY)
+        {
+            return;
+        }
+        self.logged = Some(now);
+        warn!(
+            scope = "network",
+            action = "wait",
+            unbudgeted = std::mem::take(&mut self.unreported),
+            for_secs = now.saturating_duration_since(began).as_secs(),
+            tracked = MAX_PUBLISHERS,
+            window_secs = PUBLISHER_WINDOW.as_secs(),
+            "gossip mesh: the publisher table is full, so shard submissions of publishers not in it are taken and relayed without a budget; unbudgeted counts them since the previous line. Likely a flood signed by many fresh keys. Nothing to do: publishers in the table keep their budgets, and one not seen for window_secs frees its place. Ends once the table has room, at least a minute after the last one"
+        );
+    }
+
+    /// Notes at `now` that the table has room: the stretch ends if none was
+    /// taken without a budget for a minute.
+    fn has_room(&mut self, now: std::time::Instant) {
+        let (Some(began), Some(last)) = (self.began, self.last) else {
+            return;
+        };
+        if now.saturating_duration_since(last) < BUDGET_LOG_EVERY {
+            return;
+        }
+        info!(
+            unbudgeted = self.total,
+            lasted_secs = last.saturating_duration_since(began).as_secs(),
+            "gossip mesh: the publisher table has room again; every publisher's shard submissions are held to a budget"
+        );
         *self = Self::default();
     }
 }
@@ -1159,8 +1291,8 @@ mod tests {
     /// peer relays into a rank that does not advance, such as a stalled
     /// shard's: the peer's share of the rank keeps room through seven
     /// windows of the flood and fills in the eighth. The flood uses each
-    /// window's whole budget and its reorder and stale allowances: new,
-    /// reordered and stale sequence numbers alike.
+    /// window's whole budget and allowances: numbers far below its highest
+    /// while that is quiet, then new, reordered and stale ones.
     #[test]
     fn one_publishers_flood_through_one_peer_fills_its_share_in_eight_windows() {
         let check = ShardMeshCheck::default();
@@ -1181,6 +1313,9 @@ mod tests {
         for window in 0..8u32 {
             let at = started + PUBLISHER_WINDOW * window;
             let base = (1u64 << 40) + u64::from(window) * 2 * SEEN_SPAN;
+            for n in 0..2 * STALE_MESSAGES {
+                deliver(at, &flooder, (1 << 30) + u64::from(window * 2048 + n));
+            }
             for n in 0..PUBLISHER_MESSAGES + 1 {
                 deliver(at, &flooder, base + 2 * u64::from(n));
             }
@@ -1207,6 +1342,8 @@ mod tests {
     /// share for an honest shield through eight windows, as the flood of
     /// small submissions does by count through seven: a window takes five of
     /// its new, reordered and stale shields, a megabyte of all three kinds.
+    /// One that replays old submissions too fills it sooner, as the next
+    /// test shows.
     #[test]
     fn one_publishers_flood_of_shields_through_one_peer_leaves_room_for_eight_windows() {
         let check = ShardMeshCheck::default();
@@ -1243,6 +1380,57 @@ mod tests {
         assert!(
             room[1] && flooded.iter().all(|n| *n == 5),
             "a window takes five shields and the share keeps room in the eighth: shields taken each window {flooded:?}, room {room:?}"
+        );
+    }
+
+    /// The most a window takes of one publisher: its old submissions replayed
+    /// before its new ones, once its highest number has not risen for a
+    /// window, spend the stale and the restart allowances, then its new ones
+    /// the rest of the budget. That is 1408 KiB, so the share of the one peer
+    /// relaying them keeps room for an honest submission through five windows
+    /// and fills in the sixth, as the budget's documentation states.
+    #[test]
+    fn the_most_a_window_takes_of_a_publisher_fills_a_peers_share_in_the_sixth() {
+        const LEN: usize = 64 << 10;
+        let check = ShardMeshCheck::default();
+        let mempool = quil_engine::message_collector::MessageCollector::new();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let relay = quil_p2p::PeerId::random().to_bytes();
+        let flooder = quil_p2p::PeerId::random();
+        let honest = quil_p2p::PeerId::random();
+        let started = std::time::Instant::now();
+        let highest = 1u64 << 40;
+        let first = submission(0);
+        assert_eq!(
+            check.verdict_at(started, Some(&flooder), Some(highest), &topic, &first),
+            Accept
+        );
+        let mut next = 0u32;
+        let mut deliver = |at: std::time::Instant, publisher: &quil_p2p::PeerId, seqno: u64| {
+            next += 1;
+            let data = submission_of(next, LEN);
+            check.verdict_at(at, Some(publisher), Some(seqno), &topic, &data) == Accept
+                && mempool.add_message_newest_by(data, &relay)
+        };
+        let (mut flooded, mut room) = (Vec::new(), Vec::new());
+        for window in 1..=6u32 {
+            let at = started + PUBLISHER_WINDOW * window;
+            let old = (0..32).map(|n| u64::from(window) * 32 + n);
+            let new = (0..32).map(|n| highest + u64::from(window) * 32 + n);
+            let seqnos = old.chain(new);
+            flooded.push(seqnos.filter(|s| deliver(at, &flooder, *s)).count());
+            if window >= 5 {
+                room.push(deliver(at, &honest, u64::from(window)));
+            }
+        }
+        assert!(
+            flooded[..5].iter().all(|n| *n * LEN == 1408 << 10),
+            "WINDOW-MOST: a window takes 1408 KiB of a publisher: submissions of {LEN} bytes taken each window {flooded:?}"
+        );
+        assert_eq!(
+            room,
+            [true, false],
+            "WINDOW-MOST-ROOM: room for an honest submission after the fifth and the sixth window; taken {flooded:?}"
         );
     }
 
@@ -1791,6 +1979,293 @@ mod tests {
         assert!(
             each_window.iter().all(|taken| *taken == expected),
             "SIBLING PROCESSES OF ONE IDENTITY NOT AS DOCUMENTED: taken each window (later on the shared topic, earlier there, earlier alone) {each_window:?}, expected {expected:?}"
+        );
+    }
+
+    /// A publisher whose numbers fall far below its highest, as a process
+    /// restarted with its clock stepped back numbers them, has its shields
+    /// taken once nothing above that highest came for a window, though it
+    /// kept sending meanwhile, and so on in the windows after.
+    #[test]
+    fn a_publisher_restarted_below_its_numbers_has_its_shields_taken_after_a_window() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let t0 = std::time::Instant::now();
+        let deliver = |secs: u64, seqno: u64, n: u32| {
+            let at = t0 + Duration::from_secs(secs);
+            let data = submission_of(n, LIVE_SHIELD);
+            check.verdict_at(at, Some(&gateway), Some(seqno), &topic, &data) == Accept
+        };
+        let restarted = 1_000_000_000u64;
+        let before = deliver(0, 1_000_000_000_000, 0);
+        let within = deliver(5, restarted, 1);
+        let window = PUBLISHER_WINDOW.as_secs();
+        let after: Vec<bool> = (0..4u32)
+            .map(|n| {
+                let secs = window + 1 + u64::from(n) * window / 2;
+                deliver(secs, restarted + 1 + u64::from(n), 2 + n)
+            })
+            .collect();
+        assert!(
+            before && !within,
+            "the shield before the restart is taken ({before}), one numbered far below it within a window is not ({within})"
+        );
+        assert!(
+            after.iter().all(|taken| *taken),
+            "RESTARTED PUBLISHER HELD TO ITS STALE ALLOWANCE: its shields numbered below its last run's, from a window after that run's last, taken {after:?}"
+        );
+    }
+
+    /// A quiet publisher's submissions of long ago, numbered far below its
+    /// highest and replayed after a window, leave its budget whole: its new
+    /// submissions are all taken, and so is a burst of three new shields
+    /// after replayed ones.
+    #[test]
+    fn replays_from_far_below_a_quiet_publishers_highest_leave_its_budget_whole() {
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let old = 1_700_000_000_000_000_000u64;
+        let highest = old + 3_600_000_000_000;
+        let t0 = std::time::Instant::now();
+        let later = t0 + Duration::from_secs(301);
+        let run = |replays: u32, fresh: u32, len: usize| {
+            let mut budgets = PublisherBudgets::default();
+            let gateway = quil_p2p::PeerId::random();
+            assert!(budgets.taken(t0, &gateway, &topic, Some(highest), len));
+            let mut sent = |base: u64, count: u32| {
+                (1..=u64::from(count))
+                    .filter(|n| budgets.taken(later, &gateway, &topic, Some(base + n), len))
+                    .count()
+            };
+            (sent(old, replays), sent(highest, fresh))
+        };
+        let (replayed, small) = run(PUBLISHER_MESSAGES, PUBLISHER_MESSAGES, 1);
+        let (replayed_shields, shields) = run(8, 3, LIVE_SHIELD);
+        assert!(
+            small == PUBLISHER_MESSAGES as usize && shields == 3,
+            "REPLAYS FROM FAR BELOW SPENT A QUIET PUBLISHER'S BUDGET: after {replayed} replays taken, {small} of its {PUBLISHER_MESSAGES} new submissions; after {replayed_shields} replayed shields taken, {shields} of its 3 new ones"
+        );
+    }
+
+    /// Old shields replayed to a publisher quiet for a window take nothing
+    /// from its next burst: three new shields delivered newest first are all
+    /// taken, and so are five in order.
+    #[test]
+    fn replays_to_a_quiet_publisher_leave_its_next_burst_of_shields_taken() {
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let old = 1_700_000_000_000_000_000u64;
+        let highest = old + 3_600_000_000_000;
+        let t0 = std::time::Instant::now();
+        let run = |burst: &[u64]| {
+            let mut budgets = PublisherBudgets::default();
+            let gateway = quil_p2p::PeerId::random();
+            let first = budgets.taken(t0, &gateway, &topic, Some(highest), LIVE_SHIELD);
+            assert!(first, "the publisher's first shield is taken");
+            let at = t0 + PUBLISHER_WINDOW;
+            for n in 1..=2 {
+                budgets.taken(at, &gateway, &topic, Some(old + n), LIVE_SHIELD);
+            }
+            let sent = burst.iter().map(|n| highest + n);
+            sent.map(|seqno| budgets.taken(at, &gateway, &topic, Some(seqno), LIVE_SHIELD))
+                .collect::<Vec<bool>>()
+        };
+        let newest_first = run(&[3, 2, 1]);
+        let in_order = run(&[1, 2, 3, 4, 5]);
+        assert!(
+            newest_first.iter().all(|taken| *taken),
+            "REPLAYS SPENT A PUBLISHER'S REORDER ALLOWANCE: after two replayed shields, its burst of three newest first taken {newest_first:?}"
+        );
+        assert!(
+            in_order.iter().all(|taken| *taken),
+            "REPLAYS SPENT A PUBLISHER'S WINDOW: after two replayed shields, its five in order taken {in_order:?}"
+        );
+    }
+
+    /// An old shield replayed after a publisher restarted far below its
+    /// highest, numbered between the two, does not hold the publisher's next
+    /// ones back: two are taken in the window after.
+    #[test]
+    fn a_replay_above_a_restarted_publishers_numbers_leaves_its_shields_taken() {
+        let mut budgets = PublisherBudgets::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let t0 = std::time::Instant::now();
+        let mut deliver = |secs: u64, seqno: u64| {
+            let at = t0 + Duration::from_secs(secs);
+            budgets.taken(at, &gateway, &topic, Some(seqno), LIVE_SHIELD)
+        };
+        let (restarted, highest) = (1_000_000_000u64, 1_000_000_000_000u64);
+        let before = deliver(0, highest);
+        let first = deliver(11, restarted);
+        deliver(16, highest / 2);
+        let after = [deliver(21, restarted + 1), deliver(22, restarted + 2)];
+        assert!(before, "the shield before the restart is taken");
+        assert!(
+            first && after == [true; 2],
+            "A REPLAY HELD BACK A RESTARTED PUBLISHER: its first shield after the restart taken {first}, then, after a replay numbered above it, its next two {after:?}"
+        );
+    }
+
+    /// A publisher whose highest rises within every window, its old shields
+    /// replayed ahead of each of its bursts, has every new and reordered
+    /// shield taken; of the replays only two are, before its highest first
+    /// rises again.
+    #[test]
+    fn replays_to_a_live_publisher_are_stale_and_leave_its_shields_taken() {
+        let mut budgets = PublisherBudgets::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let old = 1_700_000_000_000_000_000u64;
+        let started = old + 3_600_000_000_000;
+        let t0 = std::time::Instant::now();
+        let mut deliver = |secs: u64, seqno: u64| {
+            let at = t0 + Duration::from_secs(secs);
+            budgets.taken(at, &gateway, &topic, Some(seqno), LIVE_SHIELD)
+        };
+        assert!(deliver(0, started), "the publisher's first shield is taken");
+        let (mut own, mut replayed) = (Vec::new(), Vec::new());
+        for step in 0..8u64 {
+            let secs = 10 + 5 * step;
+            let replays = (1..=3).filter(|n| deliver(secs, old + 3 * step + n));
+            replayed.push(replays.count());
+            own.push([2, 1].map(|n| deliver(secs, started + 2 * step + n)));
+        }
+        assert!(
+            own.iter().all(|taken| *taken == [true; 2]),
+            "REPLAYS HELD BACK A LIVE PUBLISHER: its bursts of two shields, each newest first after replays, taken {own:?}"
+        );
+        assert!(
+            replayed[0] <= 2 && replayed[1..].iter().all(|taken| *taken == 0),
+            "REPLAYS TAKEN WHILE A PUBLISHER'S HIGHEST ROSE: old shields taken ahead of each burst {replayed:?}"
+        );
+    }
+
+    /// The log names the allowance that last refused a submission numbered
+    /// far below its publisher's highest: the stale one while the highest
+    /// rises, the restart one, with its caps, once that is quiet.
+    #[test]
+    fn a_refused_far_submission_is_logged_by_the_allowance_that_refused_it() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let t0 = std::time::Instant::now();
+        let refused_after = |secs: u64| {
+            let check = ShardMeshCheck::default();
+            let publisher = quil_p2p::PeerId::random();
+            let deliver = |secs: u64, seqno: u64, n: u32| {
+                let at = t0 + Duration::from_secs(secs);
+                let data = submission_of(n, LIVE_SHIELD);
+                check.verdict_at(at, Some(&publisher), Some(seqno), &topic, &data) == Accept
+            };
+            assert!(deliver(0, 1 << 40, 0), "the first shield is taken");
+            (1..=3)
+                .filter(|n| !deliver(secs, u64::from(*n), *n))
+                .count()
+        };
+        let refused = [refused_after(5), refused_after(10)];
+        let lines = mesh_lines(&capture, " INFO ", "below its newest");
+        assert!(
+            refused == [3, 1]
+                && lines.len() == 2
+                && lines[0].contains("allowance=\"stale\"")
+                && lines[1].contains("allowance=\"restart\"")
+                && lines[1].contains("max_messages=16 max_bytes=393216"),
+            "A FAR SUBMISSION'S REFUSAL MISNAMED: of three far shields refused while the highest rises and once it is quiet {refused:?}, lines {lines:?}"
+        );
+    }
+
+    /// The end of a stretch of submissions taken without a budget is not
+    /// logged while the publisher table is still full, however long none
+    /// came; it is once the table has room.
+    #[test]
+    fn a_full_publisher_table_is_not_reported_to_have_room() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let data = submission(0);
+        let t0 = std::time::Instant::now();
+        let send = |secs: u64, seqno: u64, publisher: &quil_p2p::PeerId| {
+            let at = t0 + Duration::from_secs(secs);
+            check.verdict_at(at, Some(publisher), Some(seqno), &topic, &data) == Accept
+        };
+        let table: Vec<quil_p2p::PeerId> = (0..MAX_PUBLISHERS)
+            .map(|_| quil_p2p::PeerId::random())
+            .collect();
+        let newcomer = |secs: u64| send(secs, 1, &quil_p2p::PeerId::random());
+        let ends = || mesh_lines(&capture, " INFO ", "has room again").len();
+        let taken =
+            table.iter().all(|key| send(0, 1, key)) && newcomer(1) && send(70, 2, &table[0]);
+        let while_full = ends();
+        let taken = taken && newcomer(130);
+        assert!(taken, "every submission is taken");
+        assert!(
+            while_full == 0,
+            "ROOM REPORTED WHILE THE PUBLISHER TABLE IS FULL: {while_full} lines"
+        );
+        assert!(
+            ends() == 1,
+            "NO END REPORTED ONCE THE PUBLISHER TABLE HAS ROOM: {} lines",
+            ends()
+        );
+    }
+
+    /// While the publisher table is full, submissions taken without a budget
+    /// are reported: a line at the start, one a minute with the count since
+    /// the last, and one once the table has had room for a minute.
+    #[test]
+    fn submissions_taken_without_a_budget_are_reported_until_the_table_has_room() {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let data = submission(0);
+        let t0 = std::time::Instant::now();
+        let send = |secs: u64, seqno: u64, publisher: &quil_p2p::PeerId| {
+            let at = t0 + Duration::from_secs(secs);
+            check.verdict_at(at, Some(publisher), Some(seqno), &topic, &data) == Accept
+        };
+        let table: Vec<quil_p2p::PeerId> = (0..MAX_PUBLISHERS)
+            .map(|_| quil_p2p::PeerId::random())
+            .collect();
+        let newcomer = |secs: u64| send(secs, 1, &quil_p2p::PeerId::random());
+        let taken = tracing::subscriber::with_default(subscriber, || {
+            table.iter().all(|key| send(0, 1, key))
+                && (0..3).all(|_| newcomer(1))
+                && table.iter().all(|key| send(55, 2, key))
+                && newcomer(61)
+                && newcomer(130)
+        });
+        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let reported: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("publisher table"))
+            .collect();
+        assert!(taken, "every submission is taken");
+        assert!(
+            reported.len() == 3
+                && reported[0].contains("WARN")
+                && reported[0].contains(" unbudgeted=1 ")
+                && reported[1].contains("WARN")
+                && reported[1].contains(" unbudgeted=3 ")
+                && reported[2].contains("INFO")
+                && reported[2].contains(" unbudgeted=4 "),
+            "SUBMISSIONS TAKEN WITHOUT A BUDGET UNREPORTED: three at 1 s, one at 61 s and room from 130 s logged {reported:#?}"
         );
     }
 

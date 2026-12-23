@@ -1364,7 +1364,8 @@ const MAX_BYTES_PER_RANK: usize = 64 * 1024 * 1024;
 /// budget has two limits: a flood signed by a fresh key per message passes
 /// it, and one peer relaying one publisher's flood fills its share here in
 /// the eighth window of a rank that does not advance, such as a stalled
-/// shard's. A peer's first bundle in a rank goes in whatever its size up to
+/// shard's, or by bytes in the sixth if the flood also replays the
+/// publisher's old submissions in each. A peer's first bundle in a rank goes in whatever its size up to
 /// what gossip carries ([`allowance_takes`]), so no bundle gossip carries is
 /// refused at every rank. The GLOBAL collector keeps class shares instead.
 const SENDER_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 8;
