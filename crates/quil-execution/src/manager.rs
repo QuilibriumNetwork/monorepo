@@ -931,6 +931,113 @@ impl ExecutionEngineManager {
         }
     }
 
+    /// Whether a canonical bundle holds confidential operations and each has
+    /// passed verification on this node: an accepted verdict, or no worker
+    /// proof to verify and no refusal before native work. False without a
+    /// token policy.
+    pub fn verified_to_execute(&self, address: &[u8], bundle_bytes: &[u8]) -> bool {
+        #[cfg(feature = "native-proof")]
+        {
+            self.bundle_operations(address, bundle_bytes)
+                .is_some_and(|(policy, operations)| {
+                    operations
+                        .iter()
+                        .all(|(address, bytes, tp)| policy.verdict_accepted(address, bytes, *tp))
+                })
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (address, bundle_bytes);
+            false
+        }
+    }
+
+    /// The digest of what each operation of a canonical bundle proves, when
+    /// every request slot holds a confidential operation whose proof a
+    /// worker accepted on this node; empty otherwise, also for another
+    /// request, which can get the whole bundle refused, an empty slot, or an
+    /// operation without a worker proof. Unlike
+    /// [`Self::verified_to_execute`], a bundle earns this only by proofs,
+    /// which cost their maker, and the digests tell bundles that replay one
+    /// proof apart from bundles with a proof each. They cover the statement
+    /// the worker judged, not the signatures and the proof: one statement
+    /// signed or proved again is another operation in bytes, but executes
+    /// once.
+    pub fn accepted_proofs(&self, address: &[u8], bundle_bytes: &[u8]) -> Vec<[u8; 32]> {
+        #[cfg(feature = "native-proof")]
+        {
+            use crate::message_envelope::CanonicalMessageBundle;
+            use quil_lattice_ct::confidential::relation::backend::worker_request::proved_statement;
+            use sha3::{Digest, Sha3_256};
+            self.bundle_operations(address, bundle_bytes)
+                .filter(|(_, operations)| {
+                    CanonicalMessageBundle::from_canonical_bytes(bundle_bytes)
+                        .is_ok_and(|bundle| bundle.requests.len() == operations.len())
+                })
+                .filter(|(policy, operations)| {
+                    operations
+                        .iter()
+                        .all(|(address, bytes, tp)| policy.proof_accepted(address, bytes, *tp))
+                })
+                .and_then(|(policy, operations)| {
+                    operations
+                        .iter()
+                        .map(|(address, bytes, _)| {
+                            let application = address.as_slice().try_into().ok()?;
+                            let statement = proved_statement(bytes, &policy.network, application)?;
+                            let digest = Sha3_256::new()
+                                .chain_update(b"quil/proven-statement/v1\0")
+                                .chain_update(statement)
+                                .finalize();
+                            Some(digest.into())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (address, bundle_bytes);
+            Vec::new()
+        }
+    }
+
+    /// The confidential operations of a canonical bundle for the token
+    /// application at `address`, as (application, bytes, type), with the
+    /// policy that judges them. `None` for a bundle without any, another
+    /// engine's address, or no token policy.
+    #[cfg(feature = "native-proof")]
+    #[allow(clippy::type_complexity)] // the triple of `confidential_operations`
+    fn bundle_operations(
+        &self,
+        address: &[u8],
+        bundle_bytes: &[u8],
+    ) -> Option<(
+        crate::token_intrinsic::dispatch::TokenPolicy,
+        Vec<(Vec<u8>, Vec<u8>, u32)>,
+    )> {
+        let application: [u8; 32] = address.get(..32)?.try_into().ok()?;
+        if !self
+            .select_engine(&application)
+            .is_ok_and(|name| name == "token")
+        {
+            return None;
+        }
+        let (policy, _) = self
+            .engines
+            .read()
+            .ok()?
+            .get("token")
+            .and_then(|e| e.as_any())
+            .and_then(|e| e.downcast_ref::<TokenExecutionEngine>())
+            .and_then(TokenExecutionEngine::token_verifier)?;
+        let operations = TokenExecutionEngine::confidential_operations(&[(
+            application.to_vec(),
+            bundle_bytes.to_vec(),
+        )]);
+        (!operations.is_empty()).then_some((policy, operations))
+    }
+
     /// The per-frame proof-verification budget in worker-seconds; `None`
     /// (unbounded) without a worker.
     pub fn token_verification_budget(&self) -> Option<f64> {
@@ -5818,3 +5925,7 @@ mod tests {
 #[cfg(all(test, feature = "native-proof"))]
 #[path = "manager_prework_tests.rs"]
 mod prework_tests;
+
+#[cfg(all(test, feature = "native-proof"))]
+#[path = "manager_accepted_proofs_tests.rs"]
+mod accepted_proofs_tests;

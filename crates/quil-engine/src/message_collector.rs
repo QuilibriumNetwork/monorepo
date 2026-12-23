@@ -188,9 +188,13 @@ struct CollectedMessage {
     carried: bool,
     /// When the collector first took it, from [`ADMISSIONS`]; 0 until
     /// then. A carry or rebase files a record anew in its rank, so its
-    /// place there is no age: the oldest carried records leave first by
-    /// this ([`RankBuffer::evict_carried_over`]).
+    /// place there is no age: of the carried records alike in verdict the
+    /// oldest leave first by this ([`RankBuffer::evict_carried_over`]).
     admitted: u64,
+    /// The digest of each of its operations once a worker accepted every
+    /// one's proof here ([`MessageCollector::carry_forward_proven`]); empty
+    /// until then.
+    proofs: Vec<[u8; 32]>,
 }
 
 /// The sequence [`CollectedMessage::admitted`] takes its numbers from.
@@ -288,6 +292,7 @@ impl CollectedMessage {
             rank_sender: None,
             carried: false,
             admitted: 0,
+            proofs: Vec::new(),
         }
     }
 
@@ -307,6 +312,7 @@ impl CollectedMessage {
         copy.passed = self.passed;
         copy.carried = self.carried;
         copy.admitted = self.admitted;
+        copy.proofs = self.proofs.clone();
         copy
     }
 
@@ -1215,7 +1221,7 @@ pub(crate) fn carries_capacity_message(data: &[u8]) -> bool {
 /// leaves with it. Nothing executes the timestamp. Anything else is its bytes.
 /// A bundle not in its canonical encoding has the key of the one it decodes
 /// to, so only [`admission_key`] decides what is held.
-fn message_key(data: &[u8]) -> [u8; 32] {
+pub(crate) fn message_key(data: &[u8]) -> [u8; 32] {
     use quil_execution::message_envelope::CanonicalMessageBundle;
     match CanonicalMessageBundle::from_canonical_bytes(data) {
         Ok(mut bundle) => {
@@ -1376,15 +1382,16 @@ const SENDER_BYTES_PER_RANK: usize = MAX_BYTES_PER_RANK / 8;
 /// confidential bundle routed to another shard is carried, unverified, until
 /// its fallback, and charged to the share of its relay's arrivals it held
 /// that relay's next bundles out for hours. Past either bound the relay's
-/// oldest carried record leaves. The bytes hold one bundle as large as gossip
+/// carried records leave in [`RankBuffer::evict_carried_over`]'s order,
+/// unverified ones first. The bytes hold one bundle as large as gossip
 /// carries ([`MAX_SUBMISSION_BYTES`]); a regular node held at most 36
 /// bundles back at once (2026-11-15/16).
 const CARRIED_MESSAGES_PER_RELAY: usize = 512;
 const CARRIED_BYTES_PER_RELAY: usize = MAX_SUBMISSION_BYTES;
 
 /// What the carried records of all relays may hold of a rank together
-/// ([`CARRIED_MESSAGES_PER_RELAY`]). Past either bound the rank's oldest
-/// carried records leave, whichever relay they came through: relays each
+/// ([`CARRIED_MESSAGES_PER_RELAY`]). Past either bound the rank's carried
+/// records leave in the same order, whichever relay they came through: relays each
 /// within their carried share otherwise filled the rank for a whole hold,
 /// and every bundle arriving there was refused. Half the rank's bytes is two
 /// relays' full carried shares, so no one relay's is all of it, and leaves
@@ -2952,13 +2959,60 @@ impl RankBuffer {
         )
     }
 
-    /// Remove the oldest carried records past their relay's carried share
-    /// ([`CARRIED_MESSAGES_PER_RELAY`]), each relay's own, then the oldest of
-    /// any relay past the rank's carried total
-    /// ([`CARRIED_MESSAGES_PER_RANK`]), oldest by when the collector first
-    /// took them ([`CollectedMessage::admitted`]): the messages and bytes
-    /// that took, the relays over their share and whether the total took
-    /// any.
+    /// The carried records that rank as verified, each with whether every
+    /// proof it holds is its own. A record ranks by holding only accepted
+    /// proofs ([`CollectedMessage::proofs`]), at least one of them in no
+    /// record ranked before it: those of the fewest operations come first,
+    /// the oldest of those. Proofs are public once sent, so one proven
+    /// operation makes any number of distinct bundles for free; with a new
+    /// proof in each ranked record, they rank no more records than there are
+    /// statements proven, however often each is signed or proved.
+    ///
+    /// A case remains for a bundle of several operations. Anyone can bundle
+    /// one of them, x, with an operation z whose proof is accepted but which
+    /// is refused at execution: ranked first, [x, z] makes x a replay in the
+    /// honest bundle, which then leaves before those whose every proof is
+    /// their own. One z serves any number of victims, as x is new in each.
+    /// Against a bundle of two, [x, z] must be the older; against three or
+    /// more it has fewer operations and ranks first at any age. A bundle of
+    /// one operation, which our client builds unless the operation needs a
+    /// settlement, ranks before any [x, z] and is not affected.
+    ///
+    /// The bundle our client builds for an operation a settlement pays for,
+    /// [settlement claim, operation], never ranks, with or without a copy: a
+    /// claim holds no proof a worker judges, so the bundle has no accepted
+    /// proofs. Past a carried share or the total it leaves with the
+    /// unverified, the oldest first, so newer junk its relay carried can take
+    /// it out. It must then be submitted again as it was: its settlement pays
+    /// for no other bundle.
+    fn carried_verified(&self) -> HashMap<[u8; 32], bool> {
+        let mut proven: Vec<&CollectedMessage> = self
+            .messages
+            .values()
+            .filter(|m| m.carried && !m.proofs.is_empty())
+            .collect();
+        proven.sort_unstable_by_key(|m| (m.proofs.len(), m.admitted));
+        let mut used: HashSet<[u8; 32]> = HashSet::new();
+        proven
+            .into_iter()
+            .filter_map(|m| {
+                let own = m.proofs.iter().filter(|p| !used.contains(*p)).count();
+                used.extend(&m.proofs);
+                (own > 0).then_some((m.hash, own == m.proofs.len()))
+            })
+            .collect()
+    }
+
+    /// Remove the carried records past their relay's carried share
+    /// ([`CARRIED_MESSAGES_PER_RELAY`]), each relay's own, then those of any
+    /// relay past the rank's carried total ([`CARRIED_MESSAGES_PER_RANK`]):
+    /// the unverified before the verified ([`Self::carried_verified`]), or
+    /// junk anyone writes took out a shield only this shard can propose, and
+    /// of the verified, those that replay a proof before those whose every
+    /// proof is their own, or a chain of replays that adds one proof a
+    /// bundle, its bytes growing with each, took it out. Among each the
+    /// oldest leave first, by when the collector first took them
+    /// ([`CollectedMessage::admitted`]).
     fn evict_carried_over(&mut self) -> CarriedEvicted {
         let over_share = |held: &(usize, usize)| {
             held.0 > CARRIED_MESSAGES_PER_RELAY || held.1 > CARRIED_BYTES_PER_RELAY
@@ -2978,11 +3032,13 @@ impl RankBuffer {
             return CarriedEvicted::default();
         }
         let relays = over.len();
+        let verified = self.carried_verified();
         let mut evict = Vec::new();
         let mut rest = Vec::new();
         let mut carried: Vec<&CollectedMessage> =
             self.messages.values().filter(|m| m.carried).collect();
-        carried.sort_unstable_by_key(|m| m.admitted);
+        // `None`, the unverified, sorts first.
+        carried.sort_unstable_by_key(|m| (verified.get(&m.hash).copied(), m.admitted));
         for message in carried {
             let Some(relay) = message.rank_sender else {
                 continue;
@@ -3009,17 +3065,24 @@ impl RankBuffer {
             evict.push(hash);
         }
         let over_total = evict.len() > shared;
-        let bytes = evict
-            .iter()
-            .filter_map(|hash| self.take(hash))
-            .map(|message| message.data.len())
-            .sum();
-        CarriedEvicted {
+        let mut evicted = CarriedEvicted {
             messages: evict.len(),
-            bytes,
             relays,
             over_total,
+            ..CarriedEvicted::default()
+        };
+        for message in evict.iter().filter_map(|hash| self.take(hash)) {
+            evicted.bytes += message.data.len();
+            if verified.contains_key(&message.hash) {
+                evicted.verified += 1;
+                if evicted.bundles.len() < CARRIED_EVICT_NAMED {
+                    use sha3::{Digest, Sha3_256};
+                    let hash: [u8; 32] = Sha3_256::digest(&message.data).into();
+                    evicted.bundles.push(hex::encode(&hash[..4]));
+                }
+            }
         }
+        evicted
     }
 
     /// Add a message if not already seen and the rank isn't over its cap. A
@@ -3047,6 +3110,31 @@ impl RankBuffer {
     fn has_room(&self, len: usize) -> bool {
         self.messages.len() < MAX_MESSAGES_PER_RANK
             && self.bytes.saturating_add(len) <= MAX_BYTES_PER_RANK
+    }
+
+    /// There is room for `message` without another leaving: in the rank and,
+    /// for a carried record, in its relay's carried share
+    /// ([`CARRIED_MESSAGES_PER_RELAY`]) and the rank's carried total
+    /// ([`CARRIED_MESSAGES_PER_RANK`]).
+    fn has_free_room(&self, message: &CollectedMessage) -> bool {
+        let len = message.data.len();
+        let within = |(count, bytes): (usize, usize), max_count: usize, max_bytes: usize| {
+            count < max_count && bytes.saturating_add(len) <= max_bytes
+        };
+        let relay = message.rank_sender.filter(|_| message.carried);
+        self.has_room(len)
+            && relay.is_none_or(|relay| {
+                let share = self.shares.carried.get(&relay).copied();
+                within(
+                    share.unwrap_or_default(),
+                    CARRIED_MESSAGES_PER_RELAY,
+                    CARRIED_BYTES_PER_RELAY,
+                ) && within(
+                    self.shares.carried_total,
+                    CARRIED_MESSAGES_PER_RANK,
+                    CARRIED_BYTES_PER_RANK,
+                )
+            })
     }
 
     /// Count each proof refused for good that `standing` finds refused no
@@ -4335,7 +4423,7 @@ impl MessageCollector {
 
 /// Carried records evicted past their relays' carried shares or their
 /// rank's carried total ([`RankBuffer::evict_carried_over`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CarriedEvicted {
     messages: usize,
     bytes: usize,
@@ -4343,7 +4431,15 @@ struct CarriedEvicted {
     relays: usize,
     /// The rank was over its carried total.
     over_total: bool,
+    /// Of `messages`, the verified ([`RankBuffer::carried_verified`]).
+    verified: usize,
+    /// The first [`CARRIED_EVICT_NAMED`] of those, by the first bytes of
+    /// their SHA3, as the proposal's lines name bundles.
+    bundles: Vec<String>,
 }
+
+/// Verified bundles a carried eviction line names.
+const CARRIED_EVICT_NAMED: usize = 8;
 
 /// Carried records evicted since the last line
 /// ([`MessageCollector::note_carried_evicted`]).
@@ -4354,6 +4450,8 @@ struct CarriedEvictLog {
     relays: usize,
     /// Carries that left a rank over its carried total.
     totals: usize,
+    verified: usize,
+    bundles: Vec<String>,
     logged: Option<Instant>,
 }
 
@@ -4801,6 +4899,9 @@ impl MessageCollector {
         log.bytes += evicted.bytes;
         log.relays = log.relays.max(evicted.relays);
         log.totals += usize::from(evicted.over_total);
+        log.verified += evicted.verified;
+        log.bundles.extend(evicted.bundles);
+        log.bundles.truncate(CARRIED_EVICT_NAMED);
         if log
             .logged
             .is_some_and(|at| now.duration_since(at) < RANK_FULL_LOG_EVERY)
@@ -4815,13 +4916,16 @@ impl MessageCollector {
             evicted_bytes = log.bytes,
             relays = log.relays,
             over_total = log.totals,
+            verified = log.verified,
+            bundles = %log.bundles.join(","),
             relay_max_messages = CARRIED_MESSAGES_PER_RELAY,
             relay_max_bytes = CARRIED_BYTES_PER_RELAY,
             rank_max_messages = CARRIED_MESSAGES_PER_RANK,
             rank_max_bytes = CARRIED_BYTES_PER_RANK,
             "message collector: carried bundles past their relay's carried share or their rank's carried \
-             total left the mempool, oldest first; peers relayed more routed or held bundles than this node \
-             carries: if it repeats, check which peers relay confidential bundles"
+             total left the mempool, unverified ones first; peers relayed more routed or held bundles than \
+             this node carries: if it repeats, check which peers relay confidential bundles; a verified \
+             bundle, named here, may need resubmitting"
         );
         *log = CarriedEvictLog {
             logged: Some(now),
@@ -5544,7 +5648,7 @@ impl MessageCollector {
     /// consensus instance numbers its views from the start again, and a
     /// collection only takes ranks at or below its own, so messages held at
     /// the previous instance's ranks would stay out of reach. Carried records
-    /// past their shares there leave, oldest first, as on a carry.
+    /// past their shares there leave, in the same order as on a carry.
     pub fn rebase_ranks(&self) {
         let mut buffers = self.buffers.write().unwrap();
         let mut merged = RankBuffer::new();
@@ -6515,6 +6619,12 @@ impl MessageCollector {
     /// rate every finalized frame came out empty (messages were consumed
     /// by earlier proposals that never finalized).
     pub fn collect_for_rank(&self, rank: u64) -> Vec<Vec<u8>> {
+        self.collect_and_age(rank).0
+    }
+
+    /// [`Self::collect_for_rank`], and what this collection pruned: the first
+    /// list holds those too, for one last proposal.
+    pub(crate) fn collect_and_age(&self, rank: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         self.note_rank(rank);
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
         let mut messages: Vec<Vec<u8>> = Vec::new();
@@ -6553,25 +6663,30 @@ impl MessageCollector {
         // path besides `mark_finalized`. No per-frame count cap — global
         // frames carry every pending request (direct transport, no gossip
         // size ceiling).
+        let mut aged = Vec::new();
         if rank > RETENTION_WINDOW {
             let cutoff = rank - RETENTION_WINDOW;
             let mut buffers = self.buffers.write().unwrap();
             let mut gone: Vec<u64> = buffers.keys().copied().filter(|r| *r < cutoff).collect();
             gone.sort_unstable();
-            let mut aged: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
-            let mut kept: Option<RankBuffer> = None;
-            for m in gone
-                .iter()
-                .filter_map(|r| buffers.remove(r))
-                .flat_map(RankBuffer::into_messages)
-            {
+            let mut pruned: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
+            let gone: Vec<RankBuffer> = gone.iter().filter_map(|r| buffers.remove(r)).collect();
+            for m in gone.into_iter().flat_map(RankBuffer::into_messages) {
                 // Pending in the GLOBAL proof lane or accepted there: it
-                // keeps its turn, in the oldest rank kept.
+                // keeps its turn, in the oldest rank kept, unless a rank
+                // left holds it already. It takes free room only; without
+                // any it is pruned like the rest.
                 if self.lane_retains(&m.data) {
-                    kept.get_or_insert_with(RankBuffer::new).add(m);
-                    continue;
+                    if buffers.values().any(|buffer| buffer.contains(&m.hash)) {
+                        continue;
+                    }
+                    let into = buffers.entry(cutoff).or_insert_with(RankBuffer::new);
+                    if into.has_free_room(&m) {
+                        into.add(m);
+                        continue;
+                    }
                 }
-                match aged.entry(m.hash) {
+                match pruned.entry(m.hash) {
                     std::collections::hash_map::Entry::Occupied(mut held) => {
                         held.get_mut().deferred |= m.deferred;
                     }
@@ -6580,16 +6695,30 @@ impl MessageCollector {
                     }
                 }
             }
-            if let Some(kept) = kept {
-                let into = buffers.entry(cutoff).or_insert_with(RankBuffer::new);
-                for m in kept.into_messages() {
-                    into.add(m);
-                }
-            }
-            *self.aged.lock().unwrap() = aged;
+            aged.extend(pruned.values().map(|m| m.data.clone()));
+            *self.aged.lock().unwrap() = pruned;
         }
 
-        messages
+        (messages, aged)
+    }
+
+    /// Whether any rank holds this message.
+    pub(crate) fn holds(&self, data: &[u8]) -> bool {
+        let key = message_key(data);
+        self.buffers
+            .read()
+            .unwrap()
+            .values()
+            .any(|buffer| buffer.contains(&key))
+    }
+
+    /// Whether any rank holds the message of this [`message_key`], or the
+    /// last collection pruned it and its turn may file it again
+    /// ([`Self::carry_forward`]).
+    pub(crate) fn holds_key(&self, key: &[u8; 32]) -> bool {
+        let buffers = self.buffers.read().unwrap();
+        buffers.values().any(|buffer| buffer.contains(key))
+            || self.aged.lock().unwrap().contains_key(key)
     }
 
     /// Leave `raw` out of this node's GLOBAL proposals while it is held
@@ -8117,26 +8246,42 @@ impl MessageCollector {
     /// record; one a connected peer relayed counts toward that relay's
     /// carried share at `rank` ([`CARRIED_MESSAGES_PER_RELAY`]) and the
     /// rank's carried total ([`CARRIED_MESSAGES_PER_RANK`]), not the share
-    /// its relay's arrivals there take, and the oldest past either leave.
+    /// its relay's arrivals there take, and those past either leave, the
+    /// unverified first ([`RankBuffer::evict_carried_over`]).
     pub fn carry_forward(&self, rank: u64, raw_msgs: &[Vec<u8>]) {
+        self.carry_forward_proven(rank, raw_msgs, &[]);
+    }
+
+    /// [`Self::carry_forward`] of messages whose proofs `proofs` gives in the
+    /// same order: the digest of each operation when a worker accepted every
+    /// one's proof here, else none. A message keeps what an earlier carry
+    /// gave it.
+    pub(crate) fn carry_forward_proven(
+        &self,
+        rank: u64,
+        raw_msgs: &[Vec<u8>],
+        proofs: &[Vec<[u8; 32]>],
+    ) {
         self.note_rank(rank);
         if raw_msgs.is_empty() {
             return;
         }
-        let carried: Vec<([u8; 32], &Vec<u8>)> = {
+        let carried: Vec<_> = {
             let finalized = self.finalized.read().unwrap();
             let mut seen = HashSet::new();
+            let proofs = proofs.iter().map(Vec::as_slice);
             raw_msgs
                 .iter()
-                .map(|data| (message_key(data), data))
-                .filter(|(hash, _)| !finalized.contains(hash) && seen.insert(*hash))
+                .zip(proofs.chain(std::iter::repeat(&[][..])))
+                .map(|(data, proofs)| (message_key(data), data, proofs))
+                .filter(|(hash, _, _)| !finalized.contains(hash) && seen.insert(*hash))
                 .collect()
         };
         let mut buffers = self.buffers.write().unwrap();
         let mut aged = self.aged.lock().unwrap();
         let mut arrived = buffers.remove(&rank).unwrap_or_else(RankBuffer::new);
         let mut target = RankBuffer::new();
-        for (hash, data) in carried {
+        for (hash, data, proofs) in carried {
             let already = arrived.contains(&hash);
             // The held copy is what moves, so its length is what is checked.
             let held_len = buffers
@@ -8173,6 +8318,9 @@ impl MessageCollector {
                 .unwrap_or_else(|| CollectedMessage::new(data.clone()));
             m.deferred = deferred;
             m.carried = m.rank_sender.is_some();
+            if !proofs.is_empty() {
+                m.proofs = proofs.to_vec();
+            }
             target.add(m);
         }
         for m in arrived.into_messages() {
@@ -8967,6 +9115,104 @@ mod tests {
         mc.remove(&fillers);
         assert_eq!(mc.readmit(data.clone()), SubmitOutcome::Accepted);
         assert_eq!(mc.collect_for_rank(0), vec![data]);
+    }
+
+    #[test]
+    fn a_collection_reports_exactly_what_it_pruned() {
+        let mc = MessageCollector::new();
+        mc.add_message(5, b"old".to_vec());
+        mc.add_message(40, b"kept".to_vec());
+        let (collected, aged) = mc.collect_and_age(45);
+        assert_eq!(collected.len(), 2, "one last proposal reads the old one");
+        assert_eq!(aged, vec![b"old".to_vec()]);
+        assert!(!mc.holds(b"old") && mc.holds(b"kept"));
+        assert!(mc.collect_and_age(46).1.is_empty(), "reported once");
+    }
+
+    /// A collector whose proof lane holds `kept` as accepted.
+    fn with_lane_keeping(kept: &[&[u8]]) -> MessageCollector {
+        use crate::admission_verify::digest;
+        use crate::global_proof_lane::{Class, GlobalProofLane};
+        let lane = GlobalProofLane::new(1, false);
+        for raw in kept {
+            lane.hold_at(digest(raw), Class::O, raw.len(), Instant::now());
+        }
+        let mc = MessageCollector::new();
+        mc.set_proof_lane(lane);
+        mc
+    }
+
+    /// A message the proof lane keeps past its rank is held once, and none of
+    /// its copies is reported as pruned, also when two deliveries at once
+    /// filed it at two ranks: each found no copy held.
+    #[test]
+    fn a_message_the_lane_keeps_is_held_once() {
+        const LAST: u64 = 10;
+        let (both_gone, one_gone) = (b"both ranks go".to_vec(), b"one rank goes".to_vec());
+        let mc = std::sync::Arc::new(with_lane_keeping(&[&both_gone, &one_gone]));
+        for (raw, other_rank) in [(&both_gone, 2), (&one_gone, LAST + 5)] {
+            let (racing, copy) = (mc.clone(), raw.clone());
+            set_file_gap_hook(Box::new(move || {
+                assert!(racing.add_message(other_rank, copy), "LANE SETUP: racing");
+            }));
+            assert!(mc.add_message(1, raw.clone()), "LANE SETUP: raced");
+        }
+        assert_eq!(mc.total_pending(), 4, "LANE SETUP: each is at two ranks");
+        let (_, aged) = mc.collect_and_age(LAST + RETENTION_WINDOW);
+        assert!(
+            mc.holds(&both_gone) && mc.holds(&one_gone) && aged.is_empty(),
+            "LANE KEPT NOTHING: a message the lane holds left with its rank"
+        );
+        assert_eq!(
+            mc.total_pending(),
+            2,
+            "LANE COPY COUNTED TWICE: two messages the lane keeps, counted over all ranks"
+        );
+    }
+
+    /// What the proof lane keeps past its rank takes only free room of the
+    /// carried share its relay has in the rank it moves to: past that it is
+    /// pruned and reported like any message, and no older verified bundle
+    /// leaves for it. Another relay's, whose share has room, is kept.
+    #[test]
+    fn what_the_lane_keeps_puts_out_no_older_verified_bundle() {
+        const LAST: u64 = 10;
+        let (late, other) = (b"late, full share".to_vec(), b"late, free share".to_vec());
+        let mc = with_lane_keeping(&[&late, &other]);
+        let held = hold_from_relays(&mc, 1, 1, CARRIED_MESSAGES_PER_RELAY);
+        for (raw, relay) in [(&late, &[b'r', 0]), (&other, &[b'r', 1])] {
+            assert_eq!(
+                mc.add_message_outcome_by(2, raw.clone(), Provenance::Prover, relay),
+                SubmitOutcome::Accepted,
+                "LANE SETUP: a newer bundle at rank 2"
+            );
+        }
+        mc.carry_forward_proven(3, &[late.clone(), other.clone()], &[vec![[0xfe; 32]]]);
+        let proofs: Vec<Vec<[u8; 32]>> = (0..held.len() as u32)
+            .map(|i| vec![sha256(&i.to_be_bytes())])
+            .collect();
+        mc.carry_forward_proven(LAST, &held, &proofs);
+        assert_eq!(
+            mc.pending_count(LAST),
+            CARRIED_MESSAGES_PER_RELAY,
+            "LANE SETUP: verified bundles fill the relay's carried share"
+        );
+        let (_, aged) = mc.collect_and_age(LAST + RETENTION_WINDOW);
+        assert!(
+            mc.holds(&other),
+            "LANE KEPT NOTHING: a bundle whose relay has carried room left with its rank"
+        );
+        // A rebase holds every rank to the carried caps.
+        mc.rebase_ranks();
+        assert!(
+            mc.holds(&held[0]),
+            "OLDER SHIELD PUT OUT by a bundle the lane kept past its relay's carried share"
+        );
+        assert!(
+            aged == vec![late.clone()] && !mc.holds(&late),
+            "LANE PRUNE UNREPORTED: {} messages reported pruned",
+            aged.len()
+        );
     }
 
     #[test]
@@ -9919,6 +10165,142 @@ mod tests {
             oldest_held(&mc, 2, &junk),
             Some(held.len()),
             "OLDEST CARRIED KEPT: the relay's oldest routed-away bundles stayed"
+        );
+    }
+
+    /// Past a relay's carried share its verified bundles leave after every
+    /// unverified one, the oldest first among themselves. A bundle keeps its
+    /// mark through a later carry that does not give it and through a
+    /// rebase; one that only replays proofs shorter bundles hold has none.
+    #[test]
+    fn verified_carried_bundles_leave_last_and_oldest_first() {
+        let mc = MessageCollector::new();
+        let held = hold_from_relays(&mc, 1, 1, CARRIED_MESSAGES_PER_RELAY);
+        // The four oldest: a replay of two of the next ones' proofs, then
+        // three bundles of a proof each.
+        let proofs = [
+            vec![[1; 32], [3; 32]],
+            vec![[1; 32]],
+            vec![[3; 32]],
+            vec![[4; 32]],
+        ];
+        mc.carry_forward_proven(2, &held, &proofs);
+        mc.carry_forward(3, &held);
+        let mut sent = 0u32;
+        let mut junk = |rank: u64, n: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|_| {
+                    sent += 1;
+                    let data = [vec![0xcd], sent.to_be_bytes().to_vec()].concat();
+                    assert_eq!(
+                        mc.add_message_outcome_by(rank, data.clone(), Provenance::Prover, b"r\x00"),
+                        SubmitOutcome::Accepted,
+                        "CARRY SETUP: junk {sent} at rank {rank}"
+                    );
+                    data
+                })
+                .collect()
+        };
+        let kept = || [0, 1, 2, 3].map(|i| mc.holds(&held[i]));
+        let more = junk(4, 1);
+        mc.carry_forward(4, &more);
+        mc.rebase_ranks();
+        assert_eq!(
+            kept(),
+            [false, true, true, true],
+            "VERIFIED LEFT FIRST: the replay, then the three verified, on a rebase"
+        );
+        let more = junk(5, CARRIED_MESSAGES_PER_RELAY);
+        let mut all = held[1..].to_vec();
+        all.extend(more);
+        mc.carry_forward(5, &all);
+        assert_eq!(
+            kept(),
+            [false, true, true, true],
+            "VERIFIED LEFT FIRST: a full share of newer junk"
+        );
+        // As many verified bundles as the share holds: the oldest goes.
+        let newer: Vec<Vec<u8>> = junk(6, CARRIED_MESSAGES_PER_RELAY - 2);
+        let mut all = held[1..4].to_vec();
+        all.extend(newer);
+        let proofs: Vec<Vec<[u8; 32]>> = (1..=all.len() as u32)
+            .map(|i| vec![sha256(&i.to_be_bytes())])
+            .collect();
+        mc.carry_forward_proven(6, &all, &proofs);
+        assert_eq!(
+            kept(),
+            [false, false, true, true],
+            "VERIFIED OUT OF ORDER: one verified bundle past the share"
+        );
+    }
+
+    /// Proofs are public once sent, so nine of them make 511 distinct
+    /// bundles for free. Those rank no more records than there are proofs,
+    /// with the lone copies among them or not.
+    #[test]
+    fn bundles_of_the_same_proofs_rank_no_more_records_than_proofs() {
+        const PROOFS: u8 = 9;
+        for shortest in [1, 2] {
+            let sets: Vec<Vec<[u8; 32]>> = (1u32..1 << PROOFS)
+                .filter(|set| set.count_ones() >= shortest)
+                .map(|set| {
+                    (0..PROOFS)
+                        .filter(|i| set >> i & 1 == 1)
+                        .map(|i| [i + 1; 32])
+                        .collect()
+                })
+                .collect();
+            let mc = MessageCollector::new();
+            let held = hold_from_relays(&mc, 1, 1, sets.len());
+            mc.carry_forward_proven(2, &held, &sets);
+            assert_eq!(mc.pending_count(2), held.len(), "CARRY SETUP: all carried");
+            let ranked = mc.buffers.read().unwrap()[&2].carried_verified().len();
+            assert!(
+                (1..=PROOFS as usize).contains(&ranked),
+                "REPLAYS RANKED: {ranked} of {} bundles of {PROOFS} proofs, the shortest of \
+                 {shortest}, rank as verified",
+                held.len()
+            );
+        }
+    }
+
+    /// A bundle whose every proof is its own leaves after those that add one
+    /// proof to others already ranked: such a chain costs its maker one
+    /// proof a bundle, while each bundle holds the bytes of all before it.
+    #[test]
+    fn a_chain_of_replayed_proofs_does_not_evict_a_lone_proof() {
+        let mib = 1usize << 20;
+        let per = SENDER_BYTES_PER_RANK / mib;
+        let mc = MessageCollector::new();
+        let mut held = Vec::new();
+        for rank in 1..=3u64 {
+            for i in 0..per as u32 {
+                let mut data = vec![0xce, rank as u8];
+                data.extend_from_slice(&i.to_be_bytes());
+                data.resize(mib, 0xce);
+                assert_eq!(
+                    mc.add_message_outcome_by(rank, data.clone(), Provenance::Prover, b"relay"),
+                    SubmitOutcome::Accepted,
+                    "CARRY SETUP: bundle {i} at rank {rank}"
+                );
+                held.push(data);
+            }
+        }
+        // The oldest holds a proof of its own, the next ones a chain.
+        let proofs: Vec<Vec<[u8; 32]>> = (0..held.len() as u8)
+            .map(|last| match last {
+                0 => vec![[0xff; 32]],
+                _ => (1..=last).map(|i| [i; 32]).collect(),
+            })
+            .collect();
+        mc.carry_forward_proven(4, &held, &proofs);
+        assert!(
+            mc.pending_count(4) < held.len(),
+            "CARRY SETUP: the relay's carried bytes evicted"
+        );
+        assert!(
+            mc.holds(&held[0]),
+            "LONE PROOF EVICTED by a chain of bundles that replay each other's proofs"
         );
     }
 
