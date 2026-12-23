@@ -7998,6 +7998,74 @@ async fn a_coin_this_wallet_just_spent_is_not_selected_again() {
     node.stop().await;
 }
 
+/// `token split <coin> <amount>` creates the named coin and the remainder, so
+/// its automatic fee covers both: the quote equals the price of the growth
+/// admission counts in the split it builds.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_split_is_quoted_for_every_coin_it_creates() {
+    use quil_lattice_ct::confidential::transfer::Transfer;
+    let directory = tempfile::tempdir().unwrap();
+    let mut tc = paid_mint_ctx(directory.path(), "/ip4/127.0.0.1/tcp/1".into());
+    let wallet = Arc::new(
+        RecipientWallet::load(&tc, &[31; 32], &quil_execution::domains::QUIL_TOKEN).unwrap(),
+    );
+    let node = ServedCoins::start(&wallet, quoting_node()).await;
+    tc.connect_opts.listen_grpc_multiaddr = node.multiaddr.clone();
+    tc.submit_opts.listen_grpc_multiaddr = node.multiaddr.clone();
+    let owned = wallet
+        .clone()
+        .scan_spendable(&node.client, 64, 16)
+        .await
+        .unwrap();
+    let coin = owned.iter().max_by_key(|coin| *coin.amount).unwrap();
+    let outputs = split_amounts(*coin.amount, &[1], 1, compile_limits().max_outputs).unwrap();
+    assert_eq!(outputs.len(), 2, "the fixture's coin leaves a remainder");
+    let (root, paths) = wallet
+        .witnesses(&node.client, &[(coin.address, &coin.output)])
+        .await
+        .unwrap();
+    let spend = Spend {
+        coins: vec![(coin.address, coin.output.clone())],
+        root,
+        paths,
+    };
+    let recipients: Vec<_> = outputs
+        .into_iter()
+        .map(|amount| (wallet.address().clone(), amount))
+        .collect();
+    let split = Transfer {
+        statement: spend_statement(&wallet, &spend, &recipients, 1),
+        proof: placeholder_proof(),
+    }
+    .encode()
+    .unwrap();
+    let growth = quil_execution::token_intrinsic::cost::state_growth(&split).unwrap();
+    let needed = quoted_quil_fee_for_cost(&tc, None, growth, false)
+        .await
+        .unwrap();
+    // No automatic fee is allowed, so the command stops at its quote and
+    // names it.
+    tc.max_fee = 0;
+    let error = run_token_command(&tc, &["token", "split", &hex::encode(coin.address), "1"])
+        .await
+        .unwrap_err()
+        .to_string();
+    let quoted: u128 = error
+        .strip_prefix("the estimated fee of ")
+        .and_then(|rest| rest.split_once(" base units exceeds"))
+        .unwrap_or_else(|| panic!("no quote in: {error}"))
+        .0
+        .parse()
+        .unwrap();
+    eprintln!("REACH split quote {quoted}, admission {needed}");
+    assert_eq!(
+        quoted, needed,
+        "split_underquoted: the split's quote does not cover what admission charges"
+    );
+    node.stop().await;
+}
+
 /// A settlement whose inputs' consumption records name the settlement
 /// itself committed: its wait goes on for the certificate and never tells
 /// the user it can never commit, which would invite paying twice.

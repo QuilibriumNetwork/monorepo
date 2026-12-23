@@ -118,6 +118,27 @@ pub(crate) async fn claim_fee(
     operation_fee(tc, application, explicit, shape).await
 }
 
+/// The fee `token split` pays: `explicit`, or a quote for the output
+/// limit's coins and one marker. The remainder is a coin of its own, so a
+/// split into one amount creates two.
+#[cfg(feature = "native-proof")]
+pub(crate) async fn split_fee(
+    tc: &TokenCtx,
+    application: &str,
+    explicit: Option<u128>,
+) -> anyhow::Result<u128> {
+    let limits = quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(
+        tc.node_config.p2p.network,
+    )
+    .limits;
+    let shape = quil_execution::token_intrinsic::cost::Shape {
+        coins: limits.max_outputs,
+        markers: 1,
+        escrow: false,
+    };
+    operation_fee(tc, application, explicit, shape).await
+}
+
 /// Flags shared by every `token` subcommand (Go `TokenCmd` persistent
 /// flags).
 #[derive(Debug, Args)]
@@ -1352,17 +1373,7 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                     &application,
                     coin,
                     &pieces,
-                    operation_fee(
-                        &tc,
-                        &application,
-                        *fee,
-                        Shape {
-                            coins: pieces.len().max(1),
-                            markers: 1,
-                            escrow: false,
-                        },
-                    )
-                    .await?,
+                    split_fee(tc, &application, *fee).await?,
                     args.page_cap(),
                     args.max_coins,
                     secs(*wait),
