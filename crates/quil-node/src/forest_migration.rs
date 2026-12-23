@@ -53,33 +53,17 @@ pub fn run_migrate_db(target: &Path, config: &quil_config::Config) -> anyhow::Re
         .unwrap_or(0);
     println!("head frame: {head_n}");
 
-    // Step 1 — legacy coins FIRST. The forest is content-addressed over the live
-    // vertex set, so the verenc→transparent conversion (which also removes the
-    // verenc originals) MUST run before the tree is built, or the forest would
-    // encode the old blobs and double-count. Idempotent: a no-op if already done.
-    println!("--- converting legacy verenc coins → transparent (pre-forest) ---");
-    match crate::legacy_migration::convert_legacy_coins_in_place(&db)? {
-        Some(summary) => println!(
-            "converted {} legacy verenc coins → transparent entries (total value moved: {})",
-            summary.migrated, summary.total_amount
-        ),
-        None => println!("legacy coins already converted (shadow root present) — skipping"),
+    let worker = is_worker_store(&inner, &clock)?;
+    if worker {
+        println!("this is a worker's store: its shards are read from its state rows");
+        crate::legacy_migration::remove_worker_receipt(&db)?;
     }
-
-    // Step 2 — build the JMT forest over the now-transparent state.
-    println!("--- building JMT forest ---");
-    let report =
-        quil_forest_migrate::run_conversion_in_place_with_shards(&hg, &shards_store, 0, head_n)
-            .map_err(|e| anyhow::anyhow!("forest conversion failed: {e}"))?;
-
-    println!(
-        "converted {} shards across {} apps; {} global trees written",
-        report.shards,
-        report.apps,
-        report.global_roots.len()
-    );
-    for (idx, root) in &report.global_roots {
-        println!("  global[{idx:#04x}] root = {}", hex::encode(root));
+    if crate::master_node::worker_manager::holds_hypergraph_state(&inner) {
+        convert_state(&db, &hg, &shards_store, worker, head_n, config)?;
+    } else {
+        // Nothing to convert, and a receipt alone would be state without a
+        // forest.
+        println!("the store holds no hypergraph state — nothing to convert");
     }
 
     // Seed the durable GLOBAL materialized cursor to the head the forest was
@@ -98,5 +82,120 @@ pub fn run_migrate_db(target: &Path, config: &quil_config::Config) -> anyhow::Re
     }
 
     println!("=== migration complete ===");
+    Ok(())
+}
+
+/// Whether this is a worker's own store, not a master's: a worker process
+/// marks its store as keeping GLOBAL headers only when it opens it, and a
+/// thread worker's store holds no GLOBAL frame.
+fn is_worker_store(
+    db: &quil_forest::CoordinatedDb,
+    clock: &quil_store::RocksClockStore,
+) -> anyhow::Result<bool> {
+    if clock.global_requests_retained_from() == Some(u64::MAX) {
+        return Ok(true);
+    }
+    for index in [
+        quil_store::encoding::clock_global_latest_index(),
+        quil_store::encoding::clock_global_earliest_index(),
+    ] {
+        if db
+            .get(index)
+            .map_err(|e| anyhow::anyhow!("read the GLOBAL frame index: {e}"))?
+            .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Convert the coins and build the forest of a store that holds state and has
+/// no forest. A conversion that fails, or that converts nothing, leaves no
+/// forest row: the store would read as migrated, and its node would run on an
+/// empty forest.
+fn convert_state(
+    db: &quil_store::RocksDb,
+    hg: &quil_store::RocksHypergraphStore,
+    shards_store: &quil_store::RocksShardsStore,
+    worker: bool,
+    head_n: u64,
+    config: &quil_config::Config,
+) -> anyhow::Result<()> {
+    if !worker {
+        // Before any write: this may be a worker's store that does not say so.
+        let indexed = quil_forest_migrate::indexed_shard_keys(hg, head_n)?;
+        let held = hg
+            .state_shard_keys()
+            .map_err(|e| anyhow::anyhow!("list the shards with state: {e}"))?;
+        let missed = held.iter().filter(|key| !indexed.contains(key)).count();
+        if missed == held.len() {
+            anyhow::bail!(
+                "NOT migrated: the store holds state, but its GLOBAL frames up to {head_n} name \
+                 no shard of it. If it is a worker's store, start that worker once with this \
+                 version, which marks the store as a worker's, stop it, and run --migrate-db again"
+            );
+        }
+        if missed > 0 {
+            println!(
+                "WARNING: {missed} of {} applications with state are named by no GLOBAL frame up \
+                 to {head_n} and are not converted",
+                held.len()
+            );
+        }
+    }
+
+    // Step 1 — legacy coins FIRST. The forest is content-addressed over the live
+    // vertex set, so the verenc→transparent conversion (which also removes the
+    // verenc originals) MUST run before the tree is built, or the forest would
+    // encode the old blobs and double-count. Idempotent: a no-op if already done.
+    println!("--- converting legacy verenc coins → transparent (pre-forest) ---");
+    let converted = if worker {
+        Some(crate::legacy_migration::convert_worker_legacy_coins_in_place(db)?)
+    } else {
+        crate::legacy_migration::convert_legacy_coins_in_place(db)?
+    };
+    match converted {
+        Some(summary) => println!(
+            "converted {} legacy verenc coins → transparent entries (total value moved: {})",
+            summary.migrated, summary.total_amount
+        ),
+        None => println!("legacy coins already converted (shadow root present) — skipping"),
+    }
+
+    // Step 2 — build the JMT forest over the now-transparent state.
+    println!("--- building JMT forest ---");
+    let report = if worker {
+        quil_forest_migrate::run_worker_conversion_in_place(hg, config.p2p.network == 0)
+    } else {
+        quil_forest_migrate::run_conversion_in_place_with_shards(hg, shards_store, 0, head_n)
+    }
+    .map_err(|e| anyhow::anyhow!("forest conversion failed: {e}"))
+    .and_then(|report| {
+        anyhow::ensure!(
+            report.shards > 0,
+            "NOT migrated: the store holds hypergraph rows but no vertex to convert, so its \
+             state is incomplete; restore it from a backup"
+        );
+        Ok(report)
+    });
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            hg.clear_forest_data()
+                .map_err(|e| anyhow::anyhow!("{error}; its partial forest was not removed: {e}"))?;
+            return Err(error);
+        }
+    };
+
+    println!(
+        "converted {} shards across {} apps; {} global trees written",
+        report.shards,
+        report.apps,
+        report.global_roots.len()
+    );
+    for (idx, root) in &report.global_roots {
+        println!("  global[{idx:#04x}] root = {}", hex::encode(root));
+    }
     Ok(())
 }

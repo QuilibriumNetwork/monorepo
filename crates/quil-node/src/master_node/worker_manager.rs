@@ -392,7 +392,7 @@ pub(crate) fn initialize_worker_size_accounting(
 /// Whether a worker store holds any row of hypergraph state, or cannot say. A
 /// materialized cursor is none: a frame that changes no state writes only its
 /// cursor. Nor is a GLOBAL frame, which arrives before the shard's state.
-fn holds_hypergraph_state(db: &quil_forest::CoordinatedDb) -> bool {
+pub(crate) fn holds_hypergraph_state(db: &quil_forest::CoordinatedDb) -> bool {
     use quil_store::encoding as keys;
     [
         keys::HYPERGRAPH_SHARD,
@@ -441,7 +441,8 @@ pub(crate) fn open_worker_hypergraph(
         tracing::warn!(
             store = %raw_db.path().display(),
             "this worker store holds application state without its state forest: the worker \
-             votes for no shard frame until --migrate-db is run on the store"
+             votes for no shard frame until its node is stopped and --migrate-db is run on \
+             this store's path"
         );
     }
     crdt

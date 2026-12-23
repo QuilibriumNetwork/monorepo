@@ -139,6 +139,13 @@ pub fn quil_shards_for_app(app_address: &[u8; 32]) -> Vec<Vec<u32>> {
 /// count + live size into the app aggregates. Returns the phase root. Factored
 /// out so the streaming `convert_app` can flush a sub-shard the moment its
 /// contiguous run of vertices ends — without ever holding a second sub-shard.
+///
+/// `worker` is set for a worker's store, with the rows its removed vertices are
+/// in. Its tree must be the one its live commits would have written, since the
+/// other members of its shard wrote theirs that way: no tree at all for a phase
+/// without leaves, and a removal that records the size it removed. The row of a
+/// removal does not hold that size, so it is read from the removed vertex,
+/// which is what the removal saw unless the vertex was written again after it.
 #[allow(clippy::too_many_arguments)]
 fn commit_subshard_phase(
     forest: &Forest,
@@ -149,8 +156,31 @@ fn commit_subshard_phase(
     buffer: Vec<(Vec<u8>, Vec<u8>)>,
     num_leaves: &mut u64,
     total_size: &mut u128,
+    worker: Option<(&RocksHypergraphStore, &ShardKey)>,
 ) -> anyhow::Result<[u8; 32]> {
-    let leaves = per_vertex_phase_leaves(buffer)?;
+    let removed_from = match (worker, phase) {
+        (Some(_), _) if buffer.is_empty() => return Ok([0; 32]),
+        (Some(rows), Phase::VertexRemoves) => Some((rows, "vertex")),
+        (Some(rows), Phase::HyperedgeRemoves) => Some((rows, "hyperedge")),
+        _ => None,
+    };
+    let leaves = match removed_from {
+        None => per_vertex_phase_leaves(buffer)?,
+        Some(((hg, shard_key), set)) => {
+            let mut sizes = Vec::with_capacity(buffer.len());
+            for (vertex, _) in &buffer {
+                let blob = hg
+                    .load_vertex_underlying_raw(set, "adds", shard_key, vertex)
+                    .map_err(|e| anyhow::anyhow!("read a removed {set}: {e}"))?;
+                sizes.push(blob.map_or(0, |blob| blob.len() as u64));
+            }
+            let mut leaves = per_vertex_phase_leaves(buffer)?;
+            for ((_, value), size) in leaves.iter_mut().zip(sizes) {
+                *value = quil_tries::sized_tombstone_leaf_value(size)?;
+            }
+            leaves
+        }
+    };
     if phase == Phase::VertexAdds {
         *num_leaves += leaves.len() as u64;
         *total_size += leaves
@@ -209,6 +239,20 @@ pub fn convert_app_at_versions(
     versions: [u64; 4],
     prefixes: &[Vec<u32>],
 ) -> anyhow::Result<Option<(AppEntry, usize)>> {
+    convert_app_phases(hg, forest, app_shard_key, versions, prefixes, false)
+}
+
+/// [`convert_app_at_versions`]; `worker_store` writes the trees as a worker's
+/// live commits would (see [`commit_subshard_phase`]).
+fn convert_app_phases(
+    hg: &RocksHypergraphStore,
+    forest: &Forest,
+    app_shard_key: &ShardKey,
+    versions: [u64; 4],
+    prefixes: &[Vec<u32>],
+    worker_store: bool,
+) -> anyhow::Result<Option<(AppEntry, usize)>> {
+    let worker = worker_store.then_some((hg, app_shard_key));
     // Canonical bit-path per shard (resolves the QUIL-vs-split-marker overload +
     // supports non-uniform splits), in the SAME order as `prefixes`.
     let bit_paths = canonical_shard_bit_paths(prefixes);
@@ -281,6 +325,7 @@ pub fn convert_app_at_versions(
                             taken,
                             &mut num_leaves,
                             &mut total_size,
+                            worker,
                         )
                         .map_err(|e| quil_types::error::QuilError::Store(format!("{e:#}")))?;
                         phase_roots[phase as usize][c] = Some(root);
@@ -310,6 +355,7 @@ pub fn convert_app_at_versions(
                 taken,
                 &mut num_leaves,
                 &mut total_size,
+                worker,
             )?;
             phase_roots[phase as usize][c] = Some(root);
             sub_has_state[c] = true;
@@ -328,6 +374,7 @@ pub fn convert_app_at_versions(
                     taken,
                     &mut num_leaves,
                     &mut total_size,
+                    worker,
                 )?;
                 phase_roots[phase as usize][si] = Some(root);
                 sub_has_state[si] = true;
@@ -367,6 +414,7 @@ pub fn convert_app_at_versions(
                             buf,
                             &mut num_leaves,
                             &mut total_size,
+                            worker,
                         )?;
                         phase_roots[phase as usize][si] = Some(root);
                         sub_has_state[si] = true;
@@ -388,6 +436,7 @@ pub fn convert_app_at_versions(
                     Vec::new(),
                     &mut num_leaves,
                     &mut total_size,
+                    worker,
                 )?;
                 phase_roots[phase as usize][si] = Some(root);
             }
@@ -434,33 +483,18 @@ pub struct ConvertReport {
     pub global_roots: BTreeMap<u8, [u8; 32]>,
 }
 
-/// Convert the whole legacy hypergraph DB into the address-path forest.
-///
-/// Each enumerated ShardKey is one app (its vertices are keyed by the app
-/// address). `shards_for_app` returns that app's shard partition — the list of
-/// `ShardInfo.prefix`es ([`quil_shards_for_app`] is the default: QUIL = 64,
-/// every other app = a single shard). [`convert_app`] splits the app's vertices
-/// into those shards, commits each as a field-flattened tree, and aggregates
-/// the shard commitments into the app root via [`app_root_from_shard_paths`].
-///
-/// Steps: enumerate every app (`range_alt_shard_addresses` ∪ recent
-/// `get_root_commits`), convert each (split → L3 shards → app root), then group
-/// the app entries by global index (first address byte) and commit each of the
-/// touched L1 global trees.
-pub fn convert_db(
+/// The shards a master's store names: those [`convert_db`] converts, whether
+/// or not they hold state. `range_alt_shard_addresses` only indexes SPLIT
+/// sub-shards — on its own it MISSES the global prover shard and regular app
+/// shards, which register via plain `set_shard_commit`. Mirror
+/// `verify_migration`: union the all-time alt-shard index with the shard
+/// commits over a lookback window below head. The global prover shard commits
+/// every frame, so the window captures it. A worker commits its shards at app
+/// frame numbers, which this window does not cover.
+pub fn indexed_shard_keys(
     hg: &RocksHypergraphStore,
-    forest: &Forest,
-    version: u64,
     head_frame: u64,
-    shards_for_app: impl Fn(&[u8; 32]) -> Vec<Vec<u32>>,
-) -> anyhow::Result<ConvertReport> {
-    // Enumerate every shard that carries state. `range_alt_shard_addresses`
-    // only indexes SPLIT sub-shards (`set_alt_shard_commit` at
-    // frame_materializer.rs:1056) — on its own it MISSES the global prover
-    // shard and regular app shards, which register via plain `set_shard_commit`.
-    // Mirror `verify_migration`: union the all-time alt-shard index with the
-    // shard commits over a lookback window below head. The global prover shard
-    // commits every frame, so the window captures it.
+) -> anyhow::Result<std::collections::HashSet<ShardKey>> {
     const LOOKBACK: u64 = 128;
     let mut shard_keys: std::collections::HashSet<ShardKey> = std::collections::HashSet::new();
     for addr in HypergraphStore::range_alt_shard_addresses(hg)
@@ -484,6 +518,30 @@ pub fn convert_db(
             shard_keys.insert(sk);
         }
     }
+    Ok(shard_keys)
+}
+
+/// Convert the whole legacy hypergraph DB into the address-path forest.
+///
+/// Each enumerated ShardKey is one app (its vertices are keyed by the app
+/// address). `shards_for_app` returns that app's shard partition — the list of
+/// `ShardInfo.prefix`es ([`quil_shards_for_app`] is the default: QUIL = 64,
+/// every other app = a single shard). [`convert_app`] splits the app's vertices
+/// into those shards, commits each as a field-flattened tree, and aggregates
+/// the shard commitments into the app root via [`app_root_from_shard_paths`].
+///
+/// Steps: enumerate every app (`range_alt_shard_addresses` ∪ recent
+/// `get_root_commits`), convert each (split → L3 shards → app root), then group
+/// the app entries by global index (first address byte) and commit each of the
+/// touched L1 global trees.
+pub fn convert_db(
+    hg: &RocksHypergraphStore,
+    forest: &Forest,
+    version: u64,
+    head_frame: u64,
+    shards_for_app: impl Fn(&[u8; 32]) -> Vec<Vec<u32>>,
+) -> anyhow::Result<ConvertReport> {
+    let shard_keys = indexed_shard_keys(hg, head_frame)?;
 
     // Each ShardKey is one app: split it into its shards, commit them, and
     // aggregate into the app root. Group the resulting AppEntries by global
@@ -509,11 +567,23 @@ pub fn convert_db(
             .push((shard_key.l2.to_vec(), app_entry));
     }
 
-    // L1: commit each touched global tree. Record each bucket's head version
-    // (as the shard-phase trees do) so the LIVE commit path can resolve the
-    // next version (`head + 1`) after the forest version advances past the
-    // migration version — without it, the first live L1 commit would start at
-    // version 0 and JMT would reject the out-of-order write.
+    Ok(ConvertReport {
+        shards: shards_converted,
+        apps: apps_converted,
+        global_roots: commit_global_trees(forest, version, global_apps)?,
+    })
+}
+
+/// L1: commit each touched global tree. Record each bucket's head version
+/// (as the shard-phase trees do) so the LIVE commit path can resolve the
+/// next version (`head + 1`) after the forest version advances past the
+/// migration version — without it, the first live L1 commit would start at
+/// version 0 and JMT would reject the out-of-order write.
+fn commit_global_trees(
+    forest: &Forest,
+    version: u64,
+    global_apps: BTreeMap<u8, Vec<(Vec<u8>, AppEntry)>>,
+) -> anyhow::Result<BTreeMap<u8, [u8; 32]>> {
     let mut global_roots = BTreeMap::new();
     for (g, apps) in global_apps {
         let root = forest
@@ -524,12 +594,7 @@ pub fn convert_db(
             .map_err(|e| anyhow::anyhow!("write_global_head_version: {e}"))?;
         global_roots.insert(g, root);
     }
-
-    Ok(ConvertReport {
-        shards: shards_converted,
-        apps: apps_converted,
-        global_roots,
-    })
+    Ok(global_roots)
 }
 
 /// Install the JMT forest on `crdt` — namespaced into `hg`'s own DB — iff
@@ -730,6 +795,57 @@ pub fn run_conversion_in_place_with_shards(
         head_frame,
         shards_for_app_from_store(shards_store),
     )
+}
+
+/// Convert a WORKER's store in place. It differs from a master's store in
+/// four ways, each of which [`convert_db`] gets wrong for it:
+///
+/// - Its shards commit at app frame numbers and are in no alt-shard index, so
+///   they are listed from the state rows themselves.
+/// - Its vertices are versioned blobs, and reads take the greatest version, so
+///   each phase commits above the blobs it holds.
+/// - Its sub-shards are read under the partition [`install_forest_boot`]
+///   declares for `mainnet_quil_grid`, so they are written under that one.
+/// - Its roots must equal those the shard's other members committed live (see
+///   [`commit_subshard_phase`]).
+pub fn run_worker_conversion_in_place(
+    hg: &RocksHypergraphStore,
+    mainnet_quil_grid: bool,
+) -> anyhow::Result<ConvertReport> {
+    let forest = Forest::with_namespace(hg.raw_db(), quil_store::FOREST_NAMESPACE.to_vec());
+    let mut report = ConvertReport::default();
+    let mut global_apps: BTreeMap<u8, Vec<(Vec<u8>, AppEntry)>> = BTreeMap::new();
+    for shard_key in hg
+        .state_shard_keys()
+        .map_err(|e| anyhow::anyhow!("state_shard_keys: {e}"))?
+    {
+        let mut versions = [0u64; 4];
+        for phase in PHASES {
+            let (set, ph) = phase_strs(phase);
+            versions[phase as usize] = hg
+                .max_vertex_v2_version(set, ph, &shard_key)
+                .map_err(|e| anyhow::anyhow!("max_vertex_v2_version {set}/{ph}: {e}"))?
+                .map_or(0, |version| version + 1);
+        }
+        let prefixes = if mainnet_quil_grid && shard_key.l2 == quil_execution::domains::QUIL_TOKEN {
+            quil_forest::genesis_grid_prefixes(0)
+        } else {
+            vec![Vec::new()]
+        };
+        let Some((app_entry, nonempty_shards)) =
+            convert_app_phases(hg, &forest, &shard_key, versions, &prefixes, true)?
+        else {
+            continue;
+        };
+        report.shards += nonempty_shards;
+        report.apps += 1;
+        global_apps
+            .entry(global_tree_index(&shard_key.l2))
+            .or_default()
+            .push((shard_key.l2.to_vec(), app_entry));
+    }
+    report.global_roots = commit_global_trees(&forest, 0, global_apps)?;
+    Ok(report)
 }
 
 /// UNIFIED-APP-TREE consolidation (the unified-app-tree cutover, run in

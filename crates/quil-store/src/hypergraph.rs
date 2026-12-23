@@ -400,6 +400,44 @@ impl RocksHypergraphStore {
                 .unwrap_or(false)
     }
 
+    /// Every shard this store holds a vertex blob or a legacy tree blob of, in
+    /// any phase, in key order. One seek per shard and phase, whatever the
+    /// shard's size. A row that cannot be read is an error, never a shorter
+    /// list.
+    pub fn state_shard_keys(&self) -> Result<Vec<ShardKey>> {
+        // `[tag][set][phase][l1(3)][l2(32)]`, common to the three keyspaces.
+        const SHARD_END: usize = 3 + 3 + 32;
+        let mut found = std::collections::BTreeSet::new();
+        for tag in [
+            crate::encoding::HG_TREE_BLOB_PREFIX,
+            crate::encoding::HG_VERTEX_DATA_PREFIX,
+            crate::encoding::HG_VERTEX_DATA_V2,
+        ] {
+            let mut options = sweep_read_options();
+            options.set_iterate_upper_bound([tag + 1]);
+            let mut rows = self.db.raw_iterator_opt(options);
+            rows.seek([tag]);
+            while let Some(key) = rows.key() {
+                let Some(shard) = key.get(..SHARD_END).map(<[u8]>::to_vec) else {
+                    rows.next();
+                    continue;
+                };
+                let l1: [u8; 3] = shard[3..6].try_into().unwrap();
+                let l2: [u8; 32] = shard[6..].try_into().unwrap();
+                found.insert((l1, l2));
+                let Some(next) = prefix_successor(&shard) else {
+                    break;
+                };
+                rows.seek(next);
+            }
+            rows.status().map_err(|e| QuilError::Store(e.to_string()))?;
+        }
+        Ok(found
+            .into_iter()
+            .map(|(l1, l2)| ShardKey { l1, l2 })
+            .collect())
+    }
+
     /// Delete the entire JMT forest (every key under [`FOREST_NAMESPACE`]) so it
     /// can be rebuilt fresh. Used by the coin-rescale corrective pass, which
     /// changes coin content addresses and must recommit the forest from a clean

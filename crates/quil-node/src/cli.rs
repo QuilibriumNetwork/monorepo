@@ -56,8 +56,9 @@ pub struct Args {
     /// store at the given path, then exit. Empty path uses config.db.path.
     /// The store is changed in place: give the one that holds the state, not
     /// a new one, with no node running on it. A store that already has the
-    /// forest is left as it is. After `--import-db`, run this before starting
-    /// the node.
+    /// forest is left as it is. A worker's own store is converted the same way,
+    /// one path at a time; the run fails if it finds state it cannot convert.
+    /// After `--import-db`, run this before starting the node.
     #[arg(long)]
     pub migrate_db: Option<PathBuf>,
 
