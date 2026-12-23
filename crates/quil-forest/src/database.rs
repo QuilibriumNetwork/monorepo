@@ -2063,6 +2063,10 @@ mod compaction_damage_tests;
 mod compaction_bound_tests;
 
 #[cfg(test)]
+#[path = "compaction_blob_tests.rs"]
+mod compaction_blob_tests;
+
+#[cfg(test)]
 #[path = "compaction_pass_tests.rs"]
 mod compaction_pass_tests;
 
