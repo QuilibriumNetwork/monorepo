@@ -712,7 +712,8 @@ const REPLACED_GENERATIONS: usize = 8;
 const REPLACED_FRAMES: u64 = 16;
 const REPLACED_FRAMES_MAX: u64 = 64;
 /// How often a shard's stored frames are searched for such copies: once per
-/// process, and again once a body owed since the last search has expired.
+/// process, again after this interval, and at once after a body owed as one
+/// expired ([`ArchiveAppShardIngest::request_owed_bodies`]).
 const REPLACED_SCAN_EVERY: Duration = OWED_BODY_TTL;
 
 /// How long GLOBAL execution waits for the body of a frame whose certified
@@ -3029,23 +3030,34 @@ impl ArchiveAppShardIngest {
     /// warn once per that interval.
     fn request_owed_bodies(&mut self) {
         let mut expired: Vec<(Vec<u8>, u64, u32)> = Vec::new();
+        let mut rescan: Vec<Vec<u8>> = Vec::new();
         for (address, owed) in self.owed_bodies.iter_mut() {
             owed.retain(|&number, body| {
                 let keep = body.asks < OWED_BODY_ASKS && body.since.elapsed() < OWED_BODY_TTL;
                 if !keep {
                     expired.push((address.clone(), number, body.asks));
+                    if body.origin == OwedOrigin::Replaced {
+                        rescan.push(address.clone());
+                    }
                 }
                 keep
             });
         }
         self.owed_bodies.retain(|_, owed| !owed.is_empty());
+        // The last search may have run while the debt was owed, and so
+        // skipped its frame: the shard is searched again at its next GLOBAL
+        // frame, not a whole interval later.
+        for address in rescan {
+            self.replaced_scanned.remove(&address);
+        }
         if let Some((address, number, asks)) = expired.first() {
             warn!(expired = expired.len(), filter = %hex::encode(address), frame = number, asks,
                 ttl_secs = OWED_BODY_TTL.as_secs(),
                 "archive stopped asking for the bodies of shard frames below its cursor: no member or archive \
                  served one (the gap fetch's line for each frame names each answer); nodes replaying such a \
                  shard from archives stop at the frame, which is owed again once one asks for it (one served \
-                 in a copy GLOBAL discarded: at the next daily search or a restart)");
+                 in a copy GLOBAL discarded: at the shard's next GLOBAL frame, which searches its stored \
+                 frames again)");
         }
         let Some(sender) = self.prefetch_requests.clone() else {
             return;
