@@ -176,6 +176,12 @@ pub struct ArchiveAppShardIngest {
     owed_bodies: HashMap<Vec<u8>, BTreeMap<u64, OwedBody>>,
     /// When [`Self::request_owed_bodies`] last warned about bodies still owed.
     owed_warned: Option<Instant>,
+    /// When each shard's stored frames were last searched for copies a fence
+    /// discarded ([`Self::owe_replaced_bodies`]).
+    replaced_scanned: HashMap<Vec<u8>, Instant>,
+    /// Per shard, the number and identity of the frame materialized last in
+    /// this process ([`Self::check_frame_below`]).
+    last_identity: HashMap<Vec<u8>, (u64, [u8; 32])>,
     /// Frames peers asked this archive for that it does not serve.
     missing_frame_reports: Option<tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>>,
     /// Where the headers of certified frames refused for their fee vote go
@@ -199,6 +205,10 @@ pub struct ArchiveAppShardIngest {
     /// for tests of their cost.
     #[cfg(test)]
     committed_views: Arc<AtomicU64>,
+    /// Searches for copies a fence discarded ([`Self::owe_replaced_bodies`]),
+    /// for tests of when they run.
+    #[cfg(test)]
+    replaced_scans: u64,
 }
 
 const GAP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -688,7 +698,23 @@ enum OwedOrigin {
     /// The parent the stored frame after it names: that frame authenticates
     /// the body, with or without a certificate of its own.
     Successor,
+    /// The frame GLOBAL sequenced where this archive stores another: one of a
+    /// session that a fence ended below it. One GLOBAL frame can end a session
+    /// and carry that session's next header, which archives execute and serve
+    /// though GLOBAL discards it; the successor session makes the number again.
+    Replaced,
 }
+
+/// Generations back from a shard's head searched for stored copies a fence
+/// discarded, and how many frames above each one's base: the second bound only
+/// while none up to there is the generation's own.
+const REPLACED_GENERATIONS: usize = 8;
+const REPLACED_FRAMES: u64 = 16;
+const REPLACED_FRAMES_MAX: u64 = 64;
+/// How often a shard's stored frames are searched for such copies: once per
+/// process, again after this interval, and at once after a body owed as one
+/// expired ([`ArchiveAppShardIngest::request_owed_bodies`]).
+const REPLACED_SCAN_EVERY: Duration = OWED_BODY_TTL;
 
 /// How long GLOBAL execution waits for the body of a frame whose certified
 /// header proves it carried no requests before materializing it from that
@@ -762,6 +788,8 @@ impl ArchiveAppShardIngest {
             range_scan_time: RANGE_SCAN_TIME,
             owed_bodies: HashMap::new(),
             owed_warned: None,
+            replaced_scanned: HashMap::new(),
+            last_identity: HashMap::new(),
             missing_frame_reports: None,
             fee_fence_offers: None,
             not_owed: HashMap::new(),
@@ -819,6 +847,8 @@ impl ArchiveAppShardIngest {
             held_walk_steps: 0,
             #[cfg(test)]
             committed_views: Arc::default(),
+            #[cfg(test)]
+            replaced_scans: 0,
         }
     }
 
@@ -1325,6 +1355,8 @@ impl ArchiveAppShardIngest {
         self.held.clear();
         self.requested.clear();
         self.owed_bodies.clear();
+        self.replaced_scanned.clear();
+        self.last_identity.clear();
         self.committed_ranges.clear();
         let waits_ended = self.gap_lines.clear() + self.held_back_lines.clear();
         crate::app_engine::forget_legacy_relay_boundaries();
@@ -2502,7 +2534,7 @@ impl ArchiveAppShardIngest {
         };
         if selector != owed.selector {
             let (origin, expected) = (owed.origin, owed.selector);
-            if !certified {
+            if !certified || origin == OwedOrigin::Replaced {
                 debug!(filter = %hex::encode(address), frame = number, via,
                     "archive refused a shard frame body whose output differs from the frame executed at that height");
             } else if origin == OwedOrigin::Successor {
@@ -2529,8 +2561,21 @@ impl ArchiveAppShardIngest {
             return;
         }
         let (since, asks) = (owed.since, owed.asks);
+        let replaces = owed.origin == OwedOrigin::Replaced;
         let complete = certified || owed.origin != OwedOrigin::Executed;
+        let discarded = replaces
+            .then(|| {
+                self.clock_store
+                    .get_shard_clock_frame(address, number, false)
+                    .ok()
+            })
+            .flatten();
         if !self.store_for_serving(frame) {
+            return;
+        }
+        if replaces {
+            self.forget_owed_body(address, number);
+            self.note_replaced(address, number, frame, discarded.as_ref());
             return;
         }
         if !complete {
@@ -2551,6 +2596,286 @@ impl ArchiveAppShardIngest {
         info!(filter = %hex::encode(address), frame = number, via, asks, owed_secs = since.elapsed().as_secs(),
             "archive stored the late body of a shard frame below its cursor; nodes replaying the shard from \
              archives can fetch it now");
+    }
+
+    /// Frame `number` of `address`, `frame`, took the place of `discarded` in
+    /// what this archive serves. Its application state stays as `discarded`
+    /// left it: every other archive executed that frame too, GLOBAL rewards
+    /// read shard sizes from the state, and an archive that rewrote it alone
+    /// would compute other rewards than the rest.
+    fn note_replaced(
+        &mut self,
+        address: &[u8],
+        number: u64,
+        frame: &AppShardFrame,
+        discarded: Option<&AppShardFrame>,
+    ) {
+        if discarded.is_some_and(|discarded| discarded.requests != frame.requests) {
+            const DIFFERING: &str = "archive replaced a discarded frame with other requests";
+            if let Some(attempts) = crate::bounded_warn::due(DIFFERING, address, &[]) {
+                warn!(attempts, filter = %hex::encode(address), frame = number,
+                    scope = "every archive that executed the discarded frame",
+                    action = "report this line; do not wipe or resync: this state equals the other \
+                              archives', and GLOBAL rewards read it",
+                    "archive executed a shard frame that GLOBAL then discarded: it serves the frame \
+                     GLOBAL sequenced there from now on, but its application state keeps the \
+                     discarded frame's requests and lacks the sequenced one's (at most one line per \
+                     shard in 10 minutes; attempts counts the frames)");
+            }
+        } else {
+            info!(filter = %hex::encode(address), frame = number,
+                "archive replaced its copy of a shard frame that GLOBAL discarded by the one \
+                 GLOBAL sequenced there; both carried the same requests, so its application \
+                 state is right");
+        }
+        // The frame below may be a discarded one too.
+        if let Some(header) = frame.header.as_ref() {
+            self.owe_below(address, header);
+        }
+    }
+
+    /// Owe the frame below the one GLOBAL sequenced with `header`, if this
+    /// archive stores another there.
+    fn owe_below(&mut self, address: &[u8], header: &quil_types::proto::global::FrameHeader) {
+        let below = header.frame_number.saturating_sub(1);
+        if below == 0 {
+            return;
+        }
+        match self.sequenced_below(address, header) {
+            Ok(Some(identity)) => self.owe_replaced(address, below, identity),
+            Ok(None) => {}
+            Err(error) => {
+                debug!(%error, address = %hex::encode(address), frame = below, "the frame GLOBAL sequenced below one is not known")
+            }
+        }
+    }
+
+    /// The identity of the frame GLOBAL sequenced below the one `header` is
+    /// of: the parent it names, or the digest GLOBAL committed there where it
+    /// opens a session and names the session's genesis. `None` where the shard
+    /// has no session: only a session's fence discards frames.
+    fn sequenced_below(
+        &self,
+        address: &[u8],
+        header: &quil_types::proto::global::FrameHeader,
+    ) -> quil_types::error::Result<Option<[u8; 32]>> {
+        use quil_execution::global_intrinsic::handoff;
+        let Some(view) = crate::app_handoff::committed_view(&self.hypergraph)? else {
+            return Ok(None);
+        };
+        if handoff::head(&view, address)?.is_none() {
+            return Ok(None);
+        }
+        let below = header.frame_number.saturating_sub(1);
+        if self.opens_session_after(address, below)? {
+            return crate::app_handoff::committed_frame_digest_looked_through_in(
+                &view, address, below,
+            );
+        }
+        Ok(<[u8; 32]>::try_from(header.parent_selector.as_slice()).ok())
+    }
+
+    /// On materializing the frame of `header`: whether the frame below it,
+    /// which this archive serves, is its parent. The frame materialized last is
+    /// remembered, so only a shard's first frame in a process reads a stored
+    /// header, and only one whose parent is another (also a session's first,
+    /// which names its genesis) reads GLOBAL's records.
+    fn check_frame_below(
+        &mut self,
+        address: &[u8],
+        header: &quil_types::proto::global::FrameHeader,
+    ) {
+        let below = header.frame_number.saturating_sub(1);
+        let served = self
+            .last_identity
+            .get(address)
+            .filter(|(number, _)| *number == below)
+            .map(|&(_, identity)| identity)
+            .or_else(|| self.stored_identity(address, below));
+        if served.is_some_and(|served| header.parent_selector != served) {
+            self.owe_below(address, header);
+        }
+        match frame_identity(header) {
+            Some(identity) => {
+                self.last_identity
+                    .insert(address.to_vec(), (header.frame_number, identity));
+            }
+            None => {
+                self.last_identity.remove(address);
+            }
+        }
+    }
+
+    /// The identity of the stored frame `number` of `address`.
+    fn stored_identity(&self, address: &[u8], number: u64) -> Option<[u8; 32]> {
+        self.clock_store
+            .get_shard_clock_frame_header(address, number)
+            .ok()
+            .as_ref()
+            .and_then(frame_identity)
+    }
+
+    /// Owe the body of frame `number` of `address` under `identity`, the
+    /// frame GLOBAL sequenced there, if this archive stores or awaits another.
+    fn owe_replaced(&mut self, address: &[u8], number: u64, identity: [u8; 32]) {
+        let owed = self
+            .owed_bodies
+            .get(address)
+            .and_then(|owed| owed.get(&number))
+            .map(|owed| owed.selector);
+        if owed == Some(identity) {
+            return;
+        }
+        match self.stored_identity(address, number) {
+            Some(stored) if stored == identity => return,
+            None if owed.is_none() => return,
+            _ => {}
+        }
+        if owed.is_some() {
+            self.forget_owed_body(address, number);
+        }
+        if self.owe_body(address, number, identity, OwedOrigin::Replaced) {
+            info!(filter = %hex::encode(address), frame = number, sequenced = %hex::encode(&identity[..4]),
+                "archive stores another copy of a shard frame than the one GLOBAL sequenced there (its \
+                 session ended below it): it asks the shard's members and archives for the sequenced one, \
+                 which nodes replaying the shard need");
+        }
+    }
+
+    /// Owe the sequenced frames where this archive stores ones a fence
+    /// discarded: those `vouched` names at or below `prior`, the cursor before
+    /// this GLOBAL frame, and, at most every [`REPLACED_SCAN_EVERY`], those the
+    /// stored frames show ([`Self::discarded_copies`]): left by a build that
+    /// did not repair them, or owed when the process stopped.
+    fn owe_replaced_bodies(
+        &mut self,
+        address: &[u8],
+        prior: u64,
+        vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
+    ) {
+        self.owe_replaced_bodies_at(address, prior, vouched, Instant::now());
+    }
+
+    /// [`Self::owe_replaced_bodies`] at `now`.
+    fn owe_replaced_bodies_at(
+        &mut self,
+        address: &[u8],
+        prior: u64,
+        vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
+        now: Instant,
+    ) {
+        for (&number, header) in vouched {
+            if number > prior || header.address != address || header.frame_number != number {
+                continue;
+            }
+            if let Some(identity) = frame_identity(header) {
+                if self.last_identity.get(address) != Some(&(number, identity)) {
+                    self.owe_replaced(address, number, identity);
+                }
+            }
+        }
+        let cursor = self.last_materialized.get(address).copied().unwrap_or(0);
+        if cursor == 0
+            || self
+                .replaced_scanned
+                .get(address)
+                .is_some_and(|&at| now.saturating_duration_since(at) < REPLACED_SCAN_EVERY)
+        {
+            return;
+        }
+        // Before the search: one that fails or finds a frame no peer holds is
+        // not repeated at each GLOBAL frame either.
+        self.replaced_scanned.insert(address.to_vec(), now);
+        #[cfg(test)]
+        {
+            self.replaced_scans += 1;
+        }
+        match self.discarded_copies(address, cursor) {
+            Ok(found) => {
+                for (number, identity) in found {
+                    self.owe_replaced(address, number, identity);
+                }
+            }
+            Err(error) => {
+                warn!(%error, filter = %hex::encode(address),
+                    retry_secs = REPLACED_SCAN_EVERY.as_secs(),
+                    "archive could not look for shard frames it stores that GLOBAL discarded; it looks again \
+                     after retry_secs or a restart, and replaces one that a new frame shows at once");
+            }
+        }
+    }
+
+    /// The frames of `address` through `cursor` whose stored copy a fence
+    /// discarded, with the identity GLOBAL sequenced there. Discarded copies
+    /// lie right above a session's base, so each of the last
+    /// [`REPLACED_GENERATIONS`] sessions is read up from there to a frame of
+    /// its own, then followed down by the parents its frames name, from the
+    /// digest of its closing checkpoint where the read reaches it.
+    fn discarded_copies(
+        &self,
+        address: &[u8],
+        cursor: u64,
+    ) -> quil_types::error::Result<Vec<(u64, [u8; 32])>> {
+        use quil_execution::global_intrinsic::handoff;
+        let mut found = Vec::new();
+        // Without sessions no fence has discarded a frame.
+        let Some(view) = crate::app_handoff::committed_view(&self.hypergraph)? else {
+            return Ok(found);
+        };
+        let Some(head) = handoff::head(&view, address)? else {
+            return Ok(found);
+        };
+        // The last frame the sessions from here down sequenced.
+        let mut top = cursor;
+        for generation in (1..=head.generation).rev().take(REPLACED_GENERATIONS) {
+            let Some(session) = handoff::session_at_generation(&view, address, generation)? else {
+                continue;
+            };
+            let base = session.base_frame;
+            if base >= top {
+                continue;
+            }
+            let closed = handoff::closed_checkpoint(&view, &session.id()?)?;
+            let end = closed.as_ref().map_or(top, |end| end.frame.min(top));
+            top = base;
+            let own = |header: &quil_types::proto::global::FrameHeader| {
+                header
+                    .public_key_signature_bls48581
+                    .as_ref()
+                    .and_then(|signature| {
+                        crate::execution_deferral::claimed_generation(&signature.signature)
+                    })
+                    == Some(generation)
+            };
+            let mut headers = Vec::new();
+            for number in base + 1..=end.min(base.saturating_add(REPLACED_FRAMES_MAX)) {
+                let header = self
+                    .clock_store
+                    .get_shard_clock_frame_header(address, number)
+                    .ok();
+                let enough = number - base >= REPLACED_FRAMES && header.as_ref().is_some_and(own);
+                headers.push((number, header));
+                if enough {
+                    break;
+                }
+            }
+            let mut expected = closed
+                .filter(|end| headers.last().is_some_and(|(last, _)| *last == end.frame))
+                .map(|end| end.digest);
+            for (number, header) in headers.into_iter().rev() {
+                let stored = header.as_ref().and_then(frame_identity);
+                let sequenced = expected.take();
+                let (Some(header), Some(stored)) = (header, stored) else {
+                    continue;
+                };
+                match sequenced {
+                    Some(identity) if identity != stored => found.push((number, identity)),
+                    None if !own(&header) => {}
+                    _ => expected = <[u8; 32]>::try_from(header.parent_selector.as_slice()).ok(),
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Whether frame `number + 1` of `address` opens a committee session:
@@ -2705,27 +3030,39 @@ impl ArchiveAppShardIngest {
     /// warn once per that interval.
     fn request_owed_bodies(&mut self) {
         let mut expired: Vec<(Vec<u8>, u64, u32)> = Vec::new();
+        let mut rescan: Vec<Vec<u8>> = Vec::new();
         for (address, owed) in self.owed_bodies.iter_mut() {
             owed.retain(|&number, body| {
                 let keep = body.asks < OWED_BODY_ASKS && body.since.elapsed() < OWED_BODY_TTL;
                 if !keep {
                     expired.push((address.clone(), number, body.asks));
+                    if body.origin == OwedOrigin::Replaced {
+                        rescan.push(address.clone());
+                    }
                 }
                 keep
             });
         }
         self.owed_bodies.retain(|_, owed| !owed.is_empty());
+        // The last search may have run while the debt was owed, and so
+        // skipped its frame: the shard is searched again at its next GLOBAL
+        // frame, not a whole interval later.
+        for address in rescan {
+            self.replaced_scanned.remove(&address);
+        }
         if let Some((address, number, asks)) = expired.first() {
             warn!(expired = expired.len(), filter = %hex::encode(address), frame = number, asks,
                 ttl_secs = OWED_BODY_TTL.as_secs(),
                 "archive stopped asking for the bodies of shard frames below its cursor: no member or archive \
                  served one (the gap fetch's line for each frame names each answer); nodes replaying such a \
-                 shard from archives stop at the frame, which is owed again once one asks for it");
+                 shard from archives stop at the frame, which is owed again once one asks for it (one served \
+                 in a copy GLOBAL discarded: at the shard's next GLOBAL frame, which searches its stored \
+                 frames again)");
         }
         let Some(sender) = self.prefetch_requests.clone() else {
             return;
         };
-        let due: Vec<(Vec<u8>, u64)> = self
+        let due: Vec<(Vec<u8>, u64, [u8; 32])> = self
             .owed_bodies
             .iter()
             .flat_map(|(address, owed)| {
@@ -2734,15 +3071,20 @@ impl ArchiveAppShardIngest {
                         body.asked
                             .is_none_or(|at| at.elapsed() >= COMMITTED_TIP_ASK)
                     })
-                    .map(move |(&number, _)| (address.clone(), number))
+                    .map(move |(&number, body)| (address.clone(), number, body.selector))
             })
             .take(OWED_BODY_ASKS_PER_PASS)
             .collect();
-        for (address, number) in due {
+        for (address, number, selector) in due {
+            // A certified copy of another frame there is one a fence
+            // discarded ([`OwedOrigin::Replaced`]), not the body owed.
             if self
                 .clock_store
                 .get_shard_clock_frame(&address, number, false)
-                .is_ok_and(|stored| has_certificate(&stored))
+                .is_ok_and(|stored| {
+                    has_certificate(&stored)
+                        && stored.header.as_ref().and_then(frame_identity) == Some(selector)
+                })
             {
                 self.forget_owed_body(&address, number);
                 continue;
@@ -2826,7 +3168,10 @@ impl ArchiveAppShardIngest {
         headers: &HashMap<u64, quil_types::proto::global::FrameHeader>,
         global_frame: u64,
     ) -> quil_types::error::Result<bool> {
-        self.materialize_in_order(address, through, headers, Some(global_frame))
+        let prior = self.materialized_height(address)?;
+        let reached = self.materialize_in_order(address, through, headers, Some(global_frame))?;
+        self.owe_replaced_bodies(address, prior, headers);
+        Ok(reached)
     }
 
     /// `global_frame`: the GLOBAL frame whose execution sequences these
@@ -2930,6 +3275,9 @@ impl ArchiveAppShardIngest {
                 frame.header.as_ref().map_or(0, |h| h.global_frame_number),
             )?;
             self.set_materialized_height(address, next);
+            if let Some(header) = frame.header.as_ref() {
+                self.check_frame_below(address, header);
+            }
             if let Some(m) = self.buffered.get_mut(address) {
                 m.remove(&next);
             }
@@ -3881,6 +4229,7 @@ impl ArchiveFrameVerifier {
             header.global_frame_number,
             header.fee_multiplier_vote,
         ) || offers.offered(frame)
+            || !self.fee_fence_may_apply(header)
             || !matches!(self.validator.validate_fee_fence_evidence(frame), Ok(true))
         {
             return;
@@ -3896,6 +4245,42 @@ impl ArchiveFrameVerifier {
                  it executed a descendant first"
             );
         }
+    }
+
+    /// Whether GLOBAL, by the committed state this archive holds, may still
+    /// fence the session whose certificate `header` claims, unverified
+    /// (`quil_execution::global_intrinsic::handoff::fee_fence::open_to_fence`).
+    /// Not when that session is no longer its shard's head (fenced or
+    /// ended) or is closing for a split or merge, or the frame is at or below
+    /// its executed tip: offered, such a header cost a certificate
+    /// verification here and one publish per archive, to be refused by
+    /// GLOBAL. A claim past the head this archive holds, on a
+    /// shard with no session here, none readable, or state it cannot read,
+    /// does not tell: the session may be one GLOBAL has not executed here.
+    fn fee_fence_may_apply(&self, header: &quil_types::proto::global::FrameHeader) -> bool {
+        use quil_execution::global_intrinsic::handoff::{self, fee_fence, CommittedView};
+        let Ok(view) = CommittedView::capture(&self.hypergraph) else {
+            return true;
+        };
+        let claimed = header
+            .public_key_signature_bls48581
+            .as_ref()
+            .and_then(|sig| crate::execution_deferral::claimed_generation(&sig.signature));
+        let held = handoff::head(&view, &header.address)
+            .ok()
+            .flatten()
+            .map(|head| head.generation);
+        let (Some(claimed), Some(held)) = (claimed, held) else {
+            return true;
+        };
+        if claimed > held {
+            return true;
+        }
+        claimed == held
+            && match fee_fence::open_to_fence(&view, &header.address, header.frame_number) {
+                Ok(_) => true,
+                Err(error) => !matches!(error, quil_types::error::QuilError::InvalidArgument(_)),
+            }
     }
 
     /// Whether `frame` may be admitted, waits for GLOBAL execution to reach
@@ -9421,6 +9806,168 @@ pub(crate) mod tests {
         assert_eq!(
             ingest.anchors_noted.iter().copied().collect::<Vec<_>>(),
             vec![100]
+        );
+    }
+
+    /// Fence offers remember the last [`FEE_FENCE_OFFERS_KEPT`] headers:
+    /// one more forgets the oldest, which is offered again, and keeps the
+    /// rest.
+    #[test]
+    fn fee_fence_offers_forget_only_the_oldest_past_their_bound() {
+        let sent = Arc::new(std::sync::Mutex::new(0usize));
+        let sink = sent.clone();
+        let offers = FeeFenceOffers::new(Arc::new(move |_| *sink.lock().unwrap() += 1));
+        let frame = |number: u64| AppShardFrame {
+            header: Some(FrameHeader {
+                address: vec![0x77; 32],
+                frame_number: number,
+                output: vec![number as u8; 516],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kept = FEE_FENCE_OFFERS_KEPT as u64;
+        for number in 1..=kept + 1 {
+            assert!(offers.offer_once(&frame(number)), "first offer of {number}");
+        }
+        assert!(!offers.offered(&frame(1)), "EVICT: the oldest is forgotten");
+        assert!(
+            (2..=kept + 1).all(|number| offers.offered(&frame(number))),
+            "EVICT: the rest are kept"
+        );
+        assert!(
+            !offers.offer_once(&frame(2)),
+            "a kept one is not offered again"
+        );
+        assert!(
+            offers.offer_once(&frame(1)),
+            "the forgotten one is offered again"
+        );
+        assert_eq!(*sent.lock().unwrap(), FEE_FENCE_OFFERS_KEPT + 2);
+    }
+
+    /// An archive weighs a fence offer by its committed GLOBAL state only
+    /// where that state tells. A header claiming no generation, on a shard
+    /// with no session here, or claiming a generation past the head held may
+    /// be one GLOBAL has executed past this archive, and is offered; one of
+    /// the head's generation above its executed tip is offered too. One
+    /// claiming an earlier generation than the head's is not: GLOBAL
+    /// refuses it as another session's.
+    #[test]
+    fn a_fence_offer_is_refused_only_where_committed_state_tells() {
+        use quil_cw_consensus::_codec::Encode as _;
+        use quil_cw_consensus::_consensus::{
+            simplex::types::Proposal,
+            types::{Epoch, Round, View},
+        };
+        let filter = vec![0x7a; 32];
+        // The first session sealed at frame 3; its successor, generation
+        // 2, is the head.
+        let verifier = fixture_over(sealed_global(&filter, 3, [0x33; 32]), None).verifier();
+        let header = |address: &[u8], generation: Option<u64>| FrameHeader {
+            address: address.to_vec(),
+            frame_number: 100,
+            public_key_signature_bls48581: generation.map(|generation| {
+                let certificate = Proposal::new(
+                    Round::new(Epoch::new(generation), View::new(5)),
+                    View::new(0),
+                    quil_cw_consensus::_crypto::sha256::Digest([0; 32]),
+                )
+                .encode()
+                .to_vec();
+                quil_types::proto::keys::Bls48581AggregateSignature {
+                    signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate),
+                    ..Default::default()
+                }
+            }),
+            ..Default::default()
+        };
+        assert!(
+            verifier.fee_fence_may_apply(&header(&[0x7b; 32], Some(1))),
+            "UNKNOWN: refused an offer for a shard with no session here"
+        );
+        assert!(
+            verifier.fee_fence_may_apply(&header(&filter, None)),
+            "UNKNOWN: refused an offer claiming no generation"
+        );
+        assert!(
+            verifier.fee_fence_may_apply(&header(&filter, Some(3))),
+            "AHEAD: refused an offer claiming a generation past the head held"
+        );
+        assert!(
+            verifier.fee_fence_may_apply(&header(&filter, Some(2))),
+            "OPEN: refused an offer of the head's session above its executed tip"
+        );
+        assert!(
+            !verifier.fee_fence_may_apply(&header(&filter, Some(1))),
+            "LOWER: offered a fence of a session the head has succeeded"
+        );
+    }
+
+    /// A shard's stored frames are searched for copies a fence discarded at
+    /// its first GLOBAL frame in a process, then not again until
+    /// [`REPLACED_SCAN_EVERY`] has passed, and at the first frame after.
+    #[test]
+    fn the_search_for_discarded_copies_runs_again_when_its_interval_ends() {
+        let filter = vec![0x5c; 32];
+        let (mut ingest, _) = fixture();
+        ingest.last_materialized.insert(filter.clone(), 4);
+        let none = HashMap::new();
+        let start = Instant::now();
+        ingest.owe_replaced_bodies_at(&filter, 4, &none, start);
+        assert_eq!(ingest.replaced_scans, 1, "FIRST FRAME: not searched");
+        let last_second = start + REPLACED_SCAN_EVERY - Duration::from_secs(1);
+        ingest.owe_replaced_bodies_at(&filter, 4, &none, last_second);
+        assert_eq!(
+            ingest.replaced_scans, 1,
+            "INTERVAL: searched again before it ended"
+        );
+        ingest.owe_replaced_bodies_at(&filter, 4, &none, start + REPLACED_SCAN_EVERY);
+        assert_eq!(
+            ingest.replaced_scans, 2,
+            "INTERVAL END: not searched again once it ended"
+        );
+    }
+
+    /// A search that runs while a discarded copy's body is owed skips that
+    /// frame. Once the debt expires the shard is searched again at its next
+    /// GLOBAL frame, so the frame is owed again then, not an interval later.
+    /// Another debt expiring forces no search.
+    #[test]
+    fn an_expired_debt_for_a_discarded_copy_is_searched_for_at_the_next_frame() {
+        let filter = vec![0x5d; 32];
+        let (mut ingest, _) = fixture();
+        ingest.last_materialized.insert(filter.clone(), 4);
+        let none = HashMap::new();
+        let expire = |ingest: &mut ArchiveAppShardIngest, number: u64| {
+            ingest
+                .owed_bodies
+                .get_mut(&filter)
+                .unwrap()
+                .get_mut(&number)
+                .unwrap()
+                .asks = OWED_BODY_ASKS;
+            ingest.request_owed_bodies();
+            assert!(ingest.owed_bodies.is_empty(), "SETUP: the debt expired");
+        };
+
+        assert!(ingest.owe_body(&filter, 2, [2; 32], OwedOrigin::Executed));
+        ingest.owe_replaced_bodies(&filter, 4, &none);
+        assert_eq!(ingest.replaced_scans, 1, "SETUP: the first search");
+        expire(&mut ingest, 2);
+        ingest.owe_replaced_bodies(&filter, 4, &none);
+        assert_eq!(
+            ingest.replaced_scans, 1,
+            "OTHER DEBT: a body owed for another reason expiring forced a search"
+        );
+
+        assert!(ingest.owe_body(&filter, 3, [3; 32], OwedOrigin::Replaced));
+        expire(&mut ingest, 3);
+        ingest.owe_replaced_bodies(&filter, 4, &none);
+        assert_eq!(
+            ingest.replaced_scans, 2,
+            "EXPIRED DEBT: the shard is not searched again until an interval after the search that \
+             skipped its frame"
         );
     }
 }

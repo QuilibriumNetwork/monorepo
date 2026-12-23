@@ -594,6 +594,61 @@ async fn a_frame_held_when_the_fenced_frames_are_dropped_goes_with_them() {
     );
 }
 
+/// A consensus start at a fence drops the fenced session's frames and
+/// finalized records past it that this member never applied, and moves the
+/// engine's head back with the clock head: read at startup, it named the
+/// highest dropped frame, and the start went on from there.
+#[tokio::test]
+async fn a_drop_past_a_fence_moves_the_engines_head_and_records_back() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = crate::app_handoff::successor_tests::past_fence();
+    let shard = at_the_fence(&past, &[5, 6]);
+    let (mut engine, _base) = fence_engine(&past, shard, 5);
+    engine.shard_frame_number = 6;
+    let directory = engine.finalized_records_directory().unwrap();
+    let records = crate::cw_app_seams::FinalizedRecords::open(directory.clone()).unwrap();
+    let fenced = quil_crypto::poseidon::hash_bytes_to_32(&[0x33; 32]).unwrap();
+    let refused = quil_types::proto::global::AppShardFrame {
+        header: Some(quil_types::proto::global::FrameHeader {
+            address: past.filter.clone(),
+            frame_number: 4,
+            rank: 6,
+            output: vec![0x44; 32],
+            parent_selector: fenced.to_vec(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    records
+        .persist_implied(4, false, &prost::Message::encode_to_vec(&refused))
+        .unwrap();
+    let held = || {
+        std::fs::read_dir(&directory)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .to_string_lossy()
+                    .ends_with(".implied")
+            })
+            .count()
+    };
+    assert_eq!(held(), 1, "SETUP");
+
+    assert!(!engine.rewind_past_fence().unwrap());
+    assert_eq!(
+        engine.shard_frame_number, 3,
+        "STALE_HEAD: the engine's head stayed at a frame the fence drop deleted"
+    );
+    assert_eq!(
+        held(),
+        0,
+        "UNWIRED: the fenced session's finalized record past the fence stayed"
+    );
+}
+
 /// A start attempt at a fence with nothing past it to drop, which every
 /// passive start attempt below the fence makes, drops the frames held for
 /// their GLOBAL frame (a host now gone finalized them, perhaps the fenced

@@ -2890,6 +2890,13 @@ impl GlobalIntrinsic {
     /// only as evidence that fences its session, so it needs that session's
     /// certificate and a session the fence applies to
     /// ([`super::handoff::fee_fence::check`]), and nothing else of the frame.
+    /// The state checks come first ([`super::handoff::fee_fence::open_to_fence`])
+    /// for a header whose certificate claims, unverified, the shard's head
+    /// session or an older one: one that state already refuses costs no
+    /// certificate verification, and is not carried to be refused at
+    /// execution. A claim past the head, or on a shard with no session, is a
+    /// session GLOBAL may not have executed here yet: its certificate
+    /// decides, refused as unauthorized until execution reaches it.
     fn validate_fee_fence(
         &self,
         frame_number: u64,
@@ -2904,6 +2911,16 @@ impl GlobalIntrinsic {
             )
         })?;
         let state = HypergraphState::new(crdt.clone());
+        let claimed =
+            quil_cw_consensus::app_cert::unwrap_cert_from_header(&op.public_key_signature_bls48581)
+                .and_then(quil_cw_consensus::app_cert::unverified_finalization_epoch);
+        let head = super::handoff::head(&state, &op.address)?.map(|head| head.generation);
+        if claimed
+            .zip(head)
+            .is_some_and(|(claimed, head)| claimed <= head)
+        {
+            super::handoff::fee_fence::open_to_fence(&state, &op.address, op.frame_number)?;
+        }
         let session = Self::fee_fence_session(&state, frame_number, op, fp, bls, pr)?;
         super::handoff::fee_fence::check(&state, &session, &op.address, op.frame_number)?;
         Ok(true)

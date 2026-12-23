@@ -7105,6 +7105,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
 #[path = "archive_execution_gap_tests.rs"]
 mod execution_gap_tests;
 #[cfg(test)]
+#[path = "archive_sync_fenced_body_tests.rs"]
+mod fenced_body_tests;
+#[cfg(test)]
 #[path = "archive_sync_fh_r1_tests.rs"]
 mod fh_r1_tests;
 #[cfg(test)]

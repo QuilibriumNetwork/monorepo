@@ -35,8 +35,47 @@
 use quil_types::error::Result;
 
 use super::schedule::{fence_early, membership_request, EarlyFence};
-use super::{head, invalid, request, session_tip, status, Records, Status};
+use super::{head, invalid, request, session_tip, status, Records, Session, Status};
 use crate::hypergraph_state::HypergraphState;
+
+/// `filter`'s head session, when a certified frame `frame` of it voting out
+/// of bounds passes the checks of [`check`] that need no certificate: its
+/// frame is above the executed tip, and the session has not ended and is not
+/// closing for a split or merge. Run before the certificate's verification,
+/// which costs more, and by an archive before it offers a header. An
+/// `InvalidArgument` error refuses the header.
+///
+/// GLOBAL validation runs it: a refused request skips its whole bundle there
+/// and only itself at execution, so a refusal added here needs proof that no
+/// node without it could execute that bundle.
+pub fn open_to_fence(state: &impl Records, filter: &[u8], frame: u64) -> Result<Session> {
+    let session =
+        head(state, filter)?.ok_or_else(|| invalid("fee vote fence: the shard has no session"))?;
+    let id = session.id()?;
+    if let Some(tip) = session_tip(state, &id)? {
+        if tip.frame >= frame {
+            return Err(invalid(&format!(
+                "fee vote fence: GLOBAL executed frame {} of the session, at or above frame {frame} \
+                 voting out of bounds",
+                tip.frame
+            )));
+        }
+    }
+    match status(state, &id)? {
+        Status::Active => {}
+        Status::Sealing(request_id) => {
+            if !request(state, &request_id)?
+                .is_some_and(|pending| membership_request(&pending, filter))
+            {
+                return Err(invalid(
+                    "fee vote fence: the session is closing for a split or merge",
+                ));
+            }
+        }
+        Status::Closed(_) => return Err(invalid("fee vote fence: the session has ended")),
+    }
+    Ok(session)
+}
 
 /// The committee the successor of `filter`'s head session `id` takes when
 /// GLOBAL fences it for a frame `frame` voting out of bounds, after checking
@@ -48,25 +87,17 @@ pub fn check(
     filter: &[u8],
     frame: u64,
 ) -> Result<Vec<Vec<u8>>> {
-    let session = head(state, filter)?
-        .filter(|session| session.id().is_ok_and(|head| head == *id))
-        .ok_or_else(|| invalid("fee vote fence: the certifying session is not its shard's head"))?;
-    if let Some(tip) = session_tip(state, id)? {
-        if tip.frame >= frame {
-            return Err(invalid(&format!(
-                "fee vote fence: GLOBAL executed frame {} of the session, at or above frame {frame} \
-                 voting out of bounds",
-                tip.frame
-            )));
-        }
+    let session = open_to_fence(state, filter, frame)?;
+    if session.id()? != *id {
+        return Err(invalid(
+            "fee vote fence: the certifying session is not its shard's head",
+        ));
     }
     match status(state, id)? {
-        Status::Active => Ok(session.members),
         Status::Sealing(request_id) => request(state, &request_id)?
-            .filter(|pending| membership_request(pending, filter))
             .map(|pending| pending.targets[0].committee.members.clone())
             .ok_or_else(|| invalid("fee vote fence: the session is closing for a split or merge")),
-        Status::Closed(_) => Err(invalid("fee vote fence: the session has ended")),
+        _ => Ok(session.members),
     }
 }
 

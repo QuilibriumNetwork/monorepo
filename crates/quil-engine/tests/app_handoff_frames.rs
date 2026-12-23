@@ -3866,6 +3866,134 @@ fn an_archive_refusing_a_certified_frame_voting_out_of_bounds_offers_its_fence()
     quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread(None);
 }
 
+/// An archive offers no fence GLOBAL's committed state already refuses: a
+/// certified frame voting out of bounds at or below its session's executed
+/// tip. It cost a certificate verification here and one publish per
+/// archive, to be refused by GLOBAL.
+#[test]
+fn an_archive_offers_no_fence_global_state_already_refuses() {
+    use quil_engine::archive_ingest::{FeeFenceOffers, FrameCheck};
+    let keys = keys();
+    let source = session(&keys, vec![0x68; 32]);
+    let fixture = Fixture::new(&source);
+    let intrinsic = fixture.intrinsic();
+    quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread(Some(0));
+    handoff::initialize(&fixture.state, 2, &source).unwrap();
+    commit(&fixture.state, 2);
+    let frames = voting_chain(&source, &keys, &[100, 0]);
+    let wire = |frame: &AppShardFrame| canonical(frame).to_canonical_bytes().unwrap();
+    intrinsic
+        .invoke_step(3, &wire(&frames[0]), &fixture.state)
+        .unwrap();
+    commit(&fixture.state, 3);
+
+    let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = offered.clone();
+    let verifier = fixture
+        .archive()
+        .with_fee_fence_offers(FeeFenceOffers::new(Arc::new(move |bytes| {
+            sink.lock().unwrap().push(bytes)
+        })))
+        .verifier();
+    let at_tip = voting_chain(&source, &keys, &[0]).remove(0);
+    assert_eq!(verifier.check(&at_tip), FrameCheck::Refused);
+    assert!(
+        offered.lock().unwrap().is_empty(),
+        "AT_TIP: offered a fence at the session's executed tip"
+    );
+    assert_eq!(verifier.check(&frames[1]), FrameCheck::Refused);
+    assert_eq!(
+        offered.lock().unwrap().len(),
+        1,
+        "SETUP: the fence above the tip is offered"
+    );
+    quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread(None);
+}
+
+/// An archive offers no fence of a session GLOBAL fenced since: its shard's
+/// head is then the successor, a later generation than the header's
+/// certificate claims, and GLOBAL refuses the header as another session's.
+#[test]
+fn an_archive_offers_no_fence_of_a_session_global_fenced_since() {
+    use quil_engine::archive_ingest::{FeeFenceOffers, FrameCheck};
+    let keys = keys();
+    let source = session(&keys, vec![0x6a; 32]);
+    let fixture = Fixture::new(&source);
+    let intrinsic = fixture.intrinsic();
+    quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread(Some(0));
+    handoff::initialize(&fixture.state, 2, &source).unwrap();
+    commit(&fixture.state, 2);
+    let id = source.id().unwrap();
+    let frames = voting_chain(&source, &keys, &[100, 0, 0]);
+    let wire = |frame: &AppShardFrame| canonical(frame).to_canonical_bytes().unwrap();
+    intrinsic
+        .invoke_step(3, &wire(&frames[0]), &fixture.state)
+        .unwrap();
+    commit(&fixture.state, 3);
+
+    let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = offered.clone();
+    let verifier = fixture
+        .archive()
+        .with_fee_fence_offers(FeeFenceOffers::new(Arc::new(move |bytes| {
+            sink.lock().unwrap().push(bytes)
+        })))
+        .verifier();
+    assert_eq!(verifier.check(&frames[1]), FrameCheck::Refused);
+    let fence = offered.lock().unwrap().clone();
+    assert_eq!(fence.len(), 1, "SETUP: the fence above the tip is offered");
+    intrinsic.invoke_step(4, &fence[0], &fixture.state).unwrap();
+    commit(&fixture.state, 4);
+    assert!(handoff::is_fenced(&fixture.state, &id).unwrap());
+    assert!(
+        handoff::head(&fixture.state, &source.filter)
+            .unwrap()
+            .unwrap()
+            .generation
+            > source.generation,
+        "SETUP: the fence authorized the successor"
+    );
+
+    assert_eq!(verifier.check(&frames[2]), FrameCheck::Refused);
+    assert_eq!(
+        offered.lock().unwrap().len(),
+        1,
+        "FENCED: offered a fence of a session GLOBAL fenced already"
+    );
+    quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread(None);
+}
+
+/// GLOBAL judges a header voting out of bounds by its session's committed
+/// state before its certificate: one at or below the executed tip is
+/// refused for that, whatever certifies it, at no verification's cost.
+#[test]
+fn a_fence_global_state_refuses_is_refused_before_its_certificate_is_verified() {
+    let keys = keys();
+    let source = session(&keys, vec![0x69; 32]);
+    let fixture = Fixture::new(&source);
+    let intrinsic = fixture.intrinsic();
+    quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread(Some(0));
+    handoff::initialize(&fixture.state, 2, &source).unwrap();
+    commit(&fixture.state, 2);
+    let wire = |frame: &AppShardFrame| canonical(frame).to_canonical_bytes().unwrap();
+    let first = voting_chain(&source, &keys, &[100]).remove(0);
+    intrinsic
+        .invoke_step(3, &wire(&first), &fixture.state)
+        .unwrap();
+    commit(&fixture.state, 3);
+
+    let forged = voting_chain(&source, &self::keys(), &[0]).remove(0);
+    let refused = intrinsic
+        .validate(4, &wire(&forged), None, None)
+        .expect_err("a fence at the executed tip")
+        .to_string();
+    assert!(
+        refused.contains("at or above frame 1"),
+        "CERT_FIRST: refused by its certificate before its session's state: {refused}"
+    );
+    quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread(None);
+}
+
 /// A header voting out of bounds is admitted as fence evidence only with its
 /// session's certificate and above the executed tip: a forged certificate
 /// is refused, and so is the header once GLOBAL executed a frame at or

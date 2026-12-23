@@ -31,7 +31,9 @@ pub const MAX_FEE_MULTIPLIER_VOTE: u64 = 110;
 /// frame: certified, its header fences its session at the executed tip.
 /// Validation, sync and GLOBAL judge a frame by its anchored GLOBAL frame; a
 /// voter also by its own latest GLOBAL frame, so an older anchor does not
-/// evade the bounds. A validation change for members: one on an older build
+/// get a vote out of bounds certified past it. GLOBAL and sync judge by the
+/// anchor alone: a certified header anchored before this frame executes
+/// after it like any other, alike on every node. A validation change for members: one on an older build
 /// still accepts such a frame, and a quorum of them certifies it; GLOBAL
 /// then fences the session rather than strand the others. Every archive
 /// must run a build carrying the value before the frame, as GLOBAL state
@@ -82,8 +84,10 @@ pub fn fee_vote_bound_frame() -> u64 {
         .unwrap_or_else(|| fee_vote_bound_frame_for(0, None))
 }
 
-/// Set the fee vote bound frame for the calling thread only (tests).
+/// Set the fee vote bound frame for the calling thread only, for tests.
 /// `Some(u64::MAX)` disables it; `None` restores the process setting.
+/// Compiled into any build with `testing-stubs`, the node's among them;
+/// nothing outside tests calls it.
 #[cfg(any(test, feature = "testing-stubs"))]
 pub fn set_fee_vote_bound_frame_for_thread(frame: Option<u64>) {
     FEE_VOTE_BOUND_OVERRIDE.with(|cell| cell.set(frame));

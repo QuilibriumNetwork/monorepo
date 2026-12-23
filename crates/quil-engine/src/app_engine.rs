@@ -6074,6 +6074,11 @@ impl AppConsensusEngine {
                     info!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
                         fence, dropped_frames = dropped, dropped_records = records,
                         "dropped the fenced session's frames past the fence, which this worker never applied");
+                    // The clock head went back to the fence with them; the
+                    // head read at startup named the highest dropped frame.
+                    if dropped > 0 {
+                        self.shard_frame_number = fence;
+                    }
                     self.drop_held_chain_state();
                 } else {
                     // Every start attempt below the fence passes here, so

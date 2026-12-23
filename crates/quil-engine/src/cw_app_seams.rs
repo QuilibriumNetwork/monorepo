@@ -436,7 +436,7 @@ impl FinalizedRecords {
     /// A frame the committee notarized that a finalized descendant makes
     /// final: `locally_verified (1) ‖ frame bytes`. It is delivered again only
     /// with a certified descendant that links to it, never on its own.
-    fn persist_implied(
+    pub(crate) fn persist_implied(
         &self,
         frame_number: u64,
         verified: bool,
