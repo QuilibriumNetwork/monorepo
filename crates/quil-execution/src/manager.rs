@@ -952,17 +952,22 @@ impl ExecutionEngineManager {
         }
     }
 
-    /// The digest of each operation of a canonical bundle when every request
-    /// slot holds a confidential operation whose proof a worker accepted on
-    /// this node; empty otherwise, also for another request, which can get
-    /// the whole bundle refused, an empty slot, or an operation without a
-    /// worker proof. Unlike [`Self::verified_to_execute`], a bundle earns
-    /// this only by proofs, which cost their maker, and the digests tell
-    /// bundles that replay one proof apart from bundles with a proof each.
+    /// The digest of what each operation of a canonical bundle proves, when
+    /// every request slot holds a confidential operation whose proof a
+    /// worker accepted on this node; empty otherwise, also for another
+    /// request, which can get the whole bundle refused, an empty slot, or an
+    /// operation without a worker proof. Unlike
+    /// [`Self::verified_to_execute`], a bundle earns this only by proofs,
+    /// which cost their maker, and the digests tell bundles that replay one
+    /// proof apart from bundles with a proof each. They cover the statement
+    /// the worker judged, not the signatures and the proof: one statement
+    /// signed or proved again is another operation in bytes, but executes
+    /// once.
     pub fn accepted_proofs(&self, address: &[u8], bundle_bytes: &[u8]) -> Vec<[u8; 32]> {
         #[cfg(feature = "native-proof")]
         {
             use crate::message_envelope::CanonicalMessageBundle;
+            use quil_lattice_ct::confidential::relation::backend::worker_request::proved_statement;
             use sha3::{Digest, Sha3_256};
             self.bundle_operations(address, bundle_bytes)
                 .filter(|(_, operations)| {
@@ -974,15 +979,17 @@ impl ExecutionEngineManager {
                         .iter()
                         .all(|(address, bytes, tp)| policy.proof_accepted(address, bytes, *tp))
                 })
-                .map(|(_, operations)| {
+                .and_then(|(policy, operations)| {
                     operations
                         .iter()
-                        .map(|(_, bytes, tp)| {
-                            Sha3_256::new()
-                                .chain_update(tp.to_be_bytes())
-                                .chain_update(bytes)
-                                .finalize()
-                                .into()
+                        .map(|(address, bytes, _)| {
+                            let application = address.as_slice().try_into().ok()?;
+                            let statement = proved_statement(bytes, &policy.network, application)?;
+                            let digest = Sha3_256::new()
+                                .chain_update(b"quil/proven-statement/v1\0")
+                                .chain_update(statement)
+                                .finalize();
+                            Some(digest.into())
                         })
                         .collect()
                 })

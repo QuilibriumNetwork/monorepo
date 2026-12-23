@@ -2966,7 +2966,17 @@ impl RankBuffer {
     /// the oldest of those. Proofs are public once sent, so one proven
     /// operation makes any number of distinct bundles for free; with a new
     /// proof in each ranked record, they rank no more records than there are
-    /// proofs.
+    /// statements proven, however often each is signed or proved.
+    ///
+    /// A case remains for a bundle of several operations. Anyone can bundle
+    /// one of them, x, with an operation z whose proof is accepted but which
+    /// is refused at execution: ranked first, [x, z] makes x a replay in the
+    /// honest bundle, which then leaves before those whose every proof is
+    /// their own. One z serves any number of victims, as x is new in each.
+    /// Against a bundle of two, [x, z] must be the older; against three or
+    /// more it has fewer operations and ranks first at any age. A bundle of
+    /// one operation, all our client builds, ranks before any [x, z] and is
+    /// not affected.
     fn carried_verified(&self) -> HashMap<[u8; 32], bool> {
         let mut proven: Vec<&CollectedMessage> = self
             .messages

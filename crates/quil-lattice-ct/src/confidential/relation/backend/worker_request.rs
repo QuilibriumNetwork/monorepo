@@ -84,13 +84,36 @@ impl<'a> WorkerRequest<'a> {
     }
 }
 
-/// Amount-proof verification only. The caller must independently validate
-/// retained roots, signatures, source rewards/coins, fees and replay state.
+/// What the worker judges of one confidential operation.
 #[cfg(feature = "native-proof")]
-pub fn verify_amount_proof(
-    request: &WorkerRequest<'_>,
-) -> Result<bool, super::native::NativeError> {
-    use super::native::{self, NativeBudget};
+struct AmountOperation {
+    /// The bytes the relation binds the proof to: the whole operation but
+    /// its signatures and its proof.
+    statement: Vec<u8>,
+    proof: Vec<u8>,
+    relation: BuildRelation,
+}
+
+#[cfg(feature = "native-proof")]
+type BuildRelation = Box<
+    dyn FnOnce(
+        CompileLimits,
+    ) -> Result<
+        crate::confidential::relation::PublicAmountRelation,
+        crate::confidential::transfer::TransferError,
+    >,
+>;
+
+/// Decode the operation whose proof is judged; `None` for one that is not
+/// well formed or whose type carries no worker proof. The only place that
+/// knows the operation types: one the worker verifies has its statement
+/// named here.
+#[cfg(feature = "native-proof")]
+fn amount_operation(
+    bytes: &[u8],
+    network: &[u8; 32],
+    application: &[u8; 32],
+) -> Option<AmountOperation> {
     use crate::confidential::{
         custom_mint::{self, CustomMint},
         mint::Mint,
@@ -100,99 +123,122 @@ pub fn verify_amount_proof(
         shield::AnyShield,
         transfer::Transfer,
     };
-    request
-        .validate()
-        .map_err(|_| native::NativeError::InvalidRelation)?;
-    let prefix = u32::from_be_bytes(request.transaction[..4].try_into().unwrap());
-    // Keep public relation construction within the worker process as well.
-    let (relation, proof) = match prefix {
+    let prefix = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+    let (statement, proof, relation): (_, _, BuildRelation) = match prefix {
         0x0512 => {
-            let Ok(tx) =
-                Transfer::decode(request.transaction, &request.network, &request.application)
-            else {
-                return Ok(false);
-            };
-            let Ok(relation) = tx.statement.public_relation(request.limits) else {
-                return Ok(false);
-            };
-            (relation, tx.proof)
+            let Transfer { statement, proof } =
+                Transfer::decode(bytes, network, application).ok()?;
+            (
+                statement.context_bytes(),
+                proof,
+                Box::new(move |limits| statement.public_relation(limits)),
+            )
         }
         // 0x0513 carries both the QUIL reward mint (QCT3MT) and custom-token
         // issuance (QCT3CM); the version bytes select the decoder.
-        0x0513 if request.transaction.get(4..12) == Some(custom_mint::VERSION.as_slice()) => {
-            let Ok(tx) =
-                CustomMint::decode(request.transaction, &request.network, &request.application)
-            else {
-                return Ok(false);
-            };
-            let Ok(relation) = tx.statement.public_relation(request.limits.max_outputs) else {
-                return Ok(false);
-            };
-            (relation, tx.proof)
+        0x0513 if bytes.get(4..12) == Some(custom_mint::VERSION.as_slice()) => {
+            let CustomMint {
+                statement, proof, ..
+            } = CustomMint::decode(bytes, network, application).ok()?;
+            (
+                statement.context_bytes(),
+                proof,
+                Box::new(move |limits| statement.public_relation(limits.max_outputs)),
+            )
         }
         0x0513 => {
-            let Ok(tx) = Mint::decode(request.transaction, &request.network, &request.application)
-            else {
-                return Ok(false);
-            };
-            let Ok(relation) = tx
-                .statement
-                .public_relation(request.limits.max_inputs, request.limits.max_outputs)
-            else {
-                return Ok(false);
-            };
-            (relation, tx.proof)
+            let Mint {
+                statement, proof, ..
+            } = Mint::decode(bytes, network, application).ok()?;
+            (
+                statement.context_bytes(),
+                proof,
+                Box::new(move |limits| {
+                    statement.public_relation(limits.max_inputs, limits.max_outputs)
+                }),
+            )
         }
         0x0514 => {
-            let Ok(tx) =
-                PendingCreate::decode(request.transaction, &request.network, &request.application)
-            else {
-                return Ok(false);
-            };
-            let Ok(relation) = tx.statement.public_relation(request.limits) else {
-                return Ok(false);
-            };
-            (relation, tx.proof)
+            let PendingCreate { statement, proof } =
+                PendingCreate::decode(bytes, network, application).ok()?;
+            (
+                statement.context_bytes(),
+                proof,
+                Box::new(move |limits| statement.public_relation(limits)),
+            )
         }
         0x0515 => {
-            let Ok(tx) =
-                PendingClaim::decode(request.transaction, &request.network, &request.application)
-            else {
-                return Ok(false);
-            };
-            let Ok(relation) = tx.statement.public_relation(request.limits.max_outputs) else {
-                return Ok(false);
-            };
-            (relation, tx.proof)
+            let PendingClaim {
+                statement, proof, ..
+            } = PendingClaim::decode(bytes, network, application).ok()?;
+            (
+                statement.context_bytes(),
+                proof,
+                Box::new(move |limits| statement.public_relation(limits.max_outputs)),
+            )
         }
         // One legacy coin (version 2) or a batch (version 3).
         0x0516 => {
-            let Ok(tx) =
-                AnyShield::decode(request.transaction, &request.network, &request.application)
-            else {
-                return Ok(false);
-            };
-            let Ok(relation) = tx.public_relation(request.limits.max_outputs) else {
-                return Ok(false);
-            };
-            (relation, tx.proof().to_vec())
+            let tx = AnyShield::decode(bytes, network, application).ok()?;
+            (
+                tx.context_bytes(),
+                tx.proof().to_vec(),
+                Box::new(move |limits| tx.public_relation(limits.max_outputs)),
+            )
         }
         0x0518 => {
-            let Ok(tx) =
-                Settlement::decode(request.transaction, &request.network, &request.application)
-            else {
-                return Ok(false);
-            };
-            let Ok(relation) = tx.statement.public_relation(request.limits) else {
-                return Ok(false);
-            };
-            (relation, tx.proof)
+            let Settlement { statement, proof } =
+                Settlement::decode(bytes, network, application).ok()?;
+            (
+                statement.context_bytes(),
+                proof,
+                Box::new(move |limits| statement.public_relation(limits)),
+            )
         }
-        _ => return Ok(false),
+        _ => return None,
+    };
+    Some(AmountOperation {
+        statement: statement.ok()?,
+        proof,
+        relation,
+    })
+}
+
+/// The statement that the proof of confidential operation `bytes` is judged
+/// against, its type first: the operation without its signatures and its
+/// proof, which their makers can write in any number of ways. `None` for an
+/// operation [`verify_amount_proof`] cannot decode.
+#[cfg(feature = "native-proof")]
+pub fn proved_statement(
+    bytes: &[u8],
+    network: &[u8; 32],
+    application: &[u8; 32],
+) -> Option<Vec<u8>> {
+    amount_operation(bytes, network, application).map(|operation| operation.statement)
+}
+
+/// Amount-proof verification only. The caller must independently validate
+/// retained roots, signatures, source rewards/coins, fees and replay state.
+#[cfg(feature = "native-proof")]
+pub fn verify_amount_proof(
+    request: &WorkerRequest<'_>,
+) -> Result<bool, super::native::NativeError> {
+    use super::native::{self, NativeBudget};
+    request
+        .validate()
+        .map_err(|_| native::NativeError::InvalidRelation)?;
+    let Some(operation) =
+        amount_operation(request.transaction, &request.network, &request.application)
+    else {
+        return Ok(false);
+    };
+    // Keep public relation construction within the worker process as well.
+    let Ok(relation) = (operation.relation)(request.limits) else {
+        return Ok(false);
     };
     native::verify_owned(
         relation,
-        &proof,
+        &operation.proof,
         NativeBudget {
             max_native_bytes: request.submission_bytes,
         },
