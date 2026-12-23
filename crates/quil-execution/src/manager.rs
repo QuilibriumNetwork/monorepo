@@ -20,6 +20,9 @@ pub use execution_branch::{
     busy_unavailable, lock_unavailable, source_busy, ExecutionBranch, ExecutionBranchLimits,
     ExecutionPublicationGuard,
 };
+#[path = "resolved_proofs.rs"]
+mod resolved_proofs;
+pub use resolved_proofs::ResolvedProofs;
 
 /// State-dependent providers for a separate execution manager. The caller must
 /// construct them over the same committed checkpoint and serialize capture
@@ -1379,14 +1382,57 @@ impl ExecutionEngineManager {
         bytes: &[u8],
         anchor: Option<u64>,
     ) -> Option<crate::token_intrinsic::global_commit::Standing> {
-        use crate::token_engine::{
-            TYPE_LATTICE_MINT, TYPE_LATTICE_PENDING_CLAIM, TYPE_LATTICE_SETTLEMENT,
-            TYPE_LATTICE_SHIELD,
-        };
+        use crate::token_engine::{TYPE_LATTICE_MINT, TYPE_LATTICE_SHIELD};
         use crate::token_intrinsic::{
-            commit_verify, custom_mint,
-            global_commit::{self, Standing},
+            custom_mint,
+            global_commit::Standing,
             shield::{self, SourceStanding},
+        };
+        if let Some(refused) = Self::refused_by_bytes(network, application, tp, bytes, anchor) {
+            return Some(refused);
+        }
+        if tp == TYPE_LATTICE_SHIELD {
+            let tx = quil_lattice_ct::confidential::shield::AnyShield::decode(
+                bytes,
+                network,
+                application,
+            )
+            .ok()?;
+            return match shield::source_standing(shard, application, &tx)? {
+                SourceStanding::Unowned => {
+                    Some(Standing::Lasting("shield source is not its key's coin"))
+                }
+                SourceStanding::Unsigned => Some(Standing::Lasting("invalid source authorization")),
+                SourceStanding::Missing => Some(Standing::Pending("shield source not held here")),
+                SourceStanding::Owned => None,
+            };
+        }
+        if tp == TYPE_LATTICE_MINT
+            && application != &crate::domains::QUIL_TOKEN
+            && custom_mint::refused_before_proof(shard, network, application, bytes) == Some(true)
+        {
+            return Some(Standing::Pending(
+                "custom mint not authorized by the policy held here",
+            ));
+        }
+        None
+    }
+
+    /// The part of [`Self::execution_standing`] read from the operation's
+    /// bytes alone, so the same against any state: a noncanonical owner, a
+    /// claim's signature and a settlement's terms.
+    #[cfg(feature = "native-proof")]
+    fn refused_by_bytes(
+        network: &[u8; 32],
+        application: &[u8; 32],
+        tp: u32,
+        bytes: &[u8],
+        anchor: Option<u64>,
+    ) -> Option<crate::token_intrinsic::global_commit::Standing> {
+        use crate::token_engine::{TYPE_LATTICE_PENDING_CLAIM, TYPE_LATTICE_SETTLEMENT};
+        use crate::token_intrinsic::{
+            commit_verify,
+            global_commit::{self, Standing},
             spend_entries,
         };
         // Execution refuses an operation naming an owner that is not a
@@ -1420,30 +1466,6 @@ impl ExecutionEngineManager {
             return commit_verify::settlement_terms(&tx)
                 .is_err()
                 .then_some(Standing::Lasting("settlement terms refused"));
-        }
-        if tp == TYPE_LATTICE_SHIELD {
-            let tx = quil_lattice_ct::confidential::shield::AnyShield::decode(
-                bytes,
-                network,
-                application,
-            )
-            .ok()?;
-            return match shield::source_standing(shard, application, &tx)? {
-                SourceStanding::Unowned => {
-                    Some(Standing::Lasting("shield source is not its key's coin"))
-                }
-                SourceStanding::Unsigned => Some(Standing::Lasting("invalid source authorization")),
-                SourceStanding::Missing => Some(Standing::Pending("shield source not held here")),
-                SourceStanding::Owned => None,
-            };
-        }
-        if tp == TYPE_LATTICE_MINT
-            && application != &crate::domains::QUIL_TOKEN
-            && custom_mint::refused_before_proof(shard, network, application, bytes) == Some(true)
-        {
-            return Some(Standing::Pending(
-                "custom mint not authorized by the policy held here",
-            ));
         }
         None
     }

@@ -620,6 +620,59 @@ fn a_claim_its_authority_did_not_sign_is_refused_before_any_proof_work() {
     );
 }
 
+/// The proofs of a proposal's ancestor are verified though the state held
+/// here refuses the operation (its root is not published yet, or its token
+/// not deployed), unless its bytes alone refuse it: an unsigned claim gets
+/// no proof work. The worker here counts its runs.
+#[test]
+fn an_ancestors_proof_is_refused_by_its_bytes_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker);
+    let pairs = |address: [u8; 32], bytes| vec![(address.to_vec(), bundle(bytes))];
+    let early = pairs(APPLICATION, transfer(3, 0x61, 1));
+    assert!(
+        manager
+            .resolve_proofs(ExecutingFrame::Global(102), &early)
+            .is_none(),
+        "setup: the state here refuses the transfer"
+    );
+    let token = [0x5a; 32];
+    let mut elsewhere = quil_lattice_ct::confidential::transfer::Transfer::decode(
+        &transfer(3, 0x62, 2),
+        &NETWORK,
+        &APPLICATION,
+    )
+    .unwrap();
+    elsewhere.statement.application = token;
+    elsewhere.statement.fee = 0; // a custom token's transfer pays no QUIL fee
+    let undeployed = pairs(token, elsewhere.encode().unwrap());
+    for (index, message) in [early, undeployed].iter().enumerate() {
+        let proofs = manager
+            .resolve_ancestor_proofs(102, message)
+            .unwrap_or_else(|| panic!("ANCESTOR PROOF DROPPED: message {index}"));
+        assert!(matches!(
+            proofs.standing(),
+            ConfidentialStanding::Uncached(_)
+        ));
+        proofs.verify(&PreverifyPacing::default());
+        assert_eq!(
+            worker_runs(&runs),
+            index + 1,
+            "ANCESTOR PROOF DROPPED: message {index} reached no worker"
+        );
+    }
+    for refund in [false, true] {
+        let unsigned = pairs(APPLICATION, claim_signed(33, 2, refund, 300, false));
+        assert!(
+            manager.resolve_ancestor_proofs(102, &unsigned).is_none(),
+            "UNSIGNED CLAIM VERIFIED: its bytes alone refuse it"
+        );
+    }
+    let signed = pairs(APPLICATION, claim(33, 1, false, 300));
+    assert!(manager.resolve_ancestor_proofs(102, &signed).is_some());
+}
+
 /// A settlement whose pre-funded claimant key is not post-quantum passes
 /// every check before its proof on arrival and in a pre-verification, on
 /// the base, though execution refuses it before verifying its proof. A spend

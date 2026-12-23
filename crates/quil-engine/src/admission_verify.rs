@@ -1474,23 +1474,28 @@ fn submission_job(
     let digest = digest(canonical);
     let pair = vec![(application, canonical.to_vec())];
     let exec = exec.clone();
-    let job: AdmissionJob = Arc::new(move || {
-        exec.preverify_bundles_paced(
-            &pair,
-            &quil_execution::manager::PreverifyPacing {
-                parallelism: Some(1),
-                background: !verifying_for_frame(),
-                frame: if verifying_for_frame() {
-                    FrameCheck::Queued
-                } else {
-                    FrameCheck::No
-                },
-                executing,
-                ..Default::default()
-            },
-        )
-    });
+    let job: AdmissionJob =
+        Arc::new(move || exec.preverify_bundles_paced(&pair, &queue_pacing(executing)));
     Some((operations, digest, job))
+}
+
+/// How a job verifies on this queue thread: one operation at a time, and for
+/// the frame that waits on it if one does.
+fn queue_pacing(
+    executing: quil_execution::manager::ExecutingFrame,
+) -> quil_execution::manager::PreverifyPacing<'static> {
+    let for_frame = verifying_for_frame();
+    quil_execution::manager::PreverifyPacing {
+        parallelism: Some(1),
+        background: !for_frame,
+        frame: if for_frame {
+            FrameCheck::Queued
+        } else {
+            FrameCheck::No
+        },
+        executing,
+        ..Default::default()
+    }
 }
 
 /// Queue the verification of a canonical submission's confidential proofs on
@@ -1533,9 +1538,10 @@ pub fn offer_frame_submission(
     queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
 }
 
-/// [`offer_frame_submission`] for GLOBAL frame `frame`, executed in the
-/// global venue at `address` (its route): what that frame's commit refuses
-/// before the proof is not verified.
+/// [`offer_frame_submission`] for GLOBAL frame `frame`, an unfinalized
+/// ancestor of a proposal, executed in the global venue at `address` (its
+/// route): verified without `exec`'s state, which the ancestry runs ahead
+/// of ([`quil_execution::ExecutionEngineManager::resolve_ancestor_proofs`]).
 pub fn offer_global_frame_submission(
     queue: &Arc<AdmissionQueue>,
     exec: &Arc<quil_execution::ExecutionEngineManager>,
@@ -1543,11 +1549,16 @@ pub fn offer_global_frame_submission(
     canonical: &[u8],
     frame: u64,
 ) -> bool {
-    let executing = quil_execution::manager::ExecutingFrame::Global(frame);
-    let Some((operations, digest, job)) = submission_job(exec, address, canonical, executing)
-    else {
+    let address = &address[..address.len().min(32)];
+    let pair = [(address.to_vec(), canonical.to_vec())];
+    let Some(proofs) = exec.resolve_ancestor_proofs(frame, &pair) else {
         return false;
     };
+    let operations =
+        quil_execution::ExecutionEngineManager::confidential_operation_count(address, canonical);
+    let digest = digest(canonical);
+    let executing = quil_execution::manager::ExecutingFrame::Global(frame);
+    let job: AdmissionJob = Arc::new(move || proofs.verify(&queue_pacing(executing)));
     queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
 }
 

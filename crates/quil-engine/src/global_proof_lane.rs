@@ -34,7 +34,9 @@
 //! queued (each flooding seat adds at most one turn ahead per round).
 
 use crate::admission_verify::{background_threads, digest};
-use quil_execution::manager::{ConfidentialStanding, ExecutingFrame, PreverifyPacing};
+use quil_execution::manager::{
+    ConfidentialStanding, ExecutingFrame, PreverifyCounts, PreverifyPacing,
+};
 use quil_execution::ExecutionEngineManager;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -980,17 +982,50 @@ pub fn verification_job(
                 ..Default::default()
             },
         );
-        match exec.confidential_standing_for(executing, &pair) {
-            ConfidentialStanding::Clear | ConfidentialStanding::Cached => LaneVerdict::Accepted,
-            ConfidentialStanding::Rejected => LaneVerdict::Rejected,
-            ConfidentialStanding::Refused => LaneVerdict::Refused,
-            ConfidentialStanding::Uncached(_) if counts.busy > 0 => LaneVerdict::Busy,
-            ConfidentialStanding::Uncached(_) | ConfidentialStanding::NoVerifier => {
-                LaneVerdict::Failed
-            }
-        }
+        lane_verdict(exec.confidential_standing_for(executing, &pair), &counts)
     });
     Some((operations, job))
+}
+
+/// What a turn that verified `counts` found, `standing` read after it.
+fn lane_verdict(standing: ConfidentialStanding, counts: &PreverifyCounts) -> LaneVerdict {
+    match standing {
+        ConfidentialStanding::Clear | ConfidentialStanding::Cached => LaneVerdict::Accepted,
+        ConfidentialStanding::Rejected => LaneVerdict::Rejected,
+        ConfidentialStanding::Refused => LaneVerdict::Refused,
+        ConfidentialStanding::Uncached(_) if counts.busy > 0 => LaneVerdict::Busy,
+        ConfidentialStanding::Uncached(_) | ConfidentialStanding::NoVerifier => LaneVerdict::Failed,
+    }
+}
+
+/// [`offer_message`] for a leader's proposal: what `exec`, the proposal's
+/// branch, refuses is judged now, so the turn verifies the rest after that
+/// branch closed.
+pub fn offer_held(
+    lane: &Arc<GlobalProofLane>,
+    exec: &ExecutionEngineManager,
+    address: &[u8],
+    canonical: &[u8],
+    frame: u64,
+) -> Option<Offered> {
+    let pair = [(address.to_vec(), canonical.to_vec())];
+    let proofs = exec.resolve_proofs(ExecutingFrame::Global(frame), &pair)?;
+    let operations = ExecutionEngineManager::confidential_operation_count(address, canonical);
+    let job: LaneJob = Arc::new(move || {
+        let counts = proofs.verify(&PreverifyPacing {
+            parallelism: Some(1),
+            background: true,
+            ..Default::default()
+        });
+        lane_verdict(proofs.standing(), &counts)
+    });
+    Some(lane.offer(
+        digest(canonical),
+        canonical.len(),
+        operations,
+        job,
+        Sender::Other,
+    ))
 }
 
 /// Offer GLOBAL message `canonical` (route `address`, frame `frame`) to

@@ -1222,7 +1222,7 @@ impl GlobalLeaderProvider {
         frame_number: u64,
         raw: &[u8],
     ) -> ConfidentialGate {
-        use crate::global_proof_lane::{Sender, Settlement};
+        use crate::global_proof_lane::Settlement;
         use quil_execution::manager::{ConfidentialStanding, ExecutingFrame};
         let Some(address) = crate::frame_materializer::global_message_route(
             raw,
@@ -1256,13 +1256,12 @@ impl GlobalLeaderProvider {
             },
             ConfidentialStanding::Uncached(_) => {
                 if let Some(lane) = lane {
-                    crate::global_proof_lane::offer_message(
+                    crate::global_proof_lane::offer_held(
                         lane,
                         validator,
                         &address,
                         raw,
                         frame_number,
-                        Sender::Other,
                     );
                 }
                 ConfidentialGate::Hold(quil_execution::manager::NOT_VERIFIED_HERE_YET)
