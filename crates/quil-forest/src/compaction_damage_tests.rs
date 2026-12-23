@@ -288,125 +288,197 @@ fn settle(db: &rocksdb::DB) {
     }
 }
 
-/// Every table file a compaction rewrites is one the read before it took
-/// in, whatever the levels' shape: stores of runs of keys, keys spread
-/// wide and range tombstones, which RocksDB compacted down several levels
-/// by itself, then compactions of a range of each. A file it only moves to
-/// another level keeps its name and is not read.
-#[test]
-fn a_compaction_rewrites_no_file_the_read_before_it_left_out() {
+/// How many stores [`a_compaction_rewrites_no_file_the_read_before_it_left_out`]
+/// makes in memory. An earlier read left out a file in 19 of 2,816 stores;
+/// at that rate this many let it pass about one run in a thousand.
+const LAYOUTS: u64 = 1024;
+/// How many it makes on a disk, where a store waits for seconds on syncs.
+const LAYOUTS_ON_DISK: u64 = 64;
+/// How many it makes at a time.
+const AT_ONCE: usize = 8;
+
+/// What the compactions over one store reached.
+#[derive(Default)]
+struct Reached {
+    /// Compactions that rewrote a file.
+    rewrote: usize,
+    /// Compactions the read before took less than every file for.
+    narrower: usize,
+    /// The most levels with files.
+    levels: usize,
+}
+
+/// Compact six ranges of a store of runs of keys, keys spread wide and
+/// range tombstones, which RocksDB compacted down several levels by itself;
+/// the error tells the files first rewritten that the read before left out,
+/// and the levels then.
+fn compact_a_layout(seed: u64, dir: &std::path::Path) -> Result<Reached, String> {
     const SPAN: u32 = 20_000;
-    let (mut rewrote, mut narrower, mut deepest) = (0, 0, 0);
-    for seed in 1..=8u64 {
-        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        let mut random = move |below: u32| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 32) as u32 % below
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = rocksdb::Options::default();
-        options.create_if_missing(true);
-        options.set_compression_type(rocksdb::DBCompressionType::None);
-        options.set_level_zero_file_num_compaction_trigger(2);
-        options.set_target_file_size_base(8 << 10);
-        options.set_max_bytes_for_level_base(16 << 10);
-        options.set_max_bytes_for_level_multiplier(4.0);
-        options.set_max_compaction_bytes(32 << 10);
-        let db = rocksdb::DB::open(&options, dir.path()).unwrap();
-        let mut write = |db: &rocksdb::DB, kind: u32| {
-            let at = random(SPAN);
-            let mut batch = rocksdb::WriteBatch::default();
-            match kind {
-                0 => batch.delete_range(key(at), key(at + 1 + random(SPAN / 4))),
-                1 | 2 => {
-                    for n in (at % 499..SPAN).step_by(499) {
-                        batch.put(key(n), [n as u8; 40]);
-                    }
-                }
-                _ => {
-                    for n in at..at + 400 {
-                        batch.put(key(n), [n as u8; 100]);
-                    }
+    let mut reached = Reached::default();
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut random = move |below: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u32 % below
+    };
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    options.set_compression_type(rocksdb::DBCompressionType::None);
+    options.set_level_zero_file_num_compaction_trigger(2);
+    options.set_target_file_size_base(8 << 10);
+    options.set_max_bytes_for_level_base(16 << 10);
+    options.set_max_bytes_for_level_multiplier(4.0);
+    options.set_max_compaction_bytes(32 << 10);
+    // What a log and a manifest reserve follows these, by default 70 MB and
+    // 4 MB a store, more than a small memory file system has.
+    options.set_write_buffer_size(128 << 10);
+    options.set_manifest_preallocation_size(64 << 10);
+    let db = rocksdb::DB::open(&options, dir).unwrap();
+    let mut write = |db: &rocksdb::DB, kind: u32| {
+        let at = random(SPAN);
+        let mut batch = rocksdb::WriteBatch::default();
+        match kind {
+            0 => batch.delete_range(key(at), key(at + 1 + random(SPAN / 4))),
+            1 | 2 => {
+                for n in (at % 499..SPAN).step_by(499) {
+                    batch.put(key(n), [n as u8; 40]);
                 }
             }
-            db.write(batch).unwrap();
-            db.flush().unwrap();
-            random(8)
-        };
-        let mut kind = 7;
-        for _ in 0..30 {
-            kind = write(&db, kind);
+            _ => {
+                for n in at..at + 400 {
+                    batch.put(key(n), [n as u8; 100]);
+                }
+            }
         }
-        settle(&db);
-        for round in 0..6 {
-            // A file at level 0, wide or a tombstone in turn.
-            kind = write(&db, round % 2);
-            let at = 2_000 * (round + kind);
-            let start = (kind != 1).then(|| key(at));
-            let end = (kind != 2).then(|| key(at + 1 + 40 * kind * kind));
-            let (start, end) = (start.as_deref(), end.as_deref());
-            let mut options = rocksdb::CompactOptions::default();
-            options.set_bottommost_level_compaction(match round % 3 {
-                0 => rocksdb::BottommostLevelCompaction::Force,
-                1 => rocksdb::BottommostLevelCompaction::ForceOptimized,
-                _ => rocksdb::BottommostLevelCompaction::IfHaveCompactionFilter,
-            });
-            let before = db.live_files().unwrap();
-            let read = super::compaction_read::read_compaction_files(
-                &db,
-                None,
-                Some("default"),
-                start,
-                end,
-            )
-            .unwrap();
-            super::compact_unread(&db, None, start, end, &options).unwrap();
-            let after = db.live_files().unwrap();
-            let gone: Vec<_> = before
-                .iter()
-                .filter(|file| after.iter().all(|left| left.name != file.name))
-                .collect();
-            let missed: Vec<_> = gone
-                .iter()
-                .filter(|file| !read.contains(&file.name))
-                .map(|file| (file.level, &file.name, file.size))
-                .collect();
-            let layout = || {
-                let mut files: Vec<_> = before
-                    .iter()
-                    .map(|file| {
-                        let taken = read.contains(&file.name);
-                        let span = (file.start_key.as_deref(), file.end_key.as_deref());
-                        format!(
-                            "L{} {} {}B {span:?} read={taken}",
-                            file.level, file.name, file.size
-                        )
-                    })
-                    .collect();
-                files.sort();
-                files.join("\n")
+        db.write(batch).unwrap();
+        db.flush().unwrap();
+        random(8)
+    };
+    let mut kind = 7;
+    for _ in 0..30 {
+        kind = write(&db, kind);
+    }
+    settle(&db);
+    for round in 0..6 {
+        // A file at level 0, wide or a tombstone in turn.
+        kind = write(&db, round % 2);
+        let at = 2_000 * (round + kind);
+        let start = (kind != 1).then(|| key(at));
+        let end = (kind != 2).then(|| key(at + 1 + 40 * kind * kind));
+        let (start, end) = (start.as_deref(), end.as_deref());
+        let mut options = rocksdb::CompactOptions::default();
+        options.set_bottommost_level_compaction(match round % 3 {
+            0 => rocksdb::BottommostLevelCompaction::Force,
+            1 => rocksdb::BottommostLevelCompaction::ForceOptimized,
+            _ => rocksdb::BottommostLevelCompaction::IfHaveCompactionFilter,
+        });
+        let before = db.live_files().unwrap();
+        let read =
+            super::compaction_read::read_compaction_files(&db, None, Some("default"), start, end)
+                .unwrap();
+        super::compact_unread(&db, None, start, end, &options).unwrap();
+        let after = db.live_files().unwrap();
+        let gone: Vec<_> = before
+            .iter()
+            .filter(|file| after.iter().all(|left| left.name != file.name))
+            .collect();
+        let missed: Vec<_> = gone
+            .iter()
+            .filter(|file| !read.contains(&file.name))
+            .map(|file| (file.level, &file.name, file.size))
+            .collect();
+        if !missed.is_empty() {
+            let text = |key: Option<&[u8]>| {
+                key.map_or_else(
+                    || "-".into(),
+                    |key| String::from_utf8_lossy(key).into_owned(),
+                )
             };
-            assert!(
-                missed.is_empty(),
-                "UNREAD-REWRITE: seed {seed} round {round}: {missed:?} rewritten by a \
-                 compaction of {start:?}..={end:?} over\n{}",
-                layout()
-            );
-            rewrote += usize::from(!gone.is_empty());
-            narrower += usize::from(read.len() < before.len());
-            let mut levels: Vec<_> = before.iter().map(|file| file.level).collect();
-            levels.sort_unstable();
-            levels.dedup();
-            deepest = deepest.max(levels.len());
+            let mut files: Vec<_> = before
+                .iter()
+                .map(|file| {
+                    let taken = read.contains(&file.name);
+                    let first = text(file.start_key.as_deref());
+                    let last = text(file.end_key.as_deref());
+                    format!(
+                        "L{} {} {}B {first}..={last} read={taken}",
+                        file.level, file.name, file.size
+                    )
+                })
+                .collect();
+            files.sort();
+            return Err(format!(
+                "seed {seed} round {round}: {missed:?} rewritten by a compaction of \
+                     {}..={} over\n{}",
+                text(start),
+                text(end),
+                files.join("\n")
+            ));
+        }
+        reached.rewrote += usize::from(!gone.is_empty());
+        reached.narrower += usize::from(read.len() < before.len());
+        let mut levels: Vec<_> = before.iter().map(|file| file.level).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        reached.levels = reached.levels.max(levels.len());
+    }
+    Ok(reached)
+}
+
+/// Every table file a compaction rewrites is one the read before it took
+/// in, whatever the levels' shape. A file it only moves to another level
+/// keeps its name and is not read. When RocksDB compacts by itself is not
+/// fixed, so a seed does not give the same levels twice: only the number of
+/// stores makes a rare shape likely.
+#[test]
+fn a_compaction_rewrites_no_file_the_read_before_it_left_out() {
+    let memory = tempfile::tempdir_in("/dev/shm");
+    let layouts = if memory.is_ok() {
+        LAYOUTS
+    } else {
+        LAYOUTS_ON_DISK
+    };
+    let dir = memory.unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..AT_ONCE {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seed > layouts {
+                    break;
+                }
+                let store = tempfile::tempdir_in(dir.path()).unwrap();
+                let result = compact_a_layout(seed, store.path());
+                results.lock().unwrap().push(result);
+            });
+        }
+    });
+    let (mut rewrote, mut narrower, mut levels) = (0, 0, 0);
+    let mut missed = Vec::new();
+    for result in results.into_inner().unwrap() {
+        match result {
+            Ok(reached) => {
+                rewrote += reached.rewrote;
+                narrower += reached.narrower;
+                levels = levels.max(reached.levels);
+            }
+            Err(layout) => missed.push(layout),
         }
     }
-    println!("REWROTE {rewrote} NARROWER {narrower} LEVELS {deepest}");
+    println!("REWROTE {rewrote} NARROWER {narrower} LEVELS {levels}");
     assert!(
-        rewrote > 20 && narrower > 20 && deepest >= 4,
+        missed.is_empty(),
+        "UNREAD-REWRITE in {} of {layouts} stores, the first: {}",
+        missed.len(),
+        missed[0]
+    );
+    let enough = 2 * layouts as usize;
+    assert!(
+        rewrote > enough && narrower > enough && levels >= 4,
         "the stores reach the cases: {rewrote} rewrote, {narrower} read less than all, \
-         {deepest} levels"
+         {levels} levels"
     );
 }
 
