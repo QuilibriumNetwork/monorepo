@@ -6131,6 +6131,179 @@ mod health_input_tests {
         );
     }
 
+    /// Two applications, each one shard on this node's grid.
+    struct TwoApps([[u8; 32]; 2]);
+
+    impl quil_types::store::ShardsStore for TwoApps {
+        fn range_app_shards(&self) -> quil_types::error::Result<Vec<quil_types::store::ShardInfo>> {
+            let shard = |app: &[u8; 32]| quil_types::store::ShardInfo {
+                shard_key: [&[0u8; 3][..], app].concat(),
+                prefix: Vec::new(),
+                size: Vec::new(),
+                data_shards: 0,
+                commitment: Vec::new(),
+            };
+            Ok(self.0.iter().map(shard).collect())
+        }
+        fn get_app_shards(
+            &self,
+            _: &[u8],
+            _: &[u32],
+        ) -> quil_types::error::Result<Vec<quil_types::store::ShardInfo>> {
+            Ok(Vec::new())
+        }
+        fn put_app_shard(
+            &self,
+            _: &dyn quil_types::store::Transaction,
+            _: &quil_types::store::ShardInfo,
+        ) -> quil_types::error::Result<()> {
+            Ok(())
+        }
+        fn delete_app_shard(
+            &self,
+            _: &dyn quil_types::store::Transaction,
+            _: &[u8],
+            _: &[u32],
+        ) -> quil_types::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A split leaves this prover's allocation on the parent until its leave
+    /// completes. The parent is then no shard: its provers all leave and its
+    /// head has ended, so no shard condition lists it, though it stays a row
+    /// of the shard info. A current shard in the same state is listed.
+    #[test]
+    fn an_owned_split_parent_being_left_raises_no_shard_condition() {
+        use quil_types::consensus::{
+            ProverAllocationInfo, ProverInfo, ProverShardSummary, ProverStatus,
+        };
+        use quil_types::proto::diagnostics::ConditionKind;
+        use quil_types::proto::node::{
+            GetShardInfoResponse, GlobalAppFrameHead, ShardProverCounts, ShardRewardInfo,
+        };
+        let (parent, current, address) = ([0x41u8; 32], [0x42u8; 32], vec![0xAA; 32]);
+        let child = quil_forest::encode_shard_bit_path(&parent, &[false]);
+        let leaving = |filter: &[u8; 32]| ProverAllocationInfo {
+            status: ProverStatus::Leaving,
+            confirmation_filter: filter.to_vec(),
+            rejection_filter: Vec::new(),
+            join_frame_number: 1,
+            leave_frame_number: 100,
+            pause_frame_number: 0,
+            resume_frame_number: 0,
+            kick_frame_number: 0,
+            join_confirm_frame_number: 0,
+            join_reject_frame_number: 0,
+            leave_confirm_frame_number: 0,
+            leave_reject_frame_number: 0,
+            last_active_frame_number: 0,
+            last_signed_frame_number: 0,
+            epoch: 0,
+            ring: 0,
+            vertex_address: Vec::new(),
+        };
+        let registry = quil_engine::test_support::TestProverRegistry::with_prover(ProverInfo {
+            public_key: Vec::new(),
+            address: address.clone(),
+            status: ProverStatus::Active,
+            kick_frame_number: 0,
+            available_storage: 0,
+            seniority: 0,
+            delegate_address: Vec::new(),
+            allocations: vec![leaving(&parent), leaving(&current)],
+        });
+        let summary = |filter: Vec<u8>, status, count| ProverShardSummary {
+            filter,
+            status_counts: std::iter::once((status, count)).collect(),
+            total_size: 0,
+        };
+        registry.set_summaries(vec![
+            summary(parent.to_vec(), ProverStatus::Leaving, 1),
+            summary(current.to_vec(), ProverStatus::Leaving, 1),
+            summary(child, ProverStatus::Active, 4),
+        ]);
+        let (details, ..) = quil_engine::shard_info::get_shard_info(
+            true,
+            &address,
+            &[parent.to_vec(), current.to_vec()].into_iter().collect(),
+            1000,
+            123,
+            &TwoApps([parent, current]),
+            &registry,
+            &|_: &[u8], _: &quil_types::store::ShardInfo| {
+                Ok(vec![quil_engine::shard_info::ShardSizeEntry {
+                    prefix: Vec::new(),
+                    size: vec![0x10, 0x00],
+                    data_shards: 1,
+                    materialized_frame: 150,
+                    latest_frame: 200,
+                }])
+            },
+        )
+        .unwrap();
+        assert_eq!(details.len(), 2, "both allocated shards are rows");
+
+        let response = GetShardInfoResponse {
+            shards: details
+                .iter()
+                .map(|d| ShardRewardInfo {
+                    filter: d.filter.clone(),
+                    active_provers: d.active_provers,
+                    latest_frame: d.latest_frame,
+                    materialized_frame: d.materialized_frame,
+                    shard_size: d.shard_size.to_signed_bytes_be(),
+                    prover_counts: d.prover_counts.map(|c| ShardProverCounts {
+                        active: c.active,
+                        leaving: c.leaving,
+                        ..Default::default()
+                    }),
+                    global_head: Some(GlobalAppFrameHead {
+                        frame: 50,
+                        global_frame: 10,
+                        generation: 1,
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let health = std::sync::Mutex::new(quil_rpc::health_conditions::HealthRegistry::default());
+        let t0 = 1_800_000_000_000;
+        observe_served_shards(&health, &response, &details, t0);
+        observe_served_shards(&health, &response, &details, t0 + 60_000);
+        let mut health = health.into_inner().unwrap();
+        health.evaluate(t0 + 60_000, &|_: &[u8]| None);
+        let raised: Vec<(i32, Vec<Vec<u8>>)> = health
+            .snapshot()
+            .conditions
+            .iter()
+            .map(|c| (c.kind, c.shards.iter().map(|s| s.filter.clone()).collect()))
+            .collect();
+        let listing = |filter: &[u8; 32]| -> Vec<i32> {
+            raised
+                .iter()
+                .filter(|(_, shards)| shards.iter().any(|s| s == filter))
+                .map(|(kind, _)| *kind)
+                .collect()
+        };
+        assert_eq!(
+            listing(&parent),
+            Vec::<i32>::new(),
+            "SPLIT-PARENT-READS-AS-FAULT"
+        );
+        assert_eq!(
+            listing(&current),
+            [
+                ConditionKind::PeerAppFramesUnchanged as i32,
+                ConditionKind::GlobalAppFramesBehind as i32,
+                ConditionKind::ShardHaltRisk as i32,
+                ConditionKind::PeerMaterializationLag as i32,
+            ],
+            "CURRENT-SHARD-NOT-JUDGED"
+        );
+    }
+
     /// The expected waits read the head this node serves and its committed
     /// GLOBAL state: a GLOBAL state sync that installed some of its chunks
     /// but not the last reads as installing until the last one is in.
