@@ -2480,6 +2480,66 @@ mod admit_tests {
         }
     }
 
+    /// `frame` carrying empty requests of `bytes` decoded, two bytes each
+    /// encoded.
+    fn filled(mut frame: GlobalFrame, bytes: usize) -> GlobalFrame {
+        use quil_types::proto::global::{MessageBundle, MessageRequest};
+        frame.requests = vec![MessageBundle {
+            requests: vec![
+                MessageRequest::default();
+                bytes / std::mem::size_of::<MessageRequest>() + 1
+            ],
+            timestamp: 0,
+        }];
+        frame
+    }
+
+    /// Held frames are bounded by what they take decoded, not by their count
+    /// alone; the lowest go first, and the rest is stored with the certified
+    /// frame above.
+    #[test]
+    fn held_frames_are_bounded_by_their_decoded_bytes() {
+        const EACH: usize = 32 << 20;
+        let predicate = certified();
+        let mut held = Default::default();
+        let mut below = frame(1, 1, None, true);
+        for number in 2..=7 {
+            let next = frame(number, number as u8, Some(&below), false);
+            below = next.clone();
+            assert!(admit_frame(Some(&predicate), &mut held, filled(next, EACH)).is_empty());
+        }
+        let top = frame(8, 8, Some(&below), true);
+        let chain = numbers(&admit_frame(Some(&predicate), &mut held, top));
+        eprintln!("MEASURE held frames of 32 MiB kept: {chain:?}");
+        assert!(
+            (chain.len() - 1) * EACH <= 128 << 20,
+            "HELD-BYTES: frames {chain:?} of {EACH} bytes each were held"
+        );
+        assert!(
+            chain.ends_with(&[7, 8]),
+            "HELD-LOWEST: the lowest go first, kept {chain:?}"
+        );
+    }
+
+    /// One frame past the byte bound alone is held until the certified frame
+    /// above links to it: letting it go would leave it unstored each time it
+    /// is fetched.
+    #[test]
+    fn a_held_frame_past_the_byte_bound_alone_is_kept() {
+        let predicate = certified();
+        let mut held = Default::default();
+        let one = frame(1, 1, None, false);
+        let two = frame(2, 2, Some(&one), false);
+        let three = frame(3, 3, Some(&two), true);
+        assert!(admit_frame(Some(&predicate), &mut held, one).is_empty());
+        assert!(admit_frame(Some(&predicate), &mut held, filled(two, 129 << 20)).is_empty());
+        let chain = numbers(&admit_frame(Some(&predicate), &mut held, three));
+        assert!(
+            chain.ends_with(&[2, 3]),
+            "HELD-ALONE: the frame past the bound was let go, stored {chain:?}"
+        );
+    }
+
     /// The held set is bounded; the lowest go first.
     #[test]
     fn held_frames_are_bounded() {

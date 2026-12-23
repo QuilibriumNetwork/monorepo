@@ -3960,6 +3960,134 @@ mod shared_redial_tests {
 }
 
 #[cfg(test)]
+mod fetched_global_frame_tests {
+    use super::*;
+    use crate::global_service::{FrameLookup, GlobalRpcServer};
+    use quil_engine::frame_bound::MAX_GLOBAL_FRAME_ITEMS;
+    use quil_types::proto::global::global_service_server::GlobalServiceServer;
+    use quil_types::proto::global::{GlobalFrameHeader, MessageBundle, MessageRequest};
+    use quil_types::proto::keys::{Bls48581AggregateSignature, Bls48581g2PublicKey};
+
+    /// Frame 1 carries as many bundles and requests as a GLOBAL frame may,
+    /// under a certificate and a header as large as they get; frame 2 one
+    /// request more; frame 3 a signer key of 1 MiB, which no certificate
+    /// covers.
+    struct Frames;
+    impl FrameLookup for Frames {
+        fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+            self.get_frame(2)
+        }
+        fn get_frame(&self, number: u64) -> Result<GlobalFrame, String> {
+            let requests = match number {
+                1 => MAX_GLOBAL_FRAME_ITEMS - 1,
+                2 => MAX_GLOBAL_FRAME_ITEMS,
+                _ => 0,
+            };
+            let key = if number == 3 { 1 << 20 } else { 897 };
+            Ok(GlobalFrame {
+                header: Some(GlobalFrameHeader {
+                    frame_number: number,
+                    output: vec![1; 516],
+                    global_commitments: vec![vec![2; 74]; 256],
+                    public_key_signature_bls48581: Some(Bls48581AggregateSignature {
+                        signature: vec![3; 4096 * 700],
+                        public_key: Some(Bls48581g2PublicKey {
+                            key_value: vec![4; key],
+                        }),
+                        bitmask: Vec::new(),
+                    }),
+                    ..Default::default()
+                }),
+                requests: vec![MessageBundle {
+                    requests: vec![MessageRequest::default(); requests],
+                    timestamp: 0,
+                }],
+            })
+        }
+    }
+
+    async fn client() -> ArchiveClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (streams_tx, streams) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if streams_tx.send(Ok::<_, std::io::Error>(tcp)).is_err() {
+                    return;
+                }
+            }
+        });
+        let global = GlobalServiceServer::new(GlobalRpcServer::new(Arc::new(Frames)))
+            .max_encoding_message_size(64 << 20);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(global)
+                .serve_with_incoming(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                    streams,
+                )),
+        );
+        ArchiveClient::connect_plaintext(&address).await.unwrap()
+    }
+
+    /// What `answer` says, as refused before it was decoded or not.
+    fn read(answer: Result<GlobalFrame, ArchiveClientError>) -> String {
+        match answer {
+            Ok(frame) => format!("frame {}", frame.header.unwrap().frame_number),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// A GLOBAL frame with more bundles and requests than one carries is
+    /// refused before it is decoded by every call that fetches one, and one
+    /// at the bound is fetched, before and after on the same connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetched_global_frame_past_the_item_bound_is_refused() {
+        let mut client = client().await;
+        assert_eq!(read(client.get_global_frame(1).await), "frame 1");
+        for (call, answer) in [
+            ("get_global_frame", client.get_global_frame(2).await),
+            ("get_global_head", client.get_global_head(0).await),
+            ("get_global_anchor", client.get_global_anchor(2).await),
+        ] {
+            let answer = read(answer);
+            assert!(
+                answer.contains("fetched frame refused"),
+                "GLOBAL-ITEMS: {call} answered {answer}"
+            );
+        }
+        assert_eq!(read(client.get_global_frame(1).await), "frame 1");
+    }
+
+    /// The same for a header padded where no certificate covers it, fetched
+    /// with its frame or alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetched_global_header_past_its_size_is_refused() {
+        let mut client = client().await;
+        assert_eq!(
+            read(client.get_global_frame_header_only(1).await),
+            "frame 1"
+        );
+        for (call, answer) in [
+            ("get_global_frame", client.get_global_frame(3).await),
+            (
+                "get_global_frame_header_only",
+                client.get_global_frame_header_only(3).await,
+            ),
+        ] {
+            let answer = read(answer);
+            assert!(
+                answer.contains("fetched frame refused"),
+                "GLOBAL-HEADER: {call} answered {answer}"
+            );
+        }
+        assert_eq!(
+            read(client.get_global_frame_header_only(1).await),
+            "frame 1"
+        );
+    }
+}
+
+#[cfg(test)]
 mod fetched_frame_bound_tests {
     use super::*;
     use quil_engine::frame_bound::{MAX_APP_FRAME_ITEMS, MAX_APP_FRAME_OPENINGS};

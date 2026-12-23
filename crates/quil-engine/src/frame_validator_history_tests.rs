@@ -925,6 +925,41 @@ async fn an_archive_advances_through_a_run_larger_than_it_holds() {
     );
 }
 
+/// The frames an endpoint serves above the one asked for prepare as a run,
+/// but one between fails verification: the frame waits for its certified
+/// descendant, and another endpoint may serve the run whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_broken_by_a_refused_frame_is_not_recovered() {
+    use crate::archive_ingest::{admit_fetched, prepare_gap_fetched, FrameCheck};
+    let LargeRun {
+        mut frames, ingest, ..
+    } = large_run(10, |_| {});
+    // Only the output binds the timestamp: the links above and below frame 97
+    // hold, and without openings nothing is prepared for it.
+    frames[2].header.as_mut().unwrap().timestamp += 1;
+    frames[2].storage_attestation = None;
+    let (validator, verifier) = (ingest.validator(), ingest.verifier());
+    let ingest = std::sync::Mutex::new(ingest);
+    let (run, prepared) = prepare_gap_fetched(&validator, frames[0].clone(), |number| {
+        let child = frames.get((number - 95) as usize).cloned();
+        async move { child }
+    })
+    .await;
+    eprintln!(
+        "MEASURE broken run: {} frames, prepared {prepared:?}",
+        run.len()
+    );
+    assert!(
+        matches!(verifier.check(&run[2]), FrameCheck::Refused),
+        "premise: frame 97 is refused"
+    );
+    let outcome = format!("{:?}", admit_fetched(&ingest, &verifier, &[8; 32], run));
+    assert!(
+        !["Admitted", "Held"].contains(&outcome.as_str()),
+        "RUN-REFUSED: {outcome} does not make the fetch ask the next endpoint"
+    );
+}
+
 /// A frame whose body a gap fetch drops still authenticates the run below
 /// it: with an output that is not its own, or an anchor this node lacks, no
 /// registration is asked of a peer. A missing anchor ends the round, since
