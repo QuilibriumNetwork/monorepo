@@ -1000,8 +1000,9 @@ pub async fn recover_sealed_history(
     Ok(installed)
 }
 
-/// Frames past a fenced checkpoint that [`own_session_chain`] walks at most:
-/// a longer local chain is not taken as the session's own. Sessions seen on
+/// Frames past a checkpoint that [`own_session_chain`] and
+/// [`earlier_sessions_head`] walk at most: a longer local chain is not taken
+/// as the session's own, nor as an earlier session's. Sessions seen on
 /// mainnet ran a few hundred frames past their fence.
 const MAX_OWN_CHAIN_FRAMES: u64 = 4096;
 
@@ -1531,7 +1532,8 @@ pub fn successor_state_matches_held(
             // never executed, unless GLOBAL's executed tip of this session
             // vouches for the head above it ([`holds_executed_tip`]). A member
             // behind that tip catches up first. A member holding no frame
-            // there, such as an archive-anchored joiner, is not checked here.
+            // there, such as an archive-anchored joiner, is not checked here:
+            // [`fence_rewind`] judges it by the frames it holds.
             if let Some(first) = first.filter(|first| first.parent_selector != session.genesis) {
                 let own_tip = handoff::session_tip(&view, &session.id()?)?;
                 let tip = own_tip.as_ref().map(|tip| tip.frame);
@@ -2150,6 +2152,101 @@ fn certified_generation(header: &quil_types::proto::global::FrameHeader) -> Opti
         .and_then(quil_cw_consensus::app_cert::unverified_finalization_epoch)
 }
 
+/// `error`, a failed read of `what` of `filter`'s local store, naming both:
+/// a start it refuses says what to check.
+fn unreadable(filter: &[u8], what: &str, error: QuilError) -> QuilError {
+    let named = |detail: String| {
+        format!(
+            "local {what} of shard {} cannot be read: {detail}",
+            hex::encode(filter)
+        )
+    };
+    match error {
+        QuilError::Serialization(detail) => QuilError::Serialization(named(detail)),
+        QuilError::Store(detail) => QuilError::Store(named(detail)),
+        other => QuilError::Store(named(other.to_string())),
+    }
+}
+
+/// The header of `filter`'s local frame `number`, `None` when none is held.
+/// Any other read failure is returned: it says nothing of the frame.
+fn held_header(
+    clock: &dyn ClockStore,
+    filter: &[u8],
+    number: u64,
+) -> Result<Option<quil_types::proto::global::FrameHeader>> {
+    match clock.get_shard_clock_frame_header(filter, number) {
+        Ok(header) => Ok(Some(header)),
+        Err(QuilError::NotFound(_)) => Ok(None),
+        Err(error) => Err(unreadable(filter, &format!("frame {number}"), error)),
+    }
+}
+
+/// Whether the state of a member at `cursor`, past `checkpoint` and without
+/// a readable frame right after it, is an earlier session's. That frame names
+/// the genesis of the session it belongs to; without it, the certificate
+/// nearest the state says whose it is: the highest certified frame at or
+/// below the cursor. An archive sync onto `session`'s own chain leaves a
+/// member without the first frame too, perhaps over an earlier session's
+/// older frames, and one whose GLOBAL view lags may be in a later session:
+/// neither is an earlier session's. Only when no frame at or below the cursor
+/// is certified does the lowest certified one above it tell, and only of an
+/// earlier session: this session's own frame there was never applied. When
+/// none tells, or none of the first [`MAX_OWN_CHAIN_FRAMES`] looked at does,
+/// the member counts as an archive joiner, said once; but if the first frame
+/// is held and could not be read, `unread`, that error is returned. So is a
+/// failed read met before a certificate tells.
+fn earlier_sessions_head(
+    clock: &dyn ClockStore,
+    session: &Session,
+    checkpoint: &Checkpoint,
+    cursor: u64,
+    unread: Option<QuilError>,
+) -> Result<bool> {
+    let certified = |number: u64| -> Result<Option<u64>> {
+        Ok(held_header(clock, &session.filter, number)?
+            .as_ref()
+            .and_then(certified_generation))
+    };
+    let applied = (checkpoint.frame + 1..=cursor).rev();
+    for number in applied.take(MAX_OWN_CHAIN_FRAMES as usize) {
+        if let Some(generation) = certified(number)? {
+            return Ok(generation < session.generation);
+        }
+    }
+    // A prune keeps a shard's latest frame, which may lie past the cursor.
+    let latest = clock
+        .get_latest_shard_clock_frame_number(&session.filter)
+        .map_err(|error| unreadable(&session.filter, "latest frame number", error))?
+        .map_or(cursor, |latest| latest.max(cursor));
+    let left = MAX_OWN_CHAIN_FRAMES.saturating_sub(cursor - checkpoint.frame);
+    let mut above = None;
+    for number in (cursor + 1..=latest).take(left as usize) {
+        above = certified(number)?;
+        if above.is_some() {
+            break;
+        }
+    }
+    if above.is_some_and(|generation| generation < session.generation) {
+        return Ok(true);
+    }
+    if let Some(error) = unread {
+        return Err(error);
+    }
+    if first_said("head-past-checkpoint-undecided", session, checkpoint.frame) {
+        tracing::info!(
+            filter = hex::encode(&session.filter), generation = session.generation,
+            checkpoint = checkpoint.frame, local_head = cursor, latest_frame = latest,
+            certified_above_head = ?above, walk_limit = MAX_OWN_CHAIN_FRAMES, scope = "this node",
+            action = "none while the shard's frames advance; if they do not, report this line with the \
+                      consensus start refusals",
+            "cannot tell whose session this shard's state is: the frame after the predecessor's checkpoint \
+             is not held, and the certificates of the later ones do not tell; treated as an archive joiner",
+        );
+    }
+    Ok(false)
+}
+
 /// [`fence_rewind`] of a member whose head is at or below `checkpoint`, a
 /// fence: it never applied a frame past it, but may hold some. One that
 /// refused the frame after the fence (a fee vote out of bounds) kept the
@@ -2263,17 +2360,21 @@ pub fn fence_rewind_held(
                 // executed tip of it vouching for the head, is state to start
                 // over neither (`successor_state_matches` refuses it) nor to
                 // rewind here: a re-anchor at the checkpoint replaces it.
-                let foreign = clock
-                    .get_shard_clock_frame(&session.filter, checkpoint.frame + 1, false)
-                    .ok()
-                    .and_then(|frame| frame.header)
-                    .is_some_and(|first| first.parent_selector != session.genesis);
                 let executed = handoff::session_tip(&view, &session.id()?)?;
-                if foreign
-                    && !executed.as_ref().is_some_and(|tip| {
-                        holds_executed_tip(clock, session, &checkpoint, tip, cursor)
-                    })
-                {
+                let vouched = executed.as_ref().is_some_and(|tip| {
+                    holds_executed_tip(clock, session, &checkpoint, tip, cursor)
+                });
+                // A first frame that is held but cannot be read refuses the
+                // start only when nothing else tells whose the state is.
+                let foreign = || {
+                    let unread = match held_header(clock, &session.filter, checkpoint.frame + 1) {
+                        Ok(Some(first)) => return Ok(first.parent_selector != session.genesis),
+                        Ok(None) => None,
+                        Err(error) => Some(error),
+                    };
+                    earlier_sessions_head(clock, session, &checkpoint, cursor, unread)
+                };
+                if !vouched && foreign()? {
                     return Ok(FenceRewind::Unrewindable {
                         fence: UnrewindableFence {
                             generation: session.generation,
@@ -2360,26 +2461,40 @@ pub fn fence_rewind_held(
                 // needs (an archive-installed head). A frame past the fence
                 // anchored before GLOBAL fenced it, or a frame at the
                 // session's executed tip that differs from GLOBAL's, says
-                // which. Unknown counts as a joiner.
+                // which; so do the certificates of the frames held when the
+                // one after the fence is not ([`earlier_sessions_head`]): a
+                // looked-through session's anchor after the fence. Unknown
+                // counts as a joiner, unless the frame after the fence is held
+                // and cannot be read: that error is returned.
+                let (first, unread) = match next {
+                    Ok(frame) => (Some(frame), None),
+                    Err(QuilError::NotFound(_)) => (None, None),
+                    Err(error) => {
+                        let what = format!("frame {}", checkpoint.frame + 1);
+                        (None, Some(unreadable(&session.filter, &what, error)))
+                    }
+                };
+                let first_held = first.is_some();
                 let fenced_at = source
                     .id()
                     .ok()
                     .and_then(|id| schedule::fence_frame(&view, &id).ok().flatten());
                 let discarded = at_tip == Some(false)
                     || fenced_at.is_some_and(|due| {
-                        let before = |frame: Result<quil_types::proto::global::AppShardFrame>| {
-                            frame
-                                .ok()
-                                .and_then(|frame| frame.header)
-                                .is_some_and(|header| {
-                                    header.frame_number > checkpoint.frame
-                                        && header.global_frame_number < due
-                                })
+                        let before = |frame: Option<quil_types::proto::global::AppShardFrame>| {
+                            frame.and_then(|frame| frame.header).is_some_and(|header| {
+                                header.frame_number > checkpoint.frame
+                                    && header.global_frame_number < due
+                            })
                         };
-                        before(next)
-                            || before(clock.get_shard_clock_frame(&session.filter, cursor, false))
-                            || before(clock.get_latest_shard_clock_frame(&session.filter))
-                    });
+                        let at =
+                            |number| clock.get_shard_clock_frame(&session.filter, number, false);
+                        before(first)
+                            || before(at(cursor).ok())
+                            || before(clock.get_latest_shard_clock_frame(&session.filter).ok())
+                    })
+                    || (!first_held
+                        && earlier_sessions_head(clock, session, &checkpoint, cursor, unread)?);
                 if !discarded {
                     return Ok(FenceRewind::Untouched);
                 }
@@ -5930,19 +6045,43 @@ pub(crate) mod successor_tests {
     /// through it to the predecessor's checkpoint. The member's shard is at
     /// the checkpoint, with frames 1 to 3 materialized. With `runs` above
     /// one, as many sessions in a row ended at their base (`all_ended`).
-    struct EndedAtBase {
-        global: Arc<HypergraphCrdt>,
+    pub(crate) struct EndedAtBase {
+        pub(crate) global: Arc<HypergraphCrdt>,
         state: HypergraphState,
-        shard: Arc<HypergraphCrdt>,
-        clock: quil_store::RocksClockStore,
-        _clock_db: quil_store::RocksDb,
-        filter: Vec<u8>,
+        pub(crate) shard: Arc<HypergraphCrdt>,
+        pub(crate) clock: quil_store::RocksClockStore,
+        pub(crate) _clock_db: quil_store::RocksDb,
+        pub(crate) filter: Vec<u8>,
+        /// The members' keys, the same in every session.
+        pub(crate) signers: Vec<quil_crypto::FalconSigner>,
         ended: Session,
         all_ended: Vec<Session>,
         successor: Session,
         roots: [[u8; 32]; 4],
         frame: u64,
         sealed: bool,
+    }
+
+    /// A consensus certificate's unauthenticated prefix, which names the
+    /// session generation that made it.
+    fn certificate_of(
+        generation: u64,
+        view: u64,
+    ) -> quil_types::proto::keys::Bls48581AggregateSignature {
+        use quil_cw_consensus::_codec::Encode as _;
+        use quil_cw_consensus::_consensus::{
+            simplex::types::Proposal,
+            types::{Epoch, Round, View},
+        };
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(generation), View::new(view)),
+            View::new(view - 1),
+            quil_cw_consensus::_crypto::sha256::Digest([0; 32]),
+        );
+        quil_types::proto::keys::Bls48581AggregateSignature {
+            signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&proposal.encode()),
+            ..Default::default()
+        }
     }
 
     fn location(byte: u8) -> quil_hypergraph::Location {
@@ -5952,7 +6091,7 @@ pub(crate) mod successor_tests {
         }
     }
 
-    fn ended_at_base(sealed: bool) -> EndedAtBase {
+    pub(crate) fn ended_at_base(sealed: bool) -> EndedAtBase {
         ended_at_base_runs(sealed, 1)
     }
 
@@ -6090,6 +6229,7 @@ pub(crate) mod successor_tests {
             clock,
             _clock_db: clock_db,
             filter,
+            signers,
             ended,
             all_ended,
             successor,
@@ -6166,6 +6306,95 @@ pub(crate) mod successor_tests {
                     &self.filter,
                 ))
                 .unwrap()
+        }
+
+        /// Frame `number` over the frames held, its certificate, if any, of
+        /// session generation `generation`.
+        fn frame_of(&self, number: u64, generation: Option<u64>) {
+            store_header(
+                &self.clock,
+                quil_types::proto::global::FrameHeader {
+                    address: self.filter.clone(),
+                    frame_number: number,
+                    rank: number + 2,
+                    output: vec![0x40 | number as u8; 32],
+                    parent_selector: quil_crypto::poseidon::hash_bytes_to_32(
+                        &[0x40 | (number - 1) as u8; 32],
+                    )
+                    .unwrap()
+                    .to_vec(),
+                    global_frame_number: self.frame,
+                    public_key_signature_bls48581: generation
+                        .map(|generation| certificate_of(generation, number + 2)),
+                    ..Default::default()
+                },
+            );
+        }
+
+        /// Frames 4 and 5 materialized, of which only frame 5 is still held,
+        /// its certificate of `generation` ([`Self::frame_of`]).
+        pub(crate) fn head_alone(&self, generation: Option<u64>) {
+            use quil_types::store::ClockStore as _;
+            self.ended_frames();
+            self.frame_of(5, generation);
+            self.clock
+                .delete_shard_clock_frame_range(&self.filter, 4, 5)
+                .unwrap();
+            assert!(self
+                .clock
+                .get_shard_clock_frame(&self.filter, 4, false)
+                .is_err());
+            assert_eq!(self.cursor(), 5);
+        }
+
+        /// Materialized through `number`.
+        fn applied_through(&self, number: u64) {
+            self.shard
+                .commit_with_frame_cursor_and_records(
+                    number,
+                    &quil_store::encoding::consensus_materialized_cursor_key(&self.filter),
+                    &outflow_records(&self.filter, number),
+                )
+                .unwrap();
+        }
+
+        /// Frame `number` is stored, and cannot be decoded.
+        fn unreadable(&self, number: u64) {
+            use quil_types::store::ClockStore as _;
+            self._clock_db
+                .inner()
+                .put(
+                    quil_store::encoding::clock_shard_frame_key(&self.filter, number),
+                    [0xff; 16],
+                )
+                .unwrap();
+            assert!(matches!(
+                self.clock
+                    .get_shard_clock_frame(&self.filter, number, false),
+                Err(QuilError::Serialization(_))
+            ));
+        }
+
+        /// GLOBAL executed the successor's frame `number`, of `digest`.
+        fn executed_tip(&self, number: u64, digest: [u8; 32]) {
+            handoff::record_session_tip(
+                &self.state,
+                self.frame + 1,
+                &self.successor.id().unwrap(),
+                &Checkpoint {
+                    frame: number,
+                    view: number + 2,
+                    digest,
+                    state_roots: [[3; 32]; 4],
+                    history_root: [0; 32],
+                },
+            )
+            .unwrap();
+            commit(&self.global, &self.state, self.frame + 1);
+        }
+
+        fn outcome(&self) -> FenceRewind {
+            fence_rewind(&self.global, &self.shard, &self.clock, &self.successor).unwrap()
         }
 
         /// The ended session's frames are gone: state, cursor and head are
@@ -6364,6 +6593,492 @@ pub(crate) mod successor_tests {
             FenceRewind::Untouched
         ));
         successor_state_matches(&ended.global, &joiner, &joiner_clock, &ended.successor).unwrap();
+    }
+
+    // A member at frame 5 of a session GLOBAL ended at its base that no
+    // longer holds frame 4, the one naming that session's genesis: the held
+    // frame's certificate still says whose the state is. Read as a joiner,
+    // the member started over the discarded state, or was refused at every
+    // start with no re-anchor owed.
+    fn a_foreign_head_alone_is_reanchored(sealed: bool, reason: &str) {
+        let ended = ended_at_base(sealed);
+        ended.head_alone(Some(ended.ended.generation));
+        let outcome = ended.outcome();
+        let accepted =
+            successor_state_matches(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+        assert_eq!(
+            outcome.reanchor(),
+            Some(ReanchorMarker {
+                generation: 3,
+                fence: 3,
+                from_cursor: 5,
+                head: None
+            }),
+            "a foreign head alone owes a re-anchor: {outcome:?}, successor check {accepted:?}"
+        );
+        assert!(
+            matches!(&outcome, FenceRewind::Unrewindable { fence, error: None }
+            if fence.reason == reason && fence.session_tip.is_none()),
+            "{outcome:?}"
+        );
+        assert_eq!(ended.cursor(), 5, "nothing is moved here");
+    }
+
+    #[test]
+    fn a_foreign_head_without_the_frame_after_a_sealed_checkpoint_is_reanchored() {
+        a_foreign_head_alone_is_reanchored(
+            true,
+            "local frame after the checkpoint is not this session's",
+        );
+    }
+
+    #[test]
+    fn a_foreign_head_without_the_frame_after_a_fence_is_reanchored() {
+        a_foreign_head_alone_is_reanchored(false, "no local frame after the fence");
+    }
+
+    // A member an archive sync put on the session's own chain holds no frame
+    // right after the checkpoint either: its head's certificate is the
+    // session's.
+    #[test]
+    fn an_archive_joiner_without_the_frame_after_the_checkpoint_stays() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(Some(ended.successor.generation));
+            let logs = crate::outage::test_logs::CapturedLogs::default();
+            let _guard = logs.install();
+            let outcome = ended.outcome();
+            assert!(
+                matches!(outcome, FenceRewind::Untouched),
+                "an archive joiner stays, sealed {sealed}: {outcome:?}"
+            );
+            assert_eq!(logs.lines_with("cannot tell whose").len(), 0);
+        }
+    }
+
+    // The same over an older frame of the ended session, which the sync left
+    // below its anchor: the state is the later frame's.
+    #[test]
+    fn an_archive_joiner_over_an_ended_sessions_frame_stays() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(Some(ended.ended.generation));
+            ended.frame_of(6, Some(ended.successor.generation));
+            let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&ended.filter);
+            ended
+                .shard
+                .commit_with_frame_cursor_and_records(
+                    6,
+                    &cursor_key,
+                    &outflow_records(&ended.filter, 6),
+                )
+                .unwrap();
+            let outcome = ended.outcome();
+            assert!(
+                matches!(outcome, FenceRewind::Untouched),
+                "a joiner over a stale frame stays, sealed {sealed}: {outcome:?}"
+            );
+        }
+    }
+
+    // A session's own frame held above a foreign head was never applied, so
+    // it says nothing of the state.
+    #[test]
+    fn an_own_frame_above_a_foreign_head_does_not_vouch_for_it() {
+        let ended = ended_at_base(true);
+        ended.head_alone(Some(ended.ended.generation));
+        ended.frame_of(6, Some(ended.successor.generation));
+        assert_eq!(ended.cursor(), 5);
+        let outcome = ended.outcome();
+        assert!(
+            outcome.reanchor().is_some(),
+            "an unapplied own frame vouches for nothing: {outcome:?}"
+        );
+    }
+
+    // A member holding its session's own chain in full, certified.
+    #[test]
+    fn a_member_holding_its_own_certified_chain_in_full_stays() {
+        let ended = ended_at_base(true);
+        ended.frames(ended.successor.genesis, |_| {});
+        ended.frame_of(5, Some(ended.successor.generation));
+        let roots = ended
+            .shard
+            .capture_committed_shard(&ended.filter)
+            .unwrap()
+            .roots;
+        let outcome = ended.outcome();
+        assert!(
+            matches!(outcome, FenceRewind::Untouched),
+            "the session's own chain stays: {outcome:?}"
+        );
+        ended.assert_kept(roots);
+        successor_state_matches(&ended.global, &ended.shard, &ended.clock, &ended.successor)
+            .unwrap();
+    }
+
+    // A member without the fenced frame but with its session's first one is
+    // told by that frame: its uncertified chain is not called undecided.
+    #[test]
+    fn an_own_first_frame_without_the_fenced_one_is_not_undecided() {
+        use quil_types::store::ClockStore as _;
+        super::SAID_ONCE.lock().unwrap().clear();
+        let ended = ended_at_base(false);
+        ended.frames(ended.successor.genesis, |first| {
+            first.global_frame_number = ended.frame;
+        });
+        ended.frame_of(5, None);
+        ended
+            .clock
+            .delete_shard_clock_frame_range(&ended.filter, 3, 4)
+            .unwrap();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _guard = logs.install();
+        let outcome = ended.outcome();
+        assert!(matches!(outcome, FenceRewind::Untouched), "{outcome:?}");
+        let lines = logs.lines_with("cannot tell whose");
+        assert_eq!(lines.len(), 0, "the first frame tells: {lines:?}");
+    }
+
+    // Held frames without a certificate say nothing, nor does one above the
+    // cursor, never applied, of this session (generation 3) or a later one:
+    // the member is left as it was, and one line per process says so.
+    #[test]
+    fn held_frames_that_cannot_tell_whose_the_head_is_leave_it_and_say_so_once() {
+        for above in [None, Some(3), Some(4)] {
+            for sealed in [true, false] {
+                super::SAID_ONCE.lock().unwrap().clear();
+                let ended = ended_at_base(sealed);
+                assert_eq!(ended.successor.generation, 3);
+                ended.head_alone(None);
+                if above.is_some() {
+                    ended.frame_of(6, above);
+                }
+                let logs = crate::outage::test_logs::CapturedLogs::default();
+                let _guard = logs.install();
+                for _ in 0..2 {
+                    let outcome = ended.outcome();
+                    assert!(
+                        matches!(outcome, FenceRewind::Untouched),
+                        "undecided frames change nothing, above {above:?}, sealed {sealed}: {outcome:?}"
+                    );
+                }
+                let lines = logs.lines_with("cannot tell whose");
+                assert_eq!(
+                    lines.len(),
+                    1,
+                    "undecided frames are said once, above {above:?}, sealed {sealed}: {lines:?}"
+                );
+                assert!(lines[0].contains("local_head=5"), "{}", lines[0]);
+            }
+        }
+    }
+
+    // A head certified by a later session than this node's GLOBAL view shows,
+    // over an ended session's frame: the view lags, and the state is not an
+    // earlier session's.
+    #[test]
+    fn a_later_sessions_head_over_an_ended_sessions_frame_stays() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(Some(ended.ended.generation));
+            ended.frame_of(6, Some(ended.successor.generation + 1));
+            ended.applied_through(6);
+            let outcome = ended.outcome();
+            assert!(
+                matches!(outcome, FenceRewind::Untouched),
+                "a later session's head stays, sealed {sealed}: {outcome:?}"
+            );
+        }
+    }
+
+    // An ended session's head over a frame certified by this session: the
+    // state is the head's.
+    #[test]
+    fn an_ended_sessions_head_over_an_own_frame_is_reanchored() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(Some(ended.successor.generation));
+            ended.frame_of(6, Some(ended.ended.generation));
+            ended.applied_through(6);
+            let outcome = ended.outcome();
+            assert!(
+                outcome.reanchor().is_some(),
+                "an own frame below a foreign head does not vouch, sealed {sealed}: {outcome:?}"
+            );
+        }
+    }
+
+    // No frame at or below the cursor is certified: the lowest certified one
+    // above it, an ended session's, tells.
+    #[test]
+    fn an_uncertified_head_under_an_ended_sessions_frame_is_reanchored() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(None);
+            ended.frame_of(6, Some(ended.ended.generation));
+            assert_eq!(ended.cursor(), 5);
+            let outcome = ended.outcome();
+            assert!(
+                outcome.reanchor().is_some(),
+                "the frame above tells, sealed {sealed}: {outcome:?}"
+            );
+        }
+    }
+
+    // A frame that is stored but cannot be read is not an absent one: the
+    // head, over an ended session's frame that would speak for the state, or
+    // the frame after the checkpoint when no later one tells. Nothing is
+    // judged, moved or discarded, and the error says what to check.
+    #[test]
+    fn an_unreadable_frame_that_nothing_else_settles_is_an_error_and_not_absent() {
+        for sealed in [true, false] {
+            for unreadable in [6, 4] {
+                let ended = ended_at_base(sealed);
+                ended.head_alone((unreadable == 6).then_some(ended.ended.generation));
+                ended.frame_of(6, None);
+                ended.applied_through(6);
+                ended.unreadable(unreadable);
+                let roots = ended
+                    .shard
+                    .capture_committed_shard(&ended.filter)
+                    .unwrap()
+                    .roots;
+                let outcome =
+                    fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+                assert!(
+                    matches!(outcome, Err(QuilError::Serialization(_))),
+                    "unreadable frame {unreadable} is an error, sealed {sealed}: {outcome:?}"
+                );
+                let error = outcome.unwrap_err().to_string();
+                assert!(
+                    error.contains(&hex::encode(&ended.filter))
+                        && error.contains(&format!("frame {unreadable} ")),
+                    "the error names the shard and frame {unreadable}, sealed {sealed}: {error}"
+                );
+                assert_eq!(ended.cursor(), 6);
+                assert_eq!(
+                    ended
+                        .shard
+                        .capture_committed_shard(&ended.filter)
+                        .unwrap()
+                        .roots,
+                    roots
+                );
+                for number in [3, 5] {
+                    assert!(ended
+                        .clock
+                        .get_shard_clock_frame(&ended.filter, number, false)
+                        .is_ok());
+                }
+            }
+        }
+    }
+
+    // An unreadable frame after a fence refuses no member that other frames
+    // settle: a head anchored before the fence, or one that differs from the
+    // frame GLOBAL executed there.
+    #[test]
+    fn a_fenced_member_with_an_unreadable_first_frame_is_reanchored_on_other_evidence() {
+        for anchored in [true, false] {
+            let ended = ended_at_base(false);
+            ended.ended_frames();
+            if !anchored {
+                ended.frame_of(5, None);
+                ended.executed_tip(5, [9; 32]);
+            }
+            ended.unreadable(4);
+            let outcome = fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+            assert!(
+                matches!(&outcome, Ok(outcome) if outcome.reanchor().is_some()),
+                "other evidence re-anchors, anchored before the fence {anchored}: {outcome:?}"
+            );
+            assert_eq!(ended.cursor(), 5, "nothing is moved here");
+        }
+    }
+
+    // A head certified by this session tells over an unreadable frame after
+    // the checkpoint: the member stays, and starts past a sealed one.
+    #[test]
+    fn an_own_certified_head_over_an_unreadable_first_frame_stays() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(None);
+            ended.frame_of(6, Some(ended.successor.generation));
+            ended.applied_through(6);
+            ended.unreadable(4);
+            let outcome = fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+            assert!(
+                matches!(outcome, Ok(FenceRewind::Untouched)),
+                "the head's certificate settles it, sealed {sealed}: {outcome:?}"
+            );
+            if sealed {
+                successor_state_matches(
+                    &ended.global,
+                    &ended.shard,
+                    &ended.clock,
+                    &ended.successor,
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    // The same of a head certified by an ended session: a re-anchor is owed.
+    #[test]
+    fn an_ended_sessions_head_over_an_unreadable_first_frame_is_reanchored() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(Some(ended.ended.generation));
+            ended.unreadable(4);
+            let outcome = fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+            assert!(
+                matches!(&outcome, Ok(outcome) if outcome.reanchor().is_some()),
+                "a foreign certificate settles it, sealed {sealed}: {outcome:?}"
+            );
+        }
+    }
+
+    // The walk stops at its bound before it meets the unreadable frame after
+    // the checkpoint: undecided, the member is refused for that frame.
+    #[test]
+    fn an_unreadable_first_frame_past_the_walks_bound_is_an_error() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.head_alone(None);
+            let head = 4 + MAX_OWN_CHAIN_FRAMES;
+            ended.frame_of(head, None);
+            ended.applied_through(head);
+            ended.unreadable(4);
+            let outcome = fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+            assert!(
+                matches!(&outcome, Err(error) if error.to_string().contains("frame 4 ")),
+                "undecided at the bound, frame 4 is the error, sealed {sealed}: {outcome:?}"
+            );
+        }
+    }
+
+    // The latest frame's number is asked for only when no frame at or below
+    // the cursor is certified; a failed read of it is then an error.
+    #[test]
+    fn a_latest_frame_number_that_cannot_be_read_is_an_error_only_when_needed() {
+        for sealed in [true, false] {
+            for certified in [true, false] {
+                let ended = ended_at_base(sealed);
+                ended.head_alone(certified.then_some(ended.ended.generation));
+                ended
+                    ._clock_db
+                    .inner()
+                    .put(
+                        quil_store::encoding::clock_shard_latest_index(&ended.filter),
+                        [0xff; 3],
+                    )
+                    .unwrap();
+                let overlay = quil_forest::ExecutionOverlay::capture(
+                    ended._clock_db.inner(),
+                    quil_forest::OverlayLimits {
+                        max_delta_bytes: 1 << 20,
+                        max_delta_entries: 1_000,
+                        max_record_bytes: 64 << 10,
+                        max_read_bytes: 8 << 20,
+                        max_read_operations: 10_000,
+                        max_cursors: 16,
+                    },
+                )
+                .unwrap();
+                // Unlike the store's own reads, its reads refuse such a number.
+                let clock = quil_store::OverlayClockStore::new(Arc::new(overlay));
+                let outcome = fence_rewind(&ended.global, &ended.shard, &clock, &ended.successor);
+                if certified {
+                    assert!(
+                        matches!(&outcome, Ok(outcome) if outcome.reanchor().is_some()),
+                        "the head's certificate needs no latest number, sealed {sealed}: {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(&outcome, Err(error)
+                            if error.to_string().contains(&hex::encode(&ended.filter))),
+                        "an unread latest number is an error, sealed {sealed}: {outcome:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The walk over the held frames is bounded: an ended session's frame at
+    // the bound still tells, one past it leaves the member undecided. That
+    // ends once GLOBAL's executed tip vouches for the head.
+    #[test]
+    fn a_head_past_the_walks_bound_is_undecided_until_global_vouches_for_it() {
+        for sealed in [true, false] {
+            super::SAID_ONCE.lock().unwrap().clear();
+            let ended = ended_at_base(sealed);
+            ended.head_alone(Some(ended.ended.generation));
+            let at_bound = 5 + MAX_OWN_CHAIN_FRAMES - 1;
+            ended.frame_of(at_bound, None);
+            ended.applied_through(at_bound);
+            let outcome = ended.outcome();
+            assert!(
+                outcome.reanchor().is_some(),
+                "a frame at the bound tells, sealed {sealed}: {outcome:?}"
+            );
+
+            let head = at_bound + 1;
+            ended.frame_of(head, None);
+            ended.applied_through(head);
+            let logs = crate::outage::test_logs::CapturedLogs::default();
+            let _guard = logs.install();
+            let outcome = ended.outcome();
+            assert!(
+                matches!(outcome, FenceRewind::Untouched),
+                "a frame past the bound is not read, sealed {sealed}: {outcome:?}"
+            );
+            assert_eq!(logs.lines_with("cannot tell whose").len(), 1);
+            let matches_held = || {
+                successor_state_matches(&ended.global, &ended.shard, &ended.clock, &ended.successor)
+            };
+            if !sealed {
+                matches_held().unwrap_err();
+            }
+
+            let digest = quil_crypto::poseidon::hash_bytes_to_32(&[0x40 | head as u8; 32]);
+            ended.executed_tip(head, digest.unwrap());
+            super::SAID_ONCE.lock().unwrap().clear();
+            let outcome = ended.outcome();
+            assert!(
+                matches!(outcome, FenceRewind::Untouched),
+                "GLOBAL vouches, sealed {sealed}: {outcome:?}"
+            );
+            assert_eq!(
+                logs.lines_with("cannot tell whose").len(),
+                1,
+                "no longer undecided, sealed {sealed}"
+            );
+            matches_held().unwrap_or_else(|error| panic!("sealed {sealed}: {error}"));
+        }
+    }
+
+    // The highest certified frame at or below the cursor decides, whatever
+    // the certified frames below it say.
+    #[test]
+    fn the_highest_certified_frame_at_or_below_the_cursor_decides() {
+        let ended = ended_at_base(true);
+        let checkpoint = Checkpoint {
+            frame: 3,
+            view: 5,
+            digest: [0; 32],
+            state_roots: ended.roots,
+            history_root: [0; 32],
+        };
+        assert_eq!(ended.successor.generation, 3);
+        let foreign =
+            || earlier_sessions_head(&ended.clock, &ended.successor, &checkpoint, 6, None).unwrap();
+        ended.frame_of(4, Some(2));
+        ended.frame_of(6, Some(4));
+        assert!(!foreign(), "a later session's head over an earlier's frame");
+        ended.frame_of(5, Some(3));
+        ended.frame_of(6, Some(2));
+        assert!(foreign(), "an earlier session's head over an own frame");
     }
 
     // Frames past the checkpoint that are not a looked-through session's
