@@ -400,6 +400,9 @@ pub enum ExecutingFrame {
     /// An app-shard frame anchored at this GLOBAL frame (`None`: without an
     /// anchor).
     App(Option<u64>),
+    /// One of several app-shard frames judged at once, the lowest anchored
+    /// at this GLOBAL frame (`None`: one is without an anchor).
+    AppFrom(Option<u64>),
     /// GLOBAL frame N in the global venue, anchored at N - 1.
     Global(u64),
 }
@@ -424,8 +427,18 @@ impl ExecutingFrame {
     fn anchor_floor(self, head: u64) -> Option<u64> {
         match self {
             Self::Later => head.checked_sub(LATER_ANCHOR_LAG),
-            Self::App(anchor) => anchor,
+            Self::App(anchor) | Self::AppFrom(anchor) => anchor,
             Self::Global(frame) => frame.checked_sub(1),
+        }
+    }
+
+    /// The GLOBAL anchor of the frame that executes the operation (the inner
+    /// `None`: it has none), where that one frame is known.
+    fn exact_anchor(self) -> Option<Option<u64>> {
+        match self {
+            Self::App(anchor) => Some(anchor),
+            Self::Global(frame) => Some(frame.checked_sub(1)),
+            Self::Later | Self::AppFrom(_) => None,
         }
     }
 
@@ -438,7 +451,7 @@ impl ExecutingFrame {
     fn commit_frame(self) -> Option<u64> {
         match self {
             Self::Global(frame) => Some(frame),
-            Self::Later | Self::App(_) => None,
+            Self::Later | Self::App(_) | Self::AppFrom(_) => None,
         }
     }
 }
@@ -1372,9 +1385,11 @@ impl ExecutionEngineManager {
     /// identity once that check is active at GLOBAL frame `anchor`, the
     /// lowest anchor of a frame that can still execute it
     /// ([`ExecutingFrame::anchor_floor`]; lasting). `None` for every other
-    /// operation and when it cannot say. When a refund falls due, a batch
-    /// shield's activation and a source outside the executing shard are
-    /// judged by the executing frame only: no frame is known ahead of it.
+    /// operation and when it cannot say. A refund not due yet, a batch shield
+    /// or migrated source owner before its activation are refused only for
+    /// now, so they are judged where the executing frame is known
+    /// ([`Self::claim_refused_by`], [`Self::shield_refused_by`]); a source
+    /// outside the executing shard is judged by that frame only.
     #[cfg(feature = "native-proof")]
     fn execution_standing(
         shard: &crate::hypergraph_state::HypergraphState,
@@ -1472,14 +1487,76 @@ impl ExecutionEngineManager {
         None
     }
 
+    /// Whether operation `bytes` of type `tp` is a pending claim that `frame`
+    /// refuses before its proof at its own anchor: a refund not due there. It
+    /// reads the bytes and that anchor alone, so it holds in any state.
+    /// `false` when the one frame that executes it is not known: a later one
+    /// takes it.
+    #[cfg(feature = "native-proof")]
+    fn claim_refused_by(
+        frame: ExecutingFrame,
+        network: &[u8; 32],
+        application: &[u8; 32],
+        tp: u32,
+        bytes: &[u8],
+    ) -> bool {
+        use crate::token_intrinsic::commit_verify;
+        use quil_lattice_ct::confidential::pending_claim::PendingClaim;
+        let Some(anchor) = frame.exact_anchor() else {
+            return false;
+        };
+        tp == crate::token_engine::TYPE_LATTICE_PENDING_CLAIM
+            && PendingClaim::decode(bytes, network, application).is_ok_and(|claim| {
+                commit_verify::claim_refused_at(&claim, network, application, anchor)
+            })
+    }
+
+    /// Whether operation `bytes` of type `tp` is a shield that `frame`
+    /// refuses before its proof against `store` at its own anchor: a batch
+    /// before its activation, or a source whose owner is not in the form that
+    /// anchor takes. A source outside the executing shard is not judged: the
+    /// shard is not known here. `false` when the one frame that executes it
+    /// is not known.
+    #[cfg(feature = "native-proof")]
+    fn shield_refused_by(
+        frame: ExecutingFrame,
+        store: &crate::hypergraph_state::HypergraphState,
+        network: &[u8; 32],
+        application: &[u8; 32],
+        tp: u32,
+        bytes: &[u8],
+    ) -> bool {
+        use crate::token_intrinsic::{global_commit, legacy_migration, shield};
+        use quil_lattice_ct::confidential::shield::AnyShield;
+        let Some(anchor) = frame.exact_anchor() else {
+            return false;
+        };
+        tp == crate::token_engine::TYPE_LATTICE_SHIELD
+            && AnyShield::decode(bytes, network, application).is_ok_and(|tx| {
+                matches!(
+                    shield::check_sources(
+                        store,
+                        quil_types::execution::ShardPath::WHOLE,
+                        global_commit::batch_shields_active(anchor),
+                        legacy_migration::migrated_owners_active(anchor),
+                        application,
+                        &tx,
+                    ),
+                    Err(QuilError::InvalidArgument(_))
+                )
+            })
+    }
+
     /// Whether the proof of confidential operation `bytes` (type `tp`) of
     /// `address` needs no verification here: execution against this node's
-    /// store refuses it before its proof ([`Self::execution_standing`]), so
-    /// no frame that carries it verifies it, here or on any node holding
-    /// that state, as `frame` executes it; and, when `frame` is GLOBAL frame
-    /// N, in the global venue that commits it at N, the commit refuses it
-    /// from GLOBAL state alone (`commit_apply::refused_before_proof`), as
-    /// the venue does before the proof. A frame reading a store that gains
+    /// store refuses it before its proof, in every frame that can carry it
+    /// ([`Self::execution_standing`]) or in `frame` alone, for now
+    /// ([`Self::claim_refused_by`], [`Self::shield_refused_by`]), so `frame`
+    /// does not verify it, here or on any node holding that state; and, when
+    /// `frame` is GLOBAL frame N, in the global venue that commits it at N,
+    /// the commit refuses it from GLOBAL state alone
+    /// (`commit_apply::refused_before_proof`), as the venue does before the
+    /// proof. A frame reading a store that gains
     /// what refused it (a source still syncing, a root an earlier operation
     /// of the frame publishes) verifies it when it executes: what this
     /// refuses has no verdict, and a leader holds it
@@ -1499,7 +1576,10 @@ impl ExecutionEngineManager {
         let store = crate::hypergraph_state::HypergraphState::new(self.crdt());
         let anchor = frame.anchor_floor_now();
         let standing = Self::execution_standing(&store, network, &application, tp, bytes, anchor);
-        if standing.is_some() {
+        if standing.is_some()
+            || Self::claim_refused_by(frame, network, &application, tp, bytes)
+            || Self::shield_refused_by(frame, &store, network, &application, tp, bytes)
+        {
             return true;
         }
         frame.commit_frame().is_some_and(|frame| {

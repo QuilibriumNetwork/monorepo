@@ -1728,6 +1728,36 @@ fn an_early_refund_has_no_proof_to_wait_for_in_the_frame_that_refuses_it() {
     );
 }
 
+/// Several frames judged at once are not held to the lowest anchor for a
+/// refund's deadline or a batch shield's activation: a later-anchored one
+/// takes the operation, so its proof is verified ahead. The gate is set for
+/// this thread only.
+#[test]
+fn frames_judged_at_once_leave_what_a_later_one_takes_to_be_verified() {
+    const G: u64 = 1_000;
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker);
+    let coin = legacy_coin(&manager.crdt(), key_address(9), 12, 1);
+    global_commit::set_batch_shield_frame_for_thread(Some(G));
+    let mut dropped = Vec::new();
+    for (seed, anchor) in [(1u8, Some(G - 1)), (2, None)] {
+        for (name, bytes) in [
+            ("refund", claim(0x43, seed, true, G)),
+            ("batch shield", batch_shield(9, vec![coin], seed)),
+        ] {
+            if refused_ahead(&manager, &runs, ExecutingFrame::AppFrom(anchor), bytes) {
+                dropped.push(format!("{name} from {anchor:?}"));
+            }
+        }
+    }
+    global_commit::set_batch_shield_frame_for_thread(None);
+    assert!(
+        dropped.is_empty(),
+        "LATER FRAME'S PROOF DROPPED: a later-anchored frame verifies these inline: {dropped:?}"
+    );
+}
+
 /// The ancestor a cached-only execution judges is a known frame too: it
 /// records no proof for a refund not due at its anchor, and records a due
 /// one.
